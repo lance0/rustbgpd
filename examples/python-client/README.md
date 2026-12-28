@@ -89,11 +89,11 @@ support negotiates P-384.
 A trusted certificate can complete TLS even without a mapped principal, but
 its RPCs then receive `PERMISSION_DENIED` from role authorization.
 
-After staging replacement files at the configured paths, run on the daemon
-host before SIGHUP or restart:
+After staging replacement files, check them on the daemon host as the
+service user before SIGHUP or restart. For the packaged service:
 
 ```bash
-rustbgpd --check --strict /etc/rustbgpd/config.toml
+sudo -u rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml
 ```
 
 Both check modes parse the server certificate, private key, and client CA
@@ -113,6 +113,11 @@ handshake timeouts; these failures do not increment
 `bgp_grpc_authz_decisions_total`. The [operations reference](../../docs/reference/operations.md)
 lists the fixed reasons. TLS alert delivery to the client is best effort, so
 use the server metric when a client reports only a connection failure.
+For example, Python can report `UNAVAILABLE` with `TSI_DATA_CORRUPTED` for
+both a missing client certificate and an untrusted issuer. Check the server's
+`rejected gRPC mTLS handshake` log: for `missing_certificate`, check that
+the client sent its certificate; for `unknown_issuer`, check its chain
+against `tls_client_ca_file`. Changing role mappings won't fix either.
 
 For expiry warnings, set `tls_expiry_warning_seconds = 604800` on the daemon's
 TCP listener and restart it. The default `0` disables warnings; active

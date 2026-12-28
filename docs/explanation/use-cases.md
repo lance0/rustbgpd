@@ -123,6 +123,14 @@ add `l3vpn_ipv4_flowspec` or `l3vpn_ipv6_flowspec` and run the
 Translate policy by hand too. If your controller calls the GoBGP API directly,
 see [Migrate GoBGP gRPC clients](../how-to/migrate-gobgp-grpc-clients.md).
 
+**Rule lifetime.** The `AddFlowSpec` and `AddPath` examples below leave
+rules in place until deletion or daemon exit, even if the controller stops.
+For expiry, use [leased injection](../reference/api.md#leased-injection):
+`AddLeasedFlowSpec` and `AddLeasedPath` share one deadline per owner.
+Renew with `RenewLease` and the returned generation. After a daemon restart,
+replay only still-wanted rules. For protection against delayed writes, see
+[guarded FlowSpec mutations](../reference/api.md#guarded-flowspec-mutations).
+
 On sessions that only send mitigations, deny all imports as in
 `reject-edge-routes` below. Otherwise a peer can win the same global rule
 with a higher `LOCAL_PREF`. rustbgpd then withdraws the rule from that peer
@@ -199,6 +207,10 @@ Look for `selected=true` on the local rule and the expected rule in the
 on the router before cutover. A successful add alone proves neither export
 nor enforcement.
 
+In Python, a `ListFlowSpecRoutes` request with `received_peer_address="0.0.0.0"`
+returns local intent in `received_routes`, **not** `routes`. Check `received_view`
+before reading each entry's `route` and `selected` fields.
+
 **API workflow — inject a FlowSpec rate-limit rule:**
 
 ```bash
@@ -262,7 +274,11 @@ both local intent and each peer's advertised view.
 [post-policy BMP](../reference/configuration.md#rfc-8671-adj-rib-out-monitoring)
 to mirror live outbound updates. The default inbound view misses those
 updates. BMP cannot show withheld rules or replay missed exports, and MRT
-dumps omit FlowSpec. Log changes in the controller and reconcile after gaps.
+dumps omit FlowSpec. Keep the exact rule and action in the controller's
+change log alongside the owner and generation. The [gRPC audit log](../reference/operations.md#grpc-audit-and-resource-guardrails)
+identifies the caller and method, not the full rule. Alert on unexpected
+increases in `bgp_injection_lease_expiries_total` and check the withdrawal
+counts in the log: even a lease with no remaining keys can expire.
 
 **VPN FlowSpec:** controller origination of IPv4/IPv6 VPN FlowSpec (SAFI 134)
 with explicit RD/RT scope is opt-in and outside v1. Received VPN FlowSpec is

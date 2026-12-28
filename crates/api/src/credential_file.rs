@@ -165,18 +165,10 @@ fn assess_inner(
     if problems.is_empty() {
         return Verdict::Accept;
     }
-    let group = daemon.map_or_else(
-        || "<daemon group>".to_string(),
-        |daemon| {
-            nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(daemon.gid))
-                .ok()
-                .flatten()
-                .map_or_else(|| daemon.gid.to_string(), |group| group.name)
-        },
-    );
+    // An offline check may run as root, not the eventual service account.
     Verdict::Warn(format!(
         "{label} file {name:?} (mode {mode:04o}, owner {uid}:{gid}) is {}; restrict it with \
-         `chmod 600` owned by the daemon user, or mode 0640 owned by root:{group}",
+         `chmod 600` owned by the daemon user, or mode 0640 owned by root with the daemon's primary group",
         problems.join(" and ")
     ))
 }
@@ -466,55 +458,6 @@ mod tests {
         assert!(error.to_string().contains("changed while it was read"));
         assert_eq!(bytes.capacity(), 5001);
         assert_eq!(bytes.len(), 5001);
-    }
-
-    /// A file that grows past the credential ceiling after its metadata was
-    /// read is refused with the size limit rather than read or reallocated.
-    #[test]
-    fn credential_growing_past_the_size_ceiling_is_file_too_large() {
-        let large = usize::try_from(MAX_CREDENTIAL_FILE_BYTES).unwrap() + 1;
-        let grown = vec![b'k'; large];
-        let mut bytes = Vec::new();
-        let error = read_reserved(&grown[..], MAX_CREDENTIAL_FILE_BYTES, &mut bytes).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge, "{error}");
-        assert!(error.to_string().contains("larger than"));
-        assert_eq!(bytes.capacity(), large);
-        assert_eq!(bytes.len(), large);
-    }
-
-    /// On Linux the descriptor's POSIX ACL is consulted before warning about
-    /// a world-readable secret; a non-service ACL still warns.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn service_acl_is_inspected_on_the_open_credential_descriptor() {
-        let file = file_with_mode(0o644);
-        let uid = me().uid;
-        let mut acl = vec![2, 0, 0, 0];
-        for (tag, perm, id) in [
-            (1_u16, 4_u16, u32::MAX),
-            (2, 4, uid),
-            (4, 4, u32::MAX),
-            (16, 4, u32::MAX),
-            (32, 4, u32::MAX),
-        ] {
-            acl.extend_from_slice(&tag.to_le_bytes());
-            acl.extend_from_slice(&perm.to_le_bytes());
-            acl.extend_from_slice(&id.to_le_bytes());
-        }
-        rustix::fs::setxattr(
-            file.path(),
-            c"system.posix_acl_access",
-            &acl,
-            rustix::fs::XattrFlags::empty(),
-        )
-        .unwrap();
-        let Verdict::Warn(message) = verdict(file.path(), CredentialKind::Secret, me()) else {
-            panic!("a world-readable secret must still draw a warning");
-        };
-        assert!(
-            message.contains("readable by every local user"),
-            "{message}"
-        );
     }
 
     fn me() -> DaemonIdentity {

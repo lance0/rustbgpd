@@ -1027,7 +1027,9 @@ fn check_judges_grpc_token_file_permissions() {
     let (code, stdout, stderr) = run(&config(&token), &["--check"]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        stderr.contains("gRPC credential file is readable beyond the daemon")
+        stderr.contains("effective user and group")
+            && stderr.contains("service user")
+            && stderr.contains("daemon's primary group")
             && stderr.contains("mode 0644")
             && stderr.contains("chmod 600"),
         "{stderr}"

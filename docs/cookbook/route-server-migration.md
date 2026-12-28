@@ -424,8 +424,8 @@ adapters=/usr/share/rustbgpd/ribsnap  # .deb or .rpm
 ```
 
 All converters exit 0 with the snapshot on stdout, or 2 (nothing emitted)
-when the input is malformed or not the expected form — a truncated or
-wrong-form capture can never read as "in sync".
+when they detect malformed input. Check the original capture against
+the incumbent's export count: a file cut off between routes can still parse.
 
 ### BIRD 2/3 (verified: 2.0.12 and 3.3.1)
 
@@ -434,6 +434,17 @@ birdc show route export <member-protocol> all > bird-<member>.txt
 "$adapters/bird2-export-to-ribsnap.py" \
     --peer <member-ip> --peer-asn <member-asn> bird-<member>.txt \
     > bird-<member>.ndjson
+```
+
+BIRD 2.19.3 can print empty `BGP.community:` and `BGP.large_community:`
+lines. If the adapter refuses one, verify the capture finished and those
+lists are empty, not wrapped or truncated. Keep the original and convert
+a copy with just those blank attributes removed:
+
+```bash
+sed -E '/^\tBGP\.(community|large_community):[[:space:]]*$/d' bird-member.txt > bird-clean.txt
+"$adapters/bird2-export-to-ribsnap.py" --peer 192.0.2.1 --peer-asn 64501 \
+    bird-clean.txt > bird-member.ndjson
 ```
 
 On BIRD 3, enable `export table on` on the member channel and capture the
@@ -455,10 +466,14 @@ Prerequisites and limitations:
   (same text format).
 - The view is pre-encoding: locally-originated routes carry no
   `BGP.as_path` / `BGP.next_hop` / `BGP.origin` — those fields are
-  omitted, never fabricated. A transparent route server neither prepends
-  nor rewrites toward `rs client` members, so member-learned routes
-  compare fully; if your capture includes RS-originated routes, add
-  `--ignore-attribute` for the missing fields.
+  omitted, never fabricated. If your capture includes RS-originated
+  routes, add `--ignore-attribute` for the missing fields.
+- BIRD can show `BGP.local_pref: 100` for a member route even when the
+  eBGP UPDATE omits LOCAL_PREF. The adapter preserves that value; the live
+  comparison reports an absent attribute as `null`. Inspect the differences
+  first. Only after confirming this is a display default on that eBGP
+  session, repeat with `--ignore-attribute local_pref`. This excludes **all**
+  local preference differences, not just `100` versus `null`.
 - `BGP.ext_community` is printed symbolically and is skipped (stderr
   note); compare with `--ignore-attribute extended_communities`.
 

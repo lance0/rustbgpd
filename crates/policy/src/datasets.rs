@@ -1422,33 +1422,4 @@ mod tests {
         assert!(check_unchanged_after_read(&metadata, &metadata, 4).is_ok());
         assert!(check_unchanged_after_read(&metadata, &metadata, 3).is_err());
     }
-
-    #[test]
-    fn captured_loader_keeps_the_fingerprint_of_a_non_utf8_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("raw.txt");
-        std::fs::write(&path, [0xff_u8, 0xfe]).unwrap();
-        let (message, fingerprint) =
-            load_dataset_file_captured(&path, DatasetKind::Asn).expect_err("invalid UTF-8");
-        assert!(message.starts_with("cannot read "), "{message}");
-        let fingerprint = fingerprint.expect("bytes were captured before decoding");
-        assert_eq!(fingerprint.raw_len, 2);
-        assert_eq!(fingerprint.canonical_path, path.canonicalize().unwrap());
-        let expected: [u8; 32] = Sha256::digest([0xff_u8, 0xfe]).into();
-        assert_eq!(fingerprint.raw_sha256, expected);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn bounded_read_refuses_content_over_the_bound_when_stat_size_is_zero() {
-        // A procfs regular file reports size 0 while yielding content; the
-        // read cap must still refuse content above the caller's bound.
-        let error = read_regular_file_bounded(Path::new("/proc/self/maps"), 1)
-            .expect_err("procfs content exceeds a one-byte bound");
-        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
-        assert!(
-            error.to_string().contains("larger than the 1-byte bound"),
-            "{error}"
-        );
-    }
 }

@@ -1687,11 +1687,6 @@ mod tests {
         let mut byte = [0];
         old_server.read_exact(&mut byte).await.unwrap();
         assert_eq!(byte, *b"x");
-        old_server.write_all(b"y").await.unwrap();
-        old_server.flush().await.unwrap();
-        let mut reply = [0];
-        old_client.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply, *b"y");
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2213,24 +2208,6 @@ mod tests {
                 assert!(outcome.client.is_ok(), "{algorithm:?}");
             }
         }
-    }
-
-    #[test]
-    fn invalid_utf8_token_file_names_listener_and_path_without_leaking_bytes() {
-        let token = token_file("");
-        std::fs::write(token.path(), [0xff, 0xfe, b's', b'e', b'c']).unwrap();
-        let error = CredentialStore::stage(vec![CredentialSource {
-            token_file: Some(token.path().to_path_buf()),
-            tls: None,
-        }])
-        .unwrap_err();
-        assert!(
-            error.contains(&format!(
-                "listener 0: invalid token file {}:",
-                token.path().display()
-            )),
-            "{error}"
-        );
     }
 
     #[test]

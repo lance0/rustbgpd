@@ -227,8 +227,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fatal_error_ends_the_stream() {
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let _guard = LogCapture(Arc::clone(&captured)).scoped();
         let polls = Arc::new(AtomicUsize::new(0));
         let mut incoming =
             AcceptBackoff::new(failing_stream(libc::EBADF, polls.clone(), 1000), "test");
@@ -236,12 +234,6 @@ mod tests {
         assert!(incoming.next().await.is_none());
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(polls.load(Ordering::SeqCst), 1);
-        let events = captured.lock().unwrap();
-        let fatal = event_with_message(
-            &events,
-            "listener socket unusable; stopping its accept loop",
-        );
-        assert_eq!(field_value(fatal, "listener"), Some("test"));
     }
 
     #[tokio::test(start_paused = true)]

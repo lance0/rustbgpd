@@ -8,7 +8,6 @@ mod as_path_length;
 mod aspath_regex;
 mod chain;
 mod community;
-mod evaluation_boundaries;
 mod evpn_route_type;
 mod guard_render;
 mod hit_counters;

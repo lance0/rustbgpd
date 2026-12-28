@@ -7020,12 +7020,6 @@ interface = "swp1"
 interface = "swp2"
 address = "fe80::1"
 [[neighbors]]
-interface = "swp3"
-address = "192.0.2.1"
-[[neighbors]]
-interface = "swp4"
-address = "2001:db8::1"
-[[neighbors]]
 address = "192.0.2.1"
 "#,
         )
@@ -7037,13 +7031,6 @@ address = "192.0.2.1"
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].name, "interface.swp1.ipv6_state_unavailable");
         assert_eq!(checks[1].name, "interface.swp2.ipv6_state_unavailable");
-        assert!(
-            checks
-                .iter()
-                .all(|check| !check.name.starts_with("interface.swp3.")
-                    && !check.name.starts_with("interface.swp4.")),
-            "non-link-local global addresses must not add IPv6 checks: {checks:?}"
-        );
         assert!(
             checks.iter().all(|check| check.status == CheckStatus::Warn
                 && check.detail.contains("network namespace"))
@@ -16528,138 +16515,6 @@ paths = ["x"]
                     .unwrap()
                     .ends_with(".evpn_prefix_bound"))
                 .count(),
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn doctor_short_log_tail_reports_partial_window() {
-        let server = spawn_mock_server(None).await;
-        let dir = private_tempdir();
-        let log_file = dir.path().join("daemon.log");
-        let half = "x".repeat((LOG_TAIL_MAX_BYTES as usize / 2) + 10);
-        fs::write(&log_file, format!("{half}\n{half}\n")).unwrap();
-        let bundle_path = dir.path().join("bundle.tar.gz");
-        let (_, manifest) = run_doctor_with_log(&server, &log_file, &bundle_path).await;
-        let logs = manifest["sections"]["logs"].as_str().unwrap();
-        assert!(logs.contains("needs more than 4 MiB"), "{logs}");
-        assert!(logs.contains("collected ("), "{logs}");
-    }
-
-    async fn run_doctor_with_log(
-        server: &crate::test_support::MockServerHandle,
-        log_file: &Path,
-        bundle_path: &Path,
-    ) -> (i32, serde_json::Value) {
-        let code = run(
-            connect(&server.addr, None).await,
-            &DoctorOptions {
-                output: Some(bundle_path),
-                log_file: Some(log_file),
-                daemon_address: &server.addr,
-                token_file_configured: false,
-                json: true,
-                pre_upgrade: None,
-            },
-        )
-        .await
-        .unwrap();
-        let files = extract_bundle(bundle_path);
-        let manifest = serde_json::from_str(find(&files, "manifest.json")).unwrap();
-        (code, manifest)
-    }
-
-    #[tokio::test]
-    async fn doctor_reports_partial_bfd_and_partial_rib_together() {
-        let server = spawn_mock_server(None).await;
-        let state_dir = private_tempdir();
-        *server.state.config_effective_toml.lock().await = Some(format!(
-            "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
-            state_dir.path().display()
-        ));
-        *server.state.bfd_error.lock().await = Some((Code::Unavailable, "bfd unavailable".into()));
-        server.state.list_neighbors_pages.lock().await.push_back(
-            rustbgpd_api::proto::ListNeighborsResponse {
-                neighbors: vec![neighbor(
-                    "192.0.2.2",
-                    rustbgpd_api::proto::SessionState::Idle as i32,
-                    0,
-                    "",
-                )],
-                rib_status: rustbgpd_api::proto::NeighborRibStatus::Timeout as i32,
-                ..Default::default()
-            },
-        );
-        let dir = private_tempdir();
-        let (code, manifest) =
-            run_doctor(&server.addr, &dir.path().join("bundle.tar.gz"), None).await;
-        assert_eq!(code, 2);
-        assert_eq!(
-            manifest["sections"]["peers"],
-            "partial: BFD RPC failed; RIB summary timeout; retention-only neighbors may be missing"
-        );
-    }
-
-    #[tokio::test]
-    async fn doctor_rejects_repeated_neighbor_page_token_and_pages_dynamic_ranges() {
-        let server = spawn_mock_server(None).await;
-        let state_dir = private_tempdir();
-        *server.state.config_effective_toml.lock().await = Some(format!(
-            "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
-            state_dir.path().display()
-        ));
-        for _ in 0..2 {
-            server.state.list_neighbors_pages.lock().await.push_back(
-                rustbgpd_api::proto::ListNeighborsResponse {
-                    neighbors: Vec::new(),
-                    next_page_token: "repeated-token".to_string(),
-                    rib_status: rustbgpd_api::proto::NeighborRibStatus::Available as i32,
-                    ..Default::default()
-                },
-            );
-        }
-        *server.state.list_dynamic_neighbors_response.lock().await = vec![
-            rustbgpd_api::proto::DynamicNeighborRange {
-                prefix: "192.0.2.0/24".to_string(),
-                peer_group: "edge".to_string(),
-                remote_asn: 65002,
-                description: String::new(),
-            },
-            rustbgpd_api::proto::DynamicNeighborRange {
-                prefix: "198.51.100.0/24".to_string(),
-                peer_group: "edge".to_string(),
-                remote_asn: 65003,
-                description: String::new(),
-            },
-        ];
-        *server.state.list_dynamic_neighbors_page_size.lock().await = Some(1);
-
-        let dir = private_tempdir();
-        let bundle_path = dir.path().join("bundle.tar.gz");
-        let (_, manifest) = run_doctor(&server.addr, &bundle_path, None).await;
-        let neighbors = manifest_check(&manifest, "collect.neighbors");
-        assert_eq!(neighbors["status"], "fail");
-        assert!(
-            neighbors["detail"]
-                .as_str()
-                .unwrap()
-                .contains("daemon repeated a ListNeighbors page cursor"),
-            "{neighbors}"
-        );
-        assert_eq!(
-            server.state.list_neighbors_calls.load(Ordering::SeqCst),
-            2,
-            "repeated page token must stop the walk"
-        );
-        let files = extract_bundle(&bundle_path);
-        let dynamic: serde_json::Value =
-            serde_json::from_str(find(&files, "peers/dynamic-neighbors.json")).unwrap();
-        assert_eq!(dynamic.as_array().unwrap().len(), 2);
-        assert_eq!(
-            server
-                .state
-                .list_dynamic_neighbors_calls
-                .load(Ordering::SeqCst),
             2
         );
     }

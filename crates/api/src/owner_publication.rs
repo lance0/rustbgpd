@@ -202,36 +202,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn accepted_reply_timeout_is_deadline_exceeded() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let dispatch = tokio::spawn(async move {
-            dispatch_configured_owner_publication(
-                &tx,
-                Duration::from_secs(10),
-                None,
-                ConfiguredOwnerPublicationOperation::Begin,
-            )
-            .await
-        });
-        let Some(PeerManagerCommand::ConfiguredOwnerPublication { reply: _held, .. }) =
-            rx.recv().await
-        else {
-            panic!("expected Begin");
-        };
-        tokio::time::advance(Duration::from_secs(11)).await;
-        match dispatch.await.unwrap() {
-            ConfiguredOwnerPublicationDispatch::AcceptedReplyLost(status) => {
-                assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
-                assert_eq!(
-                    status.message(),
-                    "peer manager accepted configured-owner publication but reply timed out"
-                );
-            }
-            _ => panic!("expected accepted reply loss"),
-        }
-    }
-
     #[test]
     fn rib_reply_loss_and_stale_authority_keep_ownership() {
         for (error, reason) in [

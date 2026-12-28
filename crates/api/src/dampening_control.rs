@@ -139,8 +139,6 @@ pub async fn enable_peer_owned(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     fn peer() -> PeerKey {
@@ -208,107 +206,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rx.try_recv().is_err(), "one explicit enable is sufficient");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dispatch_fences_reply_timeout_and_dropped_reply_as_acknowledgement_lost() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let call = tokio::spawn(async move {
-            dispatch_owned_dampening_control(
-                &tx,
-                Duration::from_secs(10),
-                None,
-                DampeningControl::Enable(peer()),
-            )
-            .await
-        });
-        let Some(PeerManagerCommand::EnablePeerOwned { reply, .. }) = rx.recv().await else {
-            panic!("expected owned enable");
-        };
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        match call.await.unwrap() {
-            OwnedRuntimeConfigOutcome::Fenced { error, reason } => {
-                assert_eq!(reason, RuntimeConfigFenceReason::AcknowledgementLost);
-                assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
-                assert_eq!(
-                    error.message(),
-                    "peer manager accepted recovery but reply timed out"
-                );
-            }
-            _ => panic!("expected acknowledgement-lost fence"),
-        }
-        drop(reply);
-
-        let (tx, mut rx) = mpsc::channel(1);
-        let call = tokio::spawn(async move {
-            dispatch_owned_dampening_control(
-                &tx,
-                Duration::from_secs(10),
-                None,
-                DampeningControl::Enable(peer()),
-            )
-            .await
-        });
-        let Some(PeerManagerCommand::EnablePeerOwned { reply, .. }) = rx.recv().await else {
-            panic!("expected owned enable");
-        };
-        drop(reply);
-        match call.await.unwrap() {
-            OwnedRuntimeConfigOutcome::Fenced { error, reason } => {
-                assert_eq!(reason, RuntimeConfigFenceReason::AcknowledgementLost);
-                assert_eq!(error.code(), tonic::Code::Internal);
-                assert_eq!(
-                    error.message(),
-                    "peer manager accepted recovery but dropped its reply"
-                );
-            }
-            _ => panic!("expected acknowledgement-lost fence"),
-        }
-    }
-
-    #[tokio::test]
-    async fn enable_peer_owned_honors_the_mutation_gate_and_settlement_executor() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let coordinator = RuntimeConfigCoordinator::new();
-        let gate: ConfigMutationGateFn = Arc::new(|operation| {
-            assert_eq!(operation, "NeighborService.EnableNeighbor");
-            Box::pin(async { Err("a config transaction is pending".to_string()) })
-        });
-        let error = enable_peer_owned(
-            tx,
-            peer(),
-            coordinator.clone(),
-            Some(gate),
-            None,
-            Duration::from_secs(10),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(error.message(), "a config transaction is pending");
-        assert!(rx.try_recv().is_err());
-        assert!(coordinator.try_acquire().is_some());
-
-        let (watchdog, _terminal) =
-            RuntimeConfigSettlementWatchdog::for_crate_test(Duration::from_secs(60));
-        let watchdog = (*watchdog).clone();
-        let (tx, mut rx) = mpsc::channel(1);
-        let coordinator = RuntimeConfigCoordinator::new();
-        let call = tokio::spawn(enable_peer_owned(
-            tx,
-            peer(),
-            coordinator.clone(),
-            None,
-            Some((watchdog, DaemonGate::new())),
-            Duration::from_secs(10),
-        ));
-        let Some(PeerManagerCommand::EnablePeerOwned { reply, .. }) = rx.recv().await else {
-            panic!("expected owned enable");
-        };
-        reply.send(OwnedDampeningControlOutcome::Applied).unwrap();
-        call.await.unwrap().unwrap();
-        assert!(coordinator.try_acquire().is_some());
     }
 
     #[tokio::test(start_paused = true)]

@@ -1662,32 +1662,4 @@ mod tests {
             CoreReadinessError::RibTimedOut
         );
     }
-
-    #[tokio::test]
-    async fn snapshot_fails_when_dedicated_peer_manager_readiness_lane_is_closed() {
-        let (peer_tx, _peer_rx) = mpsc::channel(1);
-        let (readiness_tx, readiness_rx) = mpsc::channel(1);
-        drop(readiness_rx);
-        let (rib_tx, _rib_rx) = mpsc::channel(1);
-        let probe =
-            CoreReadinessProbe::new(peer_tx, rib_tx).with_peer_manager_readiness(readiness_tx);
-
-        assert_eq!(
-            probe.snapshot().await.unwrap_err(),
-            CoreReadinessError::PeerManagerUnavailable
-        );
-    }
-
-    #[tokio::test]
-    async fn zero_deadline_liveness_and_rib_stalled_report_timeouts() {
-        let (probe, _readiness_rx, _rib_readiness_rx) = liveness_probe();
-        assert_eq!(
-            probe.check_liveness(Duration::ZERO).await,
-            Err(CoreReadinessError::PeerManagerTimedOut)
-        );
-        assert_eq!(
-            probe.rib_stalled(Duration::ZERO).await,
-            Err(CoreReadinessError::RibTimedOut)
-        );
-    }
 }

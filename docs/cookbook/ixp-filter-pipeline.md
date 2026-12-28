@@ -104,7 +104,17 @@ rs-config-render --context /var/lib/rs/context.yml \
     --out-dir /var/lib/rs/candidate --rtr-cache 127.0.0.1:3323
 ```
 
-This emits `config.toml` (one `[[neighbors]]` per client with
+**Check IPv6 next hops during the shadow trial.** The renderer requires
+ARouteServer's `strict` policy and sets `next_hop_ownership = "strict_peer"`.
+A directly connected member (for example, BIRD 2.19.3) can send its global
+IPv6 address **and** a link-local companion. The session stays Established,
+but rustbgpd rejects the pair before import policy, even if the incumbent
+accepts it. Look for `unverified_link_local_companion` in
+`rbgp rib received <member-ipv6> --rejected`. Stop cutover until the member
+advertises just its session address and you verify the routes. A site-local
+policy cannot override [next-hop ownership](../reference/configuration.md#next_hop-ownership-enforcement-next_hop_ownership-adr-0107).
+
+The renderer writes `config.toml` (one `[[neighbors]]` per client with
 per-family max-prefix ceilings and a per-client import chain),
 `policy/rs-hygiene.rpol` (the shared hygiene chain: bogons, IPv6 outside
 `2000::/3`, transit-free, path-length cap, RPKI origin validation; an AS_SET
@@ -189,14 +199,15 @@ tools/rs-config-render/tests/golden/rs-hygiene.rpol: 8 passed, 0 failed
 
 ## 3. Validate, swap, reload
 
-The deployment loop is the same fail-stale cron shape arouteserver
-deployments already use — every step must succeed or the previous
-configuration stays live:
+Run this refresh as root on the packaged daemon host with `STATE` set to
+a private working directory. The renderer writes mode `0600` files. Without
+`--chown`, a root-run copy leaves the service unable to read them.
+`rbgp reload` waits for the outcome; `systemctl reload` only sends SIGHUP.
 
 ```bash
 #!/bin/sh -e
 # cron: refresh member filters (arouteserver caches govern data staleness)
-arouteserver template-context --output "$STATE/context.yml"
+arouteserver template-context --output "${STATE:?}/context.yml"
 # The output directory must be absent or an empty mode-0700 directory: the
 # rendered config.toml can carry member MD5 keys, so files are mode 0600.
 rm -rf "${STATE:?}/candidate"
@@ -211,12 +222,12 @@ rustbgpd --check --strict "$STATE/candidate/config.toml"
 # policy, dataset or looking-glass artifact the new render no longer emits
 # (including the whole datasets/ tree when no client has one), and leaves
 # token files, TLS keys and other operator files in /etc/rustbgpd alone.
-rsync -a --delete \
+rsync -a --delete --chown=rustbgpd:rustbgpd \
     --include='/config.toml' --include='/render-receipt.json' \
     --include='/birdwatcher-reject-communities.json' \
     --include='/policy/***' --include='/datasets/***' --exclude='*' \
     "$STATE/candidate/" /etc/rustbgpd/
-systemctl reload rustbgpd        # SIGHUP: one runtime generation
+rbgp reload
 ```
 
 The filter names everything the renderer can emit: `config.toml`,
@@ -270,6 +281,9 @@ its own directory. `rbgp config diff` resolves those paths from the candidate
 file's directory before sending the TOML, and the daemon then reads the files
 itself, so run it on the route-server host where the daemon can read the
 candidate tree; a file the daemon cannot read fails the diff with exit `2`.
+For a root-only `STATE`, stage a private copy of the candidate for the
+service account under a directory it can traverse (not under `/root`).
+Point `rbgp config diff` at that copy. Do not make member keys public.
 Because the candidate sits in a different directory from the installed copy,
 the diff also reports the `.rpol` and dataset path lines as changed on every
 run; read the `Neighbors:` section and the route line.
@@ -296,7 +310,7 @@ For an IRR-only refresh where member prefix or origin lists change while the
 member roster and config text remain identical, the diff flags the uncompared
 datasets and omits `No changes.`; SIGHUP re-reads the updated dataset files
 on disk and applies the new filters as a generation. The exit code is still
-`0` for such a refresh, so a cron must not gate `systemctl reload` on the
+`0` for such a refresh, so a cron must not gate `rbgp reload` on the
 diff's exit code when datasets are declared; reload on every rendered refresh,
 as the block above does.
 

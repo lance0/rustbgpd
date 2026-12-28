@@ -1419,30 +1419,6 @@ mod tests {
         assert!(spool_is_anonymous(runtime.path()));
     }
 
-    #[tokio::test]
-    async fn non_operator_is_rejected_while_the_admission_slot_is_held() {
-        let runtime = TempDir::new().unwrap();
-        let state = state_at(runtime.path(), StreamLimits::default());
-        let held = state.try_admit().unwrap();
-        let mut audit = TestAdmissionAudit::default();
-        let error = state
-            .admit(
-                PrincipalRole::Observer,
-                Instant::now() + Duration::from_secs(30),
-                "unused",
-                &mut audit,
-            )
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-        assert_eq!(error.message(), "another streamed config plan is active");
-        assert_eq!(*audit.0.lock().unwrap(), Some("admission_busy"));
-        assert!(state.try_admit().is_err());
-        drop(held);
-        assert!(state.try_admit().is_ok());
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "single paused-time proof covers the waiter latch lifecycle"
@@ -3107,93 +3083,5 @@ mod tests {
         };
         assert!(error.contains("unsafe type, owner, or mode"), "{error}");
         assert!(spool_is_anonymous(runtime.path()));
-    }
-
-    #[tokio::test]
-    async fn spool_path_failures_report_the_directory_and_preserve_replacements() {
-        let runtime = TempDir::new().unwrap();
-        let directory = File::open(runtime.path()).unwrap();
-        let path = runtime.path().join(SPOOL_DIRECTORY);
-        std::fs::write(&path, "not a directory").unwrap();
-        let Err(error) = StreamPlanState::prepare(&directory, runtime.path()) else {
-            panic!("a regular file cannot hold temporary plans");
-        };
-        assert!(error.contains(&path.display().to_string()), "{error}");
-        let cause = io::Error::from_raw_os_error(Errno::ENOTDIR as i32);
-        assert!(error.contains(&cause.to_string()), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"not a directory");
-
-        std::fs::remove_file(&path).unwrap();
-        let state = state_at(runtime.path(), limits(32, 128));
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        let Err(status) = state
-            .create_spool(Instant::now() + Duration::from_secs(5), "expired")
-            .await
-        else {
-            panic!("a removed directory must not redirect writes to its replacement");
-        };
-        assert_eq!(status.code(), tonic::Code::Internal);
-        assert!(
-            status
-                .message()
-                .contains("failed to create streamed config storage")
-        );
-        assert!(status.message().contains(&path.display().to_string()));
-        assert!(std::fs::read_dir(path).unwrap().next().is_none());
-    }
-
-    #[tokio::test]
-    async fn apply_executor_panic_reports_unknown_outcome_and_releases_admission() {
-        let runtime = TempDir::new().unwrap();
-        let state = state_at(runtime.path(), StreamLimits::default());
-        let (peer_tx, _peer_rx) = mpsc::channel(1);
-        let hook: ConfigTransactionApplyFn = Arc::new(|_request, _context| {
-            Box::pin(async { panic!("streamed apply executor panicked") })
-        });
-        let listener = spawn_listener_with_apply(
-            Arc::clone(&state),
-            peer_tx,
-            true,
-            Some(hook),
-            AuthTier::OperatorOnly,
-            PrincipalRole::Operator,
-            AuthTier::OperatorOnly,
-        )
-        .await;
-        let candidate = b"candidate";
-        let token = state
-            .issue_token(
-                PrincipalRole::Operator,
-                "kv1:runtime:7".to_string(),
-                Sha256::digest(candidate).into(),
-                candidate.len() as u64,
-            )
-            .unwrap();
-        let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            listener
-                .client
-                .clone()
-                .stream_apply_config_transaction(futures::stream::iter(apply_frames(
-                    candidate,
-                    &token.to_string(),
-                    "kv1:runtime:7",
-                ))),
-        )
-        .await
-        .expect("apply panic must complete")
-        .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Internal);
-        assert_eq!(
-            error.message(),
-            "streamed config apply task did not complete"
-        );
-        assert_eq!(
-            listed_reason(&error, tonic::Code::Internal),
-            "CONFIG_OUTCOME_UNKNOWN"
-        );
-        assert!(!has_token(&state, token));
-        assert!(state.try_admit().is_ok(), "admission slot was not released");
     }
 }

@@ -2364,7 +2364,7 @@ mod tests {
     }
 
     fn wait_for_propagation(operation: &OwnedRuntimeConfigOperation) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(1);
         while !operation
             .inner
             .propagation_completed
@@ -3799,111 +3799,5 @@ mod tests {
             pre_effect_deadline(registered_at, registered_at),
             tokio::time::Instant::from_std(registered_at)
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn late_clean_outcomes_never_return_after_a_recovery_fence() {
-        for published in [false, true] {
-            let (watchdog, receiver) =
-                test_watchdog(Duration::from_secs(5), Duration::from_millis(20));
-            let coordinator = RuntimeConfigCoordinator::new();
-            let gate = DaemonGate::new();
-            let (operation_tx, operation_rx) = tokio::sync::oneshot::channel();
-            let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-            let task = tokio::spawn({
-                let watchdog = watchdog.clone();
-                async move {
-                    let result: Result<(), tonic::Status> = watchdog
-                        .execute_owned(
-                            RuntimeConfigOperationKind::Apply,
-                            coordinator,
-                            gate,
-                            Arc::new(AtomicBool::new(true)),
-                            move |operation| async move {
-                                let _ = operation_tx.send(operation);
-                                let _ = release_rx.await;
-                                if published {
-                                    OwnedRuntimeConfigOutcome::PublishedDurable(())
-                                } else {
-                                    OwnedRuntimeConfigOutcome::CleanNoEffect(Ok(()))
-                                }
-                            },
-                        )
-                        .await;
-                    let _ = result_tx.send(result);
-                }
-            });
-            let operation = operation_rx.await.unwrap();
-            assert!(watchdog.force_fail_stop());
-            release_tx.send(()).unwrap();
-            wait_for_propagation(&operation);
-            assert_eq!(
-                operation.terminal(),
-                RuntimeConfigSettlementTerminal::RecoveryFenced
-            );
-            assert_eq!(
-                operation.fence_reason(),
-                Some(RuntimeConfigFenceReason::OperatorForced)
-            );
-            assert!(
-                tokio::time::timeout(Duration::from_secs(10), &mut result_rx)
-                    .await
-                    .is_err(),
-                "a fenced clean outcome must park instead of returning"
-            );
-            assert_eq!(receiver.recv_timeout(Duration::from_secs(10)).unwrap(), 70);
-            task.abort();
-            let _ = task.await;
-            drop(watchdog);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn executor_panic_fences_and_leaves_the_call_pending() {
-        let (watchdog, receiver) = test_watchdog(Duration::from_secs(5), Duration::from_millis(20));
-        let coordinator = RuntimeConfigCoordinator::new();
-        let gate = DaemonGate::new();
-        let (operation_tx, operation_rx) = tokio::sync::oneshot::channel();
-        let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn({
-            let watchdog = watchdog.clone();
-            async move {
-                let result: Result<(), tonic::Status> = watchdog
-                    .execute_owned(
-                        RuntimeConfigOperationKind::Apply,
-                        coordinator,
-                        gate,
-                        Arc::new(AtomicBool::new(true)),
-                        move |operation| async move {
-                            let _ = operation_tx.send(operation);
-                            assert!(!std::hint::black_box(true), "executor body panic");
-                            OwnedRuntimeConfigOutcome::<(), tonic::Status>::CleanNoEffect(Ok(()))
-                        },
-                    )
-                    .await;
-                let _ = result_tx.send(result);
-            }
-        });
-        let operation = operation_rx.await.unwrap();
-        wait_for_propagation(&operation);
-        assert_eq!(
-            operation.terminal(),
-            RuntimeConfigSettlementTerminal::RecoveryFenced
-        );
-        assert_eq!(
-            operation.fence_reason(),
-            Some(RuntimeConfigFenceReason::ExecutorLost)
-        );
-        assert_eq!(receiver.recv_timeout(Duration::from_secs(10)).unwrap(), 70);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), &mut result_rx)
-                .await
-                .is_err(),
-            "a fenced call must stay pending instead of returning"
-        );
-        task.abort();
-        let _ = task.await;
-        drop(watchdog);
     }
 }

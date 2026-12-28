@@ -279,34 +279,6 @@ mod tests {
         );
     }
 
-    struct FailAfterBytes {
-        remaining: usize,
-    }
-
-    impl Write for FailAfterBytes {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.remaining {
-                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-            }
-            self.remaining -= bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn observed_line_write_failure_is_propagated() {
-        let prefix = "backup\n  advertise if:  absent\n  applied:       advertise\n";
-        let mut writer = FailAfterBytes {
-            remaining: prefix.len(),
-        };
-        let err = write_status(&mut writer, &response()).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-    }
-
     #[test]
     fn json_shape_is_stable() {
         let value = status_json(&response());

@@ -8856,7 +8856,7 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let _guard = LogCapture(Arc::clone(&captured)).scoped();
         let task = tokio::spawn(client.run());
-        timeout(Duration::from_secs(10), second_rx)
+        timeout(Duration::from_secs(1), second_rx)
             .await
             .expect("the client did not retry after the refused connection")
             .unwrap();
@@ -8907,7 +8907,7 @@ mod tests {
             )
             .await;
         });
-        timeout(Duration::from_secs(10), client.connect_and_run())
+        timeout(Duration::from_secs(5), client.connect_and_run())
             .await
             .expect("v1 fallback dial failure stalled")
             .unwrap();
@@ -8963,7 +8963,7 @@ mod tests {
             full_table_due: false,
         });
         let err = timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(2),
             fetch_direct(
                 &mut client,
                 &[RtrPdu::CacheResponse { session_id: 9 }],
@@ -8987,7 +8987,7 @@ mod tests {
         let (vrp_tx, mut vrp_rx) = updates(8);
         let mut client = zero_retry_client(addr, vrp_tx);
         let err = timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(2),
             fetch_direct(
                 &mut client,
                 &[

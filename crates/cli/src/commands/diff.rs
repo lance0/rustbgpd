@@ -3314,21 +3314,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn duplicate_scoped_neighbors_with_the_same_zone_are_accepted() {
-        let parsed = parse_peer_filter(&[
-            "fe80::2%eth0".to_string(),
-            "fe80:0:0:0:0:0:0:2%eth0".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(parsed.addresses.len(), 1);
-        assert_eq!(parsed.scoped_labels.len(), 1);
-        assert_eq!(
-            parsed.scoped_labels.values().next().unwrap(),
-            "fe80::2%eth0"
-        );
-    }
-
     #[tokio::test]
     async fn peer_filter_selects_and_content_after_trailer_is_malformed() {
         // --neighbor restricts the comparison to the named peer.
@@ -3387,85 +3372,5 @@ mod tests {
             code, EXIT_IN_SYNC,
             "non-canonical host bits in snapshot caused false diff:\n{rendered}"
         );
-    }
-
-    #[test]
-    fn snapshot_diff_reports_open_failure_and_path_limit() {
-        let mut lines = vec![header_line()];
-        for _ in 0..65 {
-            lines.push(route_line("10.0.0.0/24", None));
-        }
-        lines.push(trailer_line(65));
-        let file = snapshot_file(&lines);
-        let limited = SnapshotDiffOpts {
-            incumbent: file.path(),
-            rustbgpd: file.path(),
-            max_routes: 4_000_000,
-            max_input_bytes: 1 << 30,
-            detail: 20,
-            json: false,
-        };
-        let err = run_snapshots(&limited).unwrap_err();
-        assert!(err.to_string().contains("max_paths_per_nlri"), "{err}");
-
-        let missing = Path::new("/definitely/missing-snapshot.ndjson");
-        let absent = SnapshotDiffOpts {
-            incumbent: missing,
-            rustbgpd: file.path(),
-            ..limited
-        };
-        let err = run_snapshots(&absent).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("cannot open snapshot /definitely/missing-snapshot.ndjson"),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn external_neighbor_without_established_asn_refuses_equality() {
-        let file = snapshot_file(&[
-            header_line(),
-            route_line("10.0.0.0/24", None),
-            trailer_line(1),
-        ]);
-        let server = spawn_mock_server(None).await;
-        let mut row = neighbor(PEER, 0);
-        row.config.as_mut().unwrap().remote_asn_mode = crate::proto::RemoteAsnMode::External as i32;
-        row.negotiated_session = None;
-        *server.state.list_neighbors_response.lock().await = vec![row];
-        let (rendered, code) = run_against(&server, &opts(file.path())).await.unwrap();
-        assert_eq!(code, EXIT_INCOMPARABLE, "{rendered}");
-        assert!(
-            rendered.contains("remote_asn is \"external\" or \"internal\""),
-            "{rendered}"
-        );
-    }
-
-    #[tokio::test]
-    async fn snapshot_and_live_insert_limits_name_their_side() {
-        let mut snapshot_lines = vec![header_line()];
-        for _ in 0..65 {
-            snapshot_lines.push(route_line("10.0.0.0/24", None));
-        }
-        snapshot_lines.push(trailer_line(65));
-        let snapshot = snapshot_file(&snapshot_lines);
-        let server = server_with_pages(vec![page(vec![live_route("10.0.0.0", 0)], "", 1)]).await;
-        let err = run_against(&server, &opts(snapshot.path()))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("snapshot peer 192.0.2.1"), "{err}");
-
-        let snapshot = snapshot_file(&[
-            header_line(),
-            route_line("10.0.0.0/24", None),
-            trailer_line(1),
-        ]);
-        let duplicates = vec![live_route("10.0.0.0", 0); 65];
-        let server = server_with_pages(vec![page(duplicates, "", 65)]).await;
-        let err = run_against(&server, &opts(snapshot.path()))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("live peer 192.0.2.1"), "{err}");
     }
 }

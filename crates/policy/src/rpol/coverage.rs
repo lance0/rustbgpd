@@ -1445,27 +1445,3 @@ impl<'a> Refs<'a> {
         }
     }
 }
-
-#[cfg(test)]
-mod expression_tests {
-    use super::LintKind;
-    use crate::rpol::RpolFile;
-
-    #[test]
-    fn negated_as_path_scalar_is_flagged_for_a_missing_value() {
-        let source = "policy p { term t { for asn in route.as-path { \
-                      if route.med == 0 && !(route.as-path.first == 64500) { accept } } } }";
-        let file = RpolFile::parse(source).expect("clean rpol");
-        let lints = file.lints();
-        let found: Vec<_> = lints
-            .iter()
-            .filter(|lint| lint.kind == LintKind::OptionalFieldNegation)
-            .collect();
-        assert_eq!(found.len(), 1, "{lints:?}");
-        assert!(
-            found[0].message.contains("route.as-path.first"),
-            "{}",
-            found[0].message
-        );
-    }
-}

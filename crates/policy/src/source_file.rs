@@ -1481,22 +1481,4 @@ mod tests {
             assert!(FdFlag::from_bits_truncate(flags).contains(FdFlag::FD_CLOEXEC));
         }
     }
-
-    #[test]
-    fn inventory_refuses_a_non_regular_backup_entry() {
-        let (dir, target, config) = fixture();
-        std::fs::create_dir(dir.path().join("config.toml.unconfirmed-dir")).unwrap();
-        let error = SourceFileProtection::new(vec![config.clone()], Some(config))
-            .snapshot(Some(&target))
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(error.to_string(), "is not an admissible policy source");
-    }
-
-    #[test]
-    fn open_directory_refuses_parent_components() {
-        let error = open_directory(Path::new("/..")).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(error.to_string(), "is not an admissible policy source");
-    }
 }

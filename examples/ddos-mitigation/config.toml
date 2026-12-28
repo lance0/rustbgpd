@@ -45,8 +45,8 @@ log_format = "json"
 
 # Remote mitigation-platform access over TCP. Under tier a TCP listener needs a
 # bearer token + matching principal (or native mTLS); create the token file
-# first, then uncomment. For remote access prefer an mTLS proxy
-# (see examples/envoy-mtls/).
+# first, then uncomment. For native mTLS instead, see
+# examples/python-client/README.md.
 # Only give this principal to a trusted controller: injection requires
 # operator access, which also grants other administrative RPCs.
 # use-case-remote-tcp:begin
@@ -111,13 +111,11 @@ action = "deny"
 
 # --- Export policy: permit-all, on purpose ---
 # This daemon exists to push FlowSpec rules and RTBH routes to the edge
-# routers below, so the export direction is deliberately unfiltered: what
-# the mitigation platform injects is what the edge enforces. The scoping
-# that keeps it inside the mitigation domain is on the routes themselves —
-# `honor_blackhole` above adds NO_ADVERTISE to accepted BLACKHOLE routes,
-# and the import chain rejects broad BLACKHOLE prefixes before they ever
-# reach this direction. Stated rather than omitted so the unfiltered
-# egress of a blackhole injector reads as a decision, not an oversight.
+# routers below. Neither the import guard nor honor_blackhole limits
+# locally injected routes. Before automating, restrict exports to approved
+# customer destinations and prefix lengths with a default-deny policy.
+# Validate the combined scope and actions in the controller: several narrow
+# rules can cover a whole customer. Verify enforcement on each edge.
 [policy.definitions.distribute-mitigation]
 default_action = "permit"
 
