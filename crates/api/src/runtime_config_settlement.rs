@@ -988,26 +988,10 @@ struct OperationInner {
     propagation_claimed: AtomicBool,
     #[cfg(test)]
     propagation_completed: AtomicBool,
-    #[cfg(test)]
-    propagation_lock: Mutex<()>,
-    #[cfg(test)]
-    propagation_signal: std::sync::Condvar,
     coordinator: RuntimeConfigCoordinator,
     daemon_gate: DaemonGate,
     resources: Mutex<Option<OwnedResources>>,
     registry: Arc<Registry>,
-}
-
-impl OperationInner {
-    #[cfg(test)]
-    fn complete_propagation(&self) {
-        let _guard = self
-            .propagation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.propagation_completed.store(true, Ordering::Release);
-        self.propagation_signal.notify_all();
-    }
 }
 
 impl std::fmt::Debug for OperationInner {
@@ -1420,10 +1404,6 @@ impl RuntimeConfigSettlementWatchdog {
             propagation_claimed: AtomicBool::new(false),
             #[cfg(test)]
             propagation_completed: AtomicBool::new(false),
-            #[cfg(test)]
-            propagation_lock: Mutex::new(()),
-            #[cfg(test)]
-            propagation_signal: std::sync::Condvar::new(),
             coordinator,
             daemon_gate,
             resources: Mutex::new(Some(OwnedResources {
@@ -2030,7 +2010,9 @@ fn propagate_fence(operation: &OperationInner) {
         "runtime config settlement fail-stop armed"
     );
     #[cfg(test)]
-    operation.complete_propagation();
+    operation
+        .propagation_completed
+        .store(true, Ordering::Release);
 }
 
 fn start_threads(registry: &Arc<Registry>) -> Vec<thread::JoinHandle<()>> {
@@ -2382,24 +2364,17 @@ mod tests {
     }
 
     fn wait_for_propagation(operation: &OwnedRuntimeConfigOperation) {
-        let inner = &operation.inner;
-        let mut guard = inner
-            .propagation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !inner.propagation_completed.load(Ordering::Acquire) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "fence propagation did not complete");
-            let (next, timeout) = inner
-                .propagation_signal
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next;
+        while !operation
+            .inner
+            .propagation_completed
+            .load(Ordering::Acquire)
+        {
             assert!(
-                !timeout.timed_out() || inner.propagation_completed.load(Ordering::Acquire),
+                Instant::now() < deadline,
                 "fence propagation did not complete"
             );
+            thread::yield_now();
         }
     }
 
