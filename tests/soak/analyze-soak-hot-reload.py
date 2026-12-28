@@ -18,6 +18,7 @@ import json
 import re
 import sys
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,7 @@ WAIT_P99_LIMIT_SEC = 0.25
 FALLBACK_SHARE_LIMIT = 0.10
 LOSS_MARGIN_SEC = 5.0
 GAP_LIMIT_SEC = 120.0  # a probe that stopped, not a host that was busy
+RETAINED = "peer entered graceful restart"
 REFUSED_RELOAD = "SIGHUP reload rejected without runtime effect"
 MIN_SLOPE_SECONDS = 3600.0
 OPERATIONS = {"sighup", "apply", "confirm", "abort", "timeout", "rollback", "dataset", "refused"}
@@ -96,6 +98,17 @@ def session_losses(events: list[dict], probe: list[dict], ops: list[dict]) -> di
         )
     ]
     return gate(len(unexplained), not unexplained, limit=0, announced=len(losses) - len(unexplained), examples=unexplained[:10])
+
+
+def retained_restarts(log: Path) -> list[tuple[str, float]]:
+    """(peer, time) of each lost session whose routes the daemon kept as stale."""
+    out = []
+    with log.open(encoding="utf-8") as lines:
+        for line in lines:
+            if RETAINED in line:
+                record = json.loads(line)
+                out.append((record["fields"]["peer"], datetime.fromisoformat(record["timestamp"]).timestamp()))
+    return out
 
 
 class PlannedErrors:
@@ -201,6 +214,12 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     returned = Counter(c["kind"] for c in back)
     missing = absent(rounds, back, KINDS | {"source"}, lambda c: [c["kind"]])
     gates["clients_return"] = gate(dict(returned), rounds and not missing, missing=missing[:10], limit="each kind in every completed round")
+    retained = retained_restarts(run / "rustbgpd.log")
+    # The sources that the daemon ever kept the routes of. A source without graceful restart is not among them.
+    losses = [c for c in back if c["kind"] == "source" and {*c["peers"]} & {peer for peer, _ in retained}]
+    kept = [c for c in losses if any(peer in c["peers"] and c["start"] <= t <= c["t"] for peer, t in retained)]
+    gates["restarts_retained"] = gate({"losses": len(losses), "retained": len(kept)}, kept and 2 * len(kept) >= len(losses),
+                                      limit="one, and half of the losses of a source with graceful restart")
     held = [c for c in clients if c["what"] == "slow" and max(c["unread"], default=0) >= 4096]
     slow = Counter(c["kind"] for c in held)
     missing = absent(rounds, held, KINDS, lambda c: [c["kind"]], 2)

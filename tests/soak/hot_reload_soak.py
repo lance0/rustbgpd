@@ -53,7 +53,9 @@ SOURCES = {
     "127.0.0.17": (EVPN, 0, 15000),
 }
 ROWS = {UNICAST: 30000, VPN: 15000, FLOWSPEC: 1000, EVPN: 15000}
-RESTARTS = {"127.0.0.12"}  # negotiates graceful restart, so its loss takes the stale-route path
+# Negotiates graceful restart, so its loss takes the stale-route path. After a change of the import policy the daemon
+# keeps no routes until they came again. Only Enhanced Route Refresh marks that end; without it, that takes five minutes.
+RESTARTS = {"127.0.0.12"}
 CLIENTS = {
     "127.0.0.21": "shared", "127.0.0.22": "shared", "127.0.0.23": "shared",
     "127.0.0.31": "own", "127.0.0.32": "own",
@@ -216,6 +218,8 @@ class SoakPeer(ch.Peer):
         if self.narrow:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
         caps = super().capabilities()
+        if self.traits["gr"]:
+            caps += bytes([70, 0])
         return caps + bytes([69, 4, 0, 1, 1, 1]) if self.add_path else caps
 
     def open_view(self):
@@ -266,7 +270,14 @@ class SoakPeer(ch.Peer):
 
     def refresh(self, family):
         with self.table:
-            self.announce({k: a for k, a in self.routes.items() if k[0] == family}, [family])
+            routes = {k: a for k, a in self.routes.items() if k[0] == family}
+            if not self.traits["gr"]:
+                self.announce(routes, [family])
+                return
+            begin, end = (ch.msg(5, struct.pack("!HBB", family[0], subtype, family[1])) for subtype in (1, 2))
+            self.send(begin)
+            self.announce(routes, ())
+            self.send(end)
 
     def change(self, key, attrs):
         """Announce a new version of one route, or withdraw it."""
@@ -623,7 +634,9 @@ class Soak(ch.History):
             for kind, what in plan:
                 self.nap(r, 0.3)
                 if kind == "source":
-                    peers = [self.by[r.choice([*SOURCES])]]
+                    # In turn, the one with graceful restart first, so that a short run has it too.
+                    order = sorted(SOURCES, key=lambda a: a not in RESTARTS)
+                    peers = [self.by[order[self.returns[kind] % len(order)]]]
                 else:
                     peers = [p for p in self.peers if p.kind == kind and p.address in self.model["neighbors"]]
                     if what == "slow":

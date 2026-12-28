@@ -26,9 +26,9 @@ bgp_log_lines_dropped_total 0
 """
 
 
-def log_line(level, message, t):
+def log_line(level, message, t, **fields):
     stamp = f"{soak.time.strftime('%Y-%m-%dT%H:%M:%S', soak.time.gmtime(t))}Z"
-    return json.dumps({"timestamp": stamp, "level": level, "target": "rustbgpd", "fields": {"message": message}}) + "\n"
+    return json.dumps({"timestamp": stamp, "level": level, "target": "rustbgpd", "fields": {"message": message, **fields}}) + "\n"
 
 
 class Run:
@@ -65,8 +65,9 @@ class Run:
                 event["door"] = "sighup"
                 self.log += log_line("ERROR", "SIGHUP reload rejected without runtime effect", int(t) + 1)
             self.events.append(event)
+        self.log += log_line("INFO", "peer entered graceful restart", start, peer="127.0.0.12")
         for kind in [*KINDS, "source"]:
-            self.events.append({"t": start, "event": "client", "kind": kind, "what": "return", "start": start, "tables": [{"u": [1, 2], "v": [1, 2], "e": [1, 2]}]})
+            self.events.append({"t": start, "event": "client", "kind": kind, "what": "return", "start": start, "peers": ["127.0.0.12"], "tables": [{"u": [1, 2], "v": [1, 2], "e": [1, 2]}]})
             self.events.append({"t": start, "event": "client", "kind": kind, "what": "slow", "start": start, "unread": [9000]})
         clients = {a: [k, 100, 100] for a, k in soak.CLIENTS.items()}
         self.events.append({"t": start, "event": "quiet", "round": number, "seconds": 8, "equal": True, "clients": clients, "fewest_prefixes": 12500})
@@ -213,7 +214,7 @@ class HotReloadAnalyzer(unittest.TestCase):
         self.fails(run, "clients_slow")
         run = Run()
         run.events = [e for e in run.events if not (e["event"] == "client" and e["kind"] == "source")]
-        self.fails(run, "clients_return")
+        self.fails(run, "clients_return", "restarts_retained")
         run = Run()
         for e in run.events:
             if e.get("kind") == "own":
@@ -225,6 +226,16 @@ class HotReloadAnalyzer(unittest.TestCase):
         run = Run()
         run.metrics = run.metrics.replace('initial_replay"} 2', 'initial_replay"} 200')
         self.fails(run, "paged_fallbacks")
+
+    def test_restarts_without_retained_routes(self):
+        """The source with graceful restart leaves as every other source does."""
+        for lost, passes in ((ROUNDS, False), (ROUNDS // 2 + 1, False), (ROUNDS // 2, True)):
+            run = Run()
+            run.log = run.log.replace("peer entered graceful restart", "something else", lost)
+            if passes:
+                self.assertEqual(run.verdict()[0], 0)
+            else:
+                self.fails(run, "restarts_retained")
 
     def test_memory_growth(self):
         run = Run()
