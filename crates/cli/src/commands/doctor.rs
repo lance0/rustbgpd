@@ -7,6 +7,11 @@
 //! opt-in via `--log-file`; the daemon logs to stdout/journald and the
 //! manifest records that instead of shelling out to journalctl.
 
+mod events;
+mod flowspec;
+mod history;
+mod inputs;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
@@ -132,8 +137,7 @@ pub(crate) struct DoctorOptions<'a> {
     pub token_file_configured: bool,
     pub json: bool,
     /// `--pre-upgrade CONFIG`: add the read-only pre-upgrade checks against
-    /// the config file the upgraded daemon will boot. `None` keeps doctor's
-    /// ordinary check and RPC set unchanged.
+    /// the config file the upgraded daemon will boot.
     pub pre_upgrade: Option<&'a Path>,
 }
 
@@ -1082,7 +1086,9 @@ fn peer_checks(
             detail: if matches!(reported, Some(ReportedAdminState::SessionCrashLatched)) {
                 format!("peer {address} {latch} {since}{state_suffix}{cause}")
             } else {
-                format!("{state_prefix} ({latch}) {since}{cause}")
+                format!(
+                    "{state_prefix} ({latch}) {since}{cause}; after removing excess prefixes, run `rbgp neighbor {address} enable`"
+                )
             },
         })
     } else {
@@ -1160,22 +1166,24 @@ fn peer_checks(
         let cause = if last_error.is_empty() {
             String::new()
         } else {
-            format!("; last error: {last_error}")
+            format!("; last recorded error (may predate this outage): {last_error}")
         };
         checks.push(Check {
             name: format!("peer.{address}.session"),
             status,
-            detail: format!("peer {address} in {state} {since}{cause}"),
+            detail: format!(
+                "peer {address} in {state} {since}{cause}; inspect `rbgp neighbor {address}`"
+            ),
         });
     }
     if slow_peer {
         let detail = if update_group == "slow_peer" {
             format!(
-                "peer {address} is flagged slow and already isolated from shared update groups: outbound queue persistently backlogged; inspect bgp_peer_outbound_queue_depth{{peer=\"{metric_label}\"}} and troubleshoot the member's receive path"
+                "peer {address} is flagged slow and already isolated from shared update groups: outbound queue persistently backlogged; inspect bgp_peer_outbound_queue_depth{{peer=\"{metric_label}\"}} with `rbgp metrics` and troubleshoot the member's receive path"
             )
         } else {
             format!(
-                "peer {address} is flagged slow: outbound queue persistently backlogged; inspect bgp_peer_outbound_queue_depth{{peer=\"{metric_label}\"}} and enable slow_peer_isolation for chronic single-peer lag"
+                "peer {address} is flagged slow: outbound queue persistently backlogged; inspect bgp_peer_outbound_queue_depth{{peer=\"{metric_label}\"}} with `rbgp metrics` and enable slow_peer_isolation for chronic single-peer lag"
             )
         };
         checks.push(Check {
@@ -1222,7 +1230,7 @@ fn peer_checks(
             name: format!("peer.{address}.flaps"),
             status,
             detail: format!(
-                "peer {address} flapped {flap_count} times during this daemon lifetime{evidence}"
+                "peer {address} flapped {flap_count} times during this daemon lifetime{evidence}; inspect `rbgp events sessions --neighbor {address}`"
             ),
         });
     }
@@ -1491,10 +1499,8 @@ fn update_group_recovery_check(metrics: Option<&str>) -> Option<Check> {
     })
 }
 
-/// Idle dynamic neighbors that keep their slot while graceful restart
-/// retention lasts, with range, reason and deadlines. Informational; yellow
-/// while the slot limit is full and new dynamic peers have been refused at
-/// it. `None` when no neighbor is retained.
+/// Report retained neighbors and a full limit with past refusals. A limit
+/// can fill with live peers alone, without any graceful restart retention.
 fn retained_dynamic_neighbors_check(metrics: Option<&str>, observed_at: u64) -> Option<Check> {
     const SERIES: &str = "bgp_dynamic_neighbor_retained_until_timestamp_seconds{";
     const LISTED: usize = 20;
@@ -1534,8 +1540,20 @@ fn retained_dynamic_neighbors_check(metrics: Option<&str>, observed_at: u64) -> 
             entry.2 = Some(until);
         }
     }
+    let gauge = |prefix: &str| {
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix)?.trim().parse::<u64>().ok())
+    };
+    let refused =
+        gauge("bgp_inbound_connections_dropped_total{reason=\"dynamic_limit\"} ").unwrap_or(0);
+    let full_and_refused = refused > 0 && gauge("bgp_dynamic_neighbor_slots_headroom ") == Some(0);
     if retained.is_empty() {
-        return None;
+        return full_and_refused.then(|| Check {
+            name: "dynamic_neighbors.limit".into(),
+            status: CheckStatus::Warn,
+            detail: format!("dynamic neighbor slots full; connections refused at dynamic_neighbor_limit since startup: {refused}; review ranges with `rbgp dynamic-neighbor list`"),
+        });
     }
     let until = |what: &str, at: u64| {
         if at <= observed_at {
@@ -1577,22 +1595,12 @@ fn retained_dynamic_neighbors_check(metrics: Option<&str>, observed_at: u64) -> 
         if count == 1 { "s" } else { "" },
         listed.join("; ")
     );
-    let gauge = |prefix: &str| {
-        metrics
-            .lines()
-            .find_map(|line| line.strip_prefix(prefix)?.trim().parse::<u64>().ok())
-    };
-    let refused =
-        gauge("bgp_inbound_connections_dropped_total{reason=\"dynamic_limit\"} ").unwrap_or(0);
     // A neighbor kept only for our_routes gives its slot to a new address,
     // so the limit refuses one only when every retained neighbor's routes
     // are retained, as the peer manager last found them, lapsed deadline
     // or not.
     let none_evictable = retained.values().all(|(_, its, _)| its.is_some());
-    let status = if gauge("bgp_dynamic_neighbor_slots_headroom ") == Some(0)
-        && refused > 0
-        && none_evictable
-    {
+    let status = if full_and_refused && none_evictable {
         detail.push_str(&format!(
             ". The limit is full, none of these gives way to a new address while we retain its routes, and {refused} inbound dynamic connection{} refused at it since daemon start. Raise global.dynamic_neighbor_limit, wait for the deadlines, or remove the range",
             if refused == 1 { " was" } else { "s were" }
@@ -1608,8 +1616,8 @@ fn retained_dynamic_neighbors_check(metrics: Option<&str>, observed_at: u64) -> 
     })
 }
 
-/// A blocking outbound family is intentionally withholding routes. Rows that
-/// are merely limited (or unlimited) are capacity inventory, not failures.
+/// A blocking episode can outlive the withheld routes during reconciliation.
+/// Merely limited (or unlimited) rows are capacity inventory, not failures.
 fn outbound_prefix_limit_checks(
     identity: &str,
     rows: &[crate::proto::OutboundPrefixLimitState],
@@ -1637,7 +1645,7 @@ fn outbound_prefix_limit_checks(
                 ),
                 status: CheckStatus::Fail,
                 detail: format!(
-                    "peer {identity} family {} is intentionally withholding routes: usage {}, limit {limit}, reason {reason}",
+                    "peer {identity} family {} has an open outbound prefix-limit blocking episode: usage {}, limit {limit}, reason {reason}; inspect `rbgp neighbor {identity}`",
                     row.family, usage
                 ),
             }
@@ -1698,20 +1706,88 @@ fn llgr_retention_checks(
         .collect()
 }
 
+fn is_ibgp(config: &crate::proto::NeighborConfig, local_asn: Option<u32>) -> Option<bool> {
+    // `remote_asn = "internal"` reads remote_asn 0 with its mode; a numeric
+    // neighbor (or an older daemon without the mode) is iBGP on the local AS.
+    Some(
+        match crate::proto::RemoteAsnMode::try_from(config.remote_asn_mode) {
+            Ok(crate::proto::RemoteAsnMode::Internal) => true,
+            Ok(crate::proto::RemoteAsnMode::External) => false,
+            _ => config.remote_asn == local_asn?,
+        },
+    )
+}
+
+fn reflector_check(
+    document: Option<&toml::Value>,
+    neighbors: &[crate::proto::NeighborState],
+    local_asn: Option<u32>,
+) -> Option<Check> {
+    let document = document?;
+    let explicit_cluster = config_value(document, &["global", "cluster_id"]).is_some();
+    let has_client = neighbors
+        .iter()
+        .any(|n| n.route_reflector_client && n.retention_only != Some(true));
+    if !explicit_cluster && !has_client {
+        return None;
+    }
+    let mut non_clients = Vec::new();
+    let mut count = 0;
+    for n in neighbors {
+        if n.retention_only == Some(true) || n.route_reflector_client {
+            continue;
+        }
+        let cfg = n.config.as_ref()?;
+        if is_ibgp(cfg, local_asn)? {
+            count += 1;
+            if count <= 10 {
+                non_clients.push(neighbor_identity(cfg, &n.learned_peer_address));
+            }
+        }
+    }
+    if count == 0 || (has_client && count == 1) {
+        return None;
+    }
+    // A dormant dynamic range can supply clients not in ListNeighbors.
+    let dormant = config_rows(document, &["dynamic_neighbors"])
+        .iter()
+        .any(|row| {
+            row.get("peer_group")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|group| {
+                    config_value(document, &["peer_groups", group, "route_reflector_client"])
+                        .and_then(toml::Value::as_bool)
+                        == Some(true)
+                })
+        });
+    let no_clients = !has_client && !dormant;
+    let verdict = if no_clients {
+        "no clients configured; "
+    } else {
+        ""
+    };
+    Some(Check {
+        name: "reflection.non_clients".into(),
+        status: if no_clients {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        detail: format!(
+            "route reflector: {verdict}{count} iBGP non-clients ({}{}); routes learned from one are not reflected to another; verify roles with `rbgp -j neighbor`",
+            non_clients.join(", "),
+            if count > 10 { ", ..." } else { "" }
+        ),
+    })
+}
+
 fn inbound_prefix_bound_check(
     identity: &str,
     neighbor: &crate::proto::NeighborState,
     local_asn: Option<u32>,
 ) -> Option<Check> {
     let config = neighbor.config.as_ref()?;
-    // `remote_asn = "internal"` reads remote_asn 0 with its mode; a numeric
-    // neighbor (or an older daemon without the mode) is iBGP on the local AS.
-    let ibgp = match crate::proto::RemoteAsnMode::try_from(config.remote_asn_mode) {
-        Ok(crate::proto::RemoteAsnMode::Internal) => true,
-        Ok(crate::proto::RemoteAsnMode::External) => false,
-        _ => config.remote_asn == local_asn?,
-    };
-    if ibgp
+    if is_ibgp(config, local_asn)?
         || neighbor.stale
         || !super::prefix_limits::limits_reported(neighbor)
         || neighbor.state != crate::proto::SessionState::Established as i32
@@ -1977,11 +2053,7 @@ fn evpn_inbound_prefix_bound_check(
     {
         return None;
     }
-    let ibgp = match crate::proto::RemoteAsnMode::try_from(config.remote_asn_mode) {
-        Ok(crate::proto::RemoteAsnMode::Internal) => true,
-        Ok(crate::proto::RemoteAsnMode::External) => false,
-        _ => local_asn.is_some_and(|asn| config.remote_asn == asn),
-    };
+    let ibgp = is_ibgp(config, local_asn).unwrap_or(false);
     if !ibgp && !neighbor.route_reflector_client {
         return None;
     }
@@ -3039,7 +3111,7 @@ fn rpki_cache_session_checks(
             Check {
                 name: format!("rpki.cache.{configured}.session"),
                 status,
-                detail,
+                detail: format!("RTR cache {configured}: {detail}"),
             }
         })
         .collect()
@@ -3047,7 +3119,9 @@ fn rpki_cache_session_checks(
 
 /// Compare retained contributions from one scrape, not the merged table.
 fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec<Check> {
-    use crate::commands::control::{rpki_cache_flags, rpki_cache_record_totals};
+    use crate::commands::control::{
+        rpki_cache_flags, rpki_cache_record_totals, rpki_cache_samples,
+    };
     // Match RpkiCacheRecordDisagreement. Different validators can use
     // different trust anchors; this is not the single-cache drop threshold.
     const DISAGREEMENT_PERCENT: u128 = 10;
@@ -3057,6 +3131,9 @@ fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec
     let mut checks = Vec::new();
     let drops = rpki_cache_flags(metrics, "bgp_rpki_cache_record_drop");
     let totals = rpki_cache_record_totals(metrics);
+    let seconds = |name| rpki_cache_samples(metrics, name, |s| s.parse::<u64>().ok());
+    let ages = seconds("bgp_rpki_cache_end_of_data_age_seconds");
+    let intervals = seconds("bgp_rpki_cache_effective_expire_seconds");
     if drops.is_none() || totals.is_none() {
         checks.push(Check {
             name: "rpki.cache_records".to_string(),
@@ -3074,11 +3151,23 @@ fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec
         .filter_map(|(_, addr)| totals.get(&addr))
         .max();
     for (cache, addr) in caches {
+        if let (Some(&age), Some(&expire)) = (
+            ages.as_ref().and_then(|rows| rows.get(&addr)),
+            intervals.as_ref().and_then(|rows| rows.get(&addr)),
+        ) && expire > 0
+            && u128::from(age) * 4 > u128::from(expire) * 3
+        {
+            checks.push(Check {
+                name: format!("rpki.cache.{cache}.near_expiry"),
+                status: CheckStatus::Warn,
+                detail: format!("RTR cache {cache}: End of Data age {age}s exceeds 75% of the reported {expire}s expire interval; check refresh with `rbgp rpki caches`"),
+            });
+        }
         if drops.get(&addr) == Some(&true) {
             checks.push(Check {
                 name: format!("rpki.cache.{cache}.record_drop"),
                 status: CheckStatus::Warn,
-                detail: "accepted record count fell by more than 2%; check rbgp rpki caches and the validator logs".to_string(),
+                detail: format!("RTR cache {cache}: accepted record count fell by more than 2%; check `rbgp rpki caches` and the validator logs"),
             });
         }
         if let (Some(&count), Some(&max)) = (totals.get(&addr), largest)
@@ -3087,7 +3176,7 @@ fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec
             checks.push(Check {
                 name: format!("rpki.cache.{cache}.record_disagreement"),
                 status: CheckStatus::Warn,
-                detail: format!("{count} retained records versus {max} in the largest cache; compare trust anchors and validator logs"),
+                detail: format!("RTR cache {cache}: {count} retained records versus {max} in the largest cache; compare `rbgp rpki caches`, trust anchors and validator logs"),
             });
         }
     }
@@ -4029,7 +4118,7 @@ fn state_dir_checks(dir: &Path, daemon_uid: Option<u32>) -> Vec<Check> {
     checks.push(disk_space_check(
         "state_dir.disk",
         dir,
-        "critically low — state writes are about to fail; free space or move runtime_state_dir",
+        "critically low — state writes may fail; check `df -h` and free space or move runtime_state_dir",
         "low — the journal and crash reports write here",
     ));
     checks
@@ -5171,6 +5260,69 @@ fn pre_upgrade_checks(candidate_path: &Path, evidence: &PreUpgradeEvidence<'_>) 
     ]
 }
 
+fn clock_check(loaded: i64, now: u64) -> Option<Check> {
+    let loaded = u64::try_from(loaded).ok()?;
+    (loaded > now.saturating_add(300)).then(|| Check {
+        name: "daemon.clock".into(),
+        status: CheckStatus::Warn,
+        detail: format!("policy load timestamp {loaded} is over five minutes ahead of the CLI clock; compare `date -u` on both hosts"),
+    })
+}
+
+/// Plain doctor reports an open window but does not block a deployment.
+/// Only --pre-upgrade requires affirmative evidence of a terminal state.
+fn transaction_check(
+    status: &Result<ConfigTransactionStatusResponse, tonic::Status>,
+    now: u64,
+) -> Option<Check> {
+    use ConfigTransactionConfirmationStatus as S;
+
+    let confirmation = match status {
+        Ok(response) => response.confirmation.as_ref()?,
+        Err(error) if error.code() == tonic::Code::Unimplemented => return None,
+        Err(error) => {
+            return Some(collection_check(
+                "transaction",
+                "GetConfigTransactionStatus",
+                false,
+                "confirmation deadline and rollback outcome",
+                error,
+            ));
+        }
+    };
+    let id = redact_text(&confirmation.confirm_id);
+    let deadline = confirmation.deadline_unix_seconds;
+    let outcome = match S::try_from(confirmation.status).ok()? {
+        S::Pending if deadline == 0 => "is still applying; wait for commit".to_owned(),
+        S::Pending if deadline <= now => format!(
+            "is still pending at or past its deadline (unix {deadline}); check rollback progress"
+        ),
+        S::Pending => format!(
+            "is pending until unix {deadline}; verify the change before confirming or aborting"
+        ),
+        S::AutoReverted
+            if deadline != 0 && now.checked_sub(deadline).is_some_and(|age| age <= 3600) =>
+        {
+            format!(
+                "automatically rolled back after its deadline (unix {deadline}); verify the restored configuration"
+            )
+        }
+        S::AutoRevertFailed | S::AbortFailed => format!(
+            "rollback failed ({}); resolve the pending change",
+            confirmation_status_label(confirmation.status)
+        ),
+        S::None if !id.is_empty() => {
+            "has an ambiguous outcome; config changes are blocked".to_owned()
+        }
+        _ => return None,
+    };
+    Some(Check {
+        name: "config.transaction".into(),
+        status: CheckStatus::Warn,
+        detail: format!("config transaction {id} {outcome}: `rbgp config status`"),
+    })
+}
+
 /// `upgrade.transaction`: the same RPC as `rbgp config status`. Only an
 /// empty "none" record or a terminal outcome is green; pending, applying,
 /// rollback-failed, ambiguous, unrecognized, and unavailable states are red
@@ -5640,6 +5792,12 @@ async fn run_with_deadlines(
                 Ok(resp) => {
                     let global_state = resp.into_inner();
                     local_asn = Some(global_state.asn);
+                    if let Some(check) = clock_check(
+                        global_state.policy_generation_loaded_timestamp_seconds,
+                        now_unix_seconds(),
+                    ) {
+                        reporter.record(check.name, check.status, check.detail)?;
+                    }
                     bound_listeners = global_state
                         .bound_listeners
                         .iter()
@@ -5693,6 +5851,9 @@ async fn run_with_deadlines(
                     .into_iter()
                     .flatten()
                     {
+                        reporter.record(check.name, check.status, check.detail)?;
+                    }
+                    for check in events::checks(&connection, &text, read_budget).await {
                         reporter.record(check.name, check.status, check.detail)?;
                     }
                     metrics_text = Some(text);
@@ -5836,22 +5997,21 @@ async fn run_with_deadlines(
                 reporter.record(check.name, check.status, check.detail)?;
             }
 
-            // --pre-upgrade only: the same RPC as `rbgp config status`, so
-            // plain doctor keeps its RPC set unchanged.
+            let mut config = ConfigServiceClient::with_interceptor(
+                connection.channel(),
+                connection.interceptor(),
+            );
+            let status = rpc_with_timeout(
+                "GetConfigTransactionStatus",
+                read_budget,
+                config.get_config_transaction_status(GetConfigTransactionStatusRequest {}),
+            )
+            .await
+            .map(tonic::Response::into_inner);
             if opts.pre_upgrade.is_some() {
-                let mut config = ConfigServiceClient::with_interceptor(
-                    connection.channel(),
-                    connection.interceptor(),
-                );
-                transaction_status = Some(
-                    rpc_with_timeout(
-                        "GetConfigTransactionStatus",
-                        read_budget,
-                        config.get_config_transaction_status(GetConfigTransactionStatusRequest {}),
-                    )
-                    .await
-                    .map(|response| response.into_inner()),
-                );
+                transaction_status = Some(status);
+            } else if let Some(check) = transaction_check(&status, now_unix_seconds()) {
+                reporter.record(check.name, check.status, check.detail)?;
             }
 
             // peers/bfd.json: presence-aware BFD cause snapshot plus per-peer
@@ -6119,6 +6279,23 @@ async fn run_with_deadlines(
                                 )
                             },
                         );
+                    }
+                    if partial_status.is_none() {
+                        if let Some(check) =
+                            reflector_check(effective_config.as_ref(), &neighbors, local_asn)
+                        {
+                            reporter.record(check.name, check.status, check.detail)?;
+                        }
+                        for check in flowspec::checks(
+                            &connection,
+                            &neighbors,
+                            metrics_text.as_deref(),
+                            read_budget,
+                        )
+                        .await
+                        {
+                            reporter.record(check.name, check.status, check.detail)?;
+                        }
                     }
                     let admin_enabled = metrics_text.as_deref().and_then(admin_enabled_inventory);
                     let registration_wait = registration_wait_evidence(metrics_text.as_deref());
@@ -6575,7 +6752,17 @@ async fn run_with_deadlines(
                     && let (daemon_uid, Ok(dir)) =
                         local_state_dir(local_connection.as_ref(), state_dir.as_deref())
                 {
-                    for check in state_dir_checks(&dir, daemon_uid) {
+                    let state_checks = state_dir_checks(&dir, daemon_uid);
+                    if let (Some(connection), Some(uid)) = (local_connection.as_ref(), daemon_uid)
+                        && state_checks.iter().any(|check| {
+                            check.name == "state_dir.writable" && check.status == CheckStatus::Ok
+                        })
+                    {
+                        for check in history::checks(connection, &dir, uid, read_budget).await {
+                            reporter.record(check.name, check.status, check.detail)?;
+                        }
+                    }
+                    for check in state_checks {
                         if check.name == "state_dir.disk" {
                             state_disk_dir = Some(dir.clone());
                         }
@@ -6603,6 +6790,19 @@ async fn run_with_deadlines(
                     && connection.local_process() == Some(process)
                 {
                     reporter.record(check.name, check.status, check.detail)?;
+                }
+                if let Some(connection) = local_connection.as_ref()
+                    && let Some(process) = connection.local_process()
+                    && let Some(metrics) = metrics_text.as_deref()
+                    && let Some(effective) = effective_config.as_ref()
+                {
+                    let checks =
+                        inputs::checks(&process_directory(process.pid), effective, metrics);
+                    if connection.local_process() == Some(process) {
+                        for check in checks {
+                            reporter.record(check.name, check.status, check.detail)?;
+                        }
+                    }
                 }
                 if let Some((proc_dir, config_file)) = config_for_disk {
                     for check in
@@ -7773,7 +7973,9 @@ remote_asn = 65003
             let expected = if admin_state == "session_crash_latched" {
                 format!("peer 10.0.0.2 {latch} for {duration} (state Idle); last error: {error}")
             } else {
-                format!("peer 10.0.0.2 in Idle ({latch}) for {duration}; last error: {error}")
+                format!(
+                    "peer 10.0.0.2 in Idle ({latch}) for {duration}; last error: {error}; after removing excess prefixes, run `rbgp neighbor 10.0.0.2 enable`"
+                )
             };
             assert_eq!(checks[0].detail, expected);
         }
@@ -8233,7 +8435,19 @@ remote_asn = 65003
                 .detail
                 .contains("reason outbound_prefix_limit_reached")
         );
-        assert!(eth0[0].detail.contains("intentionally withholding routes"));
+        let mut recovering = blocking.clone();
+        recovering.usage = 0;
+        recovering.headroom = Some(100);
+        let pending = outbound_prefix_limit_checks("fe80::1%eth0", &[recovering]);
+        assert_eq!(pending[0].status, CheckStatus::Fail);
+        assert_detail_mentions(
+            &pending[0],
+            &[
+                "open outbound prefix-limit blocking episode",
+                "usage 0",
+                "rbgp neighbor fe80::1%eth0",
+            ],
+        );
 
         let mut missing_reason = blocking.clone();
         missing_reason.reason = None;
@@ -9377,7 +9591,7 @@ remote_asn = 65003
     /// the exact remediation for this ordinary update group.
     #[test]
     fn established_slow_peer_warns_with_queue_remediation() {
-        let expected = r#"peer 10.0.0.2 is flagged slow: outbound queue persistently backlogged; inspect bgp_peer_outbound_queue_depth{peer="10.0.0.2"} and enable slow_peer_isolation for chronic single-peer lag"#;
+        let expected = r#"peer 10.0.0.2 is flagged slow: outbound queue persistently backlogged; inspect bgp_peer_outbound_queue_depth{peer="10.0.0.2"} with `rbgp metrics` and enable slow_peer_isolation for chronic single-peer lag"#;
         let checks = peer_checks(
             "10.0.0.2",
             "10.0.0.2",
@@ -10662,14 +10876,24 @@ paths = ["x"]
              {SERIES}{{peer=\"198.51.100.11\",range=\"198.51.100.0/24\",retention=\"our_routes\"}} 999\n"
         );
         assert!(retained_dynamic_neighbors_check(None, 1000).is_none());
-        assert!(
+        let limit = |free, rejected| {
             retained_dynamic_neighbors_check(
-                Some("bgp_dynamic_neighbor_slots_headroom 0\nbgp_inbound_connections_dropped_total{reason=\"dynamic_limit\"} 4\n"),
-                1000
+                Some(&format!(
+                    "bgp_dynamic_neighbor_slots_headroom {free}\nbgp_inbound_connections_dropped_total{{reason=\"dynamic_limit\"}} {rejected}\n"
+                )),
+                1000,
             )
-            .is_none(),
-            "nothing retained adds no check"
+        };
+        let check = limit(0, 4).unwrap();
+        assert_eq!(check.name, "dynamic_neighbors.limit");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check
+                .detail
+                .contains("connections refused at dynamic_neighbor_limit since startup: 4")
         );
+        assert!(limit(1, 4).is_none());
+        assert!(limit(0, 0).is_none());
 
         let ok = retained_dynamic_neighbors_check(Some(&retained), 1000).unwrap();
         assert_eq!(ok.name, "dynamic_neighbors.retained");
@@ -13134,7 +13358,7 @@ paths = ["x"]
         assert_eq!(slow_check["status"], "warn");
         assert_eq!(
             slow_check["detail"],
-            r#"peer 10.0.0.2 is flagged slow and already isolated from shared update groups: outbound queue persistently backlogged; inspect bgp_peer_outbound_queue_depth{peer="10.0.0.2"} and troubleshoot the member's receive path"#
+            r#"peer 10.0.0.2 is flagged slow and already isolated from shared update groups: outbound queue persistently backlogged; inspect bgp_peer_outbound_queue_depth{peer="10.0.0.2"} with `rbgp metrics` and troubleshoot the member's receive path"#
         );
         // LAN-668 destructive red proof: the retained disable affects only
         // the session disposition; removing its Ok branch makes this red.
@@ -16115,8 +16339,97 @@ paths = ["x"]
         assert_eq!(server.state.config_status_calls.load(Ordering::SeqCst), 2);
     }
 
+    #[test]
+    fn plain_doctor_distinguishes_deadlines_from_completed_work() {
+        use ConfigTransactionConfirmationStatus as S;
+        let check =
+            |s, deadline| transaction_check(&status_response(s, "change", deadline, ""), 5000);
+        for (status, deadline, fragment) in [
+            (S::Pending, 0, "still applying"),
+            (S::Pending, 5001, "until unix 5001"),
+            (S::Pending, 5000, "check rollback progress"),
+            (S::AutoReverted, 1400, "automatically rolled back"),
+            (S::AutoRevertFailed, 100, "rollback failed"),
+            (S::AbortFailed, 100, "rollback failed"),
+            (S::None, 0, "ambiguous"),
+        ] {
+            let row = check(status, deadline).unwrap();
+            assert_detail_mentions(&row, &[fragment, "rbgp config status"]);
+            assert_eq!(row.status, CheckStatus::Warn);
+        }
+        for status in [S::Confirmed, S::Aborted] {
+            assert!(check(status, 4999).is_none());
+        }
+        assert!(check(S::AutoReverted, 1399).is_none());
+        assert!(check(S::AutoReverted, 5001).is_none());
+        assert!(transaction_check(&status_response(S::None, "", 0, ""), 5000).is_none());
+    }
+
+    #[test]
+    fn future_policy_load_is_clock_evidence_not_a_measurement_of_skew() {
+        assert!(clock_check(0, 10).is_none());
+        assert!(clock_check(310, 10).is_none());
+        let row = clock_check(86_410, 10).unwrap();
+        assert_eq!(row.status, CheckStatus::Warn);
+        assert_detail_mentions(&row, &["86410", "CLI clock", "date -u"]);
+    }
+
+    #[test]
+    fn cache_near_expiry_joins_the_same_cache_at_the_alert_boundary() {
+        let check = |age, address| {
+            rpki_cache_record_checks(
+                &["[2001:db8::1]:3323".into()],
+                Some(&format!(
+                    "bgp_rpki_cache_end_of_data_age_seconds{{cache=\"[2001:0db8::1]:3323\"}} {age}\n\
+                 bgp_rpki_cache_effective_expire_seconds{{cache=\"{address}\"}} 120"
+                )),
+            )
+        };
+        assert!(check(90, "[2001:db8::1]:3323").is_empty());
+        assert!(check(91, "[2001:db8::2]:3323").is_empty());
+        let rows = check(91, "[2001:db8::1]:3323");
+        assert_eq!(rows[0].status, CheckStatus::Warn);
+        assert_detail_mentions(
+            &rows[0],
+            &["[2001:db8::1]", "91s", "120s", "rbgp rpki caches"],
+        );
+    }
+
+    #[test]
+    fn reflector_roles_distinguish_a_mesh_and_dormant_clients() {
+        let mesh = toml::Value::Table(toml::Table::new());
+        let cluster = "[global]\ncluster_id = '192.0.2.1'";
+        let rr = toml::from_str(cluster).unwrap();
+        let dynamic = toml::from_str(&format!("{cluster}\n[peer_groups.edges]\nroute_reflector_client = true\n[[dynamic_neighbors]]\npeer_group = 'edges'")).unwrap();
+        let peer = |addr: &str, client| crate::proto::NeighborState {
+            config: Some(crate::proto::NeighborConfig {
+                address: addr.into(),
+                remote_asn: 64512,
+                ..Default::default()
+            }),
+            route_reflector_client: client,
+            ..Default::default()
+        };
+        let mut peers = vec![peer("192.0.2.2", false), peer("192.0.2.3", false)];
+        let check = |doc: &toml::Value, rows: &[crate::proto::NeighborState]| {
+            reflector_check(Some(doc), rows, Some(64512))
+        };
+        assert!(check(&mesh, &peers).is_none());
+        assert_eq!(check(&dynamic, &peers).unwrap().status, CheckStatus::Ok);
+        let row = check(&rr, &peers).unwrap();
+        assert_eq!(row.status, CheckStatus::Warn);
+        assert_detail_mentions(
+            &row,
+            &["no clients", "192.0.2.2", "192.0.2.3", "rbgp -j neighbor"],
+        );
+        peers.push(peer("192.0.2.4", true));
+        assert_eq!(check(&rr, &peers).unwrap().status, CheckStatus::Ok);
+        peers[0].route_reflector_client = true;
+        assert!(check(&rr, &peers).is_none());
+    }
+
     #[tokio::test]
-    async fn plain_doctor_ignores_a_healthy_pending_confirmation_window() {
+    async fn plain_doctor_reports_a_pending_confirmation_without_failing() {
         use rustbgpd_api::proto::ConfigTransactionConfirmationStatus as S;
         let (server, dir, _candidate) = green_pre_upgrade_lab().await;
         *server.state.config_status_confirmation.lock().await = Some(mock_confirmation(
@@ -16138,10 +16451,19 @@ paths = ["x"]
             "no upgrade checks outside the mode"
         );
         assert!(manifest["sections"].get("pre_upgrade").is_none());
-        assert_eq!(
-            server.state.config_status_calls.load(Ordering::SeqCst),
-            0,
-            "plain doctor issues no transaction status RPC"
+        let check = manifest_check(&manifest, "config.transaction");
+        assert_eq!(check["status"], "warn");
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("deploy-20260907-1")
+        );
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("rbgp config status")
         );
     }
 
