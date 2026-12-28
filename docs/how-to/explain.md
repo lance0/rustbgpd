@@ -163,7 +163,8 @@ for a policy-added NO_ADVERTISE. The Add-Path `add_path_send_max` limit runs
 after `export_policy`, on the policy-compacted rank walk, and before `otc`.
 
 For unicast, check the next hop as well as the decision. The text output
-flags an IPv4-mapped next hop on an IPv6 advertisement: the
+flags an IPv4-mapped next hop on an IPv6 advertisement. If the session
+sends it unchanged, the
 [receiver may discard it](../cookbook/route-server.md#failure-modes).
 In the other direction, if `exact_export_rejected` stops an IPv4 route
 with an IPv6 next hop, check the receiver's Extended Next Hop capability
