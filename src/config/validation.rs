@@ -10,7 +10,7 @@ use rustbgpd_transport::TCP_AO_MAX_INSPECT_KEYS;
 
 use super::parse::{
     ChainDirection, family_config_error, parse_families, parse_named_policy, parse_neighbor_set,
-    parse_policy, peer_group_record, resolve_chain_with_store,
+    parse_policy, peer_group_record, policy_entry_context, resolve_chain_with_store,
 };
 use super::schema::{
     BmpIdentityConflict, OrrVantage, parse_orr_vantage, validate_orr_vantage_address,
@@ -825,7 +825,11 @@ impl Config {
         let router_id = self.global.router_id.parse::<Ipv4Addr>().map_err(|e| {
             ConfigError::InvalidRouterId {
                 value: self.global.router_id.clone(),
-                reason: e.to_string(),
+                reason: if self.global.router_id.contains('/') {
+                    format!("{e}; expected an IPv4 address without a prefix length")
+                } else {
+                    e.to_string()
+                },
             }
         })?;
         if router_id.is_unspecified() {
@@ -895,7 +899,7 @@ impl Config {
             addr.parse::<SocketAddr>()
                 .map_err(|e| ConfigError::InvalidPrometheusAddr {
                     value: addr.clone(),
-                    reason: e.to_string(),
+                    reason: format!("{e}; expected an IP:port address such as 127.0.0.1:9179"),
                 })?;
         }
 
@@ -1045,22 +1049,22 @@ impl Config {
         if let Some(ref mrt) = self.mrt {
             rustbgpd_mrt::writer::validate_file_prefix(&mrt.file_prefix).map_err(|error| {
                 ConfigError::InvalidMrtConfig {
-                    reason: error.to_string(),
+                    reason: format!("mrt.file_prefix {:?}: {error}", mrt.file_prefix),
                 }
             })?;
             if mrt.output_dir.trim().is_empty() {
                 return Err(ConfigError::InvalidMrtConfig {
-                    reason: "output_dir must not be empty".to_string(),
+                    reason: "mrt.output_dir must not be empty".to_string(),
                 });
             }
             if mrt.dump_interval == 0 {
                 return Err(ConfigError::InvalidMrtConfig {
-                    reason: "dump_interval must be > 0".to_string(),
+                    reason: format!("mrt.dump_interval {} must be > 0", mrt.dump_interval),
                 });
             }
             if mrt.max_files == Some(0) {
                 return Err(ConfigError::InvalidMrtConfig {
-                    reason: "max_files must be > 0".to_string(),
+                    reason: format!("mrt.max_files {} must be > 0", mrt.max_files.unwrap_or(0)),
                 });
             }
         }
@@ -1168,7 +1172,11 @@ impl Config {
                 let addr = neighbor.address.parse::<IpAddr>().map_err(|e| {
                     ConfigError::InvalidNeighborAddress {
                         value: neighbor.label(),
-                        reason: e.to_string(),
+                        reason: if neighbor.address.contains('/') {
+                            format!("{e}; expected an IP address without a prefix length")
+                        } else {
+                            e.to_string()
+                        },
                     }
                 })?;
                 if addr == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
@@ -1513,12 +1521,24 @@ impl Config {
                 &neighbor.import_policy,
                 &self.policy.neighbor_sets,
                 &self.peer_groups,
-            )?;
+            )
+            .map_err(|error| {
+                policy_entry_context(
+                    error,
+                    &format!("neighbor {}: import_policy", neighbor.label()),
+                )
+            })?;
             parse_policy(
                 &neighbor.export_policy,
                 &self.policy.neighbor_sets,
                 &self.peer_groups,
-            )?;
+            )
+            .map_err(|error| {
+                policy_entry_context(
+                    error,
+                    &format!("neighbor {}: export_policy", neighbor.label()),
+                )
+            })?;
 
             // Inline and chain are mutually exclusive
             if !neighbor.import_policy.is_empty() && !neighbor.import_policy_chain.is_empty() {
@@ -2727,7 +2747,7 @@ fn validate_blackhole_discard_limits(config: &Config) -> Result<(), ConfigError>
     let global = &config.global;
     if global.blackhole_discard_max_active == Some(0) {
         return Err(ConfigError::InvalidBlackholeDiscardLimits {
-            reason: "blackhole_discard_max_active must be greater than zero".to_string(),
+            reason: "global.blackhole_discard_max_active 0 must be greater than zero".to_string(),
         });
     }
     match (
@@ -2736,12 +2756,26 @@ fn validate_blackhole_discard_limits(config: &Config) -> Result<(), ConfigError>
     ) {
         (None, None) => Ok(()),
         (Some(rate), Some(burst)) if rate > 0 && burst > 0 => Ok(()),
-        (Some(_), Some(_)) => Err(ConfigError::InvalidBlackholeDiscardLimits {
-            reason: "blackhole_discard_install_rate_per_minute and blackhole_discard_install_burst must both be greater than zero".to_string(),
+        (Some(rate), Some(burst)) => Err(ConfigError::InvalidBlackholeDiscardLimits {
+            reason: format!(
+                "global.blackhole_discard_install_rate_per_minute {rate} and \
+                 global.blackhole_discard_install_burst {burst} must both be greater than zero"
+            ),
         }),
-        _ => Err(ConfigError::InvalidBlackholeDiscardLimits {
-            reason: "blackhole_discard_install_rate_per_minute and blackhole_discard_install_burst must be configured together".to_string(),
-        }),
+        (rate, burst) => {
+            let describe = |value: Option<u32>| {
+                value.map_or_else(|| "unset".to_string(), |value| value.to_string())
+            };
+            Err(ConfigError::InvalidBlackholeDiscardLimits {
+                reason: format!(
+                    "global.blackhole_discard_install_rate_per_minute is {} and \
+                     global.blackhole_discard_install_burst is {}; configure both positive \
+                     values or neither",
+                    describe(rate),
+                    describe(burst)
+                ),
+            })
+        }
     }
 }
 
@@ -4244,8 +4278,13 @@ fn validate_peer_group(
         validate_local_ipv6_nexthop(value)?;
     }
 
-    let _group_import = parse_policy(&group.import_policy, neighbor_sets, peer_groups)?;
-    parse_policy(&group.export_policy, neighbor_sets, peer_groups)?;
+    let _group_import =
+        parse_policy(&group.import_policy, neighbor_sets, peer_groups).map_err(|error| {
+            policy_entry_context(error, &format!("peer_group {name:?}: import_policy"))
+        })?;
+    parse_policy(&group.export_policy, neighbor_sets, peer_groups).map_err(|error| {
+        policy_entry_context(error, &format!("peer_group {name:?}: export_policy"))
+    })?;
 
     if !group.import_policy.is_empty() && !group.import_policy_chain.is_empty() {
         return Err(ConfigError::InvalidPolicyEntry {
@@ -4317,7 +4356,7 @@ fn validate_inbound_admission(cfg: &InboundAdmissionConfig) -> Result<(), Config
     if !(8..=32).contains(&cfg.v4_aggregation_len) {
         return Err(ConfigError::InvalidInboundAdmissionConfig {
             reason: format!(
-                "v4_aggregation_len = {} out of range; expected 8..=32",
+                "inbound_admission.v4_aggregation_len {} is out of range; expected 8..=32",
                 cfg.v4_aggregation_len
             ),
         });
@@ -4325,7 +4364,7 @@ fn validate_inbound_admission(cfg: &InboundAdmissionConfig) -> Result<(), Config
     if !(16..=128).contains(&cfg.v6_aggregation_len) {
         return Err(ConfigError::InvalidInboundAdmissionConfig {
             reason: format!(
-                "v6_aggregation_len = {} out of range; expected 16..=128",
+                "inbound_admission.v6_aggregation_len {} is out of range; expected 16..=128",
                 cfg.v6_aggregation_len
             ),
         });
@@ -4336,18 +4375,21 @@ fn validate_inbound_admission(cfg: &InboundAdmissionConfig) -> Result<(), Config
 
     if cfg.rate_per_minute == 0 {
         return Err(ConfigError::InvalidInboundAdmissionConfig {
-            reason: "rate_per_minute must be > 0".to_string(),
+            reason: format!(
+                "inbound_admission.rate_per_minute {} must be > 0",
+                cfg.rate_per_minute
+            ),
         });
     }
     if cfg.burst == 0 {
         return Err(ConfigError::InvalidInboundAdmissionConfig {
-            reason: "burst must be > 0".to_string(),
+            reason: format!("inbound_admission.burst {} must be > 0", cfg.burst),
         });
     }
     if !(64..=65536).contains(&cfg.table_capacity) {
         return Err(ConfigError::InvalidInboundAdmissionConfig {
             reason: format!(
-                "table_capacity = {} out of range; expected 64..=65536",
+                "inbound_admission.table_capacity {} is out of range; expected 64..=65536",
                 cfg.table_capacity
             ),
         });
@@ -4761,15 +4803,18 @@ const BFD_MAX_MULTIPLIER: u32 = 255;
 /// Validate `[[bfd_profiles]]` and that every `bfd.profile` reference resolves.
 fn validate_bfd(config: &Config) -> Result<(), ConfigError> {
     let mut names = std::collections::HashSet::new();
-    for profile in &config.bfd_profiles {
+    for (index, profile) in config.bfd_profiles.iter().enumerate() {
         if profile.name.trim().is_empty() {
             return Err(ConfigError::InvalidBfd {
-                reason: "bfd_profile name must not be empty".to_string(),
+                reason: format!("bfd_profiles[{index}].name must not be empty"),
             });
         }
         if !names.insert(profile.name.clone()) {
             return Err(ConfigError::InvalidBfd {
-                reason: format!("duplicate bfd_profile name {:?}", profile.name),
+                reason: format!(
+                    "duplicate bfd_profile name {:?} in bfd_profiles",
+                    profile.name
+                ),
             });
         }
         if profile.min_tx_interval < BFD_MIN_INTERVAL_MS
@@ -4777,8 +4822,9 @@ fn validate_bfd(config: &Config) -> Result<(), ConfigError> {
         {
             return Err(ConfigError::InvalidBfd {
                 reason: format!(
-                    "bfd_profile {:?}: min_tx_interval and min_rx_interval must be >= {BFD_MIN_INTERVAL_MS} ms",
-                    profile.name
+                    "bfd_profiles[{index}] {:?}: min_tx_interval ({}) and min_rx_interval ({}) \
+                     must be >= {BFD_MIN_INTERVAL_MS} ms",
+                    profile.name, profile.min_tx_interval, profile.min_rx_interval
                 ),
             });
         }
@@ -4787,24 +4833,25 @@ fn validate_bfd(config: &Config) -> Result<(), ConfigError> {
         {
             return Err(ConfigError::InvalidBfd {
                 reason: format!(
-                    "bfd_profile {:?}: min_tx_interval and min_rx_interval must be <= {BFD_MAX_INTERVAL_MS} ms",
-                    profile.name
+                    "bfd_profiles[{index}] {:?}: min_tx_interval ({}) and min_rx_interval ({}) \
+                     must be <= {BFD_MAX_INTERVAL_MS} ms",
+                    profile.name, profile.min_tx_interval, profile.min_rx_interval
                 ),
             });
         }
         if profile.multiplier < BFD_MIN_MULTIPLIER {
             return Err(ConfigError::InvalidBfd {
                 reason: format!(
-                    "bfd_profile {:?}: multiplier must be >= {BFD_MIN_MULTIPLIER}",
-                    profile.name
+                    "bfd_profiles[{index}] {:?}: multiplier must be >= {BFD_MIN_MULTIPLIER} (got {})",
+                    profile.name, profile.multiplier
                 ),
             });
         }
         if profile.multiplier > BFD_MAX_MULTIPLIER {
             return Err(ConfigError::InvalidBfd {
                 reason: format!(
-                    "bfd_profile {:?}: multiplier must be <= {BFD_MAX_MULTIPLIER}",
-                    profile.name
+                    "bfd_profiles[{index}] {:?}: multiplier must be <= {BFD_MAX_MULTIPLIER} (got {})",
+                    profile.name, profile.multiplier
                 ),
             });
         }

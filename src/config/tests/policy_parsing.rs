@@ -564,7 +564,8 @@ fn set_route_community_rejects_as4_local_that_exceeds_u16() {
     };
     assert_eq!(
         reason,
-        "invalid local admin 70000: exceeds 65535 for 4-octet ASN 100000"
+        "neighbor 10.0.0.1: import_policy: statements[0]: \
+         invalid local admin 70000: exceeds 65535 for 4-octet ASN 100000"
     );
 }
 
@@ -584,7 +585,8 @@ fn set_route_community_rejects_ipv4_local_that_exceeds_u16() {
     };
     assert_eq!(
         reason,
-        "invalid local admin 70000: exceeds 65535 for IPv4 global administrator 192.0.2.1"
+        "neighbor 10.0.0.1: import_policy: statements[0]: \
+         invalid local admin 70000: exceeds 65535 for IPv4 global administrator 192.0.2.1"
     );
 }
 
@@ -598,7 +600,11 @@ fn set_as_path_prepend_rejects_as0_per_rfc7607() {
     let ConfigError::InvalidPolicyEntry { reason } = parse(&toml).unwrap_err() else {
         panic!("expected invalid policy entry");
     };
-    assert_eq!(reason, "set_as_path_prepend ASN cannot be 0 (RFC 7607)");
+    assert_eq!(
+        reason,
+        "neighbor 10.0.0.1: import_policy: statements[0]: \
+         set_as_path_prepend ASN cannot be 0 (RFC 7607)"
+    );
 }
 
 #[test]

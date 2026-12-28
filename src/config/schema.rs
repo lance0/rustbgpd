@@ -2350,7 +2350,7 @@ impl fmt::Debug for Neighbor {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, expecting = "a TCP-AO key table")]
 pub struct TcpAoConfig {
     /// TCP-AO Master Key Tuple secret. 1..=80 bytes.
     pub key: String,
@@ -2431,8 +2431,12 @@ impl From<TcpAoConfig> for TcpAoKeyringConfig {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(JsonSchema)]
 #[serde(untagged)]
+#[expect(
+    dead_code,
+    reason = "schema-only mirror of the single-table and ordered-array TCP-AO keyring shapes"
+)]
 enum TcpAoKeyringWire {
     Singleton(TcpAoConfig),
     Ordered(#[schemars(length(min = 1, max = 256))] Vec<TcpAoConfig>),
@@ -2453,10 +2457,39 @@ impl<'de> Deserialize<'de> for TcpAoKeyringConfig {
     where
         D: Deserializer<'de>,
     {
-        Ok(match TcpAoKeyringWire::deserialize(deserializer)? {
-            TcpAoKeyringWire::Singleton(key) => Self(vec![key]),
-            TcpAoKeyringWire::Ordered(keys) => Self(keys),
-        })
+        struct KeyringVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for KeyringVisitor {
+            type Value = TcpAoKeyringConfig;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a TCP-AO key table with key, send_id, recv_id, and algorithm, \
+                     or an array of such tables",
+                )
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let key =
+                    TcpAoConfig::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(TcpAoKeyringConfig(vec![key]))
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let keys = Vec::<TcpAoConfig>::deserialize(
+                    serde::de::value::SeqAccessDeserializer::new(seq),
+                )?;
+                Ok(TcpAoKeyringConfig(keys))
+            }
+        }
+
+        deserializer.deserialize_any(KeyringVisitor)
     }
 }
 
@@ -4187,7 +4220,7 @@ pub enum ConfigError {
         field: String,
         reason: String,
     },
-    #[error("invalid prometheus_addr {value:?}: {reason}")]
+    #[error("invalid global.telemetry.prometheus_addr {value:?}: {reason}")]
     InvalidPrometheusAddr { value: String, reason: String },
     #[error("invalid gRPC config: {reason}")]
     InvalidGrpcConfig { reason: String },
@@ -4223,7 +4256,7 @@ pub enum ConfigError {
     InvalidRrConfig { reason: String },
     #[error("invalid route server config: {reason}")]
     InvalidRouteServerConfig { reason: String },
-    #[error("invalid runtime_state_dir {value:?}: {reason}")]
+    #[error("invalid global.runtime_state_dir {value:?}: {reason}")]
     InvalidRuntimeStateDir { value: String, reason: String },
     #[error("invalid BLACKHOLE discard limits: {reason}")]
     InvalidBlackholeDiscardLimits { reason: String },

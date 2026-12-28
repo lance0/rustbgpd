@@ -1845,7 +1845,7 @@ fn uncovered_config_section_refusals_name_field_and_fix() {
     let ConfigError::InvalidBfd { reason } = err else {
         panic!("expected InvalidBfd, got {err}");
     };
-    assert_eq!(reason, "bfd_profile name must not be empty");
+    assert_eq!(reason, "bfd_profiles[0].name must not be empty");
 
     for (rows, expected) in [
         (

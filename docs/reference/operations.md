@@ -38,8 +38,11 @@ error: invalid hold_time 2: must be 0 or >= 3
   --> /etc/rustbgpd/config.toml:12:13
    |
 12 | hold_time = 2
-   |             ^ must be 0 or >= 3
+   |             ^ must be 0 or >= 3 (set in neighbor 10.0.0.2)
 ```
+
+The label names the neighbor or peer group when only one of them holds the
+refused value. If several do, the marker is on the first of them.
 
 The daemon exits with code 1 — it never starts with an invalid config.
 

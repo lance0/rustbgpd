@@ -2325,7 +2325,7 @@ fn contradictory_or_empty_settings_are_refused() {
         ),
         (
             base.replace("\"0.0.0.0:9179\"", "\"nope\""),
-            "invalid prometheus_addr",
+            "global.telemetry.prometheus_addr",
         ),
         (
             format!("{base}\n[mrt]\noutput_dir = \"  \"\n"),
