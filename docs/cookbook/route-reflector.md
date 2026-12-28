@@ -249,11 +249,38 @@ standard best — fix the BGP-LS feed, not the client.
 
 ## Shadow trial
 
-Compare outgoing **post-policy Adj-RIB-Out** BMP captures toward the same
-observer address and ASN before an RR upgrade or migration. Require complete,
-nonempty generations and preserve ORIGINATOR_ID, CLUSTER_LIST, and NEXT_HOP.
+If you start with an FRR or BIRD configuration, follow the
+[import instructions](route-server-migration.md#mechanical-import-bird-frr-and-gobgp).
+Even a file that passes `rustbgpd --check --strict` can have **no reflector
+clients**. Set `cluster_id` and `listen_addresses`, mark the clients with
+`route_reflector_client = true`, and leave the session to the other RR
+as a non-client. Restore the family list for each peer, including VPN,
+labeled unicast and RTC where needed. Check Add-Path in each direction.
+
+Give the trial RR a separate loopback and router ID. Send it the same
+routes as the pair. Keep its routes out of the clients' forwarding tables:
+start with an export policy that denies everything. To test the intended
+export policy, first reject imports from the trial RR on each client or
+use an isolated copy of the clients. Check the active paths on the clients
+before and after enabling exports. If you negotiate RTC, check whether
+[blocking the trial RR's membership](l3vpn-route-reflector.md#failure-modes)
+also changes what clients send it. Compare inputs before comparing exports.
+
+For unicast, compare outgoing **post-policy Adj-RIB-Out** BMP captures
+toward the same observer address and ASN. Require complete, nonempty
+generations and preserve ORIGINATOR_ID, CLUSTER_LIST, and NEXT_HOP.
 Follow the [wire-snapshot comparison workflow](../how-to/ribdiff.md#compare-two-wire-captures)
 and [RR capture prerequisites](route-server-migration.md#route-reflector-snapshot-comparison).
+
+FRR 10.7.1 cannot export this BMP view. If either RR lacks it, compare
+the UPDATEs received by each client in the lab. Start recording before
+the OPENs so you know which families and Add-Path directions were
+negotiated. Compare the paths, not the numeric path IDs assigned by
+different speakers. Check VPN route distinguishers, labels and route
+targets separately, then check the active routes in each customer VRF.
+A live `rbgp diff advertised` comparison alone cannot verify the
+reflection attributes or the client's choice.
+
 The [runnable v0.75.0-to-pinned-main upgrade trial](../../tests/interop/scripts/rr-upgrade-bmp-trial.md#verified-upgrade-trial)
 demonstrates equality and a configured CLUSTER_LIST difference using the
 existing comparator between two rustbgpd versions. A
@@ -323,6 +350,21 @@ For an `rr_reflection` STOP, check the client roles: the RR cannot
 reflect a non-client's iBGP route to another non-client. Each receiver
 checks its own cluster ID in CLUSTER_LIST on import. For a suspected
 loop, check `bgp_rr_loop_detected_total` on the receiving router.
+
+**The preferred next hop disappears from the IGP but BGP stays up.**
+Standard best-path selection does not check the host's routing table for
+next-hop reachability. For example, if two exits advertise the same prefix
+with `LOCAL_PREF` 200 and 150, the reflector can keep advertising only the
+200 path after its next hop becomes unreachable. A client can reject that
+path and have no route. A second reflector with the same inputs can hide
+the same alternate. A green `rbgp health` or `/readyz` does not test forwarding.
+
+Before replacing the second RR, withdraw just the preferred next hop in
+an isolated trial. Keep both BGP sessions up. Compare `rbgp rib --prefix
+203.0.113.0/24 --explain` and `rbgp rib advertised 10.0.0.12` with the
+client's active route and a traffic probe. Test without the incumbent
+feeding the client too. If you rely on Add-Path, check that the client
+receives both next hops and can switch between them.
 
 **The reflector advertised IPv6 but the client has no active route.**
 Check whether the client can resolve the original next hop. Over IPv4
