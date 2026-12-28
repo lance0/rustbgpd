@@ -25,6 +25,7 @@ SERVICE = ("100.64.0.1", 41110)
 PREFIX = SERVICE[0] + "/32"
 HOLD = 9
 STAMP = struct.Struct("!Q")
+RECEIPT = struct.Struct("!QQ")  # client send time, receipt time
 
 
 def probe(node):
@@ -37,7 +38,7 @@ def probe(node):
                 while True:
                     packet = sock.recv(64)
                     if len(packet) == STAMP.size:
-                        log.write(packet)
+                        log.write(packet + STAMP.pack(time.time_ns()))
             deadline = time.monotonic()
             while True:
                 packet = STAMP.pack(time.time_ns())
@@ -52,15 +53,19 @@ def probe(node):
 
 
 def ticks(out, node):
+    """Send times for the client, (send, receipt) times for an exit."""
     data = (out / f"{node}.ticks").read_bytes()
-    return [t for (t,) in STAMP.iter_unpack(data)]
+    if node == CLIENT:
+        return [t for (t,) in STAMP.iter_unpack(data)]
+    return list(RECEIPT.iter_unpack(data))
 
 
 def measure(out, start, end):
-    sent = [t for t in ticks(out, CLIENT) if start <= t < end]
+    # Skip the last 10 ms of sends: they may still be on the way at the end.
+    sent = [t for t in ticks(out, CLIENT) if start <= t < end - 10_000_000]
     if not sent or sent[0] - start > 100_000_000:
         raise RuntimeError("no probes at fault injection")
-    received = {n: set(ticks(out, n)) for n in (A, B)}
+    received = {n: {t for t, at in ticks(out, n) if at < end} for n in (A, B)}
     missing = lost = 0
     for t, stop in zip(sent, sent[1:] + [end], strict=True):
         if not 0 < stop - t <= 100_000_000:
@@ -238,7 +243,7 @@ class Lab:
             if not (self.out / f"{best}.ticks").exists():
                 continue
             latest = ticks(self.out, best)[-30:]
-            if len(latest) < 30 or latest[0] <= time.time_ns() - 400_000_000:
+            if len(latest) < 30 or latest[0][0] <= time.time_ns() - 400_000_000:
                 continue
             routes = self.vty(CLIENT, f"show bgp ipv4 unicast {PREFIX}")
             paths = set(re.findall(r"^ +(\S+) .*?from (\S+) ", routes, re.MULTILINE))

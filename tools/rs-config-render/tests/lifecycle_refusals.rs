@@ -16,6 +16,7 @@ fn set_mode(path: &Path, mode: u32) {
 struct Fixture {
     _temp: tempfile::TempDir,
     state: PathBuf,
+    host: PathBuf,
     key: PathBuf,
     empty_key: PathBuf,
     candidate: PathBuf,
@@ -56,6 +57,7 @@ impl Fixture {
         Self {
             _temp: temp,
             state,
+            host,
             key,
             empty_key,
             candidate: root.join("candidate"),
@@ -101,6 +103,14 @@ impl Fixture {
     ) -> Result<lifecycle::Status, Error> {
         lifecycle::run(&self.options(origin, api_key_file, timeout))
     }
+
+    fn assert_nothing_written(&self) {
+        for dir in [&self.state, &self.host] {
+            let entries: Vec<_> = fs::read_dir(dir).unwrap().collect();
+            assert!(entries.is_empty(), "{entries:?}");
+        }
+        assert!(fs::symlink_metadata(&self.candidate).is_err());
+    }
 }
 
 #[test]
@@ -116,6 +126,7 @@ fn lifecycle_run_and_resume_refuse_bad_inputs_before_state_effects() {
             .unwrap_err(),
         Error::Refused("IXP origin must use HTTPS")
     );
+    fixture.assert_nothing_written();
     assert_eq!(
         fixture
             .run(
@@ -126,6 +137,7 @@ fn lifecycle_run_and_resume_refuse_bad_inputs_before_state_effects() {
             .unwrap_err(),
         Error::Refused("request timeout must be 1..=300 seconds")
     );
+    fixture.assert_nothing_written();
     assert_eq!(
         fixture
             .run(
@@ -136,6 +148,7 @@ fn lifecycle_run_and_resume_refuse_bad_inputs_before_state_effects() {
             .unwrap_err(),
         Error::Refused("API key size is invalid")
     );
+    fixture.assert_nothing_written();
 
     set_mode(&fixture.state, 0o755);
     assert_eq!(
