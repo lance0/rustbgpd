@@ -144,7 +144,7 @@ The daemon supports three deployment patterns for the gRPC surface:
 | Pattern | Config | Auth |
 |---------|--------|------|
 | Unix domain socket | `[global.telemetry.grpc_uds]` with `path` + `mode` | File-system permissions on the socket path |
-| Plaintext TCP + bearer token | `[global.telemetry.grpc_tcp]` with `address` and optional `token_file` | Bearer token in the `authorization: Bearer <value>` metadata header (when `token_file` is set) |
+| Plaintext TCP + bearer token | `[global.telemetry.grpc_tcp]` with `address`, `token_file` and a role-mapped `principal` | Bearer token in the `authorization: Bearer <value>` metadata header on each RPC |
 | **mTLS TCP** | `[global.telemetry.grpc_tcp]` with `tls_cert_file` + `tls_key_file` + `tls_client_ca_file` | Client certificate signed by the configured CA |
 
 The mTLS path is the recommended default for any non-loopback gRPC

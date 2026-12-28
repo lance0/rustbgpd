@@ -1026,7 +1026,16 @@ async fn wait_for_reload(
         )
         .await;
         same_daemon(connection, process)?;
-        let response = response?.into_inner();
+        // The reload itself can invalidate the token used for the baseline.
+        let response = response
+            .map_err(|status| {
+                CliError::Rpc(format!(
+                    "SIGHUP was sent; reload outcome unknown: {}\n  \
+                     hint: check rbgp config last-reload with the current credentials",
+                    CliError::from(status)
+                ))
+            })?
+            .into_inner();
         if reload_settled_since(&response, sent_at)? {
             return Ok(response);
         }

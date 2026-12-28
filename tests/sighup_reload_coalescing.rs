@@ -1040,10 +1040,28 @@ fn reload_applies_other_edits_while_a_former_listener_file_is_missing() {
     }
 
     std::fs::write(&config_path, config(&a, &neighbors)).unwrap();
-    daemon.signal(Signal::SIGHUP);
+    // The new token fails before signaling. The old one can signal, but
+    // the reload then rotates it out before the CLI can read the receipt.
+    let early = over_uds("new-uds", &["reload"]);
+    assert_eq!(early.status.code(), Some(1), "{early:?}");
+    assert!(String::from_utf8_lossy(&early.stderr).contains("unauthenticated"));
+    assert!(!String::from_utf8_lossy(&early.stderr).contains("SIGHUP was sent"));
+    let late = over_uds("uds", &["reload"]);
+    let error = String::from_utf8_lossy(&late.stderr);
+    assert_eq!(late.status.code(), Some(1), "{late:?}");
+    assert!(error.contains("unauthenticated"), "{error}");
+    assert!(error.contains("SIGHUP was sent"), "{error}");
+    assert!(error.contains("rbgp config last-reload"), "{error}");
+    // Publication of the receipt follows the token switch.
     let deadline = Instant::now() + WAIT;
-    while !over_uds("new-uds", &["health"]).status.success() {
-        assert!(Instant::now() < deadline, "{}", daemon.log());
+    loop {
+        let last = over_uds("new-uds", &["config", "last-reload"]);
+        assert!(last.status.success(), "{last:?}");
+        let receipt: serde_json::Value = serde_json::from_slice(&last.stdout).unwrap();
+        if receipt["record"]["outcome"] == "complete" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{receipt}");
         thread::sleep(Duration::from_millis(50));
     }
     active("new-*", "*");

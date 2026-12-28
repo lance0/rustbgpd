@@ -135,6 +135,11 @@ seconds by default) bounds the whole command, connection setup included, and
 exits 1 on expiry, saying whether SIGHUP was sent; if it was, the reload may
 still be running, so read `rbgp config last-reload` before sending another.
 
+If the reload changes the socket's bearer token, the old token can pass the
+first read but fail on the next poll. The error says `SIGHUP was sent` and
+the command exits 1. Read `rbgp config last-reload` with the new token.
+Using the new token before the daemon loads it fails before the signal.
+
 `mrt-dump` waits up to 31 minutes and also exits 1 on expiry, but its
 outcome differs. Disconnecting requests cancellation of an unfinished dump,
 including one still encoding or writing. The daemon waits for active blocking

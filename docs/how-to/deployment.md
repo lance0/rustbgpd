@@ -2047,6 +2047,76 @@ bytes). The JSON fields preserve `false` as an explicit negotiated result and
 omit values an older daemon did not expose; a missing live-session snapshot is
 reported separately by `negotiation_available`.
 
+## Rotate keys or replace a router
+
+### Rotate credentials
+
+Change authentication separately from policy. Keep a working management
+path and the old files until you verify the change. Stage complete files
+with the [required permissions](../reference/configuration.md#grpc-credential-file-permissions),
+then run `sudo -u rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml`.
+For SIGHUP, run `sudo systemctl reload rustbgpd` and check
+[`rbgp config last-reload`](../reference/operations.md#configuration-reload-sighup).
+Check the start time, outcome and pending restart fields. `complete` alone
+does not prove the other end switched.
+
+| Change | How to activate it | What to check |
+|---|---|---|
+| Neighbor or peer-group MD5 | Coordinate both ends. SIGHUP rebuilds each affected static session. | Expect a gap even with matching keys. A mismatch prevents reconnect. Check `rbgp neighbor ADDRESS` and the prefixes at both ends. |
+| Dynamic range MD5 | Change its group's password and send SIGHUP. The listener switches, but existing sockets keep the old key. | Once the peer is ready, use `rbgp neighbor ADDRESS reset` and have it reconnect. An old session still passing routes proves nothing about the listener. |
+| BGP TCP-AO | Install a non-preferred successor on both ends, select it as RNext, then delete the deprecated key. Use a separate SIGHUP per step. | Check [live KeyIDs and counters](../reference/operations.md#check-tcp-ao-readiness). At `awaiting_peer`, get traffic on the successor and repeat the identical reload. Wait for `idle` and matching desired/applied generations. Delete only when neither Current nor RNext uses the old key. |
+| API token | Replace the file at the same path and send SIGHUP. Supply the new token on the next RPC, even on an open connection. | Try `rbgp --token-file NEW health`, then check that the old token fails. An open watch survives. A refused `RenewLease` does not extend the deadline. |
+| API server key, certificate or client CA bundle | Replace files at the same paths and send SIGHUP. Rebuild clients with their new identity and trust roots. | Test fresh connections with both identities. Check [certificate dates and handshake logs](../reference/operations.md#native-grpc-certificate-expiry), not a running `WatchEvents` stream. |
+| [RTR](../reference/configuration.md#transport-authentication) MD5 or TCP-AO | Coordinate with the cache and restart rustbgpd. Native RTR uses TCP, not TLS or SSH. | Check `rbgp rpki caches` for a new accepted data set. A key mismatch prevents the handshake. |
+
+For a CA change, first trust both roots on each side that checks the
+changing certificates. Reload the server and rebuild client channels.
+Switch the leaf certificates and matching keys, preserving the client's
+role mapping. Test a new RPC before removing the old roots. Repeat the
+reload and client update, then verify that a fresh connection using only
+the retired chain fails. Replacing a client certificate alone does not
+revoke the old one. Expiry or removal of trust does not end an open TLS
+connection. Close existing channels to force a new handshake.
+
+Changing API credential paths or roles requires a restart. A failed
+credential reload keeps the old credentials on all listeners. Check for
+`parse.preflight` or `grpc_credentials.reload` before retrying. Config
+history stores inline keys and file paths, not copies of token or PEM files.
+A rollback can fail if a file is missing. It does not publish new file
+contents. To revert a file rotation, restore the files and send SIGHUP.
+
+### Replace the machine
+
+1. For a planned move, freeze writes and check `rbgp config status`. Confirm
+   or abort any pending change before backing up the config and its policy,
+   dataset and credential files. After a loss, use a known accepted backup.
+   Without the adjacent locator a pending candidate can boot as final.
+   An intact old locator can undo a newer config at the same path. Copying
+   the prior to a new inode breaks the journal's identity check. Preserve
+   the originals for [recovery](../reference/operations.md#what-state-persists)
+   rather than deleting a locator to make the daemon start.
+2. For the same address, stop or isolate the old machine before bringing up
+   the replacement. Use a private, fresh `runtime_state_dir` on the new host.
+   Do not copy a live directory, a GR marker or kernel ownership receipts.
+   Plan for a cold start: no sessions or routes transfer. A copied GR
+   marker can still signal a restart on a different machine. Without
+   `config-history/` you lose the old rollback targets. If you restore
+   history, preserve ownership and private modes and check `rbgp config history`.
+3. For a new reflector or route-server address, keep the old service up.
+   Add the new session on each neighbor before removing any old sessions.
+   Otherwise clients on separate servers can lose each other's routes
+   while both report `Established`.
+   Check that the new server has all the sources and that clients receive
+   the expected paths through it. Retire old sessions one at a time,
+   checking paths at the receivers after each removal.
+4. Check `rbgp health`, `rbgp neighbor`, `rbgp rpki caches` and the routes
+   at both ends. Have controllers compare `CheckLiveness.incarnation` on
+   reconnect. A new process has no injected rules or leases. On a changed
+   incarnation or `GENERATION_NOT_LIVE`, [replay the full desired state](../reference/api.md#leased-injection)
+   and retain the new generation. Verify `ListLeasedKeys` and the local
+   `ListFlowSpecRoutes` view (`received_peer_address = "0.0.0.0"`) before
+   checking the rules at the receivers.
+
 ## Package upgrade and rollback
 
 This is the canonical procedure for the release `.deb` and `.rpm` packages.
