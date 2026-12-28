@@ -2355,6 +2355,9 @@ and leave `NotFound` as a neutral fallback. Watch the session itself:
   down, contribution still in use), `syncing`, or `disconnected`, with the
   age in seconds of the last accepted End of Data. The retained contribution
   expires on the deadline set by that transaction unless replaced or flushed.
+  The cache's End of Data can replace your `expire_interval`; the interval in
+  use is `bgp_rpki_cache_effective_expire_seconds` in `rbgp metrics`. Set
+  [`max_expire_interval`](configuration.md#rpki) to limit it.
 
 `rbgp doctor` reads the same inventory from the daemon (`ListCaches`). The
 daemon-side `rpki.cache.<addr>.session` check is green while the session is
@@ -5170,10 +5173,12 @@ records for a later outage.
    - **Capability mismatch:** Check address family negotiation in OPEN logs
    - **MD5 mismatch:** Linux silently drops segments with a bad TCP MD5
      signature. The dialer can stay in `Connect` without a BGP NOTIFICATION
-     or TCP reset. Run `nstat -az TcpExtTCPMD5Failure` on the receiving side
-     before and after a connection attempt, in the peer's network namespace.
-     A rising count indicates signature failures across that namespace, not
-     which peer failed. Check the configured keys at both ends.
+     or TCP reset. Run `nstat -az TcpExtTCPMD5Failure TcpExtTCPMD5NotFound`
+     on the receiving side before and after a connection attempt, in the
+     peer's network namespace; without `nstat`, read `/proc/net/netstat`.
+     `TCPMD5Failure` rises for a wrong key, `TCPMD5NotFound` when the sender
+     uses no MD5. The counters cover the whole namespace, not one peer.
+     Check the configured keys at both ends.
      The `rbgp doctor` MD5 advisory covers static neighbors only. On a dynamic
      range the kernel can reject the SYN before there is a neighbor to report.
    - **TTL security:** Both GTSM speakers must transmit TTL / Hop Limit 255.
@@ -5304,7 +5309,9 @@ rather than reporting that every scope denies ASPA-invalid routes. Missing or un
 evidence is yellow, including `UNIMPLEMENTED` from an older daemon, and these warnings
 retain exit status 0.
 
-Doctor uses retained session transitions to estimate time in state. When
+Doctor uses retained session transitions to estimate time in state. For a
+peer in Connect or Active, the time runs from the first attempt to connect,
+not from the last retry. When
 the history cannot establish when a peer entered its current state, doctor
 reports an unknown duration instead of diagnosing a stuck session by age.
 It ignores timestamps that predate the daemon's possible start according

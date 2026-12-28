@@ -181,12 +181,17 @@ fn format_route_event_line(event: &RouteEvent) -> String {
     } else {
         format!(" reason={}", event.reason)
     };
+    let from_peer = if event.peer_address.is_empty() {
+        String::new()
+    } else {
+        format!(" from {}", event.peer_address)
+    };
     format!(
-        "[{}] {} {} from {}{}{}{}{}{}",
+        "[{}] {} {}{}{}{}{}{}{}",
         human_timestamp(event.timestamp_unix_ms),
         output::colored_event_type(format_event_type(event.event_type)),
         prefix,
-        event.peer_address,
+        from_peer,
         previous_peer,
         target_peer,
         reason,
@@ -3219,5 +3224,23 @@ mod tests {
             "--backfill requires a route-capable event stream"
         );
         assert_eq!(server.state.watch_events_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn withdrawn_route_event_with_empty_peer_omits_dangling_from() {
+        let withdrawn = RouteEvent {
+            event_type: RouteEventType::Withdrawn as i32,
+            prefix: "198.51.101.0".to_string(),
+            prefix_length: 24,
+            peer_address: String::new(),
+            previous_peer_address: "10.203.0.11".to_string(),
+            timestamp_unix_ms: 0,
+            event_id: 6,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_route_event_line(&withdrawn),
+            "[1970-01-01T00:00:00Z] withdrawn 198.51.101.0/24 previous=10.203.0.11 id=6"
+        );
     }
 }

@@ -1047,6 +1047,13 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     rows.field(0, "Prefixes Received", n.prefixes_received);
     rows.field(1, "IPv4 Unicast", n.prefixes_received_ipv4);
     rows.field(1, "IPv6 Unicast", n.prefixes_received_ipv6);
+    let other_families = n.prefixes_received.saturating_sub(
+        n.prefixes_received_ipv4
+            .saturating_add(n.prefixes_received_ipv6),
+    );
+    if other_families > 0 && has_non_unicast_family(n) {
+        rows.field(1, "Other Families", other_families);
+    }
     rows.field(0, "Prefixes Sent", prefixes_sent_label(n));
     if n.outbound_resync_pending == Some(true) {
         rows.field(
@@ -1293,15 +1300,27 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     rows.render()
 }
 
+fn has_non_unicast_family(n: &crate::proto::NeighborState) -> bool {
+    n.config.as_ref().is_some_and(|config| {
+        let unicast = |family: &String| matches!(family.as_str(), "ipv4_unicast" | "ipv6_unicast");
+        !config.families.iter().all(unicast)
+    })
+}
+
 /// The update group's desired count is not delivery evidence for a member
 /// awaiting resync; `rbgp rib advertised` reads its admitted state instead.
 fn prefixes_sent_label(n: &crate::proto::NeighborState) -> String {
-    match n.observed_prefixes_sent() {
-        None => format!("? (RIB: {})", n.rib_status_label()),
-        Some(count) if n.prefixes_sent_pending == Some(true) => {
-            format!("{count} (pending outbound resync)")
-        }
-        Some(count) => count.to_string(),
+    let Some(count) = n.observed_prefixes_sent() else {
+        return format!("? (RIB: {})", n.rib_status_label());
+    };
+    match (
+        has_non_unicast_family(n),
+        n.prefixes_sent_pending == Some(true),
+    ) {
+        (true, true) => format!("{count} (unicast only, pending outbound resync)"),
+        (true, false) => format!("{count} (unicast only)"),
+        (false, true) => format!("{count} (pending outbound resync)"),
+        (false, false) => count.to_string(),
     }
 }
 
@@ -2745,6 +2764,32 @@ mod tests {
     }
 
     #[test]
+    fn non_unicast_neighbor_detail_shows_other_families_and_unicast_only_sent() {
+        let state = crate::proto::NeighborState {
+            config: Some(crate::proto::NeighborConfig {
+                address: "10.0.0.1".to_string(),
+                families: vec!["ipv4_unicast".to_string(), "l3vpn_ipv4_unicast".to_string()],
+                ..Default::default()
+            }),
+            prefixes_received: 4,
+            prefixes_received_ipv4: 2,
+            prefixes_received_ipv6: 0,
+            prefixes_sent: Some(2),
+            prefixes_sent_pending: Some(false),
+            ..Default::default()
+        };
+        let human = collapse_value_padding(render_neighbor_detail_human(&state).as_bytes());
+        assert!(human.contains("Prefixes Received: 4\n"), "{human}");
+        assert!(human.contains("  IPv4 Unicast: 2\n"), "{human}");
+        assert!(human.contains("  IPv6 Unicast: 0\n"), "{human}");
+        assert!(human.contains("  Other Families: 2\n"), "{human}");
+        assert!(
+            human.contains("Prefixes Sent: 2 (unicast only)\n"),
+            "{human}"
+        );
+    }
+
+    #[test]
     fn neighbor_json_projection_covers_curated_state() {
         let response = crate::proto::ListNeighborsResponse {
             neighbors: vec![neighbor_projection_fixture()],
@@ -3249,7 +3294,7 @@ Reconnect In:                00:02:37
 Prefixes Received:           104
   IPv4 Unicast:              141
   IPv6 Unicast:              142
-Prefixes Sent:               105 (pending outbound resync)
+Prefixes Sent:               105 (unicast only, pending outbound resync)
 Outbound Resync:             pending for 00:02:43
 Recovery Fallback:           update_group_recovery_fallback-value (resync withdraws conservatively)
 Updates Received:            106

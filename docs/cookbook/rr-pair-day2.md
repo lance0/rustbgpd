@@ -202,12 +202,34 @@ fenced until settled. Full rules and failure states:
 
 ## Draining an RR for maintenance
 
+Before stopping either RR, check that clients have usable paths from the
+other one in every family. The reflectors distribute routes; the clients
+forward traffic. Then choose by how long the RR will be down.
+
+**A long or open-ended outage.** Take the RR's routes away before you stop it.
+Do not run `rbgp prepare-restart`: clients would keep the paths, and the
+stopped RR cannot withdraw them when an exit fails. On this RR, for every
+client:
+
+```bash
+rbgp neighbor <client> disable --reason "maintenance"
+```
+
+The client removes the routes at once, also with notification graceful
+restart (RFC 8538). Check its active paths, then stop the daemon. The
+sessions come back when the daemon starts.
+
+**A short restart.** Clients can keep the routes:
+
 ```bash
 sudo rbgp prepare-restart
 ```
 
-Before stopping either RR, check that clients have usable paths from the
-other one. The reflectors distribute routes; the clients forward traffic.
+The command prints how soon the daemon must be back. That time comes from
+`gr_restart_time` and `llgr_stale_time`: with the settings above 7 minutes,
+or 2 where the client did not negotiate LLGR. If the work can take longer,
+run `sudo rbgp prepare-restart --cancel` and use the first procedure.
+
 Read the per-neighbor list from `rbgp prepare-restart`. A dynamic client
 gets a Cease. With plain GR it drops the routes; with `notification
 graceful restart` (RFC 8538) it can keep them. The client has to initiate
@@ -222,12 +244,10 @@ Otherwise cancel with `sudo rbgp prepare-restart --cancel` and postpone
 the restart.
 
 Do not use `rbgp gshut --all` (RFC 8326 does not change iBGP `LOCAL_PREF`) or
-`rbgp shutdown` (it always sends Cease even after `prepare-restart`); leave out
-`prepare-restart` only when the RR will stay down rather than restarting.
-Even an ordinary stop sends a Cease that an RFC 8538 client can treat as
-a restart. If you need the stopped RR's paths gone, check for stale paths
-on the clients and wait for them to clear. A closed session alone does
-not prove the drain is complete.
+`rbgp shutdown` (it always sends Cease even after `prepare-restart`). An
+ordinary stop sends a Cease too, but an RFC 8538 client can treat it as a
+restart and keep the paths. So a closed session does not prove the drain is
+complete: look for stale paths on the clients.
 See [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
 
 Check `rbgp neighbor --wide` against the expected client list, including
