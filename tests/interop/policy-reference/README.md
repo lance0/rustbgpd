@@ -32,6 +32,12 @@ denial, MED, local preference, prepends and community edits on the wire:
 | VPN FlowSpec v4/v6 | export by family and RT, replace RT; no reflection | ignore rewrite, zero-length hop |
 | EVPN 1–5 | type, RT where present; prefix only for 5 | ignore import rewrite, reject export binding, preserve VTEP and labels |
 
+The IPv4 FlowSpec trial reflects a 241-octet rule with a two-octet length.
+For external EVPN type 5, both receivers must see the original VTEP and VXLAN
+encapsulation. Only the route-server member keeps non-transitive Link Bandwidth.
+The RTR trial changes origin and provider records with the filter on import,
+then repeats with the filter on export while every route stays selected.
+
 Other cases change RTR records, dataset files, policy bindings and neighbor
 sets, then reload or reconnect members of a 20-client route server. Dataset
 contents require SIGHUP; the API selects preloaded snapshots. Cross-check

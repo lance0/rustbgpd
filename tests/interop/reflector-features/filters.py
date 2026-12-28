@@ -4,7 +4,7 @@ import struct
 import time
 from lab import Router, attrs, reflect, wire
 
-ADD, CLEAR, DEFER, IMMEDIATE = 0, 0x80, 2, 1
+ADD, REMOVE, CLEAR, DEFER, IMMEDIATE = 0, 0x40, 0x80, 2, 1
 
 def inside(base, plen, offset=0):
     n = ipaddress.ip_network(base)
@@ -109,9 +109,13 @@ def run(rng):
         advertise(13, allowed); advertise(13, denied); c[24].expect(rows()); time.sleep(.1)
         old_filtered = rows(gate)
         c[22].expect(old_filtered, rule='filters.orf-dynamic', mutant=rows())
+        # Remove the exact exception, not the overlapping length range.
+        c[22].send(orf_update(fam, [(REMOVE, *first[0][1:])], IMMEDIATE))
+        remaining = rows(lambda p: orf_permits(first[1:], p))
+        c[22].expect(remaining, rule='filters.orf-remove-one', mutant=rows())
         replaced = (ADD, False, 1, oroutes[0], 0, 0)
         c[22].send(orf_update(fam, [(CLEAR, False, 0, None), replaced], IMMEDIATE))
-        c[22].expect(rows(lambda p: orf_permits([replaced], p)), rule='filters.orf-replace', mutant=old_filtered)
+        c[22].expect(rows(lambda p: orf_permits([replaced], p)), rule='filters.orf-replace', mutant=remaining)
         cleared = rows(lambda p: orf_permits([replaced], p))
         c[22].send(orf_update(fam, [(CLEAR, False, 0, None)], IMMEDIATE))
         c[22].expect(rows(), rule='filters.orf-clear', mutant=cleared)

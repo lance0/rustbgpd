@@ -47,13 +47,18 @@ def decode(body):
     return [(family, data.take(len(data.data) - data.pos), 0, attrs | {"hop": nh})]
 
 
-def inputs(f, kind, n):
+def inputs(f, kind, n, *, long_flow=False):
     v6 = f in ("v6", "vpn6", "lu6", "flow6")
     prefix = f"2001:db8:{n}::/48" if v6 else f"10.5.{n}.0/24"
     hop = "2001:db8::1" if v6 else "192.0.2.1"
     attrs: dict = dict(origin=0, path=[64500], lp=100, med=n, comm=[64500 * 65536 + 1])
     if f in FLOW:
         nlri = bytes([9, 1, 48, 0, 32, 1, 13, 184, 0, n]) if v6 else bytes([5, 1, 24, 10, 5, n])
+        if long_flow:
+            # RFC 8955 §4: a 241-octet rule needs the two-octet length f0 f1.
+            # Five destination octets, port type, 116 small ports and one u16.
+            ports = b"".join(bytes([1, port]) for port in range(1, 117))
+            nlri = b"\xf0\xf1" + nlri[1:] + b"\x04" + ports + b"\x91\x01\xbb"
         attrs["ext"] = ["8006000000000000"]
         mp = pack("!HBBB", 2 if v6 else 1, 133, 0, 0) + nlri
         return (
@@ -198,7 +203,7 @@ def trial(root, f, kind=0):
         expected = [{} for _ in sinks]
         stored = {}
         for n in range(1, 4):
-            prefix, hop, attrs, nlri, msg = inputs(f, kind, n)
+            prefix, hop, attrs, nlri, msg = inputs(f, kind, n, long_flow=f == "flow" and n == 3)
             source.sendall(msg)
             route = {
                 "prefix": prefix,
@@ -259,6 +264,43 @@ def trial(root, f, kind=0):
             hits.insert(0, 0)
         check(stats(cli, "export", SINK), (2, hits), family)
         print("reflected", family, kind, flush=True)
+
+
+def evpn_external(root):
+    """Compare the same EVPN attributes at a member and an ordinary external peer."""
+    options = 'families = ["l2vpn_evpn"]\ndisable_ipv4_unicast = true'
+    external = "127.0.0.4"
+    peers = neighbor(SOURCE, 65101, options=options) + neighbor(SINK, 65102, options=options)
+    peers += f"""
+[[neighbors]]
+address = "{external}"
+remote_asn = 65103
+import_policy_chain = ["pass"]
+export_policy_chain = ["pass"]
+{options}
+"""
+    with running(root, config(root, peers)) as (stack, daemon, _):
+        member, edge, source = [
+            connect(stack, daemon, addr, asn, ["evpn"])
+            for addr, asn in [(SINK, 65102), (external, 65103), (SOURCE, 65101)]
+        ]
+        # RT, VXLAN encapsulation (type 8), non-transitive Link Bandwidth.
+        common = ["0002fde800000001", "030c000000000008"]
+        both = common + ["4004fe4d49742400"]
+        a = dict(origin=0, path=[65101], nh="192.0.2.1", ext=both)
+        nlri = wire._nlri("evpn", "5:1", False)
+        source.sendall(wire.update("evpn", [("5:1", 0)], [], a))
+
+        def attributes(body):
+            for family, key, pid, values in decode(body):
+                yield family, key, pid, (values["hop"], values["ext"])
+
+        hop = ip_address(a["nh"]).packed
+        settle(
+            [member, edge], [{}, {}], [{nlri: (hop, both)}, {nlri: (hop, common)}],
+            attributes, family="evpn",
+        )
+        print("EVPN external encapsulation and link bandwidth passed", flush=True)
 
 
 def received_extended_hop(root):
@@ -360,6 +402,8 @@ def run():
     wire._NAMES[2, 133] = "flow6"
     with TemporaryDirectory() as folder:
         received_extended_hop(Path(folder))
+    with TemporaryDirectory() as folder:
+        evpn_external(Path(folder))
     for afi in (1, 2):
         with TemporaryDirectory() as folder:
             vpn_flow(Path(folder), afi)
