@@ -278,6 +278,15 @@ impl GroupKey {
         left == right
     }
 
+    fn mixed_vpn_reload(&self) -> bool {
+        self.target_is_rr_client
+            && !self.target_is_ebgp
+            && !self.per_client_best
+            && !self.owns_evpn
+            && (self.sendable_ipv4_unicast || self.sendable_ipv6_unicast)
+            && (self.sendable_vpnv4 || self.sendable_vpnv6)
+    }
+
     /// PR-1's deliberately narrow transition shape: unicast only, with no
     /// RTC/VPN participation hidden in an otherwise groupable key.
     fn is_unicast_only(&self) -> bool {
@@ -844,7 +853,7 @@ pub(in crate::manager) struct GroupRibOut {
     /// emit, membership delta, join, and resync recompute-by-walk. A
     /// dirty window may drift them; the member's resync recompute
     /// restores exactness. Non-RTC groups keep the O(1) synthesis.
-    vpn_member_counts: AddrMap<PeerId, [i64; 2]>,
+    pub(in crate::manager) vpn_member_counts: AddrMap<PeerId, [i64; 2]>,
     /// ADR-0126 Decision 3 exception lane: the per-prefix runner-up
     /// sidecar of a per-client-best group. Populated only where a
     /// distinct-source permitted runner-up exists — O(overlapped
@@ -2677,6 +2686,14 @@ impl GroupRibOut {
             .get(&member)
             .map_or(0, |counts| counts[2] + counts[3]);
         self.table.vpn_len().saturating_sub(own)
+    }
+
+    pub(in crate::manager) fn vpn_denials(&self) -> impl Iterator<Item = &VpnDenialRecord> {
+        self.vpn_policy_denied.values()
+    }
+
+    pub(in crate::manager) fn vpn_permit_label(&self) -> Option<&PolicyLabel> {
+        self.permit_policy_label.as_ref()
     }
 
     /// Recompute (and store) a member's advertised VPN counts from the

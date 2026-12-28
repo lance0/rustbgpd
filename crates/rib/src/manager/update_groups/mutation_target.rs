@@ -143,7 +143,10 @@ impl RibManager {
         } else {
             self.policy_transition_member_ready(peer, true)
         };
-        if !ready || source_group.export_chain.as_ref() == policy || !source_key.is_unicast_only() {
+        if !ready
+            || source_group.export_chain.as_ref() == policy
+            || !(source_key.is_unicast_only() || source_key.mixed_vpn_reload())
+        {
             return None;
         }
         let input = self.installed_group_classifier_input(peer, policy);
