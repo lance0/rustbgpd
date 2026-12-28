@@ -378,7 +378,10 @@ impl RibManager {
         source: usize,
         clients: impl Iterator<Item = PeerId> + Clone,
     ) -> Option<Box<ReloadComparison>> {
-        let encoded = clients.clone().find_map(|peer| {
+        // A client with a refused route would refuse it here too, and the
+        // commit would have to encode the whole table for the others.
+        let mut ready = clients.clone().filter(|&p| !self.vpn_client_behind(p));
+        let encoded = ready.find_map(|peer| {
             Some(PagedEncodings {
                 peer,
                 encoder: self.peer_export_encoders.get(&peer)?.snapshot(),

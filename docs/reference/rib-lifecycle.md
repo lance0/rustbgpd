@@ -52,7 +52,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Kept private: ORF | Initial table **one turn**, at the first ROUTE-REFRESH; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command. From 10,000 routes, the unicast table of a client without an update group before and after goes out in **pages** behind the command, one client after the other; otherwise a whole-table resync each. Not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Kept private: Add-Path send, ORR vantage, a policy that reads the client, conditional advertisement, slow-peer isolation | Initial unicast table **paced** from 10,000 routes, also with per-client best and while a restart holds one of two unicast families; with an outbound prefix limit, **one turn**. Measured at 400,000 routes only for a policy that reads the client | As ORF | As ORF; not measured with several paths | One turn per request | As ORF | As ORF; not measured with several paths | Large fanout uses narrow key pages for Add-Path. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
-| Unicast plus EVPN or VPN | Grouped single-best reflector clients with unicast and VPN, optionally RT-Constrain: unicast **paced** from 10,000 routes, VPN and RT-Constrain one turn each. Unicast of a client that is kept private as in that row. Any other unicast table beside VPN or EVPN **one turn**. Large private EVPN and single-best VPN **paced**; grouped VPN **one turn**. Empty RT interest skips private VPN and EVPN inventories | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection and fanout **paced**. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
+| Unicast plus EVPN or VPN | Grouped single-best reflector clients with unicast and VPN, optionally RT-Constrain: unicast **paced** from 10,000 routes, VPN and RT-Constrain one turn each. Unicast of a client that is kept private as in that row. Any other unicast table beside VPN or EVPN **one turn**. Large private EVPN and single-best VPN **paced**; grouped VPN **one turn**. Empty RT interest skips private VPN and EVPN inventories | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Grouped single-best reflector clients with unicast and VPN, optionally RT-Constrain: the unicast destination table in **pages** from 10,000 routes, VPN compared in the shared last turn. Otherwise members **paced** by command. Not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection and fanout **paced**. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
 | Group member holding a private family | With at most 1,024 FlowSpec rules and no other family: unicast **paced**, rules sent as the pages start. Large private EVPN as above. Otherwise the private family is built in the initial-table turn | Private family staged per receiver | EVPN, labeled, FlowSpec or BGP-LS cursor; far behind: a capture of the group table. FlowSpec beside a unicast resync: as when the session comes up | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
@@ -1681,6 +1681,31 @@ paths: it always re-evaluates and distributes in one turn
   statements on a busy machine. A second reload or a restore that arrives
   before a client's session has taken the rules of the first one from its
   queue moves that client on its own.
+  Single-best reflector clients that share unicast and VPN, with or without
+  RT-Constrain, can use the build as well, but not with FlowSpec or another
+  private family. Only the unicast table is built in pages. The commit turn
+  reads both VPN tables once and sorts their rows by route targets. It then
+  compares each distinct RT-Constrain interest with each distinct set of route
+  targets, up to 6,400,000 times. Its time grows with VPN routes, and with
+  interests times sets. The turn also measures the messages of the new VPN
+  routes once for each distinct wire encoding, about 60 to 70 ms for 100,000
+  routes. An encoding includes the local address of the session, so clients
+  that connect to one loopback pay once. Clients that want the same routes
+  share one list, and each session skips the routes it is the source of. The
+  turn stops adding
+  lists once they take as much memory as the rows of the old and new unicast
+  and VPN tables together. A client that would need another list or comparison
+  keeps its old policy until its own command
+  (`authoritative_cohort/ineligible_shape`). So does a client that is behind,
+  has a refused route or has no room in its queue, whether at the start or by
+  the commit; the others use the pages. A client left out for want
+  of room or for a refused VPN route takes no part of the memory limit, but its
+  interest counts as compared. Each client that moves also
+  reads the RT-Constrain table once. All of them together read no more rows
+  there than those tables have, or 10,000 if that is more; the others also wait
+  for their own command. A family that a restart selection hold may still hold
+  rules out the paged build for these clients
+  ([`mixed_work.rs`](../../crates/rib/src/manager/tests/first_group_build/authoritative_reload/mixed_work.rs)).
   A hold on FlowSpec alone still keeps back learned rules. A possible
   unicast selection hold rules out this build unless
   one unicast family is already waiting with no selected routes and the
@@ -1734,7 +1759,8 @@ paths: it always re-evaluates and distributes in one turn
   ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
   If the comparison no longer fits the tables, one turn compares them again
   and counts the cause under `reload_build`. Each page also encodes the routes
-  it compared, for the first client in the batch that has an encoder, and
+  it compared, for the first client in the batch that has an encoder (with VPN
+  routes, the first one that is also not behind and has no refused route), and
   keeps the length of the longest message. The last turn compares only that
   length with the limit of every client that encodes in the same way. If it
   does not fit one of them, or a route could not be encoded, the last turn
@@ -1857,7 +1883,8 @@ paths: it always re-evaluates and distributes in one turn
   (ungrouped, still in its initial replay or a paced reconcile, per-client
   best outside a shared cohort, with an outbound prefix limit, held by a
   selection deferral that cannot prove the member holds its group's rows, or
-  sending EVPN, VPN, labeled unicast, FlowSpec or BGP-LS) is handed back, and the peer
+  sending EVPN, VPN outside a paged build, labeled unicast, FlowSpec or BGP-LS)
+  is handed back, and the peer
   manager applies them a few per command (`walk_paced_export_policies` in
   [`policy.rs`](../../src/peer_manager/policy.rs)). A command takes as
   many members as are predicted to fit 250 ms and always at least one;

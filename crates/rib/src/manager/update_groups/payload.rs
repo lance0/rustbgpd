@@ -1420,7 +1420,7 @@ impl BatchedTransitionCounters {
 
 /// A failed walk belongs to the chain, not to each client that replays
 /// its verdict. Keep only the bounded kind counts until the group is owned.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::manager) struct GroupEvalErrors(smallvec::SmallVec<[(&'static str, u64); 1]>);
 
 impl GroupEvalErrors {
@@ -1456,7 +1456,7 @@ impl GroupEvalErrors {
 /// per-peer path would have recorded (split horizon skips the eval for
 /// the route's own source). Integer adds only; no per-(prefix × peer)
 /// prometheus lookups (design §6).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::manager) struct GroupEvalAccumulator {
     pub(in crate::manager) errors: GroupEvalErrors,
     pub(super) totals: Vec<(Option<PolicyLabel>, PolicyAction, u64)>,
@@ -1471,14 +1471,15 @@ pub(super) fn bump_eval_row(
     rows: &mut Vec<(Option<PolicyLabel>, PolicyAction, u64)>,
     policy: Option<&PolicyLabel>,
     action: PolicyAction,
+    n: u64,
 ) {
-    if let Some((_, _, n)) = rows
+    if let Some((_, _, total)) = rows
         .iter_mut()
         .find(|(p, a, _)| *a == action && p.as_ref() == policy)
     {
-        *n += 1;
+        *total += n;
     } else {
-        rows.push((policy.cloned(), action, 1));
+        rows.push((policy.cloned(), action, n));
     }
 }
 
@@ -1544,20 +1545,33 @@ impl GroupEvalAccumulator {
         }
     }
 
+    /// Count `n` equal verdicts on routes of `source`.
+    pub(in crate::manager) fn add(
+        &mut self,
+        policy: Option<&PolicyLabel>,
+        action: PolicyAction,
+        source: PeerId,
+        n: u64,
+    ) {
+        bump_eval_row(&mut self.totals, policy, action, n);
+        bump_eval_row(
+            self.per_source.entry(source).or_default(),
+            policy,
+            action,
+            n,
+        );
+    }
+
     /// Record one chain evaluation for the route sourced by `source`.
     pub(in crate::manager) fn record(&mut self, evaluation: &PolicyEvaluation, source: PeerId) {
         if let Some(error) = &evaluation.eval_error {
             self.errors.add(error.kind.label(), 1);
         }
-        bump_eval_row(
-            &mut self.totals,
+        self.add(
             evaluation.matched_policy.as_ref(),
             evaluation.action,
-        );
-        bump_eval_row(
-            self.per_source.entry(source).or_default(),
-            evaluation.matched_policy.as_ref(),
-            evaluation.action,
+            source,
+            1,
         );
         self.last = Some((evaluation.matched_policy.clone(), evaluation.action, source));
     }

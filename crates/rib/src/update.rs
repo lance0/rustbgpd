@@ -1528,7 +1528,7 @@ pub struct OutboundRouteUpdate {
     /// this envelope. Transport rejects an envelope whose snapshot is absent
     /// or belongs to another encoder implementation.
     pub exact_export_snapshot: Option<Arc<dyn ExactExportSnapshot>>,
-    /// Optional source peer omitted from the shared unicast announce view.
+    /// Optional source peer omitted from the shared unicast or VPN announce view.
     /// Set by preflighted shared group fanout when transport-side exclusion
     /// is exactly equivalent to materializing the member's split-horizon
     /// view.
