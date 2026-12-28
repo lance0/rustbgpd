@@ -864,3 +864,24 @@ async fn a_crash_latched_peer_reports_its_own_admin_state() {
     mgr.enable_peer(key(PEER)).await.unwrap();
     assert_eq!(admin_owners(&mut mgr).await, [None; 3]);
 }
+
+/// A session that was already replaced can report its exit late. That exit
+/// must not count against the current session or replace it.
+#[tokio::test]
+async fn a_late_exit_of_a_replaced_session_leaves_the_current_one_alone() {
+    let mut mgr = manager_with_peer();
+    let current = mgr.peers[&key(PEER)].session_id();
+    let replaced = mgr.allocate_session_id();
+    mgr.register_session(replaced, &key(PEER));
+    let crashes = crash_count(&mgr);
+    mgr.handle_session_notification(SessionNotification::TaskExited {
+        session_id: replaced,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: PEER,
+        cause: "late exit".into(),
+    })
+    .await;
+    assert_eq!(mgr.peers[&key(PEER)].session_id(), current);
+    assert_eq!(crash_count(&mgr), crashes);
+    assert!(mgr.session_crash_error(&key(PEER)).is_none());
+}

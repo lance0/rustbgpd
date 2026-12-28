@@ -1861,3 +1861,26 @@ async fn repeated_inbound_drop_logs_are_throttled() {
         assert_eq!(throttle(&mut mgr).should_log(), Some(4), "{peer_addr}");
     }
 }
+
+#[tokio::test]
+async fn promote_pending_inbound_keeps_the_primary_when_candidate_rejects_the_sync() {
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let handle = fake_peer_handle(
+        addr,
+        SessionState::Idle,
+        None,
+        Arc::new(FakePeerCounters::default()),
+    );
+    insert_test_managed_peer(&mut mgr, addr, handle, false);
+    attach_test_pending_inbound(&mut mgr, addr, closed_peer_handle(), 2);
+    assert!(
+        !mgr.promote_pending_inbound_unless_backoff(&key(addr), None)
+            .await,
+        "a candidate that cannot take the current settings must not replace the primary"
+    );
+    let managed = &mgr.peers[&key(addr)];
+    assert!(managed.pending_inbound.is_none());
+    assert_eq!(managed.session_id(), 1, "the primary session is kept");
+    assert!(!mgr.retiring_sessions.contains_key(&2));
+}
