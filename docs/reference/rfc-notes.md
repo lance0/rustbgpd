@@ -70,6 +70,13 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   There is no per-peer list of routes withheld by origin validation. Check
   each candidate with `rbgp rib --prefix <prefix> advertised <peer> --explain`;
   `received --rejected` shows import decisions instead.
+- **Origin validation of labeled routes (RFC 6811 §2).** Labeled IPv4 and
+  IPv6 unicast routes (SAFI 4) are not checked against RPKI data. Import and
+  export policy always sees `not found` for them, so a rule that rejects
+  `invalid` never matches. Filter these routes by prefix and origin AS.
+- **Expired RPKI data (RFC 8210 §6).** Expired data is dropped on time, but
+  routes keep their previous validation state until the RIB has applied the
+  change. While a large table change is in progress, that can take longer.
 
 ### Advertisements
 
@@ -115,6 +122,13 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   Network Field (3/10) or Malformed AS_PATH (3/11), or just the address
   for Invalid NEXT_HOP (3/8). Treat-as-withdraw sends no NOTIFICATION.
   Inspect the original UPDATE for all errors and the full attribute header.
+- **KEEPALIVE spacing (RFC 4271 §4.4).** If the peer reads slowly and a
+  write blocks, an overdue KEEPALIVE goes out as soon as the write ends and
+  the next one a full interval later. Missed ones are not sent in addition.
+- **Restart timers (RFC 4724 §4.2).** The restart and stale-route timers
+  start when the RIB handles the loss of the session, not at the loss
+  itself. On a busy RIB, a neighbor's retained routes can stay slightly
+  longer than the timer says.
 
 ---
 
@@ -458,7 +472,8 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 
 ### §4.4 — KEEPALIVE Message
 
-- Sent at negotiated hold_time / 3 interval.
+- Sent at negotiated hold_time / 3 interval. A blocked write
+  [delays a KEEPALIVE and shifts the later ones](#session-troubleshooting).
 - If hold_time is 0, no KEEPALIVEs are sent or expected.
 
 ### §4.5 — NOTIFICATION Message

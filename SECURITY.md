@@ -72,6 +72,13 @@ Severity follows impact. A feature's alpha status does not lower it.
 - **Other High vulnerabilities:** Prioritized for the next patch release
 - **Medium and Low vulnerabilities:** Patched in the next milestone release
 
+### Compatibility of Security Fixes
+
+From 1.0.0, a security fix keeps the
+[v1 contract](docs/reference/v1-stable-contract.md#compatibility-rules)
+whenever a compatible fix exists. If none does, the fix may break a listed
+interface within 1.x, and the advisory gives the migration steps.
+
 ### CVE Assignment
 
 Qualifying vulnerabilities are published as GitHub Security Advisories

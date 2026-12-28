@@ -91,9 +91,10 @@ In particular:
 - `rustbgpd --check-mrt`, its text and its `rustbgpd-check-mrt/1` JSON are
   outside the inventory and may change between releases
   ([offline import check](../how-to/offline-import-check.md)).
-- Files under `runtime_state_dir` remain outside the inventory; the
-  contract's [on-disk runtime state](v1-stable-contract.md#on-disk-runtime-state)
-  section records how each reader treats older and newer versions today.
+- File formats under `runtime_state_dir` remain outside the inventory. From
+  1.0.0, a newer 1.x release still reads or migrates the
+  [listed state files](v1-stable-contract.md#on-disk-runtime-state) of an older
+  1.x release. Going back is not promised.
 - Unlisted RPCs and CLI commands remain alpha. For an inventoried CLI command,
   only the dimensions named by the inventory are stable; flags and output are
   not stable by implication.

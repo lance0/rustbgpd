@@ -17,6 +17,35 @@ Use `--list` for the package and soak commands. After those runs, repeat with
 `--only manual` and the **same `--out`** to check their receipts. Require
 `N of N checks passed` and exit 0. Keep `summary.json` and each run's logs.
 
+The checks include four 24-hour soaks on the candidate commit: route server,
+route reflector, EVPN route reflector, and configuration reload. All four must
+pass every [precommitted gate](../soaks/soak-acceptance-gates.md) of their
+scenario. A soak of an older release does not count.
+
+### From the candidate to 1.0.0
+
+1.0.0 may differ from the candidate that passed the soaks only in version
+numbers and text. The soaks then count for 1.0.0 and are not repeated. Check
+this with bash on the release commit, before the tag:
+
+```bash
+rc=v1.0.0-rc.N   # the candidate that the four soaks ran on
+old=${rc#v}
+paths=(. ':(exclude)*.md' ':(exclude)changelog.d')
+git diff --no-renames --name-only "$rc" HEAD -- "${paths[@]}" |
+  while IFS= read -r file; do
+    cmp -s <(git show "$rc:$file" | sed "s/${old//./\\.}/1.0.0/g") \
+      <(git show "HEAD:$file") || echo "changed: $file"
+  done
+git diff --no-renames --summary "$rc" HEAD -- "${paths[@]}"
+```
+
+- [ ] The commands print nothing, not even an error. Otherwise, read every file
+      they name: only a published crate's version and explanatory text in
+      `docs/reference/v1-stable-surface.json` may have changed.
+- [ ] Any other difference, including one in a test, script, workflow, or
+      example, needs a new candidate and new soaks.
+
 ## Automated (CI)
 
 The core `.github/workflows/ci.yml` and `.github/workflows/interop.yml`

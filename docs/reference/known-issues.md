@@ -1358,6 +1358,7 @@ resolved.
   but not when a default or static route still resolved the next hop.
   Before replacing both reflectors, [test Add-Path and multihop
   BFD](../cookbook/route-reflector.md#prepare-for-the-failure-of-an-exit).
+  A next-hop check is planned after 1.0, without a date.
 
 - **An export-policy change can finish after the reload returns.** With
   at least 10,000 unicast routes, eligible clients outside update groups

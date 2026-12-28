@@ -7,7 +7,8 @@
 evidence, not a hard tagging gate); 2026-09-21 (the RFC 8212 posture pair is
 promoted into the frozen config inventory — see the amendment below);
 2026-10-19 (the inventoried role set has grown beyond the original count — see
-the amendment below)
+the amendment below); 2026-12-28 (soaks on the candidate, security fixes that
+cannot be compatible, and state files within 1.x — see the amendment below)
 
 ## Decisions recorded
 
@@ -269,6 +270,29 @@ segment, VTEP, IRB and dataplane behavior stay in the alpha `evpn` role. The
 The decision itself is unchanged: the frozen surface is exactly the inventory
 as of the tagging release, and adding a role is an explicit, reviewed act. The
 table records the set on this date; the inventory remains authoritative.
+
+## Amendment (2026-12-28): soaks, security exception and state files
+
+The project owner decided three open points before the first candidate.
+
+- **Soaks (E2).** Four 24-hour soaks gate the tag instead of two: route server,
+  route reflector, EVPN route reflector and configuration reload. They run on
+  the release candidate. 1.0.0 may then differ from that candidate only in
+  version numbers and text, which the
+  [release checklist](../project/release-checklist.md#from-the-candidate-to-100)
+  checks with a diff. The receipts named under E2 stay as history and no longer
+  satisfy it.
+- **Security fixes (deprecation policy).** A security fix may break a frozen
+  surface within 1.x, but only if no compatible change can remove the
+  vulnerability. The advisory gives the migration steps. Any other breaking
+  change still waits for a new major version.
+- **State files.** From 1.0.0, a newer 1.x release reads or migrates the durable
+  state that an older 1.x release wrote for the stable roles. The
+  [contract](../reference/v1-stable-contract.md#on-disk-runtime-state) lists the
+  files. This replaces, for those files, the statement under *What v1.0 freezes*
+  that commit-confirm formats have no such promise. The formats themselves stay
+  outside the inventory and may change. State of alpha features, config history
+  and caches are not covered, and going back is not promised.
 
 ## Consequences
 
