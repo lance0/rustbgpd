@@ -100,7 +100,7 @@ pub fn refuse_retired_journal(path: &Path) -> Result<(), String> {
 /// stage beside it is opened `O_NOFOLLOW`. Config-file writes use
 /// [`stage_atomic`], which deliberately writes through an operator's symlink.
 pub(crate) fn write_state_atomic(path: &Path, bytes: &[u8]) -> Result<(), AtomicPublishError> {
-    stage_target(path.to_path_buf(), bytes, true)
+    stage_target(path.to_path_buf(), bytes)
         .map_err(|error| AtomicPublishError::NotPublished(name_write_failure(path, &error)))?
         .commit()
 }
@@ -132,7 +132,10 @@ pub(crate) fn write_state_at(
 /// config last-persist marker on its boot path).
 #[cfg(test)]
 pub(crate) fn write_state_hint(path: &Path, bytes: &[u8]) -> Result<(), AtomicPublishError> {
-    stage_target(path.to_path_buf(), bytes, false)
+    let parent = parent_dir(path)
+        .and_then(|parent| File::open(parent))
+        .map_err(|error| AtomicPublishError::NotPublished(name_write_failure(path, &error)))?;
+    stage_target_at(parent, path.to_path_buf(), bytes, false)
         .map_err(|error| AtomicPublishError::NotPublished(name_write_failure(path, &error)))?
         .publish_with(|_| Ok(()))
 }
@@ -430,7 +433,7 @@ fn stage_atomic_inner(path: &Path, bytes: &[u8]) -> io::Result<StagedWrite> {
     };
     #[cfg(target_os = "linux")]
     refuse_mount_point(&target)?;
-    stage_target(target, bytes, true)
+    stage_target(target, bytes)
 }
 
 /// `rename(2)` cannot replace a file that is itself a mount point, which is
@@ -451,11 +454,10 @@ fn refuse_mount_point(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Write `bytes` to a locked, identity-checked stage beside `target`, and
-/// fsync it when `durable`.
-fn stage_target(target: PathBuf, bytes: &[u8], durable: bool) -> io::Result<StagedWrite> {
+/// Write `bytes` to a locked, identity-checked, fsynced stage beside `target`.
+fn stage_target(target: PathBuf, bytes: &[u8]) -> io::Result<StagedWrite> {
     let parent = File::open(parent_dir(&target)?)?;
-    stage_target_at(parent, target, bytes, durable)
+    stage_target_at(parent, target, bytes, true)
 }
 
 fn stage_target_at(
