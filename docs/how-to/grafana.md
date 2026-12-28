@@ -242,8 +242,9 @@ the last increment ages out:
   lost, while `state_query_timeout` and `no_stats_available` mean one periodic
   report was omitted and will be retried on the next tick. An increment alone does not prove that the
   Route Monitoring stream diverged or reset; `bmp_stream_diverged` is the
-  authoritative per-peer divergence signal. A lost Loc-RIB update can
-  leave collectors stale until they reconnect. At shutdown, `channel_closed`
+  authoritative per-peer divergence signal. After a lost Loc-RIB update
+  the daemon closes the connection of each `loc_rib` collector, connects
+  again and sends a fresh dump. At shutdown, `channel_closed`
   can also count changes after the BMP manager has stopped. Check the
   fresh dump after reconnect. An `encode_error` can recur on every dump
   until the selected route changes. A collector-side drop affects only

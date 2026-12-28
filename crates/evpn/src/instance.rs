@@ -246,7 +246,7 @@ pub struct EvpnInstance {
     /// lands; persisted on the domain type so the operator-facing
     /// config doesn't churn between phases.
     pub advertise_svi_mac: bool,
-    /// MACs operator wants pinned with the RFC 7432 §15.4 "sticky"
+    /// MACs operator wants pinned with the RFC 7432 §15.2 "sticky"
     /// MAC Mobility extended community when this VTEP originates a
     /// Type 2 for them. The flag is not a static FDB — rustbgpd does
     /// not synthesize routes for these MACs, it only sets the sticky

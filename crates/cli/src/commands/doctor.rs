@@ -1370,7 +1370,7 @@ fn outbound_resync_check(identity: &str, n: &crate::proto::NeighborState) -> Opt
         (
             CheckStatus::Warn,
             format!(
-                "peer {identity} outbound resync has been pending for {age} (retried every second); inspect bgp_peer_outbound_queue_depth{{peer=\"{label}\"}} and the peer's receive path"
+                "peer {identity} outbound resync has been pending for {age}: either the peer reads too slowly, a policy or dataset change still goes out in pages, or a restart hold covers its routes (nothing is retried until the hold ends); inspect bgp_peer_outbound_queue_depth{{peer=\"{label}\"}}, the peer's receive path and `rbgp neighbor {identity}`"
             ),
         )
     } else {
@@ -4875,7 +4875,7 @@ fn last_sighup_reload_check(response: &GetLastSighupReloadResponse) -> Check {
                 (
                     CheckStatus::Warn,
                     format!(
-                        "latest SIGHUP {} is still converging: {} peer(s) have a RIB outbound resync pending, oldest for {}s (retried every second); find them with `rbgp neighbor` (Outbound Resync) and inspect bgp_rib_outbound_dirty_peers",
+                        "latest SIGHUP {} is still converging: {} peer(s) have a RIB outbound resync pending, oldest for {}s; find them with `rbgp neighbor` (Outbound Resync) and inspect bgp_rib_outbound_dirty_peers",
                         record.outcome,
                         convergence.pending_peers,
                         convergence.oldest_pending_seconds

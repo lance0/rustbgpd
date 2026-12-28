@@ -323,7 +323,7 @@ async fn inject_svi_mac(
     let key = svi_mac_key(inst, mac);
     // SVI MAC origination uses no mobility seq (no contender to
     // defend against — this is a steady-state advertisement of the
-    // bridge's own MAC). The sticky bit (RFC 7432 §15.4) is set
+    // bridge's own MAC). The sticky bit (RFC 7432 §15.2) is set
     // when the operator listed the bridge MAC in `sticky_macs` —
     // ADR-0056 is explicit that this is the supported way to mark
     // an SVI MAC sticky on origination.
@@ -1010,7 +1010,7 @@ mod tests {
 
     /// ADR-0056: when the bridge MAC is listed in
     /// `[[evpn_instances]].sticky_macs`, the originated SVI Type 2
-    /// must carry the RFC 7432 §15.4 MAC Mobility extended community
+    /// must carry the RFC 7432 §15.2 MAC Mobility extended community
     /// with `sticky=true`. Without this, the ADR's "operators can
     /// mark the SVI MAC sticky via `sticky_macs`" guarantee is a lie.
     #[tokio::test]

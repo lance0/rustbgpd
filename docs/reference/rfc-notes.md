@@ -3096,7 +3096,7 @@ or finite.
   consumption (origination of the bridge's own MAC on
   instance-Ready via `InstanceDataplaneStatus.bridge_mac`),
   `sticky_macs` config schema (ADR-0056 — listed MACs originated
-  with the RFC 7432 §15.4 sticky bit), sub-second mobility
+  with the RFC 7432 §15.2 sticky bit), sub-second mobility
   convergence (Gate 7c — EVPN-keyed `EvpnRouteEvent` broadcast in
   `crates/rib`; the 5 s poll stays as `Lagged` / cold-start
   backstop), and MAC-with-IP Type 2 origination via ARP/ND

@@ -3510,7 +3510,7 @@ pub struct AsPathPrependConfig {
 ///   gated on dataplane readiness for the instance.
 /// - `sticky_macs` — list of MAC addresses (`aa:bb:cc:dd:ee:ff` form)
 ///   that, when learned by the local kernel, are originated with the
-///   RFC 7432 §15.4 "sticky" bit set in the MAC Mobility extended
+///   RFC 7432 §15.2 "sticky" bit set in the MAC Mobility extended
 ///   community. **Not** a static FDB: rustbgpd does not synthesize
 ///   Type 2s for these MACs; the flag only marks them on origination.
 ///   Empty by default. See ADR-0056.
@@ -3558,7 +3558,7 @@ pub struct EvpnInstanceConfig {
     /// Off by default.
     #[serde(default)]
     pub advertise_svi_mac: bool,
-    /// MACs to be originated with the RFC 7432 §15.4 sticky bit when
+    /// MACs to be originated with the RFC 7432 §15.2 sticky bit when
     /// the local kernel learns them. Textual form: `aa:bb:cc:dd:ee:ff`
     /// (six two-digit hex octets, either case). Empty by default. See ADR-0056.
     #[serde(default)]

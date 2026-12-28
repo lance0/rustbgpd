@@ -63,7 +63,7 @@ families = ["l2vpn_evpn"]
 #                          bridge whose link-layer address the kernel
 #                          reports, and withdraws on bridge-MAC change
 #                          or NotReady transition.
-#   - sticky_macs         : MACs to mark with the RFC 7432 §15.4 sticky
+#   - sticky_macs         : MACs to mark with the RFC 7432 §15.2 sticky
 #                           bit when this VTEP originates a Type 2 for
 #                           them. NOT a static FDB — the daemon does
 #                           not synthesize routes for these MACs; it
