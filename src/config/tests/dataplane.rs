@@ -1804,3 +1804,150 @@ table_id = 100
         other => panic!("expected managed-VRF collision rejection, got {other:?}"),
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of config section validation refusals"
+)]
+fn uncovered_config_section_refusals_name_field_and_fix() {
+    for (body, expected) in [
+        (
+            "name = \"\"\ntable_id = 1000\nmetric = 200",
+            "name must not be empty",
+        ),
+        (
+            "name = \"1edge\"\ntable_id = 1000\nmetric = 200",
+            "name \"1edge\": must match ^[a-zA-Z][a-zA-Z0-9_-]*$",
+        ),
+        (
+            "name = \"edge\"\ntable_id = 1000\nmetric = 200\nfamilies = []",
+            "families must not be empty",
+        ),
+        (
+            "name = \"edge\"\ntable_id = 1000\nmetric = 200\nfamilies = [\"ipv4_unicast\", \"ipv4_unicast\"]",
+            "duplicate family \"ipv4_unicast\"",
+        ),
+    ] {
+        let toml = format!("{}\n[[fib_tables]]\n{body}\n", valid_toml());
+        let err = parse(&toml).unwrap_err();
+        let ConfigError::InvalidFibTable { reason } = err else {
+            panic!("expected InvalidFibTable, got {err}");
+        };
+        assert!(
+            reason.contains(expected),
+            "expected {expected:?} in {reason:?}"
+        );
+    }
+
+    let toml = format!("{}\n[[bfd_profiles]]\nname = \"\"\n", valid_toml());
+    let err = parse(&toml).unwrap_err();
+    let ConfigError::InvalidBfd { reason } = err else {
+        panic!("expected InvalidBfd, got {err}");
+    };
+    assert_eq!(reason, "bfd_profile name must not be empty");
+
+    for (rows, expected) in [
+        (
+            concat!(
+                "[[managed_netdevs.bridges]]\nname = \"br100\"\nvlan_filtering = false\n",
+                "[[managed_netdevs.bridges]]\nname = \"br100\"\nvlan_filtering = false\n",
+            ),
+            "duplicate managed bridge name \"br100\"",
+        ),
+        (
+            "[[managed_netdevs.svd_vxlans]]\nname = \"svd\"\nlocal = \"10.0.0.1\"\nbridge = \"br100\"\nlearning = true\n",
+            "learning=true is unsupported",
+        ),
+        (
+            "[[managed_netdevs.svd_vxlans]]\nname = \"svd\"\nlocal = \"10.0.0.1\"\nbridge = \"br100\"\n",
+            "must match at least one [[evpn_instances]] row with bridge_vlan",
+        ),
+        (
+            concat!(
+                "[[managed_netdevs.vrfs]]\nname = \"vrf100\"\ntable_id = 5000\n",
+                "[[managed_netdevs.vrfs]]\nname = \"vrf100\"\ntable_id = 5001\n",
+            ),
+            "duplicate managed netdev name \"vrf100\"",
+        ),
+        (
+            concat!(
+                "[[managed_netdevs.l3vxlans]]\nname = \"l3vxlan100\"\nvni = 5000\nlocal = \"10.0.0.1\"\nvrf = \"vrf100\"\nrouter_mac = \"02:00:00:00:00:01\"\n",
+                "[[managed_netdevs.l3vxlans]]\nname = \"l3vxlan100\"\nvni = 5001\nlocal = \"10.0.0.1\"\nvrf = \"vrf100\"\nrouter_mac = \"02:00:00:00:00:02\"\n",
+            ),
+            "duplicate managed netdev name \"l3vxlan100\"",
+        ),
+        (
+            "[[managed_netdevs.bridges]]\nname = \"\"\nvlan_filtering = false\n",
+            "managed netdev name must not be empty",
+        ),
+        (
+            "[[managed_netdevs.bridges]]\nname = \"..\"\nvlan_filtering = false\n",
+            "managed netdev name \"..\" is reserved",
+        ),
+        (
+            "[[managed_netdevs.bridges]]\nname = \"sixteenchars0000\"\nvlan_filtering = false\n",
+            "Linux ifname maximum is 15",
+        ),
+    ] {
+        let toml = format!(
+            "{}\n[managed_netdevs]\nowner_token = \"leaf-1\"\n{rows}",
+            valid_toml()
+        );
+        let err = parse(&toml).unwrap_err();
+        let ConfigError::InvalidManagedNetdev { reason } = err else {
+            panic!("expected InvalidManagedNetdev, got {err}");
+        };
+        assert!(
+            reason.contains(expected),
+            "expected {expected:?} in {reason:?}"
+        );
+    }
+
+    for (rows, expected) in [
+        (
+            concat!(
+                "[[managed_netdevs.svd_vxlans]]\nname = \"svd-a\"\nlocal = \"10.0.0.1\"\nbridge = \"br100\"\n",
+                "[[managed_netdevs.svd_vxlans]]\nname = \"svd-a\"\nlocal = \"10.0.0.1\"\nbridge = \"br200\"\n",
+            ),
+            "duplicate managed netdev name \"svd-a\"",
+        ),
+        (
+            concat!(
+                "[[managed_netdevs.svd_vxlans]]\nname = \"svd-a\"\nlocal = \"10.0.0.1\"\nbridge = \"br100\"\n",
+                "[[managed_netdevs.svd_vxlans]]\nname = \"svd-b\"\nlocal = \"10.0.0.1\"\nbridge = \"br100\"\n",
+            ),
+            "duplicate bridge \"br100\"",
+        ),
+    ] {
+        let toml = format!(
+            "{}\n[[evpn_instances]]\nvni = 100\nrd = \"10.0.0.100:100\"\n\
+             route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.100\"\n\
+             bridge = \"br100\"\nbridge_vlan = 10\n\n\
+             [managed_netdevs]\nowner_token = \"leaf-1\"\n{rows}",
+            valid_toml()
+        );
+        let err = parse(&toml).unwrap_err();
+        let ConfigError::InvalidManagedNetdev { reason } = err else {
+            panic!("expected InvalidManagedNetdev, got {err}");
+        };
+        assert!(
+            reason.contains(expected),
+            "expected {expected:?} in {reason:?}"
+        );
+    }
+
+    let long_owner = "a".repeat(64);
+    let toml = format!(
+        "{}\n[managed_netdevs]\nowner_token = {long_owner:?}\n\n[[managed_netdevs.bridges]]\nname = \"br100\"\nvlan_filtering = false\n",
+        valid_toml()
+    );
+    let err = parse(&toml).unwrap_err();
+    let ConfigError::InvalidManagedNetdev { reason } = err else {
+        panic!("expected InvalidManagedNetdev, got {err}");
+    };
+    assert!(
+        reason.contains("managed_netdevs.owner_token is 64 bytes; maximum is 63"),
+        "{reason}"
+    );
+}

@@ -519,3 +519,16 @@ fn restricted_dialout_candidates_check_each_credential_before_reading() {
         assert!(limits.protected_files.contains(path));
     }
 }
+
+#[test]
+fn gnmi_dialout_empty_target_name_rejected() {
+    let toml = gnmi_dialout_toml("").replace("name = \"collector-a\"", "name = \"\"");
+    let err = parse(&toml).unwrap_err();
+    let ConfigError::InvalidGnmiDialout { reason } = err else {
+        panic!("expected InvalidGnmiDialout, got {err}");
+    };
+    assert!(
+        reason.contains("targets[0]: name must not be empty"),
+        "{reason}"
+    );
+}
