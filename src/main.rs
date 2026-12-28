@@ -1519,9 +1519,11 @@ fn check_credential_file_warnings(listeners: &[GrpcListenerConfig]) -> usize {
     let generation = listener.credential_store.load();
     for warning in generation.file_warnings() {
         print_framed_warning(
-            "gRPC credential file is readable beyond the daemon",
+            "check gRPC credential file permissions",
             &format!(
-                "{warning}.\nA bearer token or private key grants operator access to whoever can read it."
+                "--check uses your effective user and group as the daemon identity.\n\
+                 If the service runs under another account, rerun as the service user before changing permissions.\n\
+                 {warning}."
             ),
         );
     }

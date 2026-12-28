@@ -96,8 +96,10 @@ Preferred posture:
   [client certificate revocation](configuration.md#grpc-client-certificate-revocation)).
   Config loading checks file
   readability and PEM framing. After staging replacement files at the
-  configured paths, run `rustbgpd --check --strict /etc/rustbgpd/config.toml`
-  before SIGHUP or restart: both `--check`
+  configured paths, check them as the service user before SIGHUP or restart:
+  `sudo -u rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml`
+  for the packaged service. Running as root checks against root's group and
+  can flag a correct `0640 root:rustbgpd` key. Both `--check`
   modes also run startup credential staging, parsing the certificates,
   private key, and client CA bundle and checking the cert/key match without
   binding listeners. This validates the files at check time; it does not prove

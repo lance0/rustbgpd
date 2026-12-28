@@ -165,18 +165,10 @@ fn assess_inner(
     if problems.is_empty() {
         return Verdict::Accept;
     }
-    let group = daemon.map_or_else(
-        || "<daemon group>".to_string(),
-        |daemon| {
-            nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(daemon.gid))
-                .ok()
-                .flatten()
-                .map_or_else(|| daemon.gid.to_string(), |group| group.name)
-        },
-    );
+    // An offline check may run as root, not the eventual service account.
     Verdict::Warn(format!(
         "{label} file {name:?} (mode {mode:04o}, owner {uid}:{gid}) is {}; restrict it with \
-         `chmod 600` owned by the daemon user, or mode 0640 owned by root:{group}",
+         `chmod 600` owned by the daemon user, or mode 0640 owned by root with the daemon's primary group",
         problems.join(" and ")
     ))
 }
