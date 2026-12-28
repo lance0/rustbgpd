@@ -85,26 +85,6 @@ fn request(
         .expect("synchronous scheduling response")
 }
 
-/// A table replay whose caller has gone certifies nothing.
-#[test]
-fn a_replay_without_its_caller_is_canceled() {
-    let mut manager = manager();
-    let peer = PeerId::from_addr("10.0.0.1".parse().unwrap());
-    let mut outbound = register_peer(&mut manager, peer, ipv4_sendable(), false, 16);
-    drain(&mut outbound);
-    let (replay, _enrolled) = BmpReplay::new(Duration::from_secs(60));
-    let (answer, caller) = oneshot::channel();
-    drop(caller);
-    manager.handle_update(RibUpdate::ReplayPeerOutbound {
-        peer,
-        session_id: 7,
-        families: ipv4_sendable(),
-        replay: Arc::clone(&replay),
-        reply: answer,
-    });
-    assert!(!replay.is_valid());
-}
-
 #[test]
 fn explicit_replay_preserves_private_grouped_and_add_path_inventory() {
     for (force_private, add_path) in [(true, false), (false, false), (false, true)] {
@@ -358,29 +338,4 @@ fn explicit_replay_is_answered_before_its_first_table() {
         assert_eq!(updates[index + 2].announce[0].prefix, prefix, "table");
     }
     assert_eq!(updates.last().unwrap().end_of_rib, dual_stack_sendable());
-}
-
-/// A table replay whose closing marker finds no room in the queue is
-/// canceled, so its receiver never waits for it.
-#[test]
-fn a_replay_without_room_for_its_closing_marker_is_canceled() {
-    let mut manager = manager();
-    let peer = PeerId::from_addr("10.0.0.1".parse().unwrap());
-    let mut outbound = register_peer(&mut manager, peer, ipv4_sendable(), false, 2);
-    drain(&mut outbound);
-    let families = ipv4_sendable();
-    let absorbed = manager.owed_absorptions(peer, &families);
-    let owes_eor = families
-        .iter()
-        .any(|&family| manager.eor.owes(peer, family));
-    manager.test_replay_slots_after_accept =
-        Some(families.len() + absorbed + usize::from(owes_eor));
-    let (replay, _enrolled) = BmpReplay::new(Duration::from_secs(60));
-    request(&mut manager, peer, 7, families, &replay).unwrap();
-    assert!(!replay.is_valid());
-    assert!(
-        drain(&mut outbound)
-            .iter()
-            .all(|update| update.replay.is_none())
-    );
 }

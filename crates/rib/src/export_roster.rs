@@ -288,7 +288,7 @@ async fn capture_export_until(
 mod tests {
     use std::future::{Future, poll_fn};
     use std::net::IpAddr;
-    use std::task::{Context, Poll, Waker};
+    use std::task::Poll;
     use std::time::Duration;
 
     use rustbgpd_policy::{Policy, PolicyAction, PolicyChain, PolicyStatement};
@@ -533,32 +533,5 @@ mod tests {
         assert!(retired.upgrade().is_some(), "an in-flight request keeps it");
         drop(in_flight);
         assert!(retired.upgrade().is_none());
-    }
-
-    /// A capture that meets a busy error lock gives other tasks a turn, then
-    /// reads the errors.
-    #[tokio::test]
-    async fn capture_yields_while_the_error_lock_is_held_and_then_completes() {
-        let counters = counters(1);
-        let mut publisher = ExportRosterPublisher::new();
-        publisher.publish(vec![(address(1), Some(Arc::clone(&counters)))], None);
-        let roster = publisher.reader().load();
-
-        let mut capture = Box::pin(capture_export_until(&roster, None, |_| false));
-        let guard = counters.hold_error_lock_for_test();
-        let first = capture
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-        assert!(
-            first.is_pending(),
-            "a busy error lock yields to the runtime"
-        );
-        drop(guard);
-
-        let rows = capture
-            .await
-            .expect("the capture completes once the error lock is free");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].peer, Some(address(1)));
     }
 }

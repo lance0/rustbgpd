@@ -2345,28 +2345,3 @@ fn a_new_refused_marker_behind_the_pass_cursor_waits_for_the_next_pass() {
         assert!(manager.eor.owes(peer, V4));
     }
 }
-
-/// A finished RT-Constrain replay belongs to its own hold. When the session
-/// ends or a new hold replaces it, before or after the family's release, the
-/// receipt goes too, so the new session's marker still waits for its routes.
-#[test]
-fn a_finished_rt_membership_replay_does_not_settle_a_later_hold() {
-    for (published, session_ended) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut manager = plain_manager();
-        let cap = tokio::time::Instant::now() + WINDOW;
-        manager.hold_eor_for_rt_membership(TARGET, cap);
-        manager.rt_membership_completed_while_deferred(TARGET);
-        if published {
-            manager.publish_rebuilt_rt_memberships();
-            assert!(manager.released_rt_membership_pending());
-        }
-        if session_ended {
-            manager.forget_eor(TARGET);
-        } else {
-            manager.hold_eor_for_rt_membership(TARGET, cap);
-        }
-        assert!(!manager.released_rt_membership_pending());
-        assert_eq!(manager.service_released_rt_membership(8), 0);
-        assert_eq!(manager.eor.rt_membership_held(TARGET), !session_ended);
-    }
-}

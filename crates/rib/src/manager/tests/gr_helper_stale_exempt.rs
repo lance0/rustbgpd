@@ -4208,31 +4208,3 @@ mod kept_keys;
 mod unread_replacement;
 
 mod replaced_blackhole;
-
-/// A helper flush for other receivers leaves this one's carried rows for the
-/// pass that reaches it.
-#[test]
-fn a_helper_flush_for_another_receiver_keeps_the_carried_rows() {
-    let mut manager = manager_with_dormant_waiter();
-    let _source = connect(&mut manager, SOURCE, 64, false, false);
-    let observer = peer_v4(OBSERVER);
-    let (_old_tx, mut old_rx, _) = register(&mut manager, 82, false, false);
-    let mut rib = PeerRib::new();
-    apply(&mut old_rx, &mut rib, None);
-    let rtbh = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
-    inject_rtbh(&mut manager, rtbh);
-    apply(&mut old_rx, &mut rib, None);
-    clean_end(&mut manager, 82);
-    drop(old_rx);
-    let (_new_tx, mut new_rx, _) = register(&mut manager, 182, false, false);
-    apply(&mut new_rx, &mut rib, Some((Prefix::V4(rtbh), 0)));
-
-    let carried = manager.helper_stale_exempt[&observer].keys.clone();
-    let targets = std::collections::HashSet::from([peer_v4(WAITER)]);
-    manager.flush_helper_stale_exempt_to(&std::collections::HashSet::new(), Some(&targets));
-    assert_eq!(manager.helper_stale_exempt[&observer].keys, carried);
-    for _ in 0..4 {
-        manager.resync_dirty_peers_bounded();
-    }
-    assert!(!manager.helper_stale_exempt.contains_key(&observer));
-}

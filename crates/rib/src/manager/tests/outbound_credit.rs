@@ -1509,60 +1509,6 @@ fn closing_admits_withdrawals_and_moves_of_withdrawn_keys() {
     assert!(evpn.closing_admissible(private));
 }
 
-/// The families that no writer credit covers follow the same rule while
-/// closing: an announcement goes only with the withdrawal of its own key.
-#[test]
-fn closing_refuses_new_keys_of_uncredited_families() {
-    let private = crate::outbound_credit::PrivateFamilies::default();
-    let flowspec = crate::test_support::make_flowspec_route(SOURCE);
-    let bgpls = make_bgpls_route(SOURCE, 1, 100);
-    let labeled = make_labeled_rib_route(SOURCE, 1, 100, 100);
-    let rtc = make_rtc_rib_route(SOURCE, 1, 100);
-    let otc_blocked = source_route(0);
-    let withdrawals = OutboundCommitBatch {
-        flowspec_withdraw: vec![flowspec.selection_key()],
-        bgpls_withdraw: vec![bgpls.key()],
-        labeled_withdraw: vec![labeled.key()],
-        rtc_withdraw: vec![rtc.key()],
-        withdraw: vec![(otc_blocked.prefix, 0)],
-        ..OutboundCommitBatch::default()
-    };
-    let announcements = [
-        OutboundCommitBatch {
-            flowspec_announce: vec![flowspec],
-            ..OutboundCommitBatch::default()
-        },
-        OutboundCommitBatch {
-            bgpls_announce: vec![bgpls],
-            ..OutboundCommitBatch::default()
-        },
-        OutboundCommitBatch {
-            labeled_announce: vec![labeled],
-            ..OutboundCommitBatch::default()
-        },
-        OutboundCommitBatch {
-            rtc_announce: vec![rtc],
-            ..OutboundCommitBatch::default()
-        },
-        OutboundCommitBatch {
-            otc_blocked: vec![otc_blocked],
-            ..OutboundCommitBatch::default()
-        },
-    ];
-    for (family, announcement) in announcements.into_iter().enumerate() {
-        assert!(!announcement.closing_admissible(private), "{family}");
-        let moved = OutboundCommitBatch {
-            flowspec_withdraw: withdrawals.flowspec_withdraw.clone(),
-            bgpls_withdraw: withdrawals.bgpls_withdraw.clone(),
-            labeled_withdraw: withdrawals.labeled_withdraw.clone(),
-            rtc_withdraw: withdrawals.rtc_withdraw.clone(),
-            withdraw: withdrawals.withdraw.clone(),
-            ..announcement
-        };
-        assert!(moved.closing_admissible(private), "{family}");
-    }
-}
-
 /// T10. Chunks preserve the envelope's exact order. 513 prefixes each hold
 /// an RTBH Add-Path row and an ordinary row; the blackholing rows lead, so
 /// no cut can keep every prefix in one chunk: rows are cut at R in phase

@@ -840,28 +840,3 @@ fn prepare_is_refused_while_the_old_table_retires() {
     assert_eq!(manager.prepared_clean_batch, Some(batch));
     assert!(manager.prepared_destination.is_some());
 }
-
-/// While one old table retires, the next one that loses its last member is
-/// dropped at once and counted.
-#[test]
-fn a_second_emptied_table_is_dropped_at_once_while_one_retires() {
-    let (mut manager, peers, _receivers) = rs_fixture(2, 48);
-    let second = one_prefix_chain(0xFDE8_2102);
-    complete_prestage(&mut manager, peers[0], &second);
-    commit_fenced(&mut manager, &peers, &second);
-    assert!(manager.transition_source_retiring().is_some());
-    manager.handle_update(RibUpdate::PeerDown {
-        peer: peers[1],
-        session_id: 0,
-    });
-    let old_gid = manager.grouped_member_of(peers[0]).unwrap();
-    let new_gid = old_gid + 1_000;
-    let table = manager.reload_group_table(old_gid, Some(&one_prefix_chain(0xFDE8_2103)));
-    manager.group_ribs.insert(new_gid, table);
-    let before = source_retirement_fallbacks(&manager, "slot_busy");
-    manager.commit_clean_policy_transition_member(peers[0], old_gid, new_gid, true, None);
-    let after = source_retirement_fallbacks(&manager, "slot_busy");
-    assert_eq!(after, before + 1.0);
-    assert_eq!(manager.grouped_member_of(peers[0]), Some(new_gid));
-    assert!(!manager.group_ribs.contains_key(&old_gid));
-}

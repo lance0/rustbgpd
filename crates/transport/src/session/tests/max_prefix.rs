@@ -4317,3 +4317,66 @@ async fn add_path_receive_cap_vpn_labeled_matches_a_per_key_model() {
         "{updates} updates, {withheld_total} withheld"
     );
 }
+
+/// A policy change that also makes the bound a shutdown applies it to the
+/// paths already received, in IPv6 as in IPv4.
+#[tokio::test]
+async fn a_policy_change_enforces_the_ipv6_path_limit() {
+    let (mut session, _rib, mut notify, _server) =
+        notifying_session(mode_config(MaxPrefixAction::Warning)).await;
+    let family = (Afi::Ipv6, Safi::Unicast);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![family];
+    negotiated.peer_route_refresh = true;
+    negotiated
+        .add_path_families
+        .insert(family, AddPathMode::Both);
+    install_test_negotiated_session(&mut session, negotiated);
+    session.config.max_prefixes_received_ipv6 = Some(10);
+    session.config.peer.paths_limit_receive_max = 1;
+    for path_id in 0..2 {
+        let next_hop = "2001:db8::2".parse().unwrap();
+        let mut reach = empty_nonunicast_reach(Afi::Ipv6, Safi::Unicast, next_hop);
+        reach.announced = vec![NlriEntry {
+            path_id,
+            prefix: Prefix::V6(v6_prefix(1)),
+        }];
+        session
+            .process_update(nonunicast_update(
+                nonunicast_accepted_attrs(),
+                reach,
+                None,
+                true,
+            ))
+            .await;
+    }
+    assert_eq!(session.known_prefix_refcounts[&Prefix::V6(v6_prefix(1))], 2);
+    let mut limits = crate::handle::ImportLimits::from(&session.config);
+    limits.max_prefix_action = MaxPrefixAction::Shutdown;
+    let (reply, done) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: Some(Box::new(limits)),
+            policy: Some(Box::new(PolicyChain::new(vec![]))),
+            install: crate::handle::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
+            reply,
+        })
+        .await;
+    done.await.unwrap().unwrap();
+    let notice = notify.try_recv().expect("path limit shutdown notice");
+    assert!(
+        matches!(
+            notice,
+            SessionNotification::MaxPrefixExceeded {
+                family: Some((Afi::Ipv6, Safi::Unicast)),
+                path_limit: true,
+                count: 2,
+                bound: 1,
+                ..
+            }
+        ),
+        "{notice:?}"
+    );
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+}

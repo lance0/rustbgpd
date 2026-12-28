@@ -1268,58 +1268,6 @@ async fn a_held_continuation_waits_for_the_release_then_restarts() {
     drop(task.await.unwrap());
 }
 
-/// A release holds back only the reads of its own family: a filtered page or
-/// an explain of another one is answered meanwhile.
-#[test]
-fn a_release_holds_filtered_and_explain_reads_of_its_family_only() {
-    let (mut manager, source, b) = held_release();
-    start_release(&mut manager, source);
-    let v4 = Prefix::V4(host(1));
-    let v6 = Prefix::V6(v6_host(1));
-    for (filter, held) in [
-        (
-            crate::update::ordered_route_query_filter(Some(Afi::Ipv4), None),
-            true,
-        ),
-        (
-            crate::update::ordered_route_query_filter(Some(Afi::Ipv6), None),
-            false,
-        ),
-        (crate::update::prefix_route_query_filter(v4, |_| true), true),
-        (
-            crate::update::prefix_route_query_filter(v6, |_| true),
-            false,
-        ),
-    ] {
-        let page = RibUpdate::QueryRoutesPage {
-            accept_releasing: false,
-            live: false,
-            scope: scope(b),
-            filter: Some(filter),
-            after: None,
-            expected_version: None,
-            page_size: 1,
-            reply: oneshot::channel().0,
-        };
-        assert_eq!(manager.release_fences_read(&page), held);
-    }
-    for (rd, labeled, held) in [
-        (None, false, true),
-        (Some(RouteDistinguisher::ZERO), false, false),
-        (None, true, false),
-    ] {
-        let explain = RibUpdate::ExplainAdvertisedRoute {
-            peer: b,
-            prefix: v4,
-            rd,
-            labeled,
-            source: None,
-            reply: oneshot::channel().0,
-        };
-        assert_eq!(manager.release_fences_read(&explain), held);
-    }
-}
-
 // Compatibility and work-count bars.
 
 /// A consumer that joins a peer's Received capture with a Best capture

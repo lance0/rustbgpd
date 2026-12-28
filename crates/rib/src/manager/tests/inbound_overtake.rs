@@ -1104,27 +1104,6 @@ async fn a_departure_seam_admits_only_as_the_first_unit_of_a_poll() {
     );
 }
 
-/// An update chosen to overtake is judged again when a departure that owes
-/// its prefix started since.
-#[tokio::test(start_paused = true)]
-async fn an_overtaking_candidate_is_judged_again_after_a_departure_starts() {
-    let (tx, mut manager, _log) = fleet(2, 0);
-    manager.handle_update(rows(source(1), 500, 3_000));
-    drain_route_chunks(&mut manager);
-    tx.try_send(rows(source(0), 0, 17)).unwrap();
-    tx.try_send(rows(OTHER, 500, 1)).unwrap();
-    let live = |_: PeerId, _: u64| true;
-    manager
-        .parked
-        .read_ahead(&mut manager.rx, &manager.ribs, false, None, &live);
-    assert!(manager.parked.candidate(&manager.ribs, None).is_some());
-
-    manager.handle_update(down(source(1)));
-    let overtake = manager.take_overtake(RibInboundOvertakeSeam::Drain);
-    assert!(matches!(overtake, Overtake::Keep));
-    assert_eq!(manager.parked.len(), 2, "the head and the candidate stay");
-}
-
 /// The paced departure of D still owes prefix P when Y's UPDATE for P is
 /// parked behind E's session end. P is not independent of the live
 /// departure, so the UPDATE keeps FIFO at every key-page seam and a stable

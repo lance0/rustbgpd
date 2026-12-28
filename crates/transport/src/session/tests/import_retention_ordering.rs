@@ -1260,3 +1260,31 @@ async fn a_withheld_replay_drop_releases_the_captured_rollback_read() {
     );
     assert_eq!(rib.loc_rib_count().await, 0, "the withdrawn row is gone");
 }
+
+/// The request to end retained routes names one peer and session. It must
+/// not remove another session's routes, or those of a live session.
+#[tokio::test]
+async fn end_retained_through_ignores_other_identities_and_live_sessions() {
+    async fn refused(session: &mut PeerSession, peer: PeerId, through: u64) -> bool {
+        let (reply, mut answer) = oneshot::channel();
+        let _ = session
+            .handle_command(PeerCommand::EndRetainedThrough {
+                peer,
+                through,
+                reply,
+            })
+            .await;
+        matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Closed))
+    }
+
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (peer, id) = (session.rib_peer(), session.session_identity.id);
+    assert!(refused(&mut session, peer, id + 1).await, "other session");
+    let other = PeerId::from_addr("192.0.2.9".parse().unwrap());
+    assert!(refused(&mut session, other, id).await, "other peer");
+    assert!(rib_rx.try_recv().is_err());
+
+    enter_test_fsm_established(&mut session);
+    assert!(refused(&mut session, peer, id).await, "live session");
+    assert!(rib_rx.try_recv().is_err());
+}

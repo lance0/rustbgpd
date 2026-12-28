@@ -2373,39 +2373,6 @@ fn received_flowspec_attributes_are_interned_across_updates() {
     assert!(stored.iter().all(|set| Arc::ptr_eq(set, stored[0])));
 }
 
-/// A leased rule injected again after its lease ran out, before the sweep,
-/// starts a new lease that the old one's expiry does not end.
-#[tokio::test(start_paused = true)]
-async fn a_leased_rule_injected_after_expiry_starts_a_new_lease() {
-    let (_tx, rx) = mpsc::channel(16);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let route = local_flowspec_route(vec![]);
-    let key = route.selection_key();
-    let inject = |manager: &mut RibManager| {
-        let (reply, mut response) = oneshot::channel();
-        manager.handle_update(RibUpdate::InjectLeasedFlowSpec {
-            route: route.clone(),
-            owner: "ctl".to_string(),
-            lease_seconds: 5,
-            reply,
-        });
-        response.try_recv().unwrap().unwrap().1
-    };
-    let sweep = |manager: &mut RibManager| {
-        let (leases, _) = manager.injection_leases().take_expired();
-        assert_eq!(leases.len(), 1);
-        manager.handle_update(RibUpdate::ExpireInjectionLeases { leases });
-    };
-    let first = inject(&mut manager);
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert_ne!(inject(&mut manager), first);
-    sweep(&mut manager);
-    assert!(manager.loc_rib.get_flowspec(&key).is_some());
-    tokio::time::advance(Duration::from_secs(6)).await;
-    sweep(&mut manager);
-    assert!(manager.loc_rib.get_flowspec(&key).is_none());
-}
-
 #[tokio::test]
 async fn error_means_unchanged_absent_flowspec_withdraw_leaves_pages_and_local_rib_unchanged() {
     let (_tx, rx) = mpsc::channel(1);

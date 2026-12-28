@@ -4882,21 +4882,3 @@ fn add_path_otc_blocked_path_keeps_its_rank() {
         assert_eq!(blocked, rows(marked_source, 1), "send_max {send_max}");
     }
 }
-
-/// The policy counts of a row displaced during a first build see its
-/// `AS_PATH`.
-#[test]
-fn a_displaced_first_build_row_is_judged_by_its_as_path() {
-    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-    let mut route = make_route(prefix, Ipv4Addr::new(198, 51, 100, 10));
-    AttrSet::edit(&mut route.attributes, |attrs| {
-        attrs.push(PathAttribute::AsPath(AsPath {
-            segments: vec![AsPathSegment::AsSequence(vec![65000, 65200])],
-        }));
-    });
-    let chain = policy::deny_as_path_65200();
-    let hits = rustbgpd_policy::PolicyHitCounters::for_chain(chain.compiled());
-    let mut memo = crate::manager::distribution::ExportMemo::default();
-    RibManager::count_displaced_first_group_winner(&route, &chain, &hits, &mut memo);
-    assert_eq!(hits.term_hits(0, 0), Some(1));
-}

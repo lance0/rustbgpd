@@ -552,6 +552,30 @@ path = "customers.txt"
         assert_eq!(envelope.manifest.datasets[0].kind, v2::DatasetKind::Asn);
     }
 
+    /// Rollback compares the stored source digest, which covers each dataset's
+    /// kind, with the reloaded sources.
+    #[test]
+    fn a_community_dataset_keeps_its_kind_and_digest_in_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = external_source_fixture(dir.path());
+        fs::write(dir.path().join("customers.txt"), "65000:42\n").unwrap();
+        fs::write(
+            dir.path().join("lib.rpol"),
+            "dataset community-set customers\npolicy inbound { term rest { reject } }\n",
+        )
+        .unwrap();
+        let snapshot = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        let history = dir.path().join("history");
+        record_accepted(&history, &snapshot).unwrap();
+        let RollbackPayload::V2 {
+            manifest,
+            source_sha256,
+            ..
+        } = read_mixed_rollback(&history, &list_mixed(&history).unwrap()[0]).unwrap();
+        assert_eq!(manifest.datasets[0].kind, v2::DatasetKind::Community);
+        assert_eq!(source_sha256, snapshot.source_sha256());
+    }
+
     #[test]
     fn record_outcome_is_explicit_and_oversize_records_metadata() {
         // An oversized accepted snapshot adds one metadata row and identical
@@ -752,9 +776,10 @@ listen_port = 179
         config.neighbors[0].description.as_mut().unwrap().push('x');
         let large = AcceptedConfigSnapshot::from_config_for_test(config);
         assert_eq!(large.normalized_toml().len(), v2::MAX_TOML + 1);
-        record_accepted(dir.path(), &large).unwrap();
+        record_accepted_at(dir.path(), None, &large, Some("deployer")).unwrap();
         let entries = list_mixed(dir.path()).unwrap();
         assert_eq!(entries[0].status, HistoryStatus::MetadataOnly);
+        assert_eq!(entries[0].principal.as_deref(), Some("deployer"));
         assert_eq!(
             entries[0].normalized_toml_bytes,
             Some((v2::MAX_TOML + 1) as u64)

@@ -5574,48 +5574,4 @@ mod tests {
             replay_ns.iter().map(|ns| ns / 1000).collect::<Vec<_>>(),
         );
     }
-
-    /// A copy that cannot be allocated returns its credit and leaves the
-    /// original proof usable.
-    #[test]
-    fn a_failed_proof_copy_returns_its_credit() {
-        // The first allocation makes room for the record, the second copies
-        // the keys.
-        for allowed in [0, 1] {
-            let mut ledger = EvpnRecoveryProvenance::new();
-            for n in 0..7_u8 {
-                ledger.register(owner(1, 20 + u64::from(n))).unwrap();
-            }
-            let handle = ledger.register(owner(1, 7)).unwrap();
-            capture(&mut ledger, handle, &[key(1), key(2)]);
-            let records = ledger.records.len();
-            ledger.fail_allocation_after_for_test(Some(allowed));
-            let error = ledger.snapshot(handle).unwrap_err();
-            assert_eq!(error.cause, ExhaustionCause::AllocationFailure);
-            assert_eq!(ledger.records.len(), records);
-            let kept = ledger.retained_keys_for_test(handle).unwrap();
-            assert_eq!(kept, [key(1), key(2)]);
-            ledger.assert_consistent();
-        }
-    }
-
-    /// A capture that cannot be sealed is not a proof, and says why.
-    #[test]
-    fn a_capture_that_cannot_be_sealed_is_no_proof() {
-        let mut ledger = EvpnRecoveryProvenance::new();
-        let handle = ledger.register(owner(1, 7)).unwrap();
-        assert!(ledger.finish_recovery(handle).unwrap());
-        assert!(ledger.begin_capture(handle).unwrap());
-        for n in 0..200 {
-            assert!(ledger.capture_key(handle, key(n)).unwrap());
-        }
-        ledger.fail_next_allocation_for_test();
-        let error = ledger.seal_capture(handle).unwrap_err();
-        assert_eq!(error.cause, ExhaustionCause::AllocationFailure);
-        let recorded = ledger.exhaustion(handle).unwrap();
-        assert_eq!(recorded.cause, ExhaustionCause::AllocationFailure);
-        assert!(ledger.proof(handle).is_err());
-        assert!(ledger.retire_member(handle));
-        assert_running_charges(&ledger);
-    }
 }

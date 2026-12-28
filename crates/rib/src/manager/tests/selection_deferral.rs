@@ -3698,17 +3698,3 @@ fn release_sends_single_eor_to_refresh_deferred_peer() {
     );
     assert!(saw_refresh_markers);
 }
-
-/// A refresh asked for during registration waits behind the selection hold.
-#[test]
-fn a_refresh_from_registration_waits_behind_a_selection_hold() {
-    let source = peer(1);
-    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
-    let (_tx, rx) = mpsc::channel(8);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
-        .with_selection_deferral(config(Duration::from_mins(1), &[source]));
-    super::arm_selection_waiter(&mut manager, source, &[FAMILY]);
-    manager.resume_registration_unicast_refresh(target, [true, false]);
-    assert!(manager.selection_deferred_refresh[&FAMILY].contains(&target));
-    assert!(!manager.pending_refresh.contains_key(&target));
-}

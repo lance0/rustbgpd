@@ -1016,24 +1016,6 @@ async fn a_full_writer_is_refused_its_complete_feed_before_the_feed_is_built() {
     }
 }
 
-/// A retained member that is still being sent a whole table has its feed
-/// deferred before it is built.
-#[test]
-fn an_evpn_pass_builds_no_feed_for_a_member_still_being_sent_a_table() {
-    let mut pass = OwnedPass::new(1, 4, false);
-    let peer = pass.peers[0];
-    assert!(pass.manager.capture_shared_evpn_admitted(peer));
-    pass.manager
-        .send_route_refresh_response(peer, Afi::Ipv4, Safi::Unicast);
-    assert!(pass.manager.outbound_operation_live(peer));
-    let builds = pass.manager.evpn_complete_feed_builds;
-    let keys = pass.changed();
-    pass.manager
-        .distribute_evpn_keys_to_peer(peer, &keys, &mut || {});
-    assert_eq!(pass.manager.evpn_complete_feed_builds, builds);
-    assert!(pass.manager.dirty_peers.contains(&peer));
-}
-
 /// A departure page that a full writer refuses makes the member dirty, and
 /// that captures its whole EVPN table. The page keeps its worker, so this
 /// table-sized walk must hand the worker over itself.

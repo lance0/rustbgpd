@@ -3557,3 +3557,73 @@ fn split_policy_batch_groups_follow_first_member_and_ungrouped_last() {
         vec![vec![0, 1, 2]]
     );
 }
+
+#[tokio::test]
+async fn rfc8212_presence_change_rejects_retained_stale_routes() {
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8));
+    for gone in [true, false] {
+        let (mut mgr, rib_rx) = rfc8212_status_manager();
+        let rib = spawn_rfc8212_rib_stub(rib_rx, 3);
+        let handle = if gone {
+            closed_peer_handle()
+        } else {
+            acking_policy_handle(addr, SessionState::Idle)
+        };
+        insert_test_managed_peer(&mut mgr, addr, handle, false);
+        let failure = mgr
+            .qualify_rfc8212_import_transition(
+                &key(addr),
+                None,
+                OperatorReadAdmission::Served,
+                None,
+            )
+            .await
+            .expect_err("retained stale routes block the presence change");
+        let message = failure.to_string();
+        if gone {
+            assert!(
+                message.contains("session is gone while the RIB retains 3 stale route(s)"),
+                "{message}"
+            );
+        } else {
+            assert!(
+                message.contains("still retains 3 graceful-restart or long-lived-graceful-restart"),
+                "{message}"
+            );
+        }
+        drop(mgr);
+        rib.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_policy_named_like_an_rpol_policy_is_refused_without_effect() {
+    let toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+"#;
+    let (mut mgr, drainer) = policy_batch_manager(load_test_config(toml));
+    mgr.current_config.policy.rpol = chain_budget_registry("policy p {}");
+    let before = mgr.current_config.clone();
+
+    let collision = mgr
+        .apply_policy_changes_owned(vec![("p".to_string(), prepend_definition(1))])
+        .await;
+    assert!(
+        matches!(
+            &collision,
+            OwnedCatalogMutationOutcome::RejectedNoEffect(
+                CatalogMutationError::FailedPrecondition(message)
+            ) if message.contains("share one namespace")
+        ),
+        "{collision:?}"
+    );
+    assert_eq!(mgr.current_config, before);
+    drop(mgr);
+    drainer.await.unwrap();
+}

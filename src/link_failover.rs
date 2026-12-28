@@ -617,6 +617,16 @@ mod linux {
             assert!(observation(&member).is_none());
             assert_eq!(*table.snapshot(), before);
 
+            let mut address = AddressMessage::default();
+            address.header.index = 3;
+            address.header.prefix_len = 24;
+            address
+                .attributes
+                .push(AddressAttribute::Local("10.9.9.1".parse().unwrap()));
+            let removed = RouteNetlinkMessage::DelAddress(address);
+            assert!(table.apply(observation(&removed).unwrap()));
+            assert_eq!(table.snapshot().addresses[&3], []);
+
             let removed = RouteNetlinkMessage::DelLink(port(AddressFamily::Unspec));
             assert!(table.apply(observation(&removed).unwrap()));
             assert_eq!(table.snapshot().links.len(), 0);
@@ -664,6 +674,89 @@ mod linux {
                 .clone();
             assert_eq!(resynced.links[&ifindex], *link);
             monitor.abort();
+        }
+
+        /// A monitor over scripted empty dumps, and the sender of its
+        /// notifications.
+        fn scripted_subscription() -> (
+            Subscription,
+            futures::channel::mpsc::UnboundedSender<(
+                NetlinkMessage<RouteNetlinkMessage>,
+                rtnetlink::sys::SocketAddr,
+            )>,
+        ) {
+            let (handle, _) =
+                crate::scripted_socket::lists(vec![(vec![], false)], vec![(vec![], false)]);
+            let (sender, messages) = futures::channel::mpsc::unbounded();
+            let subscription = Subscription {
+                _connection: JoinSet::new(),
+                messages,
+                handle,
+            };
+            (subscription, sender)
+        }
+
+        /// A change lost while the dump ran would never be corrected, so the
+        /// dump must not count as current.
+        #[tokio::test]
+        async fn an_overrun_during_the_dump_leaves_the_snapshot_invalid() {
+            for overrun in [false, true] {
+                let (mut subscription, sender) = scripted_subscription();
+                if overrun {
+                    let message = NetlinkMessage::new(
+                        NetlinkHeader::default(),
+                        NetlinkPayload::Overrun(Vec::new()),
+                    );
+                    sender
+                        .unbounded_send((message, rtnetlink::sys::SocketAddr::new(0, 0)))
+                        .unwrap();
+                }
+                let mut table = LinkTable::default();
+                let (tx, rx) = watch::channel(Arc::new(table.snapshot().clone()));
+                load(&mut subscription, &mut table, &tx).await;
+                assert_eq!(rx.borrow().valid, !overrun);
+            }
+        }
+
+        /// Without its netlink connection the monitor cannot see a link come
+        /// back, so sessions must stop acting on what it last saw.
+        #[tokio::test]
+        async fn a_closed_netlink_connection_invalidates_the_last_snapshot() {
+            let (subscription, sender) = scripted_subscription();
+            drop(sender);
+            let mut table = LinkTable::default();
+            let up = LinkState {
+                name: "eth0".into(),
+                altnames: Vec::new(),
+                admin_up: true,
+                lower_up: true,
+            };
+            assert!(table.resync(Ok::<_, ()>((vec![(4, up)], Vec::new()))));
+            let (tx, rx) = watch::channel(Arc::new(table.snapshot().clone()));
+            let metrics = BgpMetrics::with_registry(prometheus::Registry::new());
+            run(subscription, table, tx, metrics).await;
+            let snapshot = rx.borrow();
+            assert!(!snapshot.valid);
+            assert!(snapshot.links.contains_key(&4), "last contents are kept");
+        }
+
+        #[tokio::test]
+        async fn the_monitor_stops_when_no_reader_remains() {
+            let (subscription, sender) = scripted_subscription();
+            let mut table = LinkTable::default();
+            assert!(table.resync(Ok::<_, ()>((Vec::new(), Vec::new()))));
+            let (tx, rx) = watch::channel(Arc::new(table.snapshot().clone()));
+            drop(rx);
+            sender
+                .unbounded_send((link_message(true), rtnetlink::sys::SocketAddr::new(0, 0)))
+                .unwrap();
+            let metrics = BgpMetrics::with_registry(prometheus::Registry::new());
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                run(subscription, table, tx, metrics),
+            )
+            .await
+            .expect("the monitor must not outlive its readers");
         }
 
         /// The connection of the monitor reports the end of a dump.

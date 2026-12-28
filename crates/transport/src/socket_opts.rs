@@ -5056,4 +5056,229 @@ mod tests {
             assert_ne!(err.len(), 0);
         }
     }
+
+    /// Two keys with the same `KeyID` on overlapping peers would let the
+    /// kernel pick either secret.
+    #[test]
+    fn tcp_ao_key_id_collisions_are_refused_on_overlapping_peers() {
+        for (left, left_len, right, right_len, overlap) in [
+            ("192.0.2.1", 24, "192.0.2.129", 24, true),
+            ("192.0.2.1", 24, "192.0.3.1", 24, false),
+            ("192.0.2.1", 0, "192.0.3.1", 32, true),
+            ("2001:db8::1", 64, "2001:db8::ffff:1", 64, true),
+            ("2001:db8::1", 64, "2001:db9::1", 64, false),
+            ("2001:db8::1", 0, "2001:db9::1", 128, true),
+            ("192.0.2.1", 0, "2001:db8::1", 0, false),
+        ] {
+            assert_eq!(
+                prefixes_overlap(
+                    left.parse().unwrap(),
+                    left_len,
+                    right.parse().unwrap(),
+                    right_len
+                ),
+                overlap,
+                "{left}/{left_len} {right}/{right_len}"
+            );
+        }
+
+        let ring = |send_id, recv_id| {
+            let mut config = test_ao_config(send_id);
+            config.recv_id = recv_id;
+            TcpAoKeyring(vec![config])
+        };
+        let (first, same_send, same_recv) = (ring(7, 8), ring(7, 18), ring(17, 8));
+        let connected = Some(IpAddr::from([203, 0, 113, 1]));
+        for (name, other_peer, other, connected) in [
+            ("same send ID", [192, 0, 2, 1], &same_send, None),
+            ("same receive ID", [192, 0, 2, 1], &same_recv, None),
+            // One connected socket holds the keys of both owners.
+            ("one socket", [198, 51, 100, 1], &same_send, connected),
+        ] {
+            let owners = [
+                test_owner([192, 0, 2, 0].into(), 24, &first),
+                test_owner(other_peer.into(), 32, other),
+            ];
+            let error = desired_add_only_receipt(&owners, connected)
+                .map(drop)
+                .expect_err(name);
+            assert!(error.to_string().contains("KeyID collision"), "{name}");
+        }
+    }
+
+    /// Key changes stop when the socket holds a key nobody configured, holds
+    /// one twice, or misses one that should be in use.
+    #[test]
+    fn tcp_ao_key_changes_refuse_an_unexpected_socket_inventory() {
+        let range = IpAddr::from([192, 0, 2, 0]);
+        let raw = |peer, prefix, id: u8, secret: &str| {
+            let mut raw = raw_dump_key(peer, "hmac(sha256)", secret.as_bytes());
+            (raw.prefix, raw.sndid, raw.rcvid) = (prefix, id, id + 1);
+            raw
+        };
+        let ring = TcpAoKeyring(vec![test_ao_config(7), test_ao_config(8)]);
+        let seven = || raw(range, 24, 7, "secret-7");
+        let eight = || raw(range, 24, 8, "secret-8");
+        let receipt =
+            keyring_receipt_from_raw_inventory(&[seven(), eight()], range, 24, &ring, true)
+                .unwrap();
+        assert_eq!(
+            reconcile_add_only_subset(&[eight()], &receipt, None).unwrap(),
+            [false, true]
+        );
+        let peer = IpAddr::from([192, 0, 2, 9]);
+        assert_eq!(
+            reconcile_add_only_subset(&[raw(peer, 32, 8, "secret-8")], &receipt, Some(peer))
+                .unwrap(),
+            [false, true],
+            "a connected socket stores the peer address, not the range"
+        );
+        for (name, keys) in [
+            ("other secret", vec![raw(range, 24, 7, "foreign")]),
+            ("twice", vec![seven(), seven()]),
+        ] {
+            let error = reconcile_add_only_subset(&keys, &receipt, None).expect_err(name);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{name}");
+        }
+
+        let one = TcpAoKeyring(vec![test_ao_config(7)]);
+        let mut redefined = one.clone();
+        redefined.0[0].algorithm = TcpAoAlgorithm::HmacSha1;
+        let current = [test_owner(range, 24, &one)];
+        let desired = [test_owner(range, 24, &ring)];
+        require_current_subset(&current, &desired, &[true, false]).unwrap();
+        for (name, desired, present) in [
+            ("not installed", &desired, [false, true]),
+            (
+                "redefined",
+                &[test_owner(range, 24, &redefined)],
+                [true, true],
+            ),
+        ] {
+            let error = require_current_subset(&current, desired, &present).expect_err(name);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{name}");
+        }
+    }
+
+    /// Another change to the socket's keys stops the sequence. The error says
+    /// whether this sequence changed something: only then is the connection
+    /// dropped.
+    #[test]
+    fn tcp_ao_key_sequences_stop_when_the_inventory_changes_underneath() {
+        // Each row lists what successive inspections of the socket return.
+        for (views, reason, mutated) in [
+            (
+                vec![[true, false], [true, true]],
+                "changed between add-only verification steps",
+                false,
+            ),
+            (
+                vec![[true, false], [true, false], [true, true], [false, true]],
+                "changed after add-only convergence",
+                true,
+            ),
+        ] {
+            let mut views = views.into_iter();
+            let error = run_add_only_sequence(
+                &mut Vec::new(),
+                || Ok(views.next().unwrap().to_vec()),
+                |_| Ok(()),
+            )
+            .expect_err(reason);
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+            assert_eq!(error.mutation_started(), mutated, "{reason}");
+        }
+        for (views, reason, mutated) in [
+            (
+                vec![[true, false]],
+                "did not begin from the exact current inventory",
+                false,
+            ),
+            (
+                vec![[true, true], [false, true]],
+                "changed between deletion steps",
+                false,
+            ),
+            (
+                vec![[true, true], [true, true], [true, false], [true, true]],
+                "did not converge to the exact survivor inventory",
+                true,
+            ),
+        ] {
+            let mut views = views.into_iter();
+            let error = run_delete_sequence(
+                &mut vec![true, true],
+                &[true, false],
+                &[1],
+                || Ok((views.next().unwrap().to_vec(), vec![false, false])),
+                |_| Ok(()),
+            )
+            .expect_err(reason);
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+            assert_eq!(error.mutation_started(), mutated, "{reason}");
+        }
+    }
+
+    #[test]
+    fn tcp_ao_selection_needs_one_owner_with_a_preferred_key() {
+        let peer = IpAddr::from([192, 0, 2, 1]);
+        let ring = |preferred, deprecated| {
+            let mut config = test_ao_config(7);
+            (config.preferred, config.deprecated) = (preferred, deprecated);
+            TcpAoKeyring(vec![config])
+        };
+        let (preferred, retired, plain) =
+            (ring(true, false), ring(false, true), ring(false, false));
+        let owner = |ring| test_owner(peer, 32, ring);
+        let selected = crate::listener::TcpAoSelectedOwner {
+            owner: crate::listener::TcpAoListenerOwnerKind::Static,
+            peer,
+            prefix_len: 32,
+        };
+        assert_eq!(
+            selected_owner_target(&[owner(&preferred)], selected)
+                .unwrap()
+                .send_id,
+            7
+        );
+        for (owners, reason) in [
+            (vec![], "absent"),
+            (vec![owner(&preferred), owner(&preferred)], "duplicated"),
+            (vec![owner(&retired)], "no selectable successor"),
+            (vec![owner(&plain)], "explicitly preferred"),
+        ] {
+            let error = selected_owner_target(&owners, selected)
+                .map(drop)
+                .expect_err(reason);
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+        }
+    }
+
+    /// The reload that removes an MD5 key may run again after a partial
+    /// failure, so a key that is already gone is not an error.
+    #[test]
+    fn removing_an_absent_md5_key_succeeds() {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        remove_tcp_md5sig(&socket, IpAddr::from([192, 0, 2, 1]), 32).unwrap();
+    }
+
+    fn test_ao_config(send_id: u8) -> TcpAoConfig {
+        TcpAoConfig {
+            key: format!("secret-{send_id}").into(),
+            send_id,
+            recv_id: send_id + 1,
+            algorithm: TcpAoAlgorithm::HmacSha256,
+            preferred: false,
+            deprecated: false,
+        }
+    }
+
+    fn test_owner(peer: IpAddr, prefix_len: u8, keyring: &TcpAoKeyring) -> TcpAoMktOwner<'_> {
+        TcpAoMktOwner {
+            owner: crate::listener::TcpAoListenerOwnerKind::Static,
+            peer,
+            prefix_len,
+            keyring,
+        }
+    }
 }

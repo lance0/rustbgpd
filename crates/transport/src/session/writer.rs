@@ -2253,6 +2253,31 @@ mod tests {
         drop(handle.priority_tx);
         handle.join.await.unwrap().unwrap();
     }
+
+    /// A peer that stops reading must not keep the writer of a closed session,
+    /// and with it the connection, whether a route or the last NOTIFICATION
+    /// is stuck.
+    #[tokio::test(start_paused = true)]
+    async fn teardown_gives_up_on_a_stalled_write_after_the_linger() {
+        for cease in [false, true] {
+            let (handle, polled) = spawn_stalled(8, BgpMetrics::new(), "stalled".into(), None);
+            let frame = Bytes::from_static(b"frame");
+            if cease {
+                handle.priority_tx.send(frame).unwrap();
+            } else {
+                handle.bulk_tx.try_send(frame).unwrap();
+                polled.await.unwrap();
+            }
+            handle.teardown_tx.send(true).unwrap();
+            let started = tokio::time::Instant::now();
+            let exit = tokio::time::timeout(TEARDOWN_LINGER * 2, handle.join)
+                .await
+                .expect("the writer gives up")
+                .expect("writer task");
+            assert!(matches!(exit, Err(WriterExit::TornDown)), "{exit:?}");
+            assert!(started.elapsed() >= TEARDOWN_LINGER, "cease={cease}");
+        }
+    }
 }
 
 #[cfg(test)]

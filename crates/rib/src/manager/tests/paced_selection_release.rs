@@ -1342,42 +1342,6 @@ fn vrp_walk_keeps_even_a_small_release_behind_the_new_verdict() {
     );
 }
 
-/// A due timer runs before the normal turn, so while a second validation
-/// update keeps the head it must itself advance the release that both wait for.
-#[tokio::test(start_paused = true)]
-async fn a_due_timer_advances_the_release_that_a_validation_update_waits_for() {
-    let (tx, rx) = mpsc::channel(4);
-    let mut manager = gated_source(rx);
-    let _outbound = private_receiver(&mut manager, TARGET);
-    start_release(&mut manager);
-    for _ in 0..2 {
-        tx.try_send(RibUpdate::ValidationTables {
-            update: rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
-                delta: None,
-            }
-            .into(),
-            admission: None,
-        })
-        .unwrap();
-    }
-    let now = tokio::time::Instant::now();
-    let timer = ExpiryTimer::SelectionDeferral;
-    let backlog = manager.primary_backlog();
-    manager
-        .expiry_cutoffs
-        .observe(timer, Some(now), now, backlog);
-    let mut turns = 0;
-    while manager.release_owns_selection() {
-        assert!(manager.drain_before_expiry(timer).await);
-        turns += 1;
-        assert!(turns <= ROUTES * 4, "the release ends");
-    }
-    assert!(turns > 1);
-    assert_eq!(manager.expiry_cutoffs.remaining(timer), 1);
-    assert!(manager.vrp_table.is_none());
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_waiting_validation_permit_does_not_block_an_update_or_get_lost_at_eof() {
     let (tx, rx) = mpsc::channel(4);

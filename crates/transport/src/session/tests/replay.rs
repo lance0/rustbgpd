@@ -2350,3 +2350,52 @@ async fn refused_enrollment_without_a_reset_does_not_claim_an_empty_view() {
     assert!(message.contains("enrollment refused"), "{message}");
     assert!(!message.contains("collector's view"), "{message}");
 }
+
+#[tokio::test]
+async fn a_refused_replay_keeps_the_running_one_and_leaves_no_new_one() {
+    type Prepare = fn(&mut PeerSession, &Arc<BmpReplay>);
+    let cases: [(&str, Prepare); 2] = [
+        ("already pending", |session, token| {
+            session.pending_replay = Some(pending(session, Arc::clone(token)));
+        }),
+        ("BMP rib_out_post", |session, _| {
+            session.config.bmp_rib_out = false;
+        }),
+    ];
+    for (reason, prepare) in cases {
+        let (mut session, _server) = established_rib_out_session().await;
+        let (running, _enrolled) = BmpReplay::new(Duration::from_mins(1));
+        prepare(&mut session, &running);
+        let was_pending = session.pending_replay.is_some();
+        let (reply, answer) = oneshot::channel();
+        session.start_outbound_replay(reply).await;
+        let error = answer.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, PeerCommandError::ReplayUnavailable(message) if message.contains(reason)),
+            "{reason}: {error:?}"
+        );
+        assert_eq!(session.pending_replay.is_some(), was_pending, "{reason}");
+        assert!(running.is_valid(), "{reason}");
+        assert!(!session.replay_eor_suppressed, "{reason}");
+    }
+}
+
+/// The end markers of a canceled replay must not complete the next one, and
+/// a replay whose writer is gone fails instead of staying pending.
+#[tokio::test]
+async fn replay_end_markers_count_only_for_their_own_replay_and_writer() {
+    let (mut session, _rib_rx, _bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (running, _enrolled) = BmpReplay::new(Duration::from_mins(1));
+    let (canceled, _enrolled) = BmpReplay::new(Duration::from_mins(1));
+    session.pending_replay = Some(pending(&session, Arc::clone(&running)));
+    session.writer_bulk_tx = None;
+    let mut last = empty_outbound_update();
+    last.end_of_rib = vec![(Afi::Ipv4, Safi::Unicast)];
+    last.replay = Some(canceled);
+    assert!(session.enqueue_replay_terminal_slice(&last, &mut 0, 1));
+    assert!(session.pending_replay.is_some() && running.is_valid());
+
+    last.replay = Some(Arc::clone(&running));
+    assert!(session.enqueue_replay_terminal_slice(&last, &mut 0, 1));
+    assert!(session.pending_replay.is_none() && !running.is_valid());
+}

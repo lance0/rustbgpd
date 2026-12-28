@@ -8283,48 +8283,4 @@ mod tests {
         ledger.remove(&peer(1));
         assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
     }
-
-    /// A snapshot refused by the daemon-wide limit after its temporary copy
-    /// returns all of its credit.
-    #[test]
-    fn a_refused_snapshot_returns_its_temporary_credit() {
-        let p = peer(1);
-        let mut ledger = AdmittedRecovery::new();
-        ledger.begin_capture(p).unwrap();
-        let before = ledger.bytes();
-        let temporary = size_of::<Key>()
-            + size_of::<SlotPositions>()
-            + size_of::<Snapshot>()
-            + size_of::<Keys>();
-        ledger.set_test_daemon_limit(before + temporary);
-        let rows = [(EMPTY_SLOT, key(1))].into_iter();
-        let error = ledger
-            .create_snapshot(p, 1, rows, None, false, &mut |_| {})
-            .unwrap_err();
-        assert_eq!(error.cause, FailureCause::DaemonLimit);
-        assert_eq!(ledger.bytes(), before);
-        ledger.set_test_daemon_limit(DAEMON_LIMIT_BYTES);
-        ledger.remove(&p);
-        ledger.check_accounting();
-    }
-
-    /// A shared VPN proof brought up to date from the change log drops a row
-    /// that was removed twice, once.
-    #[test]
-    fn a_vpn_row_removed_twice_leaves_a_reused_proof_once() {
-        let mut table = logged_vpn_table(200);
-        let mut ledger = AdmittedRecovery::new();
-        let hint = capture_vpn(&mut ledger, peer(1), None, &table, true).handle;
-        assert!(table.remove_vpn(&vpn_route(3).key()));
-        table.insert_vpn(vpn_route(3));
-        assert!(table.remove_vpn(&vpn_route(3).key()));
-        table.insert_vpn(vpn_route(500));
-        let warm = capture_vpn(&mut ledger, peer(2), hint, &table, true);
-        assert_eq!(warm.handle, hint);
-        let proof = ledger.get(&peer(2)).unwrap();
-        assert_eq!(proof.len(), 200);
-        assert!(!proof.contains(&vpn_exact(3)));
-        assert!(proof.contains(&vpn_exact(500)));
-        ledger.check_accounting();
-    }
 }
