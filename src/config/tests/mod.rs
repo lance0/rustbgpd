@@ -2584,6 +2584,7 @@ mod export_next_hop;
 mod families;
 mod grpc_security;
 mod gshut_blackhole;
+mod inert_settings;
 mod neighbor_comparison;
 mod neighbor_validation;
 mod persistence;

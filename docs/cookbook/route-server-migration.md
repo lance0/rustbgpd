@@ -302,7 +302,8 @@ Notes:
   export policy and check the advertised next hop.
 - `bgp bestpath as-path multipath-relax` becomes `[global]`'s
   `multipath_relax = true`. It does not enable ECMP by itself. Configure
-  the path count in `[[fib_tables]]` if you install multiple paths.
+  the path count in `[[fib_tables]]` if you install multiple paths. Otherwise
+  remove the line: it has no effect and `--check --strict` reports it.
 - FRR route-maps map naturally to TOML policy definitions for simple match/set
   chains, or to `.rpol` for reusable hygiene logic. The M80 receipt proves
   route-for-route parity between `.rpol` and FRR route-maps for the core

@@ -1830,6 +1830,11 @@ These cover the config lifecycle, from bootstrap to reload:
 | `rbgp reload` | Reload the edited config file, wait, and print the outcome; the exit status is the outcome. |
 | `systemctl reload rustbgpd` (or `kill -HUP $(pidof rustbgpd)`) | The same reload without the wait or the outcome. Live fields hot-apply; restart-required fields are pinned and logged at `ERROR` (the live values are kept). |
 
+`--check --strict` can fail a file that passed on an earlier release, because
+releases add warnings, for example for
+[settings that cannot take effect](../reference/configuration.md#settings-that-cannot-take-effect).
+Run the new binary's `--check` on the file before you upgrade.
+
 The validation pipeline is the same in all three places: TOML parse
 → `validate()` → `ConfigDiff`. A config that passes `--check` will
 not error on `--diff`; a `--diff` that loads cleanly and does not report
