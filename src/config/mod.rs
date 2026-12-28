@@ -3673,9 +3673,7 @@ pub struct ConfigDiff {
     /// manager adopts the new admission ceiling immediately and updates its
     /// headroom metrics without dropping existing dynamic sessions.
     pub dynamic_neighbor_limit_changed: bool,
-    /// The startup-pinned dynamic TCP-AO protected range set changed. Any
-    /// add/remove/move, protected-row edit, or key-material rotation requires
-    /// a daemon restart before the listener and matcher can advance together.
+    /// Raw dynamic TCP-AO owner or keyring change, including live rotations.
     pub dynamic_neighbor_tcp_ao_changed: bool,
     /// Top-level Gate 8b kernel-enforcement opt-in changed. The
     /// dataplane actor reads this once at startup, so SIGHUP must not
@@ -3688,10 +3686,7 @@ pub struct ConfigDiff {
     /// once at startup, so edits are restart-required and must remain
     /// visible in `--diff`.
     pub blackhole_fib_discard_changed: bool,
-    /// Static-neighbor TCP-AO startup keys changed. The active and
-    /// passive sockets install MKTs only at peer/listener creation, so
-    /// edits require a daemon restart until runtime listener key
-    /// rotation exists.
+    /// Raw static TCP-AO owner or keyring change, including live rotations.
     pub neighbor_tcp_ao_changed: bool,
     /// Effective static-neighbor or peer-group `tcp_mss` changed. Active-open
     /// sockets and every passive listener socket install the clamp only when
@@ -4016,6 +4011,15 @@ impl NeighborChangeSummary {
 }
 
 impl ConfigDiff {
+    /// The planner accepts one ordered generation across all owners or pins
+    /// the changed keyrings. Only SIGHUP can execute a live generation.
+    fn live_tcp_ao_rotation(&self) -> bool {
+        !self.applied_by_transaction
+            && !self.neighbor_tcp_ao_pinned
+            && !self.dynamic_tcp_ao_pinned
+            && (self.neighbor_tcp_ao_changed || self.dynamic_neighbor_tcp_ao_changed)
+    }
+
     /// Changes that SIGHUP will actually reconcile: neighbor
     /// add/remove/modify, plus policy / peer-group / neighbor-set /
     /// global-chain edits that flow down through inheritance.
@@ -4045,6 +4049,7 @@ impl ConfigDiff {
             || self.policy.datasets_changed
             || self.honor_graceful_shutdown_changed
             || self.honor_blackhole_changed
+            || self.live_tcp_ao_rotation()
             || self.dynamic_neighbors_reload_applied_changed
             || self.dynamic_range_bfd_changed
             || self.dynamic_neighbor_limit_changed
@@ -4097,8 +4102,8 @@ impl ConfigDiff {
             || self.evpn_runtime_change_class.is_restart_required()
             || self.apply_bum_enforcement_changed
             || self.blackhole_fib_discard_changed
-            || self.neighbor_tcp_ao_changed
-            || self.dynamic_neighbor_tcp_ao_changed
+            || ((self.neighbor_tcp_ao_changed || self.dynamic_neighbor_tcp_ao_changed)
+                && !self.live_tcp_ao_rotation())
             || self.tcp_mss_changed
             || self.unnumbered_changed
             || self.bfd_changed
@@ -4244,6 +4249,9 @@ pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     }
     if removed > 0 {
         counts.push(format!("{removed} to remove"));
+    }
+    if diff.live_tcp_ao_rotation() && diff.reload_validation_error.is_none() {
+        counts.push("TCP-AO rotation".to_string());
     }
     if counts.is_empty() {
         counts.push("no neighbor changes".to_string());
@@ -5098,8 +5106,7 @@ impl SighupReloadFamilies {
                     || diff.evpn_core_isolation_changed),
             fib_tables: diff.fib_tables_changed,
             honor_knobs: diff.honor_graceful_shutdown_changed || diff.honor_blackhole_changed,
-            tcp_ao: (diff.neighbor_tcp_ao_changed && !diff.neighbor_tcp_ao_pinned)
-                || (diff.dynamic_neighbor_tcp_ao_changed && !diff.dynamic_tcp_ao_pinned),
+            tcp_ao: diff.live_tcp_ao_rotation(),
             listener_auth: diff.listener_inbound_auth_changed,
             dynamic_range_bfd: diff.dynamic_range_bfd_changed,
         }
@@ -5133,7 +5140,7 @@ impl SighupReloadRoute {
                                  restores the prior generation)"
                 .to_string(),
             Self::Sequential { reasons } if reasons.is_empty() => {
-                "sequential (no static-neighbor, peer-group, or policy change)".to_string()
+                "sequential (no generation-class change)".to_string()
             }
             Self::Sequential { reasons } => format!(
                 "sequential without generation compensation ({})",
@@ -5987,6 +5994,7 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
         let [added, changed, removed] = diff.neighbor_counts();
         (added, changed, removed, diff.session_reset_entries())
     };
+    let rotation = diff.live_tcp_ao_rotation();
     let reload_applied = if suppressed {
         serde_json::json!({})
     } else {
@@ -6010,6 +6018,8 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "declared_datasets_count": diff.policy.declared_datasets_count,
             "honor_graceful_shutdown_changed": diff.honor_graceful_shutdown_changed,
             "honor_blackhole_changed": diff.honor_blackhole_changed,
+            "neighbor_tcp_ao_changed": rotation && diff.neighbor_tcp_ao_changed,
+            "dynamic_neighbor_tcp_ao_changed": rotation && diff.dynamic_neighbor_tcp_ao_changed,
             "dynamic_neighbors_changed": diff.dynamic_neighbors_reload_applied_changed,
             "dynamic_neighbors_bfd_changed": diff.dynamic_range_bfd_changed,
             "dynamic_neighbor_limit_changed": diff.dynamic_neighbor_limit_changed,
@@ -6060,8 +6070,8 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "fib_tables_requires_restart": diff.fib_tables_requires_restart,
             "apply_bum_enforcement_changed": diff.apply_bum_enforcement_changed,
             "blackhole_fib_discard_changed": diff.blackhole_fib_discard_changed,
-            "neighbor_tcp_ao_changed": diff.neighbor_tcp_ao_changed,
-            "dynamic_neighbor_tcp_ao_changed": diff.dynamic_neighbor_tcp_ao_changed,
+            "neighbor_tcp_ao_changed": !rotation && diff.neighbor_tcp_ao_changed,
+            "dynamic_neighbor_tcp_ao_changed": !rotation && diff.dynamic_neighbor_tcp_ao_changed,
             "tcp_mss_changed": diff.tcp_mss_changed,
             "unnumbered_changed": diff.unnumbered_changed,
             "bfd_changed": diff.bfd_changed,
@@ -6304,6 +6314,19 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 style.change_marker
             );
         }
+        if diff.live_tcp_ao_rotation() {
+            for (changed, owner) in [
+                (diff.neighbor_tcp_ao_changed, "[[neighbors]]"),
+                (
+                    diff.dynamic_neighbor_tcp_ao_changed,
+                    "[[dynamic_neighbors]]",
+                ),
+            ] {
+                if changed {
+                    let _ = writeln!(out, "  {} {owner}.tcp_ao rotation", style.change_marker);
+                }
+            }
+        }
         if diff.dynamic_neighbors_reload_applied_changed {
             let _ = writeln!(
                 out,
@@ -6414,10 +6437,10 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     if diff.blackhole_fib_discard_changed {
         restart_sections.push("BLACKHOLE FIB discard");
     }
-    if diff.neighbor_tcp_ao_changed {
+    if diff.neighbor_tcp_ao_changed && !diff.live_tcp_ao_rotation() {
         restart_sections.push("[[neighbors]].tcp_ao");
     }
-    if diff.dynamic_neighbor_tcp_ao_changed {
+    if diff.dynamic_neighbor_tcp_ao_changed && !diff.live_tcp_ao_rotation() {
         restart_sections.push("[[dynamic_neighbors]].tcp_ao");
     }
     if diff.tcp_mss_changed {

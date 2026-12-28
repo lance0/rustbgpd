@@ -1668,6 +1668,12 @@ owner set, declaration order, key definitions, and selected MKT. Editing,
 reordering, or moving a key, deleting a non-deprecated or selected key, or
 changing a protected owner remains restart-required and pinned.
 
+`rustbgpd --diff` and `rbgp config diff` show an eligible static or dynamic
+keyring rotation under `Reload-applied changes`. This previews the SIGHUP
+step, not the peer's readiness. `config plan` and `config apply` cannot
+perform the rotation. If you add and select a key in one edit, SIGHUP can
+report `complete` with `tcp_ao` pending restart and leave the old keys active.
+
 For a static neighbor, `--diff` and the SIGHUP error list the same
 changes under `Held until restart` (`restart_required.neighbor_tcp_ao_held`
 in `--diff --json`). The list names fields and definitions, not passwords
@@ -4784,12 +4790,16 @@ tcp_ao = { key = "shared-with-the-cache", send_id = 1, recv_id = 2, algorithm = 
 
 The key is installed on the socket before the SYN leaves. Key material the
 kernel refuses (an oversized password, TCP-AO on a kernel without
-`CONFIG_TCP_AO`) is a startup error; a cache that holds a different key never
-completes the TCP handshake. The client waits up to 10 seconds, logs
-`RTR connection failed` and follows the [effective retry schedule](operations.md#rpki-cache-unreachable).
-There is no plaintext fallback. Both fields are redacted by `rbgp config effective` and
-never appear in logs; like the rest of `[rpki]`, changing them requires a
-restart.
+`CONFIG_TCP_AO`) is a startup error. With a key configured on rustbgpd,
+a mismatch prevents the TCP handshake. The client waits up to 10 seconds,
+logs `RTR connection failed` and follows the
+[effective retry schedule](operations.md#rpki-cache-unreachable). There is
+no plaintext fallback. If you omit the key on rustbgpd but the cache
+requires one, the initial plain TCP connect can wait for the OS timeout
+instead. Check `rbgp rpki caches` even if no error has appeared.
+
+`rbgp config effective` redacts both fields. Neither appears in logs.
+Like the rest of `[rpki]`, changing them requires a restart.
 
 ### Validation states
 

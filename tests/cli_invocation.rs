@@ -37,6 +37,57 @@ fn starter_config() -> String {
 }
 
 #[test]
+fn diff_distinguishes_live_tcp_ao_rotation_from_a_pinned_key_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = r#"{ key = "prior", send_id = 1, recv_id = 11, algorithm = "hmac(sha256)" }"#;
+    let next = r#"{ key = "successor", send_id = 2, recv_id = 12, algorithm = "hmac(sha256)" }"#;
+    for (owner, field) in [
+        (
+            "[[neighbors]]\naddress = \"192.0.2.1\"",
+            "neighbor_tcp_ao_changed",
+        ),
+        (
+            "[peer_groups.edge]\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"edge\"",
+            "dynamic_neighbor_tcp_ao_changed",
+        ),
+    ] {
+        let write = |name: &str, keys: &str| {
+            let text = format!(
+                r#"[global]
+asn = 65000
+router_id = "192.0.2.254"
+listen_port = 0
+[global.telemetry]
+log_format = "json"
+{owner}
+remote_asn = 65001
+tcp_ao = [{keys}]
+"#
+            );
+            std::fs::write(dir.path().join(name), text).unwrap();
+        };
+        write("current", old);
+        for (keys, pinned) in [(format!("{old}, {next}"), false), (next.to_owned(), true)] {
+            write("candidate", &keys);
+            let args = ["current", "--diff", "candidate"];
+            let output = run(&args, Some(dir.path()));
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(text.contains("daemon restart required"), pinned, "{text}");
+            assert_eq!(text.contains(".tcp_ao rotation"), !pinned, "{text}");
+            let output = run(
+                &["current", "--diff", "candidate", "--json"],
+                Some(dir.path()),
+            );
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["summary"]["restart_required"], pinned);
+            assert_eq!(json["restart_required"][field], pinned);
+            assert_eq!(json["reload_applied"][field], !pinned);
+        }
+    }
+}
+
+#[test]
 fn duplicate_paths_and_value_options_are_rejected() {
     let temp = tempfile::tempdir().expect("tempdir");
     let first = temp.path().join("first.toml");

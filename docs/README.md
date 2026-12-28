@@ -26,7 +26,7 @@ Follow a procedure for a specific task.
 | Page | Scope |
 |------|-------|
 | [Common tasks](how-to/common-tasks.md) | Manage exchange members, reflector clients, and FlowSpec rules. |
-| [Deployment](how-to/deployment.md) | Install, validate, reload, and upgrade a daemon. |
+| [Deployment](how-to/deployment.md) | Install, validate, reload, upgrade, [rotate keys or replace a router](how-to/deployment.md#rotate-keys-or-replace-a-router). |
 | [Explain route decisions](how-to/explain.md) | Find why a route was selected, rejected, or advertised. |
 | [Check a config against recorded routes](how-to/offline-import-check.md) | See what the import side accepts before a member connects. |
 | [Compare advertised routes](how-to/ribdiff.md) | Compare a shadow route server with the incumbent. |

@@ -1025,6 +1025,13 @@ When another sender signals at the same time, that reload may have been
 started by the other signal; it still read the file after this one, which is
 what an operator who edited the file before running the command needs.
 
+If the daemon stays up but refuses the receipt RPC after signaling,
+`rbgp reload` exits 1 and reports `SIGHUP was sent` with the RPC error.
+For example, the reload can replace the very token the command used to
+connect. Check `rbgp --token-file NEW config last-reload` before signaling
+again. If you start the command with a token the daemon does not yet
+accept, the first read fails and the command sends no signal.
+
 One reload runs at a time. A SIGHUP that arrives while a reload is running
 is coalesced: it sets one pending follow-up, and further signals fold into
 it. When the running reload settles, whatever its outcome, exactly one
