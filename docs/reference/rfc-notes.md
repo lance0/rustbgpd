@@ -1694,8 +1694,14 @@ BIRD (`bgp_incoming_connection`) and OpenBGPD (`session_accept`), which close
 the old session on the TCP connection alone; waiting for a valid OPEN keeps a
 stray connection from ending a healthy session. A candidate accepted before
 the session reached Established keeps the RFC 4271 §6.8 rule even if its OPEN
-arrives later, as in FRR's `bgp_collision_detect`. If the new connection then
-fails, the routes stay stale until the restart timer or a later session's
+arrives later, as in FRR's `bgp_collision_detect`. Only one such connection is
+read at a time. If the neighbor's host also loses that one before its OPEN
+arrives, without closing TCP, further connections are closed without a
+NOTIFICATION. This ends when either old TCP connection ends, at the latest with
+the old session's hold timer. A returned host normally answers the next
+KEEPALIVE on the old session with a TCP reset, so the wait is about a third of
+the hold time; it is the whole hold time if a firewall drops that reset. If the
+new connection then fails, the routes stay stale until the restart timer or a later session's
 End-of-RIB, as for any graceful restart. While the old session's input waits
 for RIB admission, or while it is inside owned output work past the command
 deadline, the close is refused and the new connection is closed with Cease
@@ -2264,6 +2270,28 @@ last instance, and a malformed Long-Lived Graceful Restart value sent without
 Graceful Restart, although RFC 9494 §4.5 ignores LLGR without GR. Both need a
 sender that is already non-compliant, and refusing the session is simpler to
 reason about than negotiating around a value that is known to be wrong.
+
+### Repeated capabilities
+
+RFC 5492 §4 lets a speaker send the same capability code more than once and
+leaves the meaning to the document that defines the capability. A repeated
+capability never refuses the session in rustbgpd, except for differing BGP
+Roles:
+
+| Capability | Instances used |
+|---|---|
+| Multiprotocol, Extended Next Hop, Outbound Route Filtering | All of them together |
+| Add-Path | All of them; the first tuple of a family counts |
+| Paths-Limit | All of them; the first nonzero limit of a family counts |
+| Graceful Restart | The last one (RFC 4724 §3) |
+| Long-Lived Graceful Restart | The first one |
+| Four-Octet AS | The first one |
+| BGP Role | All must be equal, otherwise Role Mismatch (RFC 9234 §4.2) |
+| Route Refresh, Enhanced Route Refresh, Extended Message | Present once is enough |
+
+RFC 9494 does not say which Long-Lived Graceful Restart instance counts. BIRD
+2.19.3 uses the last one, and in FRR 10.7.1 a later instance replaces an
+earlier one per family.
 
 ### Experimental Paths-Limit
 

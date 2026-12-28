@@ -2834,7 +2834,8 @@ pub enum ConfigEvent {
         /// Optional persistence acknowledgement.
         ack: Option<ConfigPersistAck>,
     },
-    /// A neighbor was successfully added at runtime.
+    /// Resolved neighbor for the peer manager's own config snapshot. No RPC
+    /// sends it: a runtime create sends `PresenceAwareNeighborAdded`.
     NeighborAdded {
         /// Neighbor configuration that was added.
         config: PeerManagerNeighborConfig,

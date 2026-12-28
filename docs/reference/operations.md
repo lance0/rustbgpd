@@ -5565,7 +5565,10 @@ Dynamic-neighbor range inventory is likewise independent evidence. With no
 active neighbor sessions, doctor distinguishes zero configured ranges from
 configured ranges waiting for a future inbound connection. Zero-and-zero keeps
 the existing yellow first-deploy warning; dormant configured ranges are
-inventory evidence, not a health failure. A range waits for inbound TCP.
+inventory evidence, not a health failure. Once any neighbor session is active,
+no check mentions a range that nobody uses; compare
+`peers/dynamic-neighbors.json` with `rbgp neighbor`. A range waits for inbound
+TCP.
 If the member also waits in passive mode, neither side starts the session.
 If `ListDynamicNeighbors` fails, the
 manifest records the inventory as `unavailable` and the check stays yellow

@@ -1698,6 +1698,25 @@ mod tests {
     }
 
     #[test]
+    fn repeated_llgr_capability_uses_first_instance() {
+        // RFC 9494 names no instance; docs/reference/rfc-notes.md records ours.
+        let mut cfg = test_config();
+        cfg.graceful_restart = true;
+        cfg.llgr_stale_time = 3600;
+        let mut open = peer_open();
+        open.capabilities.push(Capability::GracefulRestart {
+            restart_state: false,
+            notification: false,
+            restart_time: 0,
+            families: vec![],
+        });
+        open.capabilities.extend([llgr_v4(100), llgr_v4(200)]);
+        let neg = validate_open(&open, &cfg).unwrap();
+        assert_eq!(neg.peer_llgr_families.len(), 1);
+        assert_eq!(neg.peer_llgr_families[0].stale_time, 100);
+    }
+
+    #[test]
     fn llgr_only_peer_keeps_llgr_with_empty_gr_family_list() {
         // RFC 9494 §4.1: omitting every AFI/SAFI from the GR capability
         // skips the GR phase; LLGR still applies.

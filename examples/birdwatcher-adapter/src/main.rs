@@ -511,33 +511,18 @@ fn load_bearer_authorization(
     let Some(token_file) = token_file else {
         return Ok(None);
     };
-    let raw = std::fs::read_to_string(token_file)?;
-    let token = raw.trim_end();
-    if token.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("token file is empty: {}", token_file.display()),
-        ));
-    }
-    if !token.is_ascii() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "invalid token file {}: authorization value must be valid ASCII gRPC metadata",
-                token_file.display()
-            ),
-        ));
-    }
-    let mut authorization =
-        AsciiMetadataValue::try_from(format!("Bearer {token}")).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "invalid token file {}: authorization value must be valid ASCII gRPC metadata",
-                    token_file.display()
-                ),
-            )
-        })?;
+    let named = |kind, reason: &dyn std::fmt::Display| {
+        std::io::Error::new(
+            kind,
+            format!("token file {}: {reason}", token_file.display()),
+        )
+    };
+    let raw = std::fs::read(token_file).map_err(|error| named(error.kind(), &error))?;
+    let invalid = std::io::ErrorKind::InvalidInput;
+    let token = rustbgpd_api::credential_file::bearer_token_text(&raw)
+        .map_err(|error| named(invalid, &error))?;
+    let mut authorization = AsciiMetadataValue::try_from(format!("Bearer {token}"))
+        .map_err(|error| named(invalid, &error))?;
     authorization.set_sensitive(true);
     Ok(Some(authorization))
 }
@@ -3516,7 +3501,7 @@ mod tests {
         (u32::from(asn) << 16) | u32::from(value)
     }
 
-    fn token_file(name: &str, contents: &str) -> PathBuf {
+    fn token_file(name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "rustbgpd-birdwatcher-{name}-{}",
             std::process::id()
@@ -3558,29 +3543,28 @@ mod tests {
     /// contents makes the corresponding case succeed and this test red.
     #[test]
     fn bearer_token_file_rejects_invalid_values_without_disclosure() {
+        let refusal = "the token must be one line of printable ASCII";
         for (name, contents, expected) in [
-            ("empty-token", "\n", "token file is empty"),
-            (
-                "non-ascii-token",
-                "secret-\u{e9}",
-                "authorization value must be valid ASCII gRPC metadata",
-            ),
-            (
-                "control-token",
-                "secret\nother",
-                "authorization value must be valid ASCII gRPC metadata",
-            ),
+            ("empty-token", &b"\n"[..], "token file is empty"),
+            ("non-ascii-token", "secret-\u{e9}".as_bytes(), refusal),
+            ("non-utf8-token", b"secret-\xff", refusal),
+            ("control-token", b"secret\nother", refusal),
         ] {
             let path = token_file(name, contents);
             let error = load_bearer_authorization(Some(&path)).unwrap_err();
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&path);
             let rendered = error.to_string();
             assert!(rendered.contains(expected), "{rendered}");
-            let secret = contents.trim_end();
-            if !secret.is_empty() {
-                assert!(!rendered.contains(secret), "{rendered}");
-            }
+            assert!(rendered.contains(path.to_str().unwrap()), "{rendered}");
+            assert!(!rendered.contains("secret"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn missing_bearer_token_file_is_named() {
+        let error = load_bearer_authorization(Some(FsPath::new("/absent/adapter.token")));
+        let rendered = error.unwrap_err().to_string();
+        assert!(rendered.contains("/absent/adapter.token"), "{rendered}");
     }
 
     /// Mutation proof: removing the CLI flag, changing its destination, or

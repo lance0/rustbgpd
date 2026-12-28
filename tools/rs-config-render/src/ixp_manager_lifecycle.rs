@@ -126,11 +126,11 @@ mod unix {
     const MAX_CONFIG: u64 = 4 * 1024 * 1024;
     const MAX_JOURNAL: u64 = 64 * 1024;
     static TEMPORARY_NONCE: AtomicU64 = AtomicU64::new(0);
-    pub(crate) const JOURNAL_UNREADABLE: &str = "ixp-manager-lifecycle.json is unreadable; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
-    const JOURNAL_NOT_PRIVATE: &str = "ixp-manager-lifecycle.json is not a private mode-0600 regular file; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
-    const JOURNAL_EMPTY: &str = "ixp-manager-lifecycle.json is empty or oversized; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
-    const JOURNAL_INVALID: &str = "ixp-manager-lifecycle.json is invalid; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
-    const JOURNAL_BAD_SCHEMA: &str = "ixp-manager-lifecycle.json has an unsupported schema or version; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
+    pub(crate) const JOURNAL_UNREADABLE: &str = "ixp-manager-lifecycle.json is unreadable; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and any host fence by hand";
+    const JOURNAL_NOT_PRIVATE: &str = "ixp-manager-lifecycle.json is not a private mode-0600 regular file; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and any host fence by hand";
+    const JOURNAL_EMPTY: &str = "ixp-manager-lifecycle.json is empty or oversized; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and any host fence by hand";
+    const JOURNAL_INVALID: &str = "ixp-manager-lifecycle.json is invalid; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and any host fence by hand";
+    const JOURNAL_BAD_SCHEMA: &str = "ixp-manager-lifecycle.json has an unsupported schema or version; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and any host fence by hand";
     const JOURNAL_EXISTS: &str = "ixp-manager-lifecycle.json exists; run ixp-manager-lifecycle resume, or check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and host fence by hand";
     const JOURNAL_FOREIGN: &str = "ixp-manager-lifecycle.json belongs to another handle or host; resolve it under its own binding";
     const LIFECYCLE_LOCK_PRIVATE: &str = "ixp-manager-lifecycle.lock is not a private mode-0600 regular file; fix its mode or remove it while no lifecycle command runs";
