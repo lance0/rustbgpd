@@ -503,6 +503,48 @@ async fn an_update_never_passes_its_own_sessions_messages() {
     }
 }
 
+/// The families whose routes no small UPDATE passes, also from another session.
+#[tokio::test(start_paused = true)]
+async fn a_small_update_waits_behind_labeled_rt_constrain_and_bgp_ls_routes() {
+    let (peer, session_id) = (peer_v4(source(1)), 0);
+    for (case, ahead) in [
+        (
+            "labeled",
+            RibUpdate::LabeledRoutesReceived {
+                peer,
+                session_id,
+                announced: vec![],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            "RT-Constrain",
+            RibUpdate::RtcRoutesReceived {
+                peer,
+                session_id,
+                announced: vec![],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            "BGP-LS",
+            RibUpdate::BgpLsRoutesReceived {
+                peer,
+                session_id,
+                announced: vec![],
+                withdrawn: vec![],
+            },
+        ),
+    ] {
+        Box::pin(assert_fifo(
+            case,
+            vec![rows(source(0), 0, MEMBER_ROWS), ahead],
+            rows(OTHER, 900_000, 1),
+        ))
+        .await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_update_never_passes_a_route_message_that_shares_a_prefix() {
     // Announced by the message ahead.
