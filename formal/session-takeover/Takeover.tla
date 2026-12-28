@@ -142,7 +142,7 @@ Handle(x, n) ==
     LET i == n.i m == x.m IN
     CASE n.k = "open" ->
             IF i \notin {m.pri, m.pend} THEN x
-            ELSE Do(x, (IF m.pend = 0 THEN <<>>
+            ELSE Do([x EXCEPT !.m.as = IF Range /\ i = m.pri THEN n.as ELSE @], (IF m.pend = 0 THEN <<>>
                         ELSE <<Task("resolve", i, IF i = m.pend /\ m.rst THEN "gr" ELSE "dump", 0)>>)
                        \o <<Task("learn", i, "", n.as)>>)
       [] n.k = "exit" /\ i = m.pri /\ (~Range \/ ~m.on) ->   \* replace_unstoppable_primary
@@ -268,7 +268,9 @@ Accept ==
     /\ Doing("accept") /\ Answers(s.m.pri)
     /\ LET n == New(s) p == s.m.pri
            fresh == [Popped EXCEPT !.m.cfg = s.m.now, !.m.pri = n, !.ses[n] = [None EXCEPT !.st = "sent", !.cfg = s.m.now, !.exp = s.m.as]]
-           cand(rst) == [Popped EXCEPT !.ses[n] = Spawn(s, "sent", "armed"), !.m.pend = n, !.m.rst = rst]
+           \* A candidate beside an Established session is bound to that session's AS.
+           bound == IF Range /\ Pri = "up" THEN [Popped EXCEPT !.m.as = s.ses[p].as] ELSE Popped
+           cand(rst) == [bound EXCEPT !.ses[n] = Spawn(bound, "sent", "armed"), !.m.pend = n, !.m.rst = rst]
        IN Step("Accept",
             IF p = 0 THEN (IF s.m.kept = 0 THEN [fresh EXCEPT !.rib = Empty(n)] ELSE Inherit(fresh, n, s.m.kept))
             ELSE IF ~s.m.on THEN Popped
@@ -276,7 +278,7 @@ Accept ==
             ELSE IF s.m.pend # 0
             THEN (IF (Pri = "up" /\ ~Admitted(s)) \/ s.ses[s.m.pend].st # "sent" THEN Popped
                   ELSE IF ~Rule("renew-candidate") \/ (Pri = "up" /\ ~Rule("renew-reconnect")) THEN [Popped EXCEPT !.barred = TRUE]
-                  ELSE LET y == DropCand(Popped) IN [y EXCEPT !.m.todo = Append(@, Task("beside", 0, Pri, 0))])
+                  ELSE LET y == DropCand(bound) IN [y EXCEPT !.m.todo = Append(@, Task("beside", 0, Pri, 0))])
             ELSE IF Pri = "up" THEN (IF Admitted(s) THEN cand(TRUE) ELSE Popped)
             ELSE IF Pri = "conf" THEN Do(cand(FALSE), <<Task("resolve", 0, "dump", 0)>>)
             ELSE cand(FALSE))

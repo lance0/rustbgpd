@@ -407,35 +407,41 @@ impl PeerManager {
     /// another speaker, whose session took a new handle: what was retained
     /// for the last one is purged and its identity released, as for a
     /// deleted neighbor. The live neighbor keeps the slot.
-    pub(super) fn retained_dynamic_open_from(&mut self, peer: &PeerKey, peer_asn: u32) {
+    ///
+    /// `false` when that other speaker runs on the retained identity itself:
+    /// it connected beside the last session, before either was bound to an
+    /// AS, and shares its slot. The caller must end it; its next connection
+    /// gets an identity of its own.
+    pub(super) fn retained_dynamic_open_from(&mut self, peer: &PeerKey, peer_asn: u32) -> bool {
         let live = self.rib_peer_of(peer);
         let Some(retained) = self
             .retained_dynamic
             .get_mut(peer)
             .filter(|retained| retained.check_at.is_none())
         else {
-            return;
+            return true;
         };
-        // A live session on the retained handle keeps it. The recorded AS is
-        // still the range's wildcard if the old session ended before its OPEN
-        // was handled here.
-        if retained.remote_asn == peer_asn || retained.slot.get() == Some(live) {
-            retained.remote_asn = peer_asn;
+        if retained.remote_asn == peer_asn {
             // The same neighbor: its fresh counter block continues the old.
             if let Some(live) = self.neighbor_counters.get(peer) {
                 live.absorb(&retained.counters);
                 retained.counters = live.clone();
             }
-            return;
+            return true;
         }
         let previous_asn = retained.remote_asn;
         let handle = retained.slot.get();
+        if handle == Some(live) {
+            info!(peer = %peer, previous_asn, peer_asn, "a connection from another AS shares the retained identity: closing it");
+            return false;
+        }
         self.remove_retained_dynamic(peer);
         let Some(handle) = handle else {
-            return;
+            return true;
         };
         info!(peer = %peer, previous_asn, peer_asn, "a reconnect from another AS is another speaker: releasing the retained identity");
         self.release_side_handle(handle);
+        true
     }
 
     /// Delete and release a handle the live neighbor does not use, keeping
