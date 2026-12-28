@@ -41,7 +41,7 @@ async fn forwarding_state_static_dynamic_and_managed_construction_agree() {
         kernel(&mgr.build_transport_config(&managed_config)),
         expected
     );
-    mgr.add_peer(managed_config, false).await.unwrap();
+    mgr.add_peer(managed_config).await.unwrap();
     let managed = &mgr.peers[&key("192.0.2.1".parse().unwrap())];
     assert!(matches!(
         managed.transport_config.local_forwarding_state,

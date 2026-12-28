@@ -203,7 +203,7 @@ async fn configure_supplier(mgr: &mut PeerManager, is_static: bool) -> Config {
             runtime.resolved_neighbors().unwrap().pop().unwrap(),
             false,
         );
-        mgr.add_peer(config, false).await.unwrap();
+        mgr.add_peer(config).await.unwrap();
     }
     runtime
 }

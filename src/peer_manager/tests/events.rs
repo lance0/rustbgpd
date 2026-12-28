@@ -139,7 +139,6 @@ async fn session_events_publish_state_changes() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -299,7 +298,6 @@ async fn session_events_publish_peer_enable_disable() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -533,7 +531,7 @@ async fn peer_presence_add_and_readd_publish_current_admin_state_without_failed_
     .into_iter()
     .collect();
 
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     assert_eq!(
         peer_identity_gauge(&metrics, "bgp_peer_admin_enabled", "10.0.0.2", ""),
         Some(1.0)
@@ -542,12 +540,12 @@ async fn peer_presence_add_and_readd_publish_current_admin_state_without_failed_
         peer_identity_gauge(&metrics, "bgp_peer_session_established", "10.0.0.2", ""),
         Some(0.0)
     );
-    assert!(mgr.add_peer(make_config(addr, 65002), false).await.is_err());
+    assert!(mgr.add_peer(make_config(addr, 65002)).await.is_err());
     mgr.disable_peer(key(addr), None).await.unwrap();
     mgr.delete_peer(key(addr), false).await.unwrap();
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     mgr.delete_peer(key(addr), false).await.unwrap();
-    mgr.add_peer_with_admin_state(make_config(addr, 65002), false, false)
+    mgr.add_peer_with_admin_state(make_config(addr, 65002), false)
         .await
         .unwrap();
 

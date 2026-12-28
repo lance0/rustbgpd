@@ -2109,10 +2109,9 @@ pub(crate) fn capture_tcp_ao_keyring_receipt(
     peer: IpAddr,
     prefix_len: u8,
     keyring: &TcpAoKeyring,
-    exact_inventory: bool,
 ) -> io::Result<TcpAoMktReceipt> {
     let keys = get_tcp_ao_keys_with(|entries| query_tcp_ao_keys(socket, entries))?;
-    keyring_receipt_from_raw_inventory(&keys, peer, prefix_len, keyring, exact_inventory)
+    keyring_receipt_from_raw_inventory(&keys, peer, prefix_len, keyring, true)
 }
 
 /// Capture the complete current covering-owner receipt and, when the listener
@@ -2774,7 +2773,6 @@ pub(crate) fn capture_tcp_ao_keyring_receipt<T>(
     _peer: std::net::IpAddr,
     _prefix_len: u8,
     _keyring: &crate::config::TcpAoKeyring,
-    _exact_inventory: bool,
 ) -> io::Result<TcpAoMktReceipt> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

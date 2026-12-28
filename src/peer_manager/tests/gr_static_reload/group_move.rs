@@ -171,9 +171,7 @@ async fn scenario() {
     let initial = load_test_config(CONFIG);
     let (mut mgr, rib, actor) = manager_with_rib_for(initial.clone());
     for n in 0..2 {
-        Box::pin(mgr.add_peer(neighbor(&initial, n), false))
-            .await
-            .unwrap();
+        Box::pin(mgr.add_peer(neighbor(&initial, n))).await.unwrap();
     }
     let mut observer_open = open(8);
     observer_open.capabilities.push(Capability::RouteRefresh);

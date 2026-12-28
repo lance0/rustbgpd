@@ -264,7 +264,6 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     state.negotiated_session = Some(test_negotiated_session(
                         !in_task.no_route_refresh.load(Ordering::SeqCst),
                     ));
-                    state.negotiated_hold_time = Some(90);
                     state.four_octet_as = Some(true);
                     if in_task.late_state_queries.lock().unwrap().contains(&query) {
                         tokio::spawn(async move {
@@ -6255,7 +6254,7 @@ async fn dataset_generation_single_replacement_failure_rebuilds_on_prior_content
         .as_mut()
         .unwrap();
     Arc::make_mut(body).datasets[0].handle = Arc::new(live.retirement_copy());
-    harness.mgr.add_peer(original, false).await.unwrap();
+    harness.mgr.add_peer(original).await.unwrap();
     harness.mgr.disable_peer(peer.clone(), None).await.unwrap();
     let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
     let _published = prepared.publish();
@@ -10993,7 +10992,7 @@ async fn failed_generation_handles_overdue_deadline_and_rollback_failure_honestl
     bad_readd.interface = Some("eth0".to_string()); // invalid: IPv4 with interface
     let err = harness
         .mgr
-        .add_peer(bad_readd, false)
+        .add_peer(bad_readd)
         .await
         .expect_err("invalid IPv4-with-interface re-add must fail");
     assert!(

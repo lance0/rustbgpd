@@ -4977,7 +4977,6 @@ async fn add_static_peer(
     peer_mgr_tx
         .send(PeerManagerCommand::AddPeer {
             config,
-            sync_config_snapshot: false,
             reply: reply_tx,
         })
         .await
@@ -5001,7 +5000,6 @@ async fn delete_static_peer(
     peer_mgr_tx
         .send(PeerManagerCommand::DeletePeer {
             peer,
-            sync_config_snapshot: false,
             reply: reply_tx,
         })
         .await

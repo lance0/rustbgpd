@@ -1,4 +1,5 @@
 use super::*;
+use rustbgpd_api::peer_types::{OwnedNeighborMutation, OwnedNeighborMutationOutcome};
 
 /// Load-bearing producer-path proof: dropping the field at either
 /// `ResolvedNeighbor` -> `PeerManagerConfig` or `PeerManagerConfig` -> `ManagedPeer`
@@ -31,7 +32,7 @@ peer_group = "ix-members"
 
     let mut mgr = test_peer_manager();
     let peer = key(peer_config.address);
-    mgr.add_peer(peer_config, false).await.unwrap();
+    mgr.add_peer(peer_config).await.unwrap();
     assert_eq!(
         mgr.peers[&peer].max_prefix_restart_seconds,
         Some(30),
@@ -401,7 +402,6 @@ async fn delete_peer_rejects_listener_enforced_auth() {
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(PeerManagerCommand::AddPeer {
             config,
-            sync_config_snapshot: false,
             reply: reply_tx,
         })
         .await
@@ -411,7 +411,6 @@ async fn delete_peer_rejects_listener_enforced_auth() {
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(PeerManagerCommand::DeletePeer {
             peer: key(addr),
-            sync_config_snapshot: false,
             reply: reply_tx,
         })
         .await
@@ -1111,7 +1110,10 @@ async fn assert_disabled_member_released(remove_first: bool) {
         .unwrap();
     }
     let prefix = "127.0.0.0/8".to_string();
-    request!(DeleteDynamicRange { prefix: prefix }).unwrap();
+    let outcome = request!(OwnedNeighborMutation {
+        mutation: OwnedNeighborMutation::DynamicDelete { prefix }
+    });
+    assert!(matches!(outcome, OwnedNeighborMutationOutcome::Success));
     if remove_first {
         // An enabled member keeps running until its session ends.
         assert_eq!(request!(ListPeers {}).len(), 1);
@@ -1133,10 +1135,7 @@ async fn assert_disabled_member_released(remove_first: bool) {
         Some(0.0)
     );
     assert!(matches!(
-        request!(DeletePeer {
-            peer: peer.clone(),
-            sync_config_snapshot: false
-        }),
+        request!(DeletePeer { peer: peer.clone() }),
         Err(rustbgpd_api::peer_types::PeerLifecycleError::NotFound(_))
     ));
     assert!(matches!(

@@ -375,7 +375,7 @@ async fn same_rib_handle_does_not_credit_another_sessions_acknowledgement() {
     );
     mgr.rib_tx = rib.clone();
     let key = PeerKey::new("192.0.2.17".parse().unwrap(), None);
-    mgr.add_peer_with_admin_state(make_config(key.address, 65002), false, false)
+    mgr.add_peer_with_admin_state(make_config(key.address, 65002), false)
         .await
         .unwrap();
     let peer = mgr.rib_peer_of(&key);
@@ -429,7 +429,7 @@ async fn disabled_notification_replacement_requires_both_restored_chains() {
         );
         mgr.rib_tx = rib;
         let key = PeerKey::new("192.0.2.17".parse().unwrap(), None);
-        mgr.add_peer_with_admin_state(make_config(key.address, 65002), false, false)
+        mgr.add_peer_with_admin_state(make_config(key.address, 65002), false)
             .await
             .unwrap();
         let old = PolicyChain::new(vec![Policy {

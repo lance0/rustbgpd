@@ -120,7 +120,7 @@ async fn prepare(
     };
     if case == Case::Rollback {
         let addr = "192.0.2.8".parse().unwrap();
-        mgr.add_peer(make_config(addr, 65008), false).await.unwrap();
+        mgr.add_peer(make_config(addr, 65008)).await.unwrap();
         mgr.inject_hot_update_refusals.insert(key(addr));
         std::fs::write(
             path,

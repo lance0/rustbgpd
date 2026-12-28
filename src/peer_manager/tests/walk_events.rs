@@ -1574,7 +1574,6 @@ async fn commands_queued_mid_walk_wait_for_it_while_events_are_served() {
     command_tx
         .send(PeerManagerCommand::AddPeer {
             config: make_config(IpAddr::V4(Ipv4Addr::new(10, 42, 7, 1)), 65077),
-            sync_config_snapshot: false,
             reply: add_reply,
         })
         .await

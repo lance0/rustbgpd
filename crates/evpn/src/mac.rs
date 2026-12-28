@@ -49,16 +49,10 @@ use rustbgpd_wire::{EthernetSegmentIdentifier, EthernetTagId};
 use crate::EvpnInstanceId;
 
 /// How a remote-MAC entry came to be in the table.
-///
-/// Carrying the source on every entry lets future filters (e.g., refuse
-/// to program operator-static remotes until learned remotes drain) be
-/// added without a schema change. Gate 7b populates only [`Self::EvpnRibBestPath`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RemoteMacSource {
     /// Selected by the RIB as the best-path EVPN Type 2 route.
     EvpnRibBestPath,
-    /// Operator-supplied static remote MAC (reserved; no producer in Gate 7b).
-    OperatorStatic,
 }
 
 /// One remote-MAC desired-state entry.

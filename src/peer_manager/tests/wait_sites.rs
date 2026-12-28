@@ -3207,12 +3207,6 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         "not a session: starts discovery on an interface",
     ),
     (
-        "unnumbered.rs::shut_down_unless_established",
-        1,
-        "the two forms of one conditional retirement, built as one future and awaited \
-         under await_session_sweep",
-    ),
-    (
         "unnumbered.rs::sync_unnumbered_ports",
         2,
         "not a session: starts discovery on an added interface and stops the discovery \

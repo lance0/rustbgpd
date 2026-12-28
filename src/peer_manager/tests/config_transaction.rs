@@ -2447,10 +2447,9 @@ async fn transaction_readd_from_rewritten_file_with_explicit_pair_is_committable
     let mut mgr = derived_rr_transaction_manager();
     // The gRPC delete path needs the peer registered, as the daemon has it.
     for resolved in mgr.current_config.clone().resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }

@@ -36,7 +36,6 @@ fn persistence_probe_handle(peer_addr: IpAddr) -> PeerHandle {
                         policy_reject_counts: None,
                         pre_policy_route_counts: None,
                         max_prefix: MaxPrefixState::default(),
-                        negotiated_hold_time: Some(90),
                         four_octet_as: Some(true),
                         remote_router_id: Some(Ipv4Addr::new(10, 0, 0, 2)),
                         negotiated_session: None,

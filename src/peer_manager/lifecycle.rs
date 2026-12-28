@@ -1646,7 +1646,6 @@ impl PeerManager {
             if let Err(error) = self
                 .add_peer_with_scope_admission(
                     config,
-                    false,
                     enabled,
                     true,
                     LinkLocalScopeAdmission::DeferMissing,
@@ -1675,7 +1674,6 @@ impl PeerManager {
     pub(super) async fn add_peer(
         &mut self,
         config: PeerManagerNeighborConfig,
-        sync_config_snapshot: bool,
     ) -> Result<(), PeerLifecycleError> {
         // A new peer's admin state is the config's: `admin_down` adds it
         // disabled, so it never connects or accepts until enabled. A replayed
@@ -1683,8 +1681,7 @@ impl PeerManager {
         let enabled = config
             .restore_admin_enabled
             .unwrap_or(config.admin_down.is_none());
-        self.add_peer_impl(config, sync_config_snapshot, enabled, true)
-            .await
+        self.add_peer_impl(config, enabled, true).await
     }
 
     #[cfg(test)]
@@ -1929,7 +1926,7 @@ impl PeerManager {
         };
         let failure = match failure {
             Some(failure) => Some(failure),
-            None => (self.add_peer(config, false).await.err())
+            None => (self.add_peer(config).await.err())
                 .map(|error| (error, RuntimeCreatePeerFailureEffect::FullyCompensated)),
         };
         let Some(failure) = failure else {
@@ -1948,17 +1945,14 @@ impl PeerManager {
     pub(super) async fn add_peer_with_admin_state(
         &mut self,
         config: PeerManagerNeighborConfig,
-        sync_config_snapshot: bool,
         enabled: bool,
     ) -> Result<(), PeerLifecycleError> {
-        self.add_peer_impl(config, sync_config_snapshot, enabled, false)
-            .await
+        self.add_peer_impl(config, enabled, false).await
     }
 
     pub(super) async fn add_peer_impl(
         &mut self,
         mut config: PeerManagerNeighborConfig,
-        sync_config_snapshot: bool,
         mut enabled: bool,
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
@@ -1998,13 +1992,7 @@ impl PeerManager {
             LinkLocalScopeAdmission::Strict
         };
         let result = self
-            .add_peer_with_scope_admission(
-                config,
-                sync_config_snapshot,
-                enabled,
-                emit_presence,
-                admission,
-            )
+            .add_peer_with_scope_admission(config, enabled, emit_presence, admission)
             .await;
         if result.is_err() {
             if restored_latch {
@@ -2024,7 +2012,6 @@ impl PeerManager {
     async fn add_peer_with_scope_admission(
         &mut self,
         config: PeerManagerNeighborConfig,
-        sync_config_snapshot: bool,
         enabled: bool,
         emit_presence: bool,
         scope_admission: LinkLocalScopeAdmission,
@@ -2100,67 +2087,21 @@ impl PeerManager {
             )));
         }
 
-        let (mut transport, label, peer_group, import_policy, export_policy, next_config) =
-            if sync_config_snapshot {
-                let mut next_config = self.current_config.clone();
-                apply_config_event(
-                    &mut next_config,
-                    &ConfigEvent::NeighborAdded {
-                        config: config.clone(),
-                        ack: None,
-                    },
-                )
-                .map_err(|e| PeerLifecycleError::Invalid(e.to_string()))?;
-                let neighbor = next_config
-                    .neighbors
-                    .iter()
-                    .find(|neighbor| {
-                        neighbor.address == config.address.to_string()
-                            && neighbor.interface == config.interface
-                    })
-                    .ok_or_else(|| {
-                        PeerLifecycleError::Internal(format!(
-                            "neighbor {peer_key} missing after config snapshot update"
-                        ))
-                    })?;
-                let resolved = next_config
-                    .resolve_neighbor(neighbor)
-                    .map_err(|e| PeerLifecycleError::Invalid(e.to_string()))?;
-                // The RIB fixes the reflection mode at startup; a config's
-                // derived id must not start a new session reflecting on one
-                // half. The manager's running value is the session's.
-                let mut transport = resolved.transport_config;
-                transport.cluster_id = self.cluster_id;
-                transport.diagnostic_updates =
-                    rustbgpd_transport::config::DiagnosticUpdates::subscribe(&self.diagnostics);
-                (
-                    transport,
-                    resolved.label,
-                    resolved.peer_group,
-                    resolved.import_policy,
-                    resolved.export_policy,
-                    Some(next_config),
-                )
-            } else {
-                (
-                    self.build_transport_config(&config),
-                    config.description.clone(),
-                    config.peer_group.clone(),
-                    config.import_policy.clone(),
-                    config.export_policy.clone(),
-                    None,
-                )
-            };
+        let (mut transport, label, peer_group, import_policy, export_policy) = (
+            self.build_transport_config(&config),
+            config.description.clone(),
+            config.peer_group.clone(),
+            config.import_policy.clone(),
+            config.export_policy.clone(),
+        );
 
         // Whatever BMP does, state keyed by the bare address (BFD, the TCP
         // MD5/TCP-AO listener keys, and beside a static neighbor the GTSM
         // listener policy and a per-neighbor log level) cannot serve two
         // neighbors at one address: refuse a learned or runtime neighbor
         // that would put such a feature on a shared address.
-        if let Some(reason) = self.shared_address_feature_conflict(
-            &peer_key,
-            next_config.as_ref().unwrap_or(&self.current_config),
-        ) {
+        if let Some(reason) = self.shared_address_feature_conflict(&peer_key, &self.current_config)
+        {
             return Err(PeerLifecycleError::Invalid(reason));
         }
 
@@ -2366,9 +2307,6 @@ impl PeerManager {
         self.sync_owned_session_metrics(&peer_key).await;
         self.publish_peer_info_metric(&peer_key);
 
-        if let Some(next_config) = next_config {
-            self.replace_current_config(next_config);
-        }
         // ADR-0112: the peer is registered with its resolved chains, so the
         // directional gauges have something to read.
         self.refresh_rfc8212_policy_metrics(&peer_key);
@@ -2598,7 +2536,7 @@ impl PeerManager {
                 effect,
             )
             .await?;
-        if let Err(add_error) = self.add_peer_with_admin_state(config, false, enabled).await {
+        if let Err(add_error) = self.add_peer_with_admin_state(config, enabled).await {
             return match self
                 .restore_reconfigured_peer(
                     peer.clone(),
@@ -3716,10 +3654,7 @@ impl PeerManager {
                 )
                 .await?;
             }
-            if let Err(error) = self
-                .add_peer_with_admin_state(previous, false, was_enabled)
-                .await
-            {
+            if let Err(error) = self.add_peer_with_admin_state(previous, was_enabled).await {
                 // Neither the replacement nor the previous peer came back.
                 self.set_bfd_peer_disabled(peer.address, true);
                 return Err(error);

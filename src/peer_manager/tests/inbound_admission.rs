@@ -1045,9 +1045,32 @@ async fn a_deleted_static_neighbor_ends_a_dead_lettered_graceful_shutdown() {
     remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
     drop(client_stream);
 
-    mgr.add_peer(make_config(peer_addr, 65099), true)
-        .await
-        .unwrap();
+    mgr.runtime_create_peer(Box::new(
+        rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+            address: Some(peer_addr),
+            interface: None,
+            remote_asn: 65099,
+            remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+            description: Some("test-peer".to_string()),
+            peer_group: None,
+            hold_time: None,
+            min_hold_time: None,
+            send_hold_time: None,
+            max_prefixes: None,
+            max_prefix_restart_seconds: None,
+            remove_private_as: None,
+            discard_path_attributes: None,
+            local_role: None,
+            families: None,
+            required_families: None,
+            route_server_client: None,
+            per_client_best: None,
+            strict_role: None,
+            add_path: None,
+        },
+    ))
+    .await
+    .unwrap();
     assert!(mgr.dead_lettered_pending[&peer_addr].graceful_shutdown);
     mgr.delete_peer_runtime(key(peer_addr), true).await.unwrap();
     assert!(mgr.dead_lettered_pending_order.is_empty());
@@ -1085,9 +1108,7 @@ async fn an_undone_static_add_keeps_a_dead_lettered_graceful_shutdown() {
                 .await
                 .unwrap();
         }
-        mgr.add_peer(make_config(peer_addr, 65099), false)
-            .await
-            .unwrap();
+        mgr.add_peer(make_config(peer_addr, 65099)).await.unwrap();
         if undo == "aborted trial" {
             mgr.finish_snapshot_stage();
             mgr.stage_transaction_config(before, FullRestore)

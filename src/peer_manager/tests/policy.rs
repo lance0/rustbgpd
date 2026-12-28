@@ -2060,21 +2060,48 @@ async fn set_policy_does_not_error_on_idle_peers_when_import_changes() {
     );
     let handle = tokio::spawn(mgr.run());
 
-    // sync_config_snapshot = true so PM's current_config tracks
-    // the new neighbor. Otherwise apply_policy_change_owned's per-peer
-    // loop skips it (the neighbor wouldn't be present in
-    // next_config) and update_runtime_policies never runs —
-    // making the gate untestable.
+    // A runtime create updates PM's current_config with the new neighbor.
+    // Otherwise apply_policy_change_owned's per-peer loop skips it (the
+    // neighbor wouldn't be present in next_config) and
+    // update_runtime_policies never runs — making the gate untestable.
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
     let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(PeerManagerCommand::AddPeer {
-        config: make_config(addr, 65002),
-        sync_config_snapshot: true,
+    tx.send(PeerManagerCommand::OwnedNeighborMutation {
+        mutation: rustbgpd_api::peer_types::OwnedNeighborMutation::Add(Box::new(
+            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                address: Some(addr),
+                interface: None,
+                remote_asn: 65002,
+                remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                description: Some("test-peer".to_string()),
+                peer_group: None,
+                hold_time: None,
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                remove_private_as: None,
+                discard_path_attributes: None,
+                local_role: None,
+                families: None,
+                required_families: None,
+                route_server_client: None,
+                per_client_best: None,
+                strict_role: None,
+                add_path: None,
+            },
+        )),
         reply: reply_tx,
     })
     .await
     .unwrap();
-    assert!(reply_rx.await.unwrap().is_ok(), "AddPeer must succeed");
+    assert!(
+        matches!(
+            reply_rx.await.unwrap(),
+            rustbgpd_api::peer_types::OwnedNeighborMutationOutcome::Success
+        ),
+        "runtime create must succeed"
+    );
 
     // Step 1: install a named policy that the peer's resolved
     // chain will pick up once we attach it via the global
@@ -2166,14 +2193,42 @@ async fn missing_policy_catalog_references_return_not_found_errors() {
 
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
     let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(PeerManagerCommand::AddPeer {
-        config: make_config(addr, 65002),
-        sync_config_snapshot: true,
+    tx.send(PeerManagerCommand::OwnedNeighborMutation {
+        mutation: rustbgpd_api::peer_types::OwnedNeighborMutation::Add(Box::new(
+            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                address: Some(addr),
+                interface: None,
+                remote_asn: 65002,
+                remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                description: Some("test-peer".to_string()),
+                peer_group: None,
+                hold_time: None,
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                remove_private_as: None,
+                discard_path_attributes: None,
+                local_role: None,
+                families: None,
+                required_families: None,
+                route_server_client: None,
+                per_client_best: None,
+                strict_role: None,
+                add_path: None,
+            },
+        )),
         reply: reply_tx,
     })
     .await
     .unwrap();
-    assert!(reply_rx.await.unwrap().is_ok(), "AddPeer must succeed");
+    assert!(
+        matches!(
+            reply_rx.await.unwrap(),
+            rustbgpd_api::peer_types::OwnedNeighborMutationOutcome::Success
+        ),
+        "runtime create must succeed"
+    );
 
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::OwnedCatalogMutation {

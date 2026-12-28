@@ -1322,7 +1322,7 @@ async fn learned_and_static_neighbors_share_an_address_without_bmp() {
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     assert_eq!(
         h.peers_at(ll(2)),
         [
@@ -1334,7 +1334,7 @@ async fn learned_and_static_neighbors_share_an_address_without_bmp() {
     let mut static_peer = make_config(IpAddr::V6(ll(5)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     h.bind("swp2", Some(endpoint(5, 8))).await;
     assert_eq!(
         h.peers_at(ll(5)),
@@ -1390,7 +1390,7 @@ async fn a_shared_address_refuses_an_address_keyed_feature_without_bmp() {
         .find(|neighbor| neighbor.interface.as_deref() == Some("eth9"))
         .unwrap()
         .address = ll(3).to_string();
-    let error = h.mgr.add_peer(static_peer, false).await.unwrap_err();
+    let error = h.mgr.add_peer(static_peer).await.unwrap_err();
     assert!(error.to_string().contains("BFD"), "{error}");
     assert_eq!(h.peers_at(ll(3)), [swp1_key(3)]);
 }
@@ -1424,7 +1424,7 @@ async fn a_reload_enabling_bfd_on_a_shared_address_is_refused_with_no_effect() {
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     h.bind("swp1", Some(endpoint(2, 7))).await;
     assert_eq!(h.peers_at(ll(2)).len(), 2, "the pair shares fe80::2");
 
@@ -1468,7 +1468,7 @@ async fn the_route_preflight_refuses_an_address_keyed_feature_on_a_shared_addres
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     h.bind("swp1", Some(endpoint(2, 7))).await;
     assert_eq!(h.peers_at(ll(2)).len(), 2, "the pair shares fe80::2");
 
@@ -1645,7 +1645,7 @@ async fn a_static_neighbor_at_a_learned_address_is_excluded_when_every_collector
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     let eth9 = PeerKey::new(IpAddr::V6(ll(2)), Some("eth9".into()));
     assert!(h.mgr.bmp_excluded.contains(&eth9));
     assert!(!h.mgr.bmp_excluded.contains(&swp1_key(2)));
@@ -1666,7 +1666,7 @@ async fn learned_and_static_admission_refuse_each_other_while_bmp_monitors() {
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    let error = h.mgr.add_peer(static_peer, false).await.unwrap_err();
+    let error = h.mgr.add_peer(static_peer).await.unwrap_err();
     assert!(
         error.to_string().contains("bmp_identity_conflict"),
         "{error}"
@@ -1676,7 +1676,7 @@ async fn learned_and_static_admission_refuse_each_other_while_bmp_monitors() {
     let mut static_peer = make_config(IpAddr::V6(ll(5)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     h.bind("swp2", Some(endpoint(5, 8))).await;
     assert_eq!(
         h.peers_at(ll(5)),
@@ -2418,7 +2418,7 @@ async fn an_inbound_connection_from_a_shared_address_binds_without_bmp() {
     let mut static_peer = make_config(IpAddr::V6(ll(5)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     let _client = inbound(&mut h, 5, 7).await;
     assert_eq!(
         h.peers_at(ll(5)),
@@ -2441,7 +2441,7 @@ async fn an_inbound_only_refusal_is_reported_until_its_conflict_ends() {
     let mut static_peer = make_config(IpAddr::V6(ll(5)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     let last_error = |h: &Harness| {
         let infos = h.mgr.unbound_interface_only_infos();
         assert_eq!(infos.len(), 1, "swp1 is unbound");
@@ -2482,7 +2482,7 @@ async fn an_inbound_connection_from_a_held_address_is_refused_while_bmp_monitors
     let mut static_peer = make_config(IpAddr::V6(ll(5)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     // Mutation-red: without the admission check the static neighbor's
     // address is admitted a second time on swp1.
     let _client = inbound(&mut h, 5, 7).await;
@@ -2652,9 +2652,7 @@ async fn stale_totals_follow_the_installed_session_during_owner_change() {
     let mut config = make_config(IpAddr::V6(ll(2)), 65002);
     config.interface = Some("swp1".into());
     config.scope_id = Some(7);
-    mgr.add_peer_with_admin_state(config, false, false)
-        .await
-        .unwrap();
+    mgr.add_peer_with_admin_state(config, false).await.unwrap();
     let peer = swp1_key(2);
     let installed = mgr.peers[&peer].transport_config.peer_label();
     // Reload publishes the new configuration before retiring the static peer.
@@ -2854,7 +2852,7 @@ async fn deleting_an_interface_only_neighbor_ends_its_session_and_releases_its_i
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
 
     // Deleting the last one stops discovery and closes its sockets.
     h.reload(config_with("")).await;
@@ -6900,7 +6898,7 @@ async fn a_static_neighbor_replaced_by_an_interface_only_one_keeps_its_gate_unti
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("swp1".into());
     static_peer.scope_id = Some(7);
-    h.mgr.add_peer(static_peer, false).await.unwrap();
+    h.mgr.add_peer(static_peer).await.unwrap();
     let static_key = swp1_key(2);
     assert!(h.mgr.peers.contains_key(&static_key));
     // Startup seeds the RIB with the configured set; reconciling stands in.
@@ -7561,7 +7559,7 @@ async fn a_static_gtsm_neighbor_still_refuses_a_shared_learned_address() {
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    let error = h.mgr.add_peer(static_peer, false).await.unwrap_err();
+    let error = h.mgr.add_peer(static_peer).await.unwrap_err();
     assert!(error.to_string().contains("ttl_security"), "{error}");
     assert_eq!(h.peers_at(ll(2)), [swp1_key(2)]);
 
@@ -7670,7 +7668,7 @@ async fn a_non_bfd_membership_rpc_that_would_split_a_shared_address_is_refused()
     let mut static_peer = make_config(IpAddr::V6(ll(2)), 65002);
     static_peer.interface = Some("eth9".into());
     static_peer.scope_id = Some(9);
-    mixed.mgr.add_peer(static_peer, false).await.unwrap();
+    mixed.mgr.add_peer(static_peer).await.unwrap();
     mixed.bind("swp1", Some(endpoint(2, 7))).await;
     let mixed_before = mixed.mgr.current_config.clone();
     let swp1_session = mixed.session(&swp1_key(2));
@@ -7919,10 +7917,9 @@ async fn an_ambiguous_static_reshape_restores_the_member_policy() {
     h.reload(config.clone()).await;
     for resolved in config.resolved_neighbors().unwrap() {
         h.mgr
-            .add_peer(
-                PeerManager::peer_manager_config_from_resolved(resolved, false),
-                false,
-            )
+            .add_peer(PeerManager::peer_manager_config_from_resolved(
+                resolved, false,
+            ))
             .await
             .unwrap();
     }

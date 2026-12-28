@@ -612,7 +612,7 @@ async fn established_source_on(
         withdrawn: BTreeSet::new(),
     };
 
-    mgr.add_peer(config, false).await.unwrap();
+    mgr.add_peer(config).await.unwrap();
     let (mut source, source_session) = establish_source_with(&mut mgr, open).await;
     let source_peer = mgr.rib_peer_of(&key(SOURCE));
 

@@ -211,7 +211,6 @@ async fn add_duplicate_returns_error() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -221,7 +220,6 @@ async fn add_duplicate_returns_error() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -254,7 +252,6 @@ async fn delete_peer_removes() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -264,7 +261,6 @@ async fn delete_peer_removes() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::DeletePeer {
         peer: key(addr),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -370,7 +366,6 @@ async fn delete_tcp_ao_peer_is_restart_required() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config,
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -380,7 +375,6 @@ async fn delete_tcp_ao_peer_is_restart_required() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::DeletePeer {
         peer: key(addr),
-        sync_config_snapshot: true,
         reply: reply_tx,
     })
     .await
@@ -438,7 +432,6 @@ async fn same_key_tcp_ao_peer_reconfigure_is_allowed() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config,
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -494,7 +487,6 @@ async fn delete_nonexistent_returns_error() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::DeletePeer {
         peer: key(addr),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -527,7 +519,6 @@ async fn get_peer_state_existing() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -601,7 +592,6 @@ async fn shutdown_stops_all_peers() {
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(PeerManagerCommand::AddPeer {
             config: make_config(addr, 65000 + u32::from(i)),
-            sync_config_snapshot: false,
             reply: reply_tx,
         })
         .await
@@ -674,18 +664,66 @@ async fn runtime_add_of_a_same_address_neighbor_is_refused_while_bmp_runs() {
             on_identity_conflict: crate::config::BmpIdentityConflict::Refuse,
         }],
     });
-    // The persisted add resolves its interface, so the first neighbor uses
-    // one that exists; the admission check refuses before the second
-    // neighbor's interface is ever resolved.
-    mgr.add_peer(scoped_config("lo", 1), true).await.unwrap();
+    // A runtime create resolves its interface first, so both neighbors use
+    // names the kernel resolves; `lo:1` is a second name for the loopback
+    // interface, which keeps the two neighbors distinct on one address.
+    mgr.runtime_create_peer(Box::new(
+        rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+            address: Some("fe80::1".parse().unwrap()),
+            interface: Some("lo".to_string()),
+            remote_asn: 65002,
+            remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+            description: Some("test-peer".to_string()),
+            peer_group: None,
+            hold_time: None,
+            min_hold_time: None,
+            send_hold_time: None,
+            max_prefixes: None,
+            max_prefix_restart_seconds: None,
+            remove_private_as: None,
+            discard_path_attributes: None,
+            local_role: None,
+            families: None,
+            required_families: None,
+            route_server_client: None,
+            per_client_best: None,
+            strict_role: None,
+            add_path: None,
+        },
+    ))
+    .await
+    .unwrap();
     let error = mgr
-        .add_peer(scoped_config("eth1", 3), true)
+        .runtime_create_peer(Box::new(
+            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                address: Some("fe80::1".parse().unwrap()),
+                interface: Some("lo:1".to_string()),
+                remote_asn: 65002,
+                remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                description: Some("test-peer".to_string()),
+                peer_group: None,
+                hold_time: None,
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                remove_private_as: None,
+                discard_path_attributes: None,
+                local_role: None,
+                families: None,
+                required_families: None,
+                route_server_client: None,
+                per_client_best: None,
+                strict_role: None,
+                add_path: None,
+            },
+        ))
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("bmp_identity_conflict"), "{error}");
+    assert!(error.contains("bmp:"), "{error}");
     assert!(
-        error.contains("fe80::1%eth1") && error.contains("fe80::1%lo"),
+        error.contains("fe80::1%lo:1") && error.contains("fe80::1%lo"),
         "{error}"
     );
     assert!(error.contains("BMP"), "{error}");
@@ -715,7 +753,7 @@ async fn only_an_undo_adds_a_neighbor_with_a_missing_interface() {
             .await
             .unwrap();
         mgr.finish_snapshot_stage();
-        let added = mgr.add_peer(missing.clone(), false).await;
+        let added = mgr.add_peer(missing.clone()).await;
         assert_eq!(added.is_ok(), scope == FullRestore, "{scope:?}: {added:?}");
     }
     missing.hold_time = Some(45);
@@ -742,8 +780,8 @@ async fn same_address_neighbors_reach_their_own_rib_handles() {
         rib_tx,
         None,
     );
-    mgr.add_peer(scoped_config("eth0", 2), false).await.unwrap();
-    mgr.add_peer(scoped_config("eth1", 3), false).await.unwrap();
+    mgr.add_peer(scoped_config("eth0", 2)).await.unwrap();
+    mgr.add_peer(scoped_config("eth1", 3)).await.unwrap();
     assert!(mgr.has_peer_address("fe80::1".parse().unwrap()));
     let eth1 = scoped_key("fe80::1".parse().unwrap(), "eth1");
     let expected = mgr.rib_peer_of(&eth1);
@@ -860,12 +898,8 @@ async fn second_static_neighbor_at_an_address_is_excluded_when_every_collector_e
     });
     let (bmp_tx, _bmp_rx) = mpsc::channel(8);
     mgr.bmp_tx = Some(bmp_tx);
-    mgr.add_peer(scoped_config("eth0", 10), false)
-        .await
-        .unwrap();
-    mgr.add_peer(scoped_config("eth1", 11), false)
-        .await
-        .unwrap();
+    mgr.add_peer(scoped_config("eth0", 10)).await.unwrap();
+    mgr.add_peer(scoped_config("eth1", 11)).await.unwrap();
     let address: IpAddr = "fe80::1".parse().unwrap();
     let (eth0, eth1) = (scoped_key(address, "eth0"), scoped_key(address, "eth1"));
     assert!(mgr.session_bmp_tx(&eth0).is_some());
@@ -951,7 +985,6 @@ async fn deletion_behind_a_stalled_rib_mailbox_does_not_hold_the_actor() {
     let (reply, response) = oneshot::channel();
     tx.send(PeerManagerCommand::DeletePeer {
         peer: key(deleted),
-        sync_config_snapshot: false,
         reply,
     })
     .await
@@ -1096,7 +1129,7 @@ async fn readd_waits_for_the_deleted_neighbors_deferred_cleanup() {
     let mut mgr = test_peer_manager();
     mgr.rib_tx = rib_tx.clone();
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     let old_handle = mgr.rib_peer_of(&key(addr));
     while rib_rx.try_recv().is_ok() {}
 
@@ -1114,7 +1147,7 @@ async fn readd_waits_for_the_deleted_neighbors_deferred_cleanup() {
         }
         (admitted, rib_rx)
     });
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     assert!(
         mgr.deferred_rib.queue.is_empty(),
         "the re-added neighbor's session started behind its predecessor's cleanup"
@@ -1987,12 +2020,8 @@ async fn apply_peer_reshape_snapshot_reports_ambiguous_compensation() {
     let mut mgr = test_peer_manager();
     let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
     let second = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
-    mgr.add_peer(make_config(first, 65002), false)
-        .await
-        .unwrap();
-    mgr.add_peer(make_config(second, 65002), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(first, 65002)).await.unwrap();
+    mgr.add_peer(make_config(second, 65002)).await.unwrap();
     // The first forward reshape succeeds; the second fails before effect;
     // restoring the first then fails too.
     mgr.inject_reconfigure_failures.insert(key(first), 1);

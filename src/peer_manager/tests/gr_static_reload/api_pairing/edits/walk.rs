@@ -576,7 +576,7 @@ async fn start(shape: Shape, seed: u64) -> Walk {
     if !shape.range {
         let resolved = initial.resolve_neighbor(&initial.neighbors[0]).unwrap();
         let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
-        mgr.add_peer(config, false).await.unwrap();
+        mgr.add_peer(config).await.unwrap();
     }
     mgr.reconcile_conditional_advertisements().await;
     let daemon = run(Retained {

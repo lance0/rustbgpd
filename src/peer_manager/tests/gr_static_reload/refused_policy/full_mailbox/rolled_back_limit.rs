@@ -40,7 +40,7 @@ async fn refusing_session(f: &mut Retained) -> (TcpStream, mpsc::Sender<RibUpdat
     });
     f.mgr.rib_tx = mailbox.clone();
     let config = resolved(&f.mgr.current_config, 1);
-    f.mgr.add_peer(config, false).await.unwrap();
+    f.mgr.add_peer(config).await.unwrap();
     let mut open = graceful_open(SOURCE_ASN);
     open.capabilities.push(Capability::RouteRefresh);
     let (session, _) = establish_peer_with(&mut f.mgr, SIBLING, open).await;

@@ -36,12 +36,33 @@ fn runtime_neighbor_add_does_not_read_unchanged_credentials() {
                 manager.rx = incoming;
                 let running = tokio::spawn(manager.run());
                 let (reply, result) = oneshot::channel();
-                let mut config = make_config("192.0.2.2".parse().unwrap(), 65002);
-                config.admin_down = Some(String::new());
                 commands
-                    .send(PeerManagerCommand::AddPeer {
-                        config,
-                        sync_config_snapshot: true,
+                    .send(PeerManagerCommand::OwnedNeighborMutation {
+                        mutation: rustbgpd_api::peer_types::OwnedNeighborMutation::Add(Box::new(
+                            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                                address: Some("192.0.2.2".parse().unwrap()),
+                                interface: None,
+                                remote_asn: 65002,
+                                remote_asn_mode:
+                                    rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                                description: Some("test-peer".to_string()),
+                                peer_group: None,
+                                hold_time: None,
+                                min_hold_time: None,
+                                send_hold_time: None,
+                                max_prefixes: None,
+                                max_prefix_restart_seconds: None,
+                                remove_private_as: None,
+                                discard_path_attributes: None,
+                                local_role: None,
+                                families: None,
+                                required_families: None,
+                                route_server_client: None,
+                                per_client_best: None,
+                                strict_role: None,
+                                add_path: None,
+                            },
+                        )),
                         reply,
                     })
                     .await
@@ -50,7 +71,13 @@ fn runtime_neighbor_add_does_not_read_unchanged_credentials() {
                 events.send("neighbor_added").unwrap();
                 commands.send(PeerManagerCommand::Shutdown).await.unwrap();
                 running.await.unwrap();
-                result.unwrap();
+                assert!(
+                    matches!(
+                        result,
+                        rustbgpd_api::peer_types::OwnedNeighborMutationOutcome::Success
+                    ),
+                    "runtime create must succeed: {result:?}"
+                );
             });
     });
     // Both events are sent by the same runtime thread: a credential read
@@ -333,7 +360,6 @@ async fn add_peer_and_list() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -373,7 +399,7 @@ async fn reconfigure_peer_preserves_disabled_state_and_cancels_old_restart() {
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
     let mut initial = make_config(addr, 65002);
     initial.max_prefix_restart_seconds = Some(30);
-    mgr.add_peer(initial, false).await.unwrap();
+    mgr.add_peer(initial).await.unwrap();
     mgr.disable_peer(key(addr), None).await.unwrap();
     mgr.install_max_prefix_latch(
         key(addr),
@@ -456,7 +482,7 @@ async fn classified_add_honors_retained_max_prefix_latch() {
         None,
     );
 
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
 
     assert!(
         !mgr.peers.get(&key(addr)).unwrap().enabled,
@@ -492,7 +518,7 @@ async fn reconfigure_peer_preserves_graceful_shutdown_intent() {
         None,
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     mgr.peers
         .get_mut(&key(addr))
         .expect("managed peer")
@@ -532,7 +558,7 @@ async fn delete_rollback_prior_restores_graceful_shutdown_intent() {
         None,
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     mgr.peers
         .get_mut(&key(addr))
         .expect("managed peer")
@@ -540,7 +566,7 @@ async fn delete_rollback_prior_restores_graceful_shutdown_intent() {
 
     let prior = mgr.delete_peer_runtime(key(addr), false).await.unwrap();
     assert!(prior.restore_graceful_shutdown);
-    mgr.add_peer(prior, false).await.unwrap();
+    mgr.add_peer(prior).await.unwrap();
 
     assert!(
         mgr.peers
@@ -569,7 +595,7 @@ async fn hot_update_peer_applies_in_place_without_session_rebuild() {
         None,
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     let session_id_before = mgr.peers.get(&key(addr)).expect("peer").session_id();
 
     let mut updated = make_config(addr, 65002);
@@ -702,7 +728,7 @@ async fn hot_update_peer_rearms_restart_when_duration_changes() {
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 75));
     let mut initial = make_config(addr, 65002);
     initial.max_prefix_restart_seconds = Some(30);
-    mgr.add_peer(initial, false).await.unwrap();
+    mgr.add_peer(initial).await.unwrap();
     mgr.disable_peer(key(addr), None).await.unwrap();
 
     mgr.install_max_prefix_latch(key(addr), 1, "original".to_string(), Some(30));
@@ -995,9 +1021,7 @@ async fn hot_update_peer_refreshes_outbound_for_export_affecting_knobs() {
         None,
     );
     let addr = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-    mgr.add_peer(make_config(addr.addr(), 65002), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(addr.addr(), 65002)).await.unwrap();
 
     // `local_ipv6_nexthop` decides the exact-export preflight's
     // `MissingIpv6NextHop` suppression: remediating it must re-probe
@@ -1187,7 +1211,7 @@ async fn hot_update_peer_skips_outbound_refresh_when_export_knobs_unchanged() {
         None,
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
 
     // Export-inert knob changes and a full no-op must not replay the
     // peer's outbound table.
@@ -1222,7 +1246,7 @@ async fn hot_update_peer_applies_policy_chains_in_place() {
         None,
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     let session_id_before = mgr.peers.get(&key(addr)).expect("peer").session_id();
 
     let mut updated = make_config(addr, 65002);
@@ -1278,7 +1302,7 @@ async fn reconcile_changed_peer_still_rebuilds_session_task() {
         None,
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     let session_id_before = mgr.peers.get(&key(addr)).expect("peer").session_id();
 
     let mut changed = make_config(addr, 65002);
@@ -1323,7 +1347,7 @@ async fn reconfigure_peer_restores_previous_peer_when_replacement_add_fails() {
     let mut original = make_config(addr, 65002);
     original.interface = Some(interface.to_string());
     original.scope_id = Some(42);
-    mgr.add_peer(original, false).await.unwrap();
+    mgr.add_peer(original).await.unwrap();
     mgr.disable_peer(scoped_key(addr, interface), None)
         .await
         .unwrap();
@@ -1376,12 +1400,8 @@ async fn apply_peer_reshape_snapshot_returns_priors_and_can_replay_them() {
     let mut mgr = test_peer_manager();
     let addr1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
     let addr2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
-    mgr.add_peer(make_config(addr1, 65002), false)
-        .await
-        .unwrap();
-    mgr.add_peer(make_config(addr2, 65003), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(addr1, 65002)).await.unwrap();
+    mgr.add_peer(make_config(addr2, 65003)).await.unwrap();
     mgr.disable_peer(key(addr2), None).await.unwrap();
 
     let mut replacement1 = make_config(addr1, 65002);
@@ -1420,7 +1440,7 @@ async fn apply_peer_reshape_snapshot_returns_priors_and_can_replay_them() {
 async fn apply_peer_reshape_snapshot_rejects_duplicate_targets_without_mutation() {
     let mut mgr = test_peer_manager();
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
 
     let mut replacement = make_config(addr, 65002);
     replacement.hold_time = Some(45);
@@ -1447,7 +1467,7 @@ async fn apply_peer_reshape_snapshot_rejects_duplicate_targets_without_mutation(
 async fn apply_peer_reshape_snapshot_rejects_tcp_ao_delta_without_mutation() {
     let mut mgr = test_peer_manager();
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
 
     let mut replacement = make_config(addr, 65002);
     replacement.hold_time = Some(45);
@@ -1478,7 +1498,7 @@ async fn reconfigure_and_reshape_reject_tcp_mss_delta_without_mutation() {
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 
     let mut mgr = test_peer_manager();
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     let mut replacement = make_config(addr, 65002);
     replacement.hold_time = Some(45);
     replacement.tcp_mss = Some(1360);
@@ -1516,16 +1536,14 @@ async fn reconfigure_and_reshape_reject_tcp_mss_delta_without_mutation() {
 async fn apply_peer_reshape_snapshot_rolls_back_prior_peers_on_later_failure() {
     let mut mgr = test_peer_manager();
     let addr1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr1, 65002), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(addr1, 65002)).await.unwrap();
 
     let addr2 = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
     let interface = "rustbgpd-test-missing0";
     let mut original2 = make_config(addr2, 65003);
     original2.interface = Some(interface.to_string());
     original2.scope_id = Some(42);
-    mgr.add_peer(original2, false).await.unwrap();
+    mgr.add_peer(original2).await.unwrap();
 
     let mut replacement1 = make_config(addr1, 65002);
     replacement1.hold_time = Some(45);
@@ -2148,7 +2166,7 @@ async fn reconcile_changed_peer_preserves_disabled_state() {
         None,
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     mgr.disable_peer(key(addr), None).await.unwrap();
 
     let mut replacement = make_config(addr, 65002);
@@ -2226,7 +2244,7 @@ peer_group = "edge"
             .expect("one neighbor"),
         false,
     );
-    mgr.add_peer(initial, false).await.unwrap();
+    mgr.add_peer(initial).await.unwrap();
     mgr.disable_peer(key(addr), None).await.unwrap();
 
     mgr.apply_peer_group_change(
@@ -2460,7 +2478,7 @@ async fn a_neighbor_keeps_its_rib_identity_across_reconfigure_and_loses_it_on_de
     );
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 77));
     let peer = key(addr);
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     let first = mgr.rib_peer_of(&peer);
     assert_ne!(first, PeerId::from_addr(addr), "an allocated handle");
     assert_eq!(first.addr(), addr);
@@ -2484,7 +2502,7 @@ async fn a_neighbor_keeps_its_rib_identity_across_reconfigure_and_loses_it_on_de
     response.await.unwrap();
     assert!(!first.is_live(), "deletion released the handle");
 
-    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(addr, 65002)).await.unwrap();
     let second = mgr.rib_peer_of(&peer);
     assert_ne!(second, first, "a re-added neighbor gets a new handle");
     assert!(second.is_live());
@@ -2503,7 +2521,7 @@ async fn latched_peer_with_countdown(
 ) -> (u64, tokio::time::Instant) {
     let mut initial = make_config(addr, 65002);
     initial.max_prefix_restart_seconds = Some(30);
-    mgr.add_peer(initial, false).await.unwrap();
+    mgr.add_peer(initial).await.unwrap();
     mgr.disable_peer(key(addr), None).await.unwrap();
     assert!(mgr.install_max_prefix_latch(key(addr), 0, "max-prefix".to_string(), Some(30)));
     let latch = &mgr.max_prefix_latches[&key(addr)];
@@ -2640,9 +2658,7 @@ async fn failed_rollback_reshape_cancels_the_countdown_it_restored() {
     let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 97));
     let second = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 98));
     let (_, deadline) = latched_peer_with_countdown(&mut mgr, first).await;
-    mgr.add_peer(make_config(second, 65002), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(second, 65002)).await.unwrap();
     // The forward reshape passes the second target; its rollback fails there.
     mgr.inject_reconfigure_failures.insert(key(second), 1);
 
@@ -2679,9 +2695,7 @@ async fn failed_cohort_reshape_restores_an_earlier_targets_countdown() {
     let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 93));
     let second = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 94));
     let (generation, deadline) = latched_peer_with_countdown(&mut mgr, first).await;
-    mgr.add_peer(make_config(second, 65002), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(second, 65002)).await.unwrap();
     mgr.inject_reconfigure_failures.insert(key(second), 0);
 
     let error = mgr

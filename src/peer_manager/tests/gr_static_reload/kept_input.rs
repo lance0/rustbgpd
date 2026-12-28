@@ -225,7 +225,7 @@ async fn a_dataset_reload_past_a_blocking_limit_is_applied() {
         let (mut mgr, rib, task) = manager_with_rib_for(initial.clone());
         for resolved in initial.resolved_neighbors().unwrap() {
             let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
-            mgr.add_peer(config, false).await.unwrap();
+            mgr.add_peer(config).await.unwrap();
         }
         let mut open = graceful_open(SOURCE_ASN);
         for capability in &mut open.capabilities {
@@ -418,7 +418,7 @@ async fn kept_in_both_families(
     let (mut mgr, rib, task) = manager_with_rib_for(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
         let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
-        mgr.add_peer(config, false).await.unwrap();
+        mgr.add_peer(config).await.unwrap();
     }
     let mut open = graceful_open(SOURCE_ASN);
     open.capabilities.push(Capability::MultiProtocol {
