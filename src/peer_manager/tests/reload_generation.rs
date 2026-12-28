@@ -11687,5 +11687,66 @@ async fn failed_group_reshape_with_lost_conditional_restore_is_ambiguous() {
     assert_ne!(*installed, prior.conditional_advertisement_set().unwrap());
     drop_restore.abort();
     relay.abort();
+}
+
+/// A retiring session keeps a private retiring copy of the dataset it read.
+#[tokio::test]
+async fn pins_retiring_dataset_reader() {
+    let fixture = dataset_generation_fixture();
+    let prior = fixture.load();
+    let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
+    let mut harness = GenerationHarness::new(&prior);
+    let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+    let removed = "[[neighbors]]\naddress = \"10.0.0.2\"\n\
+                   remote_asn = 65002\npeer_group = \"members\"\n";
+    assert!(toml.contains(removed));
+    // The fixture file already carries its authorized UDS/tier block.
+    std::fs::write(&fixture.config_path, toml.replace(removed, "")).unwrap();
+    let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, prepared),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    let retired = key("10.0.0.2".parse().unwrap());
+    assert!(!harness.mgr.peers.contains_key(&retired));
+    let installed = harness.counters[&retired.address]
+        .installed_export
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the retiring session installed the pinned chain");
+    let slot = installed
+        .compiled()
+        .referenced_datasets()
+        .next()
+        .expect("the retiring chain reads the dataset");
+    assert!(slot.handle.is_retiring());
+    assert!(!Arc::ptr_eq(&slot.handle, &live));
+    assert_eq!(
+        (
+            slot.handle.pin().generation,
+            slot.handle.pin().data.records()
+        ),
+        (1, 1),
+        "the retiring reader keeps the prior contents"
+    );
+    let live_now = harness
+        .mgr
+        .current_config
+        .policy
+        .dataset_bindings
+        .get("members")
+        .unwrap();
+    assert_eq!(
+        (live_now.pin().generation, live_now.pin().data.records()),
+        (2, 2)
+    );
     harness.shutdown().await;
 }

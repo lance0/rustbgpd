@@ -5962,3 +5962,193 @@ mod next_hop_ownership_tests {
         assert!(!should_warn_rejected_route_eviction(0));
     }
 }
+
+#[cfg(test)]
+mod inbound_row_tests {
+    use super::*;
+    use crate::config::TransportConfig;
+    use rustbgpd_fsm::PeerConfig;
+    use rustbgpd_rib::ingest_budget::{FLEET_BYPASS_ROWS, FleetIngest};
+    use rustbgpd_telemetry::BgpMetrics;
+    use rustbgpd_wire::Ipv4Prefix;
+    use std::sync::Arc;
+
+    fn test_session(peer_asn: u32) -> (PeerSession, tokio::sync::mpsc::Receiver<RibUpdate>) {
+        let mut peer_config = PeerConfig::new(65001, peer_asn, Ipv4Addr::new(10, 0, 0, 1));
+        peer_config.families = vec![(Afi::Ipv4, Safi::Unicast)];
+        let config = TransportConfig::new(peer_config, "10.0.0.2:179".parse().unwrap());
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+        let (rib_tx, rib_rx) = tokio::sync::mpsc::channel(64);
+        let session = PeerSession::new(
+            config,
+            BgpMetrics::new(),
+            cmd_rx,
+            rib_tx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        (session, rib_rx)
+    }
+
+    fn routes_received(session: &PeerSession, session_id: u64) -> RibUpdate {
+        RibUpdate::RoutesReceived {
+            peer: session.rib_peer(),
+            session_id,
+            announced: vec![],
+            withdrawn: vec![(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24)),
+                0,
+            )],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct EventCapture(Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+    impl tracing::Subscriber for EventCapture {
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Visitor(std::collections::BTreeMap<String, String>);
+            impl tracing::field::Visit for Visitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0
+                        .insert(field.name().to_string(), format!("{value:?}"));
+                }
+
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+
+                fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+            }
+            let mut visitor = Visitor(std::collections::BTreeMap::new());
+            event.record(&mut visitor);
+            self.0.lock().unwrap().push(visitor.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn capture_logs<T>(
+        action: impl FnOnce() -> T,
+    ) -> (T, Vec<std::collections::BTreeMap<String, String>>) {
+        let capture = EventCapture::default();
+        let result = tracing::subscriber::with_default(capture.clone(), || {
+            tracing::callsite::rebuild_interest_cache();
+            action()
+        });
+        let events = Arc::try_unwrap(capture.0).unwrap().into_inner().unwrap();
+        (result, events)
+    }
+
+    fn assert_log_contains(events: &[std::collections::BTreeMap<String, String>], needle: &str) {
+        assert!(
+            events
+                .iter()
+                .any(|event| event.values().any(|value| value.contains(needle))),
+            "missing log containing {needle}: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn held_route_keeps_its_armed_fleet_acquisition() {
+        let (mut session, _rx) = test_session(65002);
+        let fleet = FleetIngest::with_rows(16);
+        let _held = fleet.acquire(16).await.unwrap();
+        session.set_fleet_ingest(fleet.clone());
+        session.ingest_budget = Some(rustbgpd_rib::ingest_budget::IngestBudget::new());
+        let permit = session
+            .ingest_budget
+            .as_ref()
+            .unwrap()
+            .charge(FLEET_BYPASS_ROWS + 1);
+        let mut update = RibUpdate::SessionRoutes {
+            permit,
+            routes: Box::new(routes_received(&session, 0)),
+        };
+        session.fleet_acquire = Some(fleet.acquire(16));
+        assert!(!session.take_fleet_rows(&mut update));
+        assert!(session.fleet_acquire.is_some());
+    }
+
+    #[tokio::test]
+    async fn parking_on_fleet_or_full_channel_logs_its_reason() {
+        let (mut session, _rx) = test_session(65002);
+        let fleet = FleetIngest::with_rows(16);
+        let _held = fleet.acquire(16).await.unwrap();
+        session.set_fleet_ingest(fleet);
+        session.ingest_budget = Some(rustbgpd_rib::ingest_budget::IngestBudget::new());
+        let permit = session
+            .ingest_budget
+            .as_ref()
+            .unwrap()
+            .charge(FLEET_BYPASS_ROWS + 1);
+        let update = RibUpdate::SessionRoutes {
+            permit,
+            routes: Box::new(routes_received(&session, 0)),
+        };
+        let (result, events) = capture_logs(|| session.send_to_rib(update));
+        assert!(result.is_ok());
+        assert_eq!(session.rib_backlog.len(), 1);
+        assert_log_contains(&events, "fleet-wide RIB ingest bound reached");
+
+        let (mut session, _rx) = test_session(65002);
+        let peer = session.rib_peer();
+        for _ in 0..64 {
+            session
+                .rib_tx
+                .try_send(RibUpdate::PeerDown {
+                    peer,
+                    session_id: 0,
+                })
+                .unwrap();
+        }
+        let (result, events) = capture_logs(|| {
+            session.send_to_rib(RibUpdate::PeerDown {
+                peer,
+                session_id: 1,
+            })
+        });
+        assert!(result.is_ok());
+        assert_eq!(session.rib_backlog.len(), 1);
+        assert_log_contains(&events, "RIB channel full");
+    }
+}

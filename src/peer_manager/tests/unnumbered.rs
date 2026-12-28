@@ -10305,3 +10305,90 @@ async fn gtsm_deleted_neighbor_completion_outcomes_clean_up_the_selector() {
         "removed selector is not sent again"
     );
 }
+
+/// An address change reads an unreported Established session, reports its
+/// address to discovery, and keeps the peer until the session leaves
+/// Established.
+#[tokio::test]
+async fn an_unreported_establishment_keeps_an_address_change_until_it_goes_down() {
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    h.replace_session(
+        &key,
+        fake_peer_handle(
+            IpAddr::V6(ll(2)),
+            SessionState::Established,
+            None,
+            Arc::new(FakePeerCounters::default()),
+        ),
+    );
+    h.drain();
+    h.bind("swp1", Some(endpoint(3, 7))).await;
+    assert!(h.mgr.peers.contains_key(&key), "Established kept");
+    assert!(!h.mgr.peers.contains_key(&swp1_key(3)));
+    assert_eq!(
+        h.drain(),
+        [Command::SessionEstablished("swp1".into(), ll(2))]
+    );
+    h.mgr
+        .note_unnumbered_session_state(&key, SessionState::Established, SessionState::Idle);
+    h.replace_session(
+        &key,
+        fake_peer_handle(
+            IpAddr::V6(ll(2)),
+            SessionState::Idle,
+            None,
+            Arc::new(FakePeerCounters::default()),
+        ),
+    );
+    h.reconcile().await;
+    assert!(h.mgr.peers.contains_key(&swp1_key(3)), "rebound down");
+    assert!(!h.mgr.peers.contains_key(&key));
+}
+
+/// A failed rebind restores the carried latch, crash record and RIB identity,
+/// so the retry still binds the neighbor disabled under its incident state.
+#[tokio::test]
+async fn a_failed_rebind_restores_carried_latch_crashes_and_rib_identity() {
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    let session = h.session(&key);
+    let carried = h.mgr.rib_peer_of(&key);
+    h.mgr
+        .install_max_prefix_latch(key.clone(), session, "max-prefix".into(), Some(60));
+    h.mgr.peers.get_mut(&key).unwrap().enabled = false;
+    h.mgr
+        .test_record_session_crashes(&key, super::session_crash::SESSION_CRASH_LATCH);
+    h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+    h.reconcile().await;
+    assert!(!h.mgr.peers.contains_key(&key), "retired");
+    assert!(h.mgr.held_latch("swp1").is_some());
+    assert!(h.mgr.unnumbered_holds(carried));
+
+    insert_test_managed_peer_for_key(&mut h.mgr, &key, 65002, closed_peer_handle(), false);
+    let existing = h.mgr.peers[&key].session_id();
+    while h.rib_rx.try_recv().is_ok() {}
+    h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(h.mgr.peers[&key].session_id(), existing);
+    assert!(!h.mgr.max_prefix_latches.contains_key(&key));
+    assert!(!h.mgr.session_crash_latched(&key));
+    assert!(
+        h.mgr.unnumbered_holds(carried),
+        "the carried RIB identity is kept for the retry"
+    );
+    assert!(h.mgr.unnumbered_retry_at().is_some(), "failed bind retried");
+
+    h.mgr.delete_peer(key.clone(), false).await.unwrap();
+    while h.rib_rx.try_recv().is_ok() {}
+    h.mgr.unnumbered_retry_due();
+    h.reconcile().await;
+    assert!(!h.mgr.peers[&key].enabled, "carried latch restored");
+    assert!(h.mgr.max_prefix_latches.contains_key(&key));
+    assert!(
+        h.mgr.session_crash_latched(&key),
+        "carried crashes restored"
+    );
+}
