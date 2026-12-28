@@ -662,26 +662,23 @@ fn load_bearer_token(token_file: Option<&str>) -> Result<Option<AsciiMetadataVal
         return Ok(None);
     };
 
-    let raw = fs::read_to_string(token_file)
+    let raw = fs::read(token_file)
         .map_err(|e| CliError::Argument(format!("failed to read token file {token_file}: {e}")))?;
-    let token = raw.trim_end();
-    if token.is_empty() {
-        return Err(CliError::Argument(format!(
-            "token file is empty: {token_file}"
-        )));
-    }
+    let token = crate::credential_file::bearer_token_text(&raw).map_err(|error| match error {
+        crate::credential_file::BearerTokenTextError::Empty => {
+            CliError::Argument(format!("token file is empty: {token_file}"))
+        }
+        crate::credential_file::BearerTokenTextError::NotCarryable => CliError::Argument(format!(
+            "invalid token file {token_file}: the token must be one line of printable ASCII"
+        )),
+    })?;
 
     let header = format!("{BEARER_PREFIX}{token}");
-    // Construction accepts non-ASCII bytes, but listeners refuse them.
-    AsciiMetadataValue::try_from(header)
-        .ok()
-        .filter(|value| value.to_str().is_ok())
-        .map(Some)
-        .ok_or_else(|| {
-            CliError::Argument(format!(
-                "invalid token file {token_file}: the token must be one line of printable ASCII"
-            ))
-        })
+    AsciiMetadataValue::try_from(header).map(Some).map_err(|_| {
+        CliError::Argument(format!(
+            "invalid token file {token_file}: the token must be one line of printable ASCII"
+        ))
+    })
 }
 
 /// The settings plaintext and TLS connections share.
