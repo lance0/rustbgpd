@@ -13157,6 +13157,26 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert!(Cli::try_parse_from(["rbgp", "config", "diff"]).is_err());
     }
 
+    #[tokio::test]
+    async fn run_config_diff_without_candidate_or_history_reports_argument_error() {
+        let server = spawn_mock_server(None).await;
+        let connection = crate::connection::connect(&server.addr, None)
+            .await
+            .unwrap();
+        let mut cli = Cli::try_parse_from(["rbgp", "config", "history"]).unwrap();
+        cli.command = Command::Config {
+            action: ConfigAction::Diff {
+                candidate: None,
+                history: None,
+            },
+        };
+        let error = run_config(cli, connection, None).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "config diff requires a candidate or --history"
+        );
+    }
+
     #[test]
     fn config_diff_history_requires_one_positive_index_or_candidate() {
         for index in [1, u32::MAX] {
@@ -13472,5 +13492,139 @@ printf '%s\n' "${COMPREPLY[@]}"
                 .to_string()
                 .contains("`best-changed` was removed; use `best_changed`")
         );
+    }
+
+    #[test]
+    fn main_argument_validators_cover_remaining_reachable_branches() {
+        assert_eq!(
+            parse_limit_or_all("x").unwrap_err(),
+            "limit must be a positive integer"
+        );
+        assert_eq!(
+            parse_origin_asn("x").unwrap_err(),
+            "origin ASN must be an unsigned 32-bit integer"
+        );
+        assert_eq!(
+            family_cli_scope(
+                Some(FamilyRibViewAction::Received {
+                    peer: "192.0.2.1".to_string(),
+                }),
+                Some("192.0.2.2".to_string())
+            )
+            .unwrap_err()
+            .to_string(),
+            "peer views use a positional neighbor, not --neighbor"
+        );
+        assert_eq!(
+            resolve_family(&Some("bogus".to_string()))
+                .unwrap_err()
+                .to_string(),
+            "unknown address family: bogus"
+        );
+        assert!(
+            merge_scoped_option("--prefix", Some("a"), Some("b"))
+                .unwrap_err()
+                .to_string()
+                .contains(
+                    "--prefix may be specified either before or after the route view, not both"
+                )
+        );
+        assert_eq!(
+            validate_explain_family(Some("bogus"), Some("203.0.113.0/24"))
+                .unwrap_err()
+                .to_string(),
+            "unknown address family: bogus"
+        );
+
+        for (args, expected) in [
+            (
+                &[
+                    "rbgp",
+                    "rib",
+                    "--prefix",
+                    "203.0.113.0/24",
+                    "--explain",
+                    "received",
+                    "192.0.2.1",
+                ][..],
+                "--explain is only valid for the default best-routes view (rib --prefix X --explain)",
+            ),
+            (
+                &["rbgp", "rib", "advertised", "192.0.2.1", "--longer"][..],
+                "--longer requires --prefix",
+            ),
+            (
+                &[
+                    "rbgp",
+                    "rib",
+                    "--prefix",
+                    "203.0.113.0/24",
+                    "--explain",
+                    "advertised",
+                    "192.0.2.1",
+                ][..],
+                "--explain is only valid for the default best-routes view (rib --prefix X --explain)",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(
+                validate_rib_route_view_action(&cli.command)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "{args:?}"
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "rib",
+            "--count",
+            "received",
+            "192.0.2.1",
+            "--pre-policy",
+        ])
+        .unwrap();
+        assert_eq!(
+            validate_rib_count_action(&cli.command)
+                .unwrap_err()
+                .to_string(),
+            "--count cannot be combined with --pre-policy"
+        );
+
+        let cli = Cli::try_parse_from(["rbgp", "evpn", "--route-type", "2", "best"]).unwrap();
+        assert_eq!(
+            validate_local_command(&cli.command)
+                .unwrap_err()
+                .to_string(),
+            "put best-view filters after evpn best"
+        );
+        for args in [
+            [
+                "rbgp",
+                "flowspec",
+                "received",
+                "192.0.2.1",
+                "--family",
+                "bogus",
+            ],
+            [
+                "rbgp",
+                "flowspec",
+                "advertised",
+                "192.0.2.1",
+                "--family",
+                "bogus",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(
+                validate_local_command(&cli.command)
+                    .unwrap_err()
+                    .to_string(),
+                "unknown address family: bogus",
+                "{args:?}"
+            );
+        }
     }
 }

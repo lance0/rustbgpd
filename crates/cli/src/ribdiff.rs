@@ -1280,6 +1280,12 @@ mod tests {
         assert_eq!(report.entries.len(), 2);
         assert_eq!(Rd([0, 0, 0xFD, 0xE8, 0, 0, 0, 1]).to_string(), "65000:1");
         assert_eq!(Rd([0, 1, 192, 0, 2, 1, 0, 5]).to_string(), "192.0.2.1:5");
+        assert_eq!(Rd([0, 2, 0, 1, 0, 0, 0, 5]).to_string(), "65536:5");
+        assert_eq!(Rd([0, 3, 1, 2, 3, 4, 5, 6]).to_string(), "0003010203040506");
+        assert_eq!(
+            serde_json::to_value(Rd([0, 0, 0xFD, 0xE8, 0, 0, 0, 1])).unwrap(),
+            serde_json::json!("65000:1")
+        );
     }
 
     // --- invariants: never equality from unsound input ---
@@ -1327,6 +1333,40 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("truncated"))
         );
+    }
+
+    #[test]
+    fn zero_path_limit_leaves_empty_entries_matched_but_incomparable() {
+        let limits = DiffLimits {
+            max_paths_per_nlri: 0,
+            ..DiffLimits::default()
+        };
+        let (family, nlri) = prefix("10.0.0.0/24");
+        let mut incumbent = RouteSet::with_limits(meta(1), limits);
+        let error = incumbent
+            .insert(peer(), family, nlri.clone(), path(PathAttrs::default()))
+            .unwrap_err();
+        assert_eq!(error.limit, "max_paths_per_nlri");
+        assert!(incumbent.is_truncated());
+        assert_eq!(incumbent.route_count(), 1);
+        let mut rustbgpd = RouteSet::with_limits(meta(1), limits);
+        let error = rustbgpd
+            .insert(peer(), family, nlri, path(PathAttrs::default()))
+            .unwrap_err();
+        assert_eq!(error.limit, "max_paths_per_nlri");
+        assert!(rustbgpd.is_truncated());
+
+        let report = diff(&incumbent, &rustbgpd);
+        assert_eq!(report.verdict, Verdict::Incomparable);
+        assert!(
+            report
+                .incomparable_reasons
+                .iter()
+                .any(|r| r.contains("truncated"))
+        );
+        assert_eq!(report.entries.len(), 0);
+        assert_eq!(report.summaries.len(), 1);
+        assert_eq!(report.summaries[0].matched, 1);
     }
 
     #[test]

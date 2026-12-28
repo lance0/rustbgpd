@@ -540,3 +540,32 @@ fn detailed_command_failures_exit_one() {
         assert!(stderr.contains(expected), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn rustbgpd_addr_env_with_explicit_default_still_reaches_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let candidate = dir.path().join("candidate.toml");
+    std::fs::write(
+        &candidate,
+        "[global]\nasn = 65001\nrouter_id = '192.0.2.1'\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rbgp"))
+        .args([
+            "--addr",
+            "unix:///var/lib/rustbgpd/grpc.sock",
+            "config",
+            "plan",
+            candidate.to_str().unwrap(),
+        ])
+        .env("RUSTBGPD_ADDR", "unix:///var/lib/rustbgpd/grpc.sock")
+        .output()
+        .expect("run rbgp config plan");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot reach rustbgpd"),
+        "expected a transport failure, got: {stderr}"
+    );
+}

@@ -5071,3 +5071,132 @@ fn bird_secondary_channel_points_to_per_client_best() {
     );
     assert_eq!(healthy.report.exit_code, 0);
 }
+
+#[test]
+fn group_auth_warns_and_emits_auth_comment() {
+    let source = "router id 192.0.2.10;\n\
+                  template bgp base {\n\
+                    local as 65000;\n\
+                    password \"SENTINEL-GROUP-SECRET\";\n\
+                    ipv4;\n\
+                  }\n\
+                  protocol bgp p from base {\n\
+                    neighbor 192.0.2.1 as 65001;\n\
+                  }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "group-auth.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.iter().any(|warning| {
+            warning.starts_with("peer group base: source configures TCP MD5/auth")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    // Only the template declares authentication, not the individual member.
+    assert!(!imported.report.warnings.iter().any(|warning| {
+        warning.starts_with("neighbor 192.0.2.1: source configures TCP MD5/auth")
+    }));
+    let group_section = imported
+        .config_toml
+        .split("[peer_groups.\"base\"]")
+        .nth(1)
+        .expect("base group section");
+    let group_section = group_section
+        .split("[[neighbors]]")
+        .next()
+        .expect("group before neighbors");
+    assert!(
+        group_section.contains("# The source configures TCP MD5/auth here. Secrets are never"),
+        "{group_section}"
+    );
+    assert!(!imported.config_toml.contains("SENTINEL-GROUP-SECRET"));
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn bird_template_self_cycle_and_inheritance_edge_merges() {
+    let cycle = "router id 192.0.2.10;\n\
+                 template bgp selfy from selfy { local as 65000; }\n\
+                 protocol bgp p from selfy {\n\
+                   neighbor 192.0.2.1 as 65001;\n\
+                   ipv4;\n\
+                 }\n";
+    let imported = import_source(SourceFormat::Bird, "self-cycle.conf", cycle).expect("translates");
+    assert!(
+        imported.report.warnings.iter().any(|warning| {
+            warning.contains("peer group selfy: cyclic template inheritance through \"selfy\"")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+
+    let source = "router id 192.0.2.10;\n\
+                  template bgp parent {\n\
+                    local as 65000;\n\
+                    neighbor 192.0.2.50 as 65002;\n\
+                    hold time 90;\n\
+                    disabled;\n\
+                    ipv4 { import limit 500 action block; }\n\
+                    ipv6 { import limit 600 action warn; }\n\
+                  }\n\
+                  template bgp child_override from parent {\n\
+                    neighbor 192.0.2.51 as 65003;\n\
+                    hold time 45;\n\
+                    ipv4 { import limit 100 action block; }\n\
+                  }\n\
+                  template bgp child_inherit from parent {\n\
+                    ipv4;\n\
+                  }\n\
+                  template bgp unsupported_parent {\n\
+                    local as 65000;\n\
+                    ipv4 multicast;\n\
+                  }\n\
+                  template bgp unsupported_child from unsupported_parent {\n\
+                    local as 65000;\n\
+                  }\n\
+                  protocol bgp pu from unsupported_child {\n\
+                    neighbor 192.0.2.52 as 65004;\n\
+                  }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "inheritance-edges.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let override_child = &doc["peer_groups"]["child_override"];
+    assert_eq!(override_child["hold_time"].as_integer(), Some(45));
+    assert_eq!(
+        override_child["max_prefixes_ipv4_unicast"].as_integer(),
+        Some(100)
+    );
+    assert_eq!(
+        override_child["max_prefixes_ipv6_unicast"].as_integer(),
+        Some(600)
+    );
+    assert_eq!(override_child["admin_down"].as_bool(), Some(true));
+    assert!(
+        override_child.get("max_prefix_action").is_none(),
+        "group action resolved from matching limits: {override_child}"
+    );
+    let inherit_child = &doc["peer_groups"]["child_inherit"];
+    assert_eq!(inherit_child["hold_time"].as_integer(), Some(90));
+    assert_eq!(
+        inherit_child["max_prefixes_ipv4_unicast"].as_integer(),
+        Some(500)
+    );
+    assert_eq!(
+        inherit_child["max_prefixes_ipv6_unicast"].as_integer(),
+        Some(600)
+    );
+    let unsupported_child = &doc["peer_groups"]["unsupported_child"];
+    assert!(
+        unsupported_child.get("families").is_none(),
+        "unsupported-only inheritance must not invent families: {unsupported_child}"
+    );
+    assert!(
+        imported.report.warnings.iter().any(|warning| {
+            warning.contains("pu (line")
+                && warning.contains("no supported ipv4/ipv6 unicast channel")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+}
