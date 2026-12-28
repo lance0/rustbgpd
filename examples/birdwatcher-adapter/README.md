@@ -107,8 +107,9 @@ There are no placeholder 501 responses. Route `age` is served from the
 `Route.received_at_epoch_seconds` proto field (RIB receive time) on the
 accepted view and from the rejection wall-clock time on the filtered view.
 Status `last_reconfig` is the UTC rendering of the daemon's last successfully
-accepted full policy generation (initial load, SIGHUP, or config transaction);
-it stays empty only until the daemon reports a positive timestamp.
+accepted full policy generation (initial load, SIGHUP, config transaction, or a
+successful runtime policy catalog edit or rpol sync); it stays empty only until
+the daemon reports a positive timestamp.
 
 The full-table response unions canonical `(prefix, peer, path_id)` identities,
 marks the installed winner `primary`, and sorts each prefix winner-first. It

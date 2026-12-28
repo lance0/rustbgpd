@@ -400,7 +400,8 @@ curl -s http://127.0.0.1:9179/metrics \
 ```
 
 To list the active `(VNI, MAC)` quarantines, run
-`rbgp evpn duplicate-mac-quarantines`.
+`rbgp evpn duplicate-mac-quarantines`. The metrics name at most 256 MACs; the
+others count under `mac="_other"`.
 
 Repeated increments for the same `(vni, mac)` indicate cross-VTEP
 contention and should be investigated as a loop, spoof, or host mobility
@@ -698,7 +699,8 @@ non-DF for **every** member VNI of the ES or the ES is drained, and
 view, `bridge -d link show dev <ac-port>` for the kernel `state`
 field, and the `evpn_es_ac_gate{esi, state}` gauge on the Prometheus
 endpoint (`blocked` / `forwarding` / `mixed-roles`; the state with
-value 1 is current).
+value 1 is current). The rows disappear when the segment leaves the
+gate.
 
 **The AC is not blocked but the PE is non-DF**:
 
@@ -767,7 +769,8 @@ ready, the reason is reported in three places:
 - Prometheus: `evpn_es_auto_esi_state{interface, state}`; the state with
   value 1 is current. The `EvpnAutoLacpSegmentNotReady` alert fires after
   `state="ready"` has read 0 for 10 minutes.
-- The log: one `warn` line per transition, with the reason code.
+- The log: one line per transition — a `warn` with the reason code when not
+  ready, an `info` with the `esi` when ready.
 
 | Reason | Meaning and next check |
 |--------|------------------------|

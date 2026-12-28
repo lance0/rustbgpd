@@ -338,8 +338,13 @@ async fn originator_loop(mut cfg: SpawnConfig, mut ip_vrf_model: EffectiveIpVrfM
                     &vrf_names,
                 )
                 .await;
+                for gone in ip_vrfs.iter() {
+                    if next_ip_vrfs.get(&gone.name).is_none() {
+                        cfg.metrics.remove_evpn_ip_vrf_originated_routes(&gone.name);
+                    }
+                }
                 ip_vrfs = next_ip_vrfs;
-                merge_vrf_names(&mut vrf_names, ip_vrfs.as_ref());
+                vrf_names = vrf_name_lookup(ip_vrfs.as_ref());
                 publish_all_originated_gauges(&cfg, ip_vrfs.as_ref());
                 reconcile(&mut originated, &mut cfg, ip_vrfs.as_ref(), &vrf_names).await;
             }
@@ -458,9 +463,8 @@ async fn reconcile(
             if let Some(name) = vrf_names.get(&vrf_id) {
                 publish_originated_gauge(cfg, vrf_id, name);
             }
-            // (missing-name case: VRF removed from config mid-flight
-            // — the gauge holds its last value; the next config
-            // reload won't see this vrf_id anyway.)
+            // Without a name, the VRF left the configuration and its
+            // gauge is gone. This was a retried withdrawal.
         }
     }
 
@@ -810,12 +814,6 @@ fn publish_originated_gauge(cfg: &SpawnConfig, vrf_id: IpVrfId, vrf_name: &str) 
 fn publish_all_originated_gauges(cfg: &SpawnConfig, ip_vrfs: &IpVrfTable) {
     for vrf in ip_vrfs.iter() {
         publish_originated_gauge(cfg, vrf.id, &vrf.name);
-    }
-}
-
-fn merge_vrf_names(names: &mut BTreeMap<IpVrfId, String>, ip_vrfs: &IpVrfTable) {
-    for vrf in ip_vrfs.iter() {
-        names.insert(vrf.id, vrf.name.clone());
     }
 }
 
@@ -1430,7 +1428,8 @@ mod tests {
         handle.shutdown().await;
         assert_eq!(
             scrape_originated_gauge_from_metrics(&metrics, "vrf100"),
-            Some(0)
+            None,
+            "the gauge leaves with its VRF"
         );
         drop(obs_tx);
         drop(status_tx);

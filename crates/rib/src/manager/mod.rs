@@ -2215,6 +2215,8 @@ enum ReadinessOwnerKind {
     Replacement,
     /// An export-policy command using the same frozen-count checkpoints.
     PolicyTransition,
+    /// Work that changes the Loc-RIB count: a selection-deferral release,
+    /// graceful-restart sweeps, `FlowSpec` validation or a local injection.
     SelectionRelease,
     PeerTeardown,
     /// Table-sized work inside ordinary ingest. It answers under the actor
@@ -2597,7 +2599,7 @@ fn service_replacement_readiness_slow(
         // Each mechanism shares the healthy bound but reports its own cause.
         let (seam, stalled) = match readiness.kind {
             ReadinessOwnerKind::SelectionRelease => (
-                "selection_release",
+                "route_selection",
                 RibReadinessError::SelectionReleaseStalled,
             ),
             ReadinessOwnerKind::PeerTeardown => {
@@ -5805,8 +5807,9 @@ impl RibManager {
 
     /// The outcome label of a resync tick that re-arms: `still_dirty` while
     /// a dirty peer or another retry waits, `owing` when only owed keys do.
+    /// A parked initial-member replay is such a retry: it waits for credit.
     fn resync_rearm_outcome(&self) -> &'static str {
-        if self.resync_tick_pending_unowed() {
+        if self.initial_member_replays.parked() || self.resync_tick_pending_unowed() {
             "still_dirty"
         } else {
             "owing"

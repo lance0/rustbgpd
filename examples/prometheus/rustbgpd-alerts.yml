@@ -15,9 +15,12 @@
 # `bgp_peer_session_established{peer,interface}`. The historical
 # `bgp_session_established_total` / `bgp_session_flaps_total` counters remain
 # available for churn and flap-rate analysis.
-# Every `peer` label is the bare neighbor address ("192.0.2.1",
-# "2001:db8::1") in every metric family, so `by (peer)` aggregations and
-# joins across families work without rewriting the label.
+# Every `peer` label is the canonical neighbor identity in every metric
+# family: a numbered neighbor's bare address ("192.0.2.1", "2001:db8::1"),
+# a scoped address for a static IPv6 link-local neighbor
+# ("fe80::1%eth0"), or "interface:<name>" for an interface-only neighbor.
+# `by (peer)` aggregations and joins across families therefore match, and
+# two scoped siblings never share a series.
 # `bgp_peer_info{peer,interface,remote_asn,description,peer_group}` is the
 # configured identity of each exact peer; BgpSessionNotEstablished joins it
 # so the alert labels carry the member ASN, description, and peer group.
@@ -299,10 +302,11 @@ groups:
             remote receiver before the backlog reaches its bound.
 
       - alert: BgpPeerOutboundUnregistered
-        # Address-level RIB membership: any group value, including 0 and -1,
-        # means registered. Scoped siblings share this address-level signal.
-        # Five minutes is investigation policy, not a scheduler deadline:
-        # queued imports can defer initial registration without a fixed bound.
+        # Outbound RIB membership: any group value, including 0 and -1,
+        # means registered. Each scoped sibling has its own peer label and is
+        # diagnosed independently. Five minutes is investigation policy, not
+        # a scheduler deadline: queued imports can defer initial registration
+        # without a fixed bound.
         expr: >-
           max by (instance, peer) (bgp_peer_session_established) == 1
           unless on (instance, peer) bgp_peer_update_group
@@ -313,20 +317,22 @@ groups:
           summary: "Outbound registration absent for {{ $labels.peer }}"
           description: >-
             An Established session to {{ $labels.peer }} on {{ $labels.instance }}
-            has had no observed address-level outbound registration for five minutes.
+            has had no observed outbound registration for five minutes.
             Queued imports can defer registration without a fixed deadline; inspect
             RIB backlog and peer state. This advisory does not prove lost registration.
 
       - alert: BgpPeerAdjRibInEmpty
         # At least one current scoped session is Established, but the
         # peer holds no counted Adj-RIB-In paths. The sum covers every
-        # family the daemon emits for this gauge: ipv4_unicast,
+        # per-peer family the daemon emits for this gauge: ipv4_unicast,
         # ipv6_unicast, l2vpn_evpn, ipv4_flowspec and ipv6_flowspec, so an
-        # EVPN-only or FlowSpec-only peer does not fire. VPN, labeled-unicast,
-        # BGP-LS and RTC paths are not counted, so a peer sending only those
-        # families still fires. Summing without family keeps the other
-        # native labels of the RIB series; aggregating the session gauge
-        # by peer handles link-local siblings. Expected for send-only
+        # EVPN-only or FlowSpec-only peer does not fire. The synthetic peer
+        # 0.0.0.0 also carries local VPN FlowSpec counts, but it has no
+        # established session and never fires this alert. VPN unicast,
+        # labeled-unicast, BGP-LS and RTC paths are not counted, so a peer
+        # sending only those families still fires. Summing without family
+        # keeps the other native labels of the RIB series; each scoped
+        # link-local sibling has its own peer label. Expected for send-only
         # peers and peers of the uncounted families. Set send_only="true"
         # on a dedicated send-only target or silence individual peers.
         expr: >-
@@ -846,10 +852,11 @@ groups:
           description: >-
             bgp_rib_policy_transition_in_progress on {{ $labels.instance }}
             has remained 1 for at least one minute. RIB readiness is
-            failing closed and ordinary queries and mutations remain fenced.
-            Check the poll_kind histogram and the daemon's policy-transition
-            warning; bgp_rib_policy_transition_last_duration_milliseconds is
-            the previous terminal sample until this transition completes.
+            failing closed; mutations and most route updates wait until the
+            transition ends. Check the poll_kind histogram and the daemon's
+            policy-transition warning;
+            bgp_rib_policy_transition_last_duration_milliseconds is the
+            previous terminal sample until this transition completes.
 
       - alert: BgpReadinessRibStalled
         # bgp_rib_stalled is 1 while the RIB answers "stalled": one unit of
@@ -1061,8 +1068,9 @@ groups:
             or local teardown cause.
 
       - alert: BgpEventStreamLagged
-        # A live subscriber that falls behind misses events and can no longer
-        # treat its incremental view as synchronized with daemon state.
+        # A live subscriber or internal shared bridge that falls behind misses
+        # events and can no longer treat its incremental view as synchronized
+        # with daemon state.
         expr: increase(bgp_event_stream_lagged_total[10m]) > 0
         for: 0m
         labels:
@@ -1073,10 +1081,12 @@ groups:
           description: >-
             bgp_event_stream_lagged_total for {{ $labels.service }} consuming
             {{ $labels.source }} events on {{ $labels.instance }} increased by
-            {{ $value | printf "%.0f" }} in the last 10 minutes. The live
+            {{ $value | printf "%.0f" }} in the last 10 minutes. A live
             consumer missed events and its incremental view is desynchronized;
             take a fresh authoritative snapshot for this service and source,
-            then restart the live watch.
+            then restart the live watch. For dataplane_route and bfd, the
+            daemon's own event bridge can lag too; then every live watch missed
+            the events.
 
       - alert: BgpPolicyEvalErrors
         # An import or export evaluation error makes the policy engine

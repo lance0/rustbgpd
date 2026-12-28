@@ -515,6 +515,10 @@ async fn one_credit_wakeup_finds_the_ready_writer_behind_a_stalled_member() {
     manager.advance_pending_initial_registration();
     assert!(!manager.initial_member_replays.runnable());
     assert!(manager.initial_member_replays.parked());
+    // Only the parked replays keep the timer armed, and nobody is owed keys.
+    assert!(manager.dirty_peers.is_empty() && manager.owing_peers.is_empty());
+    assert!(manager.resync_timer_pending());
+    assert_eq!(manager.resync_rearm_outcome(), "still_dirty");
 
     drop(released);
     assert!(

@@ -92,8 +92,41 @@ pub(super) fn publish_duplicate_mac_quarantines(
     tx.send_replace(Arc::new(active.clone()));
 }
 
+/// MACs with their own `mac` label value in the `evpn_duplicate_mac_*`
+/// metrics. Hosts and remote VTEPs choose the MACs, so all others share
+/// [`OTHER_MAC_LABEL`].
+pub(super) const MAX_DUPLICATE_MAC_LABELS: usize = 256;
+pub(super) const OTHER_MAC_LABEL: &str = "_other";
+
+/// The bounded `mac` label of a move of `key`. Once all values are in use, a
+/// MAC without a recent move or quarantine loses its series to a new one.
+fn duplicate_mac_label(
+    state: &mut OriginatorState,
+    metrics: &BgpMetrics,
+    key: DuplicateMacKey,
+) -> String {
+    if !state.duplicate_mac_metric_keys.contains(&key) {
+        // A quarantine that began under the shared value also ends there.
+        if state.active_duplicate_mac_quarantines.contains(&key) {
+            return OTHER_MAC_LABEL.to_owned();
+        }
+        if state.duplicate_mac_metric_keys.len() >= MAX_DUPLICATE_MAC_LABELS {
+            let known = &state.known_duplicate_mac_keys;
+            let mut labeled = state.duplicate_mac_metric_keys.iter().copied();
+            let Some(idle) = labeled.find(|labeled| !known.contains(labeled)) else {
+                return OTHER_MAC_LABEL.to_owned();
+            };
+            state.duplicate_mac_metric_keys.remove(&idle);
+            metrics.remove_evpn_duplicate_mac_series(idle.vni.as_u32(), &idle.mac.to_string());
+        }
+        state.duplicate_mac_metric_keys.insert(key);
+    }
+    key.mac.to_string()
+}
+
 pub(super) fn set_duplicate_mac_quarantine_active(
     state: &mut OriginatorState,
+    metrics: &BgpMetrics,
     key: DuplicateMacKey,
     active: bool,
 ) {
@@ -103,6 +136,20 @@ pub(super) fn set_duplicate_mac_quarantine_active(
         state.active_duplicate_mac_quarantines.remove(&key)
     };
     if changed {
+        let labeled = &state.duplicate_mac_metric_keys;
+        let (label, count) = if labeled.contains(&key) {
+            (key.mac.to_string(), usize::from(active))
+        } else {
+            let quarantined = state.active_duplicate_mac_quarantines.iter();
+            let shared = quarantined.filter(|other| other.vni == key.vni);
+            let shared = shared.filter(|other| !labeled.contains(other)).count();
+            (OTHER_MAC_LABEL.to_owned(), shared)
+        };
+        metrics.set_evpn_duplicate_mac_quarantines(
+            key.vni.as_u32(),
+            &label,
+            i64::try_from(count).unwrap_or(i64::MAX),
+        );
         publish_duplicate_mac_quarantines(
             &state.duplicate_mac_quarantine_tx,
             &state.active_duplicate_mac_quarantines,
@@ -132,21 +179,21 @@ pub(super) fn record_duplicate_mac_move(
     vni: EvpnInstanceId,
     mac: MacAddress,
 ) -> bool {
-    metrics.record_evpn_duplicate_mac_move(vni.as_u32(), &mac.to_string());
     let config = inst.duplicate_mac_detection;
     let now = Instant::now();
     let key = DuplicateMacKey::new(vni, mac);
+    let label = duplicate_mac_label(state, metrics, key);
+    metrics.record_evpn_duplicate_mac_move(vni.as_u32(), &label);
     state.known_duplicate_mac_keys.insert(key);
     if state.duplicate_mac_detector.expire_key(key, now) {
-        metrics.set_evpn_duplicate_mac_quarantine_active(vni.as_u32(), &mac.to_string(), false);
-        set_duplicate_mac_quarantine_active(state, key, false);
+        set_duplicate_mac_quarantine_active(state, metrics, key, false);
     }
     match state.duplicate_mac_detector.record_move(key, now, config) {
         DuplicateMacDecision::Recorded { .. } => false,
         DuplicateMacDecision::ThresholdExceeded { window_count } => {
             metrics.record_evpn_duplicate_mac_threshold_exceeded(
                 vni.as_u32(),
-                &mac.to_string(),
+                &label,
                 duplicate_action_label(config.action),
             );
             warn!(
@@ -165,11 +212,10 @@ pub(super) fn record_duplicate_mac_move(
         } => {
             metrics.record_evpn_duplicate_mac_threshold_exceeded(
                 vni.as_u32(),
-                &mac.to_string(),
+                &label,
                 duplicate_action_label(config.action),
             );
-            metrics.set_evpn_duplicate_mac_quarantine_active(vni.as_u32(), &mac.to_string(), true);
-            set_duplicate_mac_quarantine_active(state, key, true);
+            set_duplicate_mac_quarantine_active(state, metrics, key, true);
             warn!(
                 ?vni,
                 ?mac,
@@ -297,12 +343,7 @@ pub(super) async fn recover_duplicate_macs(
         .retain(|key| detector.has_state(*key));
     for key in recovered {
         state.known_duplicate_mac_keys.remove(&key);
-        metrics.set_evpn_duplicate_mac_quarantine_active(
-            key.vni.as_u32(),
-            &key.mac.to_string(),
-            false,
-        );
-        set_duplicate_mac_quarantine_active(state, key, false);
+        set_duplicate_mac_quarantine_active(state, metrics, key, false);
         info!(
             vni = ?key.vni,
             mac = ?key.mac,
@@ -357,8 +398,7 @@ pub(super) async fn clear_duplicate_mac_quarantine(
         return ClearDuplicateMacQuarantineResult::NotActive;
     }
 
-    metrics.set_evpn_duplicate_mac_quarantine_active(key.vni.as_u32(), &key.mac.to_string(), false);
-    set_duplicate_mac_quarantine_active(state, key, false);
+    set_duplicate_mac_quarantine_active(state, metrics, key, false);
     info!(
         vni = ?key.vni,
         mac = ?key.mac,

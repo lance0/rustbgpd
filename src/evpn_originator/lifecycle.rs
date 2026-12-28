@@ -4,7 +4,7 @@ use super::{
     OriginatorState, debug, warn,
 };
 use crate::evpn_originator::duplicate_mac::{
-    duplicate_mac_is_quarantined, publish_duplicate_mac_quarantines,
+    OTHER_MAC_LABEL, duplicate_mac_is_quarantined, publish_duplicate_mac_quarantines,
     replay_local_mac_after_recovery,
 };
 use crate::evpn_originator::rib_polling::repoll_rib;
@@ -302,8 +302,8 @@ pub(super) fn remove_vni_state(
 }
 
 /// Drop all RFC 7432 §15.1 duplicate-MAC detector windows, known keys, and
-/// active local-origin quarantines for one VNI, decrementing the per-key
-/// quarantine gauge and republishing the receive-side suppression set. Shared
+/// active local-origin quarantines for one VNI, removing its duplicate-MAC
+/// metric series and republishing the receive-side suppression set. Shared
 /// by the full delete purge ([`remove_vni_state`]) and by L2VNI redefine,
 /// which drops duplicate-MAC state (delete-old + add-new) while preserving the
 /// local observation caches.
@@ -321,14 +321,15 @@ pub(super) fn clear_duplicate_mac_state(
     for key in removed_duplicate_mac_keys {
         state.duplicate_mac_detector.clear(key);
         state.known_duplicate_mac_keys.remove(&key);
-        if state.active_duplicate_mac_quarantines.remove(&key) {
-            metrics.set_evpn_duplicate_mac_quarantine_active(
-                key.vni.as_u32(),
-                &key.mac.to_string(),
-                false,
-            );
-        }
+        state.active_duplicate_mac_quarantines.remove(&key);
     }
+    state.duplicate_mac_metric_keys.retain(|key| {
+        if key.vni == vni {
+            metrics.remove_evpn_duplicate_mac_series(vni.as_u32(), &key.mac.to_string());
+        }
+        key.vni != vni
+    });
+    metrics.remove_evpn_duplicate_mac_series(vni.as_u32(), OTHER_MAC_LABEL);
     publish_duplicate_mac_quarantines(
         &state.duplicate_mac_quarantine_tx,
         &state.active_duplicate_mac_quarantines,

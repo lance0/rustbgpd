@@ -622,6 +622,9 @@ struct OriginatorState {
     /// per-VNI move history when a runtime model removes/redefines a
     /// VNI.
     known_duplicate_mac_keys: BTreeSet<DuplicateMacKey>,
+    /// Keys whose MAC has its own `mac` label value in the duplicate-MAC
+    /// metrics (`duplicate_mac::MAX_DUPLICATE_MAC_LABELS`).
+    duplicate_mac_metric_keys: BTreeSet<DuplicateMacKey>,
     /// Active duplicate-MAC quarantine keys published to the EVPN
     /// dataplane supervisor. The supervisor filters these keys out of
     /// remote-FDB intent while leaving Loc-RIB/RR visibility intact.
@@ -689,6 +692,7 @@ impl OriginatorState {
             duplicate_mac_detector: DuplicateMacDetector::default(),
             duplicate_ip: duplicate_ip::DuplicateIpState::default(),
             known_duplicate_mac_keys: BTreeSet::new(),
+            duplicate_mac_metric_keys: BTreeSet::new(),
             active_duplicate_mac_quarantines: BTreeSet::new(),
             duplicate_mac_quarantine_tx,
             pending_rib_ops: PendingRibOps::new(),

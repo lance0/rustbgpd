@@ -65,9 +65,10 @@ pub enum RibReadinessError {
     IngestStalled,
     /// Synchronous RIB work holding a fixed Loc-RIB count exceeded the healthy age.
     WorkStalled,
-    /// An actor-owned selection-deferral release exceeded the same maximum
-    /// healthy ownership age while recomputing and distributing released
-    /// families, so ordinary RIB work may be wedged behind that release.
+    /// Synchronous work that changes selected routes, such as a
+    /// selection-deferral release or a graceful-restart sweep, exceeded the
+    /// same maximum healthy ownership age, so ordinary RIB work may be wedged
+    /// behind it.
     SelectionReleaseStalled,
     /// Source-peer teardown exceeded the maximum healthy ownership age while
     /// collecting affected keys, recomputing selection and distributing changes.

@@ -690,7 +690,7 @@ fn record_l3_adoption_metrics(metrics: &BgpMetrics, counters: L3AdoptionCounters
 }
 
 /// Mirror a per-pass drop-count snapshot onto a gauge family: labels that
-/// left the snapshot reset to zero. Returns `true` when the set changed since
+/// left the snapshot get 0, which removes their series. Returns `true` when the set changed since
 /// the last pass (so the caller can skip re-publishing an identical status
 /// snapshot).
 fn record_drop_gauge_snapshot<K: Ord + Clone>(
@@ -2470,12 +2470,8 @@ mod tests {
 
         let text = gather_metrics_text(&metrics);
         assert!(
-            text.contains(
-                "evpn_ip_vrf_remote_prefix_drops{reason=\"unsupported_all_active_target_set\",vrf=\"vrf1\"} 0"
-            ) || text.contains(
-                "evpn_ip_vrf_remote_prefix_drops{vrf=\"vrf1\",reason=\"unsupported_all_active_target_set\"} 0"
-            ),
-            "stale install-drop gauge should be reset in metrics text: {text}"
+            !text.contains("evpn_ip_vrf_remote_prefix_drops{"),
+            "a reason without drops has no series: {text}"
         );
     }
 
@@ -2562,12 +2558,8 @@ mod tests {
         assert!(drop_counts_rx.borrow().is_empty());
         let text = gather_metrics_text(&metrics);
         assert!(
-            text.contains(
-                "evpn_ip_vrf_remote_prefix_drops{reason=\"overlay_index_no_linked_l2vni\",vrf=\"blue\"} 0"
-            ) || text.contains(
-                "evpn_ip_vrf_remote_prefix_drops{vrf=\"blue\",reason=\"overlay_index_no_linked_l2vni\"} 0"
-            ),
-            "stale drop gauge should be reset in metrics text: {text}"
+            !text.contains("evpn_ip_vrf_remote_prefix_drops{"),
+            "a reason without drops has no series: {text}"
         );
     }
 
@@ -2662,10 +2654,8 @@ mod tests {
                 );
             } else {
                 assert!(
-                    text.contains(
-                        "evpn_l2_remote_route_drops{reason=\"ethernet_tag_mismatch\",vni=\"100\"} 0"
-                    ),
-                    "stale L2 drop gauge must reset: {text}"
+                    !text.contains("evpn_l2_remote_route_drops{"),
+                    "a reason without drops has no series: {text}"
                 );
                 assert!(l2_drop_counts_rx.borrow().is_empty());
             }

@@ -96,7 +96,10 @@ Template variables:
   appear per instance, including when two daemons share a peer.
 - **Peer** (`$peer`) — the `peer` label, populated from
   `bgp_peer_admin_enabled`, so configured peers appear even before their first
-  FSM transition. Per-peer metric families use the same identity: a bare
+  FSM transition. A never-bound interface-only neighbor has no
+  `bgp_peer_admin_enabled` series until discovery binds an address; it appears
+  in `bgp_peer_info` and the RFC 8212 gauges, not in `$peer`. Per-peer metric
+  families use the same identity: a bare
   neighbor address (`192.0.2.1`, `2001:db8::1`), a scoped address for a static
   IPv6 link-local neighbor (`fe80::1%eth0`), or a stable `interface:<name>`
   label for an interface-only neighbor. Its learned address is separate
@@ -218,9 +221,9 @@ the trigger windows, expected alerts during maintenance and checks to run.
 update-group series for five continuous minutes. Values `0` and `-1` both mean
 registered. The hold is an investigation policy: queued imports can defer
 some registrations without a fixed maximum, and the warning is not proof of lost
-registration. Matching preserves `instance` and `peer`; same-address scoped
-siblings share RIB membership and cannot be diagnosed independently by this
-signal. See [delayed outbound registration](../reference/operations.md#delayed-outbound-registration)
+registration. Matching preserves `instance` and `peer`; neighbors with
+the same link-local address on different interfaces have separate `peer` values.
+See [delayed outbound registration](../reference/operations.md#delayed-outbound-registration)
 for the distinct snapshot-and-session-age advisory in `rbgp doctor`, which
 requires a known supporting daemon version before reporting absence.
 The daemon's own `bgp_rib_outbound_registration_pending_oldest_seconds`
@@ -250,18 +253,22 @@ the last increment ages out:
 - `BgpOutboundCommitRefused` is warning severity and fires only for
   `reason="missing_encoder"`: the peer registered without an exact export
   encoder, so route-bearing updates fail closed until a new session registers.
-  `selection_gate` refusals are expected while RFC 4724 selection is deferred
-  and `evpn_recovery` refusals are bounded EVPN recovery decisions; both resync
-  when the condition clears.
+  `selection_gate` refusals are expected while RFC 4724 selection is deferred,
+  `evpn_recovery` refusals are bounded EVPN recovery decisions, and
+  `outbound_credit` refusals mean the queued updates hold the peer's whole
+  outbound row credit or a whole-table update is in flight; they resync when
+  the condition clears.
 - `BgpSendHoldExpired` is critical because RFC 9687 expiry has already torn
   down the session without a NOTIFICATION after the remote endpoint stopped
   draining TCP. Inspect the writer and peer before allowing the session to
   recover; repeated increments indicate the receiver or path is still wedged.
 - `BgpEventStreamLagged` is warning severity because the daemon and routing
-  sessions remain live, but the named `service`/`source` consumer missed
-  incremental events. Treat that consumer's local view as desynchronized:
-  take a fresh authoritative snapshot for the named service and source, then
-  restart the live watch.
+  sessions remain live, but the named `service`/`source` lost incremental
+  events. Treat that consumer's local view as desynchronized: take a fresh
+  authoritative snapshot for the named service and source, then restart the
+  live watch. For `dataplane_route` and `bfd`, the daemon's own event bridge
+  can lag too; then every live watch missed the events. The daemon log says
+  `bridge lagged` or `subscriber lagged`.
 - `BgpSessionEventSourceDrops` is warning severity because a session event was
   lost before peer-manager publication. The `kind` label distinguishes
   `state_change` from `notification`; `reason` distinguishes a full source
@@ -477,7 +484,7 @@ Each route-safety counter fixture is red if its alert is deleted, its window is
 shortened from 15 to 5 minutes, `increase` becomes a raw counter, or `> 0`
 becomes `> 1`. Malformed UPDATE fixtures cover all three bounded RFC 7606
 dispositions and go red when the rule is restricted to one; exact-export fires
-all four canonical rejection reasons, and spans
+four of the six canonical rejection reasons, and spans
 unicast plus EVPN, so the demonstrated `reason="message_too_long"` and
 `family="ipv4_unicast"` restrictions fail. Timeout and overflow fixtures each
 fire across multiple supported AFI/SAFI values, so their demonstrated
