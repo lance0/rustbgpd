@@ -83,7 +83,7 @@ capture requirements.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--neighbor <IP>` | all snapshot peers | Peer to compare; repeatable |
+| `--neighbor <IP>` | peers with route records in the snapshot | Peer to compare; repeat for every [intended member](../cookbook/paired-route-servers.md#inter-rs-consistency-rbgp-diff-advertised) to include peers with empty exports |
 | `--against <PATH>` | required | Incumbent `rbgp-ribsnap/2` NDJSON snapshot |
 | `--family <F>` | ipv4\_unicast + ipv6\_unicast | Family filter; repeatable |
 | `--ignore-attribute <A>` | none | Exclude an attribute from comparison on both sides; repeatable (`origin`, `as_path`, `next_hop`, `med`, `local_pref`, `communities`, `extended_communities`, `large_communities`, `unknown`) |

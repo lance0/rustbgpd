@@ -3657,7 +3657,7 @@ name it.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bgp_rib_loc_prefixes{family}` | Loc-RIB size (best paths), one series per canonical family (`ipv4_unicast`, `ipv6_unicast`, `ipv4_flowspec`, `ipv6_flowspec`, `l2vpn_evpn`, `linkstate`, `linkstate_vpn`, `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `rtc`, `l3vpn_ipv4_flowspec`, `l3vpn_ipv6_flowspec`); summing every `family` gives the whole Loc-RIB. The two VPN FlowSpec series count selected local IPv4 and IPv6 VPN rules separately from global rules and start at 0 |
+| `bgp_rib_loc_prefixes{family}` | Loc-RIB size (best paths), one series per canonical family (`ipv4_unicast`, `ipv6_unicast`, `ipv4_flowspec`, `ipv6_flowspec`, `l2vpn_evpn`, `linkstate`, `linkstate_vpn`, `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `rtc`, `l3vpn_ipv4_flowspec`, `l3vpn_ipv6_flowspec`); summing every `family` gives the whole Loc-RIB. The IPv4 and IPv6 unicast series can be absent until the first unicast count update. The two VPN FlowSpec series count selected local IPv4 and IPv6 VPN rules separately from global rules and start at 0 |
 | `bgp_rib_prefixes{peer,family}` | Adj-RIB-In size per peer (received) by canonical family: `ipv4_unicast`, `ipv6_unicast`, `l2vpn_evpn`, `ipv4_flowspec` and `ipv6_flowspec`, each Add-Path path counted individually. The synthetic peer `0.0.0.0` reports locally injected unicast and FlowSpec rules, including rules not selected into Loc-RIB; its `l3vpn_ipv4_flowspec` and `l3vpn_ipv6_flowspec` series count local VPN rules across RDs separately from global IPv4/IPv6 rules. Counts update on injection, deletion and lease expiry. Received VPN FlowSpec is discarded, and VPN unicast, labeled-unicast, BGP-LS and RTC routes are not counted here |
 | `bgp_rib_adj_out_prefixes{peer,family}` | Adj-RIB-Out size per peer (advertised), one series per canonical family (the same families as `bgp_rib_loc_prefixes`), each initialized to 0 when the peer registers. Update-group members report their synthesized per-family view |
 | `bgp_dynamic_neighbor_slots_used` | Dynamic peers currently consuming the process-global admission limit, including idle GR/LLGR-retained neighbors and retained disabled max-prefix recovery targets |
@@ -4595,7 +4595,7 @@ counters, using a 15-minute increase window:
 | `bgp_gr_stale_routes` | Routes currently held stale (GR-stale or LLGR-stale); falls as the peer re-advertises or withdraws them before End-of-RIB |
 | `bgp_gr_timer_expired_total` | GR timer expirations, including promotion to LLGR. The final LLGR sweep does not increment this counter |
 | `bgp_gr_eor_grace_released_total{peer,reason}` | Planned-restart End-of-RIB grace windows that ended and released any held End-of-RIB toward the peer (an End-of-RIB that another hold still keeps, or whose table is still owed to the peer, stays pending until that hold ends or the resync ticks send the table; the release log names it in `pending_families`); `reason` is `deadline` (the window's deadline passed) or `replay_complete` (every controller listed in [`gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window) signaled replay complete first); see [`gr_eor_grace_time`](configuration.md#planned-restart-end-of-rib-grace-window) |
-| `bgp_selection_deferral_active{family}` | Planned-restart family convergence/release gate (1 = active); it remains active while collision failback waits for EoRR even after route selection is staged, and with no waiter left until the pages of the last source are done |
+| `bgp_selection_deferral_active{family}` | Planned-restart family convergence/release gate (1 = active); it remains active while collision failback waits for EoRR even after route selection is staged, and with no waiter left until the pages of the last source are done. On a cold start there is no gate, so both this series and the waiter count can be absent |
 | `bgp_selection_deferral_waiters{family}` | Frozen-roster peers still blocking family convergence/release, including an `awaiting_refresh` survivor after route selection is staged |
 | `bgp_selection_deferral_releases_total{family,reason}` | Family gates released after `all_eor`, `collision_refresh`, `all_excluded`, or `timer` |
 | `bgp_selection_deferral_timeouts_total{family}` | Family gates released by the selection-deferral timer |
@@ -6737,9 +6737,10 @@ time before End-of-RIB, plain Graceful Restart removes routes still stale
 from the first drop. [Long-lived Graceful Restart](rfc-notes.md#rfc-9494-42--consecutive-restarts-with-llgr)
 has a different rule. Check retention with the neighbors you deploy.
 
-- Neighbors also keep FlowSpec rules. A rule that is withdrawn while the daemon
-  is down stays active at the neighbor until the daemon's End-of-RIB, or until
-  the restart time is over.
+- Check retention for each negotiated family. A neighbor that keeps unicast
+  routes may drop FlowSpec rules. If it retains a rule that you withdraw
+  while the daemon is down, it can keep the old rule until End-of-RIB or
+  the end of the restart window.
 - Routes and rules injected over the API are gone after the restart until their
   controller adds them again. The neighbors keep them only until the daemon's
   End-of-RIB. To hold that back for the controller, set
@@ -6781,6 +6782,36 @@ has a different rule. Check retention with the neighbors you deploy.
   the sessions are established, and stop it without preparing.
 - The running daemon needs this command, so the first upgrade from a version
   without it is an ordinary restart.
+
+### Restart one of two FlowSpec controllers
+
+For two iBGP controllers advertising the same API-injected rule, check the
+match and actions on **both** controllers and count the paths on the
+receiving router. For example, on each controller run:
+
+```bash
+rbgp flowspec
+rbgp flowspec advertised 192.0.2.11
+```
+
+An [advertised rule](api.md#list-flowspec-routes) is a local record.
+Confirm that the receiver negotiated the family and accepted both copies.
+Do not rely on `gshut` to move an iBGP rule: the receiver can keep selecting
+the tagged copy.
+
+To take one controller out of service, withdraw its copy and wait for the
+receiver to show the same rule and action via the other controller. For
+example, for an unleased IPv4 rule matching TCP destination port 443:
+
+```bash
+rbgp flowspec delete -a ipv4_flowspec --match dest=203.0.113.0/24 \
+  --match 'proto==6' --match 'dst-port==443'
+```
+
+For a brief restart, follow the `prepare-restart` procedure above. Replay
+the intended rules after startup and verify two copies again before
+touching the other controller. After a crash, check whether a retained
+copy is stale. Two paths in a routing table do not prove enforcement.
 
 ### RFC 8326 graceful-shutdown community (planned maintenance)
 

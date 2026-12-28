@@ -78,6 +78,19 @@ is your rollback while the first proves the change. Per update:
 The same stagger applies to daemon upgrades, with the
 [maintenance drain](#maintenance-window-flow) around each restart.
 
+To check the rollout, run `rbgp config diff candidate.toml` on each host
+against its own render from the same revision. Expect exit 0 on both after
+the rollout. Exit 1 names differences; exit 2 means the comparison failed.
+See [how to check both hosts](rr-pair-day2.md#check-both-reflectors-against-one-policy-source).
+
+Equal record counts in `rbgp rpki caches` do not mean equal validation
+inputs. Run `rbgp -j rpki validate 203.0.113.0/24 64513` on both hosts
+with the affected prefix and origin ASN. Compare the result and covering
+records. If import policy rejected the route, check
+`rbgp rib received 192.0.2.12 --rejected` with rejection retention enabled.
+Otherwise compare `validation_state` in `rbgp -j rib --prefix 203.0.113.0/24 --explain`
+before checking exports below.
+
 ## Inter-RS consistency: `rbgp diff advertised`
 
 Two independently rendered route servers can drift — a stale render on
@@ -132,21 +145,30 @@ peer inventory and reannounces the selected member's routes on its live BGP
 session. The CLI confirms scheduling only; require terminal BMP EoRs for
 every negotiated family before conversion, and reject partial captures.
 
+Build the member list from the intended configuration, **not** from the
+snapshot. Pass the same `--neighbor` options to both commands. Conversion
+then requires a complete capture for each named member. A member with zero
+exports contributes no route records, even after End-of-RIB. Without an
+explicit list, `diff advertised` can report `in_sync` for the other members
+while RS1 alone sends routes to that member. Check ASNs in `rbgp summary`
+on both hosts too: an empty export carries no ASN in the snapshot.
+
 Once the members have converged, take a fixed copy in another terminal.
 A copy can end inside a BMP message while the listener appends; if conversion
 refuses it, take a new copy and retry. Compare only after successful conversion:
 
 ```bash
-# Terminal 2: keep the previous snapshot intact if this capture is refused.
-if cp rs2-adjout.bmp rs2-adjout-copy.bmp &&
-   rbgp diff snapshot from-bmp rs2-adjout-copy.bmp > rs2.ndjson.tmp; then
-    mv rs2.ndjson.tmp rs2.ndjson &&
-        rbgp diff advertised --against rs2.ndjson --ignore-attribute unknown
-    echo $?   # 0 in sync, 1 divergent, 2 refused (input or RS1's gRPC socket)
-else
+# Terminal 2: replace these examples with the full member list.
+members=(--neighbor 192.0.2.12 --neighbor 192.0.2.13)
+if ! cp rs2-adjout.bmp rs2-adjout-copy.bmp ||
+   ! rbgp diff snapshot from-bmp rs2-adjout-copy.bmp "${members[@]}" > rs2.ndjson.tmp ||
+   ! mv rs2.ndjson.tmp rs2.ndjson; then
     rm -f rs2.ndjson.tmp
     echo "Capture copy refused; no comparison performed" >&2
+    exit 2
 fi
+# Exit 0 in sync, 1 divergent, 2 refused.
+rbgp diff advertised --against rs2.ndjson "${members[@]}" --ignore-attribute unknown
 ```
 
 `--ignore-attribute unknown` is needed with RFC 9234 roles configured:
@@ -160,10 +182,10 @@ narrows the snapshot to the members that did complete.
 
 Run it after every staggered rollout completes, and on a schedule
 between rollouts from the still-running capture; archive the `--json`
-report. Expected divergence,
-not a finding: a member session down on exactly one instance makes
-that member's routes one-sided everywhere. Anything else is drift —
-diff the two hosts' render receipts and reload timestamps first.
+report. If a member session is down on one instance, the comparison can
+refuse the missing session or show one-sided routes. Restore the session
+and repeat the check. For other differences, compare the two hosts' render
+receipts, reload timestamps and validation inputs first.
 
 ## Maintenance-window flow
 
