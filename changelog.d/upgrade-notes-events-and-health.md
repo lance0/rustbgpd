@@ -16,9 +16,9 @@
   removed, when a disabled dynamic neighbor is released, when a session crashes
   or does not stop in time, and when a failed TCP-AO key change or a route-flap
   dampening capacity block aborts it. Before, only `bgp_session_flaps_total`
-  increased. The reason says `session task crashed` or `session task aborted`,
-  but not what caused the abort. A delayed `SESSION_ESTABLISHED` can appear
-  just before the loss.
+  increased. The reason says `session task crashed` or `session task aborted
+  before it reported its end`, but not what caused the abort. A delayed
+  `SESSION_ESTABLISHED` can appear just before the loss.
 - Session events for link-local neighbors keep the interface.
 - In BFD and per-route FIB watches, `event bridge lagged` means that the daemon
   lost events before they reached any watcher. `event stream lagged` means that

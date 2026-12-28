@@ -12,8 +12,10 @@
 - If you try to change a neighbor with `rbgp neighbor ADDRESS add` or `set`, the
   error now says to edit the config file and run `rbgp reload`.
   `rbgp config apply` without its token points to `rbgp config plan`.
-- Commands that `rbgp` suggests now work as printed if a name or path has
-  spaces or starts with `-`.
+- The `rbgp policy get`, `peer-group get` and `neighbor-set get` commands that
+  `rbgp` suggests, its confirm-id and doctor path hints, and the policy-get
+  hint of route explain now quote names and paths that contain spaces or start
+  with `-`.
 - `rbgp policy get` now prints AS path length, LOCAL_PREF and MED bounds.
   Before, it left them out. When a TOML export policy denies a route,
   `rbgp rib --prefix PREFIX advertised PEER --explain` names the

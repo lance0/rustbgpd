@@ -9,7 +9,9 @@
     daemon's config.
   - A neighbor that is down for an unknown time warns. It used to fail on the
     age of an unrelated event. A hold after repeated session crashes, or by a
-    prefix limit, fails if doctor can tell that it is at least two minutes old.
+    prefix limit with no armed restart, fails if doctor can tell that it is at
+    least two minutes old. A prefix-limit hold with an armed restart warns
+    instead.
 - `pre_upgrade` in `rbgp doctor --pre-upgrade FILE --json` now covers a period,
   from the new `observation_started_at_unix_seconds` to
   `observed_at_unix_seconds`. A config transaction can still start during or
@@ -18,12 +20,23 @@
   answer. Stale rows now keep the neighbor's message totals. `rbgp summary`
   marks a peer kept only for restart recovery as `retention only`, and
   `rbgp top` shows `Retained`.
-- Expect two new checks:
+- Expect new checks, including `config_history.writable`,
+  `config_history.disk`, `config_history.current`, `config.transaction`,
+  `daemon.clock`, `daemon.log_loss`, `dynamic_neighbors.limit`,
+  `reflection.non_clients`, RPKI near-expiry, policy input, lease-expiry,
+  malformed-update and FlowSpec checks:
   - `config_dir.writable` (local daemon only) warns if the daemon cannot write
     the directory of its config file, or if `rbgp config apply --confirm-id`
     would refuse its owner or mode. A read-only mount passes with a note.
-  - `fib.kernel_failures` warns if a kernel route write has failed or had an
-    unknown outcome since the daemon started.
+  - `config_history.writable` and `config_history.disk` can fail doctor with
+    exit 2 when the history directory is unusable; `config_history.current`
+    reports the current row.
+  - `fib.kernel_failures` warns if any kernel FIB operation (write, setup or
+    dump) has failed or had an unknown outcome since the daemon started.
+- Some existing doctor check messages now add the command to run, such as
+  `rbgp neighbor ADDRESS enable` or `rbgp metrics`, and a peer's saved error is
+  labeled `last recorded error (may predate this outage)`. Scripts that match
+  the old text need updating.
 - An RPKI record-limit warning covers refusals since the daemon started. Read
   the cache session check for the current state.
 - Doctor can now probe link-local IPv6 listeners, also with `listen_port = 0`.

@@ -25,6 +25,12 @@
   outside update groups is behind on reading. They also count a policy change
   while a restart hold covers routes that the client already has. That client
   stays pending until the hold ends, even if the new policy keeps every route.
+- When a policy reload falls back to a resync, `outbound_dirty_seconds` and
+  `oldest_pending_seconds` count from the start of that reload, not from the
+  fallback. A finished resync no longer adds an age to a new pending incident.
 - `rbgp doctor` can warn after 60 seconds although the pages still progress.
-  For an injected route, the `ListPathExportDispositions` API reports
+  The warning, and the HELP text of `bgp_rib_outbound_dirty_peers` and
+  `bgp_rib_outbound_dirty_oldest_seconds`, now describe a paged policy or
+  dataset reload and a restart hold, and no longer say resyncs retry every
+  second. For an injected route, the `ListPathExportDispositions` API reports
   `outbound_resync` while a client gets its policy change in pages.

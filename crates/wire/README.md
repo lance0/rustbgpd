@@ -27,14 +27,15 @@ backward-compatible fixes and additions; a breaking API or decode-behavior
 change takes the next minor version (`0.X.0`). Registry-tracking enums are
 `#[non_exhaustive]` (see [Enum exhaustiveness](#enum-exhaustiveness)), so a new
 capability, attribute or AFI/SAFI can arrive in a patch release. Each
-release's API and decode-acceptance changes are in the [changelog](CHANGELOG.md).
+release's API, decode-acceptance and encode-behavior changes are in the
+[changelog](CHANGELOG.md).
 
 ## Supported RFCs
 
 | RFC | Feature |
 |-----|---------|
 | 1997 | Standard communities (4-byte), including `NO_EXPORT`, `NO_ADVERTISE`, and `NO_EXPORT_SUBCONFED` well-known constants. Canonical/local values use `PathAttribute::Communities`; received Partial-bearing values use `CommunitiesPartial` and retain Partial through propagation and policy changes |
-| 2545 | IPv6 link-local next-hop in `MP_REACH_NLRI` (32-byte form); second-segment validated as `fe80::/10` on receive (rejects malformed advertisements) |
+| 2545 | IPv6 link-local next-hop in `MP_REACH_NLRI` (32-byte form); second-segment validated as `fe80::/10` on receive (rejects malformed advertisements) and on encode (`EncodeError::ValueOutOfRange`) |
 | 2918 | Route Refresh capability |
 | 3032 | MPLS label: 3-byte label field as carried in EVPN NLRI |
 | 4271 | BGP-4 core: OPEN, UPDATE, NOTIFICATION, KEEPALIVE |
