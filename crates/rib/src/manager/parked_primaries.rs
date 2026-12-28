@@ -16,7 +16,8 @@
 //! - everything ahead is on the passable allowlist ([`classify`]): another
 //!   session's `PeerUp`, `PeerDown`, unicast End-of-RIB, a deleted neighbor's
 //!   final cleanup (`PeerDeleted`, `ReleasePeer`), unicast-only route input,
-//!   or context staged for a session that has not registered. Any other kind
+//!   VPN, EVPN or `FlowSpec` input without unicast rows, or context staged
+//!   for a session that has not registered. Any other kind
 //!   is a barrier, and a new kind is a barrier until it is listed. Context
 //!   of a live session is a barrier too: it changes what later exports see
 //!   without resyncing earlier ones, or resends a table;
@@ -60,7 +61,7 @@ use crate::PeerId;
 use crate::adj_rib_in::AdjRibIn;
 use crate::fast_hash::FastMap;
 use crate::route::Route;
-use crate::update::RibUpdate;
+use crate::update::{RibUpdate, WireRoutesReceived};
 use rustbgpd_wire::Prefix;
 
 /// Rows a message may carry and still overtake: the width one departure seam
@@ -102,7 +103,8 @@ const _: () = assert!(PARK_LIMIT - 1 + PARK_LIMIT * OVERTAKE_ROWS <= INSPECT_WOR
 
 /// What a parked message is to the messages behind it.
 enum Parked<'a> {
-    /// Unicast-only route input.
+    /// Route input: its unicast rows, or none for VPN, EVPN and `FlowSpec`
+    /// routes, which only their own session's messages may not pass.
     Routes {
         peer: PeerId,
         announced: &'a [Route],
@@ -128,6 +130,29 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
         };
     }
     match op {
+        // No unicast best path or export depends on these: the lane is closed
+        // while a `FlowSpec` rule's validity depends on unicast routes.
+        RibUpdate::VpnRoutesReceived { peer, .. } => Parked::Routes {
+            peer: *peer,
+            announced: &[],
+            withdrawn: &[],
+        },
+        RibUpdate::RoutesReceived {
+            peer,
+            announced,
+            withdrawn,
+            ..
+        }
+        | RibUpdate::WireRoutesReceived(WireRoutesReceived {
+            peer,
+            announced,
+            withdrawn,
+            ..
+        }) if announced.is_empty() && withdrawn.is_empty() => Parked::Routes {
+            peer: *peer,
+            announced: &[],
+            withdrawn: &[],
+        },
         RibUpdate::PeerUp { peer, .. }
         | RibUpdate::PeerDown { peer, .. }
         | RibUpdate::PeerDeleted { peer, .. }
@@ -787,6 +812,7 @@ impl ParkedPrimaries {
     /// is not worth passing: it costs what the candidate costs. One that must
     /// wait for the departure, or that is parked behind the head, is passed
     /// like any other route message, when its session and prefixes differ.
+    /// Rows of every family count: a full VPN message is not small.
     fn small_head(
         &self,
         ribs: &HashMap<PeerId, AdjRibIn>,
@@ -794,6 +820,7 @@ impl ParkedPrimaries {
     ) -> bool {
         self.entries.front().is_some_and(|head| {
             small_routes(&head.update, head.shape)
+                && (head.update.unmetered().route_rows()).is_some_and(|rows| rows <= OVERTAKE_ROWS)
                 && departure.is_none_or(|work| work.independent(ribs, &head.update, head.shape))
         })
     }

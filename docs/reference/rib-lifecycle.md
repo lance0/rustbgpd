@@ -259,7 +259,8 @@ table, and hands updates to each session over a bounded channel.
     two queued messages, and between two key pages of a paced departure.
     `bgp_rib_inbound_overtake_total{seam}` counts them.
   - **What it may pass:** another session's bring-up, teardown, unicast
-    route messages, IPv4 or IPv6 unicast End-of-RIB, and context staged
+    route messages, VPN, EVPN or FlowSpec routes that come without unicast
+    routes, IPv4 or IPv6 unicast End-of-RIB, and context staged
     before registration. An UPDATE never passes its own session's messages
     or an earlier UPDATE for any of its prefixes. It also waits behind a
     session-up, session-down or End-of-RIB if that peer holds one of those
@@ -284,7 +285,8 @@ table, and hands updates to each session over a bounded channel.
     This exception does not apply between departure pages or below 10,000
     prefixes. An UPDATE with more than 16 rows still waits behind the requests.
   - **What closes the lane:** End-of-RIB for any other family, other refresh
-    messages, an ORF update, a policy change, an injected route, a query,
+    messages, an ORF update, labeled unicast, RT-Constrain or BGP-LS routes,
+    a policy change, an injected route, a query,
     any other message kind, a due
     stale-route or hold timer that is draining the input queued before its
     deadline. During a first-group build the lane opens only for a single-best
@@ -342,8 +344,8 @@ table, and hands updates to each session over a bounded channel.
 - **Background owners.** A paced group build, a restart release (between
   its batches) and a policy pre-stage each take alternate turns with the
   primary queue. During a [large source departure](#session-ends), only an
-  independent unicast UPDATE at the head of that queue can pass between pages.
-  Once the source's unicast routes are gone, an EVPN or VPN UPDATE can as well.
+  independent unicast UPDATE, or an EVPN or VPN UPDATE of another peer, at the
+  head of that queue can pass between pages.
 
 The loop is `run_actor` in
 [`manager/mod.rs`](../../crates/rib/src/manager/mod.rs). The
@@ -2393,7 +2395,8 @@ groups, also if each has a single client.
   source's hash index. The clients' indexes hash alike, so one page reads
   neighboring entries in each of them.
 - *Input between pages.* EVPN and VPN UPDATEs of other peers can pass, one per
-  page, also if they change a route the source had. Such a route is selected
+  page and also between the unicast pages, even if they change a route the
+  source had. Such a route is selected
   from all remaining sources at once, and its own page then changes nothing. An
   UPDATE that carries FlowSpec routes, or EVPN routes together with unicast
   routes, waits.
@@ -2439,7 +2442,8 @@ delivers routes, frees private tables or does both.
 |------|-----------------------|
 | Readiness queries | Answered between polls and at checkpoints |
 | Unicast-only UPDATE from another peer | Can pass between pages if it shares no prefix with the job. A job that owes no unicast prefix checks no rows |
-| EVPN or VPN UPDATE from another peer, without unicast or FlowSpec routes | Waits until the source's unicast routes are gone. Then it can pass between pages while the job has VPN or EVPN routes left |
+| EVPN or VPN UPDATE from another peer, without unicast or FlowSpec routes | Can pass between pages |
+| FlowSpec, labeled, RT-Constrain or BGP-LS UPDATE, or one that shares a unicast prefix with the job | Waits at the head of the queue for the whole job. Later UPDATEs wait behind it, except that a small unicast UPDATE can pass unicast, VPN, EVPN and FlowSpec routes under the rules of the [primary queue](#overview) |
 | Installed export-chain reads | Can be served between pages |
 | Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job that only frees private tables holds no family |
 | Other operator reads and summaries | Wait |
