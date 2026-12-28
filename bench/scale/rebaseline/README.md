@@ -206,8 +206,8 @@ the manifest.
 Run each CPU shape twice:
 
 ```text
-for run in a b; do rrharness flood 256  100000 20 "receipts/flood-256-$run"; done
-for run in a b; do rrharness flood 1000 100000 20 "receipts/flood-1000-$run"; done
+for run in a b; do rrharness flood 256  100000 60 "receipts/flood-256-$run"; done
+for run in a b; do rrharness flood 1000 100000 30 "receipts/flood-1000-$run"; done
 for run in a b; do rrharness churn 256  256  3000 20 "receipts/churn-256-$run"; done
 for run in a b; do rrharness churn 1000 1000 3000 20 "receipts/churn-1000-$run"; done
 ```

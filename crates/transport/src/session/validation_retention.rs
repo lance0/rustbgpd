@@ -3247,4 +3247,28 @@ mod tests {
             assert!(freed.iter().all(|attrs| attrs.strong_count() == 0));
         });
     }
+
+    /// The rejected-route bound also applies when a policy change makes the
+    /// store hold rejects that did not count before.
+    #[test]
+    fn switching_to_the_validation_rule_applies_the_reject_bound() {
+        let mut store = ValidationRetention::new(RetentionRule::All, true);
+        store.reject_limit = 1;
+        for last in 1..=2u8 {
+            store
+                .insert(
+                    (v4([192, 0, 2, last], 32), 0),
+                    AttrSet::new(Vec::new()),
+                    RetainedReach::Body,
+                    RetainedVerdict::DeniedByValidation,
+                    ReceivedAt::now(),
+                )
+                .unwrap();
+        }
+        store
+            .set_rule(RetentionRule::ValidationDependent, true)
+            .expect_err("two live rejects exceed the bound of one");
+        assert_eq!(store.coverage, [Coverage::Overflowed; 2]);
+        assert_eq!(store.len(), (0, 0));
+    }
 }

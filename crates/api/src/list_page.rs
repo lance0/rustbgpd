@@ -199,6 +199,7 @@ pub(crate) fn paginate_sorted_strings<T: Message>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rib_service::sign_page_token;
 
     #[test]
     fn legacy_hashed_cursor_token_is_refused_as_invalid() {
@@ -212,5 +213,21 @@ mod tests {
             .expect_err("signed h: token must be refused");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert_eq!(err.message(), "invalid page_token");
+    }
+
+    #[test]
+    fn odd_hex_and_malformed_tokens_are_refused() {
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode("zz"), None);
+
+        let too_long = sign_page_token(&"x".repeat(LIST_PAGE_TOKEN_MAX_LEN));
+        let malformed = sign_page_token("lp1|only-three|fields");
+        let odd_key = sign_page_token(&format!("lp1|peer_groups|{}|abc", hex_encode(b"")));
+        for token in [too_long, malformed, odd_key] {
+            let err = parse_list_page_params(1, &token, "peer_groups", "", decode_string_key)
+                .expect_err("malformed token must be refused");
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert_eq!(err.message(), "invalid page_token");
+        }
     }
 }

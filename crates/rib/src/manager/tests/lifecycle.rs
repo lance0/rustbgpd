@@ -3557,3 +3557,28 @@ async fn live_peer_policy_context_follows_failback_without_publishing_standby_up
         before
     );
 }
+
+/// A refresh request that finds the peer's queue full stays pending, is not
+/// counted as a drop, and is sent once there is room.
+#[test]
+fn a_deferred_refresh_request_waits_for_room_in_the_queue() {
+    let (_tx, rx) = mpsc::channel(1);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let (out_tx, mut out_rx) = mpsc::channel(1);
+    manager.handle_update(session_peer_up(peer, 11, out_tx, evpn_sendable()));
+    manager.request_inbound_refresh(peer);
+
+    // The initial End-of-RIB fills the only place.
+    manager.retry_pending_inbound_refresh_bounded();
+    assert_eq!(manager.pending_inbound_refresh.get(&peer), Some(&11));
+    let labels = [("peer", "10.0.0.2")];
+    let drops = counter_metric_value(&metrics, "bgp_outbound_route_drops_total", &labels);
+    assert!(drops.abs() < f64::EPSILON);
+
+    assert!(!out_rx.try_recv().unwrap().request_refresh_all_negotiated);
+    manager.retry_pending_inbound_refresh_bounded();
+    assert!(out_rx.try_recv().unwrap().request_refresh_all_negotiated);
+    assert!(manager.pending_inbound_refresh.is_empty());
+}

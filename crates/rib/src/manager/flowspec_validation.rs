@@ -2721,4 +2721,49 @@ mod tests {
         assert!(!rows[0].pending);
         drop(tx);
     }
+
+    /// A manager whose walk over the flow's 500 more specific routes stopped
+    /// after its first page.
+    fn paused_walk() -> (RibManager, FlowSpecRoute) {
+        let (mut manager, _tx, flow, cover) = fixture();
+        let rib = manager.ribs.get_mut(&flow.peer).unwrap();
+        for id in 1..=500 {
+            rib.insert(child(&cover, id, 65001));
+        }
+        assert!(manager.process_flowspec_validation_chunk());
+        assert!(manager.flowspec_validation.active.is_some());
+        (manager, flow)
+    }
+
+    /// A walk that a selection hold interrupts starts again after the hold.
+    #[test]
+    fn a_walk_interrupted_by_a_selection_hold_finishes_after_it() {
+        let (manager, flow) = paused_walk();
+        let family = (Afi::Ipv4, Safi::Unicast);
+        let mut manager = manager.with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: flow.peer.into(),
+                families: vec![family],
+            }],
+        });
+        crate::manager::tests::arm_selection_waiter(&mut manager, flow.peer, &[family]);
+        assert!(!manager.process_flowspec_validation_chunk());
+        assert!(!selected(&manager, &flow));
+        manager.selection_deferral = None;
+        drain(&mut manager);
+        assert!(selected(&manager, &flow));
+    }
+
+    /// A peer that leaves while a walk still has its table to read does not
+    /// stop the walk.
+    #[test]
+    fn a_walk_passes_over_a_peer_that_left() {
+        let (mut manager, flow) = paused_walk();
+        let left = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+        let walk = manager.flowspec_validation.active.as_mut().unwrap();
+        walk.peers.push(left);
+        drain(&mut manager);
+        assert!(selected(&manager, &flow));
+    }
 }

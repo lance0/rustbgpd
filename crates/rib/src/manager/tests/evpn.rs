@@ -4086,6 +4086,35 @@ async fn evpn_sessions_sync_counts_established_and_gr_stale_peers() {
     handle.await.unwrap();
 }
 
+/// A peer whose EVPN routes are kept as LLGR-stale counts as stale too.
+#[test]
+fn evpn_sessions_sync_counts_llgr_stale_peers() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer,
+        session_id: 0,
+        restart_time: 2,
+        stale_routes_time: 77,
+        gr_families: evpn_sendable(),
+        peer_notification_gr: false,
+        peer_llgr_capable: true,
+        peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
+            afi: Afi::L2Vpn,
+            safi: Safi::Evpn,
+            forwarding_preserved: true,
+            stale_time: 3600,
+        }],
+        llgr_stale_time: 3600,
+    });
+    manager.sweep_gr_stale(peer);
+    assert!(manager.llgr_peers.contains_key(&peer));
+    assert!(!manager.gr_peers.contains_key(&peer));
+    let sync = manager.evpn_sessions_sync();
+    assert_eq!((sync.established, sync.stale, sync.synced), (0, 1, false));
+}
+
 /// ADR-0140: the snapshot answers session counts and Type 4 rows in one
 /// actor turn.
 #[tokio::test]

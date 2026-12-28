@@ -856,3 +856,40 @@ import_policy_chain = ["a-empty", "b-guard"]
         rustbgpd_policy::PolicyAction::Deny
     );
 }
+
+/// One dataset file serves every unit that declares it, so two units that
+/// disagree on its kind are refused.
+#[test]
+fn units_must_agree_on_the_kind_of_a_shared_dataset() {
+    let load = |kind: &str| {
+        let dir = dataset_config_dir("64500\n");
+        fs::write(
+            dir.path().join("policies/other.rpol"),
+            format!("dataset {kind} customers\npolicy other {{ term t {{ accept }} }}\n"),
+        )
+        .unwrap();
+        let path = dir.path().join("config.toml");
+        let toml = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            toml.replace(
+                "[\"policies/core.rpol\"]",
+                "[\"policies/core.rpol\", \"policies/other.rpol\"]",
+            ),
+        )
+        .unwrap();
+        load_dir(&dir)
+    };
+    let error = load("prefix-set").expect_err("conflicting kinds must fail the load");
+    for expected in [
+        "dataset \"customers\" is declared as asn-set",
+        "prefix-set",
+        "dataset kinds are daemon-global",
+        "policies/core.rpol",
+        "policies/other.rpol",
+    ] {
+        assert!(error.contains(expected), "missing {expected:?}: {error}");
+    }
+    let shared = load("asn-set").expect("two units may declare one dataset alike");
+    assert_eq!(shared.policy.dataset_bindings.len(), 1);
+}

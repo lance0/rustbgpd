@@ -1213,3 +1213,49 @@ fn runtime_structure_validation_keeps_checks_without_reopening_credentials() {
         Err(ConfigError::InvalidGrpcConfig { .. })
     ));
 }
+
+/// Listeners that could authorize nobody, or whose credential files no TLS
+/// stack would load, are refused before the daemon starts.
+#[test]
+fn grpc_listener_refuses_unusable_credentials() {
+    let (good_cert, key) = (write_pem(STUB_CERT), write_pem(STUB_KEY));
+    let not_text = NamedTempFile::new().unwrap();
+    std::fs::write(not_text.path(), [0xff, 0xfe]).unwrap();
+    let unbalanced = write_pem(
+        "-----BEGIN CERTIFICATE-----\nA\n-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n",
+    );
+    let role = "[security.grpc.roles]\n\"rustbgpd://operator/test-only\" = \"operator\"\n";
+    let listener = "[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n";
+    let mtls = |roles: &str, cert: &std::path::Path| {
+        format!(
+            "{roles}{listener}tls_cert_file = {cert:?}\ntls_key_file = {:?}\ntls_client_ca_file = {:?}\n",
+            key.path(),
+            good_cert.path(),
+        )
+    };
+    let parse_with =
+        |tail: &str| parse_strict(&format!("{}\n{tail}", valid_toml_no_grpc_security()));
+    parse_with(&mtls(role, good_cert.path())).expect("the base of every row is valid");
+    for (tail, expected) in [
+        (mtls("", good_cert.path()), "[security.grpc.roles] is empty"),
+        (
+            format!("{listener}principal = \"  \"\n"),
+            "grpc_tcp.principal must not be empty",
+        ),
+        (
+            mtls(role, std::path::Path::new("")),
+            "grpc_tcp.tls_cert_file must not be empty",
+        ),
+        (
+            mtls(role, not_text.path()),
+            "is not valid UTF-8 (PEM is ASCII)",
+        ),
+        (
+            mtls(role, unbalanced.path()),
+            "unbalanced PEM markers (2 BEGIN, 1 END)",
+        ),
+    ] {
+        let error = parse_with(&tail).expect_err(expected).to_string();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}

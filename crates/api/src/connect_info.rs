@@ -263,4 +263,24 @@ mod tests {
         assert_eq!(second, PrincipalExtractionError::MissingPrincipal);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn plain_stream_writes_and_flushes_to_the_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut bytes = [0u8; 5];
+            client.read_exact(&mut bytes).await.unwrap();
+            bytes
+        });
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = RustbgpdTcpStream::new(server);
+        server.write_all(b"hello").await.unwrap();
+        server.flush().await.unwrap();
+        assert_eq!(client.await.unwrap(), *b"hello");
+    }
 }

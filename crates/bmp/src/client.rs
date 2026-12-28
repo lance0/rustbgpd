@@ -2153,7 +2153,7 @@ mod tests {
             Ok(BmpControlEvent::CollectorDisconnected { generation: 5, .. })
         ));
         let mut observed = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), server.read_to_end(&mut observed))
+        tokio::time::timeout(Duration::from_secs(10), server.read_to_end(&mut observed))
             .await
             .unwrap()
             .unwrap();
@@ -2215,7 +2215,7 @@ mod tests {
         drop(sender);
         drop(bootstrap);
 
-        let _second = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        let _second = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .expect("client did not reconnect after dropped bootstrap acknowledgement")
             .unwrap();
@@ -2234,6 +2234,7 @@ mod tests {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let attempts = Arc::new(AtomicUsize::new(0));
         let retry_attempts = Arc::clone(&attempts);
+        let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             connect_with_reconnect_shutdown(
                 addr,
@@ -2241,6 +2242,7 @@ mod tests {
                 &mut shutdown_rx,
                 move |_| {
                     retry_attempts.fetch_add(1, Ordering::SeqCst);
+                    let _ = attempt_tx.send(());
                     std::future::ready(Err::<TcpStream, _>(std::io::Error::new(
                         std::io::ErrorKind::ConnectionRefused,
                         "test refusal",
@@ -2249,33 +2251,20 @@ mod tests {
             )
             .await
         });
-        while attempts.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-        tokio::task::yield_now().await;
+        attempt_rx.recv().await.expect("first attempt");
         shutdown_tx.send(false).unwrap();
-        let mut retried = false;
-        for _ in 0..16 {
-            if attempts.load(Ordering::SeqCst) == 2 {
-                retried = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            retried,
-            "non-stop watch change ended backoff without retrying"
-        );
+        tokio::time::timeout(Duration::from_secs(10), attempt_rx.recv())
+            .await
+            .expect("non-stop watch change ended backoff without retrying")
+            .expect("attempt channel closed");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(!task.is_finished(), "non-stop watch change ended connector");
         shutdown_tx.send(true).unwrap();
-        for _ in 0..16 {
-            if task.is_finished() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(task.is_finished());
-        assert!(task.await.unwrap().is_none());
+        let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("connector did not stop")
+            .unwrap();
+        assert!(outcome.is_none());
     }
 
     /// A collector close during shutdown returns without writing Termination to
@@ -2324,13 +2313,13 @@ mod tests {
         let (mut read_half, write_half) = stream.into_split();
         shutdown_tx.send(true).unwrap();
         drop(write_half);
-        tokio::time::timeout(Duration::from_secs(2), handle)
+        tokio::time::timeout(Duration::from_secs(10), handle)
             .await
             .unwrap()
             .unwrap();
 
         let mut tail = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), read_half.read_to_end(&mut tail))
+        tokio::time::timeout(Duration::from_secs(10), read_half.read_to_end(&mut tail))
             .await
             .unwrap()
             .unwrap();

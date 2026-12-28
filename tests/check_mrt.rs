@@ -773,6 +773,24 @@ fn refusal_total_covers_multiple_senders_at_one_address() {
     assert!(notes(member).contains(note), "{member:#}");
 }
 
+/// The recorded paths collapse to one per prefix without Add-Path, so counts
+/// over them are not what the member's session would show.
+#[test]
+fn an_add_path_recording_is_partial_for_a_neighbor_without_add_path() {
+    let without = MEMBERS.replace("[neighbors.add_path]\nreceive = true\n", "");
+    for (members, status) in [(MEMBERS, "evaluated"), (without.as_str(), "partial")] {
+        let lab = lab(members);
+        let report = lab.json(&lab.write(&[announce_paths(&[1, 2])]));
+        let neighbor = &report["neighbors"][2];
+        assert_eq!(neighbor["status"], status, "{neighbor:#}");
+        assert_eq!(
+            notes(neighbor).contains("recorded with Add-Path"),
+            status == "partial",
+            "{neighbor:#}"
+        );
+    }
+}
+
 #[test]
 fn what_the_check_cannot_decide_is_noted_per_neighbor() {
     let lab = lab(r#"

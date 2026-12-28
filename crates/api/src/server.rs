@@ -3759,6 +3759,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn uds_bind_failure_reports_the_occupied_path_and_keeps_it() {
+        let temp = uds_test_directory();
+        let path = temp.path().join("grpc.sock");
+        std::fs::write(&path, b"occupied").unwrap();
+        let address = nix::sys::socket::UnixAddr::new(&path).unwrap();
+        let error = bind_uds_socket(&address, 0o600).unwrap_err();
+        assert!(
+            error.starts_with(
+                "failed to bind socket (descriptor-relative binding requires /proc/self/fd): "
+            ),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"occupied");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn uds_socket_mode_is_bounded_before_chmod() {
         use nix::sys::socket::UnixAddr;
         use nix::sys::stat::{Mode, umask};
@@ -5533,5 +5550,283 @@ mod tests {
         // stage once the persister answers.
         assert!(commit.await.is_err(), "commit channel must be dropped");
         assert!(staged.send(Ok(())).is_err());
+    }
+
+    #[test]
+    fn config_and_gnmi_errors_map_to_stable_grpc_statuses() {
+        let cases = [
+            (
+                ConfigTransactionApplyError::NotFound("missing".into()),
+                tonic::Code::NotFound,
+                "missing",
+            ),
+            (
+                ConfigTransactionApplyError::Unavailable("down".into()),
+                tonic::Code::Unavailable,
+                "down",
+            ),
+            (
+                ConfigTransactionApplyError::Internal("boom".into()),
+                tonic::Code::Internal,
+                "boom",
+            ),
+        ];
+        for (error, code, message) in cases {
+            assert_eq!(error.to_string(), message);
+            let status = error.plain_status();
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), message);
+        }
+        for (error, code, message) in [
+            (
+                GnmiSetError::InvalidArgument("bad".into()),
+                tonic::Code::InvalidArgument,
+                "bad",
+            ),
+            (
+                GnmiSetError::NotFound("missing".into()),
+                tonic::Code::NotFound,
+                "missing",
+            ),
+            (
+                GnmiSetError::Unimplemented("unsupported".into()),
+                tonic::Code::Unimplemented,
+                "unsupported",
+            ),
+            (
+                GnmiSetError::FailedPrecondition("pending".into()),
+                tonic::Code::FailedPrecondition,
+                "pending",
+            ),
+            (
+                GnmiSetError::Unavailable("down".into()),
+                tonic::Code::Unavailable,
+                "down",
+            ),
+            (
+                GnmiSetError::Internal("boom".into()),
+                tonic::Code::Internal,
+                "boom",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+            let status = error.into_status();
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), message);
+        }
+        let compensated =
+            GnmiSetError::FullyCompensated(Box::new(GnmiSetError::Internal("boom".into())));
+        assert_eq!(compensated.to_string(), "boom");
+        let status = compensated.into_status();
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(
+            status
+                .metadata()
+                .get(RUNTIME_CONFIG_OUTCOME_METADATA)
+                .unwrap(),
+            "fully-compensated"
+        );
+        let closed = GnmiSetError::from(RuntimeConfigCoordinatorClosed);
+        assert_eq!(closed.to_string(), "runtime config coordinator is closed");
+        let status = closed.into_status();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "runtime config coordinator is closed");
+    }
+
+    async fn commit_outcome(
+        outcome: crate::peer_types::ConfigPersistCommitOutcome,
+    ) -> Result<(), RuntimeConfigCommitError> {
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        let staged = StagedConfigWrite { commit_tx };
+        let responder = tokio::spawn(async move {
+            let ack = commit_rx.await.unwrap();
+            ack.send(outcome).unwrap();
+        });
+        let result = staged.commit_typed().await;
+        responder.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one matrix asserts every staged commit outcome and runtime error mapping"
+    )]
+    async fn staged_commit_outcomes_and_runtime_errors_are_typed() {
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        drop(commit_rx);
+        let staged = StagedConfigWrite { commit_tx };
+        assert!(matches!(
+            staged.commit_typed().await,
+            Err(RuntimeConfigCommitError::HandoffLost)
+        ));
+
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        let staged = StagedConfigWrite { commit_tx };
+        let responder = tokio::spawn(async move {
+            let ack = commit_rx.await.unwrap();
+            drop(ack);
+        });
+        assert!(matches!(
+            staged.commit_typed().await,
+            Err(RuntimeConfigCommitError::AcknowledgementLost)
+        ));
+        responder.await.unwrap();
+
+        assert!(
+            commit_outcome(crate::peer_types::ConfigPersistCommitOutcome::PublishedDurable)
+                .await
+                .is_ok()
+        );
+        let outcome = commit_outcome(crate::peer_types::ConfigPersistCommitOutcome::NotPublished(
+            "disk full".into(),
+        ))
+        .await;
+        let Err(not_published) = outcome else {
+            panic!("NotPublished must fail");
+        };
+        assert!(
+            matches!(&not_published, RuntimeConfigCommitError::NotPublished(message) if message.as_str() == "disk full")
+        );
+        let outcome = commit_outcome(
+            crate::peer_types::ConfigPersistCommitOutcome::PublicationAmbiguous(
+                "fsync lost".into(),
+            ),
+        )
+        .await;
+        let Err(ambiguous) = outcome else {
+            panic!("PublicationAmbiguous must fail");
+        };
+        assert!(
+            matches!(&ambiguous, RuntimeConfigCommitError::PublicationAmbiguous(message) if message.as_str() == "fsync lost")
+        );
+
+        let stage_cases = [
+            (
+                RuntimeConfigStageError::AcknowledgementLost,
+                tonic::Code::Internal,
+                "config bridge dropped persistence acknowledgement",
+            ),
+            (
+                RuntimeConfigStageError::TimedOut,
+                tonic::Code::Unavailable,
+                STAGE_TIMED_OUT,
+            ),
+            (
+                RuntimeConfigStageError::Write("disk full".into()),
+                tonic::Code::FailedPrecondition,
+                "config persistence failed: disk full",
+            ),
+        ];
+        for (error, code, message) in stage_cases {
+            let status = error.into_status();
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), message);
+        }
+        let rejected = RuntimeConfigStageError::Rejected(CatalogMutationError::not_found("memory"))
+            .into_status();
+        assert_eq!(rejected.code(), tonic::Code::NotFound);
+
+        let commit_cases = [
+            (
+                RuntimeConfigCommitError::HandoffLost,
+                "config bridge rejected the staged config commit before delivery",
+                RuntimeConfigFenceReason::KnownDivergence,
+            ),
+            (
+                RuntimeConfigCommitError::AcknowledgementLost,
+                COMMIT_LOST,
+                RuntimeConfigFenceReason::AcknowledgementLost,
+            ),
+            (
+                RuntimeConfigCommitError::NotPublished("disk full".into()),
+                "config persistence commit failed after the runtime change was applied (runtime and persisted config have drifted — SIGHUP or restart to reconcile): disk full",
+                RuntimeConfigFenceReason::KnownDivergence,
+            ),
+            (
+                RuntimeConfigCommitError::PublicationAmbiguous("fsync lost".into()),
+                "config candidate is visible but its crash durability is unproved: fsync lost",
+                RuntimeConfigFenceReason::PublicationAmbiguous,
+            ),
+        ];
+        for (error, message, fence) in commit_cases {
+            assert_eq!(error.fence_reason(), fence);
+            let status = error.into_status();
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert_eq!(status.message(), message);
+        }
+    }
+
+    #[test]
+    fn unauth_tcp_and_non_owner_bearer_uds_audit_contexts_are_closed() {
+        let tcp = tcp_audit_context(
+            "127.0.0.1:50051".parse().unwrap(),
+            AuthTier::Read,
+            tier_authz("ignored"),
+            false,
+            false,
+            None,
+        );
+        assert_eq!(tcp.authn(), GrpcAuthnKind::None);
+        assert_eq!(tcp.principal(), "unauthenticated");
+        assert_eq!(tcp.max_tier(), AuthTier::Read);
+
+        let uds = uds_audit_context(
+            Path::new("/run/rustbgpd/grpc.sock"),
+            0o660,
+            AuthTier::Read,
+            Arc::new(BTreeMap::new()),
+            true,
+            None,
+        );
+        assert_eq!(uds.authn(), GrpcAuthnKind::BearerToken);
+        assert_eq!(uds.principal(), "bearer-token");
+        assert_eq!(uds.max_tier(), AuthTier::Read);
+    }
+
+    #[test]
+    fn stream_plan_state_requires_runtime_state_directory() {
+        let error = prepare_stream_plan_state(None).err().unwrap();
+        assert_eq!(error, "the daemon has no usable runtime-state directory");
+        let error = StreamPlanSlot::default()
+            .get_or_prepare(None)
+            .err()
+            .unwrap();
+        assert_eq!(error, "the daemon has no usable runtime-state directory");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uds_rejects_socket_mode_above_0777_before_touching_path() {
+        let temp = uds_test_directory();
+        let path = temp.path().join("grpc.sock");
+        let error = bind_uds_listener(&path, 0o1000).err().unwrap();
+        assert!(error.contains("socket mode exceeds 0o777"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uds_reports_uncreatable_parent_and_unreadable_socket_directory() {
+        if nix::unistd::geteuid().as_raw() == 0 {
+            return;
+        }
+        let temp = uds_test_directory();
+        let read_only = temp.path().join("read-only");
+        std::fs::create_dir(&read_only).unwrap();
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let error = prepare_uds_parent(&read_only.join("child/grpc.sock")).unwrap_err();
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(error.contains("failed to create parent"), "{error}");
+
+        let no_read = temp.path().join("no-read");
+        std::fs::create_dir(&no_read).unwrap();
+        std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let error = prepare_uds_parent(&no_read.join("grpc.sock")).unwrap_err();
+        std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            error.contains("failed to open socket parent for locking"),
+            "{error}"
+        );
     }
 }

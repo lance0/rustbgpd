@@ -1154,3 +1154,155 @@ fn one_page_of_sparse_admissions_keeps_a_vpn_replay_paced() {
     );
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 }
+
+/// A group member whose first table is complete.
+fn settled_member() -> (RibManager, PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+    let (mut manager, _tx, _) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 64, false, false);
+    drop(first_page(&mut manager, &mut rx));
+    for _ in 0..256 {
+        if !manager.is_initial_member_replay(peer) {
+            assert!(manager.grouped_member_of(peer).is_some());
+            return (manager, peer, rx);
+        }
+        manager.advance_pending_initial_registration();
+        while rx.try_recv().is_ok() {}
+    }
+    panic!("the replay does not settle");
+}
+
+/// A paced replay does not start for a member whose state it cannot follow,
+/// and names the reason.
+#[tokio::test(start_paused = true)]
+async fn a_member_replay_that_may_not_start_names_its_cause() {
+    use crate::manager::initial_member_replay::PacedFallbackCause as Cause;
+    type Change<'a> = &'a dyn Fn(&mut RibManager, PeerId);
+
+    let orf_pending = |manager: &mut RibManager, peer| {
+        let families = std::collections::HashSet::from([FAMILY]);
+        manager.peer_orf_pending.insert(peer, families);
+    };
+    let otc_blocked = |manager: &mut RibManager, peer| {
+        let paths = std::collections::HashSet::from([1_u32]);
+        let rows = std::collections::BTreeMap::from([(prefixes(0)[0], paths)]);
+        manager.peer_otc_blocked.insert(peer, rows);
+    };
+    let retained_proof = |manager: &mut RibManager, peer: PeerId| {
+        let session = manager.live_sessions.get_mut(&peer).unwrap();
+        session.last_mut().unwrap().selection_initial_pending = true;
+        assert!(manager.retain_initial_group_admitted(peer));
+    };
+    let dirty = |manager: &mut RibManager, peer| {
+        manager.dirty_peers.insert(peer);
+    };
+    let initial: [(&str, Change<'_>); 3] = [
+        ("already_dirty", &dirty),
+        ("retained_proof", &retained_proof),
+        ("orf_pending", &orf_pending),
+    ];
+    for (cause, change) in initial {
+        let (mut manager, peer, _rx) = settled_member();
+        change(&mut manager, peer);
+        assert!(!manager.start_initial_member_replay(peer), "{cause}");
+        crate::manager::tests::assert_paced_fallbacks(
+            &manager.metrics,
+            &[("initial_replay", cause, 1.0)],
+        );
+    }
+
+    let resync: [(Cause, Change<'_>); 2] = [
+        (Cause::IneligibleShape, &otc_blocked),
+        (Cause::OrfPending, &orf_pending),
+    ];
+    for (cause, change) in resync {
+        let (mut manager, peer, _rx) = settled_member();
+        change(&mut manager, peer);
+        assert_eq!(manager.reconcile_grouped_resync(peer), Err(Some(cause)));
+    }
+}
+
+/// A stopped resync behind a full writer waits for room and does not keep
+/// the actor busy.
+#[test]
+fn a_stopped_resync_behind_a_full_writer_is_parked() {
+    use crate::manager::initial_member_replay::PacedFallbackCause;
+
+    let (mut manager, peer, _rx) = settled_member();
+    assert!(manager.mark_outbound_dirty(peer));
+    manager.resync_dirty_peers(false);
+    assert!(manager.is_initial_member_replay(peer));
+    manager.begin_outbound_close();
+    assert!(manager.resync_stopped(peer));
+    assert!(manager.recover_initial_member_replay(peer, PacedFallbackCause::AlreadyDirty));
+    assert!(manager.initial_member_replays.runnable());
+    let writer = manager.outbound_peers[&peer].clone();
+    let _held = writer
+        .try_reserve_many(writer.max_capacity())
+        .expect("empty channel");
+    assert!(manager.service_initial_member_replay());
+    assert!(manager.initial_member_replays.parked());
+}
+
+/// A replay that loses its proof or its encoder ends in a counted resync.
+#[test]
+fn a_member_replay_that_loses_its_state_falls_back_to_a_resync() {
+    for cause in ["missing_proof", "commit_refused"] {
+        let (mut manager, _tx, _) = replay_fixture();
+        let peer = receiver(1);
+        let mut rx = member(&mut manager, peer, 8, false, false);
+        drop(first_page(&mut manager, &mut rx));
+        while rx.try_recv().is_ok() {}
+        assert!(manager.is_initial_member_replay(peer));
+        if cause == "missing_proof" {
+            manager.release_group_admitted_keys(peer);
+        } else {
+            manager.peer_export_encoders.remove(&peer);
+        }
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+        assert!(!manager.is_initial_member_replay(peer), "{cause}");
+        assert!(manager.dirty_peers.contains(&peer), "{cause}");
+        crate::manager::tests::assert_paced_fallbacks(
+            &manager.metrics,
+            &[("initial_replay", cause, 1.0)],
+        );
+    }
+}
+
+/// A replay whose writer closed ends without a resync that nobody can take.
+#[test]
+fn a_member_replay_with_a_closed_writer_leaves_no_resync() {
+    use crate::manager::initial_member_replay::PacedFallbackCause;
+
+    let (mut manager, _tx, _) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 8, false, false);
+    drop(first_page(&mut manager, &mut rx));
+    assert!(manager.is_initial_member_replay(peer));
+    drop(rx);
+    assert!(!manager.recover_initial_member_replay(peer, PacedFallbackCause::MissingProof));
+    assert!(!manager.is_initial_member_replay(peer));
+    assert!(!manager.dirty_peers.contains(&peer));
+    assert!(!manager.dirty_since.contains_key(&peer));
+}
+
+/// A withdrawal that a paced resync cannot send is owed as a new resync.
+#[test]
+fn a_refused_resync_withdrawal_marks_the_member_dirty() {
+    let (mut manager, peer, mut rx) = settled_member();
+    assert!(manager.mark_outbound_dirty(peer));
+    manager.resync_dirty_peers(false);
+    assert!(manager.is_initial_member_replay(peer));
+    let gid = manager.grouped_member_of(peer).unwrap();
+    let table = &mut manager.group_ribs.get_mut(&gid).unwrap().table;
+    assert!(table.withdraw(&prefixes(5)[0], 0));
+    manager.peer_export_encoders.remove(&peer);
+    manager.flush_reconcile_withdrawals(peer);
+    assert!(rx.try_recv().is_err());
+    assert!(manager.dirty_peers.contains(&peer));
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("grouped_resync", "commit_refused", 1.0)],
+    );
+}

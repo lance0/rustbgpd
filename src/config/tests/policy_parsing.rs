@@ -1204,3 +1204,50 @@ prefix = "alpha-bad/8"
         }
     }
 }
+
+#[test]
+fn unusable_policy_conditions_and_actions_are_refused() {
+    let base = valid_toml();
+    let statement = |fields: &str| {
+        format!(
+            "{base}\n[policy.definitions.bad]\n[[policy.definitions.bad.statements]]\n{fields}\n"
+        )
+    };
+    let set = |fields: &str| format!("{base}\n[policy.neighbor_sets.bad]\n{fields}\n");
+    for (toml, expected) in [
+        (
+            statement("action = \"permit\"\nprefix = \"10.0.0.0/abc\""),
+            "invalid prefix length",
+        ),
+        (
+            statement("action = \"permit\"\nprefix = \"2001:db8::/129\""),
+            "exceeds 128",
+        ),
+        (
+            statement("action = \"permit\"\nmatch_aspa_validation = \"sometimes\""),
+            "invalid match_aspa_validation",
+        ),
+        (
+            statement("action = \"permit\"\nmatch_route_type = \"other\""),
+            "invalid match_route_type \"other\"",
+        ),
+        (
+            statement("action = \"permit\"\nmatch_neighbor_set = \"missing\""),
+            "undefined neighbor set \"missing\"",
+        ),
+        (
+            statement("action = \"deny\"\nprefix = \"10.0.0.0/8\"\nset_local_pref = 100"),
+            "set_* fields cannot be used with action = \"deny\"",
+        ),
+        (
+            format!("{base}\n[policy.definitions.bad]\ndefault_action = \"maybe\"\n"),
+            "unknown default_action \"maybe\"",
+        ),
+        (set(""), "must not be empty"),
+        (set("addresses = [\"not-an-address\"]"), "invalid address"),
+        (set("peer_groups = [\"missing\"]"), "missing"),
+    ] {
+        let error = parse(&toml).expect_err(expected).to_string();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}

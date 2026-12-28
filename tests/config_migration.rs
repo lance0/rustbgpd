@@ -223,6 +223,11 @@ fn explicit_offline_path_and_cli_conflicts_fail_closed() {
                 .starts_with("error: config migration refused:")
         );
     }
+    // Migrating one of two named files would leave the other one unmentioned.
+    let two = run(&[&path, &path], &["pin-legacy", "--offline"]);
+    assert_eq!(two.status.code(), Some(2), "{:?}", text(&two));
+    assert!(text(&two).1.contains("multiple config paths"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), CONFIG);
     let relative = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
         .current_dir(path.parent().unwrap())
         .args(["--migrate-config", "pin-legacy", "--offline", "config.toml"])

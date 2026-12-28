@@ -11,7 +11,7 @@
 //! attributes the manager task, which is unchanged by that substitution.
 //!
 //! Modes:
-//!   rrharness flood <n_clients> <n_prefixes> <secs> <out_prefix>
+//!   rrharness flood <n_clients> <n_prefixes> <blocks> <out_prefix>
 //!   rrharness churn <n_clients> <n_cand> <n_prefixes> <secs> <out_prefix>
 //!   rrharness late-join <n_clients> <n_prefixes>
 //!   rrharness source-departure <mode> <n_clients> <n_prefixes>
@@ -769,11 +769,12 @@ fn main() {
             "flood" => {
                 let n_clients: u32 = args[2].parse().unwrap();
                 let n_prefixes: u64 = args[3].parse().unwrap();
-                let secs: u64 = args[4].parse().unwrap();
+                let blocks: u64 = args[4].parse().unwrap();
+                assert!(blocks > 0, "flood needs at least one block");
                 let out = &args[5];
                 let profiling = profiling_requested(&args[6..]);
                 let h = setup(n_clients, INGRESS_FLOOD).await;
-                println!("# flood clients={n_clients} prefixes={n_prefixes} secs={secs}");
+                println!("# flood clients={n_clients} prefixes={n_prefixes} blocks={blocks}");
                 println!("rss_established_mib {}", rss_mib());
 
                 let t0 = Instant::now();
@@ -786,15 +787,15 @@ fn main() {
                 println!("cold_drained_s {:.3}", drained_t.as_secs_f64());
                 println!("rss_converged_mib {}", rss_mib());
 
-                // Sustained fresh-block window.
+                // Sustained fresh-block window. The number of blocks is fixed, so
+                // every run ends with the same table: a timed window gave the
+                // faster build more routes, and its tables could double.
                 let cpu0 = thread_cpu_secs(h.mgr_tid, h.ticks_per_second)
                     .expect("failed to read initial ribmgr CPU time");
                 let guard = start_sampling(profiling);
                 let w0 = Instant::now();
-                let mut blocks: u64 = 0;
-                while w0.elapsed() < Duration::from_secs(secs) {
-                    blocks += 1;
-                    let base = blocks * n_prefixes;
+                for block in 1..=blocks {
+                    let base = block * n_prefixes;
                     let before = h.drained.load(Ordering::Relaxed);
                     h.inject_flood_block(base, n_prefixes).await;
                     h.wait_drained(before + n_prefixes * u64::from(n_clients))

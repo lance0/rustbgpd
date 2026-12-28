@@ -2013,4 +2013,106 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::NotFound);
         assert_eq!(status.message(), "peer 192.0.2.1 not found");
     }
+
+    const TEST_CA_CERT: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBbjCCAROgAwIBAgIUSutdUqOTinrpRyZLYDvOU5ZC6fcwCgYIKoZIzj0EAwIw\
+EjEQMA4GA1UEAwwHdGVzdC1jYTAgFw0yMDAxMDEwMDAwMDBaGA8yMTI2MDEwMTAw\
+MDAwMFowEjEQMA4GA1UEAwwHdGVzdC1jYTBZMBMGByqGSM49AgEGCCqGSM49AwEH\
+A0IABLpEELCVonIlxuLl31TJI6pjoT1E7egvxhSgcMwFxws8y1THNscFoh7ba2Q1\
+MQjrbJP9iLhz0LDTl02+9bd5qT6jRTBDMBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYD\
+VR0PAQH/BAQDAgKEMB0GA1UdDgQWBBSnQ/YPCloNXYgESrS669r4xyoP4DAKBggq\
+hkjOPQQDAgNJADBGAiEAqSNlkG5WZXvVvlUwgzmbKbMFzgj+TMvsQbTE9VGC99EC\
+IQDrU3jS37gW8ktkola5jhwRfFAklY1PMWsj4mJlTTRTXA==\n\
+-----END CERTIFICATE-----\n";
+
+    fn write_tls_file(dir: &tempfile::TempDir, name: &str, contents: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_reports_invalid_addresses() {
+        let error = connect("http://[::1", None)
+            .await
+            .err()
+            .expect("malformed TCP URI must fail");
+        assert!(matches!(&error, CliError::Argument(_)), "{error}");
+        assert!(error.to_string().starts_with("invalid address:"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let tls = TlsOptions {
+            tls_ca: Some(write_tls_file(&dir, "ca.pem", TEST_CA_CERT)),
+            tls_cert: Some(PathBuf::from("unused-cert")),
+            tls_key: Some(PathBuf::from("unused-key")),
+            tls_server_name: None,
+        };
+        let error = connect_with_tls("https:///path", None, &tls)
+            .await
+            .err()
+            .expect("HTTPS URI without authority must fail");
+        assert!(matches!(&error, CliError::Argument(_)), "{error}");
+        assert!(error.to_string().starts_with("invalid address:"), "{error}");
+    }
+
+    #[test]
+    fn connect_failure_class_maps_io_and_deepest_sources() {
+        #[derive(Debug)]
+        struct NonIo(&'static str);
+        impl std::fmt::Display for NonIo {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for NonIo {}
+
+        assert_eq!(
+            connect_failure_class(&std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied"
+            )),
+            crate::error::PERMISSION_DENIED
+        );
+        assert_eq!(
+            connect_failure_class(&std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out"
+            )),
+            "connection timed out"
+        );
+        assert_eq!(
+            connect_failure_class(&std::io::Error::other("disk full")),
+            "disk full"
+        );
+        assert_eq!(
+            connect_failure_class(&NonIo("protocol mismatch")),
+            "protocol mismatch"
+        );
+    }
+
+    #[test]
+    fn tls_failure_class_covers_key_mismatch_certificate_and_fallback() {
+        use tokio_rustls::rustls::{AlertDescription, CertificateError, Error, InconsistentKeys};
+        for (error, detail, hint_part) in [
+            (
+                Error::InconsistentKeys(InconsistentKeys::KeyMismatch),
+                "client certificate and private key do not match",
+                "matching --tls-cert",
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::Expired),
+                "server certificate validation failed",
+                "validity, usage, chain",
+            ),
+            (
+                Error::AlertReceived(AlertDescription::CloseNotify),
+                "TLS handshake or protocol failure",
+                "TLS configuration",
+            ),
+        ] {
+            let (got_detail, got_hint) = tls_failure_class(&error).expect("classified TLS error");
+            assert_eq!(got_detail, detail);
+            assert!(got_hint.contains(hint_part), "{got_hint}");
+        }
+    }
 }

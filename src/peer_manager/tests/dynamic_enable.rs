@@ -619,3 +619,44 @@ async fn a_walk_that_holds_the_close_never_lets_a_member_dial() {
         assert_eq!(lab.mgr.dynamic_peer_count, 1, "one slot, held once");
     }
 }
+
+/// Releasing a disabled dynamic peer also retires its pending inbound candidate
+/// and unregisters both sessions.
+#[tokio::test]
+async fn disabled_dynamic_release_stops_pending_candidate() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let counters = Arc::new(FakePeerCounters::default());
+    let primary = fake_peer_handle(PEER, SessionState::Idle, None, counters.clone());
+    let mut mgr = disabled_member(primary);
+    mgr.dynamic_ranges.clear();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&aborted);
+    let (pending_tx, pending_rx) = mpsc::channel(1);
+    let pending_task = tokio::spawn(async move {
+        let _flag = DropFlag(flag);
+        let _held = pending_rx;
+        std::future::pending::<Result<(), rustbgpd_transport::TransportError>>().await
+    });
+    attach_test_pending_inbound(
+        &mut mgr,
+        PEER,
+        PeerHandle::from_parts(pending_tx, pending_task),
+        2,
+    );
+
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
+    assert!(mgr.peers.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    assert!(
+        aborted.load(Ordering::SeqCst),
+        "the pending candidate aborted"
+    );
+    assert!(mgr.session_index.is_empty());
+    assert_eq!(counters.stop.load(Ordering::SeqCst), 1);
+}

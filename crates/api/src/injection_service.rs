@@ -10297,3 +10297,6 @@ mod vpn_flowspec_tests;
 
 #[cfg(test)]
 mod input_validation_tests;
+
+#[cfg(test)]
+mod injection_boundaries;

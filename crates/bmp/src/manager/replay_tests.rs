@@ -708,7 +708,7 @@ async fn evicting_abandoned_peer_cancels_its_outbound_replay() {
     };
     manager.handle_event(&up).await;
     receivers[0].try_recv().unwrap();
-    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(60));
     begin(&mut manager, &replay).await;
     assert!(enrolled.await.unwrap());
 

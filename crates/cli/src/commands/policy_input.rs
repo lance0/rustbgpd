@@ -275,6 +275,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn load_json_names_the_path_on_read_and_parse_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.json");
+        let error = load_json::<JsonPolicyDefinition>(missing.to_str().unwrap()).unwrap_err();
+        assert!(
+            error.to_string().contains("failed to read")
+                && error.to_string().contains("absent.json"),
+            "{error}"
+        );
+
+        let invalid = dir.path().join("invalid.json");
+        std::fs::write(&invalid, "{not json").unwrap();
+        let error = load_json::<JsonPolicyDefinition>(invalid.to_str().unwrap()).unwrap_err();
+        assert!(
+            error.to_string().contains("failed to parse")
+                && error.to_string().contains("invalid.json"),
+            "{error}"
+        );
+
+        let valid = dir.path().join("valid.json");
+        std::fs::write(&valid, r#"{"default_action":"permit"}"#).unwrap();
+        let parsed: JsonPolicyDefinition = load_json(valid.to_str().unwrap()).unwrap();
+        assert_eq!(parsed.default_action, "permit");
+    }
+
+    #[test]
     fn round_trip_minimal_policy_definition() {
         let json = r#"{"default_action":"permit"}"#;
         let parsed: JsonPolicyDefinition = serde_json::from_str(json).unwrap();

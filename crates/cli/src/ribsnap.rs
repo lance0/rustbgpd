@@ -1240,4 +1240,99 @@ mod tests {
             .collect();
         assert_eq!(prefixes, vec!["10.0.128.0/17", "2001:db8:8000::/33"]);
     }
+
+    struct HeaderThenError {
+        header: [u8; 12],
+        sent: bool,
+    }
+
+    impl std::io::Read for HeaderThenError {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.sent {
+                return Err(std::io::Error::other("boom"));
+            }
+            self.sent = true;
+            let n = buf.len().min(self.header.len());
+            buf[..n].copy_from_slice(&self.header[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn for_each_route_refuses_truncation_read_errors_and_skips_other_mrt_types() {
+        let Err(err) = parse_mrt(&[0x00, 0x01, 0x02, 0x03]) else {
+            panic!("expected truncated header error");
+        };
+        assert_eq!(err, "truncated record: need 12 bytes, have 4");
+
+        let mut other = vec![0, 0, 0, 0, 0, 17, 0, 1, 0, 0, 0, 4];
+        other.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(matches!(
+            parse_mrt(&other),
+            Err(error) if error.contains("no TABLE_DUMP_V2")
+        ));
+        let mut mixed = other;
+        mixed.extend_from_slice(&sample_dump());
+        assert_eq!(parse_mrt(&mixed).unwrap().len(), 3);
+
+        let mut reader = HeaderThenError {
+            header: [0, 0, 0, 0, 0, 13, 0, 2, 0, 0, 0, 4],
+            sent: false,
+        };
+        let mut seen = 0_usize;
+        let err = for_each_route(&mut reader, &mut |_, _, _| {
+            seen += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("cannot read record: boom"), "{err}");
+        assert_eq!(seen, 0);
+    }
+
+    #[test]
+    fn parse_attributes_rejects_malformed_values_and_ignores_unknown_types() {
+        let assert_error = |bytes: &[u8], expected: &str| {
+            let Err(err) = parse_attributes(bytes) else {
+                panic!("expected malformed attribute");
+            };
+            assert_eq!(err, expected);
+        };
+        assert_error(&[0x40, 1], "truncated path attribute header");
+        assert_error(&[0x50, 1, 0], "truncated extended-length path attribute");
+        assert_error(&[0x40, 1, 2, 0], "path attribute type 1 value truncated");
+        assert_error(&attr(attr_type::ORIGIN, &[0, 1]), "ORIGIN length 2 != 1");
+        assert_error(&attr(attr_type::ORIGIN, &[3]), "invalid ORIGIN 3");
+        assert_error(
+            &attr(attr_type::NEXT_HOP, &[1, 2, 3]),
+            "NEXT_HOP length 3 != 4",
+        );
+        assert_error(
+            &attr(attr_type::MULTI_EXIT_DISC, &[0, 0, 0]),
+            "MULTI_EXIT_DISC length 3 != 4",
+        );
+        assert_error(
+            &attr(attr_type::LOCAL_PREF, &[0, 0, 0]),
+            "LOCAL_PREF length 3 != 4",
+        );
+        assert_error(
+            &attr(attr_type::COMMUNITIES, &[0, 0, 0]),
+            "COMMUNITIES length 3 not a multiple of 4",
+        );
+        assert_error(
+            &attr(attr_type::EXTENDED_COMMUNITIES, &[0, 0, 0, 0]),
+            "EXTENDED_COMMUNITIES length 4 not a multiple of 8",
+        );
+        assert_error(
+            &attr(attr_type::LARGE_COMMUNITIES, &[0, 0, 0, 0]),
+            "LARGE_COMMUNITIES length 4 not a multiple of 12",
+        );
+
+        let extended = parse_attributes(&[0x50, attr_type::ORIGIN, 0, 1, 0]).unwrap();
+        assert_eq!(extended.origin, Some(0));
+        let route = parse_attributes(&attr(200, &[1, 2, 3])).unwrap();
+        assert!(route.origin.is_none());
+        assert_eq!(route.as_path, [] as [u32; 0]);
+        assert!(route.next_hop.is_none());
+        assert_eq!(route.unknown_attrs, [] as [UnknownWireAttr; 0]);
+    }
 }

@@ -4,6 +4,7 @@
 //! feeds it. Nothing outside these tests configures a limit, so the seam
 //! tests also pin the unlimited path that every peer takes today.
 
+mod admission_edges;
 mod clean_release;
 mod client_view;
 mod model_cases;

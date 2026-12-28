@@ -2554,3 +2554,91 @@ fn refresh_of_a_current_client_reads_the_table_once() {
         assert_eq!(work.get("refresh_owed_sweep"), None);
     }
 }
+
+/// A refresh with a prefix filter that arrives before the session's first
+/// table is answered after it, between its own markers.
+#[test]
+fn a_filter_refresh_before_the_first_table_is_answered_after_it() {
+    use super::lifecycle::{test_peer_up, test_routes_received};
+    use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
+
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.initial_dump_defer_min_routes = 0;
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    let routes = vec![make_route(prefix, source)];
+    manager.handle_update(test_routes_received(peer_v4(source), routes));
+    drain_route_chunks(&mut manager);
+
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let (afi, safi) = (Afi::Ipv4, Safi::Unicast);
+    let (sender, mut output) = mpsc::channel(8);
+    let mut up = test_peer_up(peer, 7, sender);
+    if let RibUpdate::PeerUp {
+        negotiated_orf_recv,
+        ..
+    } = &mut up
+    {
+        negotiated_orf_recv.push((afi, safi));
+    }
+    // Waiting work defers the first table.
+    let reply = oneshot::channel().0;
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    manager.handle_update(up);
+    assert!(manager.pending_initial_registrations.contains(&peer));
+    manager.handle_update(RibUpdate::RouteRefreshRequest {
+        peer,
+        session_id: 7,
+        afi,
+        safi,
+        queued: Arc::default(),
+    });
+    assert!(output.is_empty());
+
+    manager.advance_pending_initial_registration();
+    let initial = delivered(output.try_recv().expect("initial table"));
+    assert_eq!(initial.announce.len(), 1);
+    let eor = delivered(output.try_recv().expect("initial End-of-RIB"));
+    assert_eq!(eor.end_of_rib, [(afi, safi)]);
+
+    manager.resync_dirty_peers_bounded();
+    let answer = delivered(output.try_recv().expect("requested refresh"));
+    let markers = [(afi, safi, BoRR), (afi, safi, EoRR)];
+    assert_eq!(answer.refresh_markers, markers);
+    assert_eq!(answer.announce.len(), 1);
+    assert!(!manager.pending_refresh.contains_key(&peer));
+}
+
+/// A refresh behind a full queue stays owed until it can be answered.
+#[test]
+fn a_refresh_behind_a_full_queue_stays_owed() {
+    use rustbgpd_wire::RouteRefreshSubtype::BoRR;
+
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let (out_tx, mut out_rx) = mpsc::channel(8);
+    manager.handle_update(super::lifecycle::test_peer_up(peer, 0, out_tx));
+    while out_rx.try_recv().is_ok() {}
+
+    let (afi, safi) = (Afi::Ipv4, Safi::Unicast);
+    let writer = manager.outbound_peers[&peer].clone();
+    let permits = writer.try_reserve_many(writer.capacity()).unwrap();
+    manager.handle_update(RibUpdate::RouteRefreshRequest {
+        peer,
+        session_id: 0,
+        afi,
+        safi,
+        queued: Arc::default(),
+    });
+    manager.retry_pending_refresh(peer);
+    assert!(manager.pending_refresh[&peer].contains(&(afi, safi)));
+
+    drop(permits);
+    manager.retry_pending_refresh(peer);
+    assert!(!manager.pending_refresh.contains_key(&peer));
+    let mut sent = std::iter::from_fn(|| out_rx.try_recv().ok()).map(delivered);
+    assert!(sent.any(|update| update.refresh_markers.contains(&(afi, safi, BoRR))));
+}

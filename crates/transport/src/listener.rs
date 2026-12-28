@@ -5614,4 +5614,326 @@ mod tests {
         drop(client);
         task.abort();
     }
+
+    /// A static neighbor without GTSM must not inherit the hop limit of a
+    /// range that covers it, or its session would be dropped.
+    #[test]
+    fn ttl_security_uses_the_static_neighbor_then_the_longest_range() {
+        let policy = |owner, peer: &str, prefix_len, hops| TtlSecurityListenerPolicy {
+            owner,
+            peer: peer.parse().unwrap(),
+            prefix_len,
+            hops: NonZeroU8::new(hops),
+        };
+        let policies = [
+            policy(TcpAoListenerOwnerKind::Dynamic, "192.0.2.0", 24, 4),
+            policy(TcpAoListenerOwnerKind::Dynamic, "192.0.2.16", 28, 2),
+            policy(TcpAoListenerOwnerKind::Static, "192.0.2.9", 32, 0),
+            policy(TcpAoListenerOwnerKind::Dynamic, "2001:db8::", 32, 3),
+        ];
+        for (peer, hops) in [
+            ("192.0.2.20", 2),
+            ("192.0.2.40", 4),
+            ("192.0.2.9", 0),
+            ("2001:db8::1", 3),
+            ("198.51.100.1", 0),
+        ] {
+            assert_eq!(
+                resolve_ttl_security(&policies, peer.parse().unwrap()),
+                NonZeroU8::new(hops),
+                "{peer}"
+            );
+        }
+    }
+
+    fn unbound_listener(tcp_ao_keys: Vec<TcpAoListenerKey>) -> BgpListener {
+        let (accept_tx, _accept_rx) = mpsc::channel(1);
+        BgpListener::from_sockets(
+            Vec::new(),
+            accept_tx,
+            ListenerSocketOptions {
+                tcp_ao_keys,
+                ..ListenerSocketOptions::default()
+            },
+        )
+    }
+
+    /// One owner with two installed keys, and the generation that selects the
+    /// second key and retires the first.
+    fn tcp_ao_selection_generations() -> (TcpAoListenerKey, TcpAoListenerGeneration) {
+        let mut current = tcp_ao_owner();
+        let mut successor = current.config.0[0].clone();
+        successor.key = "successor".into();
+        successor.send_id = 11;
+        successor.recv_id = 13;
+        successor.preferred = false;
+        current.config.0.push(successor);
+        let mut desired = current.clone();
+        desired.config.0[0].deprecated = true;
+        desired.config.0[1].preferred = true;
+        (
+            current,
+            TcpAoListenerGeneration::new(TcpAoRotationGeneration::new(2).unwrap(), vec![desired]),
+        )
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(result: std::io::Result<T>, reason: &str) {
+        let error = result.expect_err(reason);
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+
+    /// Passive sessions accept the old key until every session has used the
+    /// new one, so the listener deprecates it only at the final step.
+    #[test]
+    fn selection_rotation_retires_the_old_key_only_when_finalized() {
+        let (current, desired) = tcp_ao_selection_generations();
+        let mut listener = unbound_listener(vec![current.clone()]);
+        listener.previous_tcp_ao_generation = Some(TcpAoPreviousListenerGeneration {
+            generation: TcpAoRotationGeneration::STARTUP,
+            keys: TcpAoListenerKeyIndex::new(vec![current]),
+        });
+        let phase = |listener: &BgpListener| {
+            let status = listener.rotation_status_tx.borrow().clone();
+            (status.phase, status.applied, status.last_error)
+        };
+
+        listener.begin_selection_generation(&desired).unwrap();
+        let keys = &listener.tcp_ao_keys.keys[0].config.0;
+        assert!(keys[1].preferred && !keys[0].deprecated);
+        assert!(listener.previous_tcp_ao_generation.is_none());
+        assert_refused(
+            listener.finalize_selection_generation(TcpAoRotationGeneration::STARTUP),
+            "not the installed uncommitted generation",
+        );
+        listener
+            .mark_awaiting_peer_generation(desired.generation, "waiting".into())
+            .unwrap();
+        assert_eq!(
+            phase(&listener),
+            (
+                TcpAoRotationPhase::AwaitingPeer,
+                TcpAoRotationGeneration::STARTUP,
+                Some("waiting".into())
+            )
+        );
+
+        listener
+            .finalize_selection_generation(desired.generation)
+            .unwrap();
+        assert!(listener.tcp_ao_keys.keys[0].config.0[0].deprecated);
+        assert_eq!(
+            phase(&listener),
+            (
+                TcpAoRotationPhase::Selecting,
+                TcpAoRotationGeneration::STARTUP,
+                None
+            )
+        );
+        listener
+            .acknowledge_global_commit_generation(desired.generation)
+            .unwrap();
+        assert_eq!(
+            phase(&listener),
+            (TcpAoRotationPhase::Idle, desired.generation, None)
+        );
+        assert!(
+            listener.pending_tcp_ao_generation.is_none(),
+            "a retained generation would block the next rotation"
+        );
+        assert_refused(
+            listener.mark_awaiting_peer_generation(desired.generation, "late".into()),
+            "not the installed uncommitted selection",
+        );
+    }
+
+    #[test]
+    fn malformed_selection_and_deletion_generations_are_refused() {
+        const FIRST: TcpAoRotationGeneration = TcpAoRotationGeneration::STARTUP;
+        let next = TcpAoRotationGeneration::new(2).unwrap();
+        let gap = TcpAoRotationGeneration::new(3).unwrap();
+
+        let (current, desired) = tcp_ao_selection_generations();
+        let current = [current];
+        let edited = |edit: fn(&mut TcpAoKeyring)| {
+            let mut keys = desired.keys.to_vec();
+            edit(&mut keys[0].config);
+            keys
+        };
+        let not_preferred = edited(|ring| ring.0[1].preferred = false);
+        let redefined = edited(|ring| ring.0[0].send_id = 42);
+        for (keys, generation, reason) in [
+            (&*desired.keys, gap, "not the immediate applied successor"),
+            (&[], next, "may not add, remove, move, or duplicate"),
+            (&current, next, "does not select a successor"),
+            (&not_preferred, next, "select an already-installed"),
+        ] {
+            assert_refused(
+                plan_selection_listener_generation(&current, keys, FIRST, generation),
+                reason,
+            );
+        }
+        assert_refused(
+            validate_selection_progress(&current, &redefined),
+            "changed kernel MKT identity",
+        );
+        assert_refused(
+            validate_selection_progress(&current, &[]),
+            "may not add, remove, move, or duplicate",
+        );
+
+        let (current, desired) = tcp_ao_delete_generations();
+        let current = [current];
+        for (keys, generation, reason) in [
+            (&*desired.keys, gap, "not the immediate applied successor"),
+            (&current, next, "does not remove an MKT"),
+        ] {
+            assert_refused(
+                plan_delete_listener_generation(&current, keys, FIRST, generation),
+                reason,
+            );
+        }
+    }
+
+    /// A retry must carry the key list its first attempt was given. Otherwise
+    /// the listener and the sessions could end on different keys.
+    #[test]
+    fn rotation_retries_refuse_a_changed_or_unknown_key_list() {
+        const CHANGED: &str = "retry changed its immutable listener inventory";
+        const UNKNOWN: &str = "retry lacks its retained listener generation";
+        type Preflight = fn(&BgpListener, &TcpAoListenerGeneration) -> std::io::Result<()>;
+        let selection: Preflight = BgpListener::preflight_selection_generation;
+        let deletion: Preflight = BgpListener::preflight_delete_generation;
+        for (name, (current, desired), preflight) in [
+            ("selection", tcp_ao_selection_generations(), selection),
+            ("deletion", tcp_ao_delete_generations(), deletion),
+        ] {
+            let mut changed = desired.clone();
+            Arc::make_mut(&mut changed.keys)[0].config.0[0].key = "changed".into();
+            let mut listener = unbound_listener(vec![current]);
+            preflight(&listener, &desired).unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            listener.pending_tcp_ao_generation = Some(changed.clone());
+            assert_refused(preflight(&listener, &desired), CHANGED);
+
+            listener.tcp_ao_keys = TcpAoListenerKeyIndex::new(desired.keys.to_vec());
+            assert_refused(preflight(&listener, &desired), CHANGED);
+
+            listener.tcp_ao_generation = desired.generation;
+            listener.pending_tcp_ao_generation = None;
+            assert_refused(preflight(&listener, &desired), UNKNOWN);
+        }
+    }
+
+    /// The failure phase tells the operator which rotation step to repeat.
+    #[test]
+    fn a_session_failure_is_reported_for_the_running_rotation_step() {
+        let generation = TcpAoRotationGeneration::new(2).unwrap();
+        let mut listener = unbound_listener(Vec::new());
+        assert_refused(
+            listener.mark_dependent_failure_generation(generation, "early".into()),
+            "not the installed uncommitted generation",
+        );
+        assert_refused(
+            listener.acknowledge_global_commit_generation(generation),
+            "does not match installed listener generation",
+        );
+
+        listener.tcp_ao_generation = generation;
+        for (phase, failed) in [
+            (
+                TcpAoRotationPhase::AwaitingPeer,
+                TcpAoRotationPhase::SelectionFailed,
+            ),
+            (
+                TcpAoRotationPhase::Deleting,
+                TcpAoRotationPhase::DeleteFailed,
+            ),
+            (
+                TcpAoRotationPhase::AddOnly,
+                TcpAoRotationPhase::AddOnlyFailed,
+            ),
+        ] {
+            listener
+                .rotation_status_tx
+                .send_modify(|status| status.phase = phase);
+            // A repeated failure keeps the phase of the step.
+            for _ in 0..2 {
+                listener
+                    .mark_dependent_failure_generation(generation, "session".into())
+                    .unwrap();
+                let status = listener.rotation_status_tx.borrow().clone();
+                assert_eq!(status.phase, failed);
+                assert_eq!(status.desired, generation);
+                assert_eq!(status.applied, TcpAoRotationGeneration::STARTUP);
+                assert_eq!(status.last_error.as_deref(), Some("session"));
+            }
+        }
+    }
+
+    /// One aborted connection ends nothing, and an unusable socket ends only
+    /// its own family.
+    #[tokio::test]
+    async fn accept_errors_leave_the_remaining_listener_socket_serving() {
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            sockets.push(FamilyListener {
+                is_v4: true,
+                socket: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            });
+        }
+        let kept = sockets[1].socket.local_addr().unwrap();
+        let (accept_tx, mut accept_rx) = mpsc::channel(1);
+        let listener =
+            BgpListener::from_sockets(sockets, accept_tx, ListenerSocketOptions::default());
+        let error = |code| (std::io::Error::from_raw_os_error(code), None);
+        let task = tokio::spawn(listener.run_with_test_hooks(ListenerTestHooks {
+            on_pending: None,
+            accept_errors: [error(libc::ECONNABORTED), error(libc::EBADF)].into(),
+        }));
+        let client = TcpStream::connect(kept).await.unwrap();
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(10), accept_rx.recv())
+            .await
+            .expect("the usable socket keeps accepting")
+            .expect("the accept loop still runs");
+        assert_eq!(accepted.peer_addr, client.local_addr().unwrap());
+        task.abort();
+    }
+
+    /// A connection from a protected peer without matching keys is closed,
+    /// never handed on as an unprotected one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_accept_without_its_tcp_ao_keys_is_closed() {
+        use tokio::io::AsyncReadExt;
+
+        let (accept_tx, mut accept_rx) = mpsc::channel(1);
+        let mut listener = BgpListener::bind("127.0.0.1:0".parse().unwrap(), accept_tx)
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut key = tcp_ao_owner();
+        key.peer = "127.0.0.1".parse().unwrap();
+        listener.tcp_ao_keys = TcpAoListenerKeyIndex::new(vec![key]);
+        let control = listener.tcp_ao_rotation_handle();
+        let task = tokio::spawn(listener.run());
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read(&mut [0_u8; 1]),
+        )
+        .await
+        .expect("the listener closes the connection");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        assert!(accept_rx.try_recv().is_err());
+        assert!(
+            matches!(
+                control
+                    .replace_inbound_auth(Vec::new(), Vec::new(), || {})
+                    .await,
+                ReloadDispatch::Replied(Ok(()))
+            ),
+            "the listener keeps running"
+        );
+        task.abort();
+    }
 }

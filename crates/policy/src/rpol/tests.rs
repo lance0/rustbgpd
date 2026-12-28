@@ -2369,6 +2369,10 @@ fn unreachable_statements_are_rejected() {
     let (_, rendered) = diagnostics_of("policy p { term t { accept set med 5 } }");
     assert!(rendered.contains("unreachable statement"), "{rendered}");
     assert!(rendered.contains("already decided here"), "{rendered}");
+
+    let (_, rendered) =
+        diagnostics_of("policy p { term t { accept if route.med == 1 { reject } } }");
+    assert!(rendered.contains("unreachable statement"), "{rendered}");
 }
 
 #[test]

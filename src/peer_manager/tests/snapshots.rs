@@ -934,3 +934,84 @@ async fn session_fan_out_bound_is_absolute_from_snapshot_start() {
         let _ = managed.into_parts().0.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn warm_checkpoint_excludes_peer_with_validation_dependent_import_policy() {
+    let mut mgr = test_peer_manager();
+    let addr: IpAddr = "10.0.0.2".parse().unwrap();
+    insert_test_managed_peer(
+        &mut mgr,
+        addr,
+        warm_checkpoint_peer_handle(Some(eligible_warm_checkpoint_state())),
+        false,
+    );
+    mgr.peers.get_mut(&key(addr)).unwrap().import_policy =
+        Some(validation_policy_chain(ImportValidationDependency::Rpki));
+    let capture = mgr.query_warm_checkpoint_capture().await.unwrap();
+    assert!(
+        capture.sessions.is_empty(),
+        "a policy whose identity depends on external validation cannot enter a V1 checkpoint"
+    );
+}
+
+#[tokio::test]
+async fn detached_list_peers_includes_unbound_interface_only_row() {
+    let mut mgr = test_peer_manager();
+    mgr.current_config = toml::from_str(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+         [global.telemetry]\nlog_format = \"json\"\n\
+         [[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\n\
+         families = [\"ipv6_unicast\"]\n",
+    )
+    .unwrap();
+    let (discovery, _commands) = crate::ra_discovery::RaDiscovery::recording();
+    let (_events_tx, events_rx) = crate::ra_discovery::event_channel();
+    let mut mgr = mgr.with_unnumbered(Unnumbered::new(discovery, events_rx));
+    let (_operator_tx, operator_rx) = mpsc::channel(4);
+    mgr.operator_rx = Some(operator_rx);
+    let (reply, rows) = oneshot::channel();
+    assert!(mgr.detach_list_peers(reply).is_ok());
+    let rows = rows.await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.interface.as_deref(), Some("swp1"));
+    assert_eq!(row.state, SessionState::Idle);
+    assert!(!row.stale);
+}
+
+#[tokio::test]
+async fn warm_checkpoint_skips_dynamic_peer_and_hashes_explicit_import_policy() {
+    let mut mgr = test_peer_manager();
+    let static_addr: IpAddr = "10.0.0.2".parse().unwrap();
+    insert_test_managed_peer(
+        &mut mgr,
+        static_addr,
+        warm_checkpoint_peer_handle(Some(eligible_warm_checkpoint_state())),
+        false,
+    );
+    mgr.peers.get_mut(&key(static_addr)).unwrap().import_policy = Some(deny_policy_chain());
+    let dynamic_addr: IpAddr = "10.0.0.3".parse().unwrap();
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        dynamic_addr,
+        2,
+        warm_checkpoint_peer_handle(Some(eligible_warm_checkpoint_state())),
+        true,
+        "10.0.0.0".parse().unwrap(),
+        24,
+        "test-dynamic",
+    );
+    let capture = mgr.query_warm_checkpoint_capture().await.unwrap();
+    assert_eq!(capture.sessions.len(), 1);
+    let session = &capture.sessions[0];
+    assert_eq!(session.peer, key(static_addr));
+    assert!(
+        session
+            .canonical_import_policy
+            .starts_with(b"rustbgpd/policy-chain/warm-checkpoint/v1\n")
+    );
+    assert_ne!(
+        session.canonical_import_policy,
+        b"rustbgpd/policy-chain/warm-checkpoint/v1/implicit-permit\n"
+    );
+}

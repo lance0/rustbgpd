@@ -1043,3 +1043,23 @@ async fn evpn_treat_as_withdraw_releases_family_slots_and_ends_block() {
         (Afi::L2Vpn as u16, Safi::Evpn as u8)
     );
 }
+
+/// RFC 2918: a peer that did not offer Route Refresh must not receive one.
+#[tokio::test]
+async fn a_new_bound_asks_only_a_refresh_capable_peer_to_reannounce() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    for capable in [false, true] {
+        let (mut session, _rib) = make_test_session_with_rib(65001, 65002);
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.negotiated_families = vec![family];
+        negotiated.peer_route_refresh = capable;
+        install_test_negotiated_session(&mut session, negotiated);
+        enter_test_fsm_established(&mut session);
+        let (priority, mut frames) = mpsc::unbounded_channel();
+        session.writer_priority_tx = Some(priority);
+        session.writer_refresh_pending = Some(super::writer::RefreshPending::default());
+        session.request_family_reannouncement(family, "received-prefix bound enabled");
+        assert_eq!(frames.try_recv().is_ok(), capable);
+        assert_eq!(session.fsm.state(), SessionState::Established);
+    }
+}

@@ -1936,6 +1936,118 @@ log_format = "json"
         }
     }
 
+    /// A persister over a config file, and a candidate that changes the ASN.
+    fn persister_and_candidate(
+        path: &std::path::Path,
+        state: Option<PathBuf>,
+    ) -> (ConfigPersister, Arc<AcceptedConfigSnapshot>) {
+        std::fs::write(path, toml::to_string_pretty(&minimal_config()).unwrap()).unwrap();
+        let accepted = Arc::new(AcceptedConfigSnapshot::load(path, None).unwrap());
+        let mut config = accepted.config();
+        config.global.asn = 65002;
+        let candidate = accepted.derive_config(config).unwrap();
+        let (_tx, rx) = mpsc::channel(1);
+        let persister = ConfigPersister::new_accepted(rx, path.to_path_buf(), accepted, state);
+        (persister, candidate)
+    }
+
+    /// Whatever replaces the config file between stage and commit is left
+    /// alone, and the refused stage cannot be committed later.
+    #[test]
+    fn staged_commit_refuses_a_replaced_target_and_drops_the_stage() {
+        type Replace = fn(&std::path::Path) -> std::io::Result<()>;
+        let cases: [(&str, Replace, &str); 3] = [
+            ("removed", |_| Ok(()), CONFIG_CHANGED_ON_DISK),
+            (
+                "directory",
+                |path| std::fs::create_dir(path),
+                "not a regular file",
+            ),
+            (
+                "symlink loop",
+                |path| std::os::unix::fs::symlink("config.toml", path),
+                "Too many levels of symbolic links",
+            ),
+        ];
+        for (case, replace, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("config.toml");
+            let (mut persister, candidate) = persister_and_candidate(&path, None);
+            let accepted = Arc::clone(&persister.current);
+            persister.stage(candidate).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            replace(&path).unwrap();
+            let kind = || std::fs::symlink_metadata(&path).ok().map(|m| m.file_type());
+            let replaced = kind();
+
+            let outcome = persister.commit_staged(None);
+            assert!(
+                matches!(&outcome, ConfigPersistCommitOutcome::NotPublished(reason)
+                    if reason.contains(expected)),
+                "{case}: {outcome:?}"
+            );
+            assert_eq!(kind(), replaced, "{case}");
+            assert!(!root.path().join("config.toml.tmp").exists(), "{case}");
+            assert!(Arc::ptr_eq(&accepted, &persister.current), "{case}");
+            assert_eq!(
+                persister.commit_staged(None),
+                ConfigPersistCommitOutcome::NotPublished("no staged config write to commit".into()),
+                "{case}"
+            );
+        }
+    }
+
+    /// A write that fails before its rename leaves the old file and the old
+    /// accepted config, so the next write still passes the on-disk check.
+    #[test]
+    fn a_failed_config_write_keeps_the_accepted_config_and_can_be_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let (mut persister, candidate) = persister_and_candidate(&path, None);
+        let original = std::fs::read(&path).unwrap();
+
+        crate::confirm_journal::FAIL_STAGE_PAYLOAD_SYNC.set(true);
+        let outcome = persister.replace_ack(Arc::clone(&candidate));
+        crate::confirm_journal::FAIL_STAGE_PAYLOAD_SYNC.set(false);
+        assert!(
+            matches!(&outcome, ConfigPersistCommitOutcome::NotPublished(reason)
+                if reason.contains("injected staged payload fsync failure")),
+            "{outcome:?}"
+        );
+        assert_eq!(persister.current.config_ref().global.asn, 65001);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+
+        assert_eq!(
+            persister.replace_ack(Arc::clone(&candidate)),
+            ConfigPersistCommitOutcome::PublishedDurable
+        );
+        assert!(Arc::ptr_eq(&candidate, &persister.current));
+    }
+
+    /// The last-persist marker only helps `rbgp doctor`; a failure to write it
+    /// must not turn a published config into a failed one.
+    #[test]
+    fn a_config_write_succeeds_without_its_last_persist_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(state.join(LAST_PERSIST_FILE)).unwrap();
+        let (mut persister, candidate) = persister_and_candidate(&path, Some(state.clone()));
+        assert_eq!(
+            persister.replace_ack(Arc::clone(&candidate)),
+            ConfigPersistCommitOutcome::PublishedDurable
+        );
+        assert!(state.join(LAST_PERSIST_FILE).is_dir());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            candidate.normalized_toml()
+        );
+        assert!(Arc::ptr_eq(&candidate, &persister.current));
+    }
+
     #[tokio::test]
     async fn staged_commit_refuses_to_overwrite_an_unadopted_edit() {
         let dir = tempfile::tempdir().unwrap();
