@@ -1042,9 +1042,9 @@ established by filesystem permissions and/or the optional token. On TCP
 listeners it is accepted only when `token_file` is configured and native mTLS
 is not configured. Native mTLS listeners derive the audit principal from the
 peer certificate in ADR-0064 order: first `rustbgpd:`
-URI SAN, then email SAN, then Subject CN. If a validated client certificate has
-none of those fields, or if the selected value is too long or contains embedded
-control characters, the audit
+URI SAN, then email SAN, then Subject CN. A value longer than 256 bytes or with
+embedded control characters is skipped and the next one in that order is used.
+If a validated client certificate has no usable value, the audit
 principal falls back to `mtls-unresolved`, which cannot be mapped in
 `[security.grpc.roles]` and is therefore denied.
 
