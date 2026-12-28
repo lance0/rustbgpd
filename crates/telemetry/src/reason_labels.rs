@@ -664,13 +664,13 @@ impl std::fmt::Display for OtcBlockReason {
 /// exact strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NextHopOwnershipBlockReason {
-    /// An address component of the wire next-hop identity is not the
-    /// advertising session's own address.
+    /// The primary wire next hop is not the advertising session's own
+    /// address.
     ForeignNextHop,
-    /// The wire identity carried a global + link-local next-hop pair;
-    /// the session maps to exactly one address, so the companion is
-    /// unverifiable under the strict-peer pilot (never silently
-    /// ignored — ADR-0107 §2).
+    /// A link-local session received a next hop with a link-local
+    /// companion. Export could forward that companion on the interface and
+    /// it cannot be verified. Other sessions never report this: they drop
+    /// the companion of an accepted route (ADR-0107 amendment).
     UnverifiedLinkLocalCompanion,
     /// A link-local next-hop arrived on a session without a scoped
     /// link-local identity, so `fe80::/10` + interface scope cannot be

@@ -8,7 +8,8 @@ implementation-gate invariants below are pinned by unit, session, and
 config tests. A real IXP pilot transcript remains the outstanding gate
 item before the deferred `same-AS` / `explicit-authorized` modes are
 considered.
-**Date:** 2026-07-15 (accepted 2026-07-17)
+**Date:** 2026-07-15 (accepted 2026-07-17;
+[amended 2026-12-28](#amendment-2026-12-28-global-next-hop-with-a-link-local-companion))
 
 ## Context
 
@@ -138,8 +139,47 @@ separate decision after the strict pilot.
 - The future hot-path check is bounded lookup work; inventory publication and
   generation consistency carry the main implementation complexity.
 
+## Amendment (2026-12-28): global next hop with a link-local companion
+
+Section 2 rejects every global plus link-local pair. That blocks ordinary
+members: on a shared IPv6 LAN, BIRD and FRR send exactly this form (RFC 2545
+section 3), for IPv6 unicast and for RFC 8950 IPv4 unicast. A route server
+whose configuration comes from `rs-config-render` rejected nearly every IPv6
+member route.
+
+The reason for the rejection was that a member could combine its own global
+address with another member's link-local address, and that the route server
+would pass both on. Since then export forwards a companion only between
+sessions bound to the same interface, and only an IPv6 link-local neighbor
+can be bound to an interface. A session with a global or unique local address
+has no use for the companion.
+
+The strict check now treats a pair by the session's own address:
+
+- On a session with an IPv4, global or unique local address, the primary next
+  hop must equal the session address. The companion does not decide. When the
+  route is accepted, the companion is removed before import policy, and the
+  route is stored, compared, retained and exported with the global address
+  alone. A foreign global next hop is rejected as `foreign_next_hop`, with or
+  without a companion.
+- On an IPv6 link-local session, a global plus link-local pair is still
+  rejected as `unverified_link_local_companion`, because export could forward
+  that companion to another member on the same interface. This reason now
+  occurs only there.
+
+Removing the companion is deliberate: the check proves nothing about it.
+Ignoring it in the check alone would keep an unverified address in the RIB,
+in Loc-RIB BMP messages and in MRT table dumps, and a warm-restart snapshot
+refuses any route that has one. A live BMP pre-policy Route
+Monitoring message is the member's own UPDATE and still shows both
+addresses; a message built from stored routes shows only the global one.
+
+Sections 3 to 6 are unchanged. Without `next_hop_ownership`, companions are
+stored as before.
+
 ## References
 
+- RFC 2545, section 3: <https://www.rfc-editor.org/rfc/rfc2545.html>
 - RFC 7947, sections 2.1 and 2.2.1: <https://www.rfc-editor.org/rfc/rfc7947.html>
 - RFC 7948, sections 4.2.1.3 and 4.8: <https://www.rfc-editor.org/rfc/rfc7948.html>
 - RFC 7999, sections 3.3 and 6: <https://www.rfc-editor.org/rfc/rfc7999.html>

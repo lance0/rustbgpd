@@ -1296,59 +1296,139 @@ async fn ibgp_body_nlri_without_next_hop_over_ipv6_transport_is_withdrawn() {
     assert_eq!(received(&mut rib_rx), (vec![session.peer_ip], Vec::new()));
 }
 
-/// ADR-0107 §2: a global + link-local next-hop pair always fails closed
-/// under the strict pilot — the companion cannot be mapped to the single
-/// session address even when the global component matches, and it is
-/// never silently ignored.
-#[tokio::test]
-async fn strict_peer_next_hop_rejects_link_local_companion_pair() {
-    use rustbgpd_wire::{MpReachNlri, NlriEntry};
-
-    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+/// A dual-family strict-peer session with the member at `peer_ip`.
+fn strict_peer_session(peer_ip: &str) -> (PeerSession, mpsc::Receiver<RibUpdate>) {
+    let (mut session, rib_rx) = make_test_session_with_rib(65001, 65002);
     session.config.next_hop_ownership_strict_peer = true;
-    session.peer_ip = "2001:db8::2".parse().unwrap();
-    let mut negotiated = negotiated_session(65002, false);
-    negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+    session.peer_ip = peer_ip.parse().unwrap();
+    let mut negotiated = negotiated_session(65002, true);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
     install_test_negotiated_session(&mut session, negotiated);
-    let attrs = vec![
-        PathAttribute::Origin(Origin::Igp),
-        PathAttribute::AsPath(AsPath {
-            segments: vec![AsPathSegment::AsSequence(vec![65002])],
-        }),
-        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            // Global component matches the session; the link-local
-            // companion is still unverifiable under strict_peer.
-            next_hop: "2001:db8::2".parse().unwrap(),
-            link_local_next_hop: Some("fe80::2".parse().unwrap()),
-            announced: vec![NlriEntry {
-                path_id: 0,
-                prefix: Prefix::V6(Ipv6Prefix::new("2001:db8:473:3::".parse().unwrap(), 64)),
-            }],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
-    ];
-    session
-        .process_update(UpdateMessage::build(
-            &[],
-            &[],
-            &attrs,
-            true,
-            false,
-            Ipv4UnicastMode::Body,
-        ))
-        .await;
-    assert!(
-        rib_rx.try_recv().is_err(),
-        "a paired link-local companion must fail closed under strict_peer"
-    );
+    (session, rib_rx)
+}
+
+/// An UPDATE as BIRD and FRR send it: the next hops verbatim on the wire.
+fn next_hops_update(afi: Afi, next_hops: &[&str]) -> UpdateMessage {
+    let next_hops: Vec<_> = next_hops.iter().map(|hop| hop.parse().unwrap()).collect();
+    raw_unicast_mp_reach_update(afi, &next_hops, 0)
+}
+
+/// The amended ADR-0107 §2: a directly connected member sends its global
+/// address and a link-local companion (RFC 2545 §3), for IPv6 and for
+/// RFC 8950 IPv4 routes. The global address decides, and a companion, the
+/// member's own or another member's, is not stored and reaches no member.
+#[tokio::test]
+async fn strict_peer_accepts_the_own_global_next_hop_without_its_companion() {
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for companion in ["fe80::2", "fe80::99"] {
+            let (mut session, mut rib_rx) = strict_peer_session("2001:db8::2");
+            session
+                .process_update(next_hops_update(afi, &["2001:db8::2", companion]))
+                .await;
+            let RibUpdate::RoutesReceived {
+                announced,
+                withdrawn,
+                ..
+            } = rib_rx.try_recv().expect("the route is accepted")
+            else {
+                panic!("expected RoutesReceived");
+            };
+            assert_eq!(withdrawn, [] as [(rustbgpd_wire::Prefix, u32); 0]);
+            let [route] = announced.as_slice() else {
+                panic!("expected one route: {announced:?}");
+            };
+            assert_eq!(route.prefix, unicast_prefix(afi));
+            assert_eq!(route.next_hop, session.peer_ip);
+            assert_eq!(route.link_local_next_hop, None, "{afi:?} {companion}");
+            assert_eq!(route.next_hop_scope, None);
+            assert!(session.rejected_routes.snapshot().is_empty());
+
+            for scoped in [false, true] {
+                let (mut other, _rib_rx) = make_test_session_with_rib(65001, 65003);
+                other.config.route_server_client = true;
+                if scoped {
+                    configure_scoped_link_local_peer(&mut other);
+                }
+                let mp = exported_unchanged_next_hop(other, 65003, route.clone()).await;
+                assert_eq!(mp.next_hop, session.peer_ip);
+                assert_eq!(mp.link_local_next_hop, None, "scoped={scoped}");
+            }
+        }
+    }
+}
+
+/// A foreign global next hop is rejected with and without a companion, and
+/// so is one whose companion is the member's own. Each rejection withdraws
+/// the route accepted before it.
+#[tokio::test]
+async fn strict_peer_rejects_a_foreign_global_next_hop_beside_any_companion() {
+    let foreign = "2001:db8::99";
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for next_hops in [
+            &[foreign][..],
+            &[foreign, "fe80::2"],
+            &[foreign, "fe80::99"],
+        ] {
+            let (mut session, mut rib_rx) = strict_peer_session("2001:db8::2");
+            for (next_hops, accepted) in
+                [(&["2001:db8::2", "fe80::2"][..], true), (next_hops, false)]
+            {
+                session
+                    .process_update(next_hops_update(afi, next_hops))
+                    .await;
+                let RibUpdate::RoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } = rib_rx.try_recv().unwrap()
+                else {
+                    panic!("expected RoutesReceived");
+                };
+                assert_eq!(announced.len(), usize::from(accepted), "{next_hops:?}");
+                let expected = if accepted {
+                    vec![]
+                } else {
+                    vec![(unicast_prefix(afi), 0)]
+                };
+                assert_eq!(withdrawn, expected, "{next_hops:?}");
+            }
+            assert_eq!(ownership_rejections(&session), ["foreign_next_hop"]);
+        }
+    }
+}
+
+/// On an interface-bound link-local session export could forward a companion
+/// to another session on that interface, so a pair still fails closed there,
+/// even with the session's own address in it.
+#[tokio::test]
+async fn strict_peer_rejects_a_companion_on_a_link_local_session() {
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for companion in ["fe80::2", "fe80::99"] {
+            let (mut session, mut rib_rx) = strict_peer_session("fe80::2");
+            configure_scoped_link_local_peer(&mut session);
+            session
+                .process_update(next_hops_update(afi, &["2001:db8::2", companion]))
+                .await;
+            assert!(rib_rx.try_recv().is_err(), "{afi:?} {companion}");
+            assert_eq!(
+                ownership_rejections(&session),
+                ["unverified_link_local_companion"]
+            );
+        }
+    }
+}
+
+/// The ownership reason of each retained rejection.
+fn ownership_rejections(session: &PeerSession) -> Vec<String> {
+    use rustbgpd_telemetry::reason_labels::ImportRejectReason;
+    let rejected = session.rejected_routes.snapshot();
+    rejected
+        .into_iter()
+        .map(|(_, entry)| {
+            assert_eq!(entry.reason, ImportRejectReason::NextHopOwnership);
+            entry.detail.expect("the ownership reason")
+        })
+        .collect()
 }
 
 /// The ownership gate is opt-in: without `next_hop_ownership =
@@ -1501,11 +1581,6 @@ async fn exported_link_local_companion(
     if scoped_outbound {
         configure_scoped_link_local_peer(&mut session);
     }
-    let (client, mut server) = connected_stream_pair().await;
-    session.test_install_stream(client);
-    let mut negotiated = negotiated_session(remote_asn, true);
-    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
-    session.negotiated = Some(Arc::new(negotiated));
     let mut route = make_sourced_route(Ipv4Addr::new(10, 0, 0, 3), v4_prefix, 65003);
     route.prefix = prefix;
     route.next_hop = primary;
@@ -1519,6 +1594,25 @@ async fn exported_link_local_companion(
     AttrSet::edit(&mut route.attributes, |attrs| {
         attrs.retain(|attr| !matches!(attr, PathAttribute::NextHop(_)));
     });
+    let mp = exported_unchanged_next_hop(session, remote_asn, route).await;
+    assert_eq!((mp.afi, mp.safi), (afi, Safi::Unicast));
+    assert_eq!(mp.next_hop, primary, "the global next hop stays unchanged");
+    assert_eq!(mp.announced, vec![NlriEntry { path_id: 0, prefix }]);
+    mp.link_local_next_hop
+}
+
+/// Send one route through the real export path without a next-hop change and
+/// return the `MP_REACH_NLRI` that reached the wire.
+async fn exported_unchanged_next_hop(
+    mut session: PeerSession,
+    remote_asn: u32,
+    route: Route,
+) -> MpReachNlri {
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    let mut negotiated = negotiated_session(remote_asn, true);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    session.negotiated = Some(Arc::new(negotiated));
     let mut update = empty_outbound_update();
     update.exact_export_snapshot = Some(session.publish_export_profile());
     update.announce = vec![route].into();
@@ -1528,18 +1622,14 @@ async fn exported_link_local_companion(
         panic!("expected UPDATE");
     };
     let parsed = msg.parse(true, false, &[]).unwrap();
-    let mp = parsed
+    parsed
         .attributes
-        .iter()
+        .into_iter()
         .find_map(|attr| match attr {
-            PathAttribute::MpReachNlri(mp) => Some(mp),
+            PathAttribute::MpReachNlri(mp) => Some(*mp),
             _ => None,
         })
-        .expect("IPv6 primary uses MP_REACH");
-    assert_eq!((mp.afi, mp.safi), (afi, Safi::Unicast));
-    assert_eq!(mp.next_hop, primary, "the global next hop stays unchanged");
-    assert_eq!(mp.announced, vec![NlriEntry { path_id: 0, prefix }]);
-    mp.link_local_next_hop
+        .expect("IPv6 primary uses MP_REACH")
 }
 
 /// The export policy runs in the RIB, before the writer sees the route.
@@ -1727,8 +1817,14 @@ async fn unchanged_next_hop_forwards_link_local_companion_only_on_its_link() {
     for (case, remote_asn, rs_client, scoped, source_ifindex, kept) in cases {
         for afi in [Afi::Ipv4, Afi::Ipv6] {
             assert_eq!(
-                exported_link_local_companion(remote_asn, rs_client, scoped, source_ifindex, afi)
-                    .await,
+                Box::pin(exported_link_local_companion(
+                    remote_asn,
+                    rs_client,
+                    scoped,
+                    source_ifindex,
+                    afi
+                ))
+                .await,
                 kept.then_some(companion),
                 "{case} {afi:?}"
             );

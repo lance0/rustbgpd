@@ -86,9 +86,9 @@ out of alpha.
   can prevent export to another interface.
   Operators can opt into fail-closed pre-policy ownership validation with
   `next_hop_ownership = "strict_peer"`, which accepts unicast announcements
-  only when the complete wire next-hop identity is the advertising session's
-  own address. Same-AS alternate next hops and explicit authorization remain
-  deferred; see [ADR-0107](../adr/0107-route-server-next-hop-ownership.md).
+  only when the next hop is the advertising session's own address, and drops
+  a link-local companion of a global next hop. Same-AS alternate next hops and
+  explicit authorization remain deferred; see [ADR-0107](../adr/0107-route-server-next-hop-ownership.md).
   SLAT-driven translation for mixed RFC 8950 client fleets is not implemented;
   [ADR-0128](../adr/0128-route-server-next-hop-translation.md) keeps it
   demand-gated. Implementation requires either working-group adoption or named

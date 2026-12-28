@@ -1,0 +1,78 @@
+# Containerlab topology: IPv6 next-hop pair at a rendered route server
+# (M107 sibling)
+#
+# The M107 site and addresses (2001:db8:107::/64, one switch node) with a
+# BIRD and an FRR member in place of the two GoBGP members:
+#   - rustbgpd route server  2001:db8:107::9  (config rendered by
+#     tools/rs-config-render from m107-rs-rfc8950-uniform-fleet/context.yml
+#     and copied in unmodified by the driver)
+#   - member1: BIRD (AS64500, 2001:db8:107::11)
+#   - member2: FRR  (AS64501, 2001:db8:107::12)
+#
+# GoBGP sends a single next-hop address. BIRD and FRR send their global and
+# their link-local address (32 octets) for IPv6 unicast and for RFC 8950 IPv4
+# unicast, which the strict_peer sessions must accept.
+#
+# Usage:
+#   docker build --target dev -t rustbgpd:dev .
+#   docker build -t bird:v2.20.1-m107 -f tests/interop/Dockerfile.bird2 tests/interop
+#   containerlab deploy -t tests/interop/m107-rs-next-hop-pair.clab.yml
+#   bash tests/interop/scripts/test-m107-rs-next-hop-pair.sh
+#   containerlab destroy -t tests/interop/m107-rs-next-hop-pair.clab.yml
+
+name: m107-rs-next-hop-pair
+
+topology:
+  nodes:
+    switch:
+      kind: linux
+      image: rustbgpd:dev
+      cmd: sleep infinity
+      exec:
+        - ip link add br0 type bridge mcast_snooping 0
+        - ip link set eth1 master br0
+        - ip link set eth2 master br0
+        - ip link set eth3 master br0
+        - ip link set eth1 up
+        - ip link set eth2 up
+        - ip link set eth3 up
+        - ip link set br0 up
+
+    rustbgpd:
+      kind: linux
+      image: rustbgpd:dev
+      cmd: sleep infinity
+      exec:
+        - ip -6 addr add 2001:db8:107::9/64 dev eth1
+        - ip link set eth1 up
+        - mkdir -p /etc/rustbgpd /var/lib/rustbgpd
+      env:
+        RUST_LOG: info
+
+    member1:
+      kind: linux
+      image: bird:v2.20.1-m107
+      cmd: sleep infinity
+      binds:
+        - ./configs/bird-m107-member1.conf:/etc/bird/bird.conf:ro
+      exec:
+        - ip -6 addr add 2001:db8:107::11/64 dev eth1
+        - ip link set eth1 up
+
+    member2:
+      kind: linux
+      image: quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+      binds:
+        - ./configs/frr-daemons:/etc/frr/daemons:ro
+        - ./configs/frr-bgpd-m107-pair-member2.conf:/etc/frr/frr.conf:ro
+        # Without this, vtysh prints an error about its missing config file
+        # on stdout, before the JSON.
+        - /dev/null:/etc/frr/vtysh.conf:ro
+      exec:
+        - ip -6 addr add 2001:db8:107::12/64 dev eth1
+        - ip link set eth1 up
+
+  links:
+    - endpoints: ["switch:eth1", "rustbgpd:eth1"]
+    - endpoints: ["switch:eth2", "member1:eth1"]
+    - endpoints: ["switch:eth3", "member2:eth1"]

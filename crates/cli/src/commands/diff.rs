@@ -2653,6 +2653,70 @@ mod tests {
             assert_eq!(gobgp["med"], 0);
         }
 
+        /// Real BIRD 2.19.3 output: a route whose filters removed every
+        /// community has blank attribute lines, and one with many
+        /// communities continues them on lines with two tabs. The blank
+        /// lists compare equal to absent attributes, and no continued value
+        /// is lost.
+        #[tokio::test]
+        async fn bird_blank_and_continued_community_lists_diff_clean() {
+            let mut converter = BIRD;
+            converter.raw_fixture = "bird-2.19.3-communities.txt";
+            let output = converter_output(&converter);
+            assert!(output.status.success(), "{output:?}");
+            let mut snapshot = tempfile::NamedTempFile::new().unwrap();
+            snapshot.write_all(&output.stdout).unwrap();
+            let route = |prefix| wire_route(prefix, 24, "", vec![]);
+            let routes = vec![
+                route("203.0.113.0"),
+                server_proto::Route {
+                    communities: (1..=120).map(|value| (65001 << 16) | value).collect(),
+                    large_communities: (1..=60).map(|value| format!("65001:7:{value}")).collect(),
+                    ..route("203.0.114.0")
+                },
+                server_proto::Route {
+                    communities: vec![(65001 << 16) | 111],
+                    large_communities: vec!["65001:1:1".to_string()],
+                    ..route("203.0.115.0")
+                },
+                route("203.0.116.0"),
+            ];
+            let server = wire_truth_server(&converter, routes).await;
+            let mut opts = opts(snapshot.path());
+            opts.ignore_attributes = ["as_path", "next_hop", "origin"].map(String::from).into();
+            let (rendered, code) = run_against(&server, &opts).await.unwrap();
+            assert_eq!(code, EXIT_IN_SYNC, "output was:\n{rendered}");
+            assert!(rendered.contains("matched 4"));
+        }
+
+        /// A capture cut off inside a community attribute, or with a value
+        /// that is no community, is refused with nothing on stdout.
+        #[test]
+        fn bird_cut_off_or_malformed_communities_are_refused() {
+            for (attribute, message) in [
+                ("BGP.community: ", "cut off"),
+                ("BGP.large_community:", "cut off"),
+                ("BGP.community: (65001,1)", "cut off"),
+                ("BGP.community: (65001,1) (650\n", "unparseable"),
+                ("BGP.community: 65001:1\n", "unparseable"),
+                ("BGP.community: (65001,1,1)\n", "unparseable"),
+                ("BGP.large_community: (65001,1)\n", "unparseable"),
+                ("BGP.community: (65001,1)\n\t\t(65001,x)\n", "unparseable"),
+            ] {
+                let mut file = tempfile::NamedTempFile::new().unwrap();
+                write!(
+                    file,
+                    "Table master4:\n203.0.113.0/24       unicast [m1 10:14:17.078] * (100)\n\t{attribute}"
+                )
+                .unwrap();
+                let output = converter_output_for_path(&BIRD, file.path());
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(2), "{attribute:?}: {stderr}");
+                assert!(output.stdout.is_empty());
+                assert!(stderr.contains(message), "{attribute:?}: {stderr}");
+            }
+        }
+
         /// Converter stdout must match the golden byte for byte and the
         /// golden must parse as a complete, valid snapshot.
         fn check_golden(converter: &Converter) -> SnapshotData {

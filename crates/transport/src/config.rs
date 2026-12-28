@@ -1016,10 +1016,10 @@ pub struct TransportConfig {
     pub per_client_best: bool,
     /// ADR-0107 strict-peer `NEXT_HOP` ownership enforcement for a
     /// route-server client (RFC 7948 §4.8). When `true`, an inbound
-    /// unicast announcement is accepted only when every address
-    /// component of its decoded wire next-hop identity is the
-    /// advertising session's own address; non-conforming announcements
-    /// are rejected before import policy runs (fail-closed,
+    /// unicast announcement is accepted only when its decoded wire next
+    /// hop is the advertising session's own address; a link-local
+    /// companion of a global next hop is dropped. Non-conforming
+    /// announcements are rejected before import policy runs (fail-closed,
     /// treat-as-withdraw for accepted replacements). Requires
     /// `route_server_client`. Operator knob:
     /// `next_hop_ownership = "strict_peer"`.

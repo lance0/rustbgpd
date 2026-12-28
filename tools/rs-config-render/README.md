@@ -864,7 +864,9 @@ The renderer also refuses effective nonzero multihop. An effective
 the session carries both unicast families (`families = ["ipv4_unicast",
 "ipv6_unicast"]`, so the daemon negotiates the extended next hop) and
 `next_hop_ownership = "strict_peer"` accepts an IPv4 route only with that
-session's own IPv6 address as its next hop. It is refused when any
+session's own IPv6 address as its next hop. Here and on ordinary IPv6
+sessions, a link-local address beside the member's global next hop is
+dropped, not rejected. The shape is refused when any
 IPv4-session client exists in the same context — a mixed fleet needs the
 next-hop translation [ADR-0128](../../docs/adr/0128-route-server-next-hop-translation.md)
 keeps demand-gated — or when `blackhole_filtering.policy_ipv4` is active,

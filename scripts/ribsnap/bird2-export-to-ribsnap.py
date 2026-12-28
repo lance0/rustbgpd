@@ -11,9 +11,9 @@ Capture (on the incumbent BIRD 2 route server, one run per member):
     bird2-export-to-ribsnap.py --peer <member-ip> --peer-asn <member-asn> \
         bird-<member>.txt > bird-<member>.ndjson
 
-Verified against BIRD 2.0.12. `show route export P` applies P's export
+Verified against BIRD 2.0.12 and 2.19.3. `show route export P` applies P's export
 filters, so attribute rewrites made by the export filter are reflected.
-Also verified against BIRD 3.3.1. Prefer its retained Adj-RIB-Out:
+Also verified against BIRD 3.3.1 and 3.4.1. Prefer its retained Adj-RIB-Out:
 
     birdc show route export table <channel> all
 
@@ -29,6 +29,9 @@ Honesty notes (see docs/how-to/ribdiff.md for the adapter matrix):
     reconstructed into raw 8-octet values without guessing; it is
     skipped with a note on stderr.
   - BGP.med is presence-aware; an explicit MED 0 is preserved.
+  - A blank BGP.community or BGP.large_community line (filters removed
+    every value) is an empty list, which compares equal to an absent
+    attribute. Long lists continue on lines indented by two tabs.
 
 Exit codes: 0 snapshot on stdout; 2 refused (unrecognized/malformed
 input), nothing on stdout.
@@ -122,19 +125,15 @@ def parse_int(value, key, line_no):
 
 def parse_tuples(value, arity, key, line_no):
     """Parse birdc community lists: "(65001,111) (65001,666)" — large
-    communities print with spaces: "(65001, 1, 1)"."""
+    communities print with spaces: "(65001, 1, 1)". Blank is empty."""
+    if re.sub(r"\([^)]*\)", "", value).strip():
+        fail(f"line {line_no}: unparseable {key} {value!r}")
     tuples = []
     for group in re.findall(r"\(([^)]*)\)", value):
         parts = [p.strip() for p in group.split(",")]
         if len(parts) != arity or not all(p.isdigit() for p in parts):
             fail(f"line {line_no}: unparseable {key} element ({group})")
         tuples.append(tuple(int(p) for p in parts))
-    if not tuples:
-        if not value:
-            fail(f"line {line_no}: empty {key}; verify the capture is complete "
-                 "before removing blank community attributes (see the BIRD "
-                 "section of the route-server migration cookbook)")
-        fail(f"line {line_no}: unparseable {key} {value!r}")
     return tuples
 
 
@@ -142,8 +141,12 @@ def convert(text, args):
     routes = []
     current_prefix = None
     saw_table = False
-    for line_no, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
+    if text and not text.endswith("\n"):
+        fail("the last line has no newline: the capture was cut off")
+    lines = text.splitlines()
+    next_line = 0
+    for line_no, line in enumerate(lines, 1):
+        if line_no <= next_line or not line.strip():
             continue
         if line.startswith("BIRD ") and line.rstrip().endswith("ready."):
             continue
@@ -169,6 +172,10 @@ def convert(text, args):
             if not routes:
                 fail(f"line {line_no}: attribute line before any route")
             key, sep, value = line.strip().partition(":")
+            next_line = line_no
+            while next_line < len(lines) and lines[next_line].startswith("\t\t"):
+                value += " " + lines[next_line].strip()
+                next_line += 1
             if sep:
                 parse_attr(routes[-1], key.strip(), value.strip(), line_no)
             continue

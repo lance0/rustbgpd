@@ -2107,6 +2107,29 @@ jobs:
           topology: tests/interop/m107-rs-rfc8950-non-enhe.clab.yml
           script: tests/interop/scripts/test-m107-rs-rfc8950-non-enhe.sh
 
+      - name: Stage verified BIRD 2.20.1 archive
+        uses: ./.github/actions/stage-bird3-artifact
+        id: bird_archive
+        with:
+          version: "2.20.1"
+
+      - name: Build bird:v2.20.1-m107
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: tests/interop
+          file: tests/interop/Dockerfile.bird2
+          build-args: BIRD_SHA256=${{ steps.bird_archive.outputs.sha256 }}
+          load: true
+          tags: bird:v2.20.1-m107
+          cache-from: type=gha,scope=bird2201
+
+      - name: Run M107 sibling (global + link-local next hops from BIRD and FRR)
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M107-pair
+          topology: tests/interop/m107-rs-next-hop-pair.clab.yml
+          script: tests/interop/scripts/test-m107-rs-next-hop-pair.sh
+
   m55_m114_m115_m116:
     needs: [prime_dev_image]
     name: M55/M114/M115/M116 — FRR roles and capture bundle (FRR 10.7.1)

@@ -104,15 +104,13 @@ rs-config-render --context /var/lib/rs/context.yml \
     --out-dir /var/lib/rs/candidate --rtr-cache 127.0.0.1:3323
 ```
 
-**Check IPv6 next hops during the shadow trial.** The renderer requires
-ARouteServer's `strict` policy and sets `next_hop_ownership = "strict_peer"`.
-A directly connected member (for example, BIRD 2.19.3) can send its global
-IPv6 address **and** a link-local companion. The session stays Established,
-but rustbgpd rejects the pair before import policy, even if the incumbent
-accepts it. Look for `unverified_link_local_companion` in
-`rbgp rib received <member-ipv6> --rejected`. Stop cutover until the member
-advertises just its session address and you verify the routes. A site-local
-policy cannot override [next-hop ownership](../reference/configuration.md#next_hop-ownership-enforcement-next_hop_ownership-adr-0107).
+The renderer requires ARouteServer's `strict` next-hop policy and sets
+`next_hop_ownership = "strict_peer"`: a member may announce only its own
+session address as the next hop. IPv6 members such as BIRD and FRR usually
+add a link-local address; rustbgpd checks and keeps the global one. During
+the shadow trial, `rbgp rib received <member> --rejected` lists routes with
+another next hop (`foreign_next_hop`). A site-local policy cannot override
+[next-hop ownership](../reference/configuration.md#next_hop-ownership-enforcement-next_hop_ownership-adr-0107).
 
 The renderer writes `config.toml` (one `[[neighbors]]` per client with
 per-family max-prefix ceilings and a per-client import chain),

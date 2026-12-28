@@ -1245,7 +1245,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `route_server_client`  | bool     | no       | false   | Transparent route-server mode for eBGP peers (see below) |
 | `send_non_transitive_extended_communities` | bool | no | false | Permit non-transitive Extended Communities to cross a plain eBGP boundary. iBGP and `route_server_client` sessions always preserve them. Inherits from the peer-group |
 | `per_client_best`      | bool     | no       | false   | RFC 7947 §2.3.2 per-client best-path for route-server clients: advertise the best candidate allowed by export policy and the OTC egress rule of the local `role`. Requires `route_server_client = true`; inherits from the peer-group (see below) |
-| `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
+| `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its next hop is the advertising session's own address, and drops a link-local companion of a global next hop; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
 | `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. SIGHUP keeps the session up. Changing this setting on a static neighbor with `rbgp config apply` [resets its session](reload-matrix.md#neighbor-fields-that-keep-the-session). Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
@@ -3680,18 +3680,24 @@ next_hop_ownership = "strict_peer"
 ```
 
 With `"strict_peer"` set, an inbound unicast announcement is accepted only
-when every address component of its decoded wire next-hop identity is the
-advertising session's own address. The check runs **before** import policy,
-on the immutable wire value — a policy rewrite can never launder an
-unauthorized next hop — and it is fail-closed:
+when its decoded wire next hop is the advertising session's own address. The
+check runs **before** import policy, on the immutable wire value — a policy
+rewrite can never launder an unauthorized next hop — and it is fail-closed:
 
 - classic IPv4 `NEXT_HOP`, IPv6 global, and RFC 8950 IPv4-over-IPv6 forms
   must equal the session address exactly;
 - address-family differences are literal mismatches: for example, an IPv6
   `MP_REACH_NLRI` next hop on an IPv4 session is always foreign. Use same-AF
   sessions when applying `strict_peer` to both IPv4 and IPv6 unicast;
-- a global + link-local next-hop pair is always rejected: the session maps
-  to one address, so the companion is unverifiable (never silently ignored);
+- a global next hop with a link-local companion, which BIRD and FRR send on a
+  shared IPv6 LAN (RFC 2545 §3), is judged by the global address alone. An
+  accepted route keeps only that address: the companion is removed before
+  import policy and is not stored or sent to other members, whether or not it
+  belongs to the member. RFC 8950 IPv4 routes follow the same rule;
+- on an IPv6 link-local session (`interface` set), a global + link-local pair
+  is rejected as `unverified_link_local_companion`: the companion could be
+  forwarded on that interface and cannot be verified. The reason occurs only
+  on such sessions;
 - a link-local next hop is only accepted from a scoped link-local session
   with that exact address (`fe80::/10` is an identity only together with an
   interface scope);

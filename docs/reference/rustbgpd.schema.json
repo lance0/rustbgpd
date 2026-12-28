@@ -2530,7 +2530,7 @@
           "minimum": 3
         },
         "next_hop_ownership": {
-          "description": "Pre-policy `NEXT_HOP` ownership enforcement for this route-server\nclient (ADR-0107, RFC 7948 §4.8). `\"strict_peer\"` accepts a\nunicast announcement only when every address component of its\ndecoded wire next-hop identity is the advertising session's own\naddress; non-conforming announcements are rejected before import\npolicy runs, fail-closed and treat-as-withdraw for previously\naccepted identities. Requires `route_server_client = true`.\nUnset = no ownership enforcement (RFC 7947 transparency only).",
+          "description": "Pre-policy `NEXT_HOP` ownership enforcement for this route-server\nclient (ADR-0107, RFC 7948 §4.8). `\"strict_peer\"` accepts a\nunicast announcement only when its decoded wire next hop is the\nadvertising session's own address, and drops a link-local\ncompanion of a global next hop; non-conforming announcements are\nrejected before import policy runs, fail-closed and\ntreat-as-withdraw for previously accepted identities. Requires `route_server_client = true`.\nUnset = no ownership enforcement (RFC 7947 transparency only).",
           "anyOf": [
             {
               "$ref": "#/$defs/NextHopOwnershipConfig"
@@ -2775,7 +2775,7 @@
       "description": "ADR-0107 route-server `NEXT_HOP` ownership enforcement modes\n(RFC 7948 §4.8).\n\nOnly the strict pilot ships today. The broader `same_as` and\n`explicit_authorized` relationships RFC 7948 permits are deferred\nuntil a generation-consistent authoritative fleet inventory exists\n(ADR-0107 §1).",
       "oneOf": [
         {
-          "description": "Accept a unicast announcement only when its complete wire\nnext-hop identity is the advertising session's own address.",
+          "description": "Accept a unicast announcement only when its wire next hop is the\nadvertising session's own address.",
           "type": "string",
           "const": "strict_peer"
         }

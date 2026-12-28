@@ -2032,7 +2032,9 @@ mod tests {
     #[test]
     fn non_link_local_next_hop_scope_is_ignored() {
         let tables = vec![table("edge", 1000, 200, &["ipv4_unicast"])];
-        let route = scoped_route(v4_prefix(2, 24), ip("192.0.2.1"), 7);
+        let mut route = scoped_route(v4_prefix(2, 24), ip("192.0.2.1"), 7);
+        // Nor does a companion ever become the gateway.
+        route.link_local_next_hop = Some("fe80::99".parse().unwrap());
 
         let intent = project_fib_intent(&tables, &candidates(vec![route]));
 

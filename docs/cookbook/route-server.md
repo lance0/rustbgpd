@@ -511,8 +511,8 @@ set arouteserver's `rfc8950` and the renderer emits
 `families = ["ipv4_unicast", "ipv6_unicast"]` on each IPv6 session — the
 daemon negotiates the extended next hop — with `strict_peer` accepting an
 IPv4 route only when its IPv6 next hop is that session's own address.
-A global next hop accompanied by a link-local address fails this check
-even if the global address matches (`unverified_link_local_companion`).
+A member on a shared LAN usually sends a link-local address beside its
+global one; the global address decides, and the link-local one is dropped.
 Transparent export hands that IPv6 next hop on verbatim, so the shape holds
 only while every member is an RFC 8950 IPv6 session; the renderer refuses it
 as soon as an IPv4-session member exists, because that member would need
@@ -656,10 +656,10 @@ outbound filter — roles are defense in depth, not a substitute for it.
 strict-peer gate (ADR-0107) rejected them pre-policy: the announced
 NEXT_HOP is not that member's session address. A rejecting UPDATE logs at
 `warn` with the peer, prefixes, offending next-hop tuple, and a `reason`
-token (`foreign_next_hop`, `unverified_link_local_companion`,
-`unscoped_link_local`). Each reason logs only its 1st, 2nd, 4th, 8th, ...
-rejecting UPDATE per connection, with that count in `warning_updates`, so
-expect a handful of lines rather than one per UPDATE. The retained
+token (`foreign_next_hop`, `unscoped_link_local`, or, only on IPv6 link-local
+sessions, `unverified_link_local_companion`). Each reason logs only its 1st,
+2nd, 4th, 8th, ... rejecting UPDATE per connection, with that count in
+`warning_updates`, so expect a handful of lines rather than one per UPDATE. The retained
 rejected prefixes are listed by `rbgp rib received <peer> --rejected`. If
 the member legitimately points at another of its own connections (same AS,
 different port), unset the knob for that member — the strict pilot only

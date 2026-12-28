@@ -347,12 +347,11 @@ same `irrdbfilter` and `rsmorespecifics` flags: IXP Manager's BIRD template
 filters every session of an ASN by its first interface's flags, while
 rustbgpd refuses the render when they disagree. Under
 `next_hop_ownership = "strict_peer"` each session must announce its own
-router's address as the BGP next hop. An IPv6 next hop with a link-local
-companion fails this check even if its global address matches the session.
-A route whose next hop is a sibling
-router's address is rejected with the daemon's `next_hop_ownership` reason
-(`rbgp rib received <addr> --rejected`), which the Birdwatcher adapter
-reports to IXP Manager as reject reason 8, "NEXT HOP NOT PEER IP"; IXP
+router's address as the BGP next hop. If an IPv6 next hop also has a
+link-local address, only the global one is checked and kept. A route whose
+next hop is a sibling router's address is rejected with the daemon's
+`next_hop_ownership` reason (`rbgp rib received <addr> --rejected`), which
+the Birdwatcher adapter reports to IXP Manager as reject reason 8, "NEXT HOP NOT PEER IP"; IXP
 Manager's upstream BIRD templates accept such a route and tag it
 `IXP_LC_INFO_SAME_AS_NEXT_HOP` instead. With `per_client_best` and no
 Add-Path, each router receives its own best path; there is no ECMP toward
