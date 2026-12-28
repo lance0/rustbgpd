@@ -1344,6 +1344,15 @@ impl PeerManager {
                 {
                     return;
                 }
+                // Before the verdict, which can retire this session: what is
+                // retained for it belongs to this AS.
+                if self
+                    .peers
+                    .get(&peer_key)
+                    .is_some_and(|m| m.session_id() == session_id && m.pending_inbound.is_some())
+                {
+                    self.learn_remote_asn(&peer_key, peer_asn);
+                }
                 if let Some(pending) = self
                     .peers
                     .get(&peer_key)
@@ -1374,8 +1383,31 @@ impl PeerManager {
                     .get(&peer_key)
                     .is_some_and(|m| m.session_id() == session_id)
                 {
-                    self.learn_remote_asn(&peer_key, peer_asn);
-                    self.retained_dynamic_open_from(&peer_key, peer_asn);
+                    if self.retained_dynamic_open_from(&peer_key, peer_asn) {
+                        self.learn_remote_asn(&peer_key, peer_asn);
+                    } else if self
+                        .hold_for_owned_walk(SessionNotification::OpenReceived {
+                            session_id,
+                            role,
+                            peer_addr,
+                            remote_router_id,
+                            peer_asn,
+                            graceful_restart,
+                        })
+                        .is_some()
+                    {
+                        // Cease 6/7 withdraws what this one announced already.
+                        // The last session's retention then waits on, as
+                        // after a reconnect that never established.
+                        if let Some(mut retirement) =
+                            self.prepare_dynamic_notification_retirement(&peer_key)
+                        {
+                            for session in &mut retirement.sessions {
+                                session.collision_dump = true;
+                            }
+                            retirements.push(retirement);
+                        }
+                    }
                 }
             }
             SessionNotification::BackToIdle {
@@ -1924,7 +1956,7 @@ impl PeerManager {
 
     /// Record the AS in the OPEN of `peer_key`'s session. A collision
     /// candidate's counts only once it is that session.
-    fn learn_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32) {
+    pub(super) fn learn_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32) {
         let Some(managed) = self.peers.get_mut(peer_key).filter(|_| peer_asn != 0) else {
             return;
         };
