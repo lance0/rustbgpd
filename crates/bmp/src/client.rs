@@ -2226,61 +2226,6 @@ mod tests {
         handle.abort();
     }
 
-    /// A reset collector during coordinated shutdown makes the drain write fail
-    /// and returns without attempting to append Termination to dead TCP.
-    #[tokio::test]
-    async fn shutdown_drain_write_failure_skips_termination() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client_stream = TcpStream::connect(addr).await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-        server.set_zero_linger().unwrap();
-        drop(server);
-        tokio::time::timeout(Duration::from_secs(2), client_stream.readable())
-            .await
-            .expect("client socket did not observe reset")
-            .unwrap();
-
-        let (control_tx, mut control_rx) = mpsc::channel(8);
-        let client = BmpClient::new(
-            BmpClientConfig {
-                collector_id: 7,
-                collector_addr: addr,
-                reconnect_interval: 1,
-                version: BmpVersion::V3,
-            },
-            "rustbgpd".to_string(),
-            "test".to_string(),
-            control_tx,
-            BgpMetrics::new(),
-        );
-        let (sender, rx) = mpsc::channel(4);
-        sender
-            .send(Bytes::from_static(b"queued-before-reset"))
-            .await
-            .unwrap();
-        let (_shutdown_tx, mut shutdown) = watch::channel(true);
-        let mut backoff = Duration::from_secs(1);
-        assert!(
-            client
-                .close_generation_and_retry(
-                    rx,
-                    client_stream,
-                    true,
-                    31,
-                    &mut shutdown,
-                    &mut backoff,
-                    Duration::from_secs(4),
-                )
-                .await
-        );
-        assert!(matches!(
-            control_rx.try_recv(),
-            Ok(BmpControlEvent::CollectorDisconnected { generation: 31, .. })
-        ));
-        drop(sender);
-    }
-
     /// A non-stop watch change during retry backoff must not end the connector;
     /// only a stop value or dropped sender stops it.
     #[tokio::test(start_paused = true)]

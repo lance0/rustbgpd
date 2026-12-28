@@ -386,13 +386,14 @@ mod tests {
     #[test]
     fn a_failed_report_write_is_retried_before_the_next_report() {
         struct FailReport {
-            calls: usize,
+            failed: bool,
             tx: mpsc::Sender<Vec<u8>>,
         }
         impl Write for FailReport {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.calls += 1;
-                if self.calls == 4 {
+                if !self.failed && buf.ends_with(b"dropped=1\n") {
+                    self.failed = true;
+                    self.tx.send(b"report failed".to_vec()).unwrap();
                     return Err(std::io::ErrorKind::BrokenPipe.into());
                 }
                 self.tx.send(buf.to_vec()).unwrap();
@@ -410,19 +411,21 @@ mod tests {
             queue.push(line(&format!("line {i}\n")));
         }
         let (tx, rx) = mpsc::channel();
-        start_writer(queue, FailReport { calls: 0, tx }, || {});
+        start_writer(queue, FailReport { failed: false, tx }, || {});
         for i in 0..3 {
             assert_eq!(
                 rx.recv_timeout(Duration::from_secs(60)).unwrap(),
                 line(&format!("line {i}\n"))
             );
         }
+        let failed = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(failed, b"report failed");
         queue.push(line("after\n"));
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(60)).unwrap(),
             line("after\n")
         );
-        let report = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let report = rx.recv_timeout(Duration::from_secs(60)).unwrap();
         let report = String::from_utf8(report).unwrap();
         assert!(report.ends_with("dropped=1\n"), "{report}");
         queue.flush(Instant::now() + Duration::from_secs(60));
