@@ -1495,7 +1495,7 @@ mod tests {
 
     #[test]
     fn open_directory_refuses_parent_components() {
-        let error = open_directory(Path::new("/tmp/../tmp")).unwrap_err();
+        let error = open_directory(Path::new("/..")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), "is not an admissible policy source");
     }
