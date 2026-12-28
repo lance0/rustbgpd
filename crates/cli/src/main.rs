@@ -3752,6 +3752,16 @@ const REMOVED_SPELLINGS: [(&str, &str); 7] = [
 fn with_command_tip(mut error: clap::Error) -> clap::Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     if error.kind() == ErrorKind::InvalidSubcommand {
+        // The tips fit `rbgp WORD` only. A nested command's usage names its
+        // parent: `Usage: rbgp policy [OPTIONS] <COMMAND>`.
+        let nested = error.get(ContextKind::Usage).is_some_and(|usage| {
+            let usage = usage.to_string();
+            let word = usage.split_whitespace().nth(2);
+            word.is_some_and(|word| !word.starts_with(['[', '<']))
+        });
+        if nested {
+            return error;
+        }
         let Some(ContextValue::String(name)) = error.get(ContextKind::InvalidSubcommand) else {
             return error;
         };
@@ -11861,6 +11871,8 @@ printf '%s\n' "${COMPREPLY[@]}"
     #[test]
     fn common_wrong_subcommands_suggest_the_read_command() {
         for (wrong, expected) in [
+            ("show", "use `rbgp neighbor`"),
+            ("monitor", "use `rbgp watch`"),
             ("peer", "use `rbgp neighbor`"),
             ("peers", "use `rbgp neighbor`"),
             ("interface", "use `rbgp neighbor`"),
@@ -11879,6 +11891,22 @@ printf '%s\n' "${COMPREPLY[@]}"
                     "{wrong}: stale suggestion {stale}: {rendered}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_nested_wrong_subcommand_gets_no_top_level_tip() {
+        for args in [
+            &["rbgp", "policy", "show"][..],
+            &["rbgp", "-j", "policy", "chain", "ls"],
+            &["rbgp", "config", "monitor"],
+        ] {
+            let error = match cli_command("rbgp").try_get_matches_from(args) {
+                Ok(_) => panic!("wrong subcommand parsed: {args:?}"),
+                Err(error) => error,
+            };
+            let before = error.to_string();
+            assert_eq!(with_command_tip(error).to_string(), before, "{args:?}");
         }
     }
 

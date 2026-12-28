@@ -219,6 +219,23 @@ to the socket path, which the daemon's HTTP/2 stack rejects as malformed. Both
 scripts set `grpc.default_authority` for `unix:` targets; any valid host token
 works, since it is never used for routing on a Unix socket.
 
+## Watch events from Python
+
+`stream.initial_metadata()` waits for the response headers of `WatchEvents`,
+but returns `()` without an exception if the daemon is unreachable or refuses
+the call. Check the stream before you read the state again or reset the
+reconnect delay:
+
+```python
+stream = events.WatchEvents(request)
+stream.initial_metadata()
+if not stream.is_active():
+    raise ConnectionError(f"{stream.code()}: {stream.details()}")
+```
+
+When the daemon stops, the loop over the stream ends without an exception or
+with `UNAVAILABLE`. Reconnect in both cases.
+
 ## Authorization tiers
 
 `docs/reference/grpc-method-inventory.json` is the machine-readable tier

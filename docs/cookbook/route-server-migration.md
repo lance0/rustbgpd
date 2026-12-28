@@ -373,6 +373,10 @@ where path hiding must be mitigated,
 - The closest mapping for transparent route-server export is
   `route_server_client = true` on each member; also set
   `role = "route_server"` so RFC 9234 role negotiation is explicit.
+  With this role, rustbgpd adds the OTC attribute (35) to IPv4 and IPv6
+  unicast routes, even for a member that sends no Role, as RFC 9234 requires.
+  OpenBGPD adds none without a `role`, so expect the difference on the
+  wire; `rbgp rib sent` does not show OTC.
   The flags are not a complete policy conversion. As with OpenBGPD's
   `transparent-as`, a member's `NO_EXPORT` and `NO_ADVERTISE` pass through to
   the other members by default
@@ -387,10 +391,21 @@ where path hiding must be mitigated,
   `export_policy_chain`; translate the policy itself by hand to `.rpol`.
 - `rde evaluate all` maps to `per_client_best = true` for a member that cannot
   receive Add-Path. Prefer negotiated Add-Path where the member supports it.
+  One difference is expected: if a member's own path wins, `per_client_best`
+  sends that member the next permitted path. OpenBGPD sends it none.
+- `max-prefix N` counts received prefixes before the filters. Map it to
+  `max_prefixes_received_ipv4_unicast` and `max_prefixes_received_ipv6_unicast`.
+  `max_prefixes` counts accepted prefixes only, so a member that leaks
+  prefixes your filters reject would stay up. OpenBGPD counts both families
+  of a session together, and gives `restart` in minutes;
+  `max_prefix_restart_seconds` is in seconds.
 - A neighbor configured `down` maps to `admin_down = true`.
 - Translate authentication, timers, max-prefix limits, and address-family
   enablement peer by peer. The importer cannot inventory or warn about omitted
   OpenBGPD-only settings for you.
+- To keep an OpenBGPD session up but send nothing to a migrated member, put
+  `deny quick to <member>` before the other outbound rules and run
+  `bgpctl reload`. Without `quick`, a later `allow` wins.
 
 For an OpenBGPD **member**, put `enforce neighbor-as no` in the neighbor
 block for each transparent route server. Otherwise OpenBGPD 9.3 can reset
@@ -865,6 +880,9 @@ return the members in this order, so that they always have a path:
      rbgp policy chain set-export --neighbor <member> shadow-receive-only
      ```
 
+     This saves a chain on the neighbor, in place of an inherited one, and
+     rewrites the config file without your comments.
+
    - **Take the session down:**
 
      ```bash
@@ -877,9 +895,14 @@ return the members in this order, so that they always have a path:
    `Idle (Admin)` after `disable`. The member still holds its full route count
    from the incumbent, and that session has not flapped.
 
-Once the cause is fixed, restore the member's export chain, or remove
-`admin_down`, reload, and run `rbgp neighbor <member> enable` if it is still
-disabled.
+Once the cause is fixed, undo the step you chose:
+
+- After `set-export`, run `rbgp policy chain clear-export --neighbor <member>`
+  if the member inherited its chain from a peer group or the global chain. If
+  it had its own chain, set that one again with `set-export`: clearing it can
+  leave the export unfiltered.
+- After `disable`, remove `admin_down`, reload, and run
+  `rbgp neighbor <member> enable` if it is still disabled.
 
 [openbgpd-bgpctl-out]: https://man.openbsd.org/OpenBSD-7.7/bgpctl.8#out
 [openbgpd-dump]: https://man.openbsd.org/OpenBSD-7.7/bgpd.conf.5#dump

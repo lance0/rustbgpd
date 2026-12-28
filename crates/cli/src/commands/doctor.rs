@@ -1955,7 +1955,15 @@ fn last_transition_by_peer(
         }
         let time = event["timestamp"].as_str().and_then(|s| s.parse().ok());
         if let (Some(state), Some(time)) = (event["new_state"].as_str(), time) {
-            transitions.insert(peer, (state, time));
+            // Without a TCP connection the session stays in Connect or moves
+            // between Connect and Active on every retry. Date the outage.
+            let dialing = |state| matches!(state, "connect" | "active");
+            let retry = dialing(state) && event["old_state"].as_str().is_some_and(dialing);
+            let since = match transitions.get(peer) {
+                Some(&(last, since)) if retry && dialing(last) => since,
+                _ => time,
+            };
+            transitions.insert(peer, (state, since));
         } else {
             transitions.remove(peer);
         }
@@ -2586,7 +2594,7 @@ fn md5_connect_check(
         name: format!("peer.{identity}.md5_password"),
         status: CheckStatus::Warn,
         detail: format!(
-            "peer {identity} has TCP MD5 configured and is in Connect; confirm the MD5 password matches on both sides (the password is not printed). The kernel drops mismatched packets before BGP can send a NOTIFICATION. Run 'nstat -az TcpExtTCPMD5Failure' to check for a rising count."
+            "peer {identity} has TCP MD5 configured and is in Connect; confirm the MD5 password matches on both sides (the password is not printed). The kernel drops mismatched packets before BGP can send a NOTIFICATION. Run 'nstat -az TcpExtTCPMD5Failure TcpExtTCPMD5NotFound' to check for a rising count (wrong password, or none sent); without nstat, read /proc/net/netstat."
         ),
     })
 }
@@ -3126,8 +3134,8 @@ fn rpki_cache_session_checks(
                         format!(
                             "RTR session down; the contribution accepted {}s ago is retained and \
                              still used for validation until a reconnect replaces or flushes it \
-                             or the effective expire (bgp_rpki_cache_effective_expire_seconds) \
-                             passes; run rbgp rpki caches",
+                             or the effective expire (bgp_rpki_cache_effective_expire_seconds \
+                             in rbgp metrics) passes; run rbgp rpki caches",
                             accepted.age_seconds
                         ),
                     ),
@@ -5361,19 +5369,23 @@ fn transaction_check(
     };
     let id = redact_text(&confirmation.confirm_id);
     let deadline = confirmation.deadline_unix_seconds;
+    let deadline_label = crate::commands::config::format_unix_utc(deadline).map_or_else(
+        || format!("unix {deadline}"),
+        |utc| format!("unix {deadline} ({utc})"),
+    );
     let outcome = match S::try_from(confirmation.status).ok()? {
         S::Pending if deadline == 0 => "is still applying; wait for commit".to_owned(),
         S::Pending if deadline <= now => format!(
-            "is still pending at or past its deadline (unix {deadline}); check rollback progress"
+            "is still pending at or past its deadline ({deadline_label}); check rollback progress"
         ),
         S::Pending => format!(
-            "is pending until unix {deadline}; verify the change before confirming or aborting"
+            "is pending until {deadline_label}; verify the change before confirming or aborting"
         ),
         S::AutoReverted
             if deadline != 0 && now.checked_sub(deadline).is_some_and(|age| age <= 3600) =>
         {
             format!(
-                "automatically rolled back after its deadline (unix {deadline}); verify the restored configuration"
+                "automatically rolled back after its deadline ({deadline_label}); verify the restored configuration"
             )
         }
         S::AutoRevertFailed | S::AbortFailed => format!(
@@ -8080,7 +8092,10 @@ remote_asn = 65003
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("both sides"), "{}", check.detail);
         assert!(
-            check.detail.contains("nstat -az TcpExtTCPMD5Failure"),
+            check
+                .detail
+                .contains("nstat -az TcpExtTCPMD5Failure TcpExtTCPMD5NotFound")
+                && check.detail.contains("/proc/net/netstat"),
             "{}",
             check.detail
         );
@@ -10352,6 +10367,63 @@ remote_asn = 65003
     }
 
     #[test]
+    fn config_transaction_check_includes_utc_deadline() {
+        let resp = Ok(crate::proto::ConfigTransactionStatusResponse {
+            confirmation: Some(crate::proto::ConfigTransactionConfirmation {
+                status: crate::proto::ConfigTransactionConfirmationStatus::Pending as i32,
+                confirm_id: "deploy-1".to_string(),
+                deadline_unix_seconds: 1800,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let check = transaction_check(&resp, 1000).expect("pending check");
+        assert!(
+            check
+                .detail
+                .contains("pending until unix 1800 (1970-01-01T00:30:00Z)"),
+            "expected UTC timestamp alongside unix deadline: {}",
+            check.detail
+        );
+    }
+
+    /// A dial that gets no answer re-enters Connect. A refused one alternates
+    /// with Active. Neither starts a new outage; a new incarnation does.
+    #[test]
+    fn repeated_dials_keep_the_start_of_the_outage() {
+        let event = |time: &str, old: &str, new: &str| {
+            serde_json::json!({
+                "peer_address": "10.0.0.2", "timestamp": time,
+                "event_type": "session_state_changed", "old_state": old, "new_state": new
+            })
+        };
+        let since = |events: &[serde_json::Value], state| {
+            state_entry_time(
+                last_transition_by_peer(events, false).get("10.0.0.2"),
+                state,
+            )
+        };
+        let mut events = vec![
+            event("100", "idle", "connect"),
+            event("130", "connect", "connect"),
+            event("500", "connect", "connect"),
+        ];
+        assert_eq!(since(&events, "Connect"), Some(100));
+        events.push(event("501", "connect", "active"));
+        assert_eq!(since(&events, "Active"), Some(100));
+        assert_eq!(since(&events, "Connect"), None);
+        events.push(event("531", "active", "connect"));
+        assert_eq!(since(&events, "Connect"), Some(100));
+
+        events.push(event("600", "connect", "open_sent"));
+        assert_eq!(since(&events, "OpenSent"), Some(600));
+        events.push(event("601", "open_sent", "active"));
+        assert_eq!(since(&events, "Active"), Some(601));
+        events.push(event("700", "idle", "connect"));
+        assert_eq!(since(&events, "Connect"), Some(700));
+    }
+
+    #[test]
     fn session_evidence_maps_keep_latest_transition_and_latest_actual_loss() {
         let events = vec![
             serde_json::json!({
@@ -10832,6 +10904,7 @@ paths = ["x"]
         );
         assert!(checks[1].detail.contains("accepted 900s ago is retained"));
         assert!(checks[1].detail.contains("rbgp rpki caches"));
+        assert!(checks[1].detail.contains("in rbgp metrics"));
 
         // Down with nothing retained, a missing row, and a failed RPC all
         // warn rather than pass silently.

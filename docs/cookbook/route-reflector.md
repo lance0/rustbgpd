@@ -279,7 +279,33 @@ negotiated. Compare the paths, not the numeric path IDs assigned by
 different speakers. Check VPN route distinguishers, labels and route
 targets separately, then check the active routes in each customer VRF.
 A live `rbgp diff advertised` comparison alone cannot verify the
-reflection attributes or the client's choice.
+reflection attributes or the client's choice. It covers unicast only.
+With FRR it can also report a client's own routes: FRR sends them back to
+clients that share an update group, and the client discards them.
+
+### Cutover and rollback
+
+Two clients exchange routes only through a reflector that both use, or
+through reflectors that pass routes to each other. The old and the new pair
+don't do that if they have no session between them, or if they share a
+`cluster_id`: each then drops the other's reflected routes (RFC 4456). A
+client that uses only the new pair and one that uses only the old pair lose
+each other's routes. So first connect **every** peer of the old pair to both
+pairs, then remove the old one:
+
+1. **Add the new pair.** Give it its final export policy while the clients
+   still reject its routes, and check that it receives the routes of every
+   client in each family. Then let one client at a time accept its routes,
+   with the old sessions still up. Check IPv4, IPv6 and VPN paths from it.
+2. **Remove the old pair.** Start only when every client accepts routes from
+   the new pair. Shut down the old sessions on one client at a time and check
+   the routes of the others.
+
+To **roll back**, reverse the order. Restore the old sessions on every client
+and check that the old pair has all routes again. Only then disconnect the
+new pair, with `rbgp neighbor <client> disable --reason "rollback"` on each
+new reflector. This lasts until the daemon restarts. To keep it, set
+`admin_down = true` in the config.
 
 The [runnable v0.75.0-to-pinned-main upgrade trial](../../tests/interop/scripts/rr-upgrade-bmp-trial.md#verified-upgrade-trial)
 demonstrates equality and a configured CLUSTER_LIST difference using the

@@ -12,6 +12,7 @@ Find the guide, reference, or evidence for the task at hand.
 
 | Symptom or task | Start here |
 |---|---|
+| Session stays in Connect or Active | [Check reachability, MD5 and GTSM](reference/operations.md#debugging-a-session-that-wont-establish) with `rbgp neighbor PEER` and `rbgp doctor`. |
 | Session up, zero routes | Check [negotiated families](reference/operations.md#check-session-status) with `rbgp neighbor PEER`, then [rejections](how-to/explain.md#filtered-routes) with `rbgp rib received PEER --rejected`. |
 | Missing prefix | [Why did this path win?](how-to/explain.md#best-path-explain) · [Did we advertise it to this member or client?](how-to/explain.md#export-explain) · [Which import rule matched?](how-to/explain.md#import-explain) · [Rule hit counters](reference/rpol-language.md#live-per-term-policy-counters) |
 | Exchange member | [Transparent ASN and next hop, alternate paths](cookbook/route-server.md) · [Skip one ASN with a large community](cookbook/route-server.md#member-set-control-communities) · [Prefix limits and warnings](reference/operations.md#peer-max-prefix-exceeded) · [RPKI and ROA changes](cookbook/route-server.md#before-the-first-rpki-table-arrives) |

@@ -103,7 +103,10 @@ $ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
 $ rbgp neighbor
 ```
 
-All PEs `Established`. The per-peer detail view (`rbgp neighbor 10.0.0.11`)
+All PEs `Established`. `Tx Pfx` and `Prefixes Sent` count unicast only; list
+the reflected VPN routes with `rbgp rib vpn advertised PEER`.
+
+The per-peer detail view (`rbgp neighbor 10.0.0.11`)
 shows each PE's `Update Group` line: since
 [ADR-0099](../adr/0099-update-groups-v2.md), RTC negotiation is part
 of the group key, **not** a per-peer fallback — PEs with entirely

@@ -336,7 +336,7 @@ The API uses gRPC status codes consistently across services:
 | `INVALID_ARGUMENT` | Client-supplied request data is malformed, missing, out of range, uses an unsupported enum value, or combines incompatible filters | Fix the request; do not retry unchanged |
 | `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route. On `ExplainAdvertisedRoute`, a configured neighbor whose session is not Established also returns `NOT_FOUND` (`peer not registered for outbound updates`) | Fix the request. For a repeated delete, the object is already gone. For `ExplainAdvertisedRoute`, `GetNeighborState` tells an unknown neighbor from one that is down |
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range | The existing object can have other settings: read it before you treat the call as done |
-| `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, read the configuration again, build the candidate from it, plan and apply. Otherwise the message names what must change first; do not retry unchanged unless the method's section below lists the condition as transient |
+| `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, the daemon restarted or another change came first. Add such a change to your [candidate's source](#configservice), or the candidate undoes it. Then plan again and check the listed changes before you apply. Otherwise the message names what must change first; do not retry unchanged unless the method's section below lists the condition as transient |
 | `ABORTED` | A listing or policy dry run lost its consistency check, or a later `PrepareRestart` or cancel superseded this call. | For `WALK_INVALIDATED` (the routes, policy, dataset, session or lease changed, or the daemon restarted), discard partial results and restart the walk. On unicast route lists, `live_paging` allows table changes. For `PrepareRestart`, check who changed the preparation. |
 | `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window cap is reached (64 live owners, 16,384 keys per owner, 64 live windows per owner, 4,096 total). The refused request changed nothing. | Make the request smaller, close unused streams, name a `path_id` for the explain, or wait for leases or windows to expire. Then retry with backoff |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read, or the client's own deadline, expired; this does not mean the targeted runtime state is absent | Retry a read. After a change the outcome is unknown: read the state back first. `DisableNeighbor` with the trailing metadata `rustbgpd-neighbor-outcome: disabled` took effect; do not repeat it |
@@ -360,7 +360,9 @@ forms), `ConfirmConfigTransaction`, `AbortConfigTransaction`,
 `google.rpc.ErrorInfo` detail in `grpc-status-details-bin` for service
 errors. Match `domain = "rustbgpd"` and `reason`, not the message. The
 detail repeats the status message. A rejected plan in a successful response
-is not an RPC error.
+is not an RPC error: plan and apply, unary or streamed, then return gRPC
+`OK` with `status = CONFIG_TRANSACTION_PLAN_STATUS_REJECTED` and change
+nothing. Check `status` after every call.
 
 | Reason | Client action |
 |---|---|
@@ -371,7 +373,7 @@ is not an RPC error.
 | `CONFIG_RETRY_LATER` | Back off before retrying; the request left no lasting change. If it keeps failing, act as for `CONFIG_OPERATOR_REQUIRED`. A streamed apply consumes its token at handoff, so a retry may need a new plan. Check the compensation trailer below. |
 | `CONFIG_OPERATOR_REQUIRED` | Check the daemon, storage, external files and runtime preconditions before resubmitting. |
 | `CONFIG_OUTCOME_UNKNOWN` | Check status, history and running state before resubmitting. The operation may still be running or need recovery. |
-| `CONFIG_ACCESS_DENIED` | Use an authenticated listener that is not read-only and a principal authorized for the operation. |
+| `CONFIG_ACCESS_DENIED` | Use an authenticated listener that is not read-only and a principal authorized for the operation. A refusal by role or listener tier is `PERMISSION_DENIED` without `ErrorInfo`. |
 | `WALK_INVALIDATED` | On `ABORTED` from a paged listing or policy dry run, discard partial results and restart at the first page. |
 
 For these `RESOURCE_EXHAUSTED` refusals, injection calls and `WatchEvents`
@@ -1025,7 +1027,11 @@ output; `GetEffectiveConfig` is the one deliberate full-document export
 — it returns the effective running config as normalized TOML with
 defaults resolved (selected default-empty policy lists may be omitted) and
 secret material replaced with `<redacted>` before it leaves the daemon
-(`rbgp config effective`). The two shipped
+(`rbgp config effective`). Do not use this output as a candidate: it sets
+every resolved default on each neighbor, so the plan modifies neighbors you did
+not touch and they stop following their peer group. A `<redacted>` secret
+is refused. Edit a copy of the daemon's config file, or the source you render
+it from. To add one neighbor, `NeighborService.AddNeighbor` is enough. The two shipped
 full-document consumers (`rbgp config effective` and `rbgp doctor`) accept
 at most 384 MiB of TOML plus its protobuf envelope; other config RPC clients
 retain tonic's 4 MiB decode default.
@@ -1791,6 +1797,7 @@ mask naming each selected supported override (empty only when none are selected)
 
 The bundled `rbgp neighbor add` command always sends `intent` with a present
 mask, even when no overrides are selected. It does not retry another payload.
+The daemon always dials TCP port 179; a neighbor has no port setting.
 
 On create, an absent or zero `NeighborConfig.max_prefixes` inherits the
 peer-group limit. On read, check field presence: absent means unlimited,
@@ -4221,7 +4228,8 @@ fields are removed, and their numbers and names are reserved.
 | `BgpEvent.severity` | `EVENT_SEVERITY_INFO`, or `EVENT_SEVERITY_WARNING` for the event rows marked `WARNING` below. `EVENT_SEVERITY_ERROR` is reserved and never returned; `EVENT_SEVERITY_UNSPECIFIED` is not emitted by a current daemon. |
 | `BgpEvent.stream_lag`, `StreamLagEvent.source_category` | `stream_lag` is present only on `BGP_EVENT_TYPE_STREAM_LAGGED`, instead of a data payload. `source_category` equals the envelope category: `EVENT_CATEGORY_ROUTE`, `EVENT_CATEGORY_SESSION`, `EVENT_CATEGORY_POLICY`, `EVENT_CATEGORY_DATAPLANE`, `EVENT_CATEGORY_EVPN`, or `EVENT_CATEGORY_BFD`. Both dataplane sources use `EVENT_CATEGORY_DATAPLANE`. The warning counts skipped events before filtering; BFD and per-route FIB also report bridge loss before the next surviving event. |
 | `RouteEvent.event_type` | Uses a different enum from the envelope: `ROUTE_EVENT_TYPE_ADDED` when a unicast prefix gains a best path, `ROUTE_EVENT_TYPE_WITHDRAWN` when it loses its last best path, `ROUTE_EVENT_TYPE_BEST_CHANGED` when a previous and current best both exist, or `ROUTE_EVENT_TYPE_POLICY_FILTERED` for an outbound policy denial. Never zero. |
-| `SessionEvent.event_type` | Same type as the envelope: the eight lifecycle types listed under `ListSessionEvents` below. Entering or leaving Established gives `BGP_EVENT_TYPE_SESSION_ESTABLISHED` or `BGP_EVENT_TYPE_SESSION_LOST`; a promotion snapshot gives `BGP_EVENT_TYPE_SESSION_STATE_CHANGED` even if the new primary is already Established. |
+| `SessionEvent.event_type` | Same type as the envelope: the eight lifecycle types listed under `ListSessionEvents` below. Entering or leaving Established gives `BGP_EVENT_TYPE_SESSION_ESTABLISHED` or `BGP_EVENT_TYPE_SESSION_LOST`; a promotion snapshot gives `BGP_EVENT_TYPE_SESSION_STATE_CHANGED` even if the new primary is already Established. `ListSessionEvents` also returns it inside a `BgpEvent`, as `session`. |
+| `SessionEvent.old_state`, `SessionEvent.new_state` | Strings, not the `SessionState` enum: `idle`, `connect`, `active`, `open_sent`, `open_confirm`, `established`, or empty when there is no such state. |
 | `NotificationEvent.event_type` | `BGP_EVENT_TYPE_NOTIFICATION_SENT` when the local writer accepts the frame (not confirmation of delivery), or `BGP_EVENT_TYPE_NOTIFICATION_RECEIVED` when the peer sends it. Live only. |
 | `SessionEvent.session_role`, `NotificationEvent.session_role` | `primary` for the managed session (including a candidate after promotion commits), `inbound_candidate` for a candidate before promotion. Lifecycle state changes and max-prefix warnings carry the role; peer added, removed, enabled and disabled events leave it empty. NOTIFICATION events always carry the source session's role. |
 | `PolicyEvent.event_type`, `PolicyEvent.target_type` | Always `BGP_EVENT_TYPE_POLICY_CHANGED`. `target_type` identifies the edited object: `policy`, `neighbor_set`, `peer_group`, `global_import_chain`, `global_export_chain`, `neighbor_import_chain`, `neighbor_export_chain`, or `neighbor_peer_group`. A neighbor-scoped target can be `interface NAME` without a peer address. |
@@ -4318,7 +4326,10 @@ There is no durable event cursor. A client that reconnects opens and buffers a
 new live stream first, waits for the `WatchEvents` response headers (sent only
 after the daemon has subscribed to every requested source; no event is sent at
 stream start), then re-reads the state it needs and applies the buffered
-events, reconciling any overlap. The separate RPCs give no atomic
+events, reconciling any overlap. When the daemon stops, the stream ends normally
+or with `UNAVAILABLE`; reconnect after both. In Python, see
+[how to tell that the stream is open](../../examples/python-client/README.md#watch-events-from-python).
+The separate RPCs give no atomic
 handoff: a change between a state read and a later stream open is lost with no
 lag signal. gNMI `Subscribe` ON_CHANGE subscribes before its snapshot
 internally. BMP to a collector, Prometheus, and the daemon logs

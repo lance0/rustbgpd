@@ -820,6 +820,14 @@ pub async fn status(connection: Connection, json: bool) -> Result<(), CliError> 
         output::print_text(&resp.human_text)?;
         print_confirmation(resp.confirmation.as_ref(), "")?;
     }
+    // No deadline yet means that the change is still being applied.
+    let window = resp
+        .confirmation
+        .as_ref()
+        .filter(|confirmation| confirmation.deadline_unix_seconds > 0);
+    if let Some(footer) = confirm_window_footer(window) {
+        crate::output::print_next_step(json, &footer);
+    }
     Ok(())
 }
 

@@ -30,6 +30,8 @@ Count received paths, not just winning prefixes. On the 50-client reflector, usi
 
 Clients with the same export policy can share an outbound table. Distinct policies, Add-Path send, EVPN and FlowSpec can each add storage per receiver.
 
+In the [calibration runs](../perf/artifacts/host-sizing-2026-12/README.md), 50,000 VPNv4 routes to one client peaked about 40 MiB above an empty session pair, and each additional client of 20,000 IPv4 routes held about 0.18 MiB. All routes shared their attributes, and export reloads were not included, so expect more. No reflector with 100 clients or a VPNv4 fleet was measured: start from the 50-client row and test.
+
 Replay your busiest day, including a reload and a large peer reconnect. Check both the service's memory group (cgroup), which includes TCP buffers, and the process's resident memory (RSS), which can include shared pages charged elsewhere. Use this planning rule, not a guarantee:
 
 **Starting limit = 1.5 × the larger of peak cgroup memory and peak RSS.** Round up.

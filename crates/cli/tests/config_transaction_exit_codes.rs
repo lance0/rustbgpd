@@ -445,6 +445,35 @@ async fn unrecognized_receipt_status_fails_closed_after_printing() {
     }
 }
 
+/// Nothing can be confirmed before the deadline is set.
+#[tokio::test]
+async fn status_names_confirm_and_abort_once_the_window_is_open() {
+    let server = test_support::spawn_mock_server(None).await;
+    for (deadline, json, hint) in [(1800, false, true), (0, false, false), (1800, true, false)] {
+        *server.state.config_status_confirmation.lock().await =
+            Some(proto::ConfigTransactionConfirmation {
+                status: proto::ConfigTransactionConfirmationStatus::Pending as i32,
+                confirm_id: "deploy-1".to_string(),
+                deadline_unix_seconds: deadline,
+                ..Default::default()
+            });
+        let mut args = vec!["config", "status"];
+        if json {
+            args.push("--json");
+        }
+        let output = run(&server.addr, &args).await;
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.contains("rbgp config confirm deploy-1")
+                && stderr.contains("rbgp config abort deploy-1"),
+            hint,
+            "{stderr}"
+        );
+        assert_eq!(stderr.is_empty(), !hint, "{stderr}");
+    }
+}
+
 #[tokio::test]
 async fn remaining_config_documents_preserve_plain_and_versioned_payloads() {
     let server = test_support::spawn_mock_server(None).await;
