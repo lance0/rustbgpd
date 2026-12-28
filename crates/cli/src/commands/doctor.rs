@@ -5095,7 +5095,7 @@ fn daemon_healthy_check(
                         "running daemon healthy on retry {summary}; the first GetHealth attempt was \
                          unavailable: {}. A single miss is expected while a reload settles; \
                          repeated misses point at a busy or wedged core actor",
-                        miss.message()
+                        redact_status(miss)
                     ),
                 ),
                 (true, None) => (CheckStatus::Ok, format!("running daemon healthy {summary}")),
@@ -5110,13 +5110,13 @@ fn daemon_healthy_check(
                 (Some(reason), _) => format!(
                     "daemon not ready ({reason}): {}; readiness stays red until the daemon \
                      exits",
-                    error.message()
+                    redact_status(error)
                 ),
                 (None, Some(miss)) => format!(
                     "health RPC failed: {} (retried once after the first attempt was \
                      unavailable: {})",
                     redact_status(error),
-                    miss.message()
+                    redact_status(miss)
                 ),
                 (None, None) => format!("health RPC failed: {}", redact_status(error)),
             },
@@ -7671,6 +7671,14 @@ address = "192.0.2.1"
             .filter(|line| line.contains("failed: {e"))
             .collect();
         assert!(unchecked.is_empty(), "{unchecked:#?}");
+        // Besides `redact_status` itself, only the four refusals of this
+        // connection's credentials or role print the bare message: it says
+        // what to fix, for example `invalid bearer token`.
+        let bare: usize = sources
+            .iter()
+            .map(|source| source.matches(".message()").count())
+            .sum();
+        assert_eq!(bare, 2 + 4);
 
         let status = tonic::Status::internal("bearer abc123");
         let detail = daemon_healthy_check(Err(&status), None).detail;
@@ -13121,7 +13129,8 @@ paths = ["x"]
             "{detail}"
         );
         assert!(
-            detail.contains("unavailable: transient health failure"),
+            detail.contains("attempt was unavailable: code: ")
+                && detail.contains("message: \"transient health failure\""),
             "{detail}"
         );
     }
@@ -13277,6 +13286,17 @@ paths = ["x"]
         let immediate = daemon_healthy_check(Err(&internal), None);
         assert_eq!(immediate.status, CheckStatus::Fail);
         assert!(!immediate.detail.contains("retried"));
+
+        // The first attempt can hold a credential as well as the last one.
+        let secret = tonic::Status::unavailable("upstream refused Bearer abc123");
+        for check in [
+            daemon_healthy_check(Err(&internal), Some(&secret)),
+            daemon_healthy_check(Err(&secret), Some(&secret)),
+            daemon_healthy_check(Ok(&healthy), Some(&secret)),
+        ] {
+            assert!(!check.detail.contains("abc123"), "{}", check.detail);
+            assert!(check.detail.contains("[REDACTED]"), "{}", check.detail);
+        }
     }
 
     #[tokio::test]
