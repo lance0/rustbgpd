@@ -9301,6 +9301,46 @@ mod tests {
             merge_validation_deltas(Rpki(None), rpki_delta(&[vrp(24)]), usize::MAX),
             Rpki(None)
         ));
+        for (older, newer) in [(Aspa(None), asns(2)), (asns(2), Aspa(None))] {
+            assert!(matches!(
+                merge_validation_deltas(older, newer, usize::MAX),
+                Aspa(None)
+            ));
+        }
+    }
+
+    /// A pass that failed or was dropped must not hold back the changes that
+    /// waited for it: they would keep a stale validation state.
+    #[tokio::test]
+    async fn a_failed_revalidation_pass_releases_the_waiting_delta() {
+        use futures::FutureExt as _;
+
+        let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
+        let mut queue = ValidationRefreshQueue::new(peer_mgr_tx);
+        let mut sent = |expected: u8| {
+            let Ok(PeerManagerCommand::SoftResetImportValidationDependents {
+                delta: rustbgpd_transport::ValidationDelta::Rpki(Some((vrps, _))),
+                reply,
+            }) = peer_mgr_rx.try_recv()
+            else {
+                panic!("the /{expected} delta reaches the peer manager");
+            };
+            assert_eq!(vrps.to_vec(), vec![vrp(expected)]);
+            reply
+        };
+        queue.push(rpki_delta(&[vrp(24)]), usize::MAX).await;
+        for (running, waiting, failed) in [(24, 25, true), (25, 26, false)] {
+            let reply = sent(running);
+            queue.push(rpki_delta(&[vrp(waiting)]), usize::MAX).await;
+            if failed {
+                reply.send(Err("refresh failed".to_string())).unwrap();
+            } else {
+                drop(reply);
+            }
+            let outcome = queue.finished().await;
+            assert!(queue.complete(outcome).now_or_never().is_some());
+        }
+        sent(26);
     }
 
     /// A session-side delta merged past the size of the table it leads to
@@ -10692,6 +10732,89 @@ mod tests {
         );
     }
 
+    /// A reload refused because a transaction was open read no file, so what
+    /// still waits for a restart is what the reload before it found.
+    #[test]
+    fn only_a_reload_that_read_the_file_replaces_the_pending_restart_fields() {
+        for (bucket, kept) in [("transaction.preflight", true), ("parse.preflight", false)] {
+            let pending = vec!["[global].cluster_id".to_string()];
+            let state: LastSighupReloadState =
+                Arc::new(Mutex::new(Some(rustbgpd_api::proto::SighupReloadRecord {
+                    pending_restart_required_fields: pending.clone(),
+                    ..Default::default()
+                })));
+            publish_last_sighup(
+                &state,
+                rustbgpd_api::proto::SighupReloadRecord {
+                    failure_bucket: bucket.to_string(),
+                    ..Default::default()
+                },
+            );
+            let state = state.lock().unwrap();
+            let record = state.as_ref().unwrap();
+            assert_eq!(record.failure_bucket, bucket);
+            let expected = if kept { pending } else { Vec::new() };
+            assert_eq!(record.pending_restart_required_fields, expected, "{bucket}");
+        }
+    }
+
+    /// `rbgp reload` turns these codes into its advice and exit status.
+    #[tokio::test]
+    async fn failed_reload_records_name_their_reason_and_step() {
+        let failed = |bucket, error| {
+            Ok(Err(SighupReloadError::Failed(reload::ReloadStepFailure {
+                bucket,
+                target: String::new(),
+                error,
+            })))
+        };
+        let text = || "text".to_string();
+        let panicked = tokio::spawn(async { panic!("injected reload panic") })
+            .await
+            .unwrap_err();
+        for (outcome, expected) in [
+            (
+                Ok(Err(SighupReloadError::CoordinatorClosed)),
+                ["coordinator_closed", "coordinator", "[config]"],
+            ),
+            (
+                failed("authority.preflight", ReloadStepError::Rejected(text())),
+                ["authority_unavailable", "authority.preflight", "[config]"],
+            ),
+            (
+                failed("evpn_runtime.apply", ReloadStepError::NotAccepted(text())),
+                [
+                    "step_not_accepted",
+                    "evpn_runtime.apply",
+                    "[[evpn_instances]]",
+                ],
+            ),
+            (
+                failed(
+                    "grpc_credentials.reload",
+                    ReloadStepError::AcknowledgementLost,
+                ),
+                [
+                    "acknowledgement_lost",
+                    "grpc_credentials.reload",
+                    "[global.telemetry]",
+                ],
+            ),
+            (Err(panicked), ["task_failed", "reload.task", "[config]"]),
+        ] {
+            let record =
+                last_sighup_record(SystemTime::now(), &outcome, &SighupReloadTrace::default());
+            assert_eq!(
+                [
+                    record.reason_code.as_str(),
+                    record.failure_bucket.as_str(),
+                    record.failure_target.as_str(),
+                ],
+                expected
+            );
+        }
+    }
+
     #[test]
     fn compound_rejection_record_uses_closed_reason_and_section_target() {
         let trace = SighupReloadTrace {
@@ -11173,6 +11296,52 @@ mod tests {
             "keepalive task must complete ticks while SIGHUP config read is blocked"
         );
         assert_eq!(reloaded.config_ref().global.asn, 65000);
+    }
+
+    /// The daemon keeps serving with the old credentials when the reader of
+    /// the new ones panics.
+    #[tokio::test]
+    async fn a_panicked_credential_reader_fails_the_reload_and_keeps_the_generation() {
+        use rustbgpd_api::credentials::{CredentialSource, CredentialStore};
+
+        let _serial = SIGHUP_CREDENTIAL_HOOK_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "initial token").unwrap();
+        let store = CredentialStore::stage(vec![CredentialSource {
+            token_file: Some(token.clone()),
+            tls: None,
+        }])
+        .unwrap();
+        std::fs::write(&token, "rotated token").unwrap();
+        *SIGHUP_CREDENTIAL_READ_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Box::new(|| panic!("injected credential reader panic")));
+        let error = reload_sighup_credentials(store.clone()).await.unwrap_err();
+        assert!(error.contains("credential reload reader failed"), "{error}");
+        assert_eq!(store.load().sequence(), 1);
+    }
+
+    #[test]
+    fn grpc_tiers_and_roles_keep_their_authority() {
+        use rustbgpd_api::authz::{AuthTier, PrincipalRole};
+
+        for (configured, enforced) in [
+            (GrpcMaxTier::Read, AuthTier::Read),
+            (GrpcMaxTier::SensitiveRead, AuthTier::SensitiveRead),
+            (GrpcMaxTier::Mutating, AuthTier::Mutating),
+            (GrpcMaxTier::OperatorOnly, AuthTier::OperatorOnly),
+        ] {
+            assert_eq!(grpc_max_tier_to_auth_tier(configured), enforced);
+        }
+        for (configured, enforced) in [
+            (GrpcRoleConfig::Observer, PrincipalRole::Observer),
+            (GrpcRoleConfig::Automation, PrincipalRole::Automation),
+            (GrpcRoleConfig::Operator, PrincipalRole::Operator),
+        ] {
+            assert_eq!(grpc_role_to_principal_role(configured), enforced);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -11973,6 +12142,22 @@ mod tests {
         assert!(!report.resolution_complete);
         assert_eq!(report.remaining_classes, vec![RpkiTaskKind::RtrClient]);
         assert_eq!(report.remaining_count, 2);
+    }
+
+    #[tokio::test]
+    async fn a_panicked_rpki_supervisor_still_reports_the_first_failure() {
+        let fallback = RpkiFailureReport::new(Some(RpkiTaskExitObservation {
+            task: RpkiTaskKind::RtrClient,
+            outcome: RpkiTaskExitOutcome::Returned,
+        }));
+        let expected = fallback.first_observed;
+        let notice = RpkiFailureNotice {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            fallback,
+        };
+        let supervisor = tokio::spawn(async { panic!("injected supervisor panic") });
+        let report = await_rpki_failure_report(supervisor, Some(notice)).await;
+        assert_eq!(report.first_observed, expected);
     }
 
     #[test]
@@ -14056,6 +14241,90 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         }
     }
 
+    /// A marker with impossible values must cost one cold start, not a wrong
+    /// restart window.
+    #[test]
+    fn gr_restart_marker_refuses_impossible_and_oversized_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, store) = marker_store();
+        let path = store.display_path();
+        let v2 = "version = 2\nexpires_at_unix = 36000\ncheckpoint_generation = \"\"\n";
+        let v3 = v3_marker_toml();
+        for (bytes, expected) in [
+            (
+                v2.as_bytes().to_vec(),
+                "v2 has an invalid checkpoint_generation",
+            ),
+            (
+                format!("{v3}checkpoint_generation = \"\"\n").into_bytes(),
+                "v3 has an invalid checkpoint_generation",
+            ),
+            (
+                v3.replace("time_namespace_ino = 23", "time_namespace_ino = -1")
+                    .into_bytes(),
+                "time namespace inode must be nonnegative",
+            ),
+            (
+                v3.replace(
+                    "expires_at_boottime_ms = 130000",
+                    "expires_at_boottime_ms = -1",
+                )
+                .into_bytes(),
+                "boottime expiry must be nonnegative",
+            ),
+            (vec![b'#'; 4097], "exceeds the 4096-byte cap"),
+            (vec![0xff, 0xfe], "UTF-8"),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let error = store.read().expect_err(expected);
+            assert!(
+                error.to_lowercase().contains(&expected.to_lowercase()),
+                "{expected}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn gr_restart_marker_write_refuses_an_unusable_expiry_or_generation() {
+        let (_dir, store) = marker_store();
+        let wall_now = UNIX_EPOCH + Duration::from_hours(10);
+        for (duration, generation, now, expected) in [
+            (
+                Duration::from_mins(2),
+                Some("generation\n2"),
+                wall_now,
+                "invalid checkpoint generation",
+            ),
+            (
+                Duration::from_secs(u64::MAX),
+                None,
+                wall_now,
+                "overflows system clock",
+            ),
+            (
+                Duration::from_secs(1),
+                None,
+                UNIX_EPOCH - Duration::from_secs(2),
+                "later than self",
+            ),
+        ] {
+            let error = write_test_marker(
+                &store,
+                duration,
+                generation,
+                MarkerFaultPoint::None,
+                now,
+                Ok(test_clock_sample(10_000)),
+            )
+            .expect_err(expected);
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
+            assert!(error.visible_outcome.is_none(), "{expected}");
+            assert!(store.read().unwrap().is_none(), "{expected}");
+        }
+    }
+
     #[test]
     fn gr_restart_marker_precommit_failures_preserve_previous_generation() {
         let (_dir, store) = marker_store();
@@ -14241,15 +14510,10 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
 
         write_test_v3(&store, Some("new")).unwrap();
         assert!(!store.remove_if_matches(&inherited).unwrap());
-        assert_eq!(
-            store
-                .read()
-                .unwrap()
-                .unwrap()
-                .checkpoint_generation
-                .as_deref(),
-            Some("new")
-        );
+        let replacement = store.read().unwrap().unwrap();
+        assert_eq!(replacement.checkpoint_generation.as_deref(), Some("new"));
+        assert!(store.remove_if_matches(&replacement).unwrap());
+        assert!(store.read().unwrap().is_none());
     }
 
     #[test]
@@ -15022,6 +15286,49 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
             b"canonical-policy-v1"
         );
         assert_eq!(plan.add_path_receive.len(), 1);
+    }
+
+    /// Add-Path EVPN has no unambiguous dump format, and a scoped or repeated
+    /// peer would mix two sessions' routes in one view.
+    #[test]
+    fn warm_checkpoint_plan_leaves_out_what_a_dump_cannot_represent() {
+        let mut session = checkpoint_plan_session();
+        let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::L2Vpn, Safi::Evpn)];
+        session.negotiated_families.clone_from(&families);
+        session.peer_gr_families.clone_from(&families);
+        let views = |session: &WarmCheckpointSession| {
+            let plan = build_warm_checkpoint_plan(std::slice::from_ref(session)).unwrap();
+            assert_eq!(plan.rib_views.len(), plan.views.len());
+            plan.views
+                .iter()
+                .map(|view| view.family)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            views(&session),
+            [
+                WarmBundleFamilyV1::Ipv4Unicast,
+                WarmBundleFamilyV1::L2vpnEvpn
+            ]
+        );
+        session.add_path_receive_families = families;
+        assert_eq!(views(&session), [WarmBundleFamilyV1::Ipv4Unicast]);
+
+        let mut scoped = checkpoint_plan_session();
+        scoped.peer = rustbgpd_api::peer_types::PeerKey::new(
+            "fe80::2".parse().unwrap(),
+            Some("eth0".to_string()),
+        );
+        for (sessions, expected) in [
+            (vec![scoped], "scoped peer"),
+            (
+                vec![checkpoint_plan_session(), checkpoint_plan_session()],
+                "not unique",
+            ),
+        ] {
+            let error = build_warm_checkpoint_plan(&sessions).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
     }
 
     #[test]
