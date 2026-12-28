@@ -2984,12 +2984,28 @@ gr_stale_routes_time = 360   # seconds, how long to wait for EoR after reconnect
 
 The three timers are directional and apply at different stages.
 `gr_restart_time` is advertised in this daemon's OPEN for peers helping this
-daemon restart. `gr_peer_restart_time_max` is not advertised: it caps the
-Restart Time received from this peer before rustbgpd starts the initial
-disconnected stale-route timer. The default `4095` preserves the full RFC 4724
-wire range. After the peer reconnects, `gr_stale_routes_time` bounds the wait
-for its per-family End-of-RIB markers. The cap inherits from a peer group and a
-neighbor value overrides the group.
+daemon restart and does not bound how long rustbgpd retains a peer's routes.
+`gr_peer_restart_time_max` is not advertised: the initial disconnected
+stale-route timer runs for the smaller of the Restart Time received from this
+peer and this cap. Its default `4095` preserves the full RFC 4724 wire range,
+so by default the peer's advertised value is never shortened. After the peer
+reconnects, `gr_stale_routes_time` bounds the wait for its per-family End-of-RIB
+markers; it does not change the initial disconnected timer. The cap inherits
+from a peer group and a neighbor value overrides the group.
+
+**Detection comes first.** If the peer goes silent and nothing else
+closes the session, the remaining hold time comes **before** any GR
+retention. The negotiated hold time is the smaller of `hold_time` (default
+90 seconds) and the peer's offer. Zero disables the BGP hold timer.
+For example, with a 90-second hold, a peer advertising 120 seconds of
+Restart Time and the default cap, a GR-eligible path can remain preferred
+for about 210 seconds from the last KEEPALIVE or UPDATE. A cap of 3
+seconds reduces that to about 93 seconds, not 3.
+
+Check the family and the reason the session ended. A TCP reset skips the
+hold wait but can still start GR. A Hard Reset, a NOTIFICATION without
+negotiated Notification GR, or [fast external failover](#fast-external-failover)
+skips retention.
 
 GR-stale routes keep their normal best-path rank, including ECMP grouping,
 Add-Path and per-client ordering, and EVPN Type 2 sticky selection. Marking
@@ -2999,10 +3015,11 @@ counts it. Only LLGR-stale routes, and routes that arrive with
 `LLGR_STALE`, rank least preferred; see
 [Long-Lived Graceful Restart](#long-lived-graceful-restart-rfc-9494).
 
-If the neighbor never returns, its routes can keep attracting traffic until
-its Restart Time ends, even when another neighbor has a working path. To
-shorten that, run [BFD](#bfd-rfc-5880--5881--5882--5883) with the
-neighbor or lower `gr_peer_restart_time_max`.
+If the neighbor never returns, its routes can keep attracting traffic through
+the hold timer and the initial disconnected retention timer, even when another
+neighbor has a working path. To shorten that, run
+[BFD](#bfd-rfc-5880--5881--5882--5883) with the neighbor, lower
+`gr_peer_restart_time_max`, or shorten the negotiated `hold_time`.
 
 An [import policy rollback](reload-matrix.md#import-replay-and-graceful-restart)
 withdraws GR and LLGR routes if the peer could have sent them under the

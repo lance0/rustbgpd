@@ -168,6 +168,11 @@ track table growth as VPNs are provisioned.
 
 ## Failure modes
 
+**Both reflectors send the same unreachable PE.** Follow
+[Prepare for the failure of an exit](route-reflector.md#prepare-for-the-failure-of-an-exit).
+Check Add-Path for the VPN family itself. For the same RD and prefix,
+verify both PE next hops and their labels, then test traffic in the VRF.
+
 **The trial RR gets fewer routes than the incumbent.** Check membership
 in both directions. A deny-all export policy on the trial RR also blocks
 its default RTC membership. Rejecting all imports from the trial RR on
