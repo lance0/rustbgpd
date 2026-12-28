@@ -589,6 +589,26 @@ mod tests {
         ));
     }
     #[test]
+    fn decode_rejects_short_body_and_missing_attr_length_room() {
+        let mut short = Bytes::copy_from_slice(&[0, 0, 0]);
+        let err = UpdateMessage::decode(&mut short, 3).unwrap_err();
+        assert!(matches!(
+            err,
+            DecodeError::UpdateLengthMismatch { ref detail }
+                if detail == "body too short: 3 bytes (need at least 4)"
+        ));
+
+        // withdrawn_len=4 fills the 6-byte body, leaving no room for attrs_len.
+        let mut no_attr_len = Bytes::copy_from_slice(&[0, 4, 1, 2, 3, 4]);
+        let err = UpdateMessage::decode(&mut no_attr_len, 6).unwrap_err();
+        assert!(matches!(
+            err,
+            DecodeError::UpdateLengthMismatch { ref detail }
+                if detail
+                    == "no room for path attributes length after 4 bytes of withdrawn routes"
+        ));
+    }
+    #[test]
     fn encode_decode_roundtrip() {
         let original = UpdateMessage {
             withdrawn_routes: Bytes::from_static(&[0x18, 0x0A, 0x00]),

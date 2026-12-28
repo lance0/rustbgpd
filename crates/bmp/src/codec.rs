@@ -1059,6 +1059,22 @@ mod tests {
     }
 
     #[test]
+    fn peer_down_remote_notification() {
+        let info = sample_peer_info();
+        let pdu = Bytes::from_static(&[0x42; 21]);
+        let msg = encode_peer_down(
+            &info,
+            &PeerDownReason::RemoteNotification(pdu.clone()),
+            BmpVersion::V3,
+        );
+        verify_common_header(&msg, BMP_MSG_PEER_DOWN);
+        let offset = BMP_COMMON_HEADER_LEN + PER_PEER_HEADER_LEN;
+        assert_eq!(msg[offset], 3);
+        assert_eq!(&msg[offset + 1..], pdu.as_ref());
+        assert_eq!(msg.len(), offset + 1 + pdu.len());
+    }
+
+    #[test]
     fn peer_down_remote_no_notification() {
         let info = sample_peer_info();
         let msg = encode_peer_down(&info, &PeerDownReason::RemoteNoNotification, BmpVersion::V3);
@@ -1480,6 +1496,18 @@ mod tests {
             &[10, 0, 0, 2],
             "last 4 bytes must be IPv4 address"
         );
+    }
+
+    #[test]
+    fn per_peer_header_pre_epoch_timestamp_encodes_zero() {
+        let mut info = sample_peer_info();
+        info.timestamp = UNIX_EPOCH - std::time::Duration::from_secs(1);
+
+        let msg = encode_route_monitoring(&info, &[0u8; 23], None, BmpVersion::V3);
+        verify_common_header(&msg, BMP_MSG_ROUTE_MONITORING);
+
+        let timestamp_offset = BMP_COMMON_HEADER_LEN + 34;
+        assert_eq!(&msg[timestamp_offset..timestamp_offset + 8], &[0u8; 8]);
     }
 
     #[test]

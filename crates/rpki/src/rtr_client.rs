@@ -8579,7 +8579,9 @@ mod tests {
                     tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
                 });
             std::sync::LazyLock::force(&SECOND);
-            tracing::subscriber::set_default(self)
+            let guard = tracing::subscriber::set_default(self);
+            tracing::callsite::rebuild_interest_cache();
+            guard
         }
     }
 
@@ -8775,5 +8777,277 @@ mod tests {
                 "x".repeat(MAX_LOGGED_ERROR_TEXT_BYTES - ERROR_TEXT_TRUNCATION_MARK.len())
             )
         );
+    }
+
+    fn field_value<'a>(fields: &'a CapturedFields, name: &str) -> Option<&'a str> {
+        fields
+            .0
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn event_with_message<'a>(events: &'a [CapturedFields], message: &str) -> &'a CapturedFields {
+        events
+            .iter()
+            .find(|fields| field_value(fields, "message") == Some(message))
+            .unwrap_or_else(|| panic!("missing log event {message:?}: {events:?}"))
+    }
+
+    fn encode_pdus_version(pdus: &[RtrPdu], version: u8) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for pdu in pdus {
+            pdu.encode_with_version(&mut buf, version).unwrap();
+        }
+        buf
+    }
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        (stream, peer)
+    }
+
+    async fn fetch_direct(
+        client: &mut RtrClient,
+        response: &[RtrPdu],
+        query: QueryKind,
+    ) -> Result<(), RtrError> {
+        let (mut stream, mut peer) = tcp_pair().await;
+        let bytes = encode_pdus_version(response, client.negotiated_version);
+        peer.write_all(&bytes).await.unwrap();
+        let mut read_buf = vec![0u8; 8192];
+        let mut parse_buf = Vec::new();
+        client
+            .fetch_until_end_of_data(&mut stream, &mut read_buf, &mut parse_buf, query)
+            .await
+    }
+
+    #[tokio::test]
+    async fn run_logs_connection_failure_and_retries() {
+        use std::sync::Mutex;
+        use tokio::sync::oneshot;
+
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (vrp_tx, _vrp_rx) = updates(4);
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (second_tx, second_rx) = oneshot::channel();
+        let second_tx = Arc::new(Mutex::new(Some(second_tx)));
+        let counter = Arc::clone(&dials);
+        let signal = Arc::clone(&second_tx);
+        let client = zero_retry_client(addr, vrp_tx).with_dialer(move |_| {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            let signal = Arc::clone(&signal);
+            async move {
+                if attempt == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "refused",
+                    ));
+                }
+                if let Some(tx) = signal.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending().await
+            }
+        });
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
+        let task = tokio::spawn(client.run());
+        timeout(Duration::from_secs(1), second_rx)
+            .await
+            .expect("the client did not retry after the refused connection")
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        let events = captured.lock().unwrap().clone();
+        let failed = event_with_message(&events, "RTR connection failed");
+        assert_eq!(field_value(failed, "error"), Some("refused"));
+        assert_eq!(field_value(failed, "server"), Some("127.0.0.1:1"));
+    }
+
+    #[tokio::test]
+    async fn v1_fallback_dial_failure_logs_and_retains_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, _vrp_rx) = updates(8);
+        let dials = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&dials);
+        let mut client = zero_retry_client(addr, vrp_tx).with_dialer(move |remote| {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 1 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "refused",
+                    ))
+                } else {
+                    TcpStream::connect(remote).await
+                }
+            }
+        });
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
+        let server = tokio::spawn(async move {
+            use crate::rtr_codec::RTR_VERSION_2;
+            let (mut v2, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                read_pdu_with_version(&mut v2).await,
+                (RTR_VERSION_2, RtrPdu::ResetQuery)
+            );
+            write_pdu(
+                &mut v2,
+                RtrPdu::ErrorReport {
+                    code: 4,
+                    pdu: vec![],
+                    text: "Unsupported Protocol Version".to_string(),
+                },
+            )
+            .await;
+        });
+        timeout(Duration::from_secs(5), client.connect_and_run())
+            .await
+            .expect("v1 fallback dial failure stalled")
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(client.negotiated_version, crate::rtr_codec::RTR_VERSION);
+        assert!(client.epoch.is_none());
+        assert!(client.v2_reprobe_at.is_some());
+        let events = captured.lock().unwrap().clone();
+        let failed = event_with_message(&events, "RTR reconnection for v1 fallback failed");
+        assert_eq!(field_value(failed, "error"), Some("refused"));
+    }
+
+    #[tokio::test]
+    async fn full_table_over_per_cache_record_limit_reports_message_and_publishes_nothing() {
+        use std::sync::Mutex;
+
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let budget = RecordBudget::new(100);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&observed);
+        let mut client = zero_retry_client(addr, vrp_tx)
+            .with_record_limits(2, Arc::clone(&budget))
+            .with_record_limit_observer(move |kind| sink.lock().unwrap().push(kind));
+        let response = [
+            RtrPdu::CacheResponse { session_id: 7 },
+            host_prefix(1, 1),
+            host_prefix(1, 2),
+            host_prefix(1, 3),
+        ];
+        let err = fetch_direct(&mut client, &response, QueryKind::Reset)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RtrError::RecordLimit("full table exceeds the per-cache record limit")
+        ));
+        assert!(vrp_rx.try_recv().is_err());
+        assert_eq!(budget.used(), 0);
+        assert_eq!(*observed.lock().unwrap(), [RecordLimitKind::PerCache]);
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_session_id_mismatches_without_publishing() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let mut client = zero_retry_client(addr, vrp_tx);
+        client.epoch = Some(CacheEpoch {
+            version: crate::rtr_codec::RTR_VERSION_2,
+            session_id: 7,
+            serial: 100,
+            full_table_due: false,
+        });
+        let err = timeout(
+            Duration::from_secs(2),
+            fetch_direct(
+                &mut client,
+                &[RtrPdu::CacheResponse { session_id: 9 }],
+                QueryKind::Serial,
+            ),
+        )
+        .await
+        .expect("session mismatch did not end fetch")
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RtrError::SessionIdMismatch {
+                expected: Some(7),
+                got: 9,
+                ..
+            }
+        ));
+        assert!(client.epoch.is_some());
+        assert!(vrp_rx.try_recv().is_err());
+
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let mut client = zero_retry_client(addr, vrp_tx);
+        let err = timeout(
+            Duration::from_secs(2),
+            fetch_direct(
+                &mut client,
+                &[
+                    RtrPdu::CacheResponse { session_id: 7 },
+                    RtrPdu::EndOfData {
+                        session_id: 9,
+                        serial: 1,
+                        refresh: 60,
+                        retry: 0,
+                        expire: 120,
+                    },
+                ],
+                QueryKind::Reset,
+            ),
+        )
+        .await
+        .expect("session mismatch did not end fetch")
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RtrError::SessionIdMismatch {
+                expected: Some(7),
+                got: 9,
+                ..
+            }
+        ));
+        assert!(vrp_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_next_query_returns_expired_at_data_deadline() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (mut stream, _peer) = tcp_pair().await;
+        let (handle, _holder) = updates(4);
+        let mut client = zero_retry_client(addr, handle);
+        client.refresh_interval = Duration::from_secs(10);
+        client.data_expires_at = Some(TokioInstant::now() + Duration::from_secs(5));
+        let mut read_buf = [0u8; 64];
+        let mut parse_buf = Vec::new();
+        let err = client
+            .wait_for_next_query(&mut stream, &mut read_buf, &mut parse_buf)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RtrError::Expired));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_next_query_survives_closed_resync_channel() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (mut stream, _peer) = tcp_pair().await;
+        let (handle, holder) = updates(4);
+        let mut client = zero_retry_client(addr, handle);
+        client.refresh_interval = Duration::from_secs(10);
+        drop(holder);
+        let mut read_buf = [0u8; 64];
+        let mut parse_buf = Vec::new();
+        let query = client
+            .wait_for_next_query(&mut stream, &mut read_buf, &mut parse_buf)
+            .await
+            .unwrap();
+        assert_eq!(query, QueryKind::Reset);
     }
 }

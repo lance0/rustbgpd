@@ -1059,6 +1059,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn journal_prefix_writer_propagates_inner_errors() {
+        use std::io::Write as _;
+
+        struct FailAfter(usize);
+        impl std::io::Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.0 -= 1;
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut prefix_fails = Prefixed {
+            inner: FailAfter(0),
+            prefix: b"<4>",
+            line_start: true,
+        };
+        assert!(prefix_fails.write(b"x\n").is_err());
+        let mut body_fails = Prefixed {
+            inner: FailAfter(1),
+            prefix: b"<4>",
+            line_start: true,
+        };
+        assert!(body_fails.write(b"x\n").is_err());
+        assert!(body_fails.flush().is_err());
+    }
+
     /// Only a `JOURNAL_STREAM` naming stdout's own device and inode turns
     /// the prefix on; absent, mismatched or malformed values leave it off.
     #[test]

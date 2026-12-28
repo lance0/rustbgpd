@@ -890,6 +890,23 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_noreplace_propagates_destination_stat_error() {
+        let dir = private_tempdir();
+        let directory = File::open(dir.path()).unwrap();
+        let limit = fpathconf(&directory, PathconfVar::NAME_MAX)
+            .unwrap()
+            .unwrap();
+        let long_name = "x".repeat(usize::try_from(limit).unwrap() + 1);
+        let mut stage = StagedFile::new(&directory, ".stage", &long_name, false).unwrap();
+        stage.write_all(b"payload").unwrap();
+        let error = stage
+            .finish_with(&AtomicBool::new(false), |_, _, _| Err(Errno::EINVAL))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(Errno::ENAMETOOLONG as i32));
+        assert_eq!(file_names(dir.path()).len(), 0);
+    }
+
+    #[test]
     fn evpn_runs_fit_at_the_stage_name_limit() {
         for compress in [false, true] {
             let dir = private_tempdir();
@@ -1297,5 +1314,48 @@ mod tests {
             );
             drop(dump);
         }
+    }
+
+    #[test]
+    fn non_utf8_names_are_ignored_by_retention_and_stale_sweep() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = private_tempdir();
+        let bad_name = OsString::from_vec(b"rib.20000101.000000.000000000.mrt\xff".to_vec());
+        std::fs::write(dir.path().join(&bad_name), "keep").unwrap();
+        let old_name = "rib.20000101.000000.000000001.mrt";
+        std::fs::write(dir.path().join(old_name), "old").unwrap();
+        let stale = ".rib.20000101.000000.000000002.mrt.tmp";
+        std::fs::write(dir.path().join(stale), "stale").unwrap();
+
+        let config = retaining(dir.path(), 1);
+        assert_eq!(sweep_stale_stages(&config).unwrap(), 1);
+        let published = write_dump(&config, b"dump").unwrap().0;
+        let mut left: Vec<OsString> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        let mut expected = vec![bad_name, published.file_name().unwrap().to_os_string()];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn unreadable_existing_output_dir_is_a_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if geteuid().is_root() {
+            return;
+        }
+        let dir = private_tempdir();
+        let output_dir = dir.path().join("locked");
+        std::fs::create_dir(&output_dir).unwrap();
+        std::fs::set_permissions(&output_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let error = write_dump(&retaining(&output_dir, 10), b"refused").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&output_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(file_names(&output_dir), [] as [String; 0]);
     }
 }

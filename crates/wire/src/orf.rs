@@ -1135,4 +1135,79 @@ mod tests {
         let mut cursor = buf.freeze();
         assert!(decode_route_refresh_orf(&mut cursor, Some((Afi::Ipv4, Safi::Unicast))).is_err());
     }
+
+    #[test]
+    fn capability_value_preserves_unknown_send_receive() {
+        let send_receive = OrfSendReceive::from_u8(9);
+        assert_eq!(send_receive, OrfSendReceive::Unknown(9));
+        assert_eq!(send_receive.as_u8(), 9);
+        let when = WhenToRefresh::from_u8(9);
+        assert_eq!(when, WhenToRefresh::Unknown(9));
+        assert_eq!(when.as_u8(), 9);
+
+        let raw = [0, 1, 0, 1, 1, 64, 9];
+        let decoded = decode_capability_value(&raw).unwrap();
+        assert_eq!(
+            decoded,
+            [OrfCapEntry {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                orf_types: vec![OrfCapType {
+                    orf_type: OrfType::AddressPrefix,
+                    send_receive: OrfSendReceive::Unknown(9),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn rr_orf_encode_rejects_group_longer_than_16_bits() {
+        let payload = OrfPayload {
+            when_to_refresh: WhenToRefresh::Immediate,
+            groups: vec![OrfEntryGroup {
+                orf_type: OrfType::Unknown(9),
+                entries: OrfEntries::Raw(Bytes::from(vec![0u8; usize::from(u16::MAX) + 1])),
+            }],
+        };
+        let mut buf = BytesMut::new();
+        let err = encode_route_refresh_orf(&payload, &mut buf).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::EncodeError::ValueOutOfRange {
+                field: "orf_group_length",
+                ..
+            }
+        ));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn rr_orf_truncated_add_entry_is_malformed() {
+        let mut header_only = Bytes::copy_from_slice(&[1, 64, 0, 1, orf::ACTION_ADD]);
+        let decoded =
+            decode_route_refresh_orf(&mut header_only, Some((Afi::Ipv4, Safi::Unicast))).unwrap();
+        assert_eq!(
+            decoded.groups[0].entries,
+            OrfEntries::Malformed(Bytes::copy_from_slice(&[orf::ACTION_ADD]))
+        );
+
+        let mut missing_prefix =
+            Bytes::copy_from_slice(&[1, 64, 0, 8, orf::ACTION_ADD, 0, 0, 0, 1, 0, 0, 24]);
+        let decoded =
+            decode_route_refresh_orf(&mut missing_prefix, Some((Afi::Ipv4, Safi::Unicast)))
+                .unwrap();
+        assert_eq!(
+            decoded.groups[0].entries,
+            OrfEntries::Malformed(Bytes::copy_from_slice(&[
+                orf::ACTION_ADD,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                24,
+            ]))
+        );
+    }
 }

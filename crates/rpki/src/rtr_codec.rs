@@ -1504,4 +1504,36 @@ mod tests {
             );
         }
     }
+
+    /// Every fixed-length PDU rejects a well-formed header whose Length
+    /// field disagrees with its wire size, and an Error Report rejects a
+    /// frame shorter than its fixed 16 octets.
+    #[test]
+    fn fixed_length_pdus_reject_wrong_length() {
+        fn frame(version: u8, pdu_type: u8, length: u32) -> Vec<u8> {
+            let mut buf = vec![version, pdu_type, 0, 0];
+            buf.extend_from_slice(&length.to_be_bytes());
+            buf.resize(usize::try_from(length).unwrap(), 0);
+            buf
+        }
+
+        for (pdu_type, wrong_length) in [
+            (PDU_SERIAL_NOTIFY, 8),
+            (PDU_SERIAL_QUERY, 8),
+            (PDU_RESET_QUERY, 12),
+            (PDU_CACHE_RESPONSE, 12),
+            (PDU_IPV4_PREFIX, 12),
+            (PDU_IPV6_PREFIX, 20),
+            (PDU_END_OF_DATA, 8),
+            (PDU_CACHE_RESET, 12),
+            (PDU_ERROR_REPORT, 8),
+        ] {
+            let buf = frame(RTR_VERSION, pdu_type, wrong_length);
+            assert_eq!(
+                RtrPdu::decode(&buf),
+                Err(RtrDecodeError::InvalidLength),
+                "type {pdu_type} length {wrong_length}"
+            );
+        }
+    }
 }

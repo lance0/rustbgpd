@@ -4802,4 +4802,171 @@ mod tests {
         let reader = crate::reader::SnapshotReader::new(&bytes).unwrap();
         assert_eq!(reader.peers().len(), peers.len());
     }
+
+    #[test]
+    fn warm_snapshot_deadline_exceeded_fails_closed() {
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let budget =
+            WarmSnapshotBudget::new(Instant::now(), Arc::new(AtomicBool::new(false)), 4096);
+        let err = encode_warm_snapshot_bounded(
+            Ipv4Addr::new(10, 0, 0, 1),
+            "gen",
+            &[make_peer(peer, 64_501)],
+            &[make_route(prefix, peer, peer)],
+            &[],
+            1_700_000_000,
+            &[],
+            &budget,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EncodeError::WarmSnapshotBudget(WarmSnapshotBudgetError::DeadlineExceeded)
+        ));
+        assert!(err.to_string().contains("terminal deadline"), "{err}");
+    }
+
+    #[test]
+    fn warm_snapshot_supports_ipv6_add_path_and_rejects_profile_mismatch() {
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
+        let nh = IpAddr::V6("2001:db8::1".parse().unwrap());
+        let profile = MrtAddPathReceiveProfile {
+            peer,
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+        };
+        let bytes = encode_warm_snapshot(
+            Ipv4Addr::new(10, 0, 0, 1),
+            "gen-v6",
+            &[make_peer(peer, 64_501)],
+            &[make_route(v6, peer, nh)],
+            &[],
+            1_700_000_000,
+            &[profile],
+        )
+        .unwrap();
+        let mut reader = crate::reader::SnapshotReader::new(&bytes).unwrap();
+        let entry = reader.next().unwrap().unwrap();
+        assert!(entry.add_path);
+        assert_eq!(entry.path_id, 0);
+        assert_eq!(entry.nlri, crate::reader::SnapshotNlri::Unicast(v6));
+        assert!(reader.next().is_none());
+
+        let mut mismatched = make_route(v6, peer, nh);
+        mismatched.path_id = 7;
+        let err = encode_warm_snapshot(
+            Ipv4Addr::new(10, 0, 0, 1),
+            "gen-v6",
+            &[make_peer(peer, 64_501)],
+            &[mismatched],
+            &[],
+            1_700_000_000,
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EncodeError::AddPathProfileMismatch {
+                peer: captured,
+                path_id: 7,
+            } if captured == peer
+        ));
+        assert!(err.to_string().contains("path_id 7"), "{err}");
+    }
+
+    #[test]
+    fn snapshot_rejects_peer_table_overflow_and_accepts_implicit_evpn_peer() {
+        let peers: Vec<_> = (0..=u16::MAX)
+            .map(|index| {
+                let octets = index.to_be_bytes();
+                make_peer(
+                    IpAddr::V4(Ipv4Addr::new(10, 1, octets[0], octets[1])),
+                    65_000,
+                )
+            })
+            .collect();
+        let err = encode_snapshot(Ipv4Addr::LOCALHOST, &peers, &[], &[], 1).unwrap_err();
+        assert!(matches!(
+            err,
+            EncodeError::FieldTooLarge {
+                field: "PEER_INDEX_TABLE.peer_count",
+                value,
+            } if value == peers.len()
+        ));
+        let max_peers = &peers[..usize::from(u16::MAX)];
+
+        let extra_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200));
+        let route = make_route(
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)),
+            extra_peer,
+            extra_peer,
+        );
+        let err = encode_snapshot(Ipv4Addr::LOCALHOST, max_peers, &[route], &[], 1).unwrap_err();
+        assert!(matches!(
+            err,
+            EncodeError::FieldTooLarge {
+                field: "PEER_INDEX_TABLE.peer_count",
+                value,
+            } if value == usize::from(u16::MAX) + 1
+        ));
+        let evpn = make_evpn_macip(extra_peer, extra_peer);
+        let err = encode_snapshot(Ipv4Addr::LOCALHOST, max_peers, &[], &[evpn], 1).unwrap_err();
+        assert!(matches!(
+            err,
+            EncodeError::FieldTooLarge {
+                field: "PEER_INDEX_TABLE.peer_count",
+                value,
+            } if value == usize::from(u16::MAX) + 1
+        ));
+
+        let implicit_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let implicit_evpn = make_evpn_macip(implicit_peer, implicit_peer);
+        let bytes = encode_snapshot(
+            Ipv4Addr::LOCALHOST,
+            &[],
+            &[],
+            &[implicit_evpn],
+            1_700_000_000,
+        )
+        .unwrap();
+        let reader = crate::reader::SnapshotReader::new(&bytes).unwrap();
+        assert_eq!(reader.peers().len(), 1);
+        assert_eq!(reader.peers()[0].peer_addr, implicit_peer);
+        assert_eq!(reader.peers()[0].peer_asn, 0);
+        let entries: Vec<_> = reader.map(Result::unwrap).collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].peer_index, 0);
+        assert!(matches!(
+            entries[0].nlri,
+            crate::reader::SnapshotNlri::Generic {
+                afi: 25,
+                safi: 70,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn streaming_unicast_rejects_prefix_group_over_u16_max_entries() {
+        let peer = make_peer(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 64_501);
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let routes: Vec<_> = (0..=u16::MAX)
+            .map(|_| make_route(prefix, peer.peer_addr, peer.peer_addr))
+            .collect();
+        let mut encoder =
+            StreamingEncoder::new(Ipv4Addr::LOCALHOST, &[peer], 1_700_000_000, 4096).unwrap();
+        let mut bytes = Vec::new();
+        let err = encoder.write_unicast(&routes, &mut bytes).unwrap_err();
+        assert!(matches!(
+            err,
+            StreamEncodeError::Encode(EncodeError::FieldTooLarge {
+                field: "RIB entry count",
+                value,
+            }) if value == routes.len()
+        ));
+        assert_eq!(bytes, [] as [u8; 0]);
+        assert_eq!(encoder.next_sequence(), 0);
+    }
 }

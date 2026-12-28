@@ -698,3 +698,23 @@ async fn reset_rejects_a_canceled_replay() {
     assert!(!reset(&mut manager, &replay).await);
     assert!(receivers[0].try_recv().is_err());
 }
+
+#[tokio::test]
+async fn evicting_abandoned_peer_cancels_its_outbound_replay() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    let up = peer_up();
+    let BmpEvent::PeerUp { epoch, .. } = &up else {
+        unreachable!()
+    };
+    manager.handle_event(&up).await;
+    receivers[0].try_recv().unwrap();
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+
+    epoch.abandon();
+    manager.evict_abandoned().await;
+    assert!(!replay.is_valid());
+    assert_eq!(receivers[0].try_recv().unwrap()[5], 2);
+    assert!(manager.outbound_replays.is_empty());
+}

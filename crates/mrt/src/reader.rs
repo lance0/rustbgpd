@@ -2037,4 +2037,90 @@ mod tests {
             Err(ReadError::Gzip(_))
         ));
     }
+
+    #[test]
+    fn duplicate_mp_reach_attribute_is_malformed_at_second_attribute() {
+        let peer = make_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 65001);
+        let mut data =
+            encode_snapshot(COLLECTOR, std::slice::from_ref(&peer), &[], &[], TS).unwrap();
+        let attr = [
+            attr_flags::OPTIONAL,
+            attr_type::MP_REACH_NLRI,
+            5,
+            4,
+            192,
+            0,
+            2,
+            1,
+        ];
+        let attrs = [&attr[..], &attr[..]].concat();
+        append_v4_rib_with_attributes(&mut data, &attrs);
+        let expected_offset = data.len() - attr.len();
+        let mut reader = SnapshotReader::new(&data).unwrap();
+        let Some(Err(ReadError::Malformed { offset, context })) = reader.next() else {
+            panic!("duplicate MP_REACH must be malformed");
+        };
+        assert_eq!(offset, expected_offset);
+        assert_eq!(context, "duplicate MP_REACH_NLRI");
+        assert!(reader.next().is_none());
+        assert_eq!(reader.discarded_path_attributes(), 0);
+        assert_eq!(reader.discarded_bgpls_nlris(), 0);
+    }
+
+    #[test]
+    fn trailing_bytes_in_unicast_generic_and_peer_table_records_are_malformed() {
+        let peer = make_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 65001);
+        for (subtype, payload, expected_rel) in [
+            (
+                2_u16,
+                vec![
+                    0, 0, 0, 0, // sequence
+                    0, // /0 prefix
+                    0, 0,    // entry count
+                    0xFF, // trailing byte
+                ],
+                7_usize,
+            ),
+            (
+                6_u16,
+                vec![
+                    0, 0, 0, 0, // sequence
+                    0, 25, // AFI L2VPN
+                    70, // SAFI EVPN
+                    3, 0, // route type 3, empty body
+                    0, 0,    // entry count
+                    0xFF, // trailing byte
+                ],
+                11_usize,
+            ),
+        ] {
+            let mut data =
+                encode_snapshot(COLLECTOR, std::slice::from_ref(&peer), &[], &[], TS).unwrap();
+            let record_start = data.len();
+            data.extend_from_slice(&raw_record(13, subtype, &payload));
+            let mut reader = SnapshotReader::new(&data).unwrap();
+            let Some(Err(ReadError::Malformed { offset, context })) = reader.next() else {
+                panic!("subtype {subtype}: trailing byte must be malformed");
+            };
+            assert_eq!(
+                offset,
+                record_start + 12 + expected_rel,
+                "subtype {subtype}"
+            );
+            assert_eq!(context, "trailing bytes in RIB record");
+            assert!(reader.next().is_none());
+        }
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&COLLECTOR.octets());
+        payload.extend_from_slice(&0_u16.to_be_bytes());
+        payload.extend_from_slice(&0_u16.to_be_bytes());
+        payload.push(0xFF);
+        let data = raw_record(13, 1, &payload);
+        assert!(matches!(
+            SnapshotReader::new(&data),
+            Err(ReadError::Malformed { offset: 20, context })
+                if context == "trailing bytes in PEER_INDEX_TABLE"
+        ));
+    }
 }

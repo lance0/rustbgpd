@@ -14270,4 +14270,34 @@ mod tests {
             assert!(text.lines().any(|line| line == series), "missing {series}");
         }
     }
+
+    #[test]
+    fn zero_bulk_policy_route_records_create_no_series() {
+        let metrics = BgpMetrics::new();
+        metrics.record_policy_routes_by("10.0.0.1", "inline", "import", "permit", 0);
+        assert!(!gather_text(&metrics).contains("bgp_policy_routes_total{"));
+
+        let series = metrics.rib_peer_series("10.0.0.2".to_owned());
+        series.record_policy_routes_by("inline", "export", "deny", 0);
+        assert!(!gather_text(&metrics).contains("bgp_policy_routes_total{"));
+
+        metrics.record_policy_routes_by("10.0.0.1", "inline", "import", "permit", 2);
+        series.record_policy_routes_by("inline", "export", "deny", 3);
+        assert_eq!(
+            metrics
+                .0
+                .policy_routes
+                .with_label_values(&["10.0.0.1", "inline", "import", "permit"])
+                .get(),
+            2
+        );
+        assert_eq!(
+            metrics
+                .0
+                .policy_routes
+                .with_label_values(&["10.0.0.2", "inline", "export", "deny"])
+                .get(),
+            3
+        );
+    }
 }

@@ -1115,4 +1115,35 @@ mod tests {
             vec![entry]
         );
     }
+
+    #[test]
+    fn withdraw_and_addpath_decode_reject_truncated_declared_lengths() {
+        let err = decode_labeled_withdraw_nlri(&[24], LabeledAddressFamily::V4).unwrap_err();
+        match err {
+            DecodeError::InvalidNetworkField { detail, data } => {
+                assert_eq!(
+                    detail,
+                    "ipv4_labeled_unicast withdraw NLRI truncated: \
+                     length 24 bits requires 3 bytes, have 0"
+                );
+                assert_eq!(data, vec![24]);
+            }
+            other => panic!("expected InvalidNetworkField, got {other:?}"),
+        }
+
+        let mut addpath = 1_u32.to_be_bytes().to_vec();
+        addpath.push(24);
+        let err = decode_labeled_nlri_addpath(&addpath, LabeledAddressFamily::V4).unwrap_err();
+        match err {
+            DecodeError::InvalidNetworkField { detail, data } => {
+                assert_eq!(
+                    detail,
+                    "ipv4_labeled_unicast NLRI truncated: \
+                     length 24 bits requires 3 bytes, have 0"
+                );
+                assert_eq!(data, vec![24]);
+            }
+            other => panic!("expected InvalidNetworkField, got {other:?}"),
+        }
+    }
 }

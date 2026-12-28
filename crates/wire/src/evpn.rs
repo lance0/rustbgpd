@@ -2425,4 +2425,49 @@ mod tests {
             );
         }
     }
+
+    fn dl_detail(bytes: &[u8]) -> String {
+        match decode_evpn_nlri(bytes).unwrap_err() {
+            DecodeError::MalformedField { detail, .. } => detail,
+            other => panic!("expected MalformedField, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_rejects_truncated_type2_type3_type4_and_type6_address_payloads() {
+        let mut type2 = vec![2_u8, 25];
+        type2.extend_from_slice(&[0; 8]);
+        type2.extend_from_slice(&[0; 10]);
+        type2.extend_from_slice(&[0; 4]);
+        type2.push(48);
+        type2.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            dl_detail(&type2),
+            "EVPN Type 2 truncated before IP Addr Length byte"
+        );
+
+        let mut type3 = vec![3_u8, 12];
+        type3.extend_from_slice(&[0; 12]);
+        assert_eq!(
+            dl_detail(&type3),
+            "EVPN Type 3 payload too short: 12 bytes (need at least 13)"
+        );
+
+        let mut type4 = vec![4_u8, 18];
+        type4.extend_from_slice(&[0; 18]);
+        assert_eq!(
+            dl_detail(&type4),
+            "EVPN Type 4 payload too short: 18 bytes (need at least 19)"
+        );
+
+        let mut type6 = vec![6_u8, 16];
+        type6.extend_from_slice(&[0; 8]);
+        type6.extend_from_slice(&[0; 4]);
+        type6.push(128);
+        type6.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            dl_detail(&type6),
+            "EVPN NLRI truncated: expected 16 bytes for Type 6 address"
+        );
+    }
 }

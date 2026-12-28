@@ -4170,4 +4170,119 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover temp entries: {leftovers:?}");
     }
+
+    #[test]
+    fn validation_rejects_wrong_policy_version_and_evpn_add_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(&temp);
+        let id = identity();
+        let snapshot = valid_snapshot(&id);
+
+        let mut wrong_version = id.clone();
+        wrong_version.resolved_import_policy.version = WARM_BUNDLE_POLICY_DIGEST_VERSION + 1;
+        let err = write_warm_bundle(&dir, wrong_version, &snapshot).unwrap_err();
+        assert!(matches!(
+            err,
+            WarmBundleError::IdentityMismatch {
+                field: "resolved import-policy digest version"
+            }
+        ));
+
+        let mut wrong_expected = expected(&id);
+        wrong_expected.resolved_import_policy.version = WARM_BUNDLE_POLICY_DIGEST_VERSION + 1;
+        let err = load_warm_bundle(&dir, &wrong_expected, freshness()).unwrap_err();
+        assert!(matches!(
+            err,
+            WarmBundleError::IdentityMismatch {
+                field: "resolved import-policy digest version"
+            }
+        ));
+
+        let evpn_add_path = identity_with(vec![WarmBundleViewV1 {
+            family: WarmBundleFamilyV1::L2vpnEvpn,
+            add_path_receive: true,
+            ..v4_view(1, false)
+        }]);
+        let err = write_warm_bundle(&dir, evpn_add_path.clone(), &valid_snapshot(&evpn_add_path))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WarmBundleError::UnsupportedViewProfile {
+                reason: "V1 RIB_GENERIC EVPN has no Add-Path subtype"
+            }
+        ));
+        let err = load_warm_bundle(&dir, &expected(&evpn_add_path), freshness()).unwrap_err();
+        assert!(matches!(
+            err,
+            WarmBundleError::UnsupportedViewProfile {
+                reason: "V1 RIB_GENERIC EVPN has no Add-Path subtype"
+            }
+        ));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn snapshot_semantics_rejects_evpn_nlri_without_supported_route() {
+        let id = identity_with(vec![WarmBundleViewV1 {
+            family: WarmBundleFamilyV1::L2vpnEvpn,
+            ..v4_view(1, false)
+        }]);
+        let mut snapshot = valid_snapshot(&id);
+        let record_offset = last_record_offset(&snapshot);
+        snapshot[record_offset + 12 + 7] = 99;
+        let err = validate_snapshot_semantics(&snapshot, &id, None).unwrap_err();
+        assert!(matches!(
+            err,
+            WarmBundleError::MrtIdentityMismatch {
+                field: "supported EVPN NLRI"
+            }
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(&temp);
+        let err = write_warm_bundle(&dir, id, &snapshot).unwrap_err();
+        assert!(matches!(
+            err,
+            WarmBundleError::MrtIdentityMismatch {
+                field: "supported EVPN NLRI"
+            }
+        ));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rollback_skips_reused_publication_and_maps_descriptor_failure() {
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let directory = WarmBundleDirectory {
+            file: File::from(OwnedFd::from(stream)),
+            display_path: PathBuf::from("/virtual/bundle"),
+        };
+        let expected_name = PathBuf::from("/virtual/bundle/name");
+
+        assert!(
+            rollback_atomic_destination(
+                &directory,
+                "name",
+                "temp",
+                AtomicPublication::Reused,
+                FaultPoint::None,
+            )
+            .is_ok()
+        );
+        let err = rollback_atomic_destination(
+            &directory,
+            "name",
+            "temp",
+            AtomicPublication::Created,
+            FaultPoint::None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WarmBundleError::Io { path, .. } if path == expected_name));
+        let err = remove_committed_destination(&directory, "name", FaultPoint::None).unwrap_err();
+        assert!(matches!(err, WarmBundleError::Io { path, .. } if path == expected_name));
+        let err = remove_temporary_entry(&directory, "temp", FaultPoint::None).unwrap_err();
+        assert!(
+            matches!(err, WarmBundleError::Io { path, .. } if path == Path::new("/virtual/bundle/temp"))
+        );
+    }
 }

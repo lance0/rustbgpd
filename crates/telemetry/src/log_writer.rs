@@ -380,4 +380,56 @@ mod tests {
         let report = rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(report.ends_with(b"dropped=1\n"));
     }
+
+    /// A failed report write keeps the lost count and retries once a later
+    /// write works; the report is not lost and is not counted as a new line.
+    #[test]
+    fn a_failed_report_write_is_retried_before_the_next_report() {
+        struct FailReport {
+            failed: bool,
+            tx: mpsc::Sender<Vec<u8>>,
+        }
+        impl Write for FailReport {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.failed && buf.ends_with(b"dropped=1\n") {
+                    self.failed = true;
+                    self.tx.send(b"report failed".to_vec()).unwrap();
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.tx.send(buf.to_vec()).unwrap();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let slot = charge(&line("line 0\n"));
+        let queue: &'static LogQueue = Box::leak(Box::new(LogQueue::new(3 * slot)));
+        for i in 0..4 {
+            queue.push(line(&format!("line {i}\n")));
+        }
+        let (tx, rx) = mpsc::channel();
+        start_writer(queue, FailReport { failed: false, tx }, || {});
+        for i in 0..3 {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(60)).unwrap(),
+                line(&format!("line {i}\n"))
+            );
+        }
+        let failed = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(failed, b"report failed");
+        queue.push(line("after\n"));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(60)).unwrap(),
+            line("after\n")
+        );
+        let report = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        let report = String::from_utf8(report).unwrap();
+        assert!(report.ends_with("dropped=1\n"), "{report}");
+        queue.flush(Instant::now() + Duration::from_secs(60));
+        let state = queue.lock();
+        assert_eq!((state.bytes, state.dropped, state.writing), (0, 0, false));
+    }
 }

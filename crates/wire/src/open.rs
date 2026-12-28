@@ -574,4 +574,28 @@ mod tests {
         let decoded = OpenMessage::decode(&mut bytes, body_len).unwrap();
         assert_eq!(original, decoded);
     }
+
+    #[test]
+    fn decode_rejects_truncated_extended_optional_parameters_header() {
+        let mut body = bytes::Bytes::copy_from_slice(&[
+            BGP_VERSION,
+            0xFD,
+            0xE9,
+            0,
+            90,
+            10,
+            0,
+            0,
+            1,
+            param_type::EXTENDED_LENGTH,
+            param_type::EXTENDED_LENGTH,
+        ]);
+        assert_eq!(
+            OpenMessage::decode(&mut body, 11),
+            Err(DecodeError::MalformedOptionalParameter {
+                offset: 0,
+                detail: "extended optional parameters header too short".into(),
+            })
+        );
+    }
 }

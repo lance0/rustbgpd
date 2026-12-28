@@ -1725,4 +1725,55 @@ mod tests {
         let err = encode_vpnv4_nlri(&[entry], &mut Vec::new()).unwrap_err();
         assert!(matches!(err, EncodeError::ValueOutOfRange { .. }));
     }
+
+    #[test]
+    fn prefix_constructors_reject_overlong_lengths() {
+        let err = VpnPrefix::v4(Ipv4Addr::UNSPECIFIED, 33).unwrap_err();
+        assert!(matches!(
+            err,
+            EncodeError::ValueOutOfRange { field: "VPNv4 prefix length", value }
+                if value == "33"
+        ));
+        let err = VpnPrefix::v6(Ipv6Addr::UNSPECIFIED, 129).unwrap_err();
+        assert!(matches!(
+            err,
+            EncodeError::ValueOutOfRange { field: "VPNv6 prefix length", value }
+                if value == "129"
+        ));
+    }
+
+    #[test]
+    fn withdraw_decode_reports_truncated_and_malformed_lengths() {
+        // total length claims 112 bits (14 bytes) but only 3 bytes follow.
+        let err = decode_vpn_withdraw_nlri(&[112, 0, 0, 0], VpnAddressFamily::V4).unwrap_err();
+        assert!(matches!(
+            err,
+            DecodeError::InvalidNetworkField { ref detail, .. }
+                if detail.contains(
+                    "withdraw NLRI truncated: length 112 bits requires 14 bytes, have 3"
+                )
+        ));
+
+        // 87 bits is shorter than the 24-bit compatibility field plus 64-bit RD.
+        let mut short = vec![87u8];
+        short.extend_from_slice(&[0u8; 11]);
+        let err = decode_vpn_withdraw_nlri(&short, VpnAddressFamily::V4).unwrap_err();
+        assert!(matches!(
+            err,
+            DecodeError::InvalidNetworkField { ref detail, .. }
+                if detail.contains("shorter than compatibility field+RD")
+        ));
+
+        // 121 bits = 24 compat + 64 RD + 33-bit prefix, over IPv4's 32 bits.
+        let mut long_prefix = vec![121u8];
+        long_prefix.extend_from_slice(&VPN_WITHDRAW_COMPATIBILITY);
+        long_prefix.extend_from_slice(&rd().0);
+        long_prefix.extend_from_slice(&[0x0A, 0x00, 0x00, 0x00, 0x80]);
+        let err = decode_vpn_withdraw_nlri(&long_prefix, VpnAddressFamily::V4).unwrap_err();
+        assert!(matches!(
+            err,
+            DecodeError::InvalidNetworkField { ref detail, .. }
+                if detail.contains("prefix length 33 exceeds 32")
+        ));
+    }
 }

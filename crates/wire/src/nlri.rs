@@ -987,4 +987,28 @@ mod tests {
             Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24))
         );
     }
+
+    #[test]
+    fn ipv6_addpath_rejects_overlong_and_truncated_prefixes() {
+        let err = decode_ipv6_nlri_addpath(&[0, 0, 0, 1, 129]).unwrap_err();
+        match err {
+            DecodeError::InvalidNetworkField { detail, data } => {
+                assert_eq!(detail, "NLRI prefix length 129 exceeds 128");
+                assert_eq!(data, vec![129]);
+            }
+            other => panic!("expected InvalidNetworkField, got {other:?}"),
+        }
+
+        let err = decode_ipv6_nlri_addpath(&[0, 0, 0, 1, 64, 1, 2, 3, 4]).unwrap_err();
+        match err {
+            DecodeError::InvalidNetworkField { detail, data } => {
+                assert_eq!(
+                    detail,
+                    "NLRI truncated: prefix length 64 requires 8 bytes, have 4"
+                );
+                assert_eq!(data, vec![64, 1, 2, 3, 4]);
+            }
+            other => panic!("expected InvalidNetworkField, got {other:?}"),
+        }
+    }
 }

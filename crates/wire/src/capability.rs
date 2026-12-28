@@ -2220,4 +2220,83 @@ mod tests {
             Capability::Unknown { code: 3, .. }
         ));
     }
+
+    #[test]
+    fn encode_rejects_each_capability_value_over_255_bytes() {
+        let check = |cap: Capability, expected_field: &'static str, expected_value: &str| {
+            let mut buf = bytes::BytesMut::new();
+            let err = cap.encode(&mut buf).unwrap_err();
+            match err {
+                EncodeError::ValueOutOfRange { field, value } => {
+                    assert_eq!(field, expected_field);
+                    assert_eq!(value, expected_value);
+                }
+                other => panic!("unexpected error: {other}"),
+            }
+        };
+        check(
+            Capability::ExtendedNextHop(vec![
+                ExtendedNextHopFamily {
+                    nlri_afi: Afi::Ipv4,
+                    nlri_safi: Safi::Unicast,
+                    next_hop_afi: Afi::Ipv6,
+                };
+                43
+            ]),
+            "extended_next_hop_capability_length",
+            "258",
+        );
+        check(
+            Capability::LongLivedGracefulRestart(vec![
+                LlgrFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    forwarding_preserved: false,
+                    stale_time: 0,
+                };
+                37
+            ]),
+            "llgr_capability_length",
+            "259",
+        );
+        check(
+            Capability::AddPath(vec![
+                AddPathFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    send_receive: AddPathMode::Both,
+                };
+                64
+            ]),
+            "add_path_capability_length",
+            "256",
+        );
+        check(
+            Capability::PathsLimit(vec![
+                PathsLimitFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    receive_limit: 1,
+                };
+                52
+            ]),
+            "paths_limit_capability_length",
+            "260",
+        );
+        check(
+            Capability::OutboundRouteFilter(vec![crate::orf::OrfCapEntry {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                orf_types: vec![
+                    crate::orf::OrfCapType {
+                        orf_type: crate::orf::OrfType::AddressPrefix,
+                        send_receive: crate::orf::OrfSendReceive::Receive,
+                    };
+                    126
+                ],
+            }]),
+            "outbound_route_filter_capability_length",
+            "257",
+        );
+    }
 }
