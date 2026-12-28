@@ -699,7 +699,7 @@ impl Controller {
                     error!(
                         reason = "action_failed",
                         error = %message,
-                        "core-isolation receipt unreadable; no link is touched"
+                        "core-isolation receipt unreadable; no link is touched — repair or move the receipt aside after raising any held links"
                     );
                 }
                 self.store_error = Some(message);
@@ -1284,7 +1284,11 @@ impl Controller {
         match store.publish(&self.receipt) {
             Ok(()) => true,
             Err(error) => {
-                error!(reason = "action_failed", %error, "core-isolation receipt publication failed");
+                error!(
+                    reason = "action_failed",
+                    %error,
+                    "core-isolation receipt publication failed; check the runtime-state directory and free space"
+                );
                 false
             }
         }
@@ -1628,7 +1632,9 @@ pub(crate) fn release_core_isolation(directory: &Path) -> u8 {
         }
         Ok(Some(entries)) => entries,
         Err(message) => {
-            eprintln!("error: {message}");
+            eprintln!(
+                "error: {message}; raise any links held by the receipt by hand, then repair or move the receipt aside and run this command again"
+            );
             return 1;
         }
     };

@@ -99,7 +99,7 @@ fn generation_digest(target: &str) -> Option<&str> {
 }
 
 fn receipt_sha256(generation: &Path) -> Option<String> {
-    let bytes = fs::read(generation.join(RECEIPT)).ok()?;
+    let bytes = crate::activation::read_state_file(&generation.join(RECEIPT)).ok()?;
     Some(
         Sha256::digest(bytes)
             .iter()
@@ -206,7 +206,7 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
             ));
         }
     }
-    match fs::read(options.state_dir.join(ACTIVATION_RECEIPT)) {
+    match crate::activation::read_state_file(&options.state_dir.join(ACTIVATION_RECEIPT)) {
         Ok(bytes) => {
             let receipt: Value =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Refused(RECEIPT_UNREADABLE))?;

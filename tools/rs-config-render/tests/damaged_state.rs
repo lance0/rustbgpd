@@ -13,6 +13,8 @@ use std::time::Duration;
 use rs_config_render::activation;
 use rs_config_render::ixp_manager;
 use rs_config_render::ixp_manager_host::{Binding, Guard};
+use rs_config_render::prune;
+use rs_config_render::recover;
 use serde_json::{Value, json};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/ixp-manager-v2-supported.json");
@@ -891,6 +893,87 @@ fn crash_between_writes_leftovers_are_ignored_and_cleaned() {
     failed(&output, 2, &["ixp-manager-host-fence.json is absent", "nothing to recover"], "journal without fence");
     fs::remove_file(rig.path(JOURNAL)).unwrap();
     rig.next_activation_succeeds();
+}
+
+#[test]
+#[rustfmt::skip]
+fn state_directory_named_pipes_are_refused_without_blocking() {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    fn wait<T: Send + 'static>(fifo: &Path, label: &str, run: impl FnOnce() -> T + Send + 'static) -> T {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || { let _ = tx.send(run()); });
+        let Ok(value) = rx.recv_timeout(Duration::from_secs(10)) else {
+            let _ = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(fifo);
+            let _ = worker.join();
+            panic!("{label} blocked on a named pipe");
+        };
+        value
+    }
+    fn mkpipe(path: &Path) -> u64 {
+        let _ = fs::remove_file(path);
+        assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+        mode(path, 0o600);
+        fs::symlink_metadata(path).unwrap().ino()
+    }
+    fn pipe_unchanged(path: &Path, ino: u64) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.ino(), ino);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
+    let _guard = guard();
+
+    let rig = Rig::new();
+    let receipt = rig.path(ACT_RECEIPT);
+    let ino = mkpipe(&receipt);
+    let (state, binding) = (rig.state.clone(), rig.binding.clone());
+    let result = wait(&receipt, "activation receipt", move || {
+        recover::status(&recover::StatusOptions { state_dir: &state, binding: &binding, rbgp: None }).map(|_| ())
+    });
+    assert!(result.is_ok(), "{result:?}");
+    pipe_unchanged(&receipt, ino);
+    let (state, binding) = (rig.state.clone(), rig.binding.clone());
+    let result = wait(&receipt, "prune activation receipt", move || {
+        prune::prune(&prune::Options { state_dir: &state, keep: 0, apply: false, binding: &binding }).map(|_| ())
+    });
+    assert!(matches!(result, Err(prune::Error::Refused(_))), "{result:?}");
+    pipe_unchanged(&receipt, ino);
+
+    let rig = Rig::new();
+    let journal = rig.path(JOURNAL);
+    let ino = mkpipe(&journal);
+    let (state, binding) = (rig.state.clone(), rig.binding.clone());
+    let result = wait(&journal, "prune journal", move || {
+        prune::prune(&prune::Options { state_dir: &state, keep: 0, apply: false, binding: &binding }).map(|_| ())
+    });
+    assert!(matches!(result, Err(prune::Error::Refused(_))), "{result:?}");
+    pipe_unchanged(&journal, ino);
+
+    let rig = Rig::new();
+    let generation_receipt = rig.state.join(rig.current()).join(RECEIPT);
+    let ino = mkpipe(&generation_receipt);
+    let mut journal = rig.journal_value();
+    journal["candidate_sha256"] = Value::String("1".repeat(64));
+    rig.write_journal(&journal);
+    let (state, binding) = (rig.state.clone(), rig.binding.clone());
+    let result = wait(&generation_receipt, "prune generation receipt", move || {
+        prune::prune(&prune::Options { state_dir: &state, keep: 0, apply: false, binding: &binding }).map(|_| ())
+    });
+    assert!(result.is_ok(), "{result:?}");
+    pipe_unchanged(&generation_receipt, ino);
+
+    let rig = Rig::new();
+    let fence = rig.path(FENCE);
+    let ino = mkpipe(&fence);
+    let (state, binding) = (rig.state.clone(), rig.binding.clone());
+    let result = wait(&fence, "host fence", move || {
+        recover::status(&recover::StatusOptions { state_dir: &state, binding: &binding, rbgp: None }).map(|_| ())
+    });
+    assert!(result.is_ok(), "{result:?}");
+    pipe_unchanged(&fence, ino);
 }
 
 #[test]

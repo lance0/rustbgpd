@@ -19,6 +19,7 @@ rustbgpd-policy = { workspace = true }
 ureq = { workspace = true }
 rustls = { workspace = true }
 zeroize = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

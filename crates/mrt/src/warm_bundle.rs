@@ -1517,7 +1517,7 @@ fn open_entry(
     let fd = openat(
         &directory.file,
         name,
-        flags | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+        flags | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
         mode,
     )
     .map_err(|source| nix_io(&display, source))?;
@@ -2690,6 +2690,164 @@ mod tests {
             fs::read(temp.path().join(WARM_BUNDLE_MANIFEST_FILE)).unwrap(),
             future
         );
+    }
+
+    #[test]
+    fn released_v087_v089_v090_bundles_load_with_route_and_refuse_format_3() {
+        for version in ["0.87.0", "0.89.1", "0.90.4"] {
+            let released = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../tests/fixtures/state/v{version}/warm-bundle-v1"
+            ));
+            let temp = tempfile::tempdir().unwrap();
+            let mut names = Vec::new();
+            for entry in fs::read_dir(released).unwrap() {
+                let entry = entry.unwrap();
+                let path = temp.path().join(entry.file_name());
+                fs::copy(entry.path(), &path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                names.push(entry.file_name());
+            }
+            names.sort();
+            let dir = opened(&temp);
+            let listing = || {
+                let mut listed: Vec<_> = fs::read_dir(temp.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                listed.sort();
+                listed
+            };
+            assert_eq!(
+                dir.scavenge_owned_entries().unwrap().removed(),
+                0,
+                "{version}"
+            );
+            assert_eq!(listing(), names, "{version}");
+            let manifest: WarmBundleManifestV1 = serde_json::from_slice(
+                &fs::read(temp.path().join(WARM_BUNDLE_MANIFEST_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest.format_version, 2, "{version}");
+            let freshness = WarmBundleFreshnessV1 {
+                now_utc_seconds: manifest.identity.created_at_utc_seconds + 10,
+                max_age_seconds: 60,
+                max_future_skew_seconds: 5,
+            };
+            let loaded = load_warm_bundle(&dir, &expected(&manifest.identity), freshness).unwrap();
+            assert_eq!(loaded.manifest, manifest, "{version}");
+            assert_eq!(loaded.manifest.view_route_counts, [1], "{version}");
+
+            rewrite_manifest(&temp, |manifest| manifest.format_version = 3);
+            let future = fs::read(temp.path().join(WARM_BUNDLE_MANIFEST_FILE)).unwrap();
+            assert!(matches!(
+                load_warm_bundle(&dir, &expected(&manifest.identity), freshness),
+                Err(WarmBundleError::UnsupportedVersion { found: 3, .. })
+            ));
+            assert!(matches!(
+                dir.scavenge_owned_entries(),
+                Err(WarmBundleError::UnsupportedVersion { found: 3, .. })
+            ));
+            assert_eq!(listing(), names, "{version}");
+            assert_eq!(
+                fs::read(temp.path().join(WARM_BUNDLE_MANIFEST_FILE)).unwrap(),
+                future,
+                "{version}"
+            );
+        }
+    }
+
+    fn wait_for_warm_pipe<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(run());
+        });
+        let Ok(value) = rx.recv_timeout(Duration::from_secs(10)) else {
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+                .open(fifo);
+            let _ = worker.join();
+            panic!("{label} blocked on a named pipe");
+        };
+        value
+    }
+
+    #[test]
+    fn named_pipe_manifest_is_refused_without_blocking() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest = temp.path().join(WARM_BUNDLE_MANIFEST_FILE);
+        nix::unistd::mkfifo(&manifest, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::symlink_metadata(&manifest).unwrap().ino();
+        let root = temp.path().to_path_buf();
+        let id = identity_with(vec![v4_view(1, false)]);
+        let result = wait_for_warm_pipe(&manifest, "warm manifest", move || {
+            let dir = WarmBundleDirectory::open(&root).unwrap();
+            load_warm_bundle(&dir, &expected(&id), freshness()).map(|_| ())
+        });
+        let error = result.expect_err("named pipe accepted as a warm manifest");
+        assert!(
+            matches!(error, WarmBundleError::UnsafeFileType { .. }),
+            "{error}"
+        );
+        let metadata = fs::symlink_metadata(&manifest).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+    }
+
+    #[test]
+    fn named_pipe_snapshot_is_refused_without_blocking() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let id = identity_with(vec![v4_view(1, false)]);
+        let snapshot = snapshot_name(SHA);
+        let manifest = WarmBundleManifestV1 {
+            format_version: WARM_BUNDLE_FORMAT_VERSION,
+            identity: id.clone(),
+            snapshot: WarmBundleArtifactV1 {
+                path: snapshot.clone(),
+                size_bytes: 115,
+                sha256: SHA.to_string(),
+            },
+            view_route_counts: vec![1],
+        };
+        let manifest_path = temp.path().join(WARM_BUNDLE_MANIFEST_FILE);
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let snapshot_path = temp.path().join(&snapshot);
+        nix::unistd::mkfifo(
+            &snapshot_path,
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::symlink_metadata(&snapshot_path).unwrap().ino();
+        let root = temp.path().to_path_buf();
+        let result = wait_for_warm_pipe(&snapshot_path, "warm snapshot", move || {
+            let dir = WarmBundleDirectory::open(&root).unwrap();
+            load_warm_bundle(&dir, &expected(&id), freshness()).map(|_| ())
+        });
+        let error = result.expect_err("named pipe accepted as a warm snapshot");
+        assert!(
+            matches!(error, WarmBundleError::UnsafeFileType { .. }),
+            "{error}"
+        );
+        let metadata = fs::symlink_metadata(&snapshot_path).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
     }
 
     #[test]

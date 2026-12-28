@@ -6224,6 +6224,91 @@ mod tests {
     }
 
     #[test]
+    fn owned_state_empty_and_missing_fields_are_quarantined() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let path = state.join("fib-owned.json");
+        let evidence = stale_owned_state_path(&path);
+        let mut config = config();
+        config.owned_state_path = Some(path.clone());
+        config.owned_state_directory = Some(Arc::new(
+            crate::PinnedRuntimeStateDirectory::prepare(&state).unwrap(),
+        ));
+        let mut base = serde_json::to_value(PersistedFibOwnedState {
+            version: OWNED_STATE_VERSION,
+            tables: config
+                .tables
+                .iter()
+                .map(PersistedFibTableSignature::from)
+                .collect(),
+            routes: vec![persisted_v5_route()],
+            in_flight: Vec::new(),
+            transition_tables: Vec::new(),
+            transition_empty: false,
+        })
+        .unwrap();
+        base.as_object_mut().unwrap().remove("routes");
+        for (name, bytes) in [
+            ("empty", Vec::new()),
+            ("empty object", b"{}".to_vec()),
+            ("missing routes", serde_json::to_vec(&base).unwrap()),
+            (
+                "wrong field type",
+                b"{\"version\":5,\"tables\":\"none\",\"routes\":[]}".to_vec(),
+            ),
+        ] {
+            write_private_fixture(&path, &bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                load_owned_state(&config),
+                FibOwnedState::default(),
+                "{name}"
+            );
+            assert!(!path.exists(), "{name}: live receipt not quarantined");
+            assert_eq!(std::fs::read(&evidence).unwrap(), bytes, "{name}");
+            std::fs::remove_file(&evidence).unwrap();
+            assert_eq!(
+                load_owned_state(&config),
+                FibOwnedState::default(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_state_write_refuses_read_only_directory_without_partial_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if nix::unistd::geteuid().as_raw() == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let mut config = config();
+        config.owned_state_path = Some(path.clone());
+        let first = owned_with(v4(24));
+        write_owned_state(&path, &config.tables, &first).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let before_names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = write_owned_state(&path, &config.tables, &owned_with(v4(25)));
+        let after_names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(after_names, before_names, "a refused write left residue");
+        assert_eq!(load_owned_state(&config), first);
+    }
+
+    #[test]
     fn owned_state_persistence_round_trips_and_ignores_config_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib-owned.json");
@@ -6627,6 +6712,78 @@ metric = 200
             std::fs::read_to_string(stale_owned_state_path(&path)).unwrap(),
             future
         );
+    }
+
+    #[test]
+    fn released_v087_v089_v090_owned_states_load_and_future_version_is_quarantined() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (version, peer) in [
+            ("0.87.0", "172.32.10.3"),
+            ("0.89.1", "172.32.11.3"),
+            ("0.90.4", "172.32.12.3"),
+        ] {
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/state/v{version}"));
+            let released = crate::config::Config::load_toml_with_diagnostics(
+                &std::fs::read_to_string(fixture.join("config.toml")).unwrap(),
+                "test",
+            )
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fib-owned.json");
+            let bytes = std::fs::read(fixture.join("fib-owned.json")).unwrap();
+            write_private_fixture(&path, &bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let config = FibRuntimeConfig {
+                tables: released.fib_tables,
+                owned_state_path: Some(path.clone()),
+                owned_state_directory: None,
+                multipath_relax: false,
+                link_bandwidth_weighted: false,
+            };
+            let owned = load_owned_state(&config);
+            let expected: Vec<FibRoute> = [(198, 51, 100, 0, 24), (203, 0, 113, 66, 32)]
+                .into_iter()
+                .map(|(a, b, c, d, len)| FibRoute {
+                    table_name: "edge".to_string(),
+                    key: FibRouteKey {
+                        table_id: 1000,
+                        metric: 200,
+                        prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len)),
+                    },
+                    target: FibRouteTarget::single(ip(peer)),
+                    peer: ip(peer),
+                    peer_scope: AspaContextId::DEFAULT,
+                    origin_type: RouteOrigin::Ebgp,
+                    path_id: 0,
+                })
+                .collect();
+            assert_eq!(
+                owned.routes.values().cloned().collect::<Vec<_>>(),
+                expected,
+                "{version}"
+            );
+            assert!(owned.in_flight.is_empty() && owned.transition_tables.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{version}");
+            assert!(!stale_owned_state_path(&path).exists(), "{version}");
+
+            let mut future: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            future["version"] = serde_json::json!(6);
+            let future = serde_json::to_vec(&future).unwrap();
+            write_private_fixture(&path, &future).unwrap();
+            assert_eq!(
+                load_owned_state(&config),
+                FibOwnedState::default(),
+                "{version}"
+            );
+            assert!(!path.exists(), "{version}");
+            assert_eq!(
+                std::fs::read(stale_owned_state_path(&path)).unwrap(),
+                future,
+                "{version}"
+            );
+        }
     }
 
     /// A syntactically valid current-generation route for shape-mismatch

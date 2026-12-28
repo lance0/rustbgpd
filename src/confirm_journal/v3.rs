@@ -3115,6 +3115,62 @@ log_format = "json"
     }
 
     #[test]
+    fn released_v087_v089_v090_pending_authority_decodes_and_prior_config_loads() {
+        for version in ["0.87.0", "0.89.1", "0.90.4"] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/state/v{version}/commit-confirm"));
+            let locator = fs::read(dir.join("locator.json")).unwrap();
+            let metadata = fs::read(dir.join("commit-confirm-v3-metadata.json")).unwrap();
+            let raw = fs::read_to_string(dir.join("commit-confirm-v3-prior.toml")).unwrap();
+            let locator_wire = decode_locator(&locator).unwrap();
+            let metadata_wire = decode_metadata(&metadata).unwrap();
+            validate_linkage(&locator_wire, &metadata_wire).unwrap();
+            let target = path_from_wire(&locator_wire.config_target).unwrap();
+            assert_eq!(target, Path::new("/etc/rustbgpd/config.toml"), "{version}");
+            assert_eq!(metadata_wire.confirm_id, "ds-pending", "{version}");
+            let recorded = FileIdentity {
+                device: metadata_wire.raw_device,
+                inode: metadata_wire.raw_inode,
+            };
+            validate_raw(raw.as_bytes(), recorded, &metadata_wire).unwrap();
+            let target_dir = tempfile::tempdir().unwrap();
+            let test_target = target_dir.path().join("config.toml");
+            fs::write(&test_target, &raw).unwrap();
+            let snapshot = AcceptedConfigSnapshot::load_retained(&raw, &test_target).unwrap();
+            assert_eq!(snapshot.config_ref().global.asn, 65_001, "{version}");
+            assert_eq!(
+                snapshot.config_ref().neighbors[0].description.as_deref(),
+                Some("test-peer"),
+                "{version}"
+            );
+            let future_locator = String::from_utf8(locator).unwrap().replacen(
+                "{\"version\":3,",
+                "{\"version\":4,",
+                1,
+            );
+            assert_eq!(
+                decode_locator(future_locator.as_bytes())
+                    .unwrap_err()
+                    .to_string(),
+                "locator is not canonical v3",
+                "{version}"
+            );
+            let future_metadata = String::from_utf8(metadata).unwrap().replacen(
+                "{\"version\":3,",
+                "{\"version\":4,",
+                1,
+            );
+            assert_eq!(
+                decode_metadata(future_metadata.as_bytes())
+                    .unwrap_err()
+                    .to_string(),
+                "metadata is not canonical v3",
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
     fn future_version_locator_refuses_boot_leaving_artifacts_untouched() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 

@@ -888,6 +888,38 @@ mod tests {
     }
 
     #[test]
+    fn released_v087_v089_v090_table_dump_dumps_decode() {
+        for (version, peer) in [
+            ("0.87.0", "172.31.10.3"),
+            ("0.89.1", "172.31.11.3"),
+            ("0.90.4", "172.31.12.3"),
+        ] {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../tests/fixtures/state/v{version}/mrt"));
+            let path = std::fs::read_dir(&dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let data = std::fs::read(&path).unwrap();
+            let mut reader = SnapshotReader::new(&data).unwrap();
+            assert_eq!(reader.view_name(), "", "{version}");
+            assert_eq!(reader.peers().len(), 1, "{version}");
+            let peer: IpAddr = peer.parse().unwrap();
+            assert_eq!(reader.peers()[0].peer_addr, peer, "{version}");
+            let row = reader.next().unwrap().expect(version);
+            assert_eq!(
+                row.nlri,
+                SnapshotNlri::Unicast(v4_prefix(203, 0, 113, 0, 24)),
+                "{version}"
+            );
+            assert_eq!(row.next_hop, Some(peer), "{version}");
+            assert!(reader.next().is_none(), "{version}");
+        }
+    }
+
+    #[test]
     fn smet_snapshot_roundtrip_preserves_payload_and_attributes() {
         let peer: IpAddr = "192.0.2.10".parse().unwrap();
         let mut route = make_evpn_macip(peer, peer);
