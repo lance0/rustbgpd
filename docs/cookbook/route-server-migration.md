@@ -436,16 +436,11 @@ birdc show route export <member-protocol> all > bird-<member>.txt
     > bird-<member>.ndjson
 ```
 
-BIRD 2.19.3 can print empty `BGP.community:` and `BGP.large_community:`
-lines. If the adapter refuses one, verify the capture finished and those
-lists are empty, not wrapped or truncated. Keep the original and convert
-a copy with just those blank attributes removed:
-
-```bash
-sed -E '/^\tBGP\.(community|large_community):[[:space:]]*$/d' bird-member.txt > bird-clean.txt
-"$adapters/bird2-export-to-ribsnap.py" --peer 192.0.2.1 --peer-asn 64501 \
-    bird-clean.txt > bird-member.ndjson
-```
+BIRD prints a blank `BGP.community:` or `BGP.large_community:` line when
+filters removed every value, and continues long lists on further lines
+(checked with 2.19.3 and 3.4.1). The adapter reads the first as an empty
+list, equal to an absent attribute, and joins the second. It refuses a
+capture whose last line has no newline, because that file was cut off.
 
 On BIRD 3, enable `export table on` on the member channel and capture the
 retained post-policy view with `birdc show route export table
