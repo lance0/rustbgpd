@@ -2966,7 +2966,10 @@ impl PeerSession {
             let mut vpn_groups: Vec<MpRouteGroup<rustbgpd_wire::VpnNlriEntry>> = Vec::new();
             for (source, vpn_route) in vpn_announce.iter().enumerate() {
                 let family = vpn_route.afi_safi();
-                if !self.negotiated_families().contains(&family) {
+                // The announcements of a shared move include its own routes.
+                if update.announce_source_exclusion == Some(vpn_route.peer)
+                    || !self.negotiated_families().contains(&family)
+                {
                     continue;
                 }
                 // The RIB's exact probe calls this same helper first. Keep
