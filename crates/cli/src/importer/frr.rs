@@ -18,7 +18,6 @@ use super::{
 /// Top-level daemon boilerplate with no BGP-structural content.
 const BENIGN_TOP: &[&str] = &[
     "frr version",
-    "frr defaults",
     "hostname",
     "domainname",
     "log ",
@@ -142,7 +141,7 @@ impl ActiveFamilies {
 
 struct ParseState {
     default_ipv4: bool,
-    default_hold: Option<u16>,
+    default_hold: u16,
     groups: HashMap<String, ActiveFamilies>,
     peers: HashMap<String, ActiveFamilies>,
     /// Neighbor keys whose family state was changed by a member-level command
@@ -166,7 +165,7 @@ pub fn parse(input: &str) -> Model {
     // says `no bgp default ipv4-unicast` at the time the peer is created.
     let mut state = ParseState {
         default_ipv4: true,
-        default_hold: None,
+        default_hold: 180,
         groups: HashMap::new(),
         peers: HashMap::new(),
         touched: HashSet::new(),
@@ -301,6 +300,26 @@ pub fn parse(input: &str) -> Model {
             }
             // Adjacent route-map entries need not have a `!` separator.
             swallow_top = false;
+        }
+        if let Some(profile) = text.strip_prefix("frr defaults ") {
+            match profile.trim() {
+                "traditional" => state.default_hold = 180,
+                "datacenter" => {
+                    state.default_hold = 9;
+                    model.warnings.push(format!(
+                        "line {line}: FRR datacenter permits unfiltered eBGP and offers dynamic \
+                         and software-version capabilities. rustbgpd keeps ebgp_requires_policy \
+                         and omits those capabilities; check OPEN and policy chains"
+                    ));
+                }
+                _ => skip(
+                    &mut model,
+                    line,
+                    text.to_owned(),
+                    "unknown FRR profile; check hold_time",
+                ),
+            }
+            continue;
         }
         if BENIGN_TOP.iter().any(|p| text.starts_with(p)) {
             continue;
@@ -470,7 +489,7 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
         // neighbor nor its peer group carries a hold time. It is independent
         // of source order: the parse pass records it before this post-pass.
         if neighbor.hold_time.is_none() && group.and_then(|(_, _, _, hold)| *hold).is_none() {
-            neighbor.hold_time = state.default_hold;
+            neighbor.hold_time = Some(state.default_hold);
         }
         neighbor.families = emit_families;
         neighbor.family_source = if active.is_empty() {
@@ -549,7 +568,7 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
         ["timers", "bgp", keepalive, hold] => {
             if let Ok(hold) = hold.parse::<u16>() {
                 warn_keepalive(model, "instance default", keepalive, hold);
-                state.default_hold = Some(hold);
+                state.default_hold = hold;
                 return;
             }
         }
@@ -905,8 +924,10 @@ fn neighbor_line(
     }
 }
 
-const RS_CLIENT: &str = "set route_server_client = true on the server's neighbor entry before \
-    enabling exports; this applies across families and does not negotiate a BGP Role";
+const RS_CLIENT: &str = "set route_server_client = true before enabling exports; this applies \
+    across families and does not negotiate a BGP Role. FRR relays control communities \
+    between clients; set rs_control_communities = false for transparent relay. Unlike FRR, rustbgpd preserves \
+    MED and next hop toward clients even for routes from non-clients";
 const RS_STRICT: &str = "set role = \"route_server\" and strict_role = true before enabling \
     exports; otherwise a peer without a Role can establish";
 const RS_ROLE: &str = "set role = \"route_server\" before enabling exports; keep strict_role \

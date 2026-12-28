@@ -180,6 +180,44 @@ fn scan(input: &str) -> Vec<Event> {
     events
 }
 
+/// Resolve both switches before choosing the egress defaults. A template can
+/// set either one and a member can override the other.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Communities {
+    pub rs_client: Option<bool>,
+    pub interpret: Option<bool>,
+}
+
+impl Communities {
+    pub(super) fn inherit(&mut self, parent: Self) {
+        self.rs_client = self.rs_client.or(parent.rs_client);
+        self.interpret = self.interpret.or(parent.interpret);
+    }
+}
+
+fn community_switch(model: &mut Model, acc: &mut BgpAcc, line: usize, words: &[&str]) {
+    let value = match &words[2..] {
+        [] | ["on" | "yes" | "true"] => Some(true),
+        ["off" | "no" | "false"] => Some(false),
+        [number] => number.parse::<u32>().ok().map(|n| n != 0),
+        _ => None,
+    };
+    if value.is_none() {
+        skip(
+            model,
+            line,
+            &format!("{}: {} {} <expression>", scope(acc), words[0], words[1]),
+            "unresolved switch; review route_server_client and interpret_rfc1997 by hand",
+        );
+    }
+    // Do not inherit transparency or disable suppression on a guess.
+    if words[0] == "rs" {
+        acc.communities.rs_client = Some(value.unwrap_or(false));
+    } else {
+        acc.communities.interpret = Some(value.unwrap_or(true));
+    }
+}
+
 /// Accumulator for one `protocol bgp` / `template bgp` body.
 #[derive(Default)]
 struct BgpAcc {
@@ -187,6 +225,7 @@ struct BgpAcc {
     line: usize,
     template: bool,
     from: Option<String>,
+    communities: Communities,
     address: Option<String>,
     remote_asn: Option<u32>,
     graceful_restart: Option<bool>,
@@ -550,12 +589,9 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
             &format!("{}: {text}", scope(acc)),
             "set route_reflector_client = true on the neighbor by hand (iBGP only)",
         ),
-        ["rs", "client"] | ["rs", "client", "on"] => skip(
-            model,
-            line,
-            &format!("{}: {text}", scope(acc)),
-            "set route_server_client = true on the neighbor by hand",
-        ),
+        ["rs", "client", ..] | ["interpret", "communities", ..] => {
+            community_switch(model, acc, line, &words);
+        }
         _ => {
             if matches!(
                 words.first().copied(),
@@ -584,7 +620,7 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
         })
         .unwrap_or_default();
     match words.as_slice() {
-        // Accept-everything matches rustbgpd's default (no policy = accept).
+        // The report covers the generated eBGP gate even for explicit `all`.
         ["import" | "export", "all"] => {}
         ["secondary", ..] => skip(
             model,
@@ -685,6 +721,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         model.groups.push(Group {
             name: acc.name,
             parent_group: acc.from,
+            bird_communities: acc.communities,
             remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
             graceful_restart: acc.graceful_restart,
             hold_time: acc.hold_time,
@@ -717,6 +754,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         graceful_restart: acc.graceful_restart,
         description: acc.description,
         peer_group: acc.from,
+        bird_communities: acc.communities,
         hold_time: acc.hold_time,
         keepalive: acc.keepalive.map(u32::from),
         max_prefixes_ipv4_unlimited: false,

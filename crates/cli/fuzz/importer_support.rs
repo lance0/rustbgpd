@@ -304,6 +304,14 @@ fn check_model_properties(
         .and_then(toml::Value::as_integer);
     assert_eq!(global_asn, Some(i64::from(report.local_asn)));
 
+    let (v4_key, v6_key) = if format == SourceFormat::Gobgp {
+        (
+            "max_prefixes_received_ipv4_unicast",
+            "max_prefixes_received_ipv6_unicast",
+        )
+    } else {
+        ("max_prefixes_ipv4_unicast", "max_prefixes_ipv6_unicast")
+    };
     let mut group_auth = 0usize;
     for group in &model.groups {
         assert!(
@@ -318,10 +326,10 @@ fn check_model_properties(
             assert!(
                 imported
                     .config_toml
-                    .contains(&format!("max_prefixes_ipv4_unicast = {}", limit.limit))
+                    .contains(&format!("{v4_key} = {}", limit.limit))
                     || imported
                         .config_toml
-                        .contains(&format!("max_prefixes_ipv6_unicast = {}", limit.limit))
+                        .contains(&format!("{v6_key} = {}", limit.limit))
                     || text.contains(&limit.limit.to_string()),
                 "source limit {} on peer group {:?} was dropped without a word",
                 limit.limit,
@@ -402,12 +410,12 @@ fn check_model_properties(
             for (field, value, words) in [
                 ("hold_time", neighbor.hold_time.map(u32::from), "hold time "),
                 (
-                    "max_prefixes_ipv4_unicast",
+                    v4_key,
                     neighbor.ipv4_limit.as_ref().map(|limit| limit.limit),
                     "",
                 ),
                 (
-                    "max_prefixes_ipv6_unicast",
+                    v6_key,
                     neighbor.ipv6_limit.as_ref().map(|limit| limit.limit),
                     "",
                 ),
@@ -431,10 +439,10 @@ fn check_model_properties(
             assert!(
                 imported
                     .config_toml
-                    .contains(&format!("max_prefixes_ipv4_unicast = {}", limit.limit))
+                    .contains(&format!("{v4_key} = {}", limit.limit))
                     || imported
                         .config_toml
-                        .contains(&format!("max_prefixes_ipv6_unicast = {}", limit.limit))
+                        .contains(&format!("{v6_key} = {}", limit.limit))
                     || text.contains(&limit.limit.to_string()),
                 "source limit {} on neighbor {} was dropped without a word",
                 limit.limit,

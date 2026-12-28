@@ -37,6 +37,10 @@ operator = "operator"
 [[neighbors]]
 address = "10.92.6.11"
 remote_asn = 64501
+hold_time = 240
+route_server_client = true
+rs_control_communities = false
+interpret_rfc1997 = true
 families = ["ipv4_unicast"]
 
 [[neighbors]]
@@ -44,4 +48,7 @@ address = "10.92.6.13"
 remote_asn = 64502
 description = "BIRD 3 export target"
 hold_time = 90
+route_server_client = true
+rs_control_communities = false
+interpret_rfc1997 = true
 families = ["ipv4_unicast"]

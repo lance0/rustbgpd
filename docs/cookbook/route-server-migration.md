@@ -54,6 +54,9 @@ map for exactly those stanzas.
 Compare the reported neighbor count with your source. A file can translate
 even if some sessions do not. For example, an unsupported VRF or address
 family appears as a single skipped header, not a list of every line inside it.
+Read the defaults section (`defaults` in the JSON report) even if the
+command exits 0. A clean translation says nothing was skipped or flagged,
+not that neighbors will receive the same routes.
 
 - **FRR:** `remote-as external` becomes `remote_asn = "external"` on the
   static neighbor, including members of a peer group. This accepts any
@@ -82,31 +85,49 @@ enforce `direct` or copy a `multihop` TTL to an inbound GTSM check.
 FRR `timers connect` and BIRD `connect retry time` do not set the hold
 timer. rustbgpd uses its own retry backoff.
 
-Check prefix limits before enabling an imported peer. BIRD's `block`
-action stays blocked until the limit is reset, whereas rustbgpd's `block`
-resumes accepting routes once the count falls below the limit; BIRD's
-`warn` fires on the route after the limit, whereas rustbgpd warns when the
-limit is reached. FRR emits an early warning at 75 percent by default,
-whereas rustbgpd does not unless you set `max_prefix_warning_percent`.
-In GoBGP, a neighbor's own AFI-SAFI entry replaces the peer group's
-entry. If it omits the limit, rustbgpd still inherits the group limit.
-Move that neighbor to a group without the limit. Setting the limit to
-zero in rustbgpd would trip it on the first accepted prefix.
+Check prefix limits before enabling an imported peer:
 
-Default hold times also differ: BIRD offers 240 seconds and FRR 180 seconds
-when no hold time is configured, while rustbgpd defaults to 90 seconds. BGP
-uses the lower value offered by each side, so set `hold_time` explicitly on
-imported peers when the incumbent's timer matters. rustbgpd derives the
+- BIRD 2.19 and 2.20 stay blocked until the limit resets. BIRD 3.3 and
+  rustbgpd accept new routes again once the count falls below the limit.
+- FRR warns above 75 percent by default. rustbgpd has no early warning
+  unless you set `max_prefix_warning_percent`, which fires at the threshold.
+- GoBGP counts paths **before** import policy. The importer sets
+  `max_prefixes_received_ipv4_unicast` or `max_prefixes_received_ipv6_unicast`,
+  so even rejected announcements count. Budget memory for rejected prefixes.
+  With Add-Path, rustbgpd counts one prefix across all its paths.
+  A GoBGP neighbor's own AFI-SAFI entry replaces the peer group's entry.
+  If it omits the limit, rustbgpd still inherits the group limit.
+  Move that neighbor to a group without the limit.
+
+The importer preserves the hold time offered in OPEN, including BIRD's
+240-second default and FRR's 180 seconds (`traditional`) or 9 seconds
+(`datacenter`). An explicit neighbor or group timer takes precedence.
+BGP uses the lower offer. rustbgpd derives the
 keepalive interval from the negotiated hold time. A separate BIRD
 `keepalive time` setting cannot override that ratio.
 For GoBGP `hold-time = 0`, the importer emits the 90 seconds observed
-in GoBGP 4.11.0. Check your source OPEN: `hold_time = 0` in rustbgpd
+in GoBGP 4.12.0. Check your source OPEN: `hold_time = 0` in rustbgpd
 disables both BGP timers.
 
 A BIRD peer without a channel cannot establish a session. An imported
 peer without `families` can. Check channels inherited from templates,
 and review iBGP exports: BIRD defaults to `export none`, whereas
 rustbgpd permits otherwise eligible iBGP routes without an export policy.
+
+Compare the winning path and next hop, not just the prefix count.
+rustbgpd compares MED across neighboring ASes by default, unlike all three
+sources. It does not use BIRD's IGP cost or FRR's and GoBGP's preference
+for older external paths. On a shared link, BIRD and FRR can keep a
+third-party next hop where ordinary rustbgpd eBGP rewrites it to self.
+GoBGP also avoids sending paths containing the destination AS; check
+export policy if the receiver relies on that filter.
+When comparing captures, FRR can send a shared update back to the
+neighbor that supplied the path. rustbgpd excludes that neighbor.
+
+BIRD and GoBGP accept a different first AS by default. rustbgpd treats
+such eBGP unicast announcements as withdrawals. On a **member** facing a
+transparent route server, use `role = "route_server_client"`. This is not
+the server's `route_server_client = true` setting.
 
 A clean structural import does not guarantee the same BGP OPEN. Compare
 negotiated capabilities in the shadow trial, even for peers with no
@@ -115,14 +136,18 @@ explicit capability settings:
 - FRR 10.7.1 offers Add-Path receive by default. To keep receiving more
   than one path per prefix, set `receive = true` in `[neighbors.add_path]`.
   Sending multiple paths is a separate choice.
-- rustbgpd advertises graceful restart with a 120-second restart time and
+- By default, rustbgpd advertises graceful restart with a 120-second restart time and
   lists the configured families in its offer. BIRD 2.19.3, BIRD 3.3.3 and
   FRR 10.7.1 can offer helper-only restart without family entries. FRR can
   also advertise a zero LLGR stale time where rustbgpd omits LLGR. Review
   `graceful_restart`, `gr_restart_time` and `llgr_stale_time` per peer.
-- GoBGP 4.11.0 defaults to plain route refresh without graceful restart.
-  rustbgpd also offers enhanced route refresh. Check that peers which
-  negotiate it handle the beginning and end markers during a refresh.
+- GoBGP 4.12.0 defaults to plain route refresh without graceful restart.
+  The importer sets `graceful_restart = false` unless the peer or its group
+  enables restart. Check restart time and per-family negotiation when enabled.
+  rustbgpd also offers enhanced route refresh.
+- For IPv4 unicast, GoBGP offers Extended Next Hop even without IPv6
+  unicast. rustbgpd offers it with both families. BIRD and ordinary FRR
+  IP peers default to off.
 
 GoBGP FlowSpec families are outside the importer's unicast subset. Add
 them manually and [check negotiation and export](../explanation/use-cases.md#1-ddos-mitigation-flowspec--rtbh)
@@ -225,13 +250,17 @@ router bgp 65500
  no bgp ebgp-requires-policy
 ```
 
-Before enabling exports, add the three route-server settings by hand.
+Before enabling exports, review the route-server settings below.
 `route_server_client` enables transparent BGP path advertisement for
 the whole neighbor. Check every family if FRR set it on only one.
 `role` advertises the local RFC 9234 role, and `strict_role` requires a
 compatible role from the member. Leave `strict_role` false if the source
 omits `strict-mode`. The importer translates the router-level limit as
 IPv4 unicast, not as a limit across all families.
+FRR and GoBGP pass control communities between clients unless policy
+acts on them. Set `rs_control_communities = false` for that behavior.
+FRR also distinguishes routes from non-clients: rustbgpd preserves next hop
+and MED toward a route-server client regardless of the source.
 
 ```toml
 [[neighbors]]
@@ -240,6 +269,7 @@ remote_asn = 64501
 route_server_client = true
 role = "route_server"
 strict_role = true
+rs_control_communities = false
 max_prefixes_ipv4_unicast = 50000
 ```
 
@@ -298,15 +328,17 @@ protocol bgp member_alpha {
 }
 ```
 
-rustbgpd equivalent:
+Imported neighbor with Add-Path send configured by hand:
 
 ```toml
 [[neighbors]]
 address = "198.51.100.2"
 remote_asn = 64501
+hold_time = 240
 route_server_client = true
-role = "route_server"
-families = ["ipv4_unicast", "ipv6_unicast"]
+rs_control_communities = false
+interpret_rfc1997 = true
+families = ["ipv4_unicast"]
 
 [neighbors.add_path]
 send = true
@@ -317,12 +349,13 @@ Notes:
 
 - BIRD's `rs client` maps to `route_server_client = true`.
 - BIRD's `interpret communities` is on by default, also with `rs client`: a
-  route with `NO_EXPORT` or `NO_ADVERTISE` then reaches no member. rustbgpd
-  passes a member's communities on by default. To keep BIRD's default, set
-  [`interpret_rfc1997 = true`](../reference/configuration.md#rfc-1997-no_export-egress-enforcement-interpret_rfc1997)
-  on the members. Leave it unset if your config has
-  `interpret communities off`, which ARouteServer 1.27.0 writes by default
-  (`rfc1997_wellknown_communities.policy: "pass"`).
+  route with `NO_EXPORT`, `NO_EXPORT_SUBCONFED` or `NO_ADVERTISE` then reaches
+  no member. rustbgpd passes a member's communities on by default. The importer
+  keeps BIRD's behavior and writes
+  [`interpret_rfc1997 = true`](../reference/configuration.md#rfc-1997-no_export-egress-enforcement-interpret_rfc1997),
+  or `false` if your config has `interpret communities off`.
+- The importer turns off built-in route-server control communities. Translate
+  any steering rules in the source filters separately.
 - BIRD's `secondary` path-hiding mitigation maps to `per_client_best = true`
   for non-Add-Path members.
 - BIRD filter functions map best to `.rpol` named policies and parameterized
@@ -367,6 +400,11 @@ Validate the completed config with `rustbgpd --check --strict`, then compare
 each member's post-filter view manually as described below.
 
 ## ARouteServer
+
+ARouteServer 1.27.0 writes `interpret communities off` in BIRD files by default
+(`rfc1997_wellknown_communities.policy: "pass"`). The importer sets
+`interpret_rfc1997 = false` for those members, so `NO_EXPORT` and
+`NO_ADVERTISE` pass between them as before.
 
 ARouteServer-generated configs usually encode member inventory, max-prefix
 limits, bogon / hygiene / RPKI policy, route-server transparency, and
