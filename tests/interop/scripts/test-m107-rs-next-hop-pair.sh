@@ -43,8 +43,8 @@ pair_on_exit() {
     local exit_code=$?
     docker rm -f "$CAPTURE" >/dev/null 2>&1 || true
     rm -rf "$RENDER_DIR"
-    (exit "$exit_code")
-    _cleanup_on_exit
+    _cleanup_on_exit || true
+    exit "$exit_code"
 }
 trap pair_on_exit EXIT
 
