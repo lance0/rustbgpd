@@ -40,7 +40,7 @@ accept() {
 }
 # reject NAME MODULE PROPERTY RULE [CFG-EDIT] removes the rule and checks only
 # that property. A parse error, timeout or other violation is not a
-# counterexample. TLC 1.7.4 returns 12 for an invariant.
+# counterexample. TLC 1.8.0 returns 12 for an invariant.
 reject() {
     local status=0 log=$work/$1/log
     run_tlc "$1" "$2" "/^INVARIANT/{/ $3\$/!d};${5-};s/Dropped = {}/Dropped = {\"$4\"}/" || status=$?

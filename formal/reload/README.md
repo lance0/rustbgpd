@@ -2,7 +2,7 @@
 
 Run `just check-reload-model` from the repository root to check the [reload model](Reload.tla) and the smaller [dataset model](Datasets.tla). The first asks one question: while a reload replaces export policy, dataset contents, conditional advertisements and session settings in separate steps, can a live session ever export under a mix of the old and new configuration? This is a local check, not a CI gate.
 
-Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 768 MiB heap and a 300-second timeout. The whole recipe takes about two minutes on a machine with eight free cores.
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 768 MiB heap and a 300-second timeout. The whole recipe takes about two minutes on a machine with eight free cores.
 
 ## What is checked
 

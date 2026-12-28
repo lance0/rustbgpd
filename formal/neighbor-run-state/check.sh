@@ -41,12 +41,11 @@ accept() {
     echo "Passed: $2, $(grep -Eo '[0-9]+ distinct states' "$log" | tail -1), $(grep -Eo 'Finished in .* at' "$log" | tail -1)"
 }
 # reject NAME PROPERTY CFG-EDIT MODEL-EDIT checks that property alone. A parse
-# error, timeout or other violation is not a counterexample to it. TLC 1.7.4
-# returns 12 for a safety violation and 13 for a temporal one, which it does
-# not name.
+# error, timeout or other violation is not a counterexample to it. TLC 1.8.0
+# returns 12 for a safety violation and 13 for a temporal one.
 reject() {
     local status=0 log=$work/$1/log cfg=RunState want=12 line="Error: Invariant $2 is violated."
-    if [[ $2 == Restarts ]]; then cfg=Restarts want=13 line='Error: Temporal properties were violated.'; fi
+    if [[ $2 == Restarts ]]; then cfg=Restarts want=13 line="Error: Temporal property $2 was violated."; fi
     run_tlc "$cfg" "$1" "/^INVARIANT/{/ $2\$/!d};$3" "$4" || status=$?
     if [[ -n $4 ]] && cmp -s "$work/$1/RunState.tla" "$model.tla"; then
         echo "$1: the edit changed nothing" >&2

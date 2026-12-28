@@ -734,7 +734,7 @@ Steady(best, policy, may) == [best |-> best, move |-> NoMove,
 \* families have been released once.
 Init == left = Budget /\ \E best \in [Prefixes -> {No, "x1"}] :
     IF "hold" \in Events
-    THEN \E policy \in Groups, may \in IF "again" \in Events THEN {{}} ELSE SUBSET Prefixes \ {{}} :
+    THEN \E policy \in Groups, may \in IF "again" \in Events THEN {{}} ELSE (SUBSET Prefixes) \ {{}} :
             s = Steady(best, policy, may)
     ELSE s = Steady(best, "g", {})
 

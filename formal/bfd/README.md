@@ -2,7 +2,7 @@
 
 Run `just check-bfd` from the repository root to check the [model](Bfd.tla) of two BFD ends on one path. It asks whether losses, timer changes, polls, restarts and shutdowns can take a working session down, leave a dead one up, or give the peer manager a wrong report. This is a local check, not a CI gate.
 
-Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 1 GiB heap and a 300-second timeout. The whole recipe takes about a minute on a machine with eight free cores.
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 1 GiB heap and a 300-second timeout. The whole recipe takes about a minute on a machine with eight free cores.
 
 ## Where the rules come from
 

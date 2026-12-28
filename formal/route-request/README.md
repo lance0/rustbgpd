@@ -8,7 +8,7 @@ stale at End-of-RIB.
 
 Run `just check-route-request` from the repository root. This optional local
 check needs Bash, Java and GNU coreutils. The [runner](../tlc.sh) checks the
-pinned TLA+ tools 1.7.4 jar before use. Set `TLA2TOOLS_JAR` to use a local copy.
+pinned TLA+ tools 1.8.0 jar before use. Set `TLA2TOOLS_JAR` to use a local copy.
 
 ## What the receiver sees
 

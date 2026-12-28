@@ -36,7 +36,7 @@ check_model
 repeat Aborts
 status=0
 run_tlc aborts || status=$?
-if [[ $status != 13 ]] || ! grep -Fxq 'Error: Temporal properties were violated.' "$work/aborts.log" ||
+if [[ $status != 13 ]] || ! grep -Fxq 'Error: Temporal property ComesDue was violated.' "$work/aborts.log" ||
    ! grep -q '^Back to state ' "$work/aborts.log"; then
     cat "$work/aborts.log"
     echo 'Expected a cycle postponing the countdown across aborts' >&2

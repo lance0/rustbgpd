@@ -46,7 +46,7 @@ expect_cycle() {
     local status=0
     run_tlc "$1" Progress || status=$?
     if [[ $status != 13 ]] ||
-        ! grep -Fxq 'Error: Temporal properties were violated.' "$1.log" ||
+        ! grep -Fxq 'Error: Temporal property Completes was violated.' "$1.log" ||
         ! grep -Eq '^Back to state [0-9]+:' "$1.log"; then
         cat "$1.log"
         echo "FAIL: expected $1 Completes cycle (exit 13), got $status"

@@ -39,7 +39,7 @@ accept() {
 }
 # reject NAME PROPERTY RULE [CFG-EDIT] removes the rule and checks only that
 # property. A parse error, timeout or other violation is not a counterexample.
-# TLC 1.7.4 returns 12 for an invariant and 13 for a property of steps.
+# TLC 1.8.0 returns 12 for an invariant and 13 for a property of steps.
 reject() {
     local status=0 want=12 said="Error: Invariant $2 is violated." log=$work/$1/log
     if [[ $2 == WorkEnds || $2 == NothingBeforeRelease || $2 == SharedTableCurrent ]]; then
