@@ -671,7 +671,9 @@ entirely also raises the separate `rfc8212_secure_default_ready` advisory
 described under [`config_epoch`](#config_epoch), which the same `--strict`
 gate counts. `rbgp config import` sets the knob
 in every config it generates,
-since it never translates policy; its report says so. Every shipped starter —
+since it never translates policy. Its report also lists
+[source defaults to check before cutover](../cookbook/route-server-migration.md),
+even when no stanzas were skipped. Every shipped starter —
 every built-in `--init-config` profile and every config under `examples/` —
 sets it too and passes `--check --strict`, so a first run is genuinely clean; where a
 starter is permit-all by design it says so in a named chain, because

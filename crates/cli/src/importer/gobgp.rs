@@ -292,6 +292,7 @@ struct Session {
     address: Option<String>,
     group_name: Option<String>,
     remote_asn: Option<u32>,
+    graceful_restart: Option<bool>,
     description: Option<String>,
     peer_group: Option<String>,
     hold_time: Option<u16>,
@@ -328,6 +329,27 @@ fn session(
         match key.as_str() {
             "config" => session_config(model, source, header, label, val, &mut s),
             "timers" => timers(model, source, label, val, &mut s),
+            "graceful-restart" => {
+                s.graceful_restart = val
+                    .get("config")
+                    .and_then(|config| config.get("enabled"))
+                    .and_then(toml::Value::as_bool);
+                if s.graceful_restart == Some(false)
+                    && val.as_table().is_some_and(|t| t.len() == 1)
+                    && val["config"].as_table().is_some_and(|t| t.len() == 1)
+                {
+                    continue;
+                }
+                skip_key(
+                    model,
+                    source,
+                    &format!("[{header}.graceful-restart"),
+                    &format!("{label}: graceful-restart"),
+                    "only a boolean config.enabled maps to graceful_restart; GoBGP defaults \
+                     restart time to the hold time and enables families separately. Check \
+                     gr_restart_time (120s), helper mode and llgr_stale_time by hand",
+                );
+            }
             "afi-safis" => {
                 if let Some(items) = val.as_array() {
                     for afi in items {
@@ -510,7 +532,7 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
                         s.hold_time = Some(90);
                         model.warnings.push(format!(
                             "{label}: timers.config.hold-time = 0 offers 90 seconds in GoBGP \
-                             4.11.0; emitted hold_time = 90. Verify the source OPEN before \
+                             4.12.0; emitted hold_time = 90. Verify the source OPEN before \
                              cutover: hold_time = 0 disables BGP timers in rustbgpd"
                         ));
                     }
@@ -801,7 +823,8 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         source_line: line_of(source, &address).unwrap_or(0),
         address,
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
-        graceful_restart: None,
+        graceful_restart: s.graceful_restart,
+        bird_communities: super::bird::Communities::default(),
         description: s.description,
         peer_group: s.peer_group,
         hold_time: s.hold_time,
@@ -863,7 +886,8 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         name,
         parent_group: None,
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
-        graceful_restart: None,
+        graceful_restart: s.graceful_restart,
+        bird_communities: super::bird::Communities::default(),
         hold_time: s.hold_time,
         keepalive: s.keepalive,
         families: s.families,

@@ -62,4 +62,5 @@ max_prefixes_ipv6_unicast = 200000
 address = "192.0.2.200"
 remote_asn = 64499
 description = "ixp route server"
+hold_time = 240
 families = ["ipv4_unicast"]

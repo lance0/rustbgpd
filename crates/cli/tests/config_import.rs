@@ -100,14 +100,11 @@ fn bird3_golden_translation_and_operational_guidance() {
         include_str!("fixtures/import/expected-bird3.toml")
     );
     assert_eq!(imported.report.source_format, "BIRD 2/3");
-    for (line, stanza) in [(11, "rs client on"), (24, "rs client on")] {
-        let skip = imported
-            .report
-            .skipped
-            .iter()
-            .find(|skip| skip.line == Some(line) && skip.stanza.ends_with(stanza))
-            .unwrap_or_else(|| panic!("missing line {line} {stanza:?}"));
-        assert!(skip.guidance.contains("route_server_client = true"));
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    for peer in doc["neighbors"].as_array().unwrap() {
+        assert_eq!(peer["route_server_client"].as_bool(), Some(true));
+        assert_eq!(peer["interpret_rfc1997"].as_bool(), Some(true));
+        assert_eq!(peer["rs_control_communities"].as_bool(), Some(false));
     }
     for (line, stanza) in [(14, "import table on"), (28, "export table on")] {
         let skip = imported
@@ -582,16 +579,183 @@ fn clean_import_still_explains_open_capability_changes() {
             .report;
         assert_eq!(report.exit_code, 0);
         let text = report.render_text();
-        assert!(text.contains("graceful restart (120s)"), "{text}");
-        assert!(text.contains("enhanced route refresh"), "{text}");
-        assert!(
-            text.contains("long-lived graceful restart or Add-Path"),
-            "{text}"
-        );
+        let json = serde_json::to_value(&report).unwrap();
+        for note in json["defaults"].as_array().unwrap() {
+            assert!(text.contains(note.as_str().unwrap()));
+        }
+        for term in ["MED across", "Extended Next Hop", "graceful_restart"] {
+            assert!(text.contains(term), "{text}");
+        }
+        if format != SourceFormat::Bird {
+            assert!(text.contains("FQDN"), "{text}");
+        }
+        if format == SourceFormat::Frr {
+            assert!(text.contains("split horizon"), "{text}");
+        }
+        if format == SourceFormat::Gobgp {
+            assert!(text.contains("enhanced route refresh"), "{text}");
+        } else {
+            assert!(text.contains("helper-only GR"), "{text}");
+            assert!(text.contains("llgr_stale_time"), "{text}");
+        }
+        if format == SourceFormat::Bird {
+            assert!(text.contains("export none"), "{text}");
+            assert!(!text.contains("different first AS"), "{text}");
+        }
         assert_eq!(
             text.contains("receive = true in [neighbors.add_path]"),
             format == SourceFormat::Frr
         );
+    }
+}
+
+#[test]
+fn defaults_bird_resolves_route_server_switches_independently() {
+    let source = "router id 192.0.2.10;
+        template bgp base { local as 65000; rs client; ipv4 { import limit 10 action block; }; }
+        template bgp child from base { interpret communities off; hold time 0; }
+        protocol bgp standard from base { neighbor 192.0.2.1 as 65001; }
+        protocol bgp relay from child { neighbor 192.0.2.2 as 65002; }
+        protocol bgp strict from child { neighbor 192.0.2.3 as 65003; interpret communities yes; }
+        protocol bgp edge from child { neighbor 192.0.2.4 as 65004; rs client no; }
+        protocol bgp internal from base { neighbor 192.0.2.5 as 65000; }
+        protocol bgp unknown from child { neighbor 192.0.2.6 as 65006; interpret communities VAR; }";
+    let result = import_source(SourceFormat::Bird, "bird.conf", source).unwrap();
+    let doc: toml::Value = toml::from_str(&result.config_toml).unwrap();
+    let peers = doc["neighbors"].as_array().unwrap();
+    assert_eq!(peers[0]["hold_time"].as_integer(), Some(240));
+    assert_eq!(
+        doc["peer_groups"]["child"]["hold_time"].as_integer(),
+        Some(0)
+    );
+    for (i, interpret) in [(0, true), (1, false), (2, true), (5, true)] {
+        assert_eq!(peers[i]["route_server_client"].as_bool(), Some(true));
+        assert_eq!(peers[i]["rs_control_communities"].as_bool(), Some(false));
+        assert_eq!(peers[i]["interpret_rfc1997"].as_bool(), Some(interpret));
+    }
+    assert!(peers[1].get("hold_time").is_none());
+    assert_eq!(peers[3]["interpret_rfc1997"].as_bool(), Some(false));
+    for i in [3, 4] {
+        assert!(peers[i].get("route_server_client").is_none());
+        assert!(peers[i].get("rs_control_communities").is_none());
+    }
+    let text = result.report.render_text();
+    for term in [
+        "NO_ADVERTISE",
+        "different first AS",
+        "third-party next hop",
+        "one hop",
+        "IGP cost",
+        "send_hold_time",
+        "Extended Message",
+        "BIRD 2 block",
+        "unresolved switch",
+        "requires eBGP",
+    ] {
+        assert!(text.contains(term), "missing {term}: {text}");
+    }
+}
+
+#[test]
+fn defaults_frr_profile_respects_explicit_timers() {
+    for (profile, hold) in [("", 180), ("traditional", 180), ("datacenter", 9)] {
+        let profile_line = if profile.is_empty() {
+            String::new()
+        } else {
+            format!("frr defaults {profile}\n")
+        };
+        let source = format!(
+            "{profile_line}router bgp 65000\n bgp router-id 192.0.2.10\n \
+             neighbor 192.0.2.1 remote-as 65001\n neighbor 192.0.2.1 maximum-prefix 10\n \
+             neighbor 192.0.2.2 remote-as 65002\n neighbor 192.0.2.2 timers 0 0\n"
+        );
+        for (timers, expected) in [("", hold), (" timers bgp 15 45\n", 45)] {
+            let result =
+                import_source(SourceFormat::Frr, "frr.conf", &format!("{source}{timers}")).unwrap();
+            let doc: toml::Value = toml::from_str(&result.config_toml).unwrap();
+            assert_eq!(
+                doc["neighbors"][0]["hold_time"].as_integer(),
+                Some(expected)
+            );
+            assert_eq!(doc["neighbors"][1]["hold_time"].as_integer(), Some(0));
+            assert_eq!(doc["global"]["ebgp_requires_policy"].as_bool(), Some(true));
+            let text = result.report.render_text();
+            assert_eq!(text.contains("software-version"), profile == "datacenter");
+            for term in ["75%", "older path", "third-party next hop", "Paths-Limit"] {
+                assert!(text.contains(term), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn defaults_gobgp_limits_precede_policy_and_restart_inherits() {
+    let source = r#"[global.config]
+as = 65000
+router-id = "192.0.2.10"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 65001
+[peer-groups.graceful-restart.config]
+enabled = true
+helper-only = true
+[[peer-groups.afi-safis]]
+[peer-groups.afi-safis.config]
+afi-safi-name = "ipv6-unicast"
+[peer-groups.afi-safis.prefix-limit.config]
+max-prefixes = 11
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "G"
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.2"
+peer-group = "G"
+[neighbors.graceful-restart.config]
+enabled = false
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.3"
+peer-as = 65003
+[neighbors.route-server.config]
+route-server-client = true
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[neighbors.afi-safis.prefix-limit.config]
+max-prefixes = 3
+"#;
+    let result = import_source(SourceFormat::Gobgp, "go.toml", source).unwrap();
+    let doc: toml::Value = toml::from_str(&result.config_toml).unwrap();
+    let group = &doc["peer_groups"]["G"];
+    let peers = doc["neighbors"].as_array().unwrap();
+    assert_eq!(
+        group["max_prefixes_received_ipv6_unicast"].as_integer(),
+        Some(11)
+    );
+    assert_eq!(
+        peers[2]["max_prefixes_received_ipv4_unicast"].as_integer(),
+        Some(3)
+    );
+    assert!(peers[2].get("max_prefixes_ipv4_unicast").is_none());
+    assert_eq!(group["graceful_restart"].as_bool(), Some(true));
+    assert!(peers[0].get("graceful_restart").is_none());
+    for i in [1, 2] {
+        assert_eq!(peers[i]["graceful_restart"].as_bool(), Some(false));
+    }
+    let text = result.report.render_text();
+    for term in [
+        "destination AS",
+        "send_hold_time",
+        "different first AS",
+        "older path",
+        "received paths",
+        "helper mode",
+        "rs_control_communities = false",
+    ] {
+        assert!(text.contains(term), "missing {term}: {text}");
     }
 }
 
@@ -1072,7 +1236,7 @@ fn bird_out_of_range_hold_time_lands_on_the_skip_ladder() {
         "{:?}",
         imported.report.skipped
     );
-    assert!(!imported.config_toml.contains("hold_time"));
+    assert!(imported.config_toml.contains("hold_time = 240"));
 }
 
 #[test]
@@ -1609,20 +1773,22 @@ fn bird_import_limit_action_disable_default_and_group_override() {
         toml.contains("[peer_groups.\"rs_block\"]\nfamilies = [\"ipv4_unicast\"]\nmax_prefixes_ipv4_unicast = 5000\nmax_prefix_action = \"block\"\n"),
         "{toml}"
     );
-    assert!(
-        toml.contains("address = \"192.0.2.3\"\nremote_asn = 64503\nfamilies = [\"ipv4_unicast\"]\nmax_prefixes_ipv4_unicast = 300\n"),
-        "{toml}"
-    );
-    assert!(
-        toml.contains("address = \"192.0.2.4\"\nremote_asn = 64504\nfamilies = [\"ipv4_unicast\"]\nmax_prefixes_ipv4_unicast = 400\n"),
-        "{toml}"
-    );
-    // Neighbor overriding a `block` peer group with `disable` must emit
-    // explicit `shutdown` so it does not inherit `block` from the group.
-    assert!(
-        toml.contains("address = \"192.0.2.5\"\nremote_asn = 64505\npeer_group = \"rs_block\"\nfamilies = [\"ipv4_unicast\"]\nmax_prefixes_ipv4_unicast = 1000\nmax_prefix_action = \"shutdown\"\n"),
-        "{toml}"
-    );
+    let doc: toml::Value = toml::from_str(toml).unwrap();
+    for (ip, bound) in [("192.0.2.3", 300), ("192.0.2.4", 400), ("192.0.2.5", 1000)] {
+        let peer = doc["neighbors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["address"].as_str() == Some(ip))
+            .unwrap();
+        assert_eq!(peer["max_prefixes_ipv4_unicast"].as_integer(), Some(bound));
+        if ip == "192.0.2.5" {
+            assert_eq!(peer["peer_group"].as_str(), Some("rs_block"));
+            assert_eq!(peer["max_prefix_action"].as_str(), Some("shutdown"));
+        } else {
+            assert!(peer.get("max_prefix_action").is_none());
+        }
+    }
     assert!(
         imported.report.warnings.is_empty(),
         "{:?}",
@@ -2737,10 +2903,7 @@ fn frr_timers_connect_does_not_replace_hold_time() {
         .expect("translates");
     let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
     let n = &doc["neighbors"].as_array().expect("neighbors")[0];
-    assert!(
-        n.get("hold_time").is_none(),
-        "connect timer must not invent hold_time: {n}"
-    );
+    assert_eq!(n["hold_time"].as_integer(), Some(180));
     assert_eq!(imported.report.exit_code, 2);
 }
 
@@ -3734,6 +3897,7 @@ fn frr_route_server_requires_transparency_and_separate_role_settings() {
         assert_eq!(skips.len(), 2);
         assert_eq!(skips[0].line, Some(4));
         assert!(skips[0].guidance.contains("route_server_client = true"));
+        assert!(skips[0].guidance.contains("rs_control_communities = false"));
         assert_eq!(skips[1].line, Some(5));
         assert!(skips[1].guidance.contains("role = \"route_server\""));
         assert!(
@@ -3767,14 +3931,12 @@ fn frr_maximum_prefix_warning_only_and_trailing_options() {
                   exit-address-family\n!\n";
     let imported = import_source(SourceFormat::Frr, "frr-limits.conf", source).expect("translates");
     let toml = &imported.config_toml;
-    assert!(
-        toml.contains("address = \"192.0.2.1\"\nremote_asn = 64501\nfamilies = [\"ipv4_unicast\"]\nmax_prefixes_ipv4_unicast = 100\nmax_prefix_action = \"warning\"\n"),
-        "{toml}"
-    );
-    assert!(
-        toml.contains("address = \"192.0.2.2\"\nremote_asn = 64502\nfamilies = [\"ipv4_unicast\"]\nmax_prefixes_ipv4_unicast = 200\nmax_prefix_action = \"warning\"\n"),
-        "{toml}"
-    );
+    let doc: toml::Value = toml::from_str(toml).unwrap();
+    for (index, bound) in [(0, 100), (1, 200)] {
+        let peer = &doc["neighbors"][index];
+        assert_eq!(peer["max_prefixes_ipv4_unicast"].as_integer(), Some(bound));
+        assert_eq!(peer["max_prefix_action"].as_str(), Some("warning"));
+    }
     assert!(
         imported
             .report
@@ -3831,7 +3993,10 @@ import-policy-list = ["p1"]
         import_source(SourceFormat::Gobgp, "gobgp-afi-safi.toml", source).expect("translates");
     let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
     let n = &doc["neighbors"].as_array().expect("neighbors")[0];
-    assert_eq!(n["max_prefixes_ipv4_unicast"].as_integer(), Some(1000));
+    assert_eq!(
+        n["max_prefixes_received_ipv4_unicast"].as_integer(),
+        Some(1000)
+    );
     assert_eq!(imported.report.exit_code, 2);
 
     let stanzas: Vec<&str> = imported

@@ -22,9 +22,8 @@
 //! | 2    | translated with warnings/skips (config written; review it) |
 //! | 3    | refused: no translatable BGP structure in the source       |
 //!
-//! Anything requiring operator attention is non-zero by construction: a
-//! silent partial or placeholder-bearing translation would be worse than an
-//! explicit review result.
+//! The report also compares source defaults with rustbgpd. Those notes
+//! apply even to a clean structural translation and do not change its exit code.
 
 pub mod bird;
 pub mod frr;
@@ -45,7 +44,8 @@ const DYNAMIC_GUIDANCE: &str = "declare [[dynamic_neighbors]] by hand. Copy any 
 const RR_GUIDANCE: &str = "review route_reflector_client on iBGP neighbors and [global] cluster_id \
     by hand; the importer does not enable reflection";
 const RS_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand; the importer \
-    does not enable transparent route serving";
+    does not enable transparent route serving. GoBGP relays control communities between clients; \
+    set rs_control_communities = false for transparent relay";
 const RETAIN_GUIDANCE: &str = "to retain pre-policy unicast routes, review retain_pre_policy and \
     received-prefix limits by hand (extra memory for operational state)";
 
@@ -167,6 +167,7 @@ pub struct Group {
     pub name: String,
     /// Optional parent template (`template bgp child from base` in BIRD).
     pub parent_group: Option<String>,
+    pub bird_communities: bird::Communities,
     /// Group-level remote AS (FRR peer-groups, `GoBGP` peer-groups).
     /// rustbgpd has no group-level `remote_asn`, so this is resolved
     /// down onto member neighbors at emit time.
@@ -199,6 +200,7 @@ pub struct Neighbor {
     pub graceful_restart: Option<bool>,
     pub description: Option<String>,
     pub peer_group: Option<String>,
+    pub bird_communities: bird::Communities,
     pub hold_time: Option<u16>,
     pub keepalive: Option<u32>,
     pub max_prefixes_ipv4_unlimited: bool,
@@ -278,6 +280,8 @@ pub struct Report {
     /// config asked for, and a daemon that carries no routes until policy
     /// exists must not be a surprise after an import.
     pub ebgp_requires_policy: bool,
+    /// Source defaults to compare even on a clean structural translation.
+    pub defaults: Vec<&'static str>,
     pub warnings: Vec<String>,
     pub skipped: Vec<Skip>,
     pub exit_code: i32,
@@ -322,16 +326,9 @@ impl Report {
                  routes by default and requires a restart.\n",
             );
         }
-        out.push_str(
-            "\nOPEN defaults: check negotiated capabilities before cutover. rustbgpd\n\
-             enables graceful restart (120s) and enhanced route refresh, but not\n\
-             long-lived graceful restart or Add-Path.\n",
-        );
-        if self.source_format == SourceFormat::Frr.name() {
-            out.push_str(
-                "FRR can receive multiple paths by default. To keep that behavior, set\n\
-                 receive = true in [neighbors.add_path] for each affected peer.\n",
-            );
+        out.push_str("\nDefaults to check before cutover:\n");
+        for note in &self.defaults {
+            let _ = writeln!(out, "  - {note}");
         }
         if !self.warnings.is_empty() {
             let _ = writeln!(out, "\nwarnings:");
@@ -554,29 +551,18 @@ fn finish(
             });
             continue;
         };
-        let group = neighbor.peer_group.as_ref().and_then(|name| {
-            model
-                .groups
-                .iter()
-                .find(|group| &group.name == name)
-                .map(|group| {
-                    (
-                        name.clone(),
-                        group.hold_time,
-                        group.keepalive,
-                        group.remote_asn,
-                        group.ipv4_limit.is_some(),
-                        group.ipv6_limit.is_some(),
-                    )
-                })
-        });
+        let group = neighbor
+            .peer_group
+            .as_ref()
+            .and_then(|name| model.groups.iter().find(|group| &group.name == name));
         let own_remote_asn = neighbor.remote_asn;
         if neighbor.remote_asn.is_none() {
-            neighbor.remote_asn = group.as_ref().and_then(|group| group.3);
+            neighbor.remote_asn = group.and_then(|group| group.remote_asn);
         }
         if format == SourceFormat::Gobgp
-            && let Some((group_name, _, _, _, group_v4_limit, group_v6_limit)) = &group
+            && let Some(group) = group
         {
+            let group_name = &group.name;
             // GoBGP replaces the entire AFI-SAFI entry. rustbgpd inherits
             // limits separately, even when the member replaces `families`.
             for (family, explicit_zero, own_limit, group_limit) in [
@@ -584,13 +570,13 @@ fn finish(
                     "ipv4_unicast",
                     neighbor.max_prefixes_ipv4_unlimited,
                     &neighbor.ipv4_limit,
-                    *group_v4_limit,
+                    group.ipv4_limit.is_some(),
                 ),
                 (
                     "ipv6_unicast",
                     neighbor.max_prefixes_ipv6_unlimited,
                     &neighbor.ipv6_limit,
-                    *group_v6_limit,
+                    group.ipv6_limit.is_some(),
                 ),
             ] {
                 if group_limit
@@ -612,10 +598,11 @@ fn finish(
             }
         }
         if format == SourceFormat::Frr
-            && let (Some(own), Some((group_name, _, _, Some(group_asn), _, _))) =
-                (own_remote_asn, &group)
-            && own != *group_asn
+            && let (Some(own), Some(group)) = (own_remote_asn, group)
+            && let Some(group_asn) = group.remote_asn
+            && own != group_asn
         {
+            let group_name = &group.name;
             // FRR 10.2 peer_remote_as rejects an own remote-as after joining
             // a group that has an AS (BGP_ERR_PEER_GROUP_MEMBER), and the
             // running-config writer prints a member's own remote-as only for
@@ -663,19 +650,39 @@ fn finish(
                 neighbor.address
             ));
         }
+        if format == SourceFormat::Bird {
+            if let Some(group) = group {
+                neighbor.bird_communities.inherit(group.bird_communities);
+            }
+            if neighbor.bird_communities.rs_client == Some(true)
+                && neighbor.remote_asn == Some(RemoteAsn::Number(local_asn))
+            {
+                model.warnings.push(format!(
+                    "neighbor {}: BIRD rs client requires eBGP; not enabling route_server_client on iBGP",
+                    neighbor.address
+                ));
+                neighbor.bird_communities.rs_client = None;
+            }
+        }
+        if format == SourceFormat::Gobgp
+            && neighbor.graceful_restart.is_none()
+            && group.is_none_or(|g| g.graceful_restart.is_none())
+        {
+            neighbor.graceful_restart = Some(false);
+        }
         let hold = neighbor
             .hold_time
-            .map(u32::from)
-            .or_else(|| group.as_ref().and_then(|group| group.1.map(u32::from)));
+            .or_else(|| group.and_then(|g| g.hold_time));
         let keepalive = neighbor
             .keepalive
-            .or_else(|| group.as_ref().and_then(|group| group.2));
+            .or_else(|| group.and_then(|g| g.keepalive));
         if matches!(format, SourceFormat::Bird | SourceFormat::Gobgp)
             && let Some(keepalive) = keepalive
         {
             let keepalive_source = if neighbor.keepalive.is_some() {
                 "the protocol".to_string()
-            } else if let Some((name, _, _, _, _, _)) = &group {
+            } else if let Some(group) = group {
+                let name = &group.name;
                 if format == SourceFormat::Bird {
                     format!("template {name}")
                 } else {
@@ -686,7 +693,8 @@ fn finish(
             };
             let hold_source = if neighbor.hold_time.is_some() {
                 "the protocol".to_string()
-            } else if let Some((name, _, _, _, _, _)) = &group {
+            } else if let Some(group) = group {
+                let name = &group.name;
                 if format == SourceFormat::Bird {
                     format!("template {name}")
                 } else {
@@ -699,7 +707,7 @@ fn finish(
                 && neighbor.hold_time.is_some()
                 && neighbor.keepalive.is_some();
             if let Some(hold) = hold {
-                if keepalive != hold / 3 && !direct_bird {
+                if keepalive != u32::from(hold / 3) && !direct_bird {
                     model.warnings.push(format!(
                         "neighbor {}: keepalive {keepalive}s (from {keepalive_source}) is not \
                          hold/3 ({hold}/3 from {hold_source}); rustbgpd always derives \
@@ -718,10 +726,13 @@ fn finish(
                 model.warnings.push(format!(
                     "neighbor {} (line {}): `keepalive time {keepalive}` from {keepalive_source} \
                      has no explicit hold time and is not translated; review `hold_time` \
-                     (default 90s). rustbgpd derives keepalive as hold_time/3",
+                     (BIRD default 240s). rustbgpd derives keepalive as hold_time/3",
                     neighbor.address, neighbor.source_line
                 ));
             }
+        }
+        if format == SourceFormat::Bird && hold.is_none() {
+            neighbor.hold_time = Some(240);
         }
         if let Some(hold) = neighbor.hold_time
             && hold != 0
@@ -888,6 +899,7 @@ fn finish(
         // only iBGP neighbors is unaffected by it, so there is nothing to
         // gate on.
         ebgp_requires_policy: true,
+        defaults: default_notes(format, local_asn, &model.groups, &neighbors),
         warnings: model.warnings,
         skipped: model.skips,
         exit_code: 0,
@@ -897,6 +909,155 @@ fn finish(
         config_toml,
         report,
     })
+}
+
+fn external_defaults(format: SourceFormat, notes: &mut Vec<&'static str>) {
+    notes.push(
+        "Source eBGP defaults to one hop; rustbgpd can connect over routed paths. \
+         Check reachability and ttl_security before cutover.",
+    );
+    if format != SourceFormat::Gobgp {
+        notes.push(
+            "On a shared link the source can keep a third-party next hop; ordinary \
+             rustbgpd eBGP exports use self. Check export policy.",
+        );
+    }
+    if format != SourceFormat::Frr {
+        notes.push(
+            "The source accepts a different first AS by default; rustbgpd treats it as \
+             withdrawn. Only a member facing a route server should use role = \"route_server_client\".",
+        );
+    }
+    if format != SourceFormat::Bird {
+        notes.push(
+            "On tied eBGP paths the source favors the older path; rustbgpd compares \
+             router IDs instead. Check import policy.",
+        );
+    }
+}
+
+fn default_notes(
+    format: SourceFormat,
+    local_asn: u32,
+    groups: &[Group],
+    neighbors: &[Neighbor],
+) -> Vec<&'static str> {
+    let internal = |n: &Neighbor| n.remote_asn == Some(RemoteAsn::Number(local_asn));
+    let external = neighbors.iter().any(|n| !internal(n));
+    let limits = groups
+        .iter()
+        .any(|g| g.ipv4_limit.is_some() || g.ipv6_limit.is_some())
+        || neighbors
+            .iter()
+            .any(|n| n.ipv4_limit.is_some() || n.ipv6_limit.is_some());
+    let mut notes = vec![
+        "Unlike the source default, rustbgpd compares MED across neighboring ASes. \
+         Check best paths and import policy.",
+    ];
+    if external {
+        external_defaults(format, &mut notes);
+    }
+    match format {
+        SourceFormat::Bird => {
+            notes.push(
+                "BIRD considers IGP cost; rustbgpd does not. Check import policy on tied paths.",
+            );
+            notes.push(
+                "BIRD's send hold is twice the negotiated hold; rustbgpd uses at least 480s \
+                 by default. Review send_hold_time and reconnect timing.",
+            );
+            if neighbors.iter().any(internal) {
+                notes.push(
+                    "BIRD defaults to export none on iBGP; rustbgpd permits eligible routes. \
+                     Set export_policy_chain before connecting.",
+                );
+            }
+            if neighbors
+                .iter()
+                .map(|n| n.bird_communities)
+                .any(|c| c.interpret == Some(false) && c.rs_client != Some(true))
+            {
+                notes.push(
+                    "BIRD interpret communities off relays NO_ADVERTISE to every neighbor; \
+                     rustbgpd relays it only between route-server clients.",
+                );
+            }
+            if limits {
+                notes.push(
+                    "BIRD 2 block needs a reset; BIRD 3.3 and rustbgpd resume below the limit. \
+                     BIRD warns above the limit, rustbgpd at it. Check max_prefix_action.",
+                );
+            }
+            notes.push(
+                "BIRD offers helper-only GR and LLGR by default; rustbgpd lists GR families \
+                 (120s), omits LLGR and offers Extended Message. Review graceful_restart and llgr_stale_time.",
+            );
+        }
+        SourceFormat::Frr => {
+            notes.push(
+                "FRR can send a shared update back to its source; rustbgpd excludes the \
+                 sender. Account for split horizon when comparing advertised routes.",
+            );
+            notes.push(
+                "FRR offers helper-only GR and zero-time LLGR; rustbgpd lists GR families \
+                 (120s) and omits LLGR. Review graceful_restart and llgr_stale_time.",
+            );
+            notes.push(
+                "FRR offers Add-Path receive and Paths-Limit by default; rustbgpd offers neither. \
+                 Review receive = true in [neighbors.add_path] and receive_max.",
+            );
+            if limits {
+                notes.push(
+                    "FRR warns above 75% by default; rustbgpd has no early warning unless \
+                     max_prefix_warning_percent is set (at or above the threshold).",
+                );
+            }
+        }
+        SourceFormat::Gobgp => {
+            if external {
+                notes.push(
+                    "GoBGP filters paths containing the destination AS; rustbgpd can send them. \
+                     Check export_policy_chain, including on route servers.",
+                );
+            }
+            if limits {
+                notes.push(
+                    "GoBGP counts received paths; max_prefixes_received_* counts unique prefixes \
+                     before policy and tracks rejected prefixes. Check Add-Path and memory use.",
+                );
+            }
+            notes.push(
+                "GoBGP defaults to plain route refresh and no GR; the import sets graceful_restart \
+                 off by default but rustbgpd also offers enhanced route refresh.",
+            );
+            notes.push(
+                "GoBGP retries after 120s by default; rustbgpd uses backoff and can close \
+                 a stalled writer. Review send_hold_time.",
+            );
+        }
+    }
+    open_defaults(format, &mut notes);
+    notes
+}
+
+fn open_defaults(format: SourceFormat, notes: &mut Vec<&'static str>) {
+    if format != SourceFormat::Bird {
+        notes.push(
+            "The source sends a hostname in OPEN; rustbgpd omits it. Check any inventory \
+             that depends on the FQDN capability.",
+        );
+    }
+    if format == SourceFormat::Gobgp {
+        notes.push(
+            "GoBGP offers Extended Next Hop even for IPv4 alone; rustbgpd requires both \
+             unicast families. Check families and OPEN.",
+        );
+    } else {
+        notes.push(
+            "Extended Next Hop defaults off for IP peers in the source; rustbgpd offers it \
+             with both unicast families. Check families and OPEN.",
+        );
+    }
 }
 
 fn resolve_group_chains(groups: &mut [Group], warnings: &mut Vec<String>) {
@@ -951,6 +1112,7 @@ fn resolve_one_group_chain(
 
     let parent_remote_asn = groups[parent_idx].remote_asn;
     let parent_restart = groups[parent_idx].graceful_restart;
+    let parent_communities = groups[parent_idx].bird_communities;
     let parent_hold = groups[parent_idx].hold_time;
     let parent_keepalive = groups[parent_idx].keepalive;
     let parent_families = groups[parent_idx].families.clone();
@@ -963,6 +1125,7 @@ fn resolve_one_group_chain(
 
     let child = &mut groups[idx];
     child.graceful_restart = child.graceful_restart.or(parent_restart);
+    child.bird_communities.inherit(parent_communities);
     if child.remote_asn.is_none() {
         child.remote_asn = parent_remote_asn;
     }
@@ -1432,12 +1595,33 @@ fn write_timers(out: &mut String, hold: Option<u16>, restart: Option<bool>) {
     }
 }
 
-fn write_limits(out: &mut String, ipv4: Option<&FamilyLimit>, ipv6: Option<&FamilyLimit>) {
-    if let Some(limit) = ipv4 {
-        let _ = writeln!(out, "max_prefixes_ipv4_unicast = {}", limit.limit);
+fn write_limits(
+    out: &mut String,
+    format: SourceFormat,
+    ipv4: Option<&FamilyLimit>,
+    ipv6: Option<&FamilyLimit>,
+) {
+    // GoBGP applies its bound to Adj-RIB-In before import policy. A bound on
+    // accepted routes would never trip behind the generated RFC 8212 gate.
+    let prefix = if format == SourceFormat::Gobgp {
+        "max_prefixes_received"
+    } else {
+        "max_prefixes"
+    };
+    for (family, limit) in [("ipv4", ipv4), ("ipv6", ipv6)] {
+        if let Some(limit) = limit {
+            let _ = writeln!(out, "{prefix}_{family}_unicast = {}", limit.limit);
+        }
     }
-    if let Some(limit) = ipv6 {
-        let _ = writeln!(out, "max_prefixes_ipv6_unicast = {}", limit.limit);
+}
+
+fn write_communities(out: &mut String, communities: bird::Communities) {
+    if communities.rs_client == Some(true) {
+        out.push_str("route_server_client = true\nrs_control_communities = false\n");
+        let interpret = communities.interpret.unwrap_or(true);
+        let _ = writeln!(out, "interpret_rfc1997 = {interpret}");
+    } else if communities.interpret == Some(false) {
+        out.push_str("interpret_rfc1997 = false\n");
     }
 }
 
@@ -1496,6 +1680,7 @@ fn emit_toml(
         }
         write_limits(
             &mut out,
+            format,
             group.ipv4_limit.as_ref(),
             group.ipv6_limit.as_ref(),
         );
@@ -1524,6 +1709,7 @@ fn emit_toml(
             neighbor.admin_down_reason.as_deref(),
         );
         write_timers(&mut out, neighbor.hold_time, neighbor.graceful_restart);
+        write_communities(&mut out, neighbor.bird_communities);
         let group_ref = neighbor
             .peer_group
             .as_ref()
@@ -1534,6 +1720,7 @@ fn emit_toml(
         }
         write_limits(
             &mut out,
+            format,
             neighbor.ipv4_limit.as_ref(),
             neighbor.ipv6_limit.as_ref(),
         );
