@@ -39,7 +39,7 @@ jobs:
   classify_changes:
     name: Classify kernel heavy-lab paths
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 3
     outputs:
       run_labs: ${{ steps.classify.outputs.run_labs }}
     steps:
