@@ -663,4 +663,39 @@ mod tests {
             reader.record.capacity()
         );
     }
+
+    #[test]
+    fn streaming_push_rejects_evpn_route_from_unknown_peer_without_publishing() {
+        let dir = private_tempdir();
+        let peers = peers();
+        let mut snapshot = StreamingSnapshot::new(
+            &config(dir.path(), false),
+            Ipv4Addr::LOCALHOST,
+            TIMESTAMP,
+            &peers,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let unknown_addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200));
+        let unknown_peer = PeerId::from_addr(unknown_addr);
+        let mut rogue = route(&peers[0], 1, 7);
+        rogue.peer = unknown_peer;
+        let err = snapshot
+            .push(&MrtSnapshotChunk {
+                evpn_routes: vec![rogue],
+                ..MrtSnapshotChunk::default()
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StreamEncodeError::Encode(crate::codec::EncodeError::InvalidSnapshotPeer {
+                peer,
+                reason,
+            }) if peer == unknown_peer
+                && reason == "route origin is absent from the frozen peer inventory"
+        ));
+        assert_eq!(snapshot.encoder.next_sequence(), 0);
+        drop(snapshot);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

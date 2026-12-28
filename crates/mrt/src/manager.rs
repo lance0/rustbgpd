@@ -1330,4 +1330,119 @@ mod tests {
         drop(trigger_tx);
         handle.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn encode_step_classifies_join_encode_and_write_failures() {
+        use crate::codec::EncodeError;
+
+        let cancelled = AtomicBool::new(false);
+        let err = MrtManager::encode_step(
+            || -> Result<(), StreamEncodeError> { panic!("encoder panic") },
+            None,
+            &cancelled,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.stage, Some("write"));
+        assert!(
+            err.message.contains("MRT encoder task failed"),
+            "{}",
+            err.message
+        );
+
+        let err = MrtManager::encode_step(
+            || -> Result<(), StreamEncodeError> {
+                Err(EncodeError::AllocationFailed { attempted: 7 }.into())
+            },
+            None,
+            &cancelled,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.stage, Some("encode"));
+        assert!(err.message.contains("encode error"), "{}", err.message);
+
+        let err = MrtManager::encode_step(
+            || -> Result<(), StreamEncodeError> {
+                Err(StreamEncodeError::Io(std::io::Error::other("disk gone")))
+            },
+            None,
+            &cancelled,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.stage, Some("write"));
+        assert!(err.message.contains("write error"), "{}", err.message);
+
+        let value = MrtManager::encode_step(
+            || -> Result<u32, StreamEncodeError> { Ok(42) },
+            None,
+            &cancelled,
+        )
+        .await;
+        assert!(matches!(value, Ok(42)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_failure_is_counted_without_stopping_the_manager() {
+        let dir = private_tempdir();
+        let occupied = dir.path().join("occupied");
+        std::fs::write(&occupied, b"file").unwrap();
+        let mut config = test_config(dir.path().to_path_buf());
+        config.output_dir = occupied;
+        config.dump_interval = 10;
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let (trigger_tx, trigger_rx) = mpsc::channel(16);
+        let metrics = BgpMetrics::new();
+        let manager = MrtManager::new(
+            config,
+            rib_tx,
+            trigger_rx,
+            Ipv4Addr::LOCALHOST,
+            metrics.clone(),
+        );
+        let handle = tokio::spawn(manager.run());
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut periodic_failed = false;
+        for _ in 0..1_000_000 {
+            if metric_sample(
+                &metrics,
+                "mrt_dump_failures_total",
+                Some(("stage", "preflight")),
+            ) >= 1
+            {
+                periodic_failed = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            periodic_failed,
+            "periodic preflight failure was not recorded"
+        );
+        assert!(
+            rib_rx.try_recv().is_err(),
+            "a failed preflight must not query the RIB"
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        trigger_tx.send(reply_tx).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            .await
+            .expect("timeout waiting for dump reply")
+            .expect("reply channel closed")
+            .expect_err("preflight must still refuse on demand");
+        assert!(error.contains("output directory preflight"), "{error}");
+        assert_eq!(
+            metric_sample(
+                &metrics,
+                "mrt_dump_failures_total",
+                Some(("stage", "preflight"))
+            ),
+            2
+        );
+        drop(trigger_tx);
+        handle.await.unwrap();
+    }
 }

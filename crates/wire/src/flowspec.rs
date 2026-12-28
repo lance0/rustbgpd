@@ -2653,4 +2653,80 @@ mod tests {
         try_encode_flowspec_nlri(std::slice::from_ref(&without), &mut b, Afi::Ipv4).unwrap();
         assert_eq!(a, b, "encoded-byte ordering key is identical");
     }
+
+    fn malformed_detail(err: DecodeError) -> String {
+        match err {
+            DecodeError::MalformedField { detail, .. } => detail,
+            other => panic!("expected MalformedField, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vpn_flowspec_rejects_non_ip_afis_on_decode_and_encode() {
+        assert_eq!(
+            malformed_detail(decode_vpn_flowspec_nlri_for_afi(&[], Afi::L2Vpn).unwrap_err()),
+            "VPN FlowSpec unsupported AFI 25"
+        );
+        assert_eq!(
+            try_encode_vpn_flowspec_nlri_for_afi(&[], &mut Vec::new(), Afi::L2Vpn).unwrap_err(),
+            EncodeError::ValueOutOfRange {
+                field: "VPN FlowSpec AFI",
+                value: "25".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn flowspec_malformed_framing_errors_name_the_cause() {
+        let cases: [(&[u8], Afi, &str); 9] = [
+            (&[0xF0], Afi::Ipv4, "FlowSpec NLRI 2-byte length truncated"),
+            (
+                &[1, 1],
+                Afi::L2Vpn,
+                "FlowSpec prefix component not valid for this address family",
+            ),
+            (
+                &[1, 1],
+                Afi::Ipv4,
+                "FlowSpec IPv4 prefix: missing length byte",
+            ),
+            (
+                &[2, 1, 33],
+                Afi::Ipv4,
+                "FlowSpec IPv4 prefix length 33 > 32",
+            ),
+            (
+                &[1, 3],
+                Afi::Ipv4,
+                "FlowSpec numeric operators: unexpected end of data",
+            ),
+            (
+                &[3, 3, 0x10, 0xAA],
+                Afi::Ipv4,
+                "FlowSpec numeric value truncated: need 2, have 1",
+            ),
+            (
+                &[1, 9],
+                Afi::Ipv4,
+                "FlowSpec bitmask operators: unexpected end of data",
+            ),
+            (
+                &[3, 9, 0x10, 0xAA],
+                Afi::Ipv4,
+                "FlowSpec bitmask value truncated: need 2, have 1",
+            ),
+            (
+                &[6, 9, 0x20, 1, 2, 3, 4],
+                Afi::Ipv4,
+                "FlowSpec bitmask value length 4 unsupported",
+            ),
+        ];
+        for (bytes, afi, expected) in cases {
+            assert_eq!(
+                malformed_detail(decode_flowspec_nlri(bytes, afi).unwrap_err()),
+                expected,
+                "{bytes:?} {afi:?}"
+            );
+        }
+    }
 }

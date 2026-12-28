@@ -10499,4 +10499,100 @@ mod tests {
             ErrorDisposition::AttributeDiscard
         );
     }
+
+    #[test]
+    fn mp_reach_rejects_short_unknown_truncated_and_bad_ipv4_next_hop_values() {
+        let cases: [(&[u8], &str); 4] = [
+            (&[0, 0, 0, 0], "MP_REACH_NLRI too short: 4 bytes"),
+            (&[0, 99, 1, 0, 0], "MP_REACH_NLRI unsupported AFI 99"),
+            (
+                &[0, 1, 1, 4, 0],
+                "MP_REACH_NLRI truncated: NH-Len=4, have 5 bytes total",
+            ),
+            (
+                &[0, 1, 1, 5, 10, 0, 0, 1, 1, 0],
+                "MP_REACH_NLRI IPv4 next-hop length 5 (expected 4, 16, or 32)",
+            ),
+        ];
+        for (value, expected) in cases {
+            let err = decode_mp_reach_nlri(value, &[], &mut 0, &mut Vec::new(), None).unwrap_err();
+            match err {
+                DecodeError::MalformedField { detail, .. } => assert_eq!(detail, expected),
+                other => panic!("expected MalformedField, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mp_unreach_rejects_malformed_and_unsupported_addpath() {
+        type Case<'a> = (&'a [u8], &'a [(Afi, Safi)], &'a str);
+        let cases: [Case<'_>; 5] = [
+            (&[0, 1], &[], "MP_UNREACH_NLRI too short: 2 bytes"),
+            (&[0, 99, 1], &[], "MP_UNREACH_NLRI unsupported AFI 99"),
+            (&[0, 1, 99], &[], "MP_UNREACH_NLRI unsupported SAFI 99"),
+            (
+                &[0x40, 0x04, 71],
+                &[(Afi::BgpLs, Safi::BgpLs)],
+                "MP_UNREACH_NLRI BGP-LS Add-Path is not supported",
+            ),
+            (
+                &[0, 1, 132],
+                &[(Afi::Ipv4, Safi::RtConstrain)],
+                "MP_UNREACH_NLRI RTC Add-Path is not supported",
+            ),
+        ];
+        for (value, add_path, expected) in cases {
+            let err =
+                decode_mp_unreach_nlri(value, add_path, &mut 0, &mut Vec::new(), None).unwrap_err();
+            match err {
+                DecodeError::MalformedField { detail, .. } => assert_eq!(detail, expected),
+                other => panic!("expected MalformedField, got {other:?}"),
+            }
+        }
+
+        let value = [0, 1, 1, 0, 0, 0, 7, 24, 10, 0, 0];
+        let decoded = decode_mp_unreach_nlri(
+            &value,
+            &[(Afi::Ipv4, Safi::Unicast)],
+            &mut 0,
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
+        let PathAttribute::MpUnreachNlri(mp) = decoded else {
+            panic!("expected MpUnreachNlri");
+        };
+        assert_eq!(
+            mp.withdrawn,
+            vec![NlriEntry {
+                path_id: 7,
+                prefix: Prefix::V4(crate::nlri::Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24)),
+            }]
+        );
+    }
+
+    #[test]
+    fn bgpls_mp_reach_encodes_ipv6_global_and_link_local_next_hop() {
+        let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
+        let mp = MpReachNlri {
+            afi: Afi::BgpLs,
+            safi: Safi::BgpLs,
+            next_hop: IpAddr::V6(global),
+            link_local_next_hop: Some(link_local),
+            announced: vec![],
+            flowspec_announced: vec![],
+            evpn_announced: vec![],
+            bgpls_announced: vec![],
+            labeled_announced: vec![],
+            vpn_announced: vec![],
+            rtc_announced: vec![],
+            vpn_flowspec_announced: vec![],
+        };
+        let attrs = vec![PathAttribute::MpReachNlri(Box::new(mp.clone()))];
+        let mut buf = Vec::new();
+        encode_path_attributes(&attrs, &mut buf, true, false).unwrap();
+        assert_eq!(buf[6], 32, "BGP-LS next-hop length must be 32");
+        assert_eq!(decode_path_attributes(&buf, true, &[]).unwrap(), attrs);
+    }
 }

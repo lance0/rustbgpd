@@ -4983,4 +4983,124 @@ mod tests {
             Bytes::from_static(&[0xAA])
         ));
     }
+
+    #[tokio::test]
+    async fn out_of_range_control_and_disconnect_requests_leave_manager_state() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (c_tx, _c_rx) = mpsc::channel(4);
+        let mut manager = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), c_tx, loc_rib_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        );
+
+        let (sender, receiver) = mpsc::channel(1);
+        let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            !manager
+                .handle_control(BmpControlEvent::CollectorConnected {
+                    collector_id: 5,
+                    collector_addr: collector_addr(5),
+                    sender,
+                    bootstrap: bootstrap_tx,
+                })
+                .await
+        );
+        assert!(bootstrap_rx.await.is_err());
+        assert!(receiver.is_closed());
+
+        manager.handle_collector_disconnected(5, collector_addr(5), 1);
+        manager.handle_bootstrap_complete(5, 99);
+        manager.disconnect_current(0, 99);
+        assert_eq!(manager.collectors[0].phase.generation(), Some(1));
+        assert!(manager.fence_collector_generations_now([(5, 1)]).is_empty());
+        assert_eq!(manager.collectors[0].phase.generation(), Some(1));
+
+        manager.loc_rib = Some(loc_rib_config());
+        manager.dump_tx = None;
+        manager.start_loc_rib_dump(0, 1, Vec::new(), std::time::SystemTime::now());
+        assert!(manager.active_dumps.is_empty());
+        let (dump_tx, _dump_rx) = mpsc::channel(1);
+        manager.dump_tx = Some(dump_tx);
+        manager.start_loc_rib_dump(5, 1, Vec::new(), std::time::SystemTime::now());
+        assert!(manager.active_dumps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connected_collector_with_dropped_bootstrap_receiver_disconnects() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let mut manager = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(
+                collector_addr(0),
+                BmpMonitorFilter::default(),
+                BmpVersion::V3,
+            )],
+            BgpMetrics::new(),
+        );
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
+        drop(bootstrap_rx);
+        assert!(
+            !manager
+                .handle_control(BmpControlEvent::CollectorConnected {
+                    collector_id: 0,
+                    collector_addr: collector_addr(0),
+                    sender,
+                    bootstrap: bootstrap_tx,
+                })
+                .await
+        );
+        assert!(matches!(
+            manager.collectors[0].phase,
+            CollectorPhase::Disconnected
+        ));
+        assert_eq!(manager.collectors[0].generation.load(Ordering::SeqCst), 2);
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_loc_rib_dump_superseded_mid_chunk_sends_nothing() {
+        let (dump_tx, mut dump_rx) = mpsc::channel(1);
+        let (collector_tx, mut collector_rx) = mpsc::channel(1);
+        let forwarder = dump_forwarder(dump_tx, collector_tx);
+        let generation = Arc::clone(&forwarder.generation);
+        let task = tokio::spawn(stream_loc_rib_dump(forwarder));
+        let request = dump_rx.recv().await.unwrap();
+        generation.fetch_add(1, Ordering::SeqCst);
+        request
+            .reply
+            .send(crate::types::BmpDumpChunk {
+                messages: vec![(Bytes::from_static(&[0xAA; 23]), UNIX_EPOCH, None)],
+                next: None,
+            })
+            .unwrap();
+        assert_eq!(task.await.unwrap(), None);
+        assert!(collector_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn flush_held_loc_rib_superseded_before_send_reports_nothing() {
+        let (collector_tx, mut collector_rx) = mpsc::channel(1);
+        let (done_tx, mut done_rx) = mpsc::channel(1);
+        let forwarder = FlushForwarder {
+            collector_tx,
+            addr_label: "test".to_string(),
+            generation: Arc::new(AtomicU64::new(2)),
+            dump_generation: 1,
+        };
+        let task = tokio::spawn(flush_held_loc_rib(
+            forwarder,
+            vec![Bytes::from_static(b"held")],
+            done_tx,
+            0,
+        ));
+        task.await.unwrap();
+        assert!(collector_rx.try_recv().is_err());
+        assert!(done_rx.try_recv().is_err());
+    }
 }

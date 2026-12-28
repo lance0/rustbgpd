@@ -411,4 +411,16 @@ mod tests {
         assert_eq!(subcode, 4);
         assert!(data.is_empty());
     }
+
+    #[test]
+    fn incomplete_maps_to_header_bad_message_length() {
+        let err = DecodeError::Incomplete {
+            needed: 10,
+            available: 3,
+        };
+        assert_eq!(
+            err.to_notification(),
+            (NotificationCode::MessageHeader, 2, Bytes::new())
+        );
+    }
 }

@@ -350,3 +350,29 @@ mod well_known_community_tests {
         assert_eq!(COMMUNITY_NO_LLGR, 0xFFFF_0007, "RFC 9494 §4.7");
     }
 }
+
+#[cfg(test)]
+mod aspa_validation_tests {
+    use super::AspaValidation;
+    use std::str::FromStr;
+
+    #[test]
+    fn aspa_validation_parses_state_names_and_rejects_unknown() {
+        assert_eq!(
+            AspaValidation::from_str("valid").unwrap(),
+            AspaValidation::Valid
+        );
+        assert_eq!(
+            AspaValidation::from_str("invalid").unwrap(),
+            AspaValidation::Invalid
+        );
+        assert_eq!(
+            AspaValidation::from_str("unknown").unwrap(),
+            AspaValidation::Unknown
+        );
+        assert_eq!(
+            AspaValidation::from_str("bogus").unwrap_err(),
+            "unknown ASPA validation state \"bogus\", expected \"valid\", \"invalid\", or \"unknown\""
+        );
+    }
+}

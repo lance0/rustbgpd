@@ -698,3 +698,84 @@ async fn reset_rejects_a_canceled_replay() {
     assert!(!reset(&mut manager, &replay).await);
     assert!(receivers[0].try_recv().is_err());
 }
+
+#[tokio::test]
+async fn evicting_abandoned_peer_cancels_its_outbound_replay() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    let up = peer_up();
+    let BmpEvent::PeerUp { epoch, .. } = &up else {
+        unreachable!()
+    };
+    manager.handle_event(&up).await;
+    receivers[0].try_recv().unwrap();
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+
+    epoch.abandon();
+    manager.evict_abandoned().await;
+    assert!(!replay.is_valid());
+    assert_eq!(receivers[0].try_recv().unwrap()[5], 2);
+    assert!(manager.outbound_replays.is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_replay_stops_remaining_end_of_rib_pdus() {
+    struct CancelOnDrop(Arc<BmpReplay>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    let (_event_tx, event_rx) = mpsc::channel(8);
+    let (_control_tx, control_rx) = mpsc::channel(8);
+    let (sender, mut receiver) = mpsc::channel(16);
+    let mut manager = BmpManager::new_connected_for_test(
+        event_rx,
+        control_rx,
+        vec![(collector_addr(0), sender, outbound_filter(), BmpVersion::V3)],
+        BgpMetrics::new(),
+    );
+    manager.handle_event(&peer_up()).await;
+    while receiver.try_recv().is_ok() {}
+
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
+    while receiver.try_recv().is_ok() {}
+
+    let sender = manager.collectors[0].phase.sender().unwrap().clone();
+    for _ in 0..16 {
+        sender.try_send(Bytes::from_static(b"fill")).unwrap();
+    }
+    let guard_replay = Arc::clone(&replay);
+    manager.active_dumps.insert(
+        0,
+        ActiveDump {
+            generation: 1,
+            task: tokio::spawn(async move {
+                let _cancel = CancelOnDrop(guard_replay);
+                std::future::pending::<()>().await;
+            }),
+            buffered: Vec::new(),
+        },
+    );
+    tokio::task::yield_now().await;
+
+    manager
+        .handle_event(&BmpEvent::OutboundReplayComplete {
+            peer_info: outbound_info(),
+            replay: Arc::clone(&replay),
+            end_of_rib: vec![eor(), eor()],
+        })
+        .await;
+
+    assert!(!replay.is_valid());
+    assert!(matches!(
+        manager.collectors[0].phase,
+        CollectorPhase::Disconnected
+    ));
+    assert!(manager.active_dumps.is_empty());
+}

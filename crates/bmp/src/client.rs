@@ -717,6 +717,51 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
+    fn control_drop_count(metrics: &BgpMetrics, kind: &str, reason: &str) -> f64 {
+        metrics
+            .registry()
+            .gather()
+            .iter()
+            .find(|family| family.name() == "bmp_control_event_drops_total")
+            .map_or(0.0, |family| {
+                family
+                    .get_metric()
+                    .iter()
+                    .filter(|metric| {
+                        metric
+                            .get_label()
+                            .iter()
+                            .any(|label| label.name() == "kind" && label.value() == kind)
+                            && metric
+                                .get_label()
+                                .iter()
+                                .any(|label| label.name() == "reason" && label.value() == reason)
+                    })
+                    .map(|metric| metric.get_counter().get_value())
+                    .sum()
+            })
+    }
+
+    struct StalledWriter;
+
+    impl AsyncWrite for StalledWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     struct BrokenWriter;
 
     impl AsyncWrite for BrokenWriter {
@@ -2062,5 +2107,297 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(handle.is_finished());
         assert!(handle.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_clean_generation_drains_queue_then_terminates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_stream = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            BgpMetrics::new(),
+        );
+        let (sender, rx) = mpsc::channel(4);
+        sender
+            .send(Bytes::from_static(b"queued-before-shutdown"))
+            .await
+            .unwrap();
+        let (_shutdown_tx, mut shutdown) = watch::channel(true);
+        let mut backoff = Duration::from_secs(1);
+        assert!(
+            client
+                .close_generation_and_retry(
+                    rx,
+                    client_stream,
+                    true,
+                    5,
+                    &mut shutdown,
+                    &mut backoff,
+                    Duration::from_secs(4),
+                )
+                .await
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(BmpControlEvent::CollectorDisconnected { generation: 5, .. })
+        ));
+        let mut observed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), server.read_to_end(&mut observed))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = b"queued-before-shutdown".to_vec();
+        expected.extend_from_slice(&codec::encode_termination(
+            0,
+            "daemon shutting down",
+            BmpVersion::V3,
+        ));
+        assert_eq!(observed, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_and_flush_timeouts_report_timed_out_errors() {
+        let mut writer = StalledWriter;
+        let write_error = BmpClient::write_all_with_timeout(&mut writer, b"frame")
+            .await
+            .expect_err("stalled write did not time out");
+        assert_eq!(write_error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(write_error.to_string(), "BMP collector write timed out");
+
+        let flush_error = BmpClient::flush_with_timeout(&mut writer)
+            .await
+            .expect_err("stalled flush did not time out");
+        assert_eq!(flush_error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(flush_error.to_string(), "BMP collector flush timed out");
+    }
+
+    #[tokio::test]
+    async fn dropped_bootstrap_ack_receiver_records_drop_and_reconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let metrics = BgpMetrics::new();
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            metrics.clone(),
+        );
+        let handle = tokio::spawn(client.run());
+
+        let (mut first, _) = listener.accept().await.unwrap();
+        let initiation = codec::encode_initiation("rustbgpd", "test", BmpVersion::V3);
+        let mut observed = vec![0; initiation.len()];
+        first.read_exact(&mut observed).await.unwrap();
+        let BmpControlEvent::CollectorConnected {
+            sender, bootstrap, ..
+        } = control_rx.recv().await.unwrap()
+        else {
+            panic!("expected connected");
+        };
+        drop(sender);
+        drop(bootstrap);
+
+        let _second = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("client did not reconnect after dropped bootstrap acknowledgement")
+            .unwrap();
+        assert_eq!(
+            control_drop_count(&metrics, "collector_connected", "channel_closed"),
+            1.0
+        );
+        handle.abort();
+    }
+
+    /// A reset collector during coordinated shutdown makes the drain write fail
+    /// and returns without attempting to append Termination to dead TCP.
+    #[tokio::test]
+    async fn shutdown_drain_write_failure_skips_termination() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_stream = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        server.set_zero_linger().unwrap();
+        drop(server);
+        tokio::time::timeout(Duration::from_secs(2), client_stream.readable())
+            .await
+            .expect("client socket did not observe reset")
+            .unwrap();
+
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            BgpMetrics::new(),
+        );
+        let (sender, rx) = mpsc::channel(4);
+        sender
+            .send(Bytes::from_static(b"queued-before-reset"))
+            .await
+            .unwrap();
+        let (_shutdown_tx, mut shutdown) = watch::channel(true);
+        let mut backoff = Duration::from_secs(1);
+        assert!(
+            client
+                .close_generation_and_retry(
+                    rx,
+                    client_stream,
+                    true,
+                    31,
+                    &mut shutdown,
+                    &mut backoff,
+                    Duration::from_secs(4),
+                )
+                .await
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(BmpControlEvent::CollectorDisconnected { generation: 31, .. })
+        ));
+        drop(sender);
+    }
+
+    /// A non-stop watch change during retry backoff must not end the connector;
+    /// only a stop value or dropped sender stops it.
+    #[tokio::test(start_paused = true)]
+    async fn connect_ignores_non_stop_watch_changes_during_backoff() {
+        let addr = "127.0.0.1:9".parse().unwrap();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let retry_attempts = Arc::clone(&attempts);
+        let task = tokio::spawn(async move {
+            connect_with_reconnect_shutdown(
+                addr,
+                Duration::from_secs(30),
+                &mut shutdown_rx,
+                move |_| {
+                    retry_attempts.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err::<TcpStream, _>(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "test refusal",
+                    )))
+                },
+            )
+            .await
+        });
+        while attempts.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        shutdown_tx.send(false).unwrap();
+        let mut retried = false;
+        for _ in 0..16 {
+            if attempts.load(Ordering::SeqCst) == 2 {
+                retried = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            retried,
+            "non-stop watch change ended backoff without retrying"
+        );
+        assert!(!task.is_finished(), "non-stop watch change ended connector");
+        shutdown_tx.send(true).unwrap();
+        for _ in 0..16 {
+            if task.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(task.is_finished());
+        assert!(task.await.unwrap().is_none());
+    }
+
+    /// A collector close during shutdown returns without writing Termination to
+    /// the unclean stream.
+    #[tokio::test]
+    async fn collector_close_during_shutdown_exits_without_termination() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            BgpMetrics::new(),
+        )
+        .with_reconnect_shutdown(shutdown_rx);
+        let handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let initiation = codec::encode_initiation("rustbgpd", "test", BmpVersion::V3);
+        let mut observed = vec![0; initiation.len()];
+        stream.read_exact(&mut observed).await.unwrap();
+        let BmpControlEvent::CollectorConnected {
+            sender, bootstrap, ..
+        } = control_rx.recv().await.unwrap()
+        else {
+            panic!("expected connected");
+        };
+        bootstrap
+            .send(crate::types::BmpCollectorBootstrap {
+                generation: 25,
+                messages: Vec::new(),
+            })
+            .unwrap();
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(BmpControlEvent::CollectorBootstrapComplete { generation: 25, .. })
+        ));
+        let (mut read_half, write_half) = stream.into_split();
+        shutdown_tx.send(true).unwrap();
+        drop(write_half);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), read_half.read_to_end(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tail.len(),
+            0,
+            "unclean stream received Termination: {tail:?}"
+        );
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(BmpControlEvent::CollectorDisconnected { generation: 25, .. })
+        ));
+        drop(sender);
     }
 }

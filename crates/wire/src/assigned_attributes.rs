@@ -575,3 +575,90 @@ fn tlv_u16_u16(value: &[u8]) -> Result<(u16, &[u8], &[u8]), &'static str> {
     }
     Ok((kind, &value[4..4 + length], &value[4 + length..]))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::attr_type;
+
+    fn generic_error(type_code: u8, value: &[u8]) -> &'static str {
+        match validate(type_code, value) {
+            Err(FramingError::Generic(detail)) => detail,
+            Err(FramingError::Srv6Service(detail)) => panic!("unexpected SRv6 error: {detail}"),
+            Ok(()) => panic!("expected framing error for type {type_code}"),
+        }
+    }
+
+    #[test]
+    fn framing_validation_rejects_malformed_payloads() {
+        let (dp, sfp, bfd, nhc, bier, v6) = (
+            attr_type::DOMAIN_PATH,
+            attr_type::SFP,
+            attr_type::BFD_DISCRIMINATOR,
+            attr_type::NHC,
+            attr_type::BIER,
+            attr_type::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITY,
+        );
+        let cases: [(u8, &[u8], &str); 12] = [
+            (
+                dp,
+                &[0; 7],
+                "D-PATH must contain a non-empty domain segment",
+            ),
+            (
+                dp,
+                &[2, 0, 0, 0, 0, 0, 0, 0],
+                "D-PATH domain segment overruns attribute",
+            ),
+            (sfp, &[1, 0, 0], "SFP attribute lacks a Hop TLV"),
+            (
+                bfd,
+                &[0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 9],
+                "BFD Discriminator TLV header is truncated",
+            ),
+            (
+                bfd,
+                &[0, 0, 0, 0, 0, 2, 5, 0, 0, 0, 0],
+                "BFD Discriminator TLV overruns attribute",
+            ),
+            (
+                bfd,
+                &[0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0],
+                "BFD Source IP TLV length is not 4 or 16",
+            ),
+            (nhc, &[0, 0, 0], "NHC next-hop header is truncated"),
+            (nhc, &[0, 0, 0, 5], "NHC next hop overruns attribute"),
+            (
+                nhc,
+                &[0, 0, 0, 0, 1],
+                "NHC characteristic header is truncated",
+            ),
+            (
+                nhc,
+                &[0, 0, 0, 0, 0, 0, 0, 5],
+                "NHC characteristic overruns attribute",
+            ),
+            (bier, &[0, 0, 1], "TLV header is truncated"),
+            (
+                v6,
+                &[0; 19],
+                "IPv6 Address Specific Extended Community length is not a non-zero multiple of 20",
+            ),
+        ];
+        for (type_code, value, expected) in cases {
+            assert_eq!(
+                generic_error(type_code, value),
+                expected,
+                "type {type_code} value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sfp_allows_a_hop_tlv_after_other_tlvs() {
+        assert!(matches!(
+            validate(attr_type::SFP, &[1, 0, 0, 2, 0, 4, 0, 0, 0, 0]),
+            Ok(())
+        ));
+    }
+}

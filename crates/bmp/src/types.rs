@@ -614,6 +614,21 @@ mod tests {
         assert!(!replay.is_valid());
     }
 
+    #[test]
+    fn acknowledge_cancels_only_when_the_enrollment_receiver_is_gone() {
+        let timeout = std::time::Duration::from_mins(1);
+
+        let (replay, enrolled) = BmpReplay::new(timeout);
+        drop(enrolled);
+        replay.acknowledge(true);
+        assert!(!replay.is_valid());
+
+        let (replay, mut enrolled) = BmpReplay::new(timeout);
+        replay.acknowledge(true);
+        assert!(enrolled.try_recv().unwrap());
+        assert!(replay.is_valid());
+    }
+
     #[tokio::test]
     async fn abandoning_a_registered_peer_epoch_wakes_the_manager() {
         let epoch = BmpPeerEpoch::default();

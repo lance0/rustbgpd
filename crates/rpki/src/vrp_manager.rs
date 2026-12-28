@@ -3608,4 +3608,92 @@ mod tests {
         );
         assert_eq!((accepted.vrp_v4_count, accepted.aspa_count), (1, 0));
     }
+
+    /// A queued serial delta that arrives after its deadline has passed is
+    /// discarded, the cache's old data is removed, a resync is requested,
+    /// and the warning still records what update expired.
+    #[tokio::test(start_paused = true)]
+    async fn expired_queued_incremental_drops_prior_data_and_requests_resync() {
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let (attachment, updates, _queries) = CacheInventoryAttachment::new([server1()]);
+        let mut mgr = VrpManager::new(attachment, rib_tx);
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Full {
+            charge: test_charge(),
+            server: server1(),
+            entries: vec![entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64_496)],
+            aspa_records: vec![],
+            version: 2,
+            session_id: 7,
+            serial: 11,
+            accepted_at: Instant::now(),
+            expires_at: far_expiry(),
+        })
+        .await;
+        let _ = rib_rx.try_recv().unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = LogCapture(Arc::clone(&captured)).scoped();
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Incremental {
+            charge: test_charge(),
+            server: server1(),
+            announced: vec![entry(Ipv4Addr::new(198, 51, 100, 0), 24, 24, 64_497)],
+            withdrawn: vec![],
+            aspa_announced: vec![],
+            aspa_withdrawn: vec![],
+            version: 2,
+            session_id: 7,
+            serial: 12,
+            accepted_at: Instant::now(),
+            expires_at: TokioInstant::now(),
+        })
+        .await;
+
+        let update = rib_rx.try_recv().unwrap();
+        let vrps = update.vrps.expect("expiry publishes the VRP removal");
+        assert!(vrps.table.is_empty());
+        assert_eq!(
+            vrps.delta,
+            Some(vec![entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64_496)])
+        );
+        assert!(mgr.cache_inventory.resync_pending.contains(&server1()));
+        assert_eq!(updates.1.borrow().get(&server1()), Some(&1));
+        assert!(mgr.cache_inventory.states[&server1()].accepted.is_none());
+        let events = captured.lock().unwrap();
+        let expired = event_with_message(
+            &events,
+            "cache update expired before it was applied; removing its data and requiring resync",
+        );
+        assert_eq!(field_value(expired, "update"), Some("serial delta"));
+        assert_eq!(field_value(expired, "server"), Some("10.0.0.1:3323"));
+    }
+
+    /// Removing a cache the inventory has no row for still clears the data
+    /// it staged, leaves the configured rows alone, and does not panic.
+    #[tokio::test]
+    async fn removal_of_unconfigured_cache_clears_only_its_data() {
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let (attachment, _updates, _queries) = CacheInventoryAttachment::new([server1()]);
+        let mut mgr = VrpManager::new(attachment, rib_tx);
+        let other: SocketAddr = "10.0.0.3:3323".parse().unwrap();
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Full {
+            charge: test_charge(),
+            server: other,
+            entries: vec![entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64_496)],
+            aspa_records: vec![],
+            version: 2,
+            session_id: 7,
+            serial: 11,
+            accepted_at: Instant::now(),
+            expires_at: far_expiry(),
+        })
+        .await;
+        let _ = rib_rx.try_recv().unwrap();
+        assert_eq!(mgr.cache_list().rows.len(), 1);
+
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Expired { server: other })
+            .await;
+        let update = rib_rx.try_recv().unwrap();
+        assert!(update.vrps.expect("nothing to remove").table.is_empty());
+        assert_eq!(mgr.cache_list().rows.len(), 1);
+    }
 }

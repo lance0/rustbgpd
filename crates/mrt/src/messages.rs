@@ -486,4 +486,21 @@ mod tests {
         assert!(error.is_none(), "{error:?}");
         assert_eq!(messages.len(), 2);
     }
+
+    #[test]
+    fn state_change_record_with_extra_bytes_is_damaged() {
+        let good = record(16, 4, &as4(&update()));
+        let bad = record(16, 5, &as4(&[0, 6, 0, 1, 0xFF]));
+        let (messages, other, error) = read([&good[..], &bad].concat());
+        let error = error.expect("state change with extra bytes must error");
+        assert_eq!((messages.len(), other, error.record), (1, 0, 2));
+        assert!(matches!(error.source, ReadError::Malformed { .. }));
+        assert!(
+            error
+                .source
+                .to_string()
+                .contains("state change record has extra bytes"),
+            "{error}"
+        );
+    }
 }
