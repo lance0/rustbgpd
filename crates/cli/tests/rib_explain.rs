@@ -230,6 +230,161 @@ async fn import_explain_shows_unmatched_statements_in_text_and_json() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_text_escapes_control_characters_from_policy_and_neighbor_text() {
+    let server = test_support::spawn_mock_server(None).await;
+    let bad_name = "edge\nout\u{1b}[31m";
+    let bad_term = "term\u{7}name";
+    let bad_trace = "term bad: route.as-path == \"65101\\n\" => reject [not matched]\u{1b}";
+    let bad_unmatched =
+        "statement 0: as_path ~ \"_64500_\" does not match route as_path \"65101\\n\"\u{1b}";
+    *server.state.explain_advertised_response.lock().await =
+        Some(proto::ExplainAdvertisedRouteResponse {
+            decision: proto::ExplainDecision::Deny as i32,
+            peer_address: "192.0.2.1".into(),
+            prefix: "203.0.113.0".into(),
+            prefix_length: 24,
+            gates: vec![proto::ExportGateStep {
+                gate: "export_policy".into(),
+                code: "policy_denied".into(),
+                verdict: proto::ExportGateVerdict::Stop as i32,
+                detail: "export policy \"edge\u{1b}\" denied this route".into(),
+            }],
+            statements: vec![proto::ImportExplainStatementStep {
+                policy_index: 0,
+                policy_name: bad_name.into(),
+                default_action: false,
+                statement_index: 0,
+                action: "deny".into(),
+                term: bad_term.into(),
+                matched_conditions: vec!["route.as-path == \"65101\\n\"\u{1b}".into()],
+                unmatched_statements: vec![bad_unmatched.into()],
+                term_traces: vec![bad_trace.into()],
+                term_traces_omitted: 3,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    for json in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command.args(["--addr", &server.addr]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args([
+                "rib",
+                "--prefix",
+                "203.0.113.0/24",
+                "advertised",
+                "192.0.2.1",
+                "--explain",
+            ])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if json {
+            let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(value["statements"][0]["policy_name"], bad_name);
+            assert_eq!(value["statements"][0]["term"], bad_term);
+            assert_eq!(value["statements"][0]["term_traces"][0], bad_trace);
+            assert_eq!(value["statements"][0]["term_traces_omitted"], 3);
+        } else {
+            assert!(
+                !stdout.contains('\u{1b}') && !stdout.contains('\u{7}'),
+                "{stdout}"
+            );
+            assert!(stdout.contains("edge\\nout\\u{1b}[31m"), "{stdout}");
+            assert!(stdout.contains("term\\u{7}name"), "{stdout}");
+            assert!(stdout.contains("route.as-path == \"65101\\n\""), "{stdout}");
+            assert!(stdout.contains("... 3 more term(s) not shown"), "{stdout}");
+        }
+    }
+
+    *server.state.explain_import_response.lock().await = Some(proto::ExplainImportPolicyResponse {
+        peer_address: "192.0.2.1".into(),
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        afi_safi: proto::AddressFamily::Ipv4Unicast as i32,
+        current_policy_generation: 7,
+        cache_size: Some(4096),
+        evictions_since_reset: Some(0),
+        matches: vec![proto::ImportExplainMatch {
+            outcome: proto::ImportExplainOutcome::Deny as i32,
+            peer_address: "192.0.2.1".into(),
+            prefix: "203.0.113.0".into(),
+            prefix_length: 24,
+            afi_safi: proto::AddressFamily::Ipv4Unicast as i32,
+            matched_policy: bad_name.into(),
+            policy_generation: 7,
+            statements: vec![proto::ImportExplainStatementStep {
+                policy_index: 0,
+                policy_name: bad_name.into(),
+                default_action: false,
+                statement_index: 0,
+                action: "deny".into(),
+                term: bad_term.into(),
+                matched_conditions: vec!["route.as-path == \"65101\\n\"\u{1b}".into()],
+                unmatched_statements: vec![bad_unmatched.into()],
+                term_traces: vec![bad_trace.into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    for json in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command.args(["--addr", &server.addr]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args([
+                "policy",
+                "explain",
+                "--neighbor",
+                "192.0.2.1",
+                "--prefix",
+                "203.0.113.0/24",
+                "--direction",
+                "import",
+            ])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if json {
+            let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(value["matches"][0]["matched_policy"], bad_name);
+            assert_eq!(
+                value["matches"][0]["statements"][0]["policy_name"],
+                bad_name
+            );
+            assert_eq!(value["matches"][0]["statements"][0]["term"], bad_term);
+        } else {
+            assert!(
+                !stdout.contains('\u{1b}') && !stdout.contains('\u{7}'),
+                "{stdout}"
+            );
+            assert!(stdout.contains("edge\\nout\\u{1b}[31m"), "{stdout}");
+            assert!(stdout.contains("term\\u{7}name"), "{stdout}");
+            assert!(stdout.contains("route.as-path == \"65101\\n\""), "{stdout}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peer_explain_only_marks_zero_path_ids_filtered_with_add_path() {
     let server = test_support::spawn_mock_server(None).await;
     for add_path_send_max in [0, 2] {

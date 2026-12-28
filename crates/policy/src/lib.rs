@@ -23,7 +23,7 @@ mod eval;
 pub use engine::evaluate_chain_with_reject_term;
 pub use engine::explain::{
     ChainStatementTrace, StatementAttribution, explain_chain_statements,
-    explain_chain_statements_pinned,
+    explain_chain_statements_pinned, explain_export_chain_statements_pinned,
 };
 pub use engine::{
     AsPathPrepend, AsPathRegex, CHAIN_DEFAULT_PERMIT_ATTRIBUTION, CommunityMatch,

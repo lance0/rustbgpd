@@ -2201,6 +2201,72 @@ fn add_path_commit_probes_with_the_planning_snapshot() {
     );
 }
 
+/// A per-client-best explain walks every ranked candidate through export
+/// policy, but only the candidate whose trace goes into the answer builds
+/// a statement trace. A 64-candidate deny walk must build exactly one.
+#[test]
+fn per_client_best_explain_builds_one_trace_for_64_candidates() {
+    use crate::manager::distribution::{export_trace_builds, reset_export_trace_builds};
+
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 181));
+    let (outbound_tx, _outbound_rx) = mpsc::channel(256);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 181, 0), 24);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 0,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: Some(deny_prefix_chain(prefix)),
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: true,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    for index in 0..64u8 {
+        let source = Ipv4Addr::new(198, 51, 100, index + 1);
+        let route = make_route_with_lp(prefix, source, 100 + u32::from(index));
+        register_test_peer(&mut manager, route.peer, 0);
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: route.peer,
+            announced: vec![route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+    }
+    reset_export_trace_builds();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer: target,
+        prefix: Prefix::V4(prefix),
+        rd: None,
+        labeled: false,
+        source: None,
+        reply,
+    });
+    let explanation = response.try_recv().unwrap().unwrap();
+    assert_eq!(export_trace_builds(), 1);
+    assert_eq!(explanation.decision, crate::update::ExplainDecision::Deny);
+    assert_eq!(explanation.statements.len(), 1);
+    assert_eq!(explanation.statements[0].policy_name, None);
+    assert_eq!(explanation.statements[0].statement_index, Some(0));
+    assert_eq!(explanation.statements[0].action, PolicyAction::Deny);
+}
+
 /// `ExplainAdvertisedRoute`'s source-scoped Add-Path walk beside the wire,
 /// for a sibling one source-route gate keeps off it. Toward an eBGP Add-Path
 /// peer (AS 65000, RFC 1997 honored, no LLGR, `send_max` 2) the best path

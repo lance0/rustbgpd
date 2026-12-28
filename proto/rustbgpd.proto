@@ -2160,6 +2160,10 @@ message ImportExplainStatementStep {
   // Number of tried non-matching TOML statements omitted from
   // unmatched_statements by the 32-entry cap.
   uint32 unmatched_statements_omitted = 11;
+  // Number of tried `.rpol` terms omitted from term_traces by the export
+  // explanation's 32-term bound. The deciding term is always present.
+  // Zero for import explanations and TOML members.
+  uint32 term_traces_omitted = 12;
 }
 
 message ExplainImportPolicyResponse {

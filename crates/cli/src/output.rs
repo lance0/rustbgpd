@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::sync::OnceLock;
@@ -8,6 +9,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::CliError;
 use crate::proto;
 use owo_colors::{OwoColorize, Stream::Stdout};
+
+/// Escape control characters so operator text taken from a policy file or a
+/// neighbor cannot inject terminal control sequences into printed output.
+pub(crate) fn escape_controls(value: &str) -> Cow<'_, str> {
+    if !value.chars().any(char::is_control) {
+        return Cow::Borrowed(value);
+    }
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    Cow::Owned(escaped)
+}
 
 /// Encode retained wire bytes without changing their order or contents.
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
@@ -810,6 +828,9 @@ pub struct JsonExplainStatement {
     pub term: Option<String>,
     /// `.rpol` per-term trace lines; empty for TOML members.
     pub term_traces: Vec<String>,
+    /// `.rpol` tried terms omitted by the export 32-term bound. Omitted when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub term_traces_omitted: u32,
 }
 
 pub(crate) fn statement_to_json(s: &proto::ImportExplainStatementStep) -> JsonExplainStatement {
@@ -825,6 +846,7 @@ pub(crate) fn statement_to_json(s: &proto::ImportExplainStatementStep) -> JsonEx
         modifications: s.modifications.clone(),
         term: (!s.term.is_empty()).then(|| s.term.clone()),
         term_traces: s.term_traces.clone(),
+        term_traces_omitted: s.term_traces_omitted,
     }
 }
 

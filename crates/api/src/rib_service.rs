@@ -11351,6 +11351,7 @@ mod tests {
             modifications: Vec::new(),
             term_name: None,
             term_traces: Vec::new(),
+            term_traces_omitted: 2,
         }];
         let mapped = explain_to_proto(with_statements);
         assert_eq!(mapped.statements.len(), 1);
@@ -11361,6 +11362,7 @@ mod tests {
             ["statement 0: rpki invalid does not match route rpki not_found"]
         );
         assert_eq!(mapped.statements[0].unmatched_statements_omitted, 3);
+        assert_eq!(mapped.statements[0].term_traces_omitted, 2);
         reply.send(Ok(explanation)).unwrap();
 
         let resp = call.await.unwrap().unwrap().into_inner();

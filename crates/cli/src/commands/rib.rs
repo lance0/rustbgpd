@@ -1959,7 +1959,10 @@ fn print_explain_advertised(
     if !explain.gates.is_empty() {
         outln!("Gate ladder (live evaluation order):")?;
         for step in &explain.gates {
-            outln!("{}", export_gate_line(step, &explain.deny_validation))?;
+            outln!(
+                "{}",
+                output::escape_controls(&export_gate_line(step, &explain.deny_validation))
+            )?;
         }
     }
     if !explain.statements.is_empty() {
@@ -1967,7 +1970,7 @@ fn print_explain_advertised(
         for step in &explain.statements {
             outln!("  {}", super::policy::statement_line(step))?;
             for line in &step.unmatched_statements {
-                outln!("    {line}")?;
+                outln!("    {}", output::escape_controls(line))?;
             }
             if step.unmatched_statements_omitted > 0 {
                 outln!(
@@ -1976,7 +1979,13 @@ fn print_explain_advertised(
                 )?;
             }
             for trace in &step.term_traces {
-                outln!("      {trace}")?;
+                outln!("      {}", output::escape_controls(trace))?;
+            }
+            if step.term_traces_omitted > 0 {
+                outln!(
+                    "      {}",
+                    super::policy::omitted_term_traces_line(step.term_traces_omitted)
+                )?;
             }
         }
     }
@@ -1989,7 +1998,11 @@ fn print_explain_advertised(
     if !explain.reasons.is_empty() {
         outln!("Reasons:")?;
         for reason in &explain.reasons {
-            outln!("- {}: {}", reason.code, reason.message)?;
+            outln!(
+                "- {}: {}",
+                output::escape_controls(&reason.code),
+                output::escape_controls(&reason.message)
+            )?;
         }
     }
     if let Some(hint) = missing_candidate_hint(explain) {
@@ -2017,7 +2030,10 @@ fn print_explain_advertised(
             outln!("- set_med: {value}")?;
         }
         if !mods.set_next_hop.is_empty() {
-            outln!("- set_next_hop: {}", mods.set_next_hop)?;
+            outln!(
+                "- set_next_hop: {}",
+                output::escape_controls(&mods.set_next_hop)
+            )?;
         }
         if !mods.communities_add.is_empty() {
             outln!(
@@ -2062,13 +2078,13 @@ fn print_explain_advertised(
         if !mods.large_communities_add.is_empty() {
             outln!(
                 "- large_communities_add: {}",
-                mods.large_communities_add.join(", ")
+                output::escape_controls(&mods.large_communities_add.join(", "))
             )?;
         }
         if !mods.large_communities_remove.is_empty() {
             outln!(
                 "- large_communities_remove: {}",
-                mods.large_communities_remove.join(", ")
+                output::escape_controls(&mods.large_communities_remove.join(", "))
             )?;
         }
         if !mods.as_path_prepend.is_empty() {

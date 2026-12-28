@@ -3376,6 +3376,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                 modifications: vec!["local_pref 100 -> 200".to_string()],
                 term: String::new(),
                 term_traces: vec![],
+                term_traces_omitted: 0,
             }],
         };
         // When the caller pins a path_id, return exactly that path;
@@ -3412,6 +3413,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                         modifications: vec![],
                         term: String::new(),
                         term_traces: vec![],
+                        term_traces_omitted: 0,
                     }],
                 },
             ],

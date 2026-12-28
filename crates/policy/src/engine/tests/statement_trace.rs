@@ -1136,6 +1136,67 @@ fn rpol_member_traces_terms_with_matched_status_and_merged_mods() {
 }
 
 #[test]
+fn export_rpol_trace_caps_non_deciding_terms_and_keeps_deciding_term() {
+    let rpol_chain = |tail: &str| {
+        let mut source = String::from("policy big { default-action reject\n");
+        for index in 0..40 {
+            let _ = writeln!(
+                source,
+                "term miss-{index} {{ if route.med == 999 {{ reject }} }}"
+            );
+        }
+        source.push_str(tail);
+        source.push_str("}\n");
+        let compiled = crate::rpol::RpolFile::parse(&source)
+            .expect("clean rpol")
+            .compile_policy("big", &[], &mut crate::sets::SetStore::new())
+            .expect("policy exists");
+        PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+            "big".to_string(),
+            std::sync::Arc::new(compiled),
+        )])
+    };
+    let ctx = plain_ctx(v4_prefix([10, 0, 0, 0], 24));
+
+    let fallthrough = rpol_chain("");
+    let import = explain_chain_statements(Some(&fallthrough), &ctx);
+    let import_step = &import.steps[0];
+    assert_eq!(import_step.action, PolicyAction::Deny);
+    assert_eq!(import_step.term_traces.len(), 40);
+    assert_eq!(import_step.term_traces_omitted, 0);
+
+    let export = crate::explain_export_chain_statements_pinned(Some(&fallthrough), &ctx, None);
+    let export_step = &export.steps[0];
+    assert_eq!(export_step.action, PolicyAction::Deny);
+    assert_eq!(export_step.term_traces.len(), 32);
+    assert_eq!(export_step.term_traces_omitted, 8);
+    assert!(export_step.term_traces[0].starts_with("term miss-0:"));
+    assert!(export_step.term_traces[31].starts_with("term miss-31:"));
+
+    let deciding = rpol_chain("term decide { if route.med == 0 { reject } }\n");
+    let import = explain_chain_statements(Some(&deciding), &ctx);
+    assert_eq!(import.steps[0].term_traces.len(), 41);
+    assert_eq!(import.steps[0].term_traces_omitted, 0);
+
+    let export = crate::explain_export_chain_statements_pinned(Some(&deciding), &ctx, None);
+    let step = &export.steps[0];
+    assert_eq!(step.action, PolicyAction::Deny);
+    assert_eq!(step.term_name.as_deref(), Some("decide"));
+    assert_eq!(
+        step.term_traces.len(),
+        33,
+        "32 tried terms plus the decider"
+    );
+    assert_eq!(step.term_traces_omitted, 8);
+    assert!(step.term_traces[0].starts_with("term miss-0:"));
+    assert!(step.term_traces[31].starts_with("term miss-31:"));
+    assert_eq!(
+        step.term_traces[32],
+        "term decide: route.med >= 0 && route.med <= 0 => reject [matched]"
+    );
+}
+
+#[test]
 fn rpol_deny_term_stops_the_walk_and_claims_no_modifications() {
     let chain = PolicyChain::from_named(vec![rpol_member(200)]);
     let mut invalid = plain_ctx(v4_prefix([10, 10, 3, 0], 24));

@@ -535,13 +535,12 @@ impl RibManager {
             self.peer_asn.get(&peer).copied(),
             self.peer_group.get(&peer).map(String::as_str),
         );
-        let super::ExportPolicyExplain {
+        let super::ExportPolicyWalk {
             result,
             evaluation,
             label: policy_label,
             deny_validation,
-            ..
-        } = super::explain_export_evaluation(export_pol, &ctx, None);
+        } = super::evaluate_export_policy(export_pol, &ctx, None);
         if result.action != rustbgpd_policy::PolicyAction::Permit {
             let (code, detail) = super::unicast::export_deny_attribution(
                 evaluation.matched_policy.as_deref(),

@@ -243,6 +243,7 @@ pub(crate) fn statement_step_to_proto(
         modifications: step.modifications.clone(),
         term: step.term_name.clone().unwrap_or_default(),
         term_traces: step.term_traces.clone(),
+        term_traces_omitted: u32::try_from(step.term_traces_omitted).unwrap_or(u32::MAX),
     }
 }
 
@@ -4077,12 +4078,14 @@ mod tests {
         assert_eq!(new.matched_conditions, ["community 65001:100"]);
         assert_eq!(new.unmatched_statements, Vec::<String>::new());
         assert_eq!(new.unmatched_statements_omitted, 0);
+        assert_eq!(new.term_traces_omitted, 0);
 
         let current = proto::ImportExplainStatementStep {
             unmatched_statements: vec![
                 "statement 0: rpki invalid does not match route rpki not_found".to_string(),
             ],
             unmatched_statements_omitted: 3,
+            term_traces_omitted: 4,
             ..proto::ImportExplainStatementStep {
                 policy_index: 1,
                 policy_name: "edge-import".to_string(),
@@ -4095,6 +4098,7 @@ mod tests {
                 term_traces: Vec::new(),
                 unmatched_statements: Vec::new(),
                 unmatched_statements_omitted: 0,
+                term_traces_omitted: 0,
             }
         };
         let decoded_legacy =
@@ -4142,6 +4146,7 @@ mod tests {
                         "term customer-routes: route.communities has 65001:100 => accept [matched]"
                             .into(),
                     ],
+                    term_traces_omitted: 0,
                 },
                 StatementAttribution {
                     policy_index: 1,
@@ -4156,6 +4161,7 @@ mod tests {
                     modifications: vec![],
                     term_name: None,
                     term_traces: vec![],
+                    term_traces_omitted: 0,
                 },
             ],
         };

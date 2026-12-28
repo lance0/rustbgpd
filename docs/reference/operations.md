@@ -6639,6 +6639,10 @@ When an export policy chain was evaluated, the explanation also prints a
 `Policy statements:` section with the same per-policy rows as import
 explain, including tried TOML statements and the first failing condition
 under a default-action fallthrough; JSON carries it as `statements`.
+For `.rpol` export members, the statement trace lists at most 32
+non-deciding tried terms plus the deciding term always; the rest are
+counted in `term_traces_omitted` and rendered as `... N more term(s) not
+shown`. Import explain keeps every tried `.rpol` term.
 
 Truthfulness: the explanation is produced by a read-only dry run of
 the *same staging body* live distribution executes -- including for

@@ -2312,7 +2312,10 @@ pub async fn explain_import(
         };
         outln!("  {}{}", outcome_label(m.outcome), path)?;
         if outcome_has_decision(m.outcome) {
-            outln!("    {}", decision_attribution_line(m))?;
+            outln!(
+                "    {}",
+                output::escape_controls(&decision_attribution_line(m))
+            )?;
             outln!(
                 "    rpki:    {}    aspa: {}",
                 blank_dash(&m.rpki_validation),
@@ -2322,7 +2325,7 @@ pub async fn explain_import(
             if let Some(mods) = &m.modifications {
                 let summary = modifications_summary(mods);
                 if !summary.is_empty() {
-                    outln!("    mods:    {summary}")?;
+                    outln!("    mods:    {}", output::escape_controls(&summary))?;
                 }
             }
             if m.trace_superseded_by_dataset {
@@ -2334,7 +2337,7 @@ pub async fn explain_import(
                 }
                 outln!("      {}", statement_line(s))?;
                 for line in &s.unmatched_statements {
-                    outln!("        {line}")?;
+                    outln!("        {}", output::escape_controls(line))?;
                 }
                 if s.unmatched_statements_omitted > 0 {
                     outln!(
@@ -2343,7 +2346,13 @@ pub async fn explain_import(
                     )?;
                 }
                 for trace in &s.term_traces {
-                    outln!("        {trace}")?;
+                    outln!("        {}", output::escape_controls(trace))?;
+                }
+                if s.term_traces_omitted > 0 {
+                    outln!(
+                        "        {}",
+                        omitted_term_traces_line(s.term_traces_omitted)
+                    )?;
                 }
             }
         }
@@ -2416,6 +2425,10 @@ fn decision_attribution_line(m: &proto::ImportExplainMatch) -> String {
 /// or, for a default-action fallthrough,
 /// `[1] policy guard default-action deny`.
 pub(crate) fn statement_line(s: &proto::ImportExplainStatementStep) -> String {
+    statement_line_unescaped(s)
+}
+
+fn statement_line_unescaped(s: &proto::ImportExplainStatementStep) -> String {
     let policy = if s.policy_name.is_empty() {
         "inline"
     } else {
@@ -2450,12 +2463,17 @@ pub(crate) fn statement_line(s: &proto::ImportExplainStatementStep) -> String {
             line.push_str(&format!("  set: {}", s.modifications.join(", ")));
         }
     }
-    line
+    output::escape_controls(&line).into_owned()
 }
 
-/// The summary line after a capped list of unmatched statements.
+/// The summary line after a capped list of unmatched TOML statements.
 pub(crate) fn omitted_statements_line(omitted: u32) -> String {
     format!("... {omitted} more statement(s) not shown")
+}
+
+/// The summary line after a capped `.rpol` export term trace.
+pub(crate) fn omitted_term_traces_line(omitted: u32) -> String {
+    format!("... {omitted} more term(s) not shown")
 }
 
 fn blank_dash(s: &str) -> &str {

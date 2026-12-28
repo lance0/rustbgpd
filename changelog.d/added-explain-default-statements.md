@@ -7,3 +7,6 @@
   per policy with the remainder counted, and long values are cut with `…`.
   JSON adds `unmatched_statements` and `unmatched_statements_omitted` on
   statement steps and `statements` on advertised-route explain responses.
+- Exported `.rpol` statement traces keep at most 32 non-deciding tried terms
+  plus the deciding term and count the rest in `term_traces_omitted`; import
+  traces keep every term.
