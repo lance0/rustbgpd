@@ -324,6 +324,14 @@ reflect a non-client's iBGP route to another non-client. Each receiver
 checks its own cluster ID in CLUSTER_LIST on import. For a suspected
 loop, check `bgp_rr_loop_detected_total` on the receiving router.
 
+**The reflector advertised IPv6 but the client has no active route.**
+Check whether the client can resolve the original next hop. Over IPv4
+transport, an SR Linux 26.7.2 client originated an IPv6 route with an
+IPv4-mapped next hop. On vJunos-router 25.4R1.12, `show route hidden
+table inet6.0 extensive` showed the expected originator and cluster but
+an unusable `::ffff:` next hop. Set a reachable global IPv6 next hop on
+the originating client or peer over IPv6. Check the active route again.
+
 **Routes vanish during a client restart.** If they disappear at disconnect,
 check the family's [GR negotiation and restart time](../reference/configuration.md#graceful-restart-rfc-4724)
 in `rbgp neighbor <address>`. If they disappear on reconnect, check the

@@ -389,10 +389,14 @@ Check each member's own table too. A transparent route server leaves the
 originating member's AS first in the path. On the **member**, allow this
 for the route-server neighbor only: `no neighbor 198.51.100.1 enforce-first-as`
 on FRR, `enforce neighbor-as no` inside the OpenBGPD `neighbor` block.
-Keep the local-AS loop check. With FRR's traditional defaults, attach
-explicit import and export policies for each family too (RFC 8212).
-Export only the member's own authorized routes, not what the server sent
-it. See [Failure modes](#failure-modes).
+Keep the local-AS loop check. FRR's traditional defaults and SR Linux
+26.7.2 require explicit import and export policies (RFC 8212). Export
+only the member's own authorized routes, not what the server sent it.
+
+On SR Linux, check the group's `transport local-address` against the
+member address on the server. In the lab, exporting local routes also
+needed `next-hop-self true`. For IPv6 over IPv4, check the resulting
+next hop on the receiving member (see [Failure modes](#failure-modes)).
 
 Distribution mode per member — the mitigation each one uses is visible in
 the detail view (`single_best` / `add_path` / `per_client_best`):
@@ -673,8 +677,8 @@ the next hop in `rbgp rib received <source>`. Over IPv4 transport,
 GoBGP 4.12.0, SR Linux 26.7.2 and vJunos-router 25.4R1.12 can originate
 IPv6 routes with an IPv4-mapped next hop such as `::ffff:198.51.100.2`.
 The server preserves it. BIRD 2.19.3 logs `mismatched address family`
-and treats the route as withdrawn. On vJunos, `show route table inet6.0
-hidden extensive` can show `Protocol nexthop is not on the interface`.
+and treats the route as withdrawn. On vJunos, `show route hidden table
+inet6.0 extensive` can show `Protocol nexthop is not on the interface`.
 
 On the originator, supply its reachable global IPv6 address (`gobgp
 global rib add -a ipv6 PREFIX nexthop ADDRESS`) or use a native IPv6
