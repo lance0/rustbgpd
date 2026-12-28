@@ -5,6 +5,14 @@ use super::*;
 use proto::flow_spec_action::Action;
 use proto::injection_service_server::InjectionService as _;
 
+fn invalid<T>(result: Result<T, Status>, expected: &str) {
+    let Err(error) = result else {
+        panic!("input must be refused");
+    };
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains(expected), "{error}");
+}
+
 fn make_service() -> InjectionService {
     // The receiver is dropped: an accepted request would fail UNAVAILABLE,
     // so INVALID_ARGUMENT proves the refusal came before the RIB.
@@ -501,4 +509,227 @@ async fn add_path_mp_reach_size_boundary_is_exact() {
     let error = build_injected_route(request(33, 7)).unwrap_err();
     assert!(error.message().contains("65536-octet UPDATE"), "{error}");
     rejected_before_rib(service.add_path(Request::new(request(33, 0)))).await;
+}
+
+#[test]
+fn injection_helper_refusals_name_field_and_fix() {
+    invalid(
+        parse_route_key_prefix("2001:db8::", 129),
+        "prefix_length must be 0..=128",
+    );
+    invalid(parse_unicast_nexthop("::"), "next_hop must not be ::");
+    invalid(
+        parse_unicast_nexthop("ff02::1"),
+        "next_hop must not be multicast",
+    );
+    invalid(parse_evpn_ip_prefix("", 0), "prefix is required for Type 5");
+    invalid(
+        parse_evpn_ip_prefix("bad", 0),
+        "invalid Type 5 prefix address",
+    );
+    invalid(
+        parse_evpn_ip_prefix("10.0.0.0", 33),
+        "prefix_length must be 0..=32 for Type 5 IPv4",
+    );
+    invalid(
+        parse_evpn_ip_prefix("2001:db8::", 129),
+        "prefix_length must be 0..=128 for Type 5 IPv6",
+    );
+    let prefix = parse_evpn_ip_prefix("10.0.0.0", 24).unwrap();
+    invalid(
+        parse_type5_gateway("bad", prefix, "10.0.0.2".parse().unwrap()),
+        "invalid Type 5 gateway",
+    );
+    let large_error = parse_large_community("bad").expect_err("bad large community");
+    assert!(
+        large_error.contains("expected format global:local1:local2"),
+        "{large_error}"
+    );
+    invalid(
+        parse_router_mac("00:00:00:00:00:00"),
+        "router_mac must be a unicast non-zero MAC",
+    );
+    invalid(
+        parse_router_mac("03:00:00:00:00:01"),
+        "router_mac must be a unicast non-zero MAC",
+    );
+    invalid(parse_optional_ip("bad"), "invalid IP");
+    invalid(
+        reject_delete_type5_only_fields(
+            &proto::DeleteEvpnRouteRequest {
+                prefix_length: 1,
+                ..Default::default()
+            },
+            2,
+        ),
+        "prefix_length is Type 5 only; must be 0 for Type 2 withdrawal",
+    );
+    invalid(
+        parse_flowspec_prefix("bad", Afi::Ipv4, "destination prefix", 0),
+        "destination prefix: expected format \"addr/len\"",
+    );
+    invalid(
+        parse_flowspec_prefix("bad/24", Afi::Ipv4, "destination prefix", 0),
+        "destination prefix: invalid address",
+    );
+    invalid(
+        parse_flowspec_prefix("10.0.0.0/xx", Afi::Ipv4, "destination prefix", 0),
+        "destination prefix: invalid prefix length",
+    );
+    invalid(split_match_terms(",=1", "port"), "port: empty term");
+    invalid(
+        parse_numeric_value("=bad", "port", u16::MAX.into()),
+        "port: invalid value",
+    );
+    invalid(
+        parse_bitmask_value("0xzz", "tcp_flags"),
+        "tcp_flags: invalid hex value",
+    );
+    invalid(
+        parse_bitmask_value("bad", "tcp_flags"),
+        "tcp_flags: invalid value",
+    );
+}
+
+#[test]
+fn evpn_type2_and_type5_refusals_name_field_and_fix() {
+    let rd = parse_rd("65000:100").unwrap();
+    let type2 = |label: u32, label2: u32| proto::AddEvpnRouteRequest {
+        route_type: 2,
+        rd: "65000:100".into(),
+        mac: "02:00:00:aa:bb:cc".into(),
+        label,
+        label2,
+        next_hop: "10.0.0.2".into(),
+        route_targets: vec!["65000:100".into()],
+        ..Default::default()
+    };
+    invalid(
+        build_type2(&type2(0x0100_0000, 0), rd),
+        "label must fit in 24 bits (0..=16777215)",
+    );
+    invalid(
+        build_type2(&type2(100, 0x0100_0000), rd),
+        "label2 must fit in 24 bits (0..=16777215)",
+    );
+    let type5 = |f: &dyn Fn(&mut proto::AddEvpnRouteRequest)| {
+        let mut request = proto::AddEvpnRouteRequest {
+            route_type: 5,
+            rd: "65000:100".into(),
+            label: 100,
+            next_hop: "10.0.0.2".into(),
+            route_targets: vec!["65000:100".into()],
+            ..Default::default()
+        };
+        f(&mut request);
+        request
+    };
+    let next_hop = "10.0.0.2".parse().unwrap();
+    invalid(
+        build_type5(
+            &type5(&|req| req.mac = "02:00:00:aa:bb:cc".into()),
+            rd,
+            next_hop,
+        ),
+        "mac is Type 2 only; must be empty for Type 5 IP Prefix",
+    );
+    invalid(
+        build_type5(&type5(&|req| req.ip = "10.0.0.1".into()), rd, next_hop),
+        "ip is Type 2/3 only; must be empty for Type 5 IP Prefix",
+    );
+    invalid(
+        build_type5(&type5(&|req| req.label2 = 1), rd, next_hop),
+        "label2 is Type 2 only; must be 0 for Type 5 IP Prefix",
+    );
+    invalid(
+        build_type5(&type5(&|req| req.label = 0x0100_0000), rd, next_hop),
+        "label must fit in 24 bits (0..=16777215)",
+    );
+    let mut empty_targets = type5(&|_| {});
+    empty_targets.route_targets.clear();
+    invalid(
+        build_type5(&empty_targets, rd, next_hop),
+        "at least one route_targets entry is required for Type 5 IP Prefix",
+    );
+}
+
+#[test]
+fn invalid_large_community_reaches_route_validation() {
+    let error = build_injected_route(proto::AddPathRequest {
+        large_communities: vec!["bad".into()],
+        ..path_request()
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error.message().contains("invalid large_community"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn leased_injection_requests_require_path_rule_generation() {
+    let service = make_service();
+    let lease = Some(proto::InjectionLease {
+        owner: "scope-check".into(),
+        lease_seconds: 30,
+    });
+    let error = service
+        .add_leased_path(Request::new(proto::AddLeasedPathRequest {
+            lease: lease.clone(),
+            path: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "path is required");
+
+    let error = service
+        .add_leased_flow_spec(Request::new(proto::AddLeasedFlowSpecRequest {
+            lease: lease.clone(),
+            rule: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "rule is required");
+
+    let error = service
+        .renew_lease(Request::new(proto::RenewLeaseRequest {
+            owner: "scope-check".into(),
+            lease_seconds: 30,
+            generation: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "generation is required");
+}
+
+#[test]
+fn export_page_token_decoder_refuses_bad_tokens() {
+    for (token, expected, key_count) in [
+        (
+            "x".repeat(EXPORT_PAGE_TOKEN_MAX_LEN + 1),
+            "invalid page_token",
+            1,
+        ),
+        (
+            crate::rib_service::sign_page_token("bad"),
+            "invalid page_token",
+            1,
+        ),
+    ] {
+        let error = decode_export_page_token(&token, "pe2", 7, key_count).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), expected);
+    }
+    let binding = 7_u64;
+    let payload = format!(
+        "pe2|0000000000000000|0000000000000000|0000000000000000|0000000000000000|{binding:016x}|0|-|"
+    );
+    let token = crate::rib_service::sign_page_token(&payload);
+    let error = decode_export_page_token(&token, "pe2", binding, 0).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "invalid page_token");
 }

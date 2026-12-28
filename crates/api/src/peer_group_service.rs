@@ -2998,4 +2998,59 @@ mod tests {
             Err(TryRecvError::Empty | TryRecvError::Disconnected)
         ));
     }
+
+    #[test]
+    fn proto_definition_overflow_fields_are_refused() {
+        for (definition, expected) in [
+            (
+                proto::PeerGroupDefinition {
+                    hold_time: Some(70_000),
+                    ..Default::default()
+                },
+                "hold_time exceeds u16 range",
+            ),
+            (
+                proto::PeerGroupDefinition {
+                    min_hold_time: Some(70_000),
+                    ..Default::default()
+                },
+                "min_hold_time exceeds u16 range",
+            ),
+            (
+                proto::PeerGroupDefinition {
+                    gr_restart_time: Some(70_000),
+                    ..Default::default()
+                },
+                "gr_restart_time exceeds u16 range",
+            ),
+            (
+                proto::PeerGroupDefinition {
+                    gr_peer_restart_time_max: Some(70_000),
+                    ..Default::default()
+                },
+                "gr_peer_restart_time_max exceeds u16 range",
+            ),
+        ] {
+            let error = proto_definition_to_input(definition).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(error.message(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn set_peer_group_requires_definition() {
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
+        let service = PeerGroupService::new(AuthTier::OperatorOnly, peer_tx, None, None);
+        let error = PeerGroupServiceRpc::set_peer_group(
+            &service,
+            Request::new(proto::SetPeerGroupRequest {
+                name: "edge".into(),
+                definition: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "definition is required");
+    }
 }

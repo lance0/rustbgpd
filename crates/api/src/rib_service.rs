@@ -13674,6 +13674,93 @@ mod tests {
         actor.abort();
         drain_out.abort();
     }
+
+    #[test]
+    #[expect(
+        clippy::err_expect,
+        reason = "cursor result payloads omit Debug; the test asserts each refusal message"
+    )]
+    fn route_page_cursor_refusals_name_the_cursor_and_field() {
+        let invalid = |error: Status, expected: &str| {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+            assert!(error.message().contains(expected), "{error}");
+        };
+        for (value, expected) in [
+            ("10.0.0.0", "page cursor prefix must be CIDR"),
+            ("10.0.0.0/xx", "invalid cursor prefix length"),
+        ] {
+            invalid(
+                parse_family_cursor_prefix(value)
+                    .err()
+                    .expect("bad cursor prefix"),
+                expected,
+            );
+        }
+        for value in ["bad", "zzzzzzzzzzzzzzzz"] {
+            invalid(
+                parse_page_octets(value).err().expect("bad octets"),
+                "raw identity requires 0x followed by exactly 16 hexadecimal digits",
+            );
+        }
+        invalid(
+            parse_vpn_page_key("bad").err().expect("bad VPN cursor"),
+            "invalid VPN page cursor",
+        );
+        invalid(
+            parse_labeled_page_key("bad")
+                .err()
+                .expect("bad labeled cursor"),
+            "invalid labeled page cursor",
+        );
+        invalid(
+            parse_rtc_page_key("bad").err().expect("bad RTC cursor"),
+            "invalid RTC page cursor",
+        );
+        invalid(
+            parse_flowspec_page_key("bad")
+                .err()
+                .expect("bad FlowSpec cursor"),
+            "invalid FlowSpec page cursor",
+        );
+        invalid(
+            parse_flowspec_page_key("9999~-~00~1.2.3.4~1")
+                .err()
+                .expect("bad FlowSpec cursor"),
+            "invalid FlowSpec page cursor",
+        );
+
+        let sign = |payload: &str| format!("{payload}|{}", route_page_token_signature(payload));
+        invalid(
+            decode_family_page_token(&sign("fp2|0|0|x|id"), 1024)
+                .err()
+                .expect("bad family token"),
+            "invalid family page_token",
+        );
+        invalid(
+            decode_evpn_page_token(&sign("bad"))
+                .err()
+                .expect("bad EVPN token"),
+            "invalid EVPN page_token",
+        );
+        invalid(
+            decode_evpn_page_token(&sign("ep2|0000000000000000|0000000000000000|x|id|abc|p"))
+                .err()
+                .expect("bad EVPN token"),
+            "invalid EVPN page_token",
+        );
+        invalid(
+            decode_evpn_page_token(&sign("ep2|0000000000000000|0000000000000000|x|id||p"))
+                .err()
+                .expect("bad EVPN token"),
+            "invalid EVPN page_token",
+        );
+        invalid(
+            decode_route_page_token(&sign("bad"))
+                .err()
+                .expect("bad route token"),
+            "invalid page_token",
+        );
+    }
 }
 
 #[cfg(test)]

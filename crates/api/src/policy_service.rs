@@ -9972,4 +9972,35 @@ policy client-x {
         assert_eq!(total, 2);
         assert!(!token.is_empty(), "byte-truncated page must keep a token");
     }
+
+    #[test]
+    fn explain_request_refusals_name_the_family_or_prefix() {
+        let error = explain_afi_safi(999).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("supports IPv4-unicast and IPv6-unicast only"),
+            "{error}"
+        );
+        for (afi, prefix, length, expected) in [
+            (
+                Afi::Ipv4,
+                "not-an-ip",
+                24,
+                "invalid prefix: invalid IP address syntax",
+            ),
+            (Afi::Ipv4, "10.0.0.0", 300, "prefix_length out of range"),
+            (
+                Afi::Ipv4,
+                "2001:db8::",
+                64,
+                "prefix does not match the requested address family / length",
+            ),
+        ] {
+            let error = explain_prefix(afi, prefix, length).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains(expected), "{error}");
+        }
+    }
 }
