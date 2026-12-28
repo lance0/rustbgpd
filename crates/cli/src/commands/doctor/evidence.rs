@@ -83,8 +83,8 @@ struct Waiter<'a> {
 pub(super) fn waiters(neighbors: &[NeighborState]) -> Option<Waiters<'_>> {
     let mut sample = Vec::new();
     for n in neighbors {
-        if n.selection_deferral.is_empty() || n.stale || rib_status_incomplete(n.rib_status_label())
-        {
+        // The rows come from the RIB: a stale session read does not affect them.
+        if n.selection_deferral.is_empty() || rib_status_incomplete(n.rib_status_label()) {
             continue;
         }
         let Some(config) = &n.config else { continue };
@@ -210,6 +210,32 @@ mod tests {
         let capped = waiters(&peers).unwrap();
         assert!(capped.truncated);
         assert_eq!(capped.sample.len(), 32);
+    }
+
+    #[test]
+    fn a_waiter_with_a_stale_session_read_stays_in_the_sample() {
+        use crate::proto::NeighborRibStatus;
+
+        let mut peer = NeighborState {
+            config: Some(crate::proto::NeighborConfig {
+                address: "192.0.2.3".into(),
+                ..Default::default()
+            }),
+            stale: true,
+            rib_status: NeighborRibStatus::Available.into(),
+            selection_deferral: vec![crate::proto::SelectionDeferralFamilyState {
+                active: true,
+                waiter_state: "awaiting_eor".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let found = waiters(std::slice::from_ref(&peer)).expect("the only waiter is reported");
+        assert_eq!(found.sample[0].peer, "192.0.2.3");
+        for missing in [NeighborRibStatus::Timeout, NeighborRibStatus::Unavailable] {
+            peer.rib_status = missing.into();
+            assert!(waiters(std::slice::from_ref(&peer)).is_none());
+        }
     }
 
     #[test]

@@ -82,8 +82,9 @@ pub(super) async fn checks(
 }
 
 fn writable_check(dir: &Path, meta: &fs::Metadata, read_only: bool, uid: u32) -> Option<Check> {
-    // The writer opens with O_NOFOLLOW, checks ownership and sets mode 0700.
-    // A different mode today can prevent listing but the writer may repair it.
+    // The writer opens with O_RDONLY and O_NOFOLLOW, checks ownership and sets
+    // mode 0700. A different mode prevents listing until the next write repairs
+    // it. Without owner read, only root can open the directory to do so.
     let mode = meta.mode() & 0o7777;
     let (status, issue) = if !meta.is_dir() || meta.uid() != uid {
         (
@@ -94,6 +95,13 @@ fn writable_check(dir: &Path, meta: &fs::Metadata, read_only: bool, uid: u32) ->
         (
             CheckStatus::Fail,
             "read-only mount prevents recording changes".into(),
+        )
+    } else if mode & 0o400 == 0 && uid != 0 {
+        (
+            CheckStatus::Fail,
+            format!(
+                "mode {mode:04o} lacks owner read, so the daemon cannot record changes or repair it; set 0700"
+            ),
         )
     } else if mode != 0o700 {
         (
@@ -197,6 +205,31 @@ mod tests {
                 .status,
             CheckStatus::Warn
         );
+    }
+
+    #[test]
+    fn a_directory_without_owner_read_fails_unless_the_daemon_is_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let status = |mode, uid| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+            let check = writable_check(dir, &dir.metadata().unwrap(), false, uid).unwrap();
+            assert!(check.detail.contains(&format!("mode {mode:04o}")));
+            check.status
+        };
+        let uid = dir.metadata().unwrap().uid();
+        if uid == 0 {
+            // Root bypasses the mode, so the writer still repairs it.
+            assert_eq!(status(0o300, uid), CheckStatus::Warn);
+            return;
+        }
+        for mode in [0o000, 0o300, 0o377] {
+            assert_eq!(status(mode, uid), CheckStatus::Fail, "{mode:04o}");
+        }
+        for mode in [0o400, 0o500, 0o755] {
+            assert_eq!(status(mode, uid), CheckStatus::Warn, "{mode:04o}");
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
