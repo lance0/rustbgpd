@@ -2188,6 +2188,12 @@ follows depends on the message that was lost:
 - **A connectivity change or a `rbgp rpki caches` query.** Only that
   notification or query is lost; the query's caller gets an error.
 
+If the panic is in an observer instead, such as the code that updates the
+cache metrics, the manager had already applied the message and keeps the
+result. It logs `VRP manager observer panicked; keeping the applied state` and
+counts the panic in the same metric. Only that notification is lost, so a
+cache metric can be out of date until its next update.
+
 The merged tables are the union of what each cache last delivered. A VRP that
 a healthy cache has withdrawn therefore stays in force while a resync-pending
 (or disconnected) cache's held data still has it, until that cache
@@ -4945,6 +4951,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `RPKI subsystem task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `RTR client panicked; restarting its session with the held data retained` | ERROR | One cache's RTR client panicked (`server`). It retries when the retry interval ends or retained data expires, whichever comes first. Not fatal |
 | `VRP manager panicked handling a message; continuing with its state as before it` | ERROR | The VRP manager lost one message (`what`, `server`) to a panic; validation data is as before it, and a cache whose data update was lost resynchronizes with a Reset Query. Not fatal |
+| `VRP manager observer panicked; keeping the applied state` | ERROR | The VRP manager applied a message, then the code it notifies panicked (`what="observer"`). The change stays and no resynchronization follows. Not fatal |
 | `validation-table forwarder panicked; forwarding the latest table again in full` | ERROR | The validation-table forwarder panicked; after `restart_in_ms` it forwards the latest tables again and the RIB revalidates once. Not fatal |
 | `data held for a cache awaiting resynchronization reached its expiry` | WARN | A resync-pending cache (`server`) delivered no full table before its held data expired; that data now leaves the tables |
 | `serial delta dropped: cache is awaiting resynchronization` | WARN | A serial delta from a resync-pending cache (`server`) was discarded; its full table replaces the held data |

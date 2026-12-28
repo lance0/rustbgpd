@@ -672,12 +672,16 @@ fn load_bearer_token(token_file: Option<&str>) -> Result<Option<AsciiMetadataVal
     }
 
     let header = format!("{BEARER_PREFIX}{token}");
-    let value = AsciiMetadataValue::try_from(header).map_err(|e| {
-        CliError::Argument(format!(
-            "invalid token file {token_file}: authorization value must be ASCII ({e})"
-        ))
-    })?;
-    Ok(Some(value))
+    // Construction accepts non-ASCII bytes, but listeners refuse them.
+    AsciiMetadataValue::try_from(header)
+        .ok()
+        .filter(|value| value.to_str().is_ok())
+        .map(Some)
+        .ok_or_else(|| {
+            CliError::Argument(format!(
+                "invalid token file {token_file}: the token must be one line of printable ASCII"
+            ))
+        })
 }
 
 /// The settings plaintext and TLS connections share.
@@ -1280,6 +1284,27 @@ mod tests {
             err.to_string(),
             format!("token file is empty: {}", path.display())
         );
+    }
+
+    /// Non-ASCII bytes and control characters both fail here, before a
+    /// listener refuses the request without naming the file.
+    #[test]
+    fn load_bearer_token_rejects_text_a_listener_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token.txt");
+        for token in ["sécret\n", "two\nlines\n"] {
+            fs::write(&path, token).unwrap();
+
+            let err = load_bearer_token(Some(path.to_str().unwrap())).unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "invalid token file {}: the token must be one line of printable ASCII",
+                    path.display()
+                )
+            );
+        }
     }
 
     // Connecting to a socket nothing is listening on must surface the
