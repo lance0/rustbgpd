@@ -6,7 +6,31 @@
 //! copy per test module.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::sync::Arc;
+
+#[cfg(unix)]
+pub(crate) fn wait_for_pipe_refusal<T: Send + 'static>(
+    fifo: &Path,
+    label: &str,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = tx.send(run());
+    });
+    let Ok(value) = rx.recv_timeout(std::time::Duration::from_secs(10)) else {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(fifo);
+        let _ = worker.join();
+        panic!("{label} blocked on a named pipe");
+    };
+    value
+}
 
 use prometheus::Encoder;
 use rustbgpd_evpn::{EvpnInstance, EvpnInstanceId, RouteTarget};

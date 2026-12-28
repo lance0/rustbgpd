@@ -203,7 +203,7 @@ pub(crate) fn read_gr_restart_marker_file(
     let fd = match openat(
         &directory.file,
         GR_RESTART_MARKER_FILE,
-        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => fd,

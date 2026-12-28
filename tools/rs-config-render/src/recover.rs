@@ -118,7 +118,7 @@ enum Receipt {
 }
 
 fn read_receipt(state: &Path) -> Receipt {
-    let bytes = match fs::read(state.join(ACTIVATION_RECEIPT)) {
+    let bytes = match crate::activation::read_state_file(&state.join(ACTIVATION_RECEIPT)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Receipt::Absent,
         Err(_) => return Receipt::Unreadable,

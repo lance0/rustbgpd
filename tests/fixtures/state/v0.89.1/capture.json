@@ -1,0 +1,22 @@
+{
+  "release": "0.89.1",
+  "image": "ghcr.io/lance0/rustbgpd:0.89.1",
+  "image_id": "sha256:4523d2ef3103273820e1b33c1a3a3b8c52fa6da203b0ae2f5f4131185502df11",
+  "daemon_sha256": "a581d4890743a38d6949e1c98df977de0d868d336370f6b0e75b01b3524cd7ce",
+  "cli_sha256": "4df0b899e38487f12f408a674581c096be3cb5d09bfb24ef324c82e58ed9b937",
+  "files": {
+    "blackhole-owned.json": {"bytes": 71, "sha256": "1615fa21bd1a44c576ab778ba6576e4e1eb68a2d7ed22dec2620b6a6c0f307c4"},
+    "commit-confirm/commit-confirm-v3-metadata.json": {"bytes": 557, "sha256": "ee2ae5e082f378f38054a0ac2664c1d7cfff58a481822f37a35a44c773bfe8a4"},
+    "commit-confirm/commit-confirm-v3-prior.toml": {"bytes": 1651, "sha256": "b2193253f1ee1324a09cac6f68a00772f377662344c7b988eb294da5a946f731"},
+    "commit-confirm/locator.json": {"bytes": 473, "sha256": "02f443fb5896de64544ec0323542555f5df7d4390e25a2b98021544114729e61"},
+    "config-history/v4-00000000000000000001-1798467319-5d6880cfa3217135e06293df00cf2646337f87f56fe59723269763896057151e.json": {"bytes": 2239, "sha256": "0285b3779fb9f3fd39cb988e115d471c1cc91c1c1df323a44069cc687c1614f9"},
+    "config-last-persist": {"bytes": 21, "sha256": "2c909a3c0342d42ce04efb60c1d6b89dac1a3dc3748db74e2c4b9978b1ad71e8"},
+    "config.toml": {"bytes": 836, "sha256": "d9b281dae51368c9e367cd6e00665a37b438ca6d37a5258dc99c3a360627c828"},
+    "crash/panic-1798467322-332-1-0.toml": {"bytes": 159, "sha256": "3f23e650f096d4c8d55ba783b5ff9a42292fffa47c9069726c741e1e6528f4f1"},
+    "fib-owned.json": {"bytes": 744, "sha256": "32dc67da3da5213b197dcfae6d60f0c938b29f442e452f9d6d9e6b88f61d340e"},
+    "gr-restart.toml": {"bytes": 291, "sha256": "d76acaedb3130bfe38d1b314a091ca0b463f0de1690927094971db21ff32d2dc"},
+    "mrt/rib.20261228.141519.798371800.mrt": {"bytes": 83, "sha256": "f4f350feee75c27a20f68aad0e609fb087e51b2b0ed86a70794caf28959490ef"},
+    "warm-bundle-v1/manifest.json": {"bytes": 840, "sha256": "03bf72ba64ef6bf02d6c78c56422e991e01b99c1a63ba9f556d12c8a5324249b"},
+    "warm-bundle-v1/snapshot-430806994ed3fb601dd2cd1f2ac496a4d6c4d8b15faa03116068c174b54b46a5.mrt": {"bytes": 115, "sha256": "430806994ed3fb601dd2cd1f2ac496a4d6c4d8b15faa03116068c174b54b46a5"}
+  }
+}

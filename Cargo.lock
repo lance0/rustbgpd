@@ -3173,6 +3173,7 @@ name = "rs-config-render"
 version = "0.90.4"
 dependencies = [
  "clap",
+ "libc",
  "rustbgpd-policy",
  "rustls",
  "serde",

@@ -83,7 +83,10 @@ impl OwnershipState {
                 available: true,
             },
             Err(error) => {
-                warn!(%error, "BLACKHOLE ownership receipt unavailable; kernel mutations disabled");
+                warn!(
+                    %error,
+                    "BLACKHOLE ownership receipt unavailable; kernel mutations disabled until the receipt is repaired and the daemon restarted"
+                );
                 Self::default()
             }
         }
@@ -142,7 +145,10 @@ impl OwnershipState {
         let on_disk = match store.read() {
             Ok(on_disk) => on_disk.unwrap_or_default(),
             Err(error) => {
-                warn!(%error, "BLACKHOLE ownership receipt unreadable; kernel mutations disabled");
+                warn!(
+                    %error,
+                    "BLACKHOLE ownership receipt unreadable; kernel mutations disabled until the receipt is repaired and the daemon restarted"
+                );
                 self.available = false;
                 return false;
             }
@@ -173,7 +179,10 @@ impl OwnershipState {
         let on_disk = match store.read() {
             Ok(on_disk) => on_disk.unwrap_or_default(),
             Err(error) => {
-                warn!(%error, "BLACKHOLE ownership receipt unreadable; kernel mutations disabled");
+                warn!(
+                    %error,
+                    "BLACKHOLE ownership receipt unreadable; kernel mutations disabled until the receipt is repaired and the daemon restarted"
+                );
                 self.available = false;
                 return false;
             }
@@ -212,7 +221,10 @@ impl OwnershipState {
                     self.available = false;
                     return false;
                 }
-                warn!(%error, "BLACKHOLE ownership receipt write failed; retrying next pass");
+                warn!(
+                    %error,
+                    "BLACKHOLE ownership receipt write failed; retrying next pass (check the runtime-state directory and free space)"
+                );
                 self.attempted = Some(self.prefixes.clone());
                 false
             }
@@ -240,6 +252,13 @@ impl OwnedStateStore {
         next: &BTreeSet<Prefix>,
     ) -> Result<(), String> {
         self.replace_inner(current, next, self.fault)
+            .map_err(|error| {
+                if error.contains(FILE_NAME) {
+                    error
+                } else {
+                    format!("{FILE_NAME}: {error}")
+                }
+            })
     }
 
     pub(super) fn replace_inner(
@@ -349,26 +368,28 @@ impl OwnedStateStore {
         let fd = match openat(
             &self.directory.file,
             FILE_NAME,
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
             Mode::empty(),
         ) {
             Ok(fd) => fd,
             Err(Errno::ENOENT) => return Ok(None),
-            Err(error) => return Err(io_error(error)),
+            Err(error) => return Err(format!("cannot open {FILE_NAME}: {}", io_error(error))),
         };
         let file = File::from(fd);
-        validate_metadata(&file, "BLACKHOLE ownership receipt")?;
+        validate_metadata(&file, FILE_NAME)?;
         if file.metadata().map_err(|error| error.to_string())?.len() > MAX_BYTES {
-            return Err(format!("ownership receipt exceeds {MAX_BYTES} bytes"));
+            return Err(format!("{FILE_NAME} exceeds {MAX_BYTES} bytes"));
         }
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("cannot read {FILE_NAME}: {error}"))?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err(format!("ownership receipt exceeds {MAX_BYTES} bytes"));
+            return Err(format!("{FILE_NAME} exceeds {MAX_BYTES} bytes"));
         }
-        decode(&bytes).map(Some)
+        decode(&bytes)
+            .map_err(|error| format!("{FILE_NAME}: {error}"))
+            .map(Some)
     }
 }
 
@@ -565,8 +586,42 @@ fn released_v075_receipt_loads_and_future_schema_is_refused() {
 }
 #[cfg(test)]
 #[test]
+fn released_v087_v089_v090_receipts_load_and_future_schema_is_refused() {
+    for version in ["0.87.0", "0.89.1", "0.90.4"] {
+        let released = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            format!("tests/fixtures/state/v{version}/blackhole-owned.json"),
+        ))
+        .unwrap();
+        let future = String::from_utf8(released.clone()).unwrap().replacen(
+            "rustbgpd.blackhole-owned/v1",
+            "rustbgpd.blackhole-owned/v2",
+            1,
+        );
+        for (bytes, accepted) in [(released.as_slice(), true), (future.as_bytes(), false)] {
+            let (dir, store, _) = test_store();
+            let path = dir.path().join(FILE_NAME);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let state = OwnershipState::load(Some(store.directory));
+            assert_eq!(state.available, accepted, "{version}");
+            let expected = accepted.then(|| parse_prefix("203.0.113.66/32").unwrap());
+            assert_eq!(state.prefixes, expected.into_iter().collect(), "{version}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{version}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn strict_receipt_data_is_refused() {
-    for bytes in [br#"{"schema":"new","prefixes":[]}"#.as_slice(), b"{"] {
+    for bytes in [
+        br#"{"schema":"new","prefixes":[]}"#.as_slice(),
+        b"{",
+        b"",
+        br#"{"schema":"rustbgpd.blackhole-owned/v1"}"#,
+        br#"{"prefixes":[]}"#,
+        br#"{"schema":"rustbgpd.blackhole-owned/v2","prefixes":[]}"#,
+    ] {
         let (dir, store, expected) = test_store();
         let path = dir.path().join(FILE_NAME);
         std::fs::write(&path, bytes).unwrap();
@@ -597,6 +652,72 @@ fn strict_receipt_data_is_refused() {
     };
     assert!(decode(&serde_json::to_vec(&too_many).unwrap()).is_err());
 }
+#[cfg(all(test, unix))]
+#[test]
+fn named_pipe_receipt_is_refused_without_blocking() {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join(FILE_NAME);
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+    let root = dir.path().to_path_buf();
+    let result =
+        crate::test_support::wait_for_pipe_refusal(&path, "BLACKHOLE receipt", move || {
+            let pinned = Arc::new(crate::PinnedRuntimeStateDirectory::prepare(&root).unwrap());
+            OwnedStateStore::load(pinned).map(|_| ())
+        });
+    let error = result.expect_err("named pipe accepted as a BLACKHOLE receipt");
+    assert!(error.contains(FILE_NAME), "{error}");
+    assert!(error.contains("unsafe identity"), "{error}");
+    let metadata = std::fs::symlink_metadata(&path).unwrap();
+    assert!(metadata.file_type().is_fifo());
+    assert_eq!(metadata.ino(), inode);
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+}
+
+#[cfg(test)]
+#[test]
+fn receipt_write_refuses_read_only_directory_without_partial_state() {
+    if nix::unistd::geteuid().as_raw() == 0 {
+        return;
+    }
+    let (dir, store, expected) = test_store();
+    store.replace(&BTreeSet::new(), &expected).unwrap();
+    let path = dir.path().join(FILE_NAME);
+    let before = std::fs::read(&path).unwrap();
+    let before_entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let next: BTreeSet<Prefix> = [*expected.first().unwrap()].into();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let write_result = store.replace(&expected, &next);
+    let unlink_result = store.replace(&expected, &BTreeSet::new());
+    let after_entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        write_result.as_ref().unwrap_err().contains(FILE_NAME),
+        "{write_result:?}"
+    );
+    assert!(
+        unlink_result.as_ref().unwrap_err().contains(FILE_NAME),
+        "{unlink_result:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        after_entries, before_entries,
+        "a refused write left residue"
+    );
+    store.replace(&expected, &BTreeSet::new()).unwrap();
+    assert_eq!(store.read().unwrap(), None);
+}
+
 #[test]
 fn umask_is_overridden() {
     if std::env::var_os("RUSTBGPD_BLACKHOLE_UMASK_CHILD").is_none() {

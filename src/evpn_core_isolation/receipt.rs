@@ -303,18 +303,34 @@ impl ReceiptStore {
         let fd = openat(
             &directory,
             LOCK_FILE,
-            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+            OFlag::O_RDWR
+                | OFlag::O_CREAT
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK,
             Mode::from_bits_truncate(0o600),
         )
         .map_err(|error| {
             OpenError::Other(format!("cannot open {LOCK_FILE}: {}", io_error(error)))
         })?;
-        let lock = Flock::lock(File::from(fd), FlockArg::LockExclusiveNonblock).map_err(
-            |(_, error)| match error {
-                Errno::EWOULDBLOCK => OpenError::Locked,
-                other => OpenError::Other(format!("cannot lock {LOCK_FILE}: {}", io_error(other))),
-            },
-        )?;
+        let lock_file = File::from(fd);
+        let metadata = lock_file
+            .metadata()
+            .map_err(|error| OpenError::Other(format!("cannot inspect {LOCK_FILE}: {error}")))?;
+        if !metadata.is_file() {
+            return Err(OpenError::Other(format!(
+                "{LOCK_FILE} is not a regular file"
+            )));
+        }
+        let lock =
+            Flock::lock(lock_file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
+                match error {
+                    Errno::EWOULDBLOCK => OpenError::Locked,
+                    other => {
+                        OpenError::Other(format!("cannot lock {LOCK_FILE}: {}", io_error(other)))
+                    }
+                }
+            })?;
         Ok(Self {
             directory,
             _lock: lock,
@@ -336,7 +352,7 @@ impl ReceiptStore {
         let fd = match openat(
             &self.directory,
             RECEIPT_FILE,
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
             Mode::empty(),
         ) {
             Ok(fd) => fd,
@@ -373,10 +389,11 @@ impl ReceiptStore {
                     return Err(format!("cannot remove {RECEIPT_FILE}: {}", io_error(error)));
                 }
             }
-            return self
-                .directory
-                .sync_all()
-                .map_err(|error| format!("cannot sync the runtime-state directory: {error}"));
+            return self.directory.sync_all().map_err(|error| {
+                format!(
+                    "cannot sync the runtime-state directory after removing {RECEIPT_FILE}: {error}"
+                )
+            });
         }
         let encoded = serde_json::to_vec_pretty(&Receipt {
             schema: SCHEMA.to_string(),
@@ -400,12 +417,25 @@ impl ReceiptStore {
                     | OFlag::O_NOFOLLOW,
                 Mode::from_bits_truncate(0o600),
             )
-            .map_err(|error| format!("cannot create the temporary receipt: {}", io_error(error)))?;
+            .map_err(|error| {
+                format!(
+                    "cannot create a temporary receipt for {RECEIPT_FILE}: {}",
+                    io_error(error)
+                )
+            })?;
             let mut temp = File::from(fd);
-            fchmod(&temp, Mode::from_bits_truncate(0o600)).map_err(io_error)?;
-            temp.write_all(&encoded)
-                .map_err(|error| error.to_string())?;
-            temp.sync_all().map_err(|error| error.to_string())?;
+            fchmod(&temp, Mode::from_bits_truncate(0o600)).map_err(|error| {
+                format!(
+                    "cannot make a temporary receipt for {RECEIPT_FILE} private: {}",
+                    io_error(error)
+                )
+            })?;
+            temp.write_all(&encoded).map_err(|error| {
+                format!("cannot write a temporary receipt for {RECEIPT_FILE}: {error}")
+            })?;
+            temp.sync_all().map_err(|error| {
+                format!("cannot sync a temporary receipt for {RECEIPT_FILE}: {error}")
+            })?;
             drop(temp);
             renameat(
                 &self.directory,
@@ -415,9 +445,9 @@ impl ReceiptStore {
             )
             .map_err(|error| format!("cannot publish {RECEIPT_FILE}: {}", io_error(error)))?;
             renamed = true;
-            self.directory
-                .sync_all()
-                .map_err(|error| format!("cannot sync the runtime-state directory: {error}"))
+            self.directory.sync_all().map_err(|error| {
+                format!("cannot sync the runtime-state directory after publishing {RECEIPT_FILE}: {error}")
+            })
         })();
         if result.is_err() && !renamed {
             let _ = unlinkat(
@@ -475,6 +505,73 @@ mod tests {
             perm_address: None,
             bond_perm_hwaddr: master.map(|_| vec![2, 0, 0, 0, 0, u8::try_from(ifindex).unwrap()]),
         }
+    }
+
+    fn receipt_entry() -> OwnedLink {
+        let links = vec![link(3, "bond0", None), link(7, "m0", Some(3))];
+        entry(&links[1], &links)
+    }
+
+    fn entries(dir: &Path) -> Vec<(String, String, Vec<u8>)> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let mut rows = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                let kind = if metadata.file_type().is_symlink() {
+                    format!("symlink:{}", std::fs::read_link(&path).unwrap().display())
+                } else if metadata.is_dir() {
+                    "dir".to_string()
+                } else if metadata.is_file() {
+                    format!(
+                        "file:{:o}:nlink{}:len{}",
+                        metadata.mode() & 0o7777,
+                        metadata.nlink(),
+                        metadata.len()
+                    )
+                } else {
+                    "special".to_string()
+                };
+                let bytes = if metadata.is_file() && metadata.len() <= 1024 * 1024 {
+                    std::fs::read(&path).unwrap()
+                } else {
+                    Vec::new()
+                };
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    kind,
+                    bytes,
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    }
+
+    fn remove_entry(path: &Path) {
+        if std::fs::symlink_metadata(path).unwrap().is_dir() {
+            std::fs::remove_dir(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     fn entry(member: &AdminLinkState, links: &[AdminLinkState]) -> OwnedLink {
@@ -577,5 +674,230 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
         drop(store);
         assert!(ReceiptStore::open_path(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn damaged_receipt_shapes_are_refused_untouched() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let valid = br#"{"schema":"rustbgpd.evpn-core-isolation-owned/v1","links":[]}"#;
+        for case in [
+            "missing",
+            "empty",
+            "truncated",
+            "missing field",
+            "unknown field",
+            "future schema",
+            "wrong mode",
+            "hardlink",
+            "symlink",
+            "directory",
+            "oversized",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let receipt = dir.path().join(RECEIPT_FILE);
+            let other = dir.path().join("replacement-target");
+            write_private(&other, valid);
+            match case {
+                "missing" => {}
+                "empty" => write_private(&receipt, b""),
+                "truncated" => write_private(&receipt, &valid[..valid.len() / 2]),
+                "missing field" => write_private(
+                    &receipt,
+                    br#"{"schema":"rustbgpd.evpn-core-isolation-owned/v1"}"#,
+                ),
+                "unknown field" => write_private(
+                    &receipt,
+                    br#"{"schema":"rustbgpd.evpn-core-isolation-owned/v1","links":[],"extra":true}"#,
+                ),
+                "future schema" => write_private(
+                    &receipt,
+                    br#"{"schema":"rustbgpd.evpn-core-isolation-owned/v2","links":[]}"#,
+                ),
+                "wrong mode" => {
+                    write_private(&receipt, valid);
+                    std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                }
+                "hardlink" => {
+                    write_private(&receipt, valid);
+                    std::fs::hard_link(&receipt, dir.path().join("second-link")).unwrap();
+                }
+                "symlink" => symlink(&other, &receipt).unwrap(),
+                "directory" => std::fs::create_dir(&receipt).unwrap(),
+                "oversized" => {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&receipt)
+                        .unwrap();
+                    file.set_len(MAX_BYTES + 1).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let store = ReceiptStore::open_path(dir.path()).unwrap();
+            let before = entries(dir.path());
+            if case == "missing" {
+                assert_eq!(store.read().unwrap(), None);
+            } else {
+                let error = store.read().expect_err(case);
+                assert!(error.contains(RECEIPT_FILE), "{case}: {error}");
+                assert_eq!(
+                    entries(dir.path()),
+                    before,
+                    "{case}: read changed the directory"
+                );
+            }
+            match case {
+                "missing" => {}
+                "hardlink" => {
+                    std::fs::remove_file(&receipt).unwrap();
+                    std::fs::remove_file(dir.path().join("second-link")).unwrap();
+                }
+                "directory" => std::fs::remove_dir(&receipt).unwrap(),
+                _ => std::fs::remove_file(&receipt).unwrap(),
+            }
+            assert_eq!(store.read().unwrap(), None, "{case}");
+            store.publish(&[receipt_entry()]).unwrap();
+            assert_eq!(store.read().unwrap().unwrap().len(), 1, "{case}");
+        }
+    }
+
+    #[test]
+    fn damaged_lock_shapes_are_refused_untouched() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let valid = br#"{"schema":"rustbgpd.evpn-core-isolation-owned/v1","links":[]}"#;
+        for case in ["symlink", "directory"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_private(&dir.path().join(RECEIPT_FILE), valid);
+            let target = dir.path().join("lock-target");
+            std::fs::write(&target, b"untouched lock target").unwrap();
+            let lock = dir.path().join(LOCK_FILE);
+            match case {
+                "symlink" => symlink(&target, &lock).unwrap(),
+                "directory" => std::fs::create_dir(&lock).unwrap(),
+                _ => unreachable!(),
+            }
+            let before = entries(dir.path());
+            let Err(error) = ReceiptStore::open_path(dir.path()) else {
+                panic!("{case} lock was accepted");
+            };
+            assert!(matches!(&error, OpenError::Other(_)), "{case}: {error}");
+            assert!(error.to_string().contains(LOCK_FILE), "{case}: {error}");
+            assert_eq!(entries(dir.path()), before, "{case}: changed state");
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched lock target");
+
+            remove_entry(&lock);
+            let store = ReceiptStore::open_path(dir.path()).unwrap();
+            let metadata = std::fs::symlink_metadata(&lock).unwrap();
+            assert_eq!(metadata.mode() & 0o7777, 0o600);
+            assert_eq!(store.read().unwrap(), Some(Vec::new()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_pipe_receipt_is_refused_without_blocking() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt = dir.path().join(RECEIPT_FILE);
+        nix::unistd::mkfifo(&receipt, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = std::fs::symlink_metadata(&receipt).unwrap().ino();
+        let root = dir.path().to_path_buf();
+        let result =
+            crate::test_support::wait_for_pipe_refusal(&receipt, "EVPN receipt", move || {
+                let store = ReceiptStore::open_path(&root).map_err(|error| error.to_string())?;
+                store.read()
+            });
+        let error = result.expect_err("named pipe accepted as an EVPN receipt");
+        assert!(error.contains(RECEIPT_FILE), "{error}");
+        let metadata = std::fs::symlink_metadata(&receipt).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_pipe_lock_is_refused_without_blocking() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = dir.path().join(LOCK_FILE);
+        nix::unistd::mkfifo(&lock, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = std::fs::symlink_metadata(&lock).unwrap().ino();
+        let root = dir.path().to_path_buf();
+        let result = crate::test_support::wait_for_pipe_refusal(&lock, "EVPN lock", move || {
+            ReceiptStore::open_path(&root)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        let error = result.expect_err("named pipe accepted as an EVPN lock");
+        assert!(error.contains(LOCK_FILE), "{error}");
+        let metadata = std::fs::symlink_metadata(&lock).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+    }
+
+    #[test]
+    fn read_only_directory_refuses_publish_and_lock_creation_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if geteuid().as_raw() == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt = dir.path().join(RECEIPT_FILE);
+        let store = ReceiptStore::open_path(dir.path()).unwrap();
+        store.publish(&[receipt_entry()]).unwrap();
+        let bytes_before = std::fs::read(&receipt).unwrap();
+        let entries_before = entries(dir.path());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let remove_error = store.publish(&[]).unwrap_err();
+        let publish_error = store.publish(&[receipt_entry()]).unwrap_err();
+        let entries_after = entries(dir.path());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(remove_error.contains(RECEIPT_FILE), "{remove_error}");
+        assert!(publish_error.contains(RECEIPT_FILE), "{publish_error}");
+        assert_eq!(std::fs::read(&receipt).unwrap(), bytes_before);
+        assert_eq!(entries_after, entries_before);
+        store.publish(&[]).unwrap();
+        assert_eq!(store.read().unwrap(), None);
+
+        let lock_dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(lock_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock_receipt = lock_dir.path().join(RECEIPT_FILE);
+        write_private(
+            &lock_receipt,
+            br#"{"schema":"rustbgpd.evpn-core-isolation-owned/v1","links":[]}"#,
+        );
+        let before = entries(lock_dir.path());
+        std::fs::set_permissions(lock_dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let Err(error) = ReceiptStore::open_path(lock_dir.path()) else {
+            panic!("lock was created in a read-only directory");
+        };
+        let after = entries(lock_dir.path());
+        std::fs::set_permissions(lock_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(error.to_string().contains(LOCK_FILE), "{error}");
+        assert_eq!(
+            std::fs::read(&lock_receipt).unwrap(),
+            b"{\"schema\":\"rustbgpd.evpn-core-isolation-owned/v1\",\"links\":[]}"
+        );
+        assert_eq!(after, before);
+        let store = ReceiptStore::open_path(lock_dir.path()).unwrap();
+        assert_eq!(store.read().unwrap(), Some(Vec::new()));
     }
 }

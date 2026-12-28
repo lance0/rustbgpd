@@ -138,6 +138,7 @@ mod unix {
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
                     .open(path)
                     .map_err(|_| texts.open)?;
                 let opened = file.metadata().map_err(|_| texts.private)?;
@@ -208,7 +209,8 @@ mod unix {
         {
             return Err(Error::RecoveryRequired);
         }
-        let bytes = fs::read(path).map_err(|_| Error::RecoveryRequired)?;
+        let bytes =
+            crate::activation::read_state_file(&path).map_err(|_| Error::RecoveryRequired)?;
         let binding: Binding =
             serde_json::from_slice(&bytes).map_err(|_| Error::RecoveryRequired)?;
         binding

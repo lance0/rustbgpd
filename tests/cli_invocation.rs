@@ -335,6 +335,130 @@ fn release_core_isolation_is_a_config_free_one_shot() {
     assert!(dir.join("evpn-core-isolation-owned.json.lock").exists());
 }
 
+#[test]
+fn release_core_isolation_refuses_damaged_receipt_or_lock_and_recovers() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    const RECEIPT: &str = "evpn-core-isolation-owned.json";
+    const LOCK: &str = "evpn-core-isolation-owned.json.lock";
+    let valid = br#"{"schema":"rustbgpd.evpn-core-isolation-owned/v1","links":[]}"#;
+    for case in [
+        "empty",
+        "truncated",
+        "future schema",
+        "wrong mode",
+        "symlink",
+        "lock symlink",
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt = dir.join(RECEIPT);
+        let target = temp.path().join("target");
+        std::fs::write(&target, b"untouched target").unwrap();
+        match case {
+            "empty" => {
+                std::fs::write(&receipt, b"").unwrap();
+                std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            "truncated" => {
+                std::fs::write(&receipt, &valid[..valid.len() / 2]).unwrap();
+                std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            "future schema" => {
+                std::fs::write(
+                    &receipt,
+                    br#"{"schema":"rustbgpd.evpn-core-isolation-owned/v2","links":[]}"#,
+                )
+                .unwrap();
+                std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            "wrong mode" => {
+                std::fs::write(&receipt, valid).unwrap();
+                std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            "symlink" => {
+                std::fs::write(&target, valid).unwrap();
+                symlink(&target, &receipt).unwrap();
+            }
+            "lock symlink" => {
+                std::fs::write(&receipt, valid).unwrap();
+                std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+                symlink(&target, dir.join(LOCK)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let receipt_before = std::fs::symlink_metadata(&receipt).unwrap().file_type();
+        let receipt_bytes = if receipt_before.is_file() {
+            Some(std::fs::read(&receipt).unwrap())
+        } else {
+            None
+        };
+        let target_bytes = std::fs::read(&target).unwrap();
+        let mut names_before: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names_before.sort();
+
+        let args = [
+            "--release-core-isolation",
+            "--runtime-state-dir",
+            dir.to_str().unwrap(),
+        ];
+        let output = run(&args, None);
+        assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
+        assert!(output.stdout.is_empty(), "{case}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = if case == "lock symlink" {
+            LOCK
+        } else {
+            RECEIPT
+        };
+        assert!(stderr.contains(expected), "{case}: {stderr}");
+        if case != "lock symlink" {
+            assert!(
+                stderr.contains("repair or move the receipt aside"),
+                "{case}: {stderr}"
+            );
+        }
+        assert_eq!(
+            std::fs::symlink_metadata(&receipt).unwrap().file_type(),
+            receipt_before
+        );
+        if let Some(bytes) = &receipt_bytes {
+            assert_eq!(&std::fs::read(&receipt).unwrap(), bytes, "{case}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), target_bytes, "{case}");
+        let mut names_after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names_after.sort();
+        for name in &names_after {
+            if !names_before.contains(name) {
+                assert_eq!(name, LOCK, "{case}: unexpected file {name:?}");
+            }
+        }
+
+        if case == "lock symlink" {
+            std::fs::remove_file(dir.join(LOCK)).unwrap();
+        }
+        std::fs::remove_file(&receipt).unwrap();
+        let output = run(&args, None);
+        assert_eq!(output.status.code(), Some(0), "{case}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("nothing to release"),
+            "{case}: {output:?}"
+        );
+        assert!(dir.join(LOCK).exists(), "{case}");
+        if case == "symlink" {
+            assert_eq!(std::fs::read(&target).unwrap(), target_bytes, "{case}");
+        }
+    }
+}
+
 /// The daemon's `--runtime-state-dir` must name the config's directory.
 #[test]
 fn runtime_state_dir_flag_must_match_the_config() {

@@ -1,0 +1,5 @@
+message = "injected lease expiry task panic"
+location = "src/main.rs:5748:9"
+thread = "tokio-rt-worker"
+version = "0.90.4"
+timestamp_unix_seconds = 1798467328
