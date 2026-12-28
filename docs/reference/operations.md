@@ -3342,6 +3342,37 @@ publication failures. Also alert on
 earlier failures, such as a missing key file that the config names (see
 [security.md](security.md)).
 
+### Automation alerts
+
+Check the `instance` label first. The [scrape example](../how-to/grafana.md#alert-rules)
+shows how to opt in to the two controller alerts and silence empty inbound
+tables on send-only targets.
+
+| Alert | What to check |
+|-------|---------------|
+| `BgpLogLinesDropped` | The daemon lost log lines in the last ten minutes. Check disk space, the output reader and its queue. Compare the controller's records with the [audit log](#grpc-audit-and-resource-guardrails). The counter cannot identify a lost line or see a downstream collector discard it. |
+| `BgpGrpcServerCertificateExpiring` | Renew the [active server leaf](#native-grpc-certificate-expiry) at seven days remaining or less. Reload and open a new connection. Monitor client expiry where you issue the certificates. |
+| `BgpGrpcRepeatedFailures` | For five minutes, each five-minute window showed an increase for the same TLS reason or RPC decision labels. Check the [handshake reasons and audit queries](#grpc-audit-and-resource-guardrails). The warning covers authentication and authorization denials, plus invalid arguments, permission denials, failed preconditions and exhausted resources on mutating or operator-only calls. It does not identify a single retrying client. |
+| `BgpConfigRollback` | Check `rbgp config status`, `rbgp config effective` and the deployment log for a timer or startup revert or a failed abort. A deliberate timeout also warns. A successful explicit abort or confirmation does not. |
+| `BgpInjectionLeaseExpired` | Check the owner's renewal loop and the expiry log's `unicast_withdrawn` and `flowspec_withdrawn` counts. Compare `ListInjectionLeases` with desired state. The `_other` label groups owners beyond the first 64. |
+| `BgpFlowSpecExportShortfall` | Compare `rbgp flowspec` with `rbgp flowspec advertised PEER` by family, then check the router. Check negotiation, policy and outbound limits. A down session has its own alert. The comparison needs an Adj-RIB-Out series and cannot detect a missing peer or a rule absent from both tables. |
+
+The rollback and lease counters first appear at the first event. Both alerts
+look for increases over ten minutes and also catch a positive first sample
+on a process started in that window or a target scraped successfully ten
+minutes ago with the same target labels but without that series. After adding
+or relabeling an older target, you can miss a first event until you have that
+baseline. Scrape gaps and restarts can hide
+increments. A counter alert clearing means the event aged out, not that
+the controller recovered.
+
+During planned restarts expect `RustbgpdRestarted` and, if the outage lasts
+two minutes, `RustbgpdDown` or `BgpSessionNotEstablished` on other daemons.
+A refused SIGHUP can raise `BgpSighupReloadRejected`. Check the deployment
+receipt even if no alert fires: an isolated refused RPC, a renderer that
+never ran and a pending confirmation before its deadline need separate
+checks in the deployment job.
+
 ### gRPC calls by method
 
 | Metric | What it measures |
@@ -3704,7 +3735,7 @@ name it.
 | `bgp_rib_attr_intern_global_size` | Unique attribute sets shared across peers. The last 4,096 EVPN events can keep both the previous and new best paths' attributes alive after a withdrawal. Unused sets can also wait for a sweep. Under steady churn, check for continued growth after the history turns over and sweeps finish, not just a rise while the history fills. Replaces the per-peer `bgp_rib_attr_intern_size{peer}` gauge |
 | `bgp_rib_export_attr_sets` | Diagnostic gauge of live export-modified attribute sets across the process. Routes sharing a set count once. Separate copies count separately even if their contents match. This includes temporary policy results, so compare settled samples after updates and reloads drain. The intern table can also hold export results; don't sum the two gauges. |
 | `bgp_injection_leases` | Owners in the ADR-0141 injection lease table, live or awaiting expiry |
-| `bgp_injection_lease_expiries_total{owner}` | Lease generations that expired and had all of the owner's injected routes and FlowSpec rules withdrawn. A rise means a controller stopped renewing. The `owner` label takes at most 64 values per process, then `_other` |
+| `bgp_injection_lease_expiries_total{owner}` | Lease generations that expired. The daemon withdraws any remaining routes and FlowSpec rules, but an empty lease also counts. The `owner` label takes at most 64 values per process, then `_other` |
 | `bgp_messages_received_total` | Inbound BGP messages by type |
 | `bgp_messages_sent_total` | Outbound messages by type. Counts frames accepted by the writer, not completed TCP writes. The writer counts its own periodic KEEPALIVEs when it starts sending them. |
 | `bgp_notifications_received_total{peer,code,subcode}` | Increments once per decoded inbound BGP NOTIFICATION, even if its shutdown text is malformed. `code` and `subcode` are decimal wire values. A label combination is absent until first seen and disappears when the daemon removes the peer's series. |
@@ -4769,7 +4800,7 @@ series at Down; a session flap retains its counters.
 |--------|-------------------|
 | `bgp_config_transaction_lifecycle_total{operation, outcome}` | Confirmed config transaction lifecycle transitions. `operation` is `confirm`, `abort`, `auto_revert`, or `boot_revert` (an unconfirmed transaction reverted at daemon startup, counted only as `success`); `outcome` is `success` or `failure`. |
 
-Alert on `outcome="failure"`: it means an operator abort or timer-driven
+`BgpConfigRollback` includes `outcome="failure"`: an operator abort or timer-driven
 auto-revert attempted rollback but could not complete, and
 `GetConfigTransactionStatus` / `rbgp config status` will hold the redacted last
 failed lifecycle record for triage. The counter intentionally omits

@@ -1190,6 +1190,17 @@ fn checked_arith(op: ArithOp, lhs: u32, rhs: u32) -> Result<u32, EvalErrorKind> 
         with self.assertRaisesRegex(ValueError, "a.rs: quote character literal"):
             CHECK.call_argument_literals(sources, "set_rib_prefixes", 1)
 
+    def test_authz_result_requires_the_emitted_argument_not_a_nearby_string(self):
+        rust = dict(self.rust)
+        rust[CHECK.AUTHZ_LAYER] = rust[CHECK.AUTHZ_LAYER].replace(
+            '"authn_failed",', '"renamed_denial",', 1
+        ) + '\nfn unrelated() { log("authn_failed"); }\n'
+        vocab = CHECK.closed_label_vocabularies(rust, self.inventory)
+        with self.assertRaisesRegex(ValueError, 'names value "authn_failed"'):
+            CHECK.check_label_values(
+                self.label_consumers, vocab, self.inventory, self.lenient
+            )
+
     def test_family_vocabulary_is_the_canonical_configuration_table(self):
         values = CHECK.closed_label_vocabularies(self.rust, self.inventory)
         family = values[("bgp_rib_prefixes", "family")]

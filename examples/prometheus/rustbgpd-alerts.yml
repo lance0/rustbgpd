@@ -52,6 +52,106 @@ groups:
             generic restart signal; inspect logs and the service manager for
             the reason.
 
+      - alert: BgpLogLinesDropped
+        expr: increase(bgp_log_lines_dropped_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Log lines lost on {{ $labels.instance }}"
+          description: >-
+            Check the log reader and free space on {{ $labels.instance }}.
+            The output queue filled or a write failed. Audit records may be missing;
+            compare the controller's change log.
+
+      - alert: BgpGrpcServerCertificateExpiring
+        expr: bgp_grpc_tls_certificate_not_after_seconds{kind="server_leaf"} - time() <= 604800
+        labels:
+          severity: warning
+        annotations:
+          summary: "Renew the gRPC server certificate on {{ $labels.instance }}"
+          description: >-
+            The active server leaf expires within seven days or has expired.
+            Replace the certificate and key, reload and verify a new TLS connection.
+
+      - alert: BgpGrpcRepeatedFailures
+        # A single rejection leaves the range before the hold can complete.
+        # Keep each result or handshake reason separate, including target labels.
+        expr: >-
+          increase(bgp_grpc_tls_handshake_failures_total[5m]) > 0
+          or increase(bgp_grpc_authz_decisions_total{
+            result=~"authn_failed|principal_unmapped|listener_tier_denied|role_tier_denied"
+          }[5m]) > 0
+          or increase(bgp_grpc_authz_decisions_total{
+            tier=~"mutating|operator_only",
+            result=~"handler_invalid_argument|handler_permission_denied|handler_failed_precondition|handler_resource_exhausted"
+          }[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated gRPC failures on {{ $labels.instance }}: {{ or $labels.reason $labels.result }}"
+          description: >-
+            {{ if $labels.reason }}Check client and server certificates, trust bundles and connectivity.
+            TLS failed before authorization.{{ else }}Check grpc_authz logs for the principal and method.
+            Compare the client's credentials, role and request with the server response.{{ end }}
+
+      - alert: BgpInjectionLeaseExpired
+        # Opt in only where every owner must renew. The first expiry creates
+        # the counter at 1. Count a new series on a previously scraped target
+        # or a fresh process, not an old total on first monitoring.
+        expr: >-
+          increase(bgp_injection_lease_expiries_total{continuous_leases="true"}[10m]) > 0
+          or (
+            bgp_injection_lease_expiries_total{continuous_leases="true"} > 0
+            unless bgp_injection_lease_expiries_total offset 10m
+          ) and ignoring (owner) up offset 10m == 1
+          or bgp_injection_lease_expiries_total{continuous_leases="true"} > 0
+            and ignoring (owner) process_start_time_seconds > time() - 600
+        labels:
+          severity: warning
+        annotations:
+          summary: "Injection lease expired for {{ $labels.owner }} on {{ $labels.instance }}"
+          description: >-
+            Check renewal and the expiry log for withdrawal counts.
+            Reconcile desired routes and rules with the controller before replay.
+
+      - alert: BgpConfigRollback
+        # Lifecycle counters also appear on first use. An explicit, successful
+        # abort is a planned rollback; a timer or boot revert needs review.
+        expr: >-
+          (
+            increase(bgp_config_transaction_lifecycle_total{operation!="confirm"}[10m]) > 0
+            or (
+              bgp_config_transaction_lifecycle_total{operation!="confirm"} > 0
+              unless bgp_config_transaction_lifecycle_total offset 10m
+            ) and ignoring (operation, outcome) up offset 10m == 1
+            or bgp_config_transaction_lifecycle_total{operation!="confirm"} > 0
+              and ignoring (operation, outcome) process_start_time_seconds > time() - 600
+          ) unless bgp_config_transaction_lifecycle_total{operation="abort",outcome="success"}
+        labels:
+          severity: warning
+        annotations:
+          summary: "Config rollback on {{ $labels.instance }}: {{ $labels.operation }} ({{ $labels.outcome }})"
+          description: >-
+            Run rbgp config status and check the deployment log.
+            Verify the active configuration before retrying or confirming a change.
+
+      - alert: BgpFlowSpecExportShortfall
+        # Only for dedicated targets where every Established edge should
+        # receive the whole selected global FlowSpec table in each family.
+        expr: >-
+          bgp_rib_adj_out_prefixes{flowspec_full_export="true",family=~"ipv4_flowspec|ipv6_flowspec"}
+          < ignoring (peer) group_left bgp_rib_loc_prefixes
+          and ignoring (family, interface) bgp_peer_session_established == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Incomplete {{ $labels.family }} export to {{ $labels.peer }} on {{ $labels.instance }}"
+          description: >-
+            Compare rbgp flowspec with rbgp flowspec advertised {{ $labels.peer }}.
+            Check family negotiation, export policy and limits, then verify the rules on the router.
+
       - alert: BgpRuntimeConfigSettlementSlow
         # Early advisory: ten minutes of owned settlement is far past any
         # measured normal apply but leaves twenty minutes of the fixed
@@ -227,12 +327,12 @@ groups:
         # families still fires. Summing without family keeps the other
         # native labels of the RIB series; aggregating the session gauge
         # by peer handles link-local siblings. Expected for send-only
-        # peers and peers of the uncounted families — silence or drop
-        # this rule for those.
+        # peers and peers of the uncounted families. Set send_only="true"
+        # on a dedicated send-only target or silence individual peers.
         expr: >-
-          sum without (family) (bgp_rib_prefixes) == 0
-          and on (instance, peer)
-          max by (instance, peer) (bgp_peer_session_established) == 1
+          sum without (family) (bgp_rib_prefixes{send_only!="true"}) == 0
+          and on (job, instance, peer)
+          max by (job, instance, peer) (bgp_peer_session_established) == 1
         for: 10m
         labels:
           severity: warning
