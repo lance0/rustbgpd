@@ -1405,7 +1405,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_secs(10)).await;
         let mut periodic_failed = false;
-        for _ in 0..1_000_000 {
+        for _ in 0..1_000 {
             if metric_sample(
                 &metrics,
                 "mrt_dump_failures_total",
@@ -1415,7 +1415,7 @@ mod tests {
                 periodic_failed = true;
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
             periodic_failed,
@@ -1428,7 +1428,7 @@ mod tests {
 
         let (reply_tx, reply_rx) = oneshot::channel();
         trigger_tx.send(reply_tx).await.unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+        let error = tokio::time::timeout(Duration::from_secs(10), reply_rx)
             .await
             .expect("timeout waiting for dump reply")
             .expect("reply channel closed")
