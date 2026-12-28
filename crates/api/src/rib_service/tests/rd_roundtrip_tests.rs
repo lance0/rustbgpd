@@ -232,6 +232,7 @@ async fn rd_output_round_trips_vpn_explain_and_filter() {
                             orr_vantage: None,
                             orr_candidates: vec![],
                             deny_validation: vec![],
+                            statements: vec![],
                             gates: vec![],
                             update_group_id: None,
                             already_advertised: false,

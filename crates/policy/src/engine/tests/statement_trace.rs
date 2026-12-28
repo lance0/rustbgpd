@@ -10,6 +10,7 @@
 //!    same discipline that pins the RIB-side tiebreaker-explain ladder
 //!    to the live comparator.
 
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::super::explain::explain_chain_statements;
@@ -601,6 +602,474 @@ fn explain_agrees_with_live_at_every_scalar_bound() {
     }
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table row per TOML condition kind keeps the rendering table readable"
+)]
+fn unmatched_statements_report_each_toml_condition_type() {
+    use rustbgpd_wire::AspaValidation as Aspa;
+
+    const ROUTE_COMMUNITIES: &[u32] = &[(65001 << 16) | 0x00c8];
+    type Configure = fn(&mut PolicyStatement);
+    type Route = fn(&mut RouteContext<'static>);
+    let cases: [(Configure, Route, &str); 16] = [
+        (
+            |s| s.prefix = Some(v4_entry([192, 0, 2, 0], 24)),
+            |_| {},
+            "statement 0: prefix 192.0.2.0/24 does not match route prefix 10.1.0.0/24",
+        ),
+        (
+            |s| {
+                s.prefix = Some(v4_entry([10, 0, 0, 0], 8));
+                s.ge = Some(16);
+                s.le = Some(24);
+            },
+            |r| r.prefix = Some(v4_prefix([10, 0, 0, 0], 12)),
+            "statement 0: prefix 10.0.0.0/8 ge 16 le 24 does not match route prefix 10.0.0.0/12",
+        ),
+        (
+            |s| s.match_evpn_route_type = Some(2),
+            |r| r.evpn_route_type = Some(3),
+            "statement 0: evpn_route_type 2 does not match route evpn_route_type 3",
+        ),
+        (
+            |s| s.match_route_type = Some(RouteType::External),
+            |r| r.route_type = Some(RouteType::Internal),
+            "statement 0: route_type external does not match route route_type internal",
+        ),
+        (
+            |s| s.match_rpki_validation = Some(RpkiValidation::Invalid),
+            |_| {},
+            "statement 0: rpki invalid does not match route rpki not_found",
+        ),
+        (
+            |s| s.match_aspa_validation = Some(Aspa::Valid),
+            |_| {},
+            "statement 0: aspa valid does not match route aspa unknown",
+        ),
+        (
+            |s| s.match_as_path_length_ge = Some(3),
+            |r| r.as_path_len = 1,
+            "statement 0: as_path_len >= 3 does not match route as_path_len 1",
+        ),
+        (
+            |s| s.match_as_path_length_le = Some(1),
+            |r| r.as_path_len = 2,
+            "statement 0: as_path_len <= 1 does not match route as_path_len 2",
+        ),
+        (
+            |s| s.match_local_pref_ge = Some(200),
+            |r| r.local_pref = Some(100),
+            "statement 0: local_pref >= 200 does not match route local_pref 100",
+        ),
+        (
+            |s| s.match_local_pref_le = Some(50),
+            |_| {},
+            "statement 0: local_pref <= 50 does not match route local_pref absent (implicit 100)",
+        ),
+        (
+            |s| s.match_med_ge = Some(10),
+            |r| r.med = Some(5),
+            "statement 0: med >= 10 does not match route med 5",
+        ),
+        (
+            |s| s.match_med_le = Some(5),
+            |r| r.med = Some(10),
+            "statement 0: med <= 5 does not match route med 10",
+        ),
+        (
+            |s| s.match_next_hop = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            |r| r.next_hop = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+            "statement 0: next_hop 192.0.2.1 does not match route next_hop 192.0.2.2",
+        ),
+        (
+            |s| {
+                s.match_neighbor_set = Some(
+                    NeighborSetMatch {
+                        addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
+                        remote_asns: vec![65002],
+                        peer_groups: vec!["spines".to_string()],
+                    }
+                    .into(),
+                );
+            },
+            |r| {
+                r.peer_address = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+                r.peer_asn = Some(65001);
+                r.peer_group = Some("leaf");
+            },
+            "statement 0: neighbor_set addresses [192.0.2.1], remote_asns [65002], \
+             peer_groups [\"spines\"] does not match route peer address 10.0.0.2, asn 65001, \
+             group leaf",
+        ),
+        (
+            |s| {
+                s.match_community = vec![CommunityMatch::Standard {
+                    value: (65001 << 16) | 0x0064,
+                }];
+            },
+            |r| r.communities = ROUTE_COMMUNITIES,
+            "statement 0: community 65001:100 does not match route communities [65001:200]",
+        ),
+        (
+            |s| s.match_as_path = Some(AsPathRegex::new("_64500_").unwrap()),
+            |r| {
+                r.as_path_str = "65101 65102";
+                r.as_path_len = 2;
+            },
+            "statement 0: as_path ~ \"_64500_\" does not match route as_path \"65101 65102\"",
+        ),
+    ];
+    for (configure, route, expected) in cases {
+        let mut statement = stmt(None, PolicyAction::Permit, vec![]);
+        configure(&mut statement);
+        let mut ctx = plain_ctx(v4_prefix([10, 1, 0, 0], 24));
+        route(&mut ctx);
+        let chain = PolicyChain::from_named(vec![named(
+            "conditions",
+            policy(vec![statement], PolicyAction::Permit),
+        )]);
+        let trace = explain_chain_statements(Some(&chain), &ctx);
+        let step = &trace.steps[0];
+        assert!(step.statement_index.is_none());
+        assert_eq!(step.unmatched_statements, vec![expected.to_string()]);
+        assert_eq!(step.unmatched_statements_omitted, 0);
+    }
+}
+
+#[test]
+fn unmatched_statements_report_only_the_first_failing_condition() {
+    let mut statement = stmt(
+        Some(v4_entry([10, 0, 0, 0], 24)),
+        PolicyAction::Permit,
+        vec![],
+    );
+    statement.match_route_type = Some(RouteType::External);
+    statement.match_med_ge = Some(100);
+    let chain = PolicyChain::from_named(vec![named(
+        "multi",
+        policy(vec![statement], PolicyAction::Permit),
+    )]);
+    // Prefix and route_type match; med alone fails.
+    let mut ctx = plain_ctx(v4_prefix([10, 0, 0, 0], 24));
+    ctx.route_type = Some(RouteType::External);
+    ctx.med = Some(50);
+    let trace = explain_chain_statements(Some(&chain), &ctx);
+    assert_eq!(
+        trace.steps[0].unmatched_statements,
+        vec!["statement 0: med >= 100 does not match route med 50"]
+    );
+}
+
+#[test]
+fn matched_statement_keeps_earlier_failed_statements_and_caps() {
+    let miss = stmt(
+        Some(v4_entry([192, 0, 2, 0], 24)),
+        PolicyAction::Deny,
+        vec![],
+    );
+    let hit = stmt(None, PolicyAction::Permit, vec![]);
+    let chain = PolicyChain::from_named(vec![named(
+        "prior",
+        policy(vec![miss, hit], PolicyAction::Deny),
+    )]);
+    let trace = explain_chain_statements(Some(&chain), &plain_ctx(v4_prefix([10, 0, 0, 0], 24)));
+    let step = &trace.steps[0];
+    assert_eq!(step.statement_index, Some(1));
+    assert_eq!(step.matched_conditions, vec!["any"]);
+    assert_eq!(
+        step.unmatched_statements,
+        vec!["statement 0: prefix 192.0.2.0/24 does not match route prefix 10.0.0.0/24"]
+    );
+
+    let entries: Vec<PolicyStatement> = (0..40u8)
+        .map(|index| {
+            stmt(
+                Some(v4_entry([10, 0, index, 0], 24)),
+                PolicyAction::Permit,
+                vec![],
+            )
+        })
+        .collect();
+    let chain = PolicyChain::from_named(vec![named("capped", policy(entries, PolicyAction::Deny))]);
+    let trace = explain_chain_statements(Some(&chain), &plain_ctx(v4_prefix([192, 0, 2, 0], 24)));
+    let step = &trace.steps[0];
+    assert_eq!(step.unmatched_statements.len(), 32);
+    assert_eq!(step.unmatched_statements_omitted, 8);
+    assert!(step.unmatched_statements[31].starts_with("statement 31: prefix 10.0.31.0/24"));
+}
+
+#[test]
+fn unmatched_statement_long_values_are_cut_with_marker() {
+    let mut statement = stmt(None, PolicyAction::Permit, vec![]);
+    statement.match_as_path = Some(AsPathRegex::new("_64500_").unwrap());
+    let chain = PolicyChain::from_named(vec![named(
+        "long",
+        policy(vec![statement], PolicyAction::Permit),
+    )]);
+    let mut as_path = String::new();
+    for index in 0..80 {
+        write!(&mut as_path, "{} ", 65001 + index).unwrap();
+    }
+    let ctx = RouteContext {
+        as_path_str: &as_path,
+        as_path_len: 80,
+        ..plain_ctx(v4_prefix([10, 0, 0, 0], 24))
+    };
+    let trace = explain_chain_statements(Some(&chain), &ctx);
+    let line = &trace.steps[0].unmatched_statements[0];
+    assert!(line.starts_with("statement 0: as_path ~ \"_64500_\" does not match route as_path \""));
+    assert!(line.contains('…'), "{line}");
+    assert!(!line.contains(&as_path), "{line}");
+}
+
+/// The agreement matrix over 1,000 deterministic random routes and mixed
+/// TOML chains: explain reaches the real evaluator's action, attributes the
+/// same terminal member, and every tried non-matching statement is reported
+/// for the right index.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one deterministic random-loop fixture checks action, attribution and every tried statement together"
+)]
+fn statement_trace_agrees_with_live_evaluation_for_random_cases() {
+    use rustbgpd_wire::{AspaValidation as Aspa, LargeCommunity};
+
+    fn next(state: &mut u64, bound: usize) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        usize::try_from(*state % bound as u64).unwrap()
+    }
+
+    let prefixes = [
+        v4_prefix([10, 0, 0, 0], 8),
+        v4_prefix([10, 1, 0, 0], 16),
+        v4_prefix([10, 1, 2, 0], 24),
+        v4_prefix([192, 0, 2, 0], 24),
+        v4_prefix([198, 51, 100, 0], 24),
+    ];
+    let standard = [
+        (65001 << 16) | 0x0064,
+        (65001 << 16) | 0x00c8,
+        (65002 << 16) | 0x0064,
+    ];
+    let large = [
+        LargeCommunity::new(65001, 1, 2),
+        LargeCommunity::new(65001, 3, 4),
+    ];
+    let extended = [make_rt(65001, 100), make_ro(65001, 200)];
+    let as_paths = ["", "65101", "65101 65010", "65101 64500 65002"];
+    let neighbor_sets: [NeighborSetMatch; 2] = [
+        NeighborSetMatch {
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            remote_asns: vec![65101],
+            peer_groups: vec!["customers".to_string()],
+        },
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65010],
+            peer_groups: vec!["transit".to_string()],
+        },
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut seen_match = 0usize;
+    let mut seen_fallthrough = 0usize;
+    for case in 0..1_000 {
+        let mut policies = Vec::new();
+        for policy_index in 0..=next(&mut state, 3) {
+            let mut entries = Vec::new();
+            for _ in 0..=next(&mut state, 5) {
+                let mut statement = stmt(
+                    (next(&mut state, 3) != 0).then(|| prefixes[next(&mut state, prefixes.len())]),
+                    if next(&mut state, 2) == 0 {
+                        PolicyAction::Permit
+                    } else {
+                        PolicyAction::Deny
+                    },
+                    if next(&mut state, 3) == 0 {
+                        vec![CommunityMatch::Standard {
+                            value: standard[next(&mut state, standard.len())],
+                        }]
+                    } else {
+                        vec![]
+                    },
+                );
+                if next(&mut state, 3) == 0 {
+                    statement.ge = (statement.prefix.is_some()).then_some(16);
+                    statement.le = (statement.prefix.is_some()).then_some(28);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_as_path = Some(AsPathRegex::new("_64500_|^65001").unwrap());
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_neighbor_set = Some(
+                        neighbor_sets[next(&mut state, neighbor_sets.len())]
+                            .clone()
+                            .into(),
+                    );
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_route_type = Some(RouteType::External);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_evpn_route_type = Some(2);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_rpki_validation = Some(RpkiValidation::Invalid);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_aspa_validation = Some(Aspa::Valid);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_as_path_length_ge = Some(2);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_as_path_length_le = Some(3);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_local_pref_ge = Some(150);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_local_pref_le = Some(150);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_med_ge = Some(50);
+                }
+                if next(&mut state, 2) == 0 {
+                    statement.match_med_le = Some(50);
+                }
+                if next(&mut state, 3) == 0 {
+                    statement.match_next_hop = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+                }
+                entries.push(statement);
+            }
+            let action = if next(&mut state, 2) == 0 {
+                PolicyAction::Permit
+            } else {
+                PolicyAction::Deny
+            };
+            policies.push(named(&format!("p{policy_index}"), policy(entries, action)));
+        }
+        let chain = PolicyChain::from_named(policies);
+        let route_communities = [
+            standard[next(&mut state, standard.len())],
+            standard[next(&mut state, standard.len())],
+        ];
+        let route_large = [large[next(&mut state, large.len())]];
+        let route_extended = [extended[next(&mut state, extended.len())]];
+        let as_path = as_paths[next(&mut state, as_paths.len())];
+        let prefix = prefixes[next(&mut state, prefixes.len())];
+        let ctx = RouteContext {
+            prefix: Some(prefix),
+            next_hop: Some(IpAddr::V4(Ipv4Addr::new(
+                192,
+                0,
+                2,
+                u8::try_from(next(&mut state, 2) + 1).unwrap(),
+            ))),
+            extended_communities: &route_extended,
+            communities: &route_communities,
+            large_communities: &route_large,
+            as_path_str: as_path,
+            as_path: None,
+            as_path_len: as_path.split_whitespace().count(),
+            origin_asn: None,
+            validation_state: if next(&mut state, 2) == 0 {
+                RpkiValidation::Valid
+            } else {
+                RpkiValidation::NotFound
+            },
+            aspa_state: if next(&mut state, 2) == 0 {
+                Aspa::Valid
+            } else {
+                Aspa::Unknown
+            },
+            peer_address: Some(IpAddr::V4(Ipv4Addr::new(
+                10,
+                0,
+                0,
+                u8::try_from(next(&mut state, 3) + 1).unwrap(),
+            ))),
+            peer_asn: Some(if next(&mut state, 2) == 0 {
+                65010
+            } else {
+                65101
+            }),
+            peer_group: Some(if next(&mut state, 2) == 0 {
+                "customers"
+            } else {
+                "transit"
+            }),
+            route_type: Some(if next(&mut state, 2) == 0 {
+                RouteType::External
+            } else {
+                RouteType::Internal
+            }),
+            family: None,
+            evpn_route_type: (next(&mut state, 2) == 0).then_some(2),
+            local_pref: (next(&mut state, 2) == 0).then_some(150),
+            med: (next(&mut state, 2) == 0).then_some(50),
+        };
+        let live = chain.evaluate(&ctx);
+        let (attributed, evaluation) =
+            super::super::evaluate_chain_with_attribution(Some(&chain), &ctx);
+        let trace = explain_chain_statements(Some(&chain), &ctx);
+        assert_eq!(trace.action, live.action, "case {case}");
+        assert_eq!(trace.action, attributed.action, "case {case}");
+        match (live.action, trace.steps.last()) {
+            (PolicyAction::Deny, Some(last)) => assert_eq!(
+                last.policy_name.as_deref(),
+                evaluation.matched_policy.as_deref(),
+                "case {case}"
+            ),
+            (PolicyAction::Permit, Some(_)) => assert_eq!(
+                evaluation.matched_policy.as_deref(),
+                Some(CHAIN_DEFAULT_PERMIT_ATTRIBUTION),
+                "case {case}"
+            ),
+            _ => assert_eq!(evaluation.matched_policy, None, "case {case}"),
+        }
+        for step in &trace.steps {
+            let entries = &chain.policies[step.policy_index].policy.entries;
+            let tried = step.statement_index.unwrap_or(entries.len());
+            assert_eq!(
+                step.unmatched_statements.len(),
+                tried.min(32),
+                "case {case} step {}",
+                step.policy_index
+            );
+            assert_eq!(
+                step.unmatched_statements_omitted,
+                tried.saturating_sub(32),
+                "case {case} step {}",
+                step.policy_index
+            );
+            for (index, line) in step.unmatched_statements.iter().enumerate() {
+                assert!(
+                    line.starts_with(&format!("statement {index}: ")),
+                    "case {case}: {line}"
+                );
+                assert!(
+                    !entries[index].matches(&ctx),
+                    "case {case}: statement {index} matched"
+                );
+            }
+            if let Some(index) = step.statement_index {
+                assert!(entries[index].matches(&ctx), "case {case}");
+                seen_match += 1;
+            } else {
+                seen_fallthrough += 1;
+            }
+        }
+    }
+    assert!(
+        seen_match > 0 && seen_fallthrough > 0,
+        "random cases must exercise both matched and default-action rows: {seen_match} / {seen_fallthrough}"
+    );
+}
+
 // ---------------------------------------------------------------------
 // `.rpol` members (ADR-0096): per-term traces + agreement.
 // ---------------------------------------------------------------------
@@ -663,6 +1132,67 @@ fn rpol_member_traces_terms_with_matched_status_and_merged_mods() {
             "term customer-routes: route.prefix in customers => set local-pref 200; accept [matched]"
                 .to_string(),
         ]
+    );
+}
+
+#[test]
+fn export_rpol_trace_caps_non_deciding_terms_and_keeps_deciding_term() {
+    let rpol_chain = |tail: &str| {
+        let mut source = String::from("policy big { default-action reject\n");
+        for index in 0..40 {
+            let _ = writeln!(
+                source,
+                "term miss-{index} {{ if route.med == 999 {{ reject }} }}"
+            );
+        }
+        source.push_str(tail);
+        source.push_str("}\n");
+        let compiled = crate::rpol::RpolFile::parse(&source)
+            .expect("clean rpol")
+            .compile_policy("big", &[], &mut crate::sets::SetStore::new())
+            .expect("policy exists");
+        PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+            "big".to_string(),
+            std::sync::Arc::new(compiled),
+        )])
+    };
+    let ctx = plain_ctx(v4_prefix([10, 0, 0, 0], 24));
+
+    let fallthrough = rpol_chain("");
+    let import = explain_chain_statements(Some(&fallthrough), &ctx);
+    let import_step = &import.steps[0];
+    assert_eq!(import_step.action, PolicyAction::Deny);
+    assert_eq!(import_step.term_traces.len(), 40);
+    assert_eq!(import_step.term_traces_omitted, 0);
+
+    let export = crate::explain_export_chain_statements_pinned(Some(&fallthrough), &ctx, None);
+    let export_step = &export.steps[0];
+    assert_eq!(export_step.action, PolicyAction::Deny);
+    assert_eq!(export_step.term_traces.len(), 32);
+    assert_eq!(export_step.term_traces_omitted, 8);
+    assert!(export_step.term_traces[0].starts_with("term miss-0:"));
+    assert!(export_step.term_traces[31].starts_with("term miss-31:"));
+
+    let deciding = rpol_chain("term decide { if route.med == 0 { reject } }\n");
+    let import = explain_chain_statements(Some(&deciding), &ctx);
+    assert_eq!(import.steps[0].term_traces.len(), 41);
+    assert_eq!(import.steps[0].term_traces_omitted, 0);
+
+    let export = crate::explain_export_chain_statements_pinned(Some(&deciding), &ctx, None);
+    let step = &export.steps[0];
+    assert_eq!(step.action, PolicyAction::Deny);
+    assert_eq!(step.term_name.as_deref(), Some("decide"));
+    assert_eq!(
+        step.term_traces.len(),
+        33,
+        "32 tried terms plus the decider"
+    );
+    assert_eq!(step.term_traces_omitted, 8);
+    assert!(step.term_traces[0].starts_with("term miss-0:"));
+    assert!(step.term_traces[31].starts_with("term miss-31:"));
+    assert_eq!(
+        step.term_traces[32],
+        "term decide: route.med >= 0 && route.med <= 0 => reject [matched]"
     );
 }
 

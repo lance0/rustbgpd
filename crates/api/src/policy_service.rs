@@ -221,7 +221,7 @@ fn explain_modifications_to_proto(
 /// the action label are machine-stable; the rendered condition /
 /// modification strings carry stable leading labels with human detail
 /// (the policy crate owns that contract).
-fn statement_step_to_proto(
+pub(crate) fn statement_step_to_proto(
     step: &rustbgpd_policy::StatementAttribution,
 ) -> proto::ImportExplainStatementStep {
     proto::ImportExplainStatementStep {
@@ -237,9 +237,13 @@ fn statement_step_to_proto(
             rustbgpd_policy::PolicyAction::Deny => "deny".to_string(),
         },
         matched_conditions: step.matched_conditions.clone(),
+        unmatched_statements: step.unmatched_statements.clone(),
+        unmatched_statements_omitted: u32::try_from(step.unmatched_statements_omitted)
+            .unwrap_or(u32::MAX),
         modifications: step.modifications.clone(),
         term: step.term_name.clone().unwrap_or_default(),
         term_traces: step.term_traces.clone(),
+        term_traces_omitted: u32::try_from(step.term_traces_omitted).unwrap_or(u32::MAX),
     }
 }
 
@@ -4029,6 +4033,83 @@ mod tests {
         }
     }
 
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyImportExplainStatementStep {
+        #[prost(uint32, tag = "1")]
+        policy_index: u32,
+        #[prost(string, tag = "2")]
+        policy_name: String,
+        #[prost(bool, tag = "3")]
+        default_action: bool,
+        #[prost(uint32, tag = "4")]
+        statement_index: u32,
+        #[prost(string, tag = "5")]
+        action: String,
+        #[prost(string, repeated, tag = "6")]
+        matched_conditions: Vec<String>,
+        #[prost(string, repeated, tag = "7")]
+        modifications: Vec<String>,
+        #[prost(string, tag = "8")]
+        term: String,
+        #[prost(string, repeated, tag = "9")]
+        term_traces: Vec<String>,
+    }
+
+    #[test]
+    fn import_explain_statement_fields_are_additive_on_the_wire() {
+        use prost::Message as _;
+
+        let legacy = LegacyImportExplainStatementStep {
+            policy_index: 1,
+            policy_name: "edge-import".to_string(),
+            default_action: false,
+            statement_index: 2,
+            action: "permit".to_string(),
+            matched_conditions: vec!["community 65001:100".to_string()],
+            modifications: vec!["local_pref 100 -> 200".to_string()],
+            term: String::new(),
+            term_traces: Vec::new(),
+        };
+        let new = proto::ImportExplainStatementStep::decode(legacy.encode_to_vec().as_slice())
+            .expect("old client message decodes on the new server");
+        assert_eq!(new.policy_index, 1);
+        assert_eq!(new.policy_name, "edge-import");
+        assert_eq!(new.statement_index, 2);
+        assert_eq!(new.matched_conditions, ["community 65001:100"]);
+        assert_eq!(new.unmatched_statements, Vec::<String>::new());
+        assert_eq!(new.unmatched_statements_omitted, 0);
+        assert_eq!(new.term_traces_omitted, 0);
+
+        let current = proto::ImportExplainStatementStep {
+            unmatched_statements: vec![
+                "statement 0: rpki invalid does not match route rpki not_found".to_string(),
+            ],
+            unmatched_statements_omitted: 3,
+            term_traces_omitted: 4,
+            ..proto::ImportExplainStatementStep {
+                policy_index: 1,
+                policy_name: "edge-import".to_string(),
+                default_action: false,
+                statement_index: 2,
+                action: "permit".to_string(),
+                matched_conditions: vec!["community 65001:100".to_string()],
+                modifications: vec!["local_pref 100 -> 200".to_string()],
+                term: String::new(),
+                term_traces: Vec::new(),
+                unmatched_statements: Vec::new(),
+                unmatched_statements_omitted: 0,
+                term_traces_omitted: 0,
+            }
+        };
+        let decoded_legacy =
+            LegacyImportExplainStatementStep::decode(current.encode_to_vec().as_slice())
+                .expect("new server message decodes on an old client");
+        assert_eq!(decoded_legacy.policy_index, 1);
+        assert_eq!(decoded_legacy.statement_index, 2);
+        assert_eq!(decoded_legacy.matched_conditions, ["community 65001:100"]);
+        assert_eq!(decoded_legacy.modifications, ["local_pref 100 -> 200"]);
+    }
+
     #[test]
     fn resolved_match_maps_statement_trace_to_proto_steps() {
         use rustbgpd_policy::{PolicyAction, StatementAttribution};
@@ -4057,12 +4138,15 @@ mod tests {
                     statement_index: Some(2),
                     action: PolicyAction::Permit,
                     matched_conditions: vec!["community 65001:100".into()],
+                    unmatched_statements: Vec::new(),
+                    unmatched_statements_omitted: 0,
                     modifications: vec!["local_pref 100 -> 200".into()],
                     term_name: Some("customer-routes".into()),
                     term_traces: vec![
                         "term customer-routes: route.communities has 65001:100 => accept [matched]"
                             .into(),
                     ],
+                    term_traces_omitted: 0,
                 },
                 StatementAttribution {
                     policy_index: 1,
@@ -4070,9 +4154,14 @@ mod tests {
                     statement_index: None,
                     action: PolicyAction::Permit,
                     matched_conditions: vec![],
+                    unmatched_statements: vec![
+                        "statement 0: rpki invalid does not match route rpki not_found".into(),
+                    ],
+                    unmatched_statements_omitted: 2,
                     modifications: vec![],
                     term_name: None,
                     term_traces: vec![],
+                    term_traces_omitted: 0,
                 },
             ],
         };
@@ -4115,6 +4204,11 @@ mod tests {
         assert!(fallthrough.default_action);
         assert_eq!(fallthrough.statement_index, 0);
         assert_eq!(fallthrough.action, "permit");
+        assert_eq!(
+            fallthrough.unmatched_statements,
+            ["statement 0: rpki invalid does not match route rpki not_found"]
+        );
+        assert_eq!(fallthrough.unmatched_statements_omitted, 2);
     }
 
     #[test]

@@ -1991,6 +1991,11 @@ pub struct ExplainAdvertisedRoute {
     /// `aspa_<state>` code, with the route's state, for each validation
     /// state the deciding statement's match tests. Empty otherwise.
     pub deny_validation: Vec<String>,
+    /// Statement-level trace of the export policy chain the dry run
+    /// evaluated: one step per policy consulted, with the same fields as
+    /// the import explain trace. Empty when no export policy was
+    /// evaluated.
+    pub statements: Vec<rustbgpd_policy::StatementAttribution>,
     /// The full export gate ladder in the exact order the live export
     /// path evaluates it, one step per gate with a pass/stop verdict.
     /// The single-best unicast and VPN ladders come from a dry-run of

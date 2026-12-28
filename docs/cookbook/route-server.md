@@ -631,7 +631,24 @@ The rejected-route view above needs no such switch.
 
 The explain names the deciding term — typically `reject-rpki-invalid`
 (fix the member's ROA or your RTR feed) or `ixp-hygiene`'s
-`reject-aspa-invalid`. An announcement carrying an AS_SET never reaches
+`reject-aspa-invalid`. For a TOML policy that falls through to its default
+action, the default-action row also lists the tried statements and the first
+condition that did not match with both configured and route values, for
+example:
+
+```console
+  permit
+    decision: no policy rejected; chain default permit
+    statements:
+      [0] policy reject-rpki-invalid default-action permit
+        statement 0: rpki invalid does not match route rpki not_found
+```
+
+At most 32 tried statements are listed per policy; the rest are counted on a
+`... N more statement(s) not shown` line. Values longer than 96 bytes end in
+`…`. `rbgp rib --prefix P advertised PEER --explain` prints the same tried
+statements under `Policy statements:` when an export policy chain was
+evaluated. An announcement carrying an AS_SET never reaches
 import policy, so explain names no deciding term: the daemon treats the
 UPDATE as withdrawn when it decodes it (RFC 9774, RFC 7606). The
 rejected-route view lists such a prefix with reason `treat_as_withdraw`;
