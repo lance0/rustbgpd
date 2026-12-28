@@ -1283,7 +1283,8 @@ fn inert_gr_timers_with_graceful_restart_off_are_advisories() {
 
     // 2. Peer group with graceful_restart = false + timer, plus a neighbor
     // inheriting graceful_restart = false while setting its own timer, plus
-    // a neighbor overriding graceful_restart = true (no advisory for it).
+    // a neighbor overriding graceful_restart = true. That one uses the group's
+    // timer, so only the first neighbor's own timer is reported.
     let grouped = parse(
         r#"
 [global]
@@ -1319,13 +1320,7 @@ llgr_stale_time = 300
         .filter(|a| a.headline.contains("graceful_restart is false"))
         .map(|a| a.one_line())
         .collect();
-    assert_eq!(grouped_advisories.len(), 2, "{grouped_advisories:?}");
-    assert!(
-        grouped_advisories
-            .iter()
-            .any(|t| t.contains("no_gr") && t.contains("gr_stale_routes_time")),
-        "{grouped_advisories:?}"
-    );
+    assert_eq!(grouped_advisories.len(), 1, "{grouped_advisories:?}");
     assert!(
         grouped_advisories
             .iter()

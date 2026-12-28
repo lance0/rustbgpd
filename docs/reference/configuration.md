@@ -8284,6 +8284,33 @@ quoting it:
 | `ge` must be <= `le` when both are set | `ge value ... exceeds le value` |
 | Config file must be valid TOML | `failed to parse config`; without a source position, `error: <config path>: failed to parse TOML` |
 
+### Settings that cannot take effect
+
+`rustbgpd --check` also warns about a setting that is valid but does nothing
+because another setting is missing or off:
+
+| Setting | Has no effect |
+|---------|---------------|
+| `gr_restart_time`, `gr_peer_restart_time_max`, `gr_stale_routes_time`, `llgr_stale_time` | while `graceful_restart = false` |
+| `max_prefix_action`, `max_prefix_restart_seconds` | without an inbound limit: `max_prefixes`, a `max_prefixes_<family>` key, or an enabled `add_path.receive_max` |
+| `max_prefix_warning_percent` | without `max_prefixes` or a `max_prefixes_<family>` key |
+| `add_path.send_max`, `add_path.receive_max` | without `send = true` or `receive = true` in the same table |
+| `send_non_transitive_extended_communities`, `accept_origin_validation_state` | on iBGP sessions and route-server clients |
+| `interpret_rfc1997`, `fast_external_failover` | on iBGP sessions |
+| `install_blackhole_discard` | without `honor_blackhole` |
+| `allow_blackhole_broad_prefixes`, `blackhole_discard_*` | without `install_blackhole_discard` |
+| `multipath_relax`, `link_bandwidth_weighted` | unless a `[[fib_tables]]` entry allows more than one path |
+| `[inbound_admission]` limits | while `enabled = false` |
+| `[rpki]` `local_revalidation`, `max_records_*` | without `cache_servers` |
+| `[global.telemetry.grpc_tcp]` `tls_expiry_warning_seconds` | without `tls_cert_file` |
+
+Values inherited from a peer group count. A key in a peer group is reported
+only when every neighbor and dynamic range that inherits it ignores it, so a
+group shared by different kinds of peers is not reported. A value equal to the
+default and an unused peer group are not reported either.
+
+`--check` still exits 0 with these warnings; `--check --strict` exits 1.
+
 ### Defaults applied at runtime
 
 | Field | Default value |

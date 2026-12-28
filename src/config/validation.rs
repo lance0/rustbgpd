@@ -514,6 +514,165 @@ fn validate_effective_peer_modes(
     Ok(())
 }
 
+/// The settings one static neighbor, or one session of a dynamic range, uses.
+struct PeerSession<'a> {
+    neighbor: Option<&'a Neighbor>,
+    group: Option<&'a PeerGroupConfig>,
+    ibgp: bool,
+}
+
+/// A key of a neighbor or peer group that another setting can make useless.
+/// The readers return `None` when the record leaves the key out, and
+/// otherwise whether its value differs from the default.
+struct InertPeerKey {
+    name: &'static str,
+    neighbor: fn(&Neighbor) -> Option<bool>,
+    group: fn(&PeerGroupConfig) -> Option<bool>,
+    works: fn(&PeerSession<'_>) -> bool,
+}
+
+macro_rules! inert_peer_key {
+    ($field:ident, $works:ident $(, default $default:expr)?) => {
+        InertPeerKey {
+            name: stringify!($field),
+            neighbor: |record| record.$field.as_ref().map(|_value| true $(&& *_value != $default)?),
+            group: |record| record.$field.as_ref().map(|_value| true $(&& *_value != $default)?),
+            works: |session| session.$works(),
+        }
+    };
+}
+
+/// Whether any listed key resolves to a value for the session.
+macro_rules! any_set {
+    ($session:expr, $($field:ident),+) => {
+        $session.neighbor.is_some_and(|record| $(record.$field.is_some())||+)
+            || $session.group.is_some_and(|record| $(record.$field.is_some())||+)
+    };
+}
+
+impl PeerSession<'_> {
+    fn graceful_restart(&self) -> bool {
+        (self.neighbor.and_then(|n| n.graceful_restart))
+            .or_else(|| self.group.and_then(|g| g.graceful_restart))
+            .unwrap_or(true)
+    }
+
+    fn ebgp(&self) -> bool {
+        !self.ibgp
+    }
+
+    fn plain_ebgp(&self) -> bool {
+        let route_server_client = (self.neighbor.and_then(|n| n.route_server_client))
+            .or_else(|| self.group.and_then(|g| g.route_server_client));
+        !self.ibgp && route_server_client != Some(true)
+    }
+
+    fn add_path(&self) -> Option<&super::AddPathConfig> {
+        (self.neighbor.and_then(|n| n.add_path.as_ref()))
+            .or_else(|| self.group.and_then(|g| g.add_path.as_ref()))
+    }
+
+    fn prefix_limit(&self) -> bool {
+        any_set!(
+            self,
+            max_prefixes,
+            max_prefixes_ipv4_unicast,
+            max_prefixes_ipv6_unicast,
+            max_prefixes_received_ipv4_unicast,
+            max_prefixes_received_ipv6_unicast,
+            max_prefixes_l3vpn_ipv4_unicast,
+            max_prefixes_l3vpn_ipv6_unicast,
+            max_prefixes_ipv4_labeled_unicast,
+            max_prefixes_ipv6_labeled_unicast,
+            max_prefixes_l2vpn_evpn,
+            max_prefixes_ipv4_flowspec,
+            max_prefixes_ipv6_flowspec,
+            max_prefixes_rtc,
+            max_prefixes_linkstate,
+            max_prefixes_linkstate_vpn
+        )
+    }
+
+    /// A configured Add-Path `receive_max` also follows `max_prefix_action`,
+    /// and its shutdown is the one `max_prefix_restart_seconds` ends.
+    fn prefix_or_path_limit(&self) -> bool {
+        self.prefix_limit()
+            || self
+                .add_path()
+                .is_some_and(|path| path.receive && path.receive_max.is_some_and(|max| max > 0))
+    }
+}
+
+/// Headline, reason, and keys of each per-peer inert-setting advisory.
+const INERT_PEER_KEYS: [(&str, &str, &[InertPeerKey]); 4] = [
+    (
+        "Graceful Restart timer keys have no effect while graceful_restart is false.",
+        "graceful_restart is false on every session that uses them, so no restart time is\n\
+         advertised and no stale routes are kept. Set graceful_restart = true, or remove\n\
+         these keys.",
+        &[
+            inert_peer_key!(gr_restart_time, graceful_restart, default DEFAULT_GR_RESTART_TIME),
+            inert_peer_key!(gr_peer_restart_time_max, graceful_restart, default 4095),
+            inert_peer_key!(gr_stale_routes_time, graceful_restart, default 360),
+            inert_peer_key!(llgr_stale_time, graceful_restart, default 0),
+        ],
+    ),
+    (
+        "Max-prefix settings have no effect without a max-prefix limit.",
+        "No session that uses them has an inbound prefix limit to apply them to. Set\n\
+         max_prefixes or a max_prefixes_<family> limit (max_prefixes_out_* does not\n\
+         count), or remove these keys.",
+        &[
+            inert_peer_key!(max_prefix_action, prefix_or_path_limit, default "shutdown"),
+            inert_peer_key!(max_prefix_warning_percent, prefix_limit),
+            inert_peer_key!(max_prefix_restart_seconds, prefix_or_path_limit),
+        ],
+    ),
+    (
+        "Add-Path path limits have no effect without the matching Add-Path mode.",
+        "Its add_path table leaves that direction off. Set send = true for send_max and\n\
+         receive = true for receive_max in the same table, or remove the limit.",
+        &[
+            // A neighbor's add_path table replaces its group's as a whole.
+            InertPeerKey {
+                name: "send_max",
+                neighbor: |n| {
+                    (n.add_path.as_ref()).map(|path| path.send_max.is_some_and(|max| max > 0))
+                },
+                group: |g| {
+                    (g.add_path.as_ref()).map(|path| path.send_max.is_some_and(|max| max > 0))
+                },
+                works: |session| session.add_path().is_some_and(|path| path.send),
+            },
+            InertPeerKey {
+                name: "receive_max",
+                neighbor: |n| {
+                    (n.add_path.as_ref()).map(|path| path.receive_max.is_some_and(|max| max > 0))
+                },
+                group: |g| {
+                    (g.add_path.as_ref()).map(|path| path.receive_max.is_some_and(|max| max > 0))
+                },
+                works: |session| session.add_path().is_some_and(|path| path.receive),
+            },
+        ],
+    ),
+    (
+        "Settings for eBGP sessions have no effect on this session type.",
+        "The sessions they apply to ignore them. An iBGP session always exchanges\n\
+         non-transitive extended communities and the origin validation state, passes\n\
+         NO_EXPORT routes, and is not closed when its link goes down. A route-server\n\
+         client always exchanges the two kinds of communities. Remove these keys.",
+        &[
+            inert_peer_key!(
+                send_non_transitive_extended_communities, plain_ebgp, default false
+            ),
+            inert_peer_key!(accept_origin_validation_state, plain_ebgp, default false),
+            inert_peer_key!(interpret_rfc1997, ebgp, default true),
+            inert_peer_key!(fast_external_failover, ebgp, default true),
+        ],
+    ),
+];
+
 impl Config {
     pub(crate) fn validate_dynamic_peer_modes(
         &self,
@@ -2319,6 +2478,10 @@ impl Config {
     /// countable (the `--check --strict` exit code is that count),
     /// printable wherever the caller does have an output channel, and
     /// testable without standing up a subscriber.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "advisory assembly keeps every startup warning in one ordered pass"
+    )]
     pub(crate) fn advisories(&self) -> Vec<ConfigAdvisory> {
         let mut advisories = Vec::new();
 
@@ -2431,7 +2594,8 @@ impl Config {
             });
         }
 
-        self.push_inert_gr_timer_advisories(&mut advisories);
+        self.push_inert_peer_key_advisories(&mut advisories);
+        self.push_inert_global_key_advisories(&mut advisories);
         self.push_esi_overlay_index_advisory(&mut advisories);
 
         advisories
@@ -2464,80 +2628,201 @@ impl Config {
         }
     }
 
-    /// Append one advisory per peer group or static neighbor whose effective
-    /// `graceful_restart` is `false` while it sets `gr_peer_restart_time_max`,
-    /// `gr_stale_routes_time`, or a non-zero `llgr_stale_time`.
-    fn push_inert_gr_timer_advisories(&self, advisories: &mut Vec<ConfigAdvisory>) {
-        fn set_keys(
-            peer_restart_time_max: Option<u16>,
-            stale_routes_time: Option<u64>,
-            llgr_stale_time: Option<u32>,
-        ) -> Vec<&'static str> {
-            let mut keys = Vec::new();
-            if peer_restart_time_max.is_some() {
-                keys.push("gr_peer_restart_time_max");
-            }
-            if stale_routes_time.is_some() {
-                keys.push("gr_stale_routes_time");
-            }
-            if llgr_stale_time.is_some_and(|t| t > 0) {
-                keys.push("llgr_stale_time");
-            }
-            keys
-        }
-
-        let mut push_one = |target: String, keys: Vec<&'static str>| {
-            if keys.is_empty() {
-                return;
-            }
-            let keys = keys.join(", ");
-            advisories.push(ConfigAdvisory {
-                headline: "Graceful Restart timer keys have no effect while graceful_restart is false.",
-                detail: format!(
-                    "{target} sets {keys}, but its effective graceful_restart is false.\n\
-                     Long-Lived Graceful Restart is advertised only when Graceful Restart is\n\
-                     enabled, and the helper stale-route timers apply only when local Graceful\n\
-                     Restart is enabled. Enable graceful_restart (or override it on inheriting\n\
-                     neighbors) or remove these keys."
-                )
-                .into(),
-            });
-        };
-
-        let mut group_names: Vec<&str> = self.peer_groups.keys().map(String::as_str).collect();
-        group_names.sort_unstable();
-        for name in group_names {
-            let group = &self.peer_groups[name];
-            if group.graceful_restart == Some(false) {
-                push_one(
+    fn push_inert_peer_key_advisories(&self, advisories: &mut Vec<ConfigAdvisory>) {
+        for (headline, reason, keys) in INERT_PEER_KEYS {
+            let mut report = |target: String, inert: Vec<&str>| {
+                if !inert.is_empty() {
+                    advisories.push(ConfigAdvisory {
+                        headline,
+                        detail: format!("{target} sets {}.\n{reason}", inert.join(", ")).into(),
+                    });
+                }
+            };
+            let mut groups: Vec<_> = self.peer_groups.iter().collect();
+            groups.sort_unstable_by_key(|(name, _)| *name);
+            for (name, group) in groups {
+                let members = (self.neighbors.all())
+                    .filter(|neighbor| neighbor.peer_group.as_ref() == Some(name))
+                    .map(|neighbor| self.peer_session(neighbor));
+                let ranges = (self.dynamic_neighbors.iter())
+                    .filter(|range| range.peer_group == *name)
+                    .map(|range| PeerSession {
+                        neighbor: None,
+                        group: Some(group),
+                        ibgp: range.remote_asn == self.global.asn,
+                    });
+                let sessions: Vec<_> = members.chain(ranges).collect();
+                let inert = keys.iter().filter(|key| {
+                    let mut inheriting = (sessions.iter())
+                        .filter(|session| {
+                            session.neighbor.is_none_or(|n| (key.neighbor)(n).is_none())
+                        })
+                        .peekable();
+                    (key.group)(group) == Some(true)
+                        && inheriting.peek().is_some()
+                        && inheriting.all(|session| !(key.works)(session))
+                });
+                report(
                     format!("Peer group {name:?}"),
-                    set_keys(
-                        group.gr_peer_restart_time_max,
-                        group.gr_stale_routes_time,
-                        group.llgr_stale_time,
-                    ),
+                    inert.map(|key| key.name).collect(),
+                );
+            }
+            for neighbor in self.neighbors.all() {
+                let session = self.peer_session(neighbor);
+                let inert = keys
+                    .iter()
+                    .filter(|key| (key.neighbor)(neighbor) == Some(true) && !(key.works)(&session));
+                report(
+                    format!("Neighbor {}", neighbor.label()),
+                    inert.map(|key| key.name).collect(),
                 );
             }
         }
-        for neighbor in self.neighbors.all() {
-            let group = neighbor
-                .peer_group
-                .as_deref()
-                .and_then(|name| self.peer_groups.get(name));
-            let effective_gr = neighbor
-                .graceful_restart
-                .or_else(|| group.and_then(|g| g.graceful_restart))
-                .unwrap_or(true);
-            if !effective_gr {
-                push_one(
-                    format!("Neighbor {}", neighbor.label()),
-                    set_keys(
-                        neighbor.gr_peer_restart_time_max,
-                        neighbor.gr_stale_routes_time,
-                        neighbor.llgr_stale_time,
-                    ),
-                );
+    }
+
+    fn peer_session<'a>(&'a self, neighbor: &'a Neighbor) -> PeerSession<'a> {
+        PeerSession {
+            neighbor: Some(neighbor),
+            group: (neighbor.peer_group.as_ref()).and_then(|name| self.peer_groups.get(name)),
+            ibgp: neighbor.remote_asn.resolve(self.global.asn) == self.global.asn,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one flat list of settings and the setting each one needs"
+    )]
+    fn push_inert_global_key_advisories(&self, advisories: &mut Vec<ConfigAdvisory>) {
+        let global = &self.global;
+        let mut report = |headline: &'static str, keys: &[(&str, bool)], reason: &str| {
+            let set: Vec<_> = keys
+                .iter()
+                .filter_map(|(key, set)| set.then_some(*key))
+                .collect();
+            if !set.is_empty() {
+                let detail = format!("The file sets {}.\n{reason}", set.join(", ")).into();
+                advisories.push(ConfigAdvisory { headline, detail });
             }
+        };
+        if !global.honor_blackhole {
+            report(
+                "install_blackhole_discard has no effect while honor_blackhole is false.",
+                &[(
+                    "install_blackhole_discard",
+                    global.install_blackhole_discard,
+                )],
+                "Kernel discard routes are installed only for routes honored as blackhole\n\
+                 requests. Set honor_blackhole = true in [global], or remove\n\
+                 install_blackhole_discard.",
+            );
+        }
+        if !global.install_blackhole_discard {
+            report(
+                "Blackhole discard settings have no effect while install_blackhole_discard is false.",
+                &[
+                    (
+                        "allow_blackhole_broad_prefixes",
+                        global.allow_blackhole_broad_prefixes,
+                    ),
+                    (
+                        "blackhole_discard_max_active",
+                        global.blackhole_discard_max_active.is_some(),
+                    ),
+                    (
+                        "blackhole_discard_install_rate_per_minute",
+                        global.blackhole_discard_install_rate_per_minute.is_some(),
+                    ),
+                    (
+                        "blackhole_discard_install_burst",
+                        global.blackhole_discard_install_burst.is_some(),
+                    ),
+                ],
+                "They select and limit the kernel discard routes, and none are installed. Set\n\
+                 honor_blackhole = true and install_blackhole_discard = true in [global], or\n\
+                 remove these keys.",
+            );
+        }
+        let ecmp = (self.fib_tables.iter())
+            .flat_map(|table| {
+                [
+                    table.maximum_paths,
+                    table.maximum_paths_ebgp,
+                    table.maximum_paths_ibgp,
+                ]
+            })
+            .any(|paths| paths.is_some_and(|paths| paths > 1));
+        if !ecmp {
+            report(
+                "Multipath settings have no effect while no FIB table installs more than one path.",
+                &[
+                    ("multipath_relax", global.multipath_relax),
+                    ("link_bandwidth_weighted", global.link_bandwidth_weighted),
+                ],
+                "They choose and weight the next hops that a [[fib_tables]] entry installs in the\n\
+                 kernel, not the paths advertised to peers. Set maximum_paths above 1 on a FIB\n\
+                 table, or remove these keys.",
+            );
+        }
+        let admission = &self.inbound_admission;
+        if !admission.enabled {
+            let default = super::InboundAdmissionConfig::default();
+            report(
+                "[inbound_admission] settings have no effect while enabled is false.",
+                &[
+                    (
+                        "rate_per_minute",
+                        admission.rate_per_minute != default.rate_per_minute,
+                    ),
+                    ("burst", admission.burst != default.burst),
+                    (
+                        "v4_aggregation_len",
+                        admission.v4_aggregation_len != default.v4_aggregation_len,
+                    ),
+                    (
+                        "v6_aggregation_len",
+                        admission.v6_aggregation_len != default.v6_aggregation_len,
+                    ),
+                    (
+                        "table_capacity",
+                        admission.table_capacity != default.table_capacity,
+                    ),
+                ],
+                "Inbound connections are not rate-limited. Set enabled = true in\n\
+                 [inbound_admission], or remove these keys.",
+            );
+        }
+        if let Some(rpki) = self
+            .rpki
+            .as_ref()
+            .filter(|rpki| rpki.cache_servers.is_empty())
+        {
+            report(
+                "[rpki] settings have no effect without a cache server.",
+                &[
+                    ("local_revalidation", rpki.local_revalidation),
+                    (
+                        "max_records_per_cache",
+                        rpki.max_records_per_cache.is_some(),
+                    ),
+                    ("max_records_total", rpki.max_records_total.is_some()),
+                ],
+                "No RPKI data is loaded, so no route is validated. Add an\n\
+                 [[rpki.cache_servers]] entry, or remove these keys.",
+            );
+        }
+        if let Some(tcp) =
+            (global.telemetry.grpc_tcp.as_ref()).filter(|tcp| tcp.tls_cert_file.is_none())
+        {
+            report(
+                "tls_expiry_warning_seconds has no effect without tls_cert_file.",
+                &[(
+                    "tls_expiry_warning_seconds",
+                    tcp.tls_expiry_warning_seconds > 0,
+                )],
+                "The gRPC TCP listener has no certificate whose expiry could be checked. Set\n\
+                 tls_cert_file, tls_key_file, and tls_client_ca_file in\n\
+                 [global.telemetry.grpc_tcp], or remove tls_expiry_warning_seconds.",
+            );
         }
     }
 
