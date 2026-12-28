@@ -410,6 +410,12 @@ rbgp fib-table list
 rbgp fib-table set edge --table-id 1000 --metric 200 --families ipv4_unicast,ipv6_unicast
 ```
 
+`drop` means `rate=0`. To rate-limit a rule instead, repeat the add with
+the same family and match components and replace `--action drop` with
+`--action rate=1000` (bytes per second). To undo that change, repeat the
+original add. Only `redirect` may repeat within a rule. For both sampling
+and terminal behavior, use `--action sample,terminal`.
+
 For `tcp-flags` and `fragment`, `/any` tests whether at least one masked bit
 is set. `tcp-flags=0x0012/any` matches SYN or ACK, including both. `/match`
 or no suffix requires both. `!` negates the test: `tcp-flags=!0x0012/any`

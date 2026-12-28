@@ -1867,6 +1867,10 @@ peers pass `interface` as for the sibling RPCs.
 
 ### Delete a neighbor
 
+For a static neighbor using `md5_password`, `ttl_security`, or `tcp_mss`,
+follow [Remove a peer](operations.md#remove-a-peer) instead. `DeleteNeighbor`
+cannot change those listener settings.
+
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{"address": "10.0.0.2"}' \

@@ -89,9 +89,13 @@ impl RibManager {
     ) -> Result<(), RibCommandError> {
         match self.injected_owners.get(key).and_then(|tag| tag.revision) {
             Some(held) if held == revision => Ok(()),
-            held => Err(RibCommandError::FailedPrecondition(
+            Some(held) => Err(RibCommandError::FailedPrecondition(
                 LeaseConflict::RevisionMismatch,
-                format!("key is held at revision {held:?}, not {revision}"),
+                format!("key is held at revision {held}, not {revision}"),
+            )),
+            None => Err(RibCommandError::FailedPrecondition(
+                LeaseConflict::RevisionMismatch,
+                format!("key has no admission revision, expected {revision}"),
             )),
         }
     }

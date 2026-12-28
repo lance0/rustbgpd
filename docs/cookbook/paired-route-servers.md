@@ -231,7 +231,10 @@ negotiated long-lived graceful restart. Two ways out:
 1. **Member-initiated (preferred):** enable `honor_graceful_shutdown = true` on
    both route servers, have the member tag `GRACEFUL_SHUTDOWN` (`65535:0`), and
    wait for traffic to move to its backup path before stopping the member.
-2. **Route-server-initiated:** drain and disable the member on both route
-   servers before taking it offline; `disable` sends Cease / Hard Reset so
-   stale routes are purged instead of held. See
+2. **Route-server-initiated:** `rbgp gshut --neighbor <member>` tags routes
+   **to** that member. Coordinate the [reverse direction](../reference/operations.md#rfc-8326-graceful-shutdown-community-planned-maintenance)
+   with the member and verify the traffic shift before disabling the
+   session on both servers. When the member returns, clear the drain on
+   each server with `rbgp gshut --neighbor <member> --clear` and enable
+   the session. The drain survives a disable and re-enable. See
    [Enable / disable a peer](../reference/operations.md#enable--disable-a-peer).

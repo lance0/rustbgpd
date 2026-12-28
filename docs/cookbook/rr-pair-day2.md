@@ -12,10 +12,11 @@ below: change one RR, verify, then the other.
 
 ## GR settings sanity
 
-The RR is a receiving-speaker GR/LLGR helper: on a client restart it
-retains routes for the advertised restart window (RFC 4724), then
-demotes to LLGR_STALE (RFC 9494) if `llgr_stale_time > 0`. Check the
-peer-group template carries what you think it does:
+The RR can retain routes while a client restarts. To keep eligible routes
+after the GR timer expires, both sides must negotiate a positive LLGR
+stale time for that family. On reconnect, check the
+[client's new OPEN](route-reflector.md#failure-modes) before assuming
+other clients saw no withdrawals. Check the peer-group settings:
 
 <!-- rustbgpd-config-conformance -->
 ```toml
