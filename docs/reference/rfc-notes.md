@@ -1136,6 +1136,18 @@ Interpretation decisions:
   RIB removes the peer's routes.
 - Single `RibManager` tokio task owns all Adj-RIB-In state (ADR-0013).
 
+### §9.1.2.1 — Route Resolvability Condition
+
+- Not implemented. The RFC excludes a route from selection when its next
+  hop cannot be resolved. rustbgpd does not look up next hops in the
+  host's routing table, so such a route can stay best and be reflected
+  until it is withdrawn or its session ends. FRR, BIRD and OpenBGPD
+  exclude it. SRv6 service routes have a check of their own.
+  [Optimal route reflection](#rfc-9552-and-rfc-9107--orr-topology-scope) uses the
+  BGP-LS topology only to compare interior cost, after `LOCAL_PREF`. See the
+  [reflector guide](../cookbook/route-reflector.md#failure-modes) for
+  the effect on clients.
+
 ### §9.1.2.2 — Decision Process tie-breaking
 
 - Step (f), "prefer the route received from the speaker with the lowest
