@@ -637,3 +637,102 @@ fn a_client_that_encodes_in_another_way_is_checked_apart() {
         assert_reload_fallbacks(&exchange, &[]);
     }
 }
+
+/// A page of refused rows that later agree again is compared to the end.
+/// The refusal limit is crossed only past a full page of them.
+#[test]
+fn a_page_of_refused_rows_that_are_repaired_still_moves() {
+    const REFUSED: usize = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+    let rows = u16::try_from(REFUSED).unwrap();
+    // One page serves every key, so the refusals reach the limit together.
+    TEST_PAGE_ROWS.set(4096);
+    let ids = [1, 2, 3, 4];
+    let mut exchange = Exchange::with_clients(&community_chain(OLD), &ids, PER_CLIENT_BEST);
+    let tagged: Vec<_> = (0..rows)
+        .map(|i| {
+            let mut route = path(i, 1, 0);
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(vec![64601]));
+            });
+            route
+        })
+        .collect();
+    let update = test_routes_received(peer_v4(source_address(1)), tagged);
+    exchange.manager.handle_update(update);
+    drain_route_chunks(&mut exchange.manager);
+    send(&mut exchange, 2, 0..rows, 0);
+    exchange.read();
+    exchange.manager.first_group_build_min_routes = 1;
+    let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(350));
+    let (command, mut response) = pages::reload_command(&exchange.members, &policy);
+    exchange.manager.handle_update(command);
+    assert!(exchange.manager.first_group_build.is_some());
+    // Hold the commit while the page of refusals is compared.
+    let held = test_routes_received(peer_v4(source_address(3)), vec![]);
+    exchange.manager.handle_update(held);
+    exchange.manager.advance_first_group_build();
+    assert!(exchange.manager.first_group_build.is_some());
+    drain_route_chunks(&mut exchange.manager);
+    // Withdrawing the denied paths makes both tables agree on the row.
+    let mut gone = test_routes_received(peer_v4(source_address(1)), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+        unreachable!()
+    };
+    withdrawn.extend((0..rows).map(|i| (Prefix::V4(prefix(i)), 0)));
+    exchange.manager.handle_update(gone);
+    drain_route_chunks(&mut exchange.manager);
+    finish(&mut exchange);
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    assert_paced_fallbacks_where(&exchange.manager.metrics, |job| job == "reload_build", &[]);
+}
+
+/// Two pages of distinct control rules on rows that stay in the new table
+/// reach its size plus one page of unused rules and still commit.
+#[test]
+fn a_page_of_unused_control_rules_still_commits() {
+    const ROWS: u16 = 32;
+    const PAGE: usize = 32;
+    TEST_PAGE_ROWS.set(PAGE);
+    let mut exchange = Exchange::with_clients(&community_chain(OLD), &[1, 2, 3], PER_CLIENT_BEST);
+    for source in 1..=3 {
+        send(&mut exchange, source, 0..ROWS, 0);
+        exchange.read();
+    }
+    exchange.manager.first_group_build_min_routes = 1;
+    let (command, mut response) = pages::reload_command(&exchange.members, &community_chain(NEW));
+    exchange.manager.handle_update(command);
+    assert!(exchange.manager.first_group_build.is_some());
+    // Hold the commit while discovery and every retag page run.
+    let held = test_routes_received(peer_v4(source_address(3)), vec![]);
+    exchange.manager.handle_update(held);
+    let mut turns = 0;
+    while exchange.manager.loc_rib.registration_scan_status()
+        != crate::loc_rib::RegistrationScanStatus::Ready
+    {
+        turns += 1;
+        assert!(turns < 256, "discovery never finished");
+        exchange.manager.advance_first_group_build();
+    }
+    for batch in 0..2u32 {
+        let routes: Vec<_> = (0..ROWS)
+            .map(|i| {
+                let control = 64601 + batch * u32::from(ROWS) + u32::from(i);
+                let mut route = path(i, 1, 0);
+                AttrSet::edit(&mut route.attributes, |attrs| {
+                    attrs.push(PathAttribute::Communities(vec![control]));
+                });
+                route
+            })
+            .collect();
+        let update = test_routes_received(peer_v4(source_address(1)), routes);
+        exchange.manager.handle_update(update);
+        drain_route_chunks(&mut exchange.manager);
+        let held = test_routes_received(peer_v4(source_address(3)), vec![]);
+        exchange.manager.handle_update(held);
+        exchange.manager.advance_first_group_build();
+    }
+    drain_route_chunks(&mut exchange.manager);
+    finish(&mut exchange);
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    assert_paced_fallbacks_where(&exchange.manager.metrics, |job| job == "reload_build", &[]);
+}

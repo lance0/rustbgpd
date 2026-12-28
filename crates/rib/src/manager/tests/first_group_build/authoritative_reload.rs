@@ -1193,6 +1193,52 @@ async fn shutdown_during_an_accepted_reload_build() {
     }
 }
 
+/// A reload that restarts after a repair overflow keeps its comparison, so its
+/// commit publishes from the pages instead of walking the whole table again.
+#[test]
+fn reload_after_an_overflow_restart_commits_from_the_pages() {
+    use crate::manager::slice_timing::checkpoints;
+    fn shared_inventory_rows() -> usize {
+        checkpoints().get("shared_inventory").copied().unwrap_or(0)
+    }
+    let mut fleet = Fleet::new(2_048, false, OLD);
+    fleet.manager.first_group_build_min_routes = 1;
+    let mut pending = start(&mut fleet, &policy(NEW), false);
+    fleet.manager.advance_first_group_build();
+    // One batch past the 4,096-prefix repair limit restarts the scan.
+    let routes: Vec<_> = (10_000u16..14_097)
+        .map(|i| route(prefixes(i)[0], OTHER, 140))
+        .collect();
+    assert_eq!(routes.len(), 4_097);
+    fleet
+        .manager
+        .handle_update(test_routes_received(peer_v4(OTHER), routes));
+    drain_route_chunks(&mut fleet.manager);
+    fleet.read();
+    let mut max_inventory_rows = 0;
+    let mut replied = false;
+    for _ in 0..256 {
+        let before = shared_inventory_rows();
+        fleet.manager.advance_first_group_build();
+        max_inventory_rows = max_inventory_rows.max(shared_inventory_rows() - before);
+        if pending.received() {
+            replied = true;
+            break;
+        }
+    }
+    assert!(replied, "the restarted reload did not reply");
+    fleet.read();
+    assert!(
+        max_inventory_rows <= 4_096,
+        "a turn rewalked the table after the overflow restart: {max_inventory_rows} rows"
+    );
+    crate::manager::tests::assert_paced_fallbacks_where(
+        &fleet.manager.metrics,
+        |job| job == "reload_build",
+        &[("reload_build", "scan_repair_limit", 1.0)],
+    );
+}
+
 /// The caller is gone before the step-by-step reload finishes. The accepted
 /// reload still commits for every member; only the reply is discarded.
 #[tokio::test(start_paused = true)]

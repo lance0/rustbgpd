@@ -500,3 +500,232 @@ impl ReplayChanges {
         !self.pending.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adj_rib_out::{AdjRibOut, LocalExportSource};
+    use crate::route::Route;
+    use crate::test_support::{make_route, peer_v4, set_peer};
+    use crate::update::{
+        ExactExportCandidate, ExactExportError, ExactExportResult, ExactExportSnapshot,
+    };
+    use rustbgpd_policy::NextHopAction;
+    use rustbgpd_wire::Ipv4Prefix;
+    use std::net::Ipv4Addr;
+
+    fn v4_prefix(index: u32) -> Ipv4Prefix {
+        Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + index), 32)
+    }
+
+    fn delta(prefix: Ipv4Prefix, source: Ipv4Addr, withdraw: bool) -> GroupDelta {
+        let source_peer = peer_v4(source);
+        let prefix = Prefix::V4(prefix);
+        let new = (!withdraw).then(|| {
+            let mut route = make_route(prefix_v4(prefix), source);
+            route.prefix = prefix;
+            set_peer(&mut route, source_peer);
+            (route, None)
+        });
+        GroupDelta {
+            prefix,
+            path_id: 0,
+            new,
+            local_source: None,
+            old_source: Some(source_peer),
+            prior_source_attrs: None,
+            prior: None,
+            policy_label: None,
+            source_attrs: None,
+            lane: None,
+        }
+    }
+
+    fn prefix_v4(prefix: Prefix) -> Ipv4Prefix {
+        let Prefix::V4(prefix) = prefix else {
+            unreachable!("test deltas are IPv4")
+        };
+        prefix
+    }
+
+    #[test]
+    fn ordered_log_rejects_changes_at_its_turn_and_page_bounds() {
+        let receiver = peer_v4(Ipv4Addr::new(198, 51, 100, 1));
+        let source = Ipv4Addr::new(192, 0, 2, 2);
+        let stage = GroupStageOutput::default();
+
+        let mut changes = ReplayChanges {
+            ordered_turns: MAX_ORDERED_TURNS - 1,
+            ..ReplayChanges::default()
+        };
+        assert!(changes.push(receiver, &delta(v4_prefix(0), source, false), &stage));
+        let body = changes.body_bytes;
+        changes.ordered_turns = MAX_ORDERED_TURNS;
+        assert!(!changes.push(receiver, &delta(v4_prefix(1), source, false), &stage));
+        assert_eq!(changes.pending.len(), 1);
+        assert_eq!(
+            changes.body_bytes, body,
+            "a rejected turn leaves the body budget"
+        );
+
+        // Withdrawals carry no body charge, so this isolates the page bound.
+        let mut changes = ReplayChanges::default();
+        let page = registration_page_rows();
+        for index in 0..page {
+            assert!(changes.push(
+                receiver,
+                &delta(v4_prefix(u32::try_from(index).unwrap()), source, true),
+                &stage
+            ));
+        }
+        assert_eq!(changes.pending.len(), page);
+        assert!(!changes.push(
+            receiver,
+            &delta(v4_prefix(u32::try_from(page).unwrap()), source, true),
+            &stage
+        ));
+        assert_eq!(changes.pending.len(), page);
+    }
+
+    #[test]
+    fn distinct_page_splits_prefixed_versions_and_returns_the_body_budget() {
+        let receiver = peer_v4(Ipv4Addr::new(198, 51, 100, 1));
+        let source = Ipv4Addr::new(192, 0, 2, 2);
+        let stage = GroupStageOutput::default();
+        let prefix = v4_prefix(0);
+        let route = make_route(prefix, source);
+        let charge = ReplayChanges::announcement_body_charge(&route)
+            .expect("a route with a retained body charge");
+        assert!(2 * charge <= MAX_BODY_BYTES);
+
+        let mut changes = ReplayChanges::default();
+        changes.set_body_room(2 * charge);
+        let keys = [v4_prefix(0), v4_prefix(1), v4_prefix(2), v4_prefix(3)];
+        assert!(changes.push(receiver, &delta(keys[0], source, false), &stage));
+        assert!(changes.push(receiver, &delta(keys[1], source, true), &stage));
+        assert!(changes.push(receiver, &delta(keys[0], source, true), &stage));
+        assert!(changes.push(receiver, &delta(keys[2], source, false), &stage));
+
+        let first = changes.take_distinct_page(8);
+        assert!(matches!(&first[0], Change::Announce(_)));
+        assert!(matches!(&first[1], Change::Withdraw(_)));
+        assert_eq!(
+            first.iter().map(Change::prefix).collect::<Vec<_>>(),
+            [Prefix::V4(keys[0]), Prefix::V4(keys[1])],
+            "a repeated prefix starts the next envelope"
+        );
+
+        let second = changes.take_distinct_page(1);
+        assert!(matches!(&second[0], Change::Withdraw(_)));
+        assert_eq!(
+            second.iter().map(Change::prefix).collect::<Vec<_>>(),
+            [Prefix::V4(keys[0])],
+            "the page limit bounds the entries taken"
+        );
+
+        let third = changes.take_distinct_page(8);
+        assert_eq!(
+            third.iter().map(Change::prefix).collect::<Vec<_>>(),
+            [Prefix::V4(keys[2])]
+        );
+        assert!(!changes.has_ordered_change());
+        assert!(
+            changes.push(receiver, &delta(keys[3], source, false), &stage),
+            "draining announcements returns their body budget"
+        );
+    }
+
+    #[test]
+    fn wire_equivalent_replay_suppression_checks_admission_and_local_provenance() {
+        struct EqualActions;
+
+        impl ExactExportSnapshot for EqualActions {
+            fn owner_id(&self) -> u64 {
+                1
+            }
+
+            fn generation(&self) -> u64 {
+                1
+            }
+
+            fn unicast_next_hop_actions_equal(
+                &self,
+                _route: &Route,
+                _old: Option<&NextHopAction>,
+                _new: Option<&NextHopAction>,
+            ) -> bool {
+                true
+            }
+
+            fn probe_announcement(
+                &self,
+                _candidate: ExactExportCandidate<'_>,
+            ) -> Result<ExactExportResult, ExactExportError> {
+                unreachable!("suppression compares actions only")
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        let (_query_tx, query_rx) = tokio::sync::mpsc::channel(4);
+        let mut manager = RibManager::new(
+            rx,
+            query_rx,
+            None,
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let peer = peer_v4(Ipv4Addr::new(198, 51, 100, 1));
+        let prefix = v4_prefix(0);
+        let source = LocalExportSource {
+            path_id: 3,
+            deferral_exempt: false,
+        };
+        let mut rib = AdjRibOut::new(peer);
+        rib.set_local_export_source((Prefix::V4(prefix), 0), Some(source));
+        manager.adj_ribs_out.insert(peer, rib);
+
+        let mut route = make_route(prefix, Ipv4Addr::new(192, 0, 2, 2));
+        set_peer(&mut route, PeerId::LOCAL);
+        let announcement = Announcement {
+            route,
+            action: Some(NextHopAction::Self_),
+            previous: PreviousRoute::Same(None),
+            local_source: Some(source),
+            charge: 0,
+        };
+        let snapshot = EqualActions;
+        assert!(announcement.suppresses_equivalent_wire(&manager, peer, true, Some(&snapshot)));
+        assert!(!announcement.suppresses_equivalent_wire(&manager, peer, false, Some(&snapshot)));
+
+        let stale = LocalExportSource {
+            path_id: 4,
+            deferral_exempt: false,
+        };
+        manager
+            .adj_ribs_out
+            .get_mut(&peer)
+            .expect("receiver Adj-RIB-Out")
+            .set_local_export_source((Prefix::V4(prefix), 0), Some(stale));
+        assert!(
+            !announcement.suppresses_equivalent_wire(&manager, peer, true, Some(&snapshot)),
+            "changed local provenance must be advertised"
+        );
+
+        let non_local_route = make_route(prefix, Ipv4Addr::new(192, 0, 2, 2));
+        let non_local = Announcement {
+            route: non_local_route,
+            action: Some(NextHopAction::Self_),
+            previous: PreviousRoute::Same(None),
+            local_source: None,
+            charge: 0,
+        };
+        assert!(
+            non_local.suppresses_equivalent_wire(&manager, peer, true, Some(&snapshot)),
+            "a non-local route ignores the receiver's local provenance"
+        );
+    }
+}

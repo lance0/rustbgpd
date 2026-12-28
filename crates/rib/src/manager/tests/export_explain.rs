@@ -2819,3 +2819,484 @@ async fn vpn_and_labeled_explains_name_the_source_interface() {
     handle.await.unwrap();
     assert!(sources.into_iter().all(PeerId::release));
 }
+
+fn as_path_accept_chain() -> PolicyChain {
+    let mut accept = statement(
+        Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0),
+        PolicyAction::Permit,
+    );
+    accept.prefix = None;
+    accept.match_as_path = Some(rustbgpd_policy::AsPathRegex::new("_65200_").expect("valid regex"));
+    PolicyChain::new(vec![Policy {
+        entries: vec![accept],
+        default_action: PolicyAction::Deny,
+    }])
+}
+
+fn as_path_conditional_set(peers: &[PeerId]) -> crate::ConditionalAdvertisementSet {
+    use crate::{ConditionalAdvertiseIf, ConditionalAdvertisement, ConditionalAdvertisementSet};
+    use rustbgpd_policy::sets::PrefixSetEntry;
+
+    let condition = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32));
+    let definition = ConditionalAdvertisement {
+        name: Arc::from("aspath_conditional"),
+        advertise_policy: as_path_accept_chain(),
+        advertise_if: ConditionalAdvertiseIf::Present,
+        condition_prefixes: vec![PrefixSetEntry::exact(condition)],
+        condition_policy: None,
+        settle_time: Duration::from_secs(5),
+        retiring: false,
+    };
+    ConditionalAdvertisementSet {
+        definitions: vec![definition],
+        attachments: peers
+            .iter()
+            .map(|peer| (peer.addr().into(), vec![Arc::from("aspath_conditional")]))
+            .collect(),
+    }
+}
+
+struct WireNextHop(IpAddr);
+
+impl crate::update::ExactExportSnapshot for WireNextHop {
+    fn owner_id(&self) -> u64 {
+        7
+    }
+
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    fn unicast_wire_next_hop(
+        &self,
+        _route: &Route,
+        _action: Option<&rustbgpd_policy::NextHopAction>,
+    ) -> Option<IpAddr> {
+        Some(self.0)
+    }
+
+    fn probe_announcement(
+        &self,
+        _candidate: crate::update::ExactExportCandidate<'_>,
+    ) -> Result<crate::update::ExactExportResult, crate::update::ExactExportError> {
+        Ok(crate::update::ExactExportResult {
+            encoded_len: 64,
+            max_len: 4_096,
+            generation: 0,
+        })
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl crate::update::ExactExportEncoder for WireNextHop {
+    fn owner_id(&self) -> u64 {
+        7
+    }
+
+    fn snapshot(&self) -> Arc<dyn crate::update::ExactExportSnapshot> {
+        Arc::new(Self(self.0))
+    }
+}
+
+/// A classic IPv4 route with an IPv6 next hop explains the session's wire
+/// fallback rather than the staged IPv6 value, and only an IPv6 policy
+/// override actually fell back to IPv4 gets the fallback gate.
+#[tokio::test]
+async fn explain_next_hop_reports_ipv6_override_and_fallback_like_wire() {
+    use rustbgpd_policy::NextHopAction;
+
+    let target = PeerId::from_addr("192.0.2.110".parse().unwrap());
+    let source = Ipv4Addr::new(198, 51, 100, 110);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 110), 24);
+    let v6 = IpAddr::V6("2001:db8::42".parse().unwrap());
+    let hop_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+    let hop_v6 = IpAddr::V6("2001:db8::99".parse().unwrap());
+    let policy = {
+        let mut permit = statement(prefix, PolicyAction::Permit);
+        permit.modifications.set_next_hop = Some(NextHopAction::Specific(v6));
+        PolicyChain::new(vec![Policy {
+            entries: vec![permit],
+            default_action: PolicyAction::Deny,
+        }])
+    };
+
+    for (route_v6, export_policy, hop, expect_hop, expect_fallback) in [
+        (false, Some(policy.clone()), hop_v4, hop_v4, true),
+        (false, Some(policy.clone()), hop_v6, hop_v6, false),
+        (true, None, hop_v4, hop_v4, false),
+    ] {
+        let (tx, rx) = mpsc::channel(64);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let handle = tokio::spawn(manager.run());
+        let (out_tx, out_rx) = mpsc::channel(16);
+        let mut up = super::lifecycle::test_peer_up(target, 7, out_tx);
+        if let RibUpdate::PeerUp {
+            export_policy: target_policy,
+            ..
+        } = &mut up
+        {
+            *target_policy = export_policy;
+        }
+        tx.send(RibUpdate::SetPeerExportEncoder {
+            peer: target,
+            session_id: 7,
+            encoder: Arc::new(WireNextHop(hop)),
+        })
+        .await
+        .unwrap();
+        tx.send(up).await.unwrap();
+        let _out_rx = out_rx;
+        tx.send(registering_peer_up(peer_v4(source), 0))
+            .await
+            .unwrap();
+        let mut route = make_route(prefix, source);
+        if route_v6 {
+            route.next_hop = v6;
+        }
+        feed_routes(&tx, peer_v4(source), vec![route]).await;
+
+        let explain = query_explain_advertised_route(&tx, target, Prefix::V4(prefix)).await;
+        assert_eq!(explain.decision, crate::update::ExplainDecision::Advertise);
+        assert_eq!(explain.next_hop, Some(expect_hop));
+        assert_eq!(
+            explain
+                .gates
+                .iter()
+                .any(|step| step.code == "ipv6_next_hop_fallback"),
+            expect_fallback,
+            "route_v6={route_v6} hop={hop:?}"
+        );
+        drop(tx);
+        handle.await.unwrap();
+    }
+}
+
+/// A source-scoped explain of an ORR-bound peer still names its vantage.
+#[tokio::test]
+async fn source_scoped_orr_explain_keeps_its_vantage() {
+    use crate::orr::fixtures::{A, X};
+
+    let feed = Ipv4Addr::new(10, 9, 9, 9);
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let target_addr = Ipv4Addr::new(10, 0, 0, 3);
+    let target = peer_v4(target_addr);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    );
+    let handle = tokio::spawn(manager.run());
+    tx.send(registering_peer_up(peer_v4(feed), 0))
+        .await
+        .unwrap();
+    feed_square_topology(&tx, feed).await;
+    let _ = query_orr_status(&tx).await;
+
+    let vantage = IpAddr::V4(Ipv4Addr::new(10, 0, A, X));
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let mut up = super::lifecycle::test_peer_up(target, 0, out_tx);
+    if let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        orr_vantage,
+        add_path_send_families,
+        ..
+    } = &mut up
+    {
+        *is_ebgp = false;
+        *route_reflector_client = true;
+        *orr_vantage = Some(vantage);
+        *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
+    }
+    tx.send(up).await.unwrap();
+    drain_eor(&mut out_rx).await;
+
+    tx.send(registering_peer_up(peer_v4(source), 0))
+        .await
+        .unwrap();
+    let mut route = make_route(prefix, source);
+    route.next_hop = IpAddr::V4(Ipv4Addr::new(10, 0, X, A));
+    route.path_id = 5;
+    feed_routes(&tx, peer_v4(source), vec![route]).await;
+
+    let explain = query_explain_advertised_source(
+        &tx,
+        target,
+        Prefix::V4(prefix),
+        crate::update::RouteSourceIdentity {
+            peer: peer_v4(source),
+            path_id: 5,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(explain.decision, crate::update::ExplainDecision::Advertise);
+    assert_eq!(explain.orr_vantage, Some(vantage));
+    drop(tx);
+    handle.await.unwrap();
+}
+
+async fn pcb_explain_peer_up(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    policy: Option<PolicyChain>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let mut up = super::lifecycle::test_peer_up(peer, 0, out_tx);
+    if let RibUpdate::PeerUp {
+        per_client_best,
+        export_policy,
+        ..
+    } = &mut up
+    {
+        *per_client_best = true;
+        *export_policy = policy;
+    }
+    tx.send(up).await.unwrap();
+    drain_eor(&mut out_rx).await;
+    out_rx
+}
+
+/// The same AS-path predicate denies the best path while its condition is
+/// absent, but permits only that path when used directly as export policy.
+#[tokio::test]
+async fn explain_matches_as_path_in_both_export_contexts() {
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let best = Ipv4Addr::new(198, 51, 100, 10);
+    let second = Ipv4Addr::new(198, 51, 100, 11);
+    let classic = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+    let pcb = peer_v4(Ipv4Addr::new(192, 0, 2, 11));
+    let ranked = peer_v4(Ipv4Addr::new(192, 0, 2, 12));
+    for conditional in [true, false] {
+        let (tx, rx) = mpsc::channel(64);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        if conditional {
+            manager = manager
+                .with_conditional_advertisements(as_path_conditional_set(&[classic, pcb, ranked]));
+        }
+        let policy = (!conditional).then(as_path_accept_chain);
+        let handle = tokio::spawn(manager.run());
+        let _classic = explain_peer_up(
+            &tx,
+            classic,
+            ipv4_sendable(),
+            true,
+            false,
+            policy.clone(),
+            vec![],
+            vec![],
+        )
+        .await;
+        let _ranked = add_path_explain_peer_up(&tx, ranked, 1, policy.clone()).await;
+        let _pcb = pcb_explain_peer_up(&tx, pcb, policy).await;
+        for (source, asn, pref) in [(best, 65200, 200), (second, 65300, 100)] {
+            tx.send(registering_peer_up(peer_v4(source), 0))
+                .await
+                .unwrap();
+            feed_routes(
+                &tx,
+                peer_v4(source),
+                vec![make_multipath_route(prefix, source, vec![asn], pref)],
+            )
+            .await;
+        }
+        let classic_result = query_explain_advertised_route(&tx, classic, Prefix::V4(prefix)).await;
+        if conditional {
+            assert_eq!(
+                stopped_gate(&classic_result).unwrap().code,
+                "conditional_advertisement_suppressed"
+            );
+        } else {
+            assert_eq!(
+                classic_result.decision,
+                crate::update::ExplainDecision::Advertise
+            );
+        }
+        let expected = peer_v4(if conditional { second } else { best });
+        let selected = query_explain_advertised_route(&tx, pcb, Prefix::V4(prefix)).await;
+        let source = query_explain_advertised_source(
+            &tx,
+            ranked,
+            Prefix::V4(prefix),
+            crate::update::RouteSourceIdentity {
+                peer: expected,
+                path_id: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(source.path_id, 1);
+        assert!(
+            source
+                .reasons
+                .iter()
+                .any(|reason| reason.code == "ebgp_route")
+        );
+        if conditional {
+            let suppressed = query_explain_advertised_source(
+                &tx,
+                ranked,
+                Prefix::V4(prefix),
+                crate::update::RouteSourceIdentity {
+                    peer: peer_v4(best),
+                    path_id: 0,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                stopped_gate(&suppressed).unwrap().code,
+                "conditional_advertisement_suppressed"
+            );
+        }
+        for explain in [selected, source] {
+            assert_eq!(explain.decision, crate::update::ExplainDecision::Advertise);
+            assert_eq!(explain.route_peer, Some(expected));
+        }
+        drop(tx);
+        handle.await.unwrap();
+    }
+}
+
+/// A source-scoped Add-Path explain plans a blackholing candidate's key with
+/// the same class live staging gives it: the departing blackhole key outranks
+/// an ordinary stale key.
+#[test]
+fn add_path_source_explain_plans_blackholing_class_like_live_staging() {
+    let controlled = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 30), 24);
+    let target = PeerId::from_addr("192.0.2.30".parse().unwrap());
+    let source = Ipv4Addr::new(198, 51, 100, 30);
+    let stale_blackhole = Ipv4Addr::new(198, 51, 100, 31);
+    let stale_plain = Ipv4Addr::new(198, 51, 100, 32);
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let (out_tx, _out_rx) = mpsc::channel(32);
+    let mut up = super::lifecycle::test_peer_up(target, 0, out_tx);
+    if let RibUpdate::PeerUp {
+        add_path_send_families,
+        ..
+    } = &mut up
+    {
+        *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
+    }
+    manager.handle_update(up);
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    let mut candidate = make_route_with_lp(controlled, source, 100);
+    AttrSet::edit(&mut candidate.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_BLACKHOLE,
+        ]));
+    });
+    manager.handle_update(super::lifecycle::test_routes_received(
+        peer_v4(source),
+        vec![candidate],
+    ));
+    drain_route_chunks(&mut manager);
+
+    let mut wire = AdjRibOut::new(target);
+    let mut departing_blackhole = make_route_with_lp(controlled, stale_blackhole, 200);
+    departing_blackhole.path_id = 1;
+    AttrSet::edit(&mut departing_blackhole.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_BLACKHOLE,
+        ]));
+    });
+    let mut stale_ordinary = make_route_with_lp(controlled, stale_plain, 200);
+    stale_ordinary.path_id = 2;
+    wire.insert(departing_blackhole);
+    wire.insert(stale_ordinary);
+    manager.adj_ribs_out.insert(target, wire);
+
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer: target,
+        prefix: Prefix::V4(controlled),
+        rd: None,
+        labeled: false,
+        source: Some(crate::update::RouteSourceIdentity {
+            peer: peer_v4(source),
+            path_id: 0,
+        }),
+        reply,
+    });
+    let explain = response.try_recv().unwrap().unwrap();
+    assert_eq!(explain.decision, crate::update::ExplainDecision::Advertise);
+    assert_eq!(
+        explain.path_id, 1,
+        "blackholing candidate takes the departing blackhole key"
+    );
+}
+
+/// The Add-Path source walk stops once the queried source is inside the send
+/// limit, not on an unrelated candidate that shares only its peer or path ID.
+#[test]
+fn add_path_source_explain_stops_walk_only_for_the_queried_source() {
+    let controlled = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 31), 24);
+    let target = PeerId::from_addr("192.0.2.31".parse().unwrap());
+    let first = Ipv4Addr::new(198, 51, 100, 41);
+    let path7_other_peer = Ipv4Addr::new(198, 51, 100, 42);
+    let source = Ipv4Addr::new(198, 51, 100, 43);
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let (out_tx, _out_rx) = mpsc::channel(32);
+    let mut up = super::lifecycle::test_peer_up(target, 0, out_tx);
+    if let RibUpdate::PeerUp {
+        add_path_send_families,
+        ..
+    } = &mut up
+    {
+        *add_path_send_families = add_path_limits(ipv4_sendable(), 1);
+    }
+    manager.handle_update(up);
+    for peer in [first, path7_other_peer, source] {
+        register_test_peer(&mut manager, peer_v4(peer), 0);
+    }
+    let mut first_route = make_route_with_lp(controlled, first, 400);
+    first_route.path_id = 0;
+    let mut other_path7 = make_route_with_lp(controlled, path7_other_peer, 300);
+    other_path7.path_id = 7;
+    let mut source_path8 = make_route_with_lp(controlled, source, 200);
+    source_path8.path_id = 8;
+    let mut source_path7 = make_route_with_lp(controlled, source, 100);
+    source_path7.path_id = 7;
+    manager.handle_update(super::lifecycle::test_routes_received(
+        peer_v4(first),
+        vec![first_route],
+    ));
+    manager.handle_update(super::lifecycle::test_routes_received(
+        peer_v4(path7_other_peer),
+        vec![other_path7],
+    ));
+    manager.handle_update(super::lifecycle::test_routes_received(
+        peer_v4(source),
+        vec![source_path8, source_path7],
+    ));
+    drain_route_chunks(&mut manager);
+
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer: target,
+        prefix: Prefix::V4(controlled),
+        rd: None,
+        labeled: false,
+        source: Some(crate::update::RouteSourceIdentity {
+            peer: peer_v4(source),
+            path_id: 7,
+        }),
+        reply,
+    });
+    let explain = response.try_recv().unwrap().unwrap();
+    assert_eq!(explain.decision, crate::update::ExplainDecision::Deny);
+    assert_eq!(explain.path_id, 0);
+    assert_eq!(
+        stopped_gate(&explain).map(|step| (step.gate, step.code)),
+        Some(("add_path_send_max", "beyond_send_max"))
+    );
+}

@@ -524,6 +524,14 @@ fn rtc_sendable() -> Vec<(Afi, Safi)> {
     vec![(Afi::Ipv4, Safi::RtConstrain)]
 }
 
+#[test]
+fn rtc_export_replaces_changed_attributes_on_the_same_path() {
+    let peer = Ipv4Addr::new(192, 0, 2, 1);
+    let old = make_rtc_rib_route(peer, 7, 100);
+    let replacement = make_rtc_rib_route(peer, 7, 200);
+    assert!(!super::helpers::rtc_routes_equal(&old, &replacement, false));
+}
+
 /// An RT-Constrain membership NLRI route from `peer`: interest in
 /// `RT:65001:<local_admin>` at /96, origin AS 65001.
 fn make_rtc_rib_route(

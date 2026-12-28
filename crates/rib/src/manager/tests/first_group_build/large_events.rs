@@ -1237,9 +1237,13 @@ async fn ready_member_replay_does_not_starve_the_first_build_during_departure() 
             break;
         }
         let loc_before = manager.loc_rib.len();
+        let retirement = manager.departure_input_page_due() || manager.departure_private_page_due();
         let work_before = first_group_work();
         attempts.departure_unit(&mut manager, founder);
         let work_after = first_group_work();
+        if !retirement {
+            assert_eq!(work_before, work_after, "delivery cannot also build a page");
+        }
         if manager.loc_rib.len() < loc_before {
             input_pages += 1;
             assert!(

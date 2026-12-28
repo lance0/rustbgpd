@@ -683,3 +683,33 @@ fn a_joiner_after_every_rider_left_shares_the_walked_universe() {
         "the late joiner walked the shared universe again"
     );
 }
+
+// A row that changed after admission and left before the rescan has no
+// discovery visit. Only the proof sweep can retire its repair.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_before_a_release_rescan_leaves_no_unsent_key() {
+    use crate::manager::tests::orr_and_held_first_table::PageSizeGuard;
+
+    let (mut manager, tx, mut expected) = fixture(64);
+    manager.initial_member_replays.min_routes = Some(1);
+    expected.retain(|key, _| matches!(key, Prefix::V4(_)));
+    let peer = receiver(1);
+    // Leave a partial admission, then let the entire proof fit in one sweep.
+    let small = PageSizeGuard::set(8, 10_000);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    drop(small);
+    let mut state = inventory(&first);
+    let key = *state.keys().next().unwrap();
+    manager.handle_update(withdraw(SOURCE, &[key]));
+    drain_route_chunks(&mut manager);
+    assert!(manager.recover_initial_member_replay(peer, PacedFallbackCause::ReleaseFanout));
+    expected.remove(&key);
+    drop(first);
+    let actor = tokio::spawn(manager.run_actor());
+    drive_to_marker(&mut rx, &mut state, &expected).await;
+    drop(tx);
+    let manager = actor.await.unwrap();
+    assert!(!manager.is_initial_member_replay(peer));
+    assert!(rx.is_empty());
+}

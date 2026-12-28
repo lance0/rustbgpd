@@ -545,6 +545,84 @@ async fn rtc_source_no_export_respects_interpret_rfc1997_toward_ebgp() {
     handle.await.unwrap();
 }
 
+/// RFC 9494 §4.3: an LLGR-stale RTC route is withdrawn from a non-LLGR
+/// eBGP peer that had it, and never withdrawn from one that never did.
+#[tokio::test]
+async fn rtc_llgr_stale_suppressed_toward_non_llgr_ebgp_peer() {
+    tokio::time::pause();
+
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut out_rx = llgr_gate_peer_up(&tx, target, rtc_sendable(), true, vec![], None).await;
+    drain_rtc_initial_dump(&mut out_rx).await;
+
+    let source_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(source_ip);
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+    let route = make_rtc_rib_route(source_ip, 100, 100);
+    let key = route.key();
+    tx.send(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![route],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    let first = fixture_update(out_rx.recv()).await;
+    assert_eq!(first.rtc_announce.len(), 1);
+    assert_eq!(first.rtc_announce[0].key(), key);
+
+    let family = vec![(Afi::Ipv4, Safi::RtConstrain)];
+    tx.send(gr_with_llgr(source, 2, family.clone(), family, 3600))
+        .await
+        .unwrap();
+    assert!(
+        query_rtc_routes(&tx)
+            .await
+            .iter()
+            .any(|r| r.key() == key && r.is_stale)
+    );
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        query_rtc_routes(&tx)
+            .await
+            .iter()
+            .any(|r| r.key() == key && r.is_llgr_stale)
+    );
+
+    let withdrawn = fixture_update(out_rx.recv()).await;
+    assert!(withdrawn.rtc_announce.is_empty());
+    assert_eq!(
+        withdrawn.rtc_withdraw,
+        vec![key],
+        "promotion must withdraw the previously advertised stale RTC route"
+    );
+
+    let late = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let mut late_rx = llgr_gate_peer_up(&tx, late, rtc_sendable(), true, vec![], None).await;
+    let dump = fixture_update(late_rx.recv()).await;
+    assert!(
+        dump.rtc_announce
+            .iter()
+            .all(|route| route.nlri.is_default()),
+        "a late non-LLGR eBGP peer gets only the local default"
+    );
+    assert!(
+        dump.rtc_withdraw.is_empty(),
+        "a never-advertised RTC route must not be withdrawn"
+    );
+    let eor = fixture_update(late_rx.recv()).await;
+    assert_eq!(eor.end_of_rib, rtc_sendable());
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 /// An RTC export policy matching an AS-path regex needs the rendered path
 /// string; the matching route must be denied rather than evaluated against "".
 #[tokio::test]
@@ -1376,6 +1454,84 @@ fn rtc_export_filter_strict_empty_and_argument_driven() {
     assert_eq!(manager.rtc_export_filter(peer, None), None);
 }
 
+/// Staging for a peer that did not negotiate `(IPv4, RtConstrain)` must
+/// neither withdraw rows it never advertised nor keep rows it has.
+#[test]
+fn rtc_stage_withdraws_only_previously_advertised_keys_for_unsendable_peer() {
+    let source_ip = Ipv4Addr::new(198, 51, 100, 10);
+    let route = make_rtc_rib_route(source_ip, 100, 100);
+    let key = route.key();
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 30));
+    let mut loc_rib = LocRib::new();
+    loc_rib.insert_rtc(route.clone());
+    let mut rib_out = AdjRibOut::new(target);
+    let keys = HashSet::from([key.clone()]);
+    let peer_is_rr_client = HashMap::new();
+    let sendable = vec![(Afi::Ipv4, Safi::Unicast)];
+    let metrics = BgpMetrics::new();
+    let mut policy_stats = NeighborPolicyStats::default();
+    let mut partition = crate::manager::distribution::ExportIntern::default();
+    let mut announce = Vec::new();
+    let mut withdraw = Vec::new();
+    RibManager::stage_rtc_routes_with_checkpoint(
+        &loc_rib,
+        &rib_out,
+        &peer_is_rr_client,
+        &keys,
+        target,
+        Some(65000),
+        None,
+        true,
+        true,
+        false,
+        None,
+        Some(&sendable),
+        None,
+        None,
+        &metrics,
+        &mut policy_stats,
+        "peer",
+        &mut announce,
+        &mut withdraw,
+        false,
+        &mut partition,
+        &mut || {},
+    );
+    assert!(announce.is_empty());
+    assert!(
+        withdraw.is_empty(),
+        "unsendable peer had nothing to withdraw"
+    );
+
+    rib_out.insert_rtc(route);
+    RibManager::stage_rtc_routes_with_checkpoint(
+        &loc_rib,
+        &rib_out,
+        &peer_is_rr_client,
+        &keys,
+        target,
+        Some(65000),
+        None,
+        true,
+        true,
+        false,
+        None,
+        Some(&sendable),
+        None,
+        None,
+        &metrics,
+        &mut policy_stats,
+        "peer",
+        &mut announce,
+        &mut withdraw,
+        false,
+        &mut partition,
+        &mut || {},
+    );
+    assert!(announce.is_empty());
+    assert_eq!(withdraw, vec![key], "unsendable peer must lose its old row");
+}
+
 /// When a matching RTC NLRI arrives, the withheld VPN route is announced as a
 /// minimal delta — no session reset, and already-correct Adj-RIB-Out state is
 /// not re-sent.
@@ -2141,6 +2297,35 @@ async fn rtc_membership_unchanged_skips_restage() {
 
     drop(tx);
     handle.await.unwrap();
+}
+
+/// An absent or unchanged RT-Constrain membership is a strict no-op: clearing
+/// a never-recorded filter and re-publishing the same filter must not
+/// invalidate advertised route pages.
+#[test]
+fn rtc_membership_no_op_leaves_advertised_page_versions_alone() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+
+    let before = manager.route_page_versions_snapshot();
+    manager.set_rt_membership(peer, None);
+    assert_eq!(
+        manager.route_page_versions_snapshot(),
+        before,
+        "clearing an absent membership must not bump advertised pages"
+    );
+
+    let route = make_rtc_rib_route(Ipv4Addr::new(10, 0, 0, 1), 100, 100);
+    let membership = RtcMembership::from_entries(false, vec![route.nlri]);
+    manager.set_rt_membership(peer, Some(membership.clone()));
+    let before = manager.route_page_versions_snapshot();
+    manager.set_rt_membership(peer, Some(membership));
+    assert_eq!(
+        manager.route_page_versions_snapshot(),
+        before,
+        "an unchanged membership must not bump advertised pages"
+    );
 }
 
 // ---------------------------------------------------------------------

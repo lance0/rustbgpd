@@ -4694,4 +4694,150 @@ mod plan_class_tests {
         // to be rejected.
         assert_eq!(keys.plan_class(true, || probe(None)), Some(true));
     }
+
+    fn test_prefix() -> Prefix {
+        Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            Ipv4Addr::new(203, 0, 113, 7),
+            24,
+        ))
+    }
+
+    fn test_observer() -> PeerId {
+        PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+    }
+
+    fn local_row(prefix: Prefix, path_id: u32, blackhole: bool) -> crate::route::Route {
+        let mut row = crate::test_support::make_route_with_path_id(prefix, path_id);
+        crate::test_support::set_peer(&mut row, LOCAL_PEER);
+        if blackhole {
+            row.attributes =
+                crate::attr_set::AttrSet::new(vec![rustbgpd_wire::PathAttribute::Communities(
+                    vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
+                )]);
+        }
+        row
+    }
+
+    fn set_local_source(wire: &mut AdjRibOut, prefix: Prefix, key: u32, source: u32, exempt: bool) {
+        wire.set_local_export_source(
+            (prefix, key),
+            Some(crate::adj_rib_out::LocalExportSource {
+                path_id: source,
+                deferral_exempt: exempt,
+            }),
+        );
+    }
+
+    fn local_rib(prefix: Prefix, sources: &[(u32, bool)]) -> HashMap<PeerId, AdjRibIn> {
+        let mut rib = AdjRibIn::new(LOCAL_PEER);
+        for &(source, blackhole) in sources {
+            let _ = rib.insert(local_row(prefix, source, blackhole));
+        }
+        let mut ribs = HashMap::new();
+        ribs.insert(LOCAL_PEER, rib);
+        ribs
+    }
+
+    #[test]
+    fn hold_freezes_local_ordinary_row_and_keeps_exempt_key() {
+        let prefix = test_prefix();
+        let mut wire = AdjRibOut::new(test_observer());
+        wire.insert(local_row(prefix, 1, false));
+        wire.insert(local_row(prefix, 2, true));
+        set_local_source(&mut wire, prefix, 1, 23, false);
+        set_local_source(&mut wire, prefix, 2, 17, true);
+        let ribs = local_rib(prefix, &[(23, false), (17, true)]);
+        let mut keys = AddPathKeys::new(&wire, &prefix, true, &ribs, &mut || {});
+        assert_eq!(keys.keep(&local_row(prefix, 17, true), true), Ok(2));
+        let assigned = keys.assign_changed(&[], 10, &mut || {});
+        assert!(assigned.is_empty());
+        assert!(
+            !keys.withdrawable(1),
+            "an ordinary local row stays frozen during a hold"
+        );
+        assert!(!keys.withdrawable(2), "the staged exempt row keeps its key");
+    }
+
+    #[test]
+    fn new_blackhole_before_promoted_blackhole_takes_the_departing_key() {
+        let prefix = test_prefix();
+        let mut wire = AdjRibOut::new(test_observer());
+        wire.insert(local_row(prefix, 3, false));
+        wire.insert(local_row(prefix, 5, true));
+        set_local_source(&mut wire, prefix, 3, 11, false);
+        set_local_source(&mut wire, prefix, 5, 22, true);
+        let promoted = local_row(prefix, 11, false);
+        let mut keys = AddPathKeys::new(&wire, &prefix, false, &HashMap::new(), &mut || {});
+        assert_eq!(keys.keep(&promoted, true), Err(Some(3)));
+        let assigned = keys.assign_changed(&[(true, None), (true, Some(3))], 10, &mut || {});
+        assert_eq!(assigned.as_slice(), [5, 3]);
+    }
+
+    #[test]
+    fn demoted_blackhole_reclaims_own_key_before_a_new_ordinary_path() {
+        let prefix = test_prefix();
+        let mut wire = AdjRibOut::new(test_observer());
+        wire.insert(local_row(prefix, 5, true));
+        set_local_source(&mut wire, prefix, 5, 22, true);
+        let demoted = local_row(prefix, 22, false);
+        let mut keys = AddPathKeys::new(&wire, &prefix, false, &HashMap::new(), &mut || {});
+        assert_eq!(keys.keep(&demoted, false), Err(Some(5)));
+        let assigned = keys.assign_changed(&[(false, None), (false, Some(5))], 10, &mut || {});
+        assert_eq!(assigned.as_slice(), [1, 5]);
+    }
+
+    #[test]
+    fn same_source_promoted_path_prefers_the_row_of_its_class() {
+        let prefix = test_prefix();
+        let mut wire = AdjRibOut::new(test_observer());
+        wire.insert(local_row(prefix, 1, false));
+        wire.insert(local_row(prefix, 2, true));
+        set_local_source(&mut wire, prefix, 1, 17, false);
+        set_local_source(&mut wire, prefix, 2, 17, true);
+        let mut keys = AddPathKeys::new(&wire, &prefix, true, &HashMap::new(), &mut || {});
+        assert_eq!(keys.keep(&local_row(prefix, 17, true), true), Ok(2));
+    }
+
+    #[test]
+    fn ordinary_changed_path_falls_back_to_a_departing_blackhole_key() {
+        let prefix = test_prefix();
+        let mut wire = AdjRibOut::new(test_observer());
+        wire.insert(local_row(prefix, 1, true));
+        set_local_source(&mut wire, prefix, 1, 11, true);
+        let mut keys = AddPathKeys::new(&wire, &prefix, false, &HashMap::new(), &mut || {});
+        let assigned = keys.assign_changed(&[(false, None)], 10, &mut || {});
+        assert_eq!(assigned.as_slice(), [1]);
+    }
+
+    #[test]
+    fn departing_scan_skips_keys_already_claimed() {
+        let prefix = test_prefix();
+        let wire = AdjRibOut::new(test_observer());
+        let mut keys = AddPathKeys::new(&wire, &prefix, false, &HashMap::new(), &mut || {});
+        keys.departing_exempt = smallvec::smallvec![1u32, 2];
+        keys.departing_taken = smallvec::smallvec![true, false];
+        keys.departing_exempt_next = 0;
+        let mut ticks = 0;
+        let mut checkpoint = || {
+            ticks += 1;
+            assert!(ticks <= 8, "departing key scan did not terminate");
+        };
+        assert_eq!(keys.take_departing(&mut checkpoint), Some(2));
+    }
+
+    #[test]
+    fn fresh_key_skips_occupied_keys_without_reusing_one() {
+        let prefix = test_prefix();
+        let wire = AdjRibOut::new(test_observer());
+        let mut keys = AddPathKeys::new(&wire, &prefix, false, &HashMap::new(), &mut || {});
+        keys.occupied = smallvec::smallvec![1u32, 3];
+        keys.occupied_next = 0;
+        keys.next = 3;
+        let mut ticks = 0;
+        let mut checkpoint = || {
+            ticks += 1;
+            assert!(ticks <= 8, "fresh key scan did not terminate");
+        };
+        assert_eq!(keys.fresh(&mut checkpoint), 4);
+    }
 }

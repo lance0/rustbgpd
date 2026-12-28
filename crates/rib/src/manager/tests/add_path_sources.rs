@@ -616,6 +616,148 @@ fn compare_labeled(
     );
 }
 
+/// Unicast Add-Path export policy sees the same rendered `AS_PATH` string as
+/// single-best export; a regex deny must still suppress matching candidates.
+#[test]
+fn add_path_export_policy_as_path_regex_filters_unicast() {
+    let (_tx, rx) = mpsc::channel(4);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let (out_tx, mut out_rx) = mpsc::channel(16);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 0,
+        peer_asn: 65_000,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        outbound_tx: out_tx,
+        export_policy: Some(super::policy::deny_as_path_65200()),
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: add_path_limits(ipv4_sendable(), 2),
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    while out_rx.try_recv().is_ok() {}
+
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let source_peer = peer_v4(source);
+    register_test_peer(&mut manager, source_peer, 0);
+    let denied_prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let permitted_prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    manager.handle_update(super::lifecycle::test_routes_received(
+        source_peer,
+        vec![
+            make_route_with_as_path(denied_prefix, source, vec![65100, 65200]),
+            make_route_with_as_path(permitted_prefix, source, vec![65100, 65300]),
+        ],
+    ));
+    drain_route_chunks(&mut manager);
+
+    let mut announced = HashSet::new();
+    while let Ok(update) = out_rx.try_recv() {
+        let update = delivered(update);
+        announced.extend(update.announce.iter().map(|route| route.prefix));
+    }
+    assert_eq!(
+        announced,
+        HashSet::from([Prefix::V4(permitted_prefix)]),
+        "the export regex must see the candidate's AS_PATH string"
+    );
+}
+
+/// An exact-export rejected blackholing replacement must not take the
+/// departing RTBH key; the accepted replacement keeps it, so the receiver
+/// never sees its last blackhole key withdrawn.
+#[test]
+fn add_path_exact_export_rejection_preserves_departing_rtbh_key() {
+    let (_tx, rx) = mpsc::channel(4);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    manager.handle_update(super::exportability::refuse_odd_preferences(target, 0));
+    let (out_tx, mut out_rx) = mpsc::channel(16);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 0,
+        peer_asn: 65_000,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: add_path_limits(ipv4_sendable(), 2),
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    while out_rx.try_recv().is_ok() {}
+
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let source_peer = peer_v4(source);
+    register_test_peer(&mut manager, source_peer, 0);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 7), 32);
+    let blackhole = rustbgpd_wire::COMMUNITY_BLACKHOLE;
+    let route = |path_id: u32, local_pref: u32| {
+        let mut route = make_route_with_lp(prefix, source, local_pref);
+        route.path_id = path_id;
+        AttrSet::edit(&mut route.attributes, |attributes| {
+            attributes.push(PathAttribute::Communities(vec![blackhole]));
+        });
+        route
+    };
+    manager.handle_update(super::lifecycle::test_routes_received(
+        source_peer,
+        vec![route(1, 200)],
+    ));
+    drain_route_chunks(&mut manager);
+    let mut wire = std::collections::BTreeMap::new();
+    let drain_wire = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+                      wire: &mut std::collections::BTreeMap<u32, u32>| {
+        while let Ok(update) = rx.try_recv() {
+            let update = delivered(update);
+            for (_, path_id) in update.unicast_withdrawals() {
+                wire.remove(path_id);
+            }
+            for route in update.announce.iter() {
+                wire.insert(route.path_id, route.local_pref());
+            }
+        }
+    };
+    drain_wire(&mut out_rx, &mut wire);
+    assert_eq!(
+        wire,
+        std::collections::BTreeMap::from([(1, 200)]),
+        "initial RTBH row"
+    );
+
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: source_peer,
+        session_id: 0,
+        announced: vec![route(2, 301), route(3, 100)],
+        withdrawn: vec![(Prefix::V4(prefix), 1)],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    drain_wire(&mut out_rx, &mut wire);
+    assert_eq!(
+        wire,
+        std::collections::BTreeMap::from([(1, 100)]),
+        "the accepted blackholing path keeps the departing RTBH key"
+    );
+}
+
 struct Rng(u64);
 
 impl Rng {

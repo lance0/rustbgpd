@@ -335,3 +335,65 @@ fn a_join_cohort_sharing_one_universe_matches_each_members_one_turn_join() {
         }
     }
 }
+
+#[test]
+fn cohort_replay_shares_pages_bounds_log_and_clears_pending_hold_flag() {
+    let mut cohort = Cohort::start(true, PCB);
+    cohort.manager.initial_member_replays.cohort_log_pages = Some(2);
+    cohort.join_with(4, 1, 1);
+    cohort.parked = Some(4);
+    let before = work("cohort_shared_rows");
+    let mut max_pages = 0;
+    for _ in 0..20_000 {
+        if cohort.parked == Some(4) && !cohort.manager.rides_cohort_scan(receiver(4)) {
+            cohort.parked = None;
+        }
+        cohort.turn();
+        for n in 1..=4 {
+            assert!(
+                !cohort.manager.replay_held_back_rows(receiver(n)),
+                "no family is held"
+            );
+        }
+        for &(riders, pages) in &cohort.manager.cohort_scan_riders() {
+            assert!(riders > 0);
+            max_pages = max_pages.max(pages);
+        }
+        if !(1..=4).any(|n| cohort.replaying(n))
+            && cohort.manager.pending_initial_registrations.is_empty()
+        {
+            break;
+        }
+    }
+    assert!(
+        !(1..=4).any(|n| cohort.replaying(n)),
+        "{:?}: cohort did not finish",
+        cohort.shape
+    );
+    assert!(
+        cohort.parked.is_none(),
+        "the parked rider never left the scan"
+    );
+    assert!(
+        max_pages <= 2,
+        "the cohort log reached {max_pages} pages for depth 2"
+    );
+    assert!(
+        work("cohort_shared_rows") > before,
+        "no page went out as shared rows"
+    );
+    for member in &cohort.members {
+        let peer = receiver(member.n);
+        let record = cohort
+            .manager
+            .live_sessions
+            .get(&peer)
+            .and_then(|sessions| sessions.last())
+            .expect("live session");
+        assert!(
+            !record.selection_initial_pending,
+            "member {} was left pending a selection hold after replay",
+            member.n
+        );
+    }
+}

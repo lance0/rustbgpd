@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn source_identifier_only_affects_synthesized_unicast_originators() {
-        use crate::route::RouteOrigin::Ibgp;
+        use crate::route::RouteOrigin::{Ebgp, Ibgp};
         use rustbgpd_wire::{Ipv4Prefix, PathAttribute};
 
         let mut old = crate::test_support::make_route(
@@ -598,6 +598,17 @@ mod tests {
         new.origin_type = Ibgp;
         assert!(routes_equal_for_target(&old, &new, true), "eBGP target");
         assert!(!routes_equal_for_target(&old, &new, false), "reflected");
+
+        new.origin_type = Ebgp;
+        assert!(
+            !routes_equal_for_target(&old, &new, false),
+            "iBGP source must not match eBGP source"
+        );
+        assert!(
+            !routes_equal_for_target(&new, &old, false),
+            "eBGP source must not match iBGP source"
+        );
+        new.origin_type = Ibgp;
 
         old.attributes = crate::attr_set::AttrSet::new(vec![PathAttribute::OriginatorId(
             Ipv4Addr::new(192, 0, 2, 3),

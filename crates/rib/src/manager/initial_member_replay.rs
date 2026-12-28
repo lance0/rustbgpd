@@ -543,6 +543,14 @@ impl RibManager {
     }
 
     #[cfg(test)]
+    pub(super) fn replay_held_back_rows(&self, peer: PeerId) -> bool {
+        self.initial_member_replays
+            .members
+            .get(&peer)
+            .is_some_and(|replay| replay.held_back)
+    }
+
+    #[cfg(test)]
     pub(super) fn assert_initial_member_replay_queues(&self) {
         for &peer in self.initial_member_replays.members.keys() {
             let (rewind, ready, blocked) =

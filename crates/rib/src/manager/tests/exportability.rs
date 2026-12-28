@@ -5509,3 +5509,260 @@ fn the_check_for_a_live_route_has_a_checkpoint_for_each_path() {
     assert_eq!(checkpoints(8), [9, 9]);
     assert_eq!(checkpoints(32), [33, 33]);
 }
+
+/// An `advertise_policy` that reads the AS-path string gates a single-best
+/// peer's response through the live staging context: while the definition is
+/// pending, a matching route stays withheld.
+#[test]
+fn single_best_conditional_advertise_policy_reads_the_as_path() {
+    use crate::{ConditionalAdvertiseIf, ConditionalAdvertisement, ConditionalAdvertisementSet};
+    use rustbgpd_policy::rpol::RpolFile;
+    use rustbgpd_policy::sets::{PrefixSetEntry, SetStore};
+
+    let compiled = RpolFile::parse(
+        r#"policy viapath { term t { if route.as-path matches "65200$" { accept } } term rest { reject } }"#,
+    )
+    .unwrap()
+    .compile_policy("viapath", &[], &mut SetStore::new())
+    .unwrap();
+    let advertise_policy =
+        rustbgpd_policy::PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
+            "viapath".to_string(),
+            Arc::new(compiled),
+        )]);
+    let controlled = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let condition = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32));
+    let definition = ConditionalAdvertisement {
+        name: Arc::from("conditional"),
+        advertise_policy,
+        advertise_if: ConditionalAdvertiseIf::Present,
+        condition_prefixes: vec![PrefixSetEntry::exact(condition)],
+        condition_policy: None,
+        settle_time: Duration::from_secs(5),
+        retiring: false,
+    };
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let set = ConditionalAdvertisementSet {
+        definitions: vec![definition],
+        attachments: [(target.addr().into(), vec![Arc::from("conditional")])]
+            .into_iter()
+            .collect(),
+    };
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_conditional_advertisements(set);
+
+    let source = Ipv4Addr::new(198, 51, 100, 2);
+    manager.handle_update(registering_peer_up(peer_v4(source), 0));
+    manager.handle_update(super::lifecycle::test_routes_received(
+        peer_v4(source),
+        vec![make_route_with_as_path(controlled, source, vec![65200])],
+    ));
+    drain_route_chunks(&mut manager);
+
+    let (out, mut out_rx) = mpsc::channel(8);
+    let mut up = super::lifecycle::test_peer_up(target, 0, out);
+    if let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut up
+    {
+        *sendable_families = ipv4_sendable();
+    }
+    manager.handle_update(up);
+    drain_route_chunks(&mut manager);
+
+    assert!(
+        manager.adj_ribs_out.get(&target).is_none_or(|rib| rib
+            .iter()
+            .all(|route| route.prefix != Prefix::V4(controlled))),
+        "pending conditional gate must withhold the AS-path-matched route"
+    );
+    while let Ok(update) = out_rx.try_recv() {
+        assert!(
+            update
+                .announce
+                .iter()
+                .all(|route| route.prefix != Prefix::V4(controlled)),
+            "pending conditional gate announced the AS-path-matched route"
+        );
+    }
+}
+
+/// `exact_exportable` probes the route after route-server control egress:
+/// the announcing ASN prepended and the control community scrubbed.
+#[test]
+fn exact_exportable_probes_the_route_server_control_egress_form() {
+    use rustbgpd_wire::{AsPathSegment, LargeCommunity};
+
+    struct RequiresEgress;
+
+    impl ExactExportSnapshot for RequiresEgress {
+        fn owner_id(&self) -> u64 {
+            1
+        }
+
+        fn generation(&self) -> u64 {
+            1
+        }
+
+        fn probe_announcement(
+            &self,
+            candidate: ExactExportCandidate<'_>,
+        ) -> Result<ExactExportResult, ExactExportError> {
+            let ExactExportCandidate::Unicast { route, .. } = candidate else {
+                panic!("unicast candidate");
+            };
+            let asns: Vec<u32> = route
+                .as_path()
+                .map(|path| {
+                    path.segments
+                        .iter()
+                        .flat_map(|segment| match segment {
+                            AsPathSegment::AsSequence(asns) | AsPathSegment::AsSet(asns) => {
+                                asns.iter().copied()
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if matches!(asns.as_slice(), [65100, 65100, 65100, 64510])
+                && route.large_communities().is_empty()
+            {
+                Ok(ExactExportResult {
+                    encoded_len: 64,
+                    max_len: 4096,
+                    generation: 1,
+                })
+            } else {
+                Err(ExactExportError::new(
+                    ExactExportErrorCode::MessageTooLong,
+                    "route was probed before route-server control egress",
+                ))
+            }
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let mut route =
+        make_route_with_as_path(prefix, Ipv4Addr::new(198, 51, 100, 1), vec![65100, 64510]);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::LargeCommunities(vec![LargeCommunity::new(
+            65000, 102, 65001,
+        )]));
+    });
+    let modified = route.clone();
+    assert!(crate::manager::distribution::exact_exportable(
+        Some(&RequiresEgress),
+        &route,
+        &modified,
+        Some((65000, 65001)),
+        None,
+    ));
+    assert!(!crate::manager::distribution::exact_exportable(
+        Some(&RequiresEgress),
+        &route,
+        &modified,
+        None,
+        None,
+    ));
+}
+
+/// Export explain checks the Add-Path send ceiling of the requested family:
+/// labeled unicast must not consult the `VPNv4` limit, or the reverse.
+#[test]
+fn vpn_and_labeled_add_path_explain_checks_its_own_family() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let (out, _out_rx) = mpsc::channel(8);
+    let mut up = registration_with_sender(target, 0, out);
+    if let RibUpdate::PeerUp {
+        sendable_families,
+        add_path_send_families,
+        ..
+    } = &mut up
+    {
+        *sendable_families = [vpn_sendable(), labeled_sendable()].concat();
+        *add_path_send_families = add_path_limits(labeled_sendable(), 1);
+    }
+    manager.handle_update(up);
+
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 7, 0), 24));
+    let rd = make_vpn_rib_route(Ipv4Addr::new(198, 51, 100, 1), 7, 100, 100)
+        .nlri
+        .route_distinguisher;
+
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_explain_advertised_route(target, prefix, Some(rd), false, None, reply);
+    let vpn = response.try_recv().unwrap();
+    assert!(
+        vpn.is_ok(),
+        "Vpn explain must not apply the labeled Add-Path limit: {vpn:?}"
+    );
+
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_explain_advertised_route(target, prefix, None, true, None, reply);
+    let labeled = response.try_recv().unwrap();
+    assert!(
+        matches!(
+            labeled,
+            Err(crate::update::ExplainAdvertisedRouteError::FailedPrecondition(ref reason))
+                if reason.contains("Add-Path")
+        ),
+        "labeled explain must apply its own Add-Path limit: {labeled:?}"
+    );
+}
+
+/// A grouped VPN member that retains its initial admission is explainable
+/// only while its admitted baseline exists.
+#[test]
+fn vpn_grouped_explain_requires_an_admitted_baseline_when_retained() {
+    let mut manager = test_manager();
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let _out = sync_peer_up(&mut manager, peer, (Afi::Ipv4, Safi::MplsVpn), None, false);
+    assert!(manager.vpn_grouped_member_of(peer).is_some());
+
+    let session_id = manager.outbound_session_ids[&peer];
+    manager
+        .newest_live_session_mut(peer, session_id)
+        .expect("live session")
+        .selection_initial_pending = true;
+    assert!(manager.retain_initial_group_admitted(peer));
+
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 41, 0), 24));
+    let rd = make_vpn_rib_route(Ipv4Addr::new(198, 51, 100, 41), 41, 100, 100)
+        .nlri
+        .route_distinguisher;
+    let explain = |manager: &mut RibManager| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_explain_advertised_route(peer, prefix, Some(rd), false, None, reply);
+        response.try_recv().expect("synchronous reply")
+    };
+
+    manager
+        .pending_group_admitted
+        .insert_empty(peer)
+        .expect("empty baseline");
+    assert!(manager.initial_group_admitted(peer).is_some());
+    assert!(
+        explain(&mut manager).is_ok(),
+        "an admitted VPN baseline must answer export explain"
+    );
+
+    manager.release_group_admitted_keys(peer);
+    assert!(manager.retain_initial_group_admitted(peer));
+    assert!(manager.initial_group_admitted(peer).is_none());
+    let refused = explain(&mut manager);
+    assert!(
+        matches!(
+            refused,
+            Err(crate::update::ExplainAdvertisedRouteError::FailedPrecondition(ref reason))
+                if reason.contains("resynchronizing")
+        ),
+        "retained grouped VPN admission without a baseline must refuse: {refused:?}"
+    );
+}

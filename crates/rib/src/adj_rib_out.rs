@@ -3491,6 +3491,21 @@ mod tests {
             rib.labeled_bodies.chunk_capacities(),
             vec![LABELED_CHUNK_SLOTS, LABELED_CHUNK_SLOTS]
         );
+
+        // Reusing the one warm empty chunk clears its marker: when the other
+        // chunk later empties it must be kept warm instead of dropped.
+        let warm = labeled_host(first_chunk);
+        let warm_key = warm.key();
+        assert!(rib.remove_labeled(&warm_key));
+        rib.insert_labeled(labeled_host(first_chunk));
+        for i in 0..first_chunk {
+            assert!(rib.remove_labeled(&labeled_host(i).key()));
+        }
+        assert_eq!(
+            rib.labeled_bodies.live_chunk_count(),
+            2,
+            "the emptied chunk must stay warm while the other chunk is live"
+        );
     }
 
     #[test]

@@ -1100,3 +1100,57 @@ async fn last_condition_match_changes_behind_the_first_page() {
         assert!(rx.is_empty());
     }
 }
+
+#[test]
+fn one_page_of_sparse_admissions_keeps_a_vpn_replay_paced() {
+    use crate::manager::tests::orr_and_held_first_table::PageSizeGuard;
+    use crate::manager::update_groups::admitted_recovery::Key;
+
+    let _page = PageSizeGuard::set(4, 10_000);
+    let (mut manager, _tx, mut expected) = fixture(8);
+    manager.initial_member_replays.min_routes = Some(1);
+    expected.retain(|key, _| matches!(key, Prefix::V4(_)));
+    let peer = receiver(1);
+    let (out, _rx) = mpsc::channel(64);
+    let mut up = test_peer_up(peer, 7, out);
+    let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        sendable_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    *sendable_families = vec![FAMILY, (Afi::Ipv4, Safi::MplsVpn)];
+    manager.handle_update(up);
+    for _ in 0..1024 {
+        if manager.is_initial_member_replay(peer) {
+            break;
+        }
+        manager.advance_pending_initial_registration();
+    }
+    assert!(manager.is_initial_member_replay(peer));
+    let sparse: Vec<Key> = (0..4)
+        .map(|i| Key::Unicast(prefixes(100 + i)[0], 0))
+        .collect();
+    manager
+        .pending_group_admitted
+        .apply_admitted(peer, sparse.into_iter(), std::iter::empty::<Key>())
+        .unwrap();
+    assert_eq!(
+        manager
+            .pending_group_admitted
+            .initial_replay_sparse_len(peer),
+        Some(4)
+    );
+    let served = (0..4).any(|_| manager.service_initial_member_replay());
+    assert!(served, "the replay had no turn");
+    assert!(
+        manager.is_initial_member_replay(peer),
+        "a one-page sparse overlay ended a paced VPN replay"
+    );
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+}

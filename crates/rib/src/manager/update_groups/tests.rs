@@ -1244,6 +1244,109 @@ fn release_ranks_crowded_per_client_best_candidates_in_pages() {
 }
 
 #[test]
+fn release_pcb_poll_progress_is_bounded() {
+    use crate::manager::distribution::release_pcb::ReleasePcb;
+
+    let p = prefix(1);
+    let mut manager = staging_manager();
+    for path_id in 0..200 {
+        let mut route = cand(p, OTHER1, 500 + path_id);
+        route.path_id = path_id;
+        seed(&mut manager, route);
+    }
+    manager
+        .group_ribs
+        .insert(PCB_GID, per_client_best_group(None));
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut walk = ReleasePcb::default();
+        let mut prepared = None;
+        for polls in 1..=64 {
+            if manager
+                .poll_release_pcb(PCB_GID, p, &mut walk, &mut 128)
+                .is_some()
+            {
+                prepared = Some(polls);
+                break;
+            }
+        }
+        let _ = done.send(prepared);
+    });
+    let polls = wait
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("release poll must return with a bounded budget")
+        .expect("per-client-best release completes in bounded polls");
+    assert!(polls <= 64);
+}
+
+#[test]
+fn release_pcb_publishes_eval_errors_for_a_nonempty_group() {
+    use crate::manager::distribution::release_pcb::ReleasePcb;
+
+    let mut entry = deny_next_hop_statement(OTHER1.addr());
+    entry.action = PolicyAction::Permit;
+    entry.match_next_hop = None;
+    entry.modifications = RouteModifications {
+        set_med_computed: Some(Arc::new(rustbgpd_policy::ir::ValueExpr::Field(
+            rustbgpd_policy::ir::ValueField::OriginAs,
+        ))),
+        ..RouteModifications::default()
+    };
+    let chain = PolicyChain::new(vec![Policy {
+        entries: vec![entry],
+        default_action: PolicyAction::Permit,
+    }]);
+    let p = prefix(1);
+    let mut manager = staging_manager();
+    let mut group = per_client_best_group(Some(chain));
+    group.members.insert(MEMBER);
+    manager.group_ribs.insert(PCB_GID, group);
+    let mut failed = cand(p, OTHER1, 100);
+    AttrSet::edit(&mut failed.attributes, |attrs| {
+        let path = attrs
+            .iter_mut()
+            .find_map(|attr| match attr {
+                PathAttribute::AsPath(path) => Some(path),
+                _ => None,
+            })
+            .unwrap();
+        path.segments = vec![rustbgpd_wire::AsPathSegment::AsSet(vec![65001])];
+    });
+    seed(&mut manager, failed);
+    let mut walk = ReleasePcb::default();
+    let prepared = (0..8)
+        .find_map(|_| manager.poll_release_pcb(PCB_GID, p, &mut walk, &mut 128))
+        .expect("candidate evaluates in bounded polls");
+    assert_eq!(prepared.rows.policy_filtered.len(), 1);
+    let errors = manager
+        .metrics
+        .registry()
+        .gather()
+        .iter()
+        .find(|family| family.name() == "bgp_policy_eval_errors_total")
+        .map_or(0.0, |family| {
+            family
+                .get_metric()
+                .iter()
+                .filter(|metric| {
+                    let has = |name: &str, value: &str| {
+                        metric
+                            .get_label()
+                            .iter()
+                            .any(|label| label.name() == name && label.value() == value)
+                    };
+                    has("direction", "export") && has("kind", "absent-operand")
+                })
+                .map(|metric| metric.get_counter().get_value())
+                .sum::<f64>()
+        });
+    assert!(
+        (errors - 1.0).abs() < f64::EPSILON,
+        "a nonempty group publishes its eval error immediately, got {errors}"
+    );
+}
+
+#[test]
 fn large_release_denials_page_old_keys_and_report_only_new_paths() {
     use crate::manager::distribution::release_denials::{DENIALS_PER_POLL, ReleaseDenials};
     let p = prefix(1);
