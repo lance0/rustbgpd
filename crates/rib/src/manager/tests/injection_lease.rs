@@ -3101,3 +3101,57 @@ async fn leased_key_pages_walk_identical_rules_across_rds() {
         .collect();
     assert_eq!(rds, [None, Some(40), Some(41)]);
 }
+
+/// A lease whose last route was deleted still ends at its deadline: it
+/// withdraws nothing, is counted, and cannot be renewed.
+#[tokio::test(start_paused = true)]
+async fn a_lease_without_routes_still_expires() {
+    let mut h = Harness::start().await;
+    let (_, generation) = leased_route(&h.tx, local_route(1), "ctl", 5).await.unwrap();
+    h.settle().await;
+    assert_eq!(delete_route(&h.tx, 1, "ctl", false).await, Ok(true));
+    h.settle().await;
+    h.drain();
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    h.settle().await;
+    assert!(h.drain().is_empty(), "nothing left to withdraw");
+    let expiries = counter_metric_value(
+        &h.metrics,
+        "bgp_injection_lease_expiries_total",
+        &[("owner", "ctl")],
+    );
+    assert_eq!(expiries, 1.0);
+    let live = gauge_metric_value(&h.metrics, "bgp_injection_leases", &[]);
+    assert_eq!(live, 0.0);
+    assert_eq!(h.leases.renew("ctl", generation, 5), None);
+    h.stop().await;
+}
+
+/// Owner names come from API clients, so the expiry counter keeps a bounded
+/// number of them and counts later owners as `_other`.
+#[tokio::test(start_paused = true)]
+async fn the_expiry_counter_keeps_a_bounded_number_of_owners() {
+    let mut h = Harness::start().await;
+    let owners: Vec<_> = (0..MAX_LIVE_OWNERS).map(|n| format!("o{n}")).collect();
+    for owners in [&owners[..], &["late".to_string()]] {
+        for (index, owner) in (0..).zip(owners) {
+            leased_route(&h.tx, local_route(index), owner, 5)
+                .await
+                .unwrap();
+        }
+        h.settle().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        h.settle().await;
+        h.drain();
+    }
+    for (owner, expected) in [("o0", 1.0), ("_other", 1.0), ("late", 0.0)] {
+        let expiries = counter_metric_value(
+            &h.metrics,
+            "bgp_injection_lease_expiries_total",
+            &[("owner", owner)],
+        );
+        assert_eq!(expiries, expected, "{owner}");
+    }
+    h.stop().await;
+}

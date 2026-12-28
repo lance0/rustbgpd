@@ -41,8 +41,6 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   capability inside a parameter reported 0 before, and a parameter with a wrong
   length reported the start of its value. `Capability::decode` on its own still
   reports 0.
-- `UpdateMessage::build` and `try_build` encode IPv4 NLRI faster. They check
-  all prefix lengths before they write. Results and errors did not change.
 - Error text changed. A truncated OPEN parameter ends with `available: N`.
   `DecodeError::InvalidLength` and `EncodeError::MessageTooLong` no longer name
   a 4,096-byte limit, which was wrong for sessions with Extended Messages.

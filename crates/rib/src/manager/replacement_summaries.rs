@@ -1226,4 +1226,32 @@ mod tests {
             );
         });
     }
+    /// Summary queries give way when other work is due.
+    #[test]
+    fn summary_queries_stop_when_other_work_is_due() {
+        let (_tx, rx) = mpsc::channel(1);
+        let (_general_tx, general_rx) = mpsc::channel(1);
+        let (tx, summary_rx) = mpsc::channel(4);
+        let mut manager = RibManager::new(rx, general_rx, None, None, BgpMetrics::new())
+            .with_summary_queries(summary_rx);
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let (reply, response) = oneshot::channel();
+            tx.try_send(RibSummaryQuery::NeighborRibSnapshots {
+                peers: Vec::new(),
+                comparison: None,
+                reply,
+                include_retained: RetainedRows::None,
+            })
+            .unwrap();
+            responses.push(response);
+        }
+        manager.service_deadline = Some(tokio::time::Instant::now());
+        manager.drain_summary_budget(QUERY_BUDGET_PER_CHUNK);
+        assert!(responses[0].try_recv().is_ok());
+        assert!(responses[1].try_recv().is_err());
+        manager.service_deadline = None;
+        manager.drain_summary_budget(QUERY_BUDGET_PER_CHUNK);
+        assert!(responses[1].try_recv().is_ok());
+    }
 }

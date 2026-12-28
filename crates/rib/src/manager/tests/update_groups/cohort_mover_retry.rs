@@ -184,3 +184,59 @@ fn a_dirty_member_reaches_the_authoritative_path_and_heals_before_reply() {
         "the mover holds the new policy's route: {announced:?}"
     );
 }
+
+/// A peer that joins a group keeps what it was sent before, with its next-hop
+/// override and with an older record that is not settled yet, so rows that
+/// the group lacks are still withdrawn.
+#[test]
+fn joining_a_group_keeps_a_record_of_the_rows_sent_before() {
+    use crate::manager::update_groups::{GroupMembership, RegroupBaseline};
+    let (mut manager, peers, _receivers) = direct_clean_transition_manager(1, 1, None);
+    let gid = manager.grouped_member_of(peers[0]).unwrap();
+    let mover = peer_v4(Ipv4Addr::new(10, 42, 0, 99));
+    let _output = register_direct_peer_with_policy(&mut manager, mover, Some(peer_context_chain()));
+    let row = |index| make_route_with_lp(fixture_prefix(index), Ipv4Addr::new(192, 0, 2, 42), 100);
+    let next_hop = rustbgpd_policy::NextHopAction::Self_;
+    manager
+        .adj_ribs_out
+        .entry(mover)
+        .or_insert_with(|| crate::adj_rib_out::AdjRibOut::with_hint(mover, 1))
+        .insert_with_next_hop(row(7), Some(next_hop.clone()), &mut || {});
+    let mut older = RegroupBaseline::default();
+    older.unicast.insert((row(8).prefix, 0), row(8));
+    manager.pending_regroup_baseline.insert(mover, older);
+    manager.dirty_peers.insert(mover);
+    manager.recompute_update_group_inner(mover, false, GroupMembership::Grouped(gid));
+    let baseline = &manager.pending_regroup_baseline[&mover];
+    assert!(baseline.unicast.contains_key(&(row(8).prefix, 0)));
+    let sent = (row(7).prefix, 0);
+    assert!(baseline.unicast.contains_key(&sent));
+    assert_eq!(baseline.next_hop_overrides.get(&sent), Some(&next_hop));
+}
+
+/// A peer that leaves its group keeps which rows came from local routes, on
+/// which its exemption from a selection hold rests.
+#[test]
+fn leaving_a_group_keeps_the_local_origin_of_its_rows() {
+    use crate::manager::update_groups::GroupMembership;
+    let (mut manager, peers, _receivers) = direct_clean_transition_manager(1, 1, None);
+    let peer = peers[0];
+    let gid = manager.grouped_member_of(peer).unwrap();
+    let prefix = Prefix::V4(fixture_prefix(5));
+    let source = crate::adj_rib_out::LocalExportSource {
+        path_id: 0,
+        deferral_exempt: true,
+    };
+    let table = &mut manager.group_ribs.get_mut(&gid).unwrap().table;
+    table.insert(make_route_with_lp(
+        fixture_prefix(5),
+        Ipv4Addr::new(192, 0, 2, 42),
+        100,
+    ));
+    table.set_local_export_source((prefix, 0), Some(source));
+    manager.adj_ribs_out.remove(&peer);
+    manager.recompute_update_group_inner(peer, false, GroupMembership::SlowPeer);
+    assert_eq!(manager.grouped_member_of(peer), None);
+    let copied = manager.adj_ribs_out[&peer].local_export_source(&prefix, 0);
+    assert!(copied.is_some_and(|copied| copied.deferral_exempt));
+}

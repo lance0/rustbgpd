@@ -837,3 +837,54 @@ fn reversal_and_teardown_discard_partial_tables_without_switching() {
         assert!(writers.iter().all(mpsc::Receiver::is_empty));
     }
 }
+
+/// A copy for a slow member that changes faster than it is repaired gives up
+/// and resyncs the member once.
+#[test]
+fn a_slow_handoff_with_too_many_repairs_falls_back_to_a_resync() {
+    const ROWS: u32 = 1_025;
+    let (mut m, _writers) = fleet(2, ROWS);
+    let peer = member(1);
+    let gid = m.grouped_member_of(peer).unwrap();
+    m.handle_update(signal(true));
+    m.advance_slow_handoff();
+    m.advance_slow_handoff();
+    let page = u32::try_from(crate::loc_rib::registration_page_rows()).unwrap();
+    for round in 0..5 {
+        let table = &mut m.group_ribs.get_mut(&gid).unwrap().table;
+        let scan = table.handoff.as_mut().unwrap();
+        for index in 0..page {
+            let changed = overlap_prefix(40_000 + round * page + index);
+            scan.record(Prefix::V4(changed), None);
+        }
+        m.advance_slow_handoff();
+    }
+    settle_fallback(&mut m);
+    assert_paced_fallbacks(&m.metrics, &[("grouped_resync", "scan_repair_limit", 1.0)]);
+    assert_eq!(m.grouped_member_of(peer), None);
+    assert_eq!(m.adj_ribs_out[&peer].len(), ROWS as usize);
+}
+
+/// A recovered member whose group vanished while it rejoined is resynced and
+/// not left isolated.
+#[test]
+fn a_rejoin_whose_group_vanished_falls_back_to_a_resync() {
+    let (mut m, _writers) = fleet(2, 4_097);
+    let peer = member(1);
+    let gid = m.grouped_member_of(peer).unwrap();
+    m.handle_update(signal(true));
+    finish(&mut m);
+    m.handle_update(signal(false));
+    m.advance_slow_handoff();
+    assert!(m.slow_handoff.is_some());
+    m.handle_update(RibUpdate::PeerDown {
+        peer: member(2),
+        session_id: 1,
+    });
+    assert!(!m.group_ribs.contains_key(&gid));
+    settle_fallback(&mut m);
+    assert_paced_fallbacks(&m.metrics, &[("grouped_resync", "group_changed", 1.0)]);
+    assert!(m.adj_ribs_out[&peer].handoff.is_none());
+    assert!(!m.slow_isolated_peers.contains(&peer));
+    assert!(!m.slow_handoff_runnable());
+}

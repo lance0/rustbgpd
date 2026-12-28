@@ -188,16 +188,13 @@ RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile scale --locked -p 
 Profiling and join modes (from `src/main.rs`):
 
 ```text
-rrharness flood <n_clients> <n_prefixes> <blocks> <out_prefix> [--profile]
+rrharness flood <n_clients> <n_prefixes> <secs> <out_prefix> [--profile]
 rrharness churn <n_clients> <n_cand> <n_prefixes> <secs> <out_prefix> [--profile]
 rrharness late-join <n_clients> <n_prefixes>
 ```
 
 - `flood`: `n_clients` RR clients, inject `n_prefixes` distinct /24s, then run
-  `blocks` more blocks of `n_prefixes` new routes each. The number of blocks is
-  fixed, not the time, so every run ends with the same table and its memory can
-  be compared. Hash tables double at about 1.8, 3.7 and 7.3 million routes; pick
-  a count that does not end near one of these.
+  fresh-block injection for `secs`.
 - `churn`: prime `n_cand` candidate sources each announcing the full
   `n_prefixes` set, then run best-path flap waves (rotating winning source with
   escalating LOCAL_PREF) for `secs`.
@@ -222,17 +219,16 @@ manager continues answering their query messages.
 Receipt run shapes:
 
 ```text
-rrharness flood 256  100000 60 flood-256-{a,b}
-rrharness flood 1000 100000 30 flood-1000-{a,b}
+rrharness flood 256  100000 20 flood-256-{a,b}
+rrharness flood 1000 100000 20 flood-1000-{a,b}
 rrharness churn 256  256  3000 20 churn-256-{a,b}
 rrharness churn 1000 1000 3000 20 churn-1000-{a,b}
 ```
 
 To A/B that matrix between two refs, use
 [`../compare-rrharness.sh`](../compare-rrharness.sh). It builds base and
-candidate in detached worktrees with the commit's release profiling profile,
-`--locked` and the function alignment of `bench/compare-criterion.sh`
-(`-C llvm-args=-align-all-functions=6`) into
+candidate in detached worktrees with the commit's release profiling profile
+and `--locked` into
 separate target directories, launches the prebuilt binaries directly on a
 `taskset`-pinned performance-governor CPU behind the shared host lock, waits
 for an idle host before every cell, and runs two counterbalanced repetitions
@@ -624,10 +620,6 @@ candidate, parent order. Each timed run holds the host lock exclusively, passes
 `host-quiet.sh`, runs in a 64 GiB zero-swap scope, and is INVALID if a compiler
 process appears. The timeline ends with one verdict line per arm. Remove the
 `$out/src-*` worktrees with `git worktree remove` afterward.
-
-Both arms are built with `-C llvm-args=-align-all-functions=6`. Without it, two
-builds with nearly the same instruction count were about 3% apart in `eor_us`.
-With it they were equal.
 
 Frozen bars, per arm (12 timed runs):
 

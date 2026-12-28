@@ -162,10 +162,6 @@ impl ReplayChanges {
     }
 
     pub(super) fn settle_coalesced<'a>(&mut self, prefixes: impl IntoIterator<Item = &'a Prefix>) {
-        // `remove` hashes the key first, even when the set is empty.
-        if self.coalesced.is_empty() {
-            return;
-        }
         for prefix in prefixes {
             self.coalesced.remove(prefix);
         }
