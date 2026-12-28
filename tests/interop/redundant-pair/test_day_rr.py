@@ -1,14 +1,21 @@
-"""Check how the confirmed policy step handles a changed runtime snapshot.
+"""Check how a confirmed apply handles a changed runtime snapshot.
 
 Run: python3 -B -m unittest discover -s tests/interop/redundant-pair
 """
 
 import json
 import subprocess
+import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
+import cd_server
 import day_rr
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent / 'exchange-filters'), str(HERE.parents[1] / 'support')]
+import xd_server  # noqa: E402
 
 STALE = (
     'Error: precondition failed: runtime config snapshot changed: '
@@ -55,6 +62,25 @@ class ConfirmedPolicy(unittest.TestCase):
         self.assertEqual(node.plans, 3)
         self.assertIn('--plan-token p3 ', node.applied)
         self.assertIn('--expected-runtime-snapshot-token r3', node.applied)
+
+    def test_the_other_labs_plan_again_too(self):
+        node = Reflector(STALE)
+        server = object.__new__(xd_server.Server)
+        server.n, server.slot, server.bird = node, 2, False
+        with mock.patch.object(node, 'exec', lambda command, text=None: (
+                node.cli(command.removeprefix(xd_server.CLI)) if command.startswith(xd_server.CLI) else '')):
+            server.expire(True)
+        self.assertEqual(node.plans, 2)
+        self.assertIn(f'--confirm-id {server.handle} ', node.applied)
+
+        node = Reflector(STALE)
+        speaker = object.__new__(cd_server.Speaker)
+        speaker.node, speaker.config = node, lambda deny: ''
+        speaker.cli = lambda *args: json.loads(node.cli(' '.join(args)))
+        filtered = mock.Mock()
+        speaker.maintain('expire', filtered, None)
+        self.assertEqual(node.plans, 2)
+        filtered.assert_called_once_with()
 
     def test_any_other_refusal_stops_the_step(self):
         node = Reflector('Error: precondition failed: another transaction is pending\n')

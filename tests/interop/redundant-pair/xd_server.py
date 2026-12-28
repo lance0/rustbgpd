@@ -2,10 +2,10 @@
 
 import json
 import subprocess
-import time
 from collections import Counter
 
 from cases import server
+from confirmed import apply_confirmed
 from inputs import context
 from neighbors import wait_for
 from xd_inputs import exchange, prefix
@@ -112,14 +112,10 @@ class Server:
             action = 'disable' if active else 'enable'
             self.n.exec(f'birdc -s /lab/bird.ctl {action} m4_28')
         elif active:
-            self.handle = f'xd-{time.time_ns()}'
             self.n.exec(f'''cd /lab/live; umask 077
 sed '/^address = "{ip}"$/a admin_down = true' config.toml >change.toml''')
-            plan = self.cli('config plan /lab/live/change.toml || test $? = 2')
-            receipt = self.cli('config apply /lab/live/change.toml --confirm-timeout 2 '
-                               f'--confirm-id {self.handle} --plan-token {plan["plan_token"]} '
-                               f'--expected-runtime-snapshot-token {plan["runtime_snapshot_token"]}')
-            assert receipt['confirmation']['status'] == 'pending', receipt
+            self.handle = apply_confirmed(lambda command: self.n.exec(CLI + command),
+                                          '/lab/live/change.toml', 'xd')
         else:
             def reverted():
                 status = self.cli('config status')['confirmation']

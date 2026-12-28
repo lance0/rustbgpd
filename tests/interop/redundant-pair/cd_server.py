@@ -6,9 +6,9 @@ import select
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
+from confirmed import apply_confirmed
 from flow import Controller
 from flow_neighbors import CONTROLLERS, NEIGHBORS, docker, wait_for
 
@@ -159,12 +159,7 @@ gr_restart_time = 10
         else:
             assert event == 'expire'
             self.node.exec('umask 077; cat >/lab/change.toml', self.config(True))
-            plan = json.loads(self.node.cli('config plan /lab/change.toml || test $? = 2'))
-            handle = f'cd-{time.time_ns()}'
-            reply = self.cli('config', 'apply', '/lab/change.toml', '--confirm-id', handle,
-                             '--confirm-timeout', '2', '--plan-token', plan['plan_token'],
-                             '--expected-runtime-snapshot-token', plan['runtime_snapshot_token'])
-            assert reply['confirmation']['status'] == 'pending', reply
+            handle = apply_confirmed(self.node.cli, '/lab/change.toml', 'cd')
             filtered()
 
             def reverted():
