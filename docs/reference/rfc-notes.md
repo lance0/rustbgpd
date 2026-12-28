@@ -74,9 +74,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   IPv6 unicast routes (SAFI 4) are not checked against RPKI data. Import and
   export policy always sees `not found` for them, so a rule that rejects
   `invalid` never matches. Filter these routes by prefix and origin AS.
-- **Expired RPKI data (RFC 8210 §6).** Expired data is dropped on time, but
-  routes keep their previous validation state until the RIB has applied the
-  change. While a large table change is in progress, that can take longer.
+- **Expired RPKI data (RFC 8210 §6).** Routes keep their previous validation
+  state until the RIB has applied an expiry. If the RIB is still busy with
+  an earlier table change, a later expiry waits for it, so expired data can
+  stay in use for longer than the expire interval.
 
 ### Advertisements
 
@@ -123,12 +124,14 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   for Invalid NEXT_HOP (3/8). Treat-as-withdraw sends no NOTIFICATION.
   Inspect the original UPDATE for all errors and the full attribute header.
 - **KEEPALIVE spacing (RFC 4271 §4.4).** If the peer reads slowly and a
-  write blocks, an overdue KEEPALIVE goes out as soon as the write ends and
-  the next one a full interval later. Missed ones are not sent in addition.
-- **Restart timers (RFC 4724 §4.2).** The restart and stale-route timers
-  start when the RIB handles the loss of the session, not at the loss
-  itself. On a busy RIB, a neighbor's retained routes can stay slightly
-  longer than the timer says.
+  write blocks, an overdue KEEPALIVE goes out as soon as the write ends.
+  Missed ones are not sent in addition. The interval counts from the moment
+  a KEEPALIVE is due to be written, not from the end of its write, so two can
+  follow each other closely if a KEEPALIVE itself is blocked.
+- **Restart timers (RFC 4724 §4.2).** The restart timer starts when the RIB
+  handles the loss of the session, and the stale-route timer when it handles
+  the new session. On a busy RIB, both start slightly late, and a neighbor's
+  retained routes can stay slightly longer than the timers say.
 
 ---
 
