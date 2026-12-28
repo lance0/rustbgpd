@@ -12682,10 +12682,10 @@ test fixed-rejects-theirs {
 }
 
 /// The configured-chain call form: integers, names, communities and
-/// addresses, with the u32-only reader keeping its error for a name.
+/// addresses.
 #[test]
 fn call_form_arguments_parse_by_shape() {
-    use super::{CallArg, parse_call_args, parse_call_form};
+    use super::{CallArg, parse_call_args};
 
     let (base, args) = parse_call_args(
         "customer-in(200, cust-65001, 65000:100, 192.0.2.1, 2001:db8::1, NO_EXPORT)",
@@ -12706,8 +12706,6 @@ fn call_form_arguments_parse_by_shape() {
     for bad in ["p(4294967296)", "p(70000:1)", "p(@x)"] {
         assert!(parse_call_args(bad).is_err(), "{bad}");
     }
-    let error = parse_call_form("p(high)").expect_err("u32 only");
-    assert!(error.contains("is not a u32"), "{error}");
 }
 
 /// Typed parameter lists and arguments format canonically.

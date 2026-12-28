@@ -606,29 +606,6 @@ impl RpolPolicySet {
     }
 }
 
-/// Split a policy chain reference into base name + `u32` arguments:
-/// `"bogon-filter"` → `("bogon-filter", [])`,
-/// `"customer-in(200)"` → `("customer-in", [200])`. Used by the daemon
-/// config resolver and `rbgp policy test`'s selection argument.
-///
-/// # Errors
-///
-/// A human-readable description of the malformed call-form.
-pub fn parse_call_form(reference: &str) -> Result<(&str, Vec<u32>), String> {
-    let (base, args) = parse_call_args(reference)?;
-    let args = args
-        .into_iter()
-        .map(|arg| match arg {
-            CallArg::Int(value) => Ok(value),
-            other => Err(format!(
-                "invalid reference {reference:?}: argument {:?} is not a u32",
-                other.to_string()
-            )),
-        })
-        .collect::<Result<Vec<u32>, _>>()?;
-    Ok((base, args))
-}
-
 /// Split a policy chain reference into base name + arguments, each an
 /// integer, a standard community (`65000:100`), an IP address, or a name
 /// (a set or dataset): `"customer-in(200, cust-65001)"` →
