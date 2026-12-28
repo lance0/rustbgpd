@@ -419,8 +419,8 @@ fn bounded_list(items: impl IntoIterator<Item = String>) -> String {
 }
 
 fn list_or_none(items: impl IntoIterator<Item = String>) -> String {
-    let items: Vec<String> = items.into_iter().collect();
-    if items.is_empty() {
+    let mut items = items.into_iter().peekable();
+    if items.peek().is_none() {
         "none".to_string()
     } else {
         bounded_list(items)
@@ -428,14 +428,13 @@ fn list_or_none(items: impl IntoIterator<Item = String>) -> String {
 }
 
 fn fmt_configured_community(criteria: &[CommunityMatch]) -> String {
-    let rendered: Vec<String> = criteria
-        .iter()
-        .map(|criterion| bounded_value(&fmt_community_match(criterion)))
-        .collect();
-    match rendered.as_slice() {
+    match criteria {
         [] => "community (none)".to_string(),
-        [only] => format!("community {only}"),
-        many => format!("community [{}]", bounded_list(many.iter().cloned())),
+        [only] => format!("community {}", bounded_value(&fmt_community_match(only))),
+        many => format!(
+            "community [{}]",
+            bounded_list(many.iter().map(fmt_community_match))
+        ),
     }
 }
 
@@ -515,7 +514,7 @@ fn fmt_route_peer(ctx: &RouteContext<'_>) -> String {
     let asn = ctx
         .peer_asn
         .map_or_else(|| "none".to_string(), |asn| asn.to_string());
-    let group = ctx.peer_group.unwrap_or("none");
+    let group = bounded_value(ctx.peer_group.unwrap_or("none"));
     format!("address {address}, asn {asn}, group {group}")
 }
 
@@ -616,28 +615,24 @@ fn render_statement_mismatch(mismatch: StatementMismatch<'_>, ctx: &RouteContext
     }
 }
 
-fn render_unmatched_statements(
+pub(super) fn render_unmatched_statements(
     entries: &[PolicyStatement],
     tried: usize,
     ctx: &RouteContext<'_>,
 ) -> (Vec<String>, usize) {
-    let mut lines = Vec::new();
-    let mut omitted = 0usize;
-    for (index, entry) in entries.iter().take(tried).enumerate() {
+    let shown = tried.min(MAX_TRACE_STATEMENTS);
+    let mut lines = Vec::with_capacity(shown);
+    for (index, entry) in entries.iter().take(shown).enumerate() {
         let Some(mismatch) = entry.first_mismatch(ctx) else {
             debug_assert!(false, "tried statement {index} matched");
             continue;
         };
-        if lines.len() < MAX_TRACE_STATEMENTS {
-            lines.push(format!(
-                "statement {index}: {}",
-                render_statement_mismatch(mismatch, ctx)
-            ));
-        } else {
-            omitted += 1;
-        }
+        lines.push(format!(
+            "statement {index}: {}",
+            render_statement_mismatch(mismatch, ctx)
+        ));
     }
-    (lines, omitted)
+    (lines, tried - shown)
 }
 
 /// The live walk's defence-in-depth prepend cap, as a trace line on the
@@ -657,6 +652,8 @@ fn prepend_limit_line(accumulated: &RouteModifications) -> Option<String> {
 
 /// Render a standard (RFC 1997) community as `ASN:VALUE`.
 fn fmt_standard_community(value: u32) -> String {
+    #[cfg(test)]
+    FORMATTED_COMMUNITIES.with(|count| count.set(count.get() + 1));
     format!("{}:{}", value >> 16, value & 0xFFFF)
 }
 
@@ -1590,6 +1587,9 @@ thread_local! {
     /// Membership probes and entries visited by [`presence_delta`], for the
     /// linear-bound test.
     pub(super) static DELTA_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Standard communities formatted, for the lazy-list test.
+    pub(super) static FORMATTED_COMMUNITIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Count `steps` of delta work (tests only).

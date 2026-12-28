@@ -2201,18 +2201,24 @@ fn add_path_commit_probes_with_the_planning_snapshot() {
     );
 }
 
-/// A per-client-best explain walks every ranked candidate through export
-/// policy, but only the candidate whose trace goes into the answer builds
-/// a statement trace. A 64-candidate deny walk must build exactly one.
-#[test]
-fn per_client_best_explain_builds_one_trace_for_64_candidates() {
+/// Explain `prefix` toward a per-client-best Customer session with 64 ranked
+/// candidates, and count the statement traces built for the answer.
+fn explain_64_per_client_candidates(
+    prefix: Ipv4Prefix,
+    export_policy: PolicyChain,
+    otc: bool,
+) -> (crate::update::ExplainAdvertisedRoute, usize) {
     use crate::manager::distribution::{export_trace_builds, reset_export_trace_builds};
 
     let (_tx, rx) = mpsc::channel(8);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let target = peer_v4(Ipv4Addr::new(192, 0, 2, 181));
     let (outbound_tx, _outbound_rx) = mpsc::channel(256);
-    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 181, 0), 24);
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer: target,
+        session_id: 0,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
     manager.handle_update(RibUpdate::PeerUp {
         supersedes: None,
         peer: target,
@@ -2220,7 +2226,7 @@ fn per_client_best_explain_builds_one_trace_for_64_candidates() {
         peer_asn: 65000,
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         outbound_tx,
-        export_policy: Some(deny_prefix_chain(prefix)),
+        export_policy: Some(export_policy),
         sendable_families: ipv4_sendable(),
         is_ebgp: true,
         route_reflector_client: false,
@@ -2233,7 +2239,12 @@ fn per_client_best_explain_builds_one_trace_for_64_candidates() {
     });
     for index in 0..64u8 {
         let source = Ipv4Addr::new(198, 51, 100, index + 1);
-        let route = make_route_with_lp(prefix, source, 100 + u32::from(index));
+        let mut route = make_route_with_lp(prefix, source, 100 + u32::from(index));
+        if otc {
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::OnlyToCustomer(64512));
+            });
+        }
         register_test_peer(&mut manager, route.peer, 0);
         manager.handle_update(RibUpdate::RoutesReceived {
             session_id: 0,
@@ -2259,12 +2270,57 @@ fn per_client_best_explain_builds_one_trace_for_64_candidates() {
         reply,
     });
     let explanation = response.try_recv().unwrap().unwrap();
-    assert_eq!(export_trace_builds(), 1);
-    assert_eq!(explanation.decision, crate::update::ExplainDecision::Deny);
-    assert_eq!(explanation.statements.len(), 1);
-    assert_eq!(explanation.statements[0].policy_name, None);
-    assert_eq!(explanation.statements[0].statement_index, Some(0));
-    assert_eq!(explanation.statements[0].action, PolicyAction::Deny);
+    (explanation, export_trace_builds())
+}
+
+/// A per-client-best explain walks every ranked candidate through export
+/// policy, but builds a statement trace only for the candidate it answers
+/// with: the first denied one, the winner, or the one that OTC stops.
+#[test]
+fn per_client_best_explain_builds_one_trace_for_64_candidates() {
+    use crate::update::ExplainDecision;
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 181, 0), 24);
+    let permit = || {
+        PolicyChain::new(vec![Policy {
+            entries: vec![statement(prefix, PolicyAction::Permit)],
+            default_action: PolicyAction::Deny,
+        }])
+    };
+    for (chain, otc, decision, last_gate, action) in [
+        (
+            deny_prefix_chain(prefix),
+            false,
+            ExplainDecision::Deny,
+            "per_client_all_denied",
+            PolicyAction::Deny,
+        ),
+        (
+            permit(),
+            true,
+            ExplainDecision::Deny,
+            "otc_egress_blocked",
+            PolicyAction::Permit,
+        ),
+        (
+            permit(),
+            false,
+            ExplainDecision::Advertise,
+            "",
+            PolicyAction::Permit,
+        ),
+    ] {
+        let (explanation, traces) = explain_64_per_client_candidates(prefix, chain, otc);
+        assert_eq!(traces, 1, "{last_gate}");
+        assert_eq!(explanation.decision, decision);
+        if !last_gate.is_empty() {
+            assert_eq!(explanation.gates.last().unwrap().code, last_gate);
+        }
+        assert_eq!(explanation.statements.len(), 1);
+        assert_eq!(explanation.statements[0].policy_name, None);
+        assert_eq!(explanation.statements[0].statement_index, Some(0));
+        assert_eq!(explanation.statements[0].action, action);
+    }
 }
 
 /// `ExplainAdvertisedRoute`'s source-scoped Add-Path walk beside the wire,

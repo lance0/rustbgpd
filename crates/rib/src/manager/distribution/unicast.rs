@@ -759,6 +759,13 @@ impl RibManager {
         // A deferred non-RTBH local source still explains the row it froze
         // in this peer's Adj-RIB-Out before the hold, at that row's path ID.
         let mut frozen_path_id = None;
+        // One dataset pin answers the whole query: choosing a per-client
+        // candidate and explaining it cannot see different dataset versions.
+        let conditional_frame = conditional.and_then(ConditionalGate::export_frame);
+        let owned_export_frame = export_pol
+            .filter(|chain| conditional_frame.is_none() && !chain.compiled().datasets.is_empty())
+            .map(super::pin_export_chain_frame);
+        let export_frame = conditional_frame.or(owned_export_frame.as_ref());
         let best = if let Some(source) = source {
             let held = local_only
                 && !ribs.get(&source.peer).is_some_and(|rib| {
@@ -1001,14 +1008,6 @@ impl RibManager {
             }
             let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string)
                 || ConditionalGate::requires_as_path_string(conditional);
-            let conditional_frame = conditional.and_then(ConditionalGate::export_frame);
-            let owned_export_frame = (conditional_frame.is_none()
-                && export_pol.is_some_and(|chain| !chain.compiled().datasets.is_empty()))
-            .then(|| {
-                let chain = export_pol.expect("datasetful export chain");
-                super::pin_export_chain_frame(chain)
-            });
-            let export_frame = conditional_frame.or(owned_export_frame.as_ref());
             let peer_context = (target_peer, target_peer_asn, target_peer_group);
             let total = ranked.len();
             let mut winner = None;
@@ -1231,14 +1230,6 @@ impl RibManager {
             } else {
                 "is the first candidate permitted by export policy and OTC egress"
             };
-            explain.statements = per_client_export_trace(
-                export_pol,
-                export_frame,
-                winner,
-                needs_as_path_string,
-                peer_context,
-                PolicyAction::Permit,
-            );
             gate(
                 &mut explain.gates,
                 "best_route",
@@ -1524,11 +1515,7 @@ impl RibManager {
             label: policy_label,
             deny_validation,
             statements,
-        } = super::explain_export_evaluation(
-            export_pol,
-            &ctx,
-            conditional.and_then(ConditionalGate::export_frame),
-        );
+        } = super::explain_export_evaluation(export_pol, &ctx, export_frame);
         explain.statements = statements;
         if result.action != PolicyAction::Permit {
             explain.decision = ExplainDecision::Deny;

@@ -824,6 +824,88 @@ fn unmatched_statement_long_values_are_cut_with_marker() {
     assert!(!line.contains(&as_path), "{line}");
 }
 
+/// Values past the byte limit are not printed, so they are not formatted
+/// either: a route can carry thousands of communities.
+#[test]
+fn unmatched_community_lists_stop_formatting_at_the_byte_limit() {
+    use super::super::explain::FORMATTED_COMMUNITIES;
+
+    let route: Vec<u32> = (0..5_000).collect();
+    let mut statement = stmt(None, PolicyAction::Permit, vec![]);
+    statement.match_community = (100_000..105_000)
+        .map(|value| CommunityMatch::Standard { value })
+        .collect();
+    let chain = PolicyChain::from_named(vec![named(
+        "communities",
+        policy(vec![statement], PolicyAction::Permit),
+    )]);
+    let ctx = RouteContext {
+        communities: &route,
+        ..plain_ctx(v4_prefix([10, 0, 0, 0], 24))
+    };
+    FORMATTED_COMMUNITIES.set(0);
+    let trace = explain_chain_statements(Some(&chain), &ctx);
+    let line = &trace.steps[0].unmatched_statements[0];
+    assert!(
+        line.starts_with("statement 0: community [1:34464, "),
+        "{line}"
+    );
+    assert!(line.contains("route communities [0:0, 0:1, "), "{line}");
+    assert_eq!(line.matches('…').count(), 2, "{line}");
+    let formatted = FORMATTED_COMMUNITIES.get();
+    assert!(formatted < 64, "{formatted} values formatted");
+}
+
+/// The peer-group name is operator text of any length, like the other values.
+#[test]
+fn unmatched_neighbor_set_cuts_a_long_route_peer_group() {
+    let group = "transit-".repeat(100);
+    let mut statement = stmt(None, PolicyAction::Permit, vec![]);
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65001],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
+    let chain = PolicyChain::from_named(vec![named(
+        "peer",
+        policy(vec![statement], PolicyAction::Permit),
+    )]);
+    let ctx = RouteContext {
+        peer_group: Some(&group),
+        ..plain_ctx(v4_prefix([10, 0, 0, 0], 24))
+    };
+    let trace = explain_chain_statements(Some(&chain), &ctx);
+    let line = &trace.steps[0].unmatched_statements[0];
+    let (_, shown) = line.split_once("group ").unwrap();
+    assert!(shown.starts_with("transit-transit-"), "{line}");
+    assert!(shown.len() <= 96 && shown.ends_with('…'), "{line}");
+}
+
+/// Statements past the 32-entry limit are counted without evaluating them
+/// again. The ones past it here would match, which the walk rejects for any
+/// statement that it does evaluate.
+#[test]
+fn omitted_statements_are_counted_without_evaluation() {
+    let mut entries = vec![
+        stmt(
+            Some(v4_entry([10, 0, 0, 0], 24)),
+            PolicyAction::Permit,
+            vec![],
+        );
+        32
+    ];
+    entries.extend(vec![stmt(None, PolicyAction::Permit, vec![]); 8]);
+    let (lines, omitted) = super::super::explain::render_unmatched_statements(
+        &entries,
+        entries.len(),
+        &plain_ctx(v4_prefix([192, 0, 2, 0], 24)),
+    );
+    assert_eq!((lines.len(), omitted), (32, 8));
+}
+
 /// The agreement matrix over 1,000 deterministic random routes and mixed
 /// TOML chains: explain reaches the real evaluator's action, attributes the
 /// same terminal member, and every tried non-matching statement is reported
