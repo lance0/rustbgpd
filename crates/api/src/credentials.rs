@@ -391,7 +391,8 @@ struct Files<'a> {
 }
 
 impl Files<'_> {
-    fn location(&self) -> String {
+    /// Names the token setting; TLS files have settings of their own.
+    fn token_location(&self) -> String {
         match self.field {
             Some(field) => format!("listener {} ({field})", self.index),
             None => format!("listener {}", self.index),
@@ -406,7 +407,7 @@ impl Files<'_> {
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let mut bytes = Zeroizing::new(Vec::new());
         let warning = read_credential(path, label, kind, self.daemon, &mut bytes)
-            .map_err(|e| format!("{}: {e}", self.location()))?;
+            .map_err(|e| format!("listener {}: {e}", self.index))?;
         if let Some(warning) = warning {
             self.warnings
                 .push(format!("listener {}: {warning}", self.index));
@@ -430,11 +431,11 @@ fn stage_listener(
             let token = bearer_token_text(&raw).map_err(|error| match error {
                 BearerTokenTextError::Empty => format!(
                     "{}: token file {name:?} is empty",
-                    files.location(),
+                    files.token_location(),
                 ),
                 BearerTokenTextError::NotCarryable => format!(
                     "{}: invalid token file {name:?}: the token must be one line of printable ASCII",
-                    files.location(),
+                    files.token_location(),
                 ),
             })?;
             Ok::<_, String>(BearerAuthSecret::from_token(token))
