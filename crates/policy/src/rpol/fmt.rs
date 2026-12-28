@@ -1122,4 +1122,27 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn comments_in_lookahead_and_statement_boundaries_format() {
+        let with_fn_comment = "import \"lib.rpol\"\nfn # keep\n f(x: u32) -> u32 { x }\n";
+        let formatted = fmt(with_fn_comment);
+        assert!(formatted.contains("# keep"), "{formatted}");
+        assert_eq!(fmt(&formatted), formatted);
+
+        for tail in [
+            "policy p { term t { accept } }",
+            "test t { route { prefix 10.0.0.0/8 } expect p == accept }",
+            "fn f(x: u32) -> u32 { x }",
+        ] {
+            let source = format!("import \"lib.rpol\"\n{tail}\n");
+            let formatted = fmt(&source);
+            assert_eq!(fmt(&formatted), formatted, "{tail}");
+        }
+
+        let for_after_set = "asn-set s { 1 }\npolicy p { term t { set med 5\nfor x in s { if x == 1 { break } }\naccept } }";
+        let formatted = fmt(for_after_set);
+        assert!(formatted.contains("for x in s"), "{formatted}");
+        assert_eq!(fmt(&formatted), formatted);
+    }
 }
