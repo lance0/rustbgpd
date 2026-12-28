@@ -3,6 +3,49 @@
 This changelog covers the independently published `rustbgpd-wire` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## 0.31.0 - Unreleased
+
+- Upgrade `rustbgpd-fsm` to 0.18 and `rustbgpd-rpki` to 0.13 if your
+  application exchanges wire types with those crates. No public type or
+  function signature changed.
+
+- **Breaking (decode behavior):** The labeled-unicast and VPN decoders ignore
+  the three reserved bits of each label entry (RFC 8277 §2.2), so
+  `MplsLabelEntry::traffic_class` is always 0 in a decoded route. Two routes
+  that differ only in those bits now compare equal. The withdrawal decoders
+  accept the 0x800000 and 0x000000 compatibility values with any reserved bits
+  set. `MplsLabelEntry::from_raw` and `raw_value` still keep all 24 bits.
+- **Breaking (decode behavior):** `UpdateMessage::parse_revised` reports
+  `ErrorDisposition::AttributeDiscard` for a BGP-LS Attribute (type 29) whose
+  only flag error is the Partial bit (RFC 9552 §8.2.2). Before, it reported
+  `TreatAsWithdraw`. Keep the routes and drop the attribute. Other wrong flags
+  on this attribute still give `TreatAsWithdraw`.
+- **Breaking (encode behavior):** The labeled-unicast and VPN encoders clear
+  the reserved label bits. A nonzero `traffic_class` up to 7 is accepted but
+  not sent.
+- **Breaking (encode behavior):** `encode_path_attributes`,
+  `UpdateMessage::try_build` and `UpdateMessage::try_build_from_attribute_iter`
+  return `EncodeError::ValueOutOfRange` in two more cases:
+  - `MpReachNlri` or `MpUnreachNlri` has an AFI/SAFI pair that this crate
+    cannot decode, such as L2VPN unicast. The field is `MP AFI/SAFI`; for VPN
+    `FlowSpec` it is still `VPN FlowSpec AFI`.
+  - `MpReachNlri::link_local_next_hop` is outside `fe80::/10`. The field is
+    `MP_REACH link-local next hop`. The check covers every family, including
+    those that send no second next hop.
+
+  Before, a release build could write these values to the wire. Use `None` or
+  a link-local address for the second next hop. Use `try_build` for unchecked
+  input: `UpdateMessage::build` panics in both cases, in release builds too.
+- `DecodeError::MalformedOptionalParameter::offset` is now always the start of
+  the enclosing parameter within the OPEN optional parameters. A malformed
+  capability inside a parameter reported 0 before, and a parameter with a wrong
+  length reported the start of its value. `Capability::decode` on its own still
+  reports 0.
+- Error text changed. A truncated OPEN parameter ends with `available: N`.
+  `DecodeError::InvalidLength` and `EncodeError::MessageTooLong` no longer name
+  a 4,096-byte limit, which was wrong for sessions with Extended Messages.
+  Match on the variants and their fields instead of the text.
+
 ## 0.30.1 - 2026-12-22
 
 - New `is_valid_ipv4_nexthop` reports whether an IPv4 address can be sent as a

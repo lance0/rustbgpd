@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "rustbgpd-fsm"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "rustbgpd-wire"
-version = "0.30.1"
+version = "0.31.0"
 dependencies = [
  "bytes",
  "criterion",

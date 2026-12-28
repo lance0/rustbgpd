@@ -18,7 +18,7 @@ Release-by-release crate changes are recorded in the [changelog](CHANGELOG.md).
 
 ## Compatibility
 
-`rustbgpd-wire` 0.30 pairs with `rustbgpd-fsm` 0.17 and `rustbgpd-rpki` 0.13.
+`rustbgpd-wire` 0.31 pairs with `rustbgpd-fsm` 0.18 and `rustbgpd-rpki` 0.13.
 Both expose wire types in their public APIs, so upgrade the three crates
 together when exchanging public wire types.
 
@@ -66,7 +66,7 @@ release's API and decode-acceptance changes are in the [changelog](CHANGELOG.md)
 | 7999 | `BLACKHOLE` well-known community (`0xFFFF_029A`, rendered as `65535:666`) |
 | 8092 | Large communities (3× u32), represented by `LargeCommunities` or the received Partial-preserving `LargeCommunitiesPartial` variant; duplicate values normalize in first-seen order |
 | 8097 | Origin Validation State Extended Community (type 0x43): `ORIGIN_VALIDATION_{VALID,NOT_FOUND,INVALID}` `ExtendedCommunity` constants with `OV_*` textual rendering. Codec only — RPKI-to-community stamping lives in the daemon |
-| 8277 | IPv4/IPv6 labeled-unicast NLRI codec (SAFI 4): label-stack + prefix encode/decode, Add-Path and withdraw forms, decoded from and encoded into `MP_REACH_NLRI` / `MP_UNREACH_NLRI` (`labeled_announced` / `labeled_withdrawn`). Session negotiation and distribution live in the daemon |
+| 8277 | IPv4/IPv6 labeled-unicast NLRI codec (SAFI 4): label-stack + prefix encode/decode, Add-Path and withdraw forms, decoded from and encoded into `MP_REACH_NLRI` / `MP_UNREACH_NLRI` (`labeled_announced` / `labeled_withdrawn`). The three reserved bits of each label are ignored on decode and cleared on encode, also in VPN NLRI. Session negotiation and distribution live in the daemon |
 | 8317 | PMSI Tunnel composite tunnel-type encoding: valid composites use an assigned base tunnel type other than 0 or 6 and require the 3-octet receiver-label prefix |
 | 8326 | `GRACEFUL_SHUTDOWN` well-known community (`0xFFFF_0000`) |
 | 8365 | EVPN over VXLAN encapsulation |
@@ -101,7 +101,7 @@ Add the published codec and its buffer type as direct dependencies:
 
 ```toml
 [dependencies]
-rustbgpd-wire = "0.30.1"
+rustbgpd-wire = "0.31.0"
 bytes = "1"
 ```
 
@@ -189,7 +189,7 @@ alongside the codec:
 
 ```toml
 [dependencies]
-rustbgpd-wire = { version = "0.30.1", features = ["tokio-codec"] }
+rustbgpd-wire = { version = "0.31.0", features = ["tokio-codec"] }
 bytes = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
 ```
