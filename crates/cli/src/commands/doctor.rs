@@ -716,11 +716,18 @@ fn redact_text(input: &str) -> String {
 }
 
 /// Text of a failed daemon RPC. `page_token` names a request field, so it alone
-/// hides nothing. The gRPC code stays readable when the message is redacted.
+/// hides nothing. The whole printed form is checked: it can end with the cause
+/// of a client-side error. The gRPC code stays readable in any case.
 fn redact_status(status: &tonic::Status) -> String {
-    let message = status.message().replace("page_token", "");
-    if redact_text(&message) == message {
-        status.to_string()
+    let clean = |text: &str| {
+        let text = text.replace("page_token", "");
+        redact_text(&text) == text
+    };
+    let printed = status.to_string();
+    if clean(&printed) {
+        printed
+    } else if clean(status.message()) {
+        format!("code: '{}', message: {:?}", status.code(), status.message())
     } else {
         format!("code: '{}', message: [REDACTED]", status.code())
     }
@@ -5106,11 +5113,12 @@ fn daemon_healthy_check(
                     error.message()
                 ),
                 (None, Some(miss)) => format!(
-                    "health RPC failed: {error} (retried once after the first attempt was \
+                    "health RPC failed: {} (retried once after the first attempt was \
                      unavailable: {})",
+                    redact_status(error),
                     miss.message()
                 ),
-                (None, None) => format!("health RPC failed: {error}"),
+                (None, None) => format!("health RPC failed: {}", redact_status(error)),
             },
         ),
     };
@@ -5405,8 +5413,9 @@ fn upgrade_transaction_check(
                      follow its own documented upgrade procedure"
                 ),
                 _ => format!(
-                    "GetConfigTransactionStatus failed: {error} — {INCOMPLETE_EVIDENCE}; rerun \
-                     once the daemon answers"
+                    "GetConfigTransactionStatus failed: {} — {INCOMPLETE_EVIDENCE}; rerun \
+                     once the daemon answers",
+                    redact_status(error)
                 ),
             });
         }
@@ -5820,7 +5829,10 @@ async fn run_with_deadlines(
                 Err(e) => {
                     let check = daemon_healthy_check(Err(&e), health_first_miss.as_ref());
                     reporter.record(check.name, check.status, check.detail)?;
-                    sections.insert("system", format!("partial: health RPC failed: {e}"));
+                    sections.insert(
+                        "system",
+                        format!("partial: health RPC failed: {}", redact_status(&e)),
+                    );
                 }
             }
 
@@ -5870,7 +5882,10 @@ async fn run_with_deadlines(
                         &e,
                     );
                     reporter.record(check.name, check.status, check.detail)?;
-                    sections.insert("system", format!("partial: global RPC failed: {e}"));
+                    sections.insert(
+                        "system",
+                        format!("partial: global RPC failed: {}", redact_status(&e)),
+                    );
                 }
             }
 
@@ -5910,8 +5925,11 @@ async fn run_with_deadlines(
                         &e,
                     );
                     reporter.record(check.name, check.status, check.detail)?;
-                    sections.insert("system", format!("partial: metrics RPC failed: {e}"));
-                    metrics_error = Some(format!("metrics RPC failed: {e}"));
+                    sections.insert(
+                        "system",
+                        format!("partial: metrics RPC failed: {}", redact_status(&e)),
+                    );
+                    metrics_error = Some(format!("metrics RPC failed: {}", redact_status(&e)));
                 }
             }
 
@@ -5937,7 +5955,7 @@ async fn run_with_deadlines(
                 Err(error) => reporter.record(
                     "daemon.last_sighup_reload",
                     CheckStatus::Warn,
-                    format!("last SIGHUP receipt unavailable: {error}"),
+                    format!("last SIGHUP receipt unavailable: {}", redact_status(&error)),
                 )?,
             }
             match rpc_with_timeout(
@@ -5973,7 +5991,9 @@ async fn run_with_deadlines(
                                 )
                                 .await
                                 .map(tonic::Response::into_inner)
-                                .map_err(|e| format!("ListCaches RPC failed: {e}"));
+                                .map_err(|e| {
+                                    format!("ListCaches RPC failed: {}", redact_status(&e))
+                                });
                                 for check in rpki_cache_session_checks(
                                     &rpki_caches,
                                     inventory.as_ref().map_err(String::as_str),
@@ -6030,9 +6050,15 @@ async fn run_with_deadlines(
                     reporter.record(check.name, check.status, check.detail)?;
                     sections.insert(
                         "config",
-                        format!("unavailable: effective-config RPC failed: {e}"),
+                        format!(
+                            "unavailable: effective-config RPC failed: {}",
+                            redact_status(&e)
+                        ),
                     );
-                    effective_config_error = Some(format!("effective-config RPC failed: {e}"));
+                    effective_config_error = Some(format!(
+                        "effective-config RPC failed: {}",
+                        redact_status(&e)
+                    ));
                 }
             }
 
@@ -6098,7 +6124,10 @@ async fn run_with_deadlines(
                         &e,
                     );
                     reporter.record(check.name, check.status, check.detail)?;
-                    sections.insert("peers", format!("partial: BFD RPC failed: {e}"));
+                    sections.insert(
+                        "peers",
+                        format!("partial: BFD RPC failed: {}", redact_status(&e)),
+                    );
                     false
                 }
             };
@@ -6645,9 +6674,15 @@ async fn run_with_deadlines(
                     sections.insert(
                         "peers",
                         if bfd_collected {
-                            format!("partial: BFD collected; neighbor RPC failed: {e}")
+                            format!(
+                                "partial: BFD collected; neighbor RPC failed: {}",
+                                redact_status(&e)
+                            )
                         } else {
-                            format!("unavailable: BFD and neighbor RPCs failed: {e}")
+                            format!(
+                                "unavailable: BFD and neighbor RPCs failed: {}",
+                                redact_status(&e)
+                            )
                         },
                     );
                 }
@@ -7619,6 +7654,30 @@ address = "192.0.2.1"
         assert!(!advisory.contains("metrics.lines()"));
     }
 
+    /// Every failed RPC is printed through [`redact_status`], here and in the
+    /// submodules. An inline `failed: {error}` placeholder prints it unchecked.
+    #[test]
+    fn failed_rpcs_are_never_printed_unchecked() {
+        let submodules = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/doctor");
+        let mut sources = vec![production_source().to_string()];
+        for entry in fs::read_dir(submodules).unwrap() {
+            let source = fs::read_to_string(entry.unwrap().path()).unwrap();
+            sources.push(source.split("\nmod tests {").next().unwrap().to_string());
+        }
+        assert!(sources.len() > 1);
+        let unchecked: Vec<&str> = sources
+            .iter()
+            .flat_map(|source| source.lines())
+            .filter(|line| line.contains("failed: {e"))
+            .collect();
+        assert!(unchecked.is_empty(), "{unchecked:#?}");
+
+        let status = tonic::Status::internal("bearer abc123");
+        let detail = daemon_healthy_check(Err(&status), None).detail;
+        assert!(!detail.contains("abc123"), "{detail}");
+        assert!(detail.contains("health RPC failed: code: "), "{detail}");
+    }
+
     /// The effective config can approach 384 MiB. Reintroducing either the
     /// bundle copy or the probe-source copy adds `toml_text.clone()` to the
     /// production half and makes this structural allocation fence red.
@@ -7832,6 +7891,15 @@ address = "192.0.2.1"
             assert!(text.contains(&Code::Unauthenticated.to_string()), "{text}");
             assert!(text.ends_with("message: [REDACTED]"), "{text}");
         }
+        // The printed form also names the cause of a client-side error.
+        let mut status = tonic::Status::unknown("transport error");
+        status.set_source(std::sync::Arc::new(std::io::Error::other("reset by peer")));
+        let text = redact_status(&status);
+        assert!(text.contains("reset by peer"), "{text}");
+        status.set_source(std::sync::Arc::new(std::io::Error::other("Bearer abc123")));
+        let text = redact_status(&status);
+        assert!(!text.contains("abc123"), "{text}");
+        assert!(text.contains("transport error"), "{text}");
     }
 
     #[test]
