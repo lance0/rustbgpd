@@ -1351,14 +1351,13 @@ resolved.
 - **A reflector keeps a route whose next hop left the IGP.** Best-path
   selection does not check whether a next hop resolves
   ([RFC 4271 §9.1.2.1](rfc-notes.md#9121--route-resolvability-condition)).
-  If an exit fails, the reflector keeps sending its preferred path until
-  the hold timer ends the session, and longer if graceful restart retains
-  the routes. A client that gets only this path has no route, even if
-  another exit announces the prefix. A second rustbgpd reflector does not
-  help. For unicast, FRR and BIRD reflectors switch when the IGP does.
-  Clients that receive both paths through Add-Path can switch on their
-  own. Test this before replacing both reflectors; see
-  [failure modes](../cookbook/route-reflector.md#failure-modes).
+  If BGP stays up, both reflectors can keep advertising only the
+  unreachable path indefinitely. After a silent crash, the hold timer
+  can delay failover and graceful restart can extend the wait. FRR and
+  BIRD reflectors switched unicast paths when their IGP lost the exit,
+  but not when a default or static route still resolved the next hop.
+  Before replacing both reflectors, [test Add-Path and multihop
+  BFD](../cookbook/route-reflector.md#prepare-for-the-failure-of-an-exit).
 
 - **An export-policy change can finish after the reload returns.** With
   at least 10,000 unicast routes, eligible clients outside update groups

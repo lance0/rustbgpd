@@ -305,6 +305,90 @@ update-group gauges):
 | `bgp_rib_outbound_registered_peers` | outbound registrations; expect the established peer count in steady state, including non-clients |
 | `bgp_session_state_transitions_total` | flat outside maintenance |
 
+## Prepare for the failure of an exit
+
+Two reflectors can both send only the preferred exit, even after its
+loopback leaves the IGP. Change one reflector at a time. Test with traffic
+from a client: `rbgp health` and `/readyz` can stay green throughout.
+
+**Give clients the alternate first.** On both reflectors, add this to the
+client group above. Reloading this change resets the affected sessions.
+
+```toml
+[peer_groups.rr-clients.add_path]
+send = true
+send_max = 2
+```
+
+Enable receive from **both** reflectors for each family. FRR 10.7.1
+offers it by default. For example, with the loopback neighbors already
+defined under `router bgp 65000`, activate IPv4 on both:
+
+```text
+address-family ipv4 unicast
+ neighbor 10.239.0.1 activate
+ neighbor 10.239.0.2 activate
+exit-address-family
+```
+
+On BIRD 3.4.1, put this inside each receiving channel on both BGP
+protocols, keeping the channel's IGP table and import policy:
+
+```text
+add paths rx;
+```
+
+Check one shared prefix with `show bgp ipv4 unicast 100.64.0.1/32` on FRR
+or `show route table igp4 for 100.64.0.1 all` on BIRD (use your table).
+For **each** reflector, look for two different, resolvable next hops
+(`10.239.0.11` and `10.239.0.12` here). Two path IDs can still point to
+one exit. The client can switch locally once its IGP loses the preferred
+next hop. Add-Path itself does not detect failure.
+
+**Detect a silent exit faster.** [BFD is alpha](../reference/stability.md#narrow-stable-daemon-surface).
+Define this profile once on each reflector. A new profile requires a restart.
+
+```toml
+[[bfd_profiles]]
+name = "fast"
+min_tx_interval = 300
+min_rx_interval = 300
+multiplier = 3
+```
+
+In each exit's static `[[neighbors]]` entry on both reflectors, set:
+
+```toml
+bfd = { profile = "fast", multihop = true }
+```
+
+Source BFD from each reflector's loopback with `listen_addresses`.
+Configure [multihop BFD](../reference/configuration.md#bfd-rfc-5880--5881--5882--5883)
+back to both reflectors on each exit, using the exit loopback, 300 ms each
+way and multiplier 3. Allow UDP/4784. Check `rbgp bfd` for both exits **Up**.
+A timeout after BFD reaches Up ends BGP without graceful restart (GR)
+retention. BFD misses failures that leave its own path working.
+
+**Choose the fallback timers.** If an exit goes silent without resetting
+TCP, single-path clients without BFD wait for the reflector's hold timer.
+A shorter `hold_time` helps only if BGP stops hearing from the exit. If
+keepalives continue, the wait can be indefinite. Set
+`graceful_restart = false` toward exits that cannot keep forwarding, or
+[cap the extra wait](../reference/configuration.md#graceful-restart-rfc-4724)
+with `gr_peer_restart_time_max` if you need GR.
+
+In a small lab with a 4 s OSPF dead interval, a 90 s hold and 15 s of
+unicast GR, median loss of delivery after a silent crash was **101.41 s**
+with one path, **3.46 s** with Add-Path and **1.16 s** with Add-Path plus
+BFD (worst stream per run, 5–6 runs, IPv4, IPv6 and VPNv4). With only
+the loopback withdrawn, Add-Path clients missed no probes at 10 ms spacing.
+[Try both failures with and without Add-Path](../../tests/interop/exit-failure/README.md).
+
+**On return**, both reflectors can advertise the preferred exit before
+clients can use it, displacing the working alternate. Before restoring
+preference, check the exit loopback in each client's IGP, the VPN label
+path where applicable, and delivery through that exit.
+
 ## Failure modes
 
 **Sessions stay Active or work only when the client connects first.**
@@ -353,11 +437,9 @@ loop, check `bgp_rr_loop_detected_total` on the receiving router.
 
 **The preferred next hop disappears from the IGP but BGP stays up.**
 Standard best-path selection does not check the host's routing table for
-next-hop reachability. For example, if two exits advertise the same prefix
-with `LOCAL_PREF` 200 and 150, the reflector can keep advertising only the
-200 path after its next hop becomes unreachable. A client can reject that
-path and have no route. A second reflector with the same inputs can hide
-the same alternate. A green `rbgp health` or `/readyz` does not test forwarding.
+next-hop reachability. With `LOCAL_PREF` 200 and 150, both reflectors can
+keep advertising only the unreachable 200 path. See
+[Prepare for the failure of an exit](#prepare-for-the-failure-of-an-exit).
 
 Before replacing the second RR, withdraw just the preferred next hop in
 an isolated trial. Keep both BGP sessions up. Compare `rbgp rib --prefix

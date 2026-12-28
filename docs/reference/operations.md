@@ -4634,6 +4634,15 @@ the table is rebuilt. A zero advertised-count for a peer whose received-count
 is still high is the expected shape of a restart in progress, not a lost
 table.
 
+**How long can a failed peer's routes stay preferred?** While the session
+is Established, check `Negotiated Hold Time` and `GR When Peer Restarts`
+in `rbgp neighbor <address>`. For a silent failure detected by the hold
+timer, add the remaining hold time to the effective retention shown for
+the peer's GR families. The default `gr_peer_restart_time_max` of 4095
+seconds lets the peer's full advertised Restart Time apply. After reconnect,
+`gr_stale_routes_time` bounds a different wait, for End-of-RIB.
+See [GR timers and exceptions](configuration.md#graceful-restart-rfc-4724).
+
 The roster and its family gates are fixed at startup. A family added to a
 roster peer by a reload (SIGHUP, config transaction or gRPC) during the
 restart window gets no waiter and no End-of-RIB grace hold for that family.

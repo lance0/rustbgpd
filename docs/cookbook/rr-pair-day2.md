@@ -15,6 +15,10 @@ own `listen_addresses` when copying config between them. The pair can
 share a `cluster_id`, not a TCP endpoint. Verify the non-client session
 between them as well as the client sessions.
 
+Before changing exit sessions, [test the loss and return of an
+exit](route-reflector.md#prepare-for-the-failure-of-an-exit). Verify that
+clients can use the alternate through either reflector alone.
+
 ## GR settings sanity
 
 The RR can retain routes while a client restarts. To keep eligible routes
