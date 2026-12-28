@@ -382,6 +382,12 @@ Exit `3` is the fail-stale case the pipeline exists for: a transient
 upstream outage must never strip a member's filters, so nothing is
 emitted and the daemon keeps serving the last good generation.
 
+The rendered config does not set `prometheus_addr`. Check `rbgp metrics`
+over the local socket before relying on the
+[dashboard and alerts](../how-to/grafana.md). They need a scrape target;
+the generated config alone does not serve `/metrics`. Do not rely on a
+hand edit to `config.toml` surviving the next refresh.
+
 Alert on the age of `render-receipt.json` — a pipeline stuck for more
 than a couple of refresh intervals should page. The matching
 daemon-side signal is `bgp_policy_generation_loaded_timestamp_seconds`
@@ -446,12 +452,12 @@ sidecar, which serves a Birdwatcher-shaped REST subset from the daemon's gRPC
 API —
 status, peers, a member's accepted routes, the filtered-route view
 above, and a noexport view (routes withheld from a member, each named
-by the export gate that stopped it, tagged `64496:65521:<id>`). For the
-filtered view it synthesizes one reject-reason large
-community (`64496:65520:<id>`, one stable id per reason token) on each
-route, matchable by Alice-LG's `[rejection_reasons]` config exactly
-like arouteserver's reject-reason tagging on BIRD; the adapter README
-carries the mapping table and a ready Alice-LG config snippet.
+by the export gate that stopped it, tagged `64496:65521:<id>`). By
+default the filtered view uses the adapter's own reason IDs
+(`64496:65520:<id>`). For example, both an IRR prefix rejection and
+an RPKI-invalid policy rejection get ID `1` (denied by import policy).
+Use the adapter README's Alice-LG labels for this mode, not the labels
+from an ARouteServer site.
 
 ```bash
 cargo run --release -p birdwatcher-adapter -- \
@@ -459,7 +465,16 @@ cargo run --release -p birdwatcher-adapter -- \
     --listen 0.0.0.0:8080
 ```
 
-The owner-only socket is convenient but grants operator-tier `local-operator`;
+For a site using `tag_and_reject`, pass
+`--arouteserver-reject-communities-file /etc/rustbgpd/birdwatcher-reject-communities.json`
+at startup to use the site's namespaces and labels instead. Restart the
+adapter when the file changes. Check `/routes/filtered/<member-ip>`:
+an ordinary IRR prefix rejection can carry causes `0` and `12`, but an
+RPKI-invalid rejection gets only the generic `0`, not BIRD's `14`.
+Check `reject_reason_detail` and `rpki_validation` or use
+`rbgp rib received <member-ip> --rejected` for the decision.
+
+The generated socket grants the adapter the `operator` role;
 the adapter README shows a dedicated token-authenticated `observer` listener
 for least privilege. The filtered view reads rejected-route retention
 (`[policy.reject_retention]`), which is on by default; keep it enabled. The noexport
