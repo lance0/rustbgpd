@@ -5,6 +5,14 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.13.0 - Unreleased
 
+- `RtrClient` enables TCP keepalives on its connections, removes expired data
+  before the first query on a connection, and keeps sending Reset Queries after
+  error code 2 (No Data Available).
+- A conflicting session ID in an unsolicited Cache Response or End of Data, or
+  in a duplicate Cache Response, now makes `RtrClient` send Error Report code
+  0, close the connection and flush that cache's data. A changed session ID in
+  the answer to a Serial Query still leads to a Reset Query, and the held data
+  stays in use meanwhile.
 - **Breaking:** `VrpManager` sends one `ValidationTableUpdate` for each
   change, with the VRP table, the ASPA table, or both. `VrpManager::new`
   takes one `mpsc::Sender<ValidationTableUpdate>`, and `with_aspa_tx` is

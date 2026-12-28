@@ -158,43 +158,45 @@ test leave-usual-preference {
 
 # Transparent route-server export: repeat the advertising member's ASN,
 # not the server's. Consume all three global signals, highest count wins.
-community-set prepend-requests { 64496:101..103:0 }
+# Do not use 101 to 103 here: with the server ASN first, the daemon acts on
+# those itself for route-server clients, and the path is prepended twice.
+community-set prepend-requests { 64496:201..203:0 }
 
 policy member-prepend {
     term consume { remove large-community in prepend-requests }
     term highest {
-        if route.large-communities has 64496:103:0 {
+        if route.large-communities has 64496:203:0 {
             prepend as path-first 3
-        } else if route.large-communities has 64496:102:0 {
+        } else if route.large-communities has 64496:202:0 {
             prepend as path-first 2
-        } else if route.large-communities has 64496:101:0 {
+        } else if route.large-communities has 64496:201:0 {
             prepend as path-first 1
         }
     }
 }
 
 test take-largest-request {
-    route { as-path "65551 64498"; large-communities [64496:101:0, 64496:103:0, 64497:103:0] }
-    expect member-prepend == accept with only prepend as 65551 3, removes large-community 64496:101:0, removes large-community 64496:103:0
+    route { as-path "65551 64498"; large-communities [64496:201:0, 64496:203:0, 64497:203:0] }
+    expect member-prepend == accept with only prepend as 65551 3, removes large-community 64496:201:0, removes large-community 64496:203:0
 }
 
 test single-prepend {
-    route { as-path "64497"; large-communities [64496:101:0] }
-    expect member-prepend == accept with only prepend as 64497 1, removes large-community 64496:101:0
+    route { as-path "64497"; large-communities [64496:201:0] }
+    expect member-prepend == accept with only prepend as 64497 1, removes large-community 64496:201:0
 }
 
 test double-prepend {
-    route { as-path "64497"; large-communities [64496:102:0] }
-    expect member-prepend == accept with only prepend as 64497 2, removes large-community 64496:102:0
+    route { as-path "64497"; large-communities [64496:202:0] }
+    expect member-prepend == accept with only prepend as 64497 2, removes large-community 64496:202:0
 }
 
 test no-request {
-    route { as-path "64497"; large-communities [64497:101:0] }
+    route { as-path "64497"; large-communities [64497:201:0] }
     expect member-prepend == accept with only without prepend
 }
 
 test no-member-to-prepend {
-    route { as-path ""; large-communities [64496:102:0] }
+    route { as-path ""; large-communities [64496:202:0] }
     expect member-prepend == error absent-prepend-operand
 }
 

@@ -183,7 +183,7 @@ docs/perf/artifacts/route-server-1000-2026-07/gen-a.rpol 48 faf50c281c6045e3
 docs/perf/artifacts/route-server-1000-2026-07/gen-b.rpol 48 faf50c281c6045e3
 docs/perf/artifacts/route-server-1000-2026-07/member.rpol 48 faf50c281c6045e3
 examples/manrs-action1/member-a-irr.rpol 86 73ff724b11676353
-examples/policy-filters.rpol 826 b415831e79844d33
+examples/policy-filters.rpol 826 5cc9e6b445914c3a
 examples/route-server/hygiene.rpol 550 35c0ffcd35ee32de
 tests/fixtures/v1-stable/v0.50.0/route-server/hygiene.rpol 167 cb735e65acc840ac
 tests/fixtures/v1-stable/v0.51.0/route-server/hygiene.rpol 189 34d50a185ba65509

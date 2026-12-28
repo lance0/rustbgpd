@@ -278,6 +278,17 @@ control tags before export. Guards read the **received** communities, so
 `member-prepend` can still find the request after staging its removal.
 Use these conventions only where members have agreed on their meaning.
 
+`member-prepend` reads `64496:201:0` to `64496:203:0`. Do not change `201` to
+`203` into `101` to `103`. With the server ASN first, those are the daemon's
+own [prepend controls](../reference/configuration.md#route-server-control-communities-rfc-7947-232--rfc-8195-rs_control_communities),
+on by default for route-server clients (`rs_control_communities`). The daemon
+reads them from the received route, so removing the tag in an export policy
+does not stop it. A policy that reads the same tag prepends a second time. If
+the built-in controls do what you need, use them and leave this filter out.
+
+`suppress-to` reads the same `RS:0:PEER` tag as the built-in block. That is
+safe: both withhold the route.
+
 ## Failure modes
 
 **`--check` fails after an `.rpol` edit but the daemon is still
