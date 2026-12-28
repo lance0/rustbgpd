@@ -1065,7 +1065,7 @@ fn every_recover_verb_refuses_outside_manual_recovery() {
             assert_eq!(
                 stderr,
                 format!(
-                    "rs-config-render: recover {}: no host fence for this binding; nothing to recover\n",
+                    "rs-config-render: recover {}: ixp-manager-host-fence.json is absent; nothing to recover\n",
                     verb[0]
                 )
             );
@@ -1078,7 +1078,7 @@ fn every_recover_verb_refuses_outside_manual_recovery() {
         let (code, _, stderr) = rig.recover_cli(verb, true, Some("http://127.0.0.1:9"));
         assert_eq!(code, 2, "{verb:?}: {stderr}");
         assert!(
-            stderr.contains("lifecycle state is resumable, not manual recovery"),
+            stderr.contains("ixp-manager-lifecycle.json is resumable, not manual recovery"),
             "{stderr}"
         );
     }
@@ -1516,7 +1516,7 @@ fn a_plain_activate_exit_5_recovers_without_a_journal_or_connection() {
     let (code, _, stderr) = rig.recover_cli(&["release-lock", "--rolled-back"], true, None);
     assert_eq!(code, 2);
     assert!(
-        stderr.contains("no lifecycle journal; no upstream lock is owed"),
+        stderr.contains("no ixp-manager-lifecycle.json exists; no upstream lock is owed"),
         "{stderr}"
     );
     let (code, dry, _) = rig.recover_cli(&["clear"], false, None);
@@ -1629,7 +1629,7 @@ fn a_journal_write_failure_before_the_callback_exits_5_and_sends_nothing() {
     assert_eq!(code, 5, "{stderr}");
     assert!(lines.is_empty(), "{lines:?}");
     assert!(
-        stderr.contains("lifecycle journal could not be written"),
+        stderr.contains("ixp-manager-lifecycle.json could not be written"),
         "{stderr}"
     );
     assert_eq!(rig.journal_value(), before, "journal unchanged");
@@ -1713,7 +1713,7 @@ fn a_fence_write_failure_exits_5_and_leaves_a_fence_only_a_hand_can_clear() {
         assert_eq!(code, 2, "{verb:?}: {stderr}");
         assert!(lines.is_empty());
         assert!(
-            stderr.contains("host fence is unreadable; inspect it before recovering"),
+            stderr.contains("ixp-manager-host-fence.json is unreadable; inspect it and remove it by hand before recovering"),
             "{stderr}"
         );
     }

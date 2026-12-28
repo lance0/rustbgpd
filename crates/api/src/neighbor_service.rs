@@ -3596,6 +3596,84 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn graceful_shutdown_maps_manager_refusals_to_their_status_codes() {
+        for (reply_error, expected_code, expected_message) in [
+            (
+                crate::peer_types::SetGshutError::PeerNotFound(PeerKey::new(
+                    "10.0.0.2".parse().unwrap(),
+                    None,
+                )),
+                tonic::Code::NotFound,
+                "peer 10.0.0.2 not found",
+            ),
+            (
+                crate::peer_types::SetGshutError::Internal(
+                    "graceful-shutdown dispatch failed".to_owned(),
+                ),
+                tonic::Code::Internal,
+                "graceful-shutdown dispatch failed",
+            ),
+        ] {
+            let (peer_tx, mut peer_rx) = mpsc::channel(4);
+            let (rib_tx, _rib_rx) = mpsc::channel(1);
+            let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
+            let responder = tokio::spawn(async move {
+                let Some(PeerManagerCommand::SetGracefulShutdown {
+                    peer,
+                    enabled,
+                    reply,
+                }) = peer_rx.recv().await
+                else {
+                    panic!("expected SetGracefulShutdown");
+                };
+                assert_eq!(peer, Some(PeerKey::new("10.0.0.2".parse().unwrap(), None)));
+                assert!(enabled);
+                let _ = reply.send(Err(reply_error));
+            });
+            let error = svc
+                .set_graceful_shutdown(Request::new(proto::SetGracefulShutdownRequest {
+                    address: "10.0.0.2".into(),
+                    interface: String::new(),
+                    enabled: true,
+                }))
+                .await
+                .unwrap_err();
+            responder.await.unwrap();
+            assert_eq!(error.code(), expected_code, "{error}");
+            assert_eq!(error.message(), expected_message);
+        }
+    }
+
+    #[tokio::test]
+    async fn compare_address_on_an_unbound_interface_only_neighbor_is_refused() {
+        let (svc, _roster, responder) = scoped_selector_service(&[], vec![unbound_swp1()]);
+        for request in [
+            proto::GetNeighborStateRequest {
+                interface: "swp1".into(),
+                compare_address: "192.0.2.2".into(),
+                ..Default::default()
+            },
+            proto::GetNeighborStateRequest {
+                address: "fe80::3%swp1".into(),
+                compare_address: "192.0.2.2".into(),
+                ..Default::default()
+            },
+        ] {
+            let error = svc
+                .get_neighbor_state(Request::new(request))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+            assert_eq!(
+                error.message(),
+                "the interface-only neighbor on swp1 has no bound address to compare"
+            );
+        }
+        drop(svc);
+        assert_eq!(responder.await.unwrap(), (2, Vec::new()));
+    }
+
     /// A service whose roster holds `keys`, and a peer manager that answers
     /// every `ListPeers` with `rows` and reports each other command's
     /// selected neighbor.

@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -28,6 +29,9 @@ pub enum Status {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Refused(&'static str),
+    /// A published `current` generation fails verification; carries the
+    /// underlying reason so the operator sees what is wrong.
+    CurrentInvalid(&'static str),
     RolledBack,
     RecoveryRequired,
 }
@@ -35,9 +39,27 @@ pub enum Error {
 impl Error {
     pub const fn exit_code(&self) -> Exit {
         match self {
-            Self::Refused(_) => Exit::Refused,
+            Self::Refused(_) | Self::CurrentInvalid(_) => Exit::Refused,
             Self::RolledBack => Exit::RolledBack,
             Self::RecoveryRequired => Exit::ManualRecovery,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(reason) => formatter.write_str(reason),
+            Self::CurrentInvalid(reason) => write!(
+                formatter,
+                "current generation is invalid ({reason}); re-point current or restore the generation under generations/"
+            ),
+            Self::RolledBack => {
+                formatter.write_str("candidate not applied; prior generation restored")
+            }
+            Self::RecoveryRequired => {
+                formatter.write_str("recovery required; inspect private activation state")
+            }
         }
     }
 }
@@ -50,7 +72,7 @@ pub fn activate(_: &Options<'_>) -> Result<Status, Error> {
 #[cfg(unix)]
 mod unix {
     use super::{Error, Options, Status};
-    use crate::ixp_manager_host::{self, Binding, Guard, RenderBinding};
+    use crate::ixp_manager_host::{self, Binding, Guard, LockTexts, RenderBinding};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +106,32 @@ mod unix {
     const MULTI: &str = "multi_address_clients";
     const MAX_DIFF_TOML_BYTES: usize = 4_194_299;
     const REFUSAL_KEYS: &[&str] = &["status", "active_ui_filters", SKINS, MULTI];
+    const TREE_UNREADABLE: &str = "candidate tree is unreadable; re-render the candidate";
+    const CANDIDATE_UNREADABLE: &str = "candidate file is unreadable; re-render the candidate";
+    const POLICY_PATH: &str =
+        "policy paths in config.toml must stay inside the generation; re-render the candidate";
+    const STATE_PATH_UTF8: &str = "state directory path is not UTF-8; check --state-dir";
+    const GEN_CONFIG_INVALID: &str =
+        "generation config.toml is invalid; restore or re-render the generation";
+    const STAGE_CREATE: &str = "cannot stage a generation under generations; check state directory permissions and free space";
+    const STAGE_SYNC: &str =
+        "cannot sync a staged generation under generations; check permissions and free space";
+    const CURRENT_TEMP: &str = "cannot create the temporary current symlink; check state directory permissions and free space";
+    const CURRENT_UNREADABLE: &str =
+        "current generation symlink is unreadable; re-point current to a published generation";
+    const CURRENT_SYMLINK: &str =
+        "current must be a relative generations/<digest> symlink; re-point current";
+    const CURRENT_TARGET_INVALID: &str =
+        "current generation target is invalid; re-point current to generations/<digest>";
+    const COMPARISON_STAGE: &str = "cannot stage a runtime comparison file in the state directory; check permissions and free space";
+    const LOCK_PRIVATE: &str = "activation.lock is not a private mode-0600 regular file; fix its mode or remove it while no activation runs";
+    const ACTIVATION_LOCK_TEXTS: LockTexts = LockTexts {
+        create: "cannot create activation.lock; make the state directory mode 0700 and writable",
+        open: LOCK_PRIVATE,
+        private: LOCK_PRIVATE,
+        busy: "another activation holds activation.lock; wait for it to finish",
+        failed: "cannot lock activation.lock; remove it while no activation runs",
+    };
     type AResult<T> = Result<T, Error>;
 
     pub(crate) struct Verified {
@@ -139,20 +187,22 @@ mod unix {
         files: &mut BTreeSet<String>,
         dirs: &mut BTreeSet<String>,
     ) -> AResult<()> {
-        for entry in
-            fs::read_dir(directory).map_err(|_| Error::Refused("candidate tree is unreadable"))?
-        {
-            let entry = entry.map_err(|_| Error::Refused("candidate tree is unreadable"))?;
+        for entry in fs::read_dir(directory).map_err(|_| Error::Refused(TREE_UNREADABLE))? {
+            let entry = entry.map_err(|_| Error::Refused(TREE_UNREADABLE))?;
             let path = entry.path();
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|_| Error::Refused("candidate tree escaped"))?;
+            let relative = path.strip_prefix(root).map_err(|_| {
+                Error::Refused(
+                    "candidate path escapes the candidate directory; re-render the candidate",
+                )
+            })?;
             let name = relative
                 .to_str()
-                .ok_or(Error::Refused("candidate path is not UTF-8"))?
+                .ok_or(Error::Refused(
+                    "candidate path is not UTF-8; re-render the candidate",
+                ))?
                 .replace('\\', "/");
-            let metadata = fs::symlink_metadata(&path)
-                .map_err(|_| Error::Refused("candidate tree is unreadable"))?;
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|_| Error::Refused(TREE_UNREADABLE))?;
             if metadata.file_type().is_dir() && private(&path, true, 0o700) {
                 dirs.insert(name);
                 walk(root, &path, files, dirs)?;
@@ -160,7 +210,7 @@ mod unix {
                 files.insert(name);
             } else {
                 return Err(Error::Refused(
-                    "candidate entries must be private regular files or directories",
+                    "candidate entries must be mode-0600 regular files or mode-0700 directories; re-render the candidate",
                 ));
             }
         }
@@ -170,16 +220,20 @@ mod unix {
     pub(crate) fn verify_candidate(root: &Path, binding: &Binding) -> AResult<Verified> {
         if !private(root, true, 0o700) || !private(&root.join(RECEIPT), false, 0o600) {
             return Err(Error::Refused(
-                "candidate and receipt must be private regular paths",
+                "candidate directory and render-receipt.json must be private regular paths; re-render the candidate",
             ));
         }
-        let receipt_bytes = fs::read(root.join(RECEIPT))
-            .map_err(|_| Error::Refused("render receipt is unreadable"))?;
+        let receipt_bytes = fs::read(root.join(RECEIPT)).map_err(|_| {
+            Error::Refused("render-receipt.json is unreadable; re-render the candidate")
+        })?;
         if receipt_bytes.len() > 1024 * 1024 {
-            return Err(Error::Refused("render receipt is oversized"));
+            return Err(Error::Refused(
+                "render-receipt.json is oversized; re-render the candidate",
+            ));
         }
-        let receipt: Value = serde_json::from_slice(&receipt_bytes)
-            .map_err(|_| Error::Refused("render receipt is invalid"))?;
+        let receipt: Value = serde_json::from_slice(&receipt_bytes).map_err(|_| {
+            Error::Refused("render-receipt.json is invalid; re-render the candidate")
+        })?;
         let irrdb_keys = receipt.as_object().is_some_and(|object| {
             IRRDB_ROOT_KEYS
                 .iter()
@@ -252,27 +306,41 @@ mod unix {
                 .as_str()
                 .is_some_and(|value| value.starts_with("rustbgpd "))
         {
-            return Err(Error::Refused("render receipt contract does not match"));
+            return Err(Error::Refused(
+                "render-receipt.json contract does not match; re-render the candidate",
+            ));
         }
         let receipt_binding: RenderBinding = serde_json::from_value(receipt["host"].clone())
-            .map_err(|_| Error::Refused("render receipt host binding is invalid"))?;
+            .map_err(|_| {
+                Error::Refused(
+                    "render-receipt.json host binding is invalid; re-render the candidate for this handle",
+                )
+            })?;
         if receipt_binding != binding.render_binding()
             || receipt["input"]["router_handle"] != binding.router_handle
         {
-            return Err(Error::Refused("render receipt host binding does not match"));
+            return Err(Error::Refused(
+                "render-receipt.json host binding does not match; re-render the candidate for this handle",
+            ));
         }
         let generated = receipt["generated_files"]
             .as_object()
-            .ok_or(Error::Refused("render receipt file map is invalid"))?;
+            .ok_or(Error::Refused(
+                "render-receipt.json file map is invalid; re-render the candidate",
+            ))?;
         let mut expected_dirs = BTreeSet::new();
         let mut hashes = BTreeMap::new();
         for (name, value) in generated {
             let hash = value
                 .as_str()
                 .filter(|value| valid_digest(value))
-                .ok_or(Error::Refused("render receipt file hash is invalid"))?;
+                .ok_or(Error::Refused(
+                    "render-receipt.json file hash is invalid; re-render the candidate",
+                ))?;
             if !safe_relative(name) || name == RECEIPT {
-                return Err(Error::Refused("render receipt file path is unsafe"));
+                return Err(Error::Refused(
+                    "render-receipt.json file path is unsafe; re-render the candidate",
+                ));
             }
             let mut parent = Path::new(name).parent();
             while let Some(path) = parent.filter(|path| !path.as_os_str().is_empty()) {
@@ -282,7 +350,9 @@ mod unix {
             hashes.insert(name.clone(), hash.to_owned());
         }
         if !hashes.contains_key("config.toml") || hashes.is_empty() {
-            return Err(Error::Refused("render receipt omits config.toml"));
+            return Err(Error::Refused(
+                "render-receipt.json omits config.toml; re-render the candidate",
+            ));
         }
         let mut actual_files = BTreeSet::new();
         let mut actual_dirs = BTreeSet::new();
@@ -291,16 +361,18 @@ mod unix {
         expected_files.insert(RECEIPT.to_owned());
         if actual_files != expected_files || actual_dirs != expected_dirs {
             return Err(Error::Refused(
-                "candidate tree differs from the render receipt",
+                "candidate tree differs from render-receipt.json; re-render the candidate",
             ));
         }
         let mut identity = Sha256::new();
         let mut config = Vec::new();
         for (name, expected) in &hashes {
-            let bytes = fs::read(root.join(name))
-                .map_err(|_| Error::Refused("candidate file is unreadable"))?;
+            let bytes =
+                fs::read(root.join(name)).map_err(|_| Error::Refused(CANDIDATE_UNREADABLE))?;
             if digest(&bytes) != *expected {
-                return Err(Error::Refused("candidate file hash mismatch"));
+                return Err(Error::Refused(
+                    "candidate file hash mismatch; re-render the candidate",
+                ));
             }
             identity.update(name.as_bytes());
             identity.update([0]);
@@ -311,9 +383,9 @@ mod unix {
             }
         }
         let config_text = std::str::from_utf8(&config)
-            .map_err(|_| Error::Refused("candidate config is not UTF-8"))?;
+            .map_err(|_| Error::Refused("config.toml is not UTF-8; re-render the candidate"))?;
         let parsed: toml::Value = toml::from_str(config_text)
-            .map_err(|_| Error::Refused("candidate config is invalid TOML"))?;
+            .map_err(|_| Error::Refused("config.toml is invalid TOML; re-render the candidate"))?;
         let global = parsed.get("global").and_then(toml::Value::as_table);
         let runtime = global
             .and_then(|global| global.get("runtime_state_dir"))
@@ -329,7 +401,7 @@ mod unix {
             || uds != binding.runtime_state_dir.join("grpc.sock").to_str()
         {
             return Err(Error::Refused(
-                "candidate runtime binding does not match receipt",
+                "config.toml runtime binding does not match render-receipt.json; re-render the candidate for this handle",
             ));
         }
         let mut directories = actual_dirs.into_iter().collect::<Vec<_>>();
@@ -351,49 +423,21 @@ mod unix {
             .recursive(true)
             .mode(0o700)
             .create(path)
-            .map_err(|_| Error::Refused("cannot create private state directory"))?;
+            .map_err(|_| {
+                Error::Refused(
+                    "cannot create private state directory; make the state directory mode 0700 and writable",
+                )
+            })?;
         private(path, true, 0o700)
             .then_some(())
-            .ok_or(Error::Refused("state directories must be mode 0700"))
+            .ok_or(Error::Refused(
+                "state directories must be mode 0700; fix the state directory permissions",
+            ))
     }
 
     pub(crate) fn state_lock(state: &Path) -> AResult<File> {
-        let path = state.join("activation.lock");
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|_| Error::Refused("state lock is unsafe"))?,
-            Err(_) => return Err(Error::Refused("cannot create state lock")),
-        };
-        let opened = file
-            .metadata()
-            .map_err(|_| Error::Refused("state lock is unsafe"))?;
-        let named =
-            fs::symlink_metadata(&path).map_err(|_| Error::Refused("state lock is unsafe"))?;
-        if !named.file_type().is_file()
-            || named.permissions().mode() & 0o777 != 0o600
-            || opened.dev() != named.dev()
-            || opened.ino() != named.ino()
-            || opened.nlink() != 1
-        {
-            return Err(Error::Refused("state lock is unsafe"));
-        }
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(fs::TryLockError::WouldBlock) => {
-                Err(Error::Refused("another activation holds the state lock"))
-            }
-            Err(fs::TryLockError::Error(_)) => Err(Error::Refused("state lock failed")),
-        }
+        ixp_manager_host::lock_file(&state.join("activation.lock"), &ACTIVATION_LOCK_TEXTS)
+            .map_err(Error::Refused)
     }
 
     fn sync_dir(path: &Path) -> AResult<()> {
@@ -440,7 +484,9 @@ mod unix {
         if final_path.exists() {
             let existing = verify_candidate(&final_path, binding)?;
             if existing.digest != verified.digest {
-                return Err(Error::Refused("immutable generation content mismatch"));
+                return Err(Error::Refused(
+                    "immutable generation content mismatch; remove the damaged generation directory under generations/",
+                ));
             }
             sync_dir(&generations)?;
             return Ok((final_path, false));
@@ -449,7 +495,7 @@ mod unix {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&temporary)
-            .map_err(|_| Error::Refused("cannot stage generation"))?;
+            .map_err(|_| Error::Refused(STAGE_CREATE))?;
         let mut staging = Staging(Some(temporary.clone()));
         for name in verified
             .files
@@ -466,28 +512,30 @@ mod unix {
                 .create_new(true)
                 .mode(0o600)
                 .open(&destination)
-                .map_err(|_| Error::Refused("cannot stage generation"))?;
+                .map_err(|_| Error::Refused(STAGE_CREATE))?;
             output
                 .write_all(
                     &fs::read(candidate.join(name))
-                        .map_err(|_| Error::Refused("candidate file is unreadable"))?,
+                        .map_err(|_| Error::Refused(CANDIDATE_UNREADABLE))?,
                 )
-                .map_err(|_| Error::Refused("cannot stage generation"))?;
-            output
-                .sync_all()
-                .map_err(|_| Error::Refused("cannot sync generation"))?;
+                .map_err(|_| Error::Refused(STAGE_CREATE))?;
+            output.sync_all().map_err(|_| Error::Refused(STAGE_SYNC))?;
         }
         for directory in &verified.directories {
-            sync_dir(&temporary.join(directory))
-                .map_err(|_| Error::Refused("cannot sync generation"))?;
+            sync_dir(&temporary.join(directory)).map_err(|_| Error::Refused(STAGE_SYNC))?;
         }
-        sync_dir(&temporary).map_err(|_| Error::Refused("cannot sync generation"))?;
+        sync_dir(&temporary).map_err(|_| Error::Refused(STAGE_SYNC))?;
         let staged = verify_candidate(&temporary, binding)?;
         if staged.digest != verified.digest {
-            return Err(Error::Refused("staged generation changed during copy"));
+            return Err(Error::Refused(
+                "staged generation changed during copy under generations; retry when nothing else writes there",
+            ));
         }
-        fs::rename(&temporary, &final_path)
-            .map_err(|_| Error::Refused("cannot publish generation"))?;
+        fs::rename(&temporary, &final_path).map_err(|_| {
+            Error::Refused(
+                "cannot publish a generation under generations; check state directory permissions and free space",
+            )
+        })?;
         staging.0.take();
         sync_dir(&generations)?;
         Ok((final_path, true))
@@ -498,34 +546,42 @@ mod unix {
         let metadata = match fs::symlink_metadata(&current) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Error::Refused("current generation is unreadable")),
+            Err(_) => {
+                return Err(Error::Refused(CURRENT_UNREADABLE));
+            }
         };
         if !metadata.file_type().is_symlink() {
-            return Err(Error::Refused(
-                "current must be a relative generation symlink",
-            ));
+            return Err(Error::Refused(CURRENT_SYMLINK));
         }
-        let target = fs::read_link(current)
-            .map_err(|_| Error::Refused("current generation is unreadable"))?;
+        let target = fs::read_link(current).map_err(|_| Error::Refused(CURRENT_UNREADABLE))?;
         let text = target
             .to_str()
-            .ok_or(Error::Refused("current generation target is invalid"))?;
+            .ok_or(Error::Refused(CURRENT_TARGET_INVALID))?;
         let parts = target.components().collect::<Vec<_>>();
         if parts.len() != 2
             || parts[0] != Component::Normal("generations".as_ref())
             || !matches!(parts[1], Component::Normal(_))
         {
-            return Err(Error::Refused(
-                "current must be a relative generation symlink",
-            ));
+            return Err(Error::Refused(CURRENT_SYMLINK));
         }
         let hash = text
             .strip_prefix("generations/")
-            .ok_or(Error::Refused("current generation target is invalid"))?;
-        if !valid_digest(hash) || verify_candidate(&state.join(&target), binding)?.digest != hash {
-            return Err(Error::Refused(
-                "current generation is not immutable content",
-            ));
+            .ok_or(Error::Refused(CURRENT_TARGET_INVALID))?;
+        if !valid_digest(hash) {
+            return Err(Error::CurrentInvalid("target is not a generation digest"));
+        }
+        let verified = match verify_candidate(&state.join(&target), binding) {
+            Ok(verified) => verified,
+            // The part after the semicolon tells how to repair a candidate.
+            Err(Error::Refused(reason)) => {
+                return Err(Error::CurrentInvalid(
+                    reason.split(';').next().unwrap_or(reason),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if verified.digest != hash {
+            return Err(Error::CurrentInvalid("content does not match its digest"));
         }
         Ok(Some(text.to_owned()))
     }
@@ -564,29 +620,24 @@ mod unix {
         let relative = path
             .as_str()
             .filter(|value| safe_relative(value))
-            .ok_or(Error::Refused(
-                "policy paths must stay inside the generation",
-            ))?;
+            .ok_or(Error::Refused(POLICY_PATH))?;
         Ok(toml::Value::String(
             current
                 .join(relative)
                 .to_str()
-                .ok_or(Error::Refused("state path is not UTF-8"))?
+                .ok_or(Error::Refused(STATE_PATH_UTF8))?
                 .to_owned(),
         ))
     }
 
     pub(crate) fn normalized_toml(config: &[u8], state: &Path) -> AResult<Vec<u8>> {
         let current = fs::canonicalize(state)
-            .map_err(|_| Error::Refused("state path is invalid"))?
+            .map_err(|_| Error::Refused("state directory path is invalid; check --state-dir"))?
             .join("current");
-        current
-            .to_str()
-            .ok_or(Error::Refused("state path is not UTF-8"))?;
-        let input = std::str::from_utf8(config)
-            .map_err(|_| Error::Refused("generation config is invalid"))?;
+        current.to_str().ok_or(Error::Refused(STATE_PATH_UTF8))?;
+        let input = std::str::from_utf8(config).map_err(|_| Error::Refused(GEN_CONFIG_INVALID))?;
         let mut document: toml::Value =
-            toml::from_str(input).map_err(|_| Error::Refused("generation config is invalid"))?;
+            toml::from_str(input).map_err(|_| Error::Refused(GEN_CONFIG_INVALID))?;
         if let Some(policy) = document
             .get_mut("policy")
             .and_then(toml::Value::as_table_mut)
@@ -612,11 +663,15 @@ mod unix {
             }
         }
         let bytes = toml::to_string(&document)
-            .map_err(|_| Error::Refused("cannot normalize runtime comparison"))?
+            .map_err(|_| {
+                Error::Refused(
+                    "cannot normalize config.toml for runtime comparison; restore or re-render the generation",
+                )
+            })?
             .into_bytes();
         if bytes.len() > MAX_DIFF_TOML_BYTES {
             return Err(Error::Refused(
-                "normalized config exceeds rbgp diff request limit",
+                "normalized config.toml exceeds rbgp diff request limit; reduce the rendered configuration",
             ));
         }
         Ok(bytes)
@@ -629,11 +684,11 @@ mod unix {
             .create_new(true)
             .mode(0o600)
             .open(&path)
-            .map_err(|_| Error::Refused("cannot stage runtime comparison"))?;
+            .map_err(|_| Error::Refused(COMPARISON_STAGE))?;
         let comparison = Comparison(path);
         file.write_all(bytes)
             .and_then(|_| file.sync_all())
-            .map_err(|_| Error::Refused("cannot stage runtime comparison"))?;
+            .map_err(|_| Error::Refused(COMPARISON_STAGE))?;
         Ok(comparison)
     }
 
@@ -1027,7 +1082,7 @@ mod unix {
         let candidate = verify_candidate(options.candidate, options.binding)?;
         if !disjoint(options.candidate, options.state_dir) {
             return Err(Error::Refused(
-                "candidate and state directory must not overlap",
+                "candidate and state directory must not overlap; choose a separate candidate directory",
             ));
         }
         let _lock = state_lock(options.state_dir)?;
@@ -1065,10 +1120,18 @@ mod unix {
             return Err(Error::Refused("strict checker version changed"));
         }
         let previous = current_target(options.state_dir, options.binding)?;
-        if options.initial == previous.is_some() {
-            return Err(Error::Refused(
-                "--initial requires exactly an empty current state",
-            ));
+        match (options.initial, previous.is_some()) {
+            (true, true) => {
+                return Err(Error::Refused(
+                    "--initial requires no existing current generation; omit --initial",
+                ));
+            }
+            (false, false) => {
+                return Err(Error::Refused(
+                    "no current generation exists; pass --initial only with no current generation and no reachable daemon",
+                ));
+            }
+            _ => {}
         }
         if options.initial
             && health_probe(
@@ -1155,9 +1218,7 @@ mod unix {
             }
             let publication = publish_current(options.state_dir, &candidate_target);
             if publication == Publication::UnchangedError {
-                return Err(Error::Refused(
-                    "atomic current publication failed before rename",
-                ));
+                return Err(Error::Refused(CURRENT_TEMP));
             }
             unpublished.0.take();
             phases.candidate_publication = Some(publication);
@@ -1213,9 +1274,7 @@ mod unix {
         }
         let publication = publish_current(options.state_dir, &candidate_target);
         if publication == Publication::UnchangedError {
-            return Err(Error::Refused(
-                "atomic current publication failed before rename",
-            ));
+            return Err(Error::Refused(CURRENT_TEMP));
         }
         unpublished.0.take();
         phases.candidate_publication = Some(publication);
@@ -1309,9 +1368,7 @@ mod unix {
         };
         let publication = publish_current(state, target);
         if publication == Publication::UnchangedError {
-            return Err(Error::Refused(
-                "atomic current publication failed before rename",
-            ));
+            return Err(Error::Refused(CURRENT_TEMP));
         }
         phases.rollback_publication = Some(publication);
         let mut outcome = Republished::Unsettled;
@@ -1443,9 +1500,7 @@ mod unix {
                 );
                 assert_eq!(
                     normalized_toml(config.as_bytes(), state.path()),
-                    Err(Error::Refused(
-                        "policy paths must stay inside the generation"
-                    )),
+                    Err(Error::Refused(POLICY_PATH)),
                     "{path:?}"
                 );
             }

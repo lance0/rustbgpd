@@ -4903,6 +4903,50 @@ mod tests {
     }
 
     #[test]
+    fn template_context_non_string_top_level_key_is_a_parse_error() {
+        let err = render("1: value\n", &Options::default()).unwrap_err();
+        assert_eq!(err.exit_code(), Exit::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "context parse error: non-string top-level context key"
+        );
+    }
+
+    #[test]
+    fn template_context_content_outside_a_section_is_a_parse_error() {
+        // Render classifies a first non-blank line that is not a heading as a
+        // single document, so the sectioned splitter's out-of-section branch is
+        // exercised directly here.
+        let input = "stray: value\ncfg\n---\nrs_as: 65500\n";
+        assert!(!looks_sectioned(input));
+        let err = split_sections(input).unwrap_err();
+        assert_eq!(err.exit_code(), Exit::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "context parse error: sectioned template-context: content outside any section at line 1"
+        );
+    }
+
+    #[test]
+    fn template_renderer_refuses_an_invalid_member_ip() {
+        let mut value: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../tests/fixtures/context-small.yml"))
+                .expect("fixture parses");
+        value["clients"][0]["ip"] = serde_yaml::Value::String("not-an-ip".to_owned());
+        let yaml = serde_yaml::to_string(&value).expect("fixture serializes");
+        let refusals = match render(&yaml, &Options::default()) {
+            Err(RenderError::Refused(refusals)) => refusals,
+            other => panic!("expected refusal, got {other:?}"),
+        };
+        assert!(
+            refusals
+                .iter()
+                .any(|refusal| refusal == "client AS4242_1: ip \"not-an-ip\" is not an IP address"),
+            "{refusals:?}"
+        );
+    }
+
+    #[test]
     fn utc_formatting_matches_known_dates() {
         assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");

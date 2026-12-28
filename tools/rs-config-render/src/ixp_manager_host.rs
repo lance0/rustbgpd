@@ -103,6 +103,70 @@ mod unix {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
     const FENCE: &str = "ixp-manager-host-fence.json";
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct LockTexts {
+        pub(crate) create: &'static str,
+        pub(crate) open: &'static str,
+        pub(crate) private: &'static str,
+        pub(crate) busy: &'static str,
+        pub(crate) failed: &'static str,
+    }
+
+    /// Open, validate, and exclusively lock one private mode-0600 state lock
+    /// without ever creating through an existing path. A new file is created
+    /// with `create_new`; an existing path is checked with `symlink_metadata`
+    /// (so a symlink is refused and its target is never created), opened
+    /// without creation, and checked again against the opened descriptor.
+    pub(crate) fn lock_file(path: &Path, texts: &LockTexts) -> Result<File, &'static str> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let named = fs::symlink_metadata(path).map_err(|_| texts.private)?;
+                if !named.file_type().is_file()
+                    || named.nlink() != 1
+                    || named.permissions().mode() & 0o777 != 0o600
+                {
+                    return Err(texts.private);
+                }
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .map_err(|_| texts.open)?;
+                let opened = file.metadata().map_err(|_| texts.private)?;
+                if !opened.file_type().is_file()
+                    || opened.nlink() != 1
+                    || opened.permissions().mode() & 0o777 != 0o600
+                    || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
+                {
+                    return Err(texts.private);
+                }
+                file
+            }
+            Err(_) => return Err(texts.create),
+        };
+        file.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => texts.busy,
+            fs::TryLockError::Error(_) => texts.failed,
+        })?;
+        Ok(file)
+    }
+
+    const HOST_LOCK_PRIVATE: &str = "ixp-manager-host.lock is not a private mode-0600 regular file; fix its mode or remove it while no host command runs";
+    const HOST_LOCK_TEXTS: LockTexts = LockTexts {
+        create: "cannot create ixp-manager-host.lock; make the host-state directory mode 0700 and writable",
+        open: "cannot open ixp-manager-host.lock; make the host-state directory mode 0700 and writable",
+        private: HOST_LOCK_PRIVATE,
+        busy: "another host command holds ixp-manager-host.lock; wait for it to finish",
+        failed: "cannot lock ixp-manager-host.lock; remove it while no host command runs",
+    };
     pub struct Guard(#[allow(dead_code)] File, Binding);
     fn sync_dir(path: &Path) -> Result<(), Error> {
         File::open(path)
@@ -113,29 +177,7 @@ mod unix {
     /// for the returned file's lifetime. Non-blocking: a second holder is
     /// refused.
     pub(crate) fn host_lock(state: &Path) -> Result<File, Error> {
-        let path = state.join("ixp-manager-host.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|_| Error::Refused("host lock is unavailable"))?;
-        let opened = file
-            .metadata()
-            .map_err(|_| Error::Refused("unsafe host lock"))?;
-        let named = fs::symlink_metadata(path).map_err(|_| Error::Refused("unsafe host lock"))?;
-        if !named.file_type().is_file()
-            || named.nlink() != 1
-            || named.permissions().mode() & 0o777 != 0o600
-            || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
-        {
-            return Err(Error::Refused("host lock is not private"));
-        }
-        file.try_lock()
-            .map_err(|_| Error::Refused("another host command is active"))?;
-        Ok(file)
+        lock_file(&state.join("ixp-manager-host.lock"), &HOST_LOCK_TEXTS).map_err(Error::Refused)
     }
     /// True unless the fence file is proven absent; an unreadable fence counts
     /// as present so callers fail closed.
@@ -201,15 +243,23 @@ mod unix {
                     super::private_dir(path) && fs::canonicalize(path).ok().as_deref() == Some(path)
                 })
             {
-                return Err(Error::Refused("host binding directories are not private"));
+                return Err(Error::Refused(
+                    "host binding directories must be canonical mode-0700 directories; fix permissions and symlinks",
+                ));
             }
             let lock = host_lock(&binding.host_state_dir)?;
             match (existing, read_fence(&binding.host_state_dir)?) {
                 (false, None) => write_fence(&binding.host_state_dir, binding)?,
                 (false, Some(_)) => return Err(Error::RecoveryRequired),
                 (true, Some(owner)) if owner == *binding => {}
-                (true, Some(_)) => return Err(Error::Refused("foreign host fence")),
-                (true, None) => return Err(Error::Refused("no pending host fence exists")),
+                (true, Some(_)) => {
+                    return Err(Error::Refused(
+                        "ixp-manager-host-fence.json belongs to another handle or host; resolve it under its own binding",
+                    ));
+                }
+                (true, None) => {
+                    return Err(Error::Refused("ixp-manager-host-fence.json is absent"));
+                }
             }
             Ok(Self(lock, binding.clone()))
         }
@@ -217,7 +267,11 @@ mod unix {
             let binding = &self.1;
             match read_fence(&binding.host_state_dir)? {
                 Some(owner) if owner == *binding => {}
-                Some(_) => return Err(Error::Refused("foreign host fence cannot be cleared")),
+                Some(_) => {
+                    return Err(Error::Refused(
+                        "ixp-manager-host-fence.json belongs to another binding; cannot clear it",
+                    ));
+                }
                 None => return Err(Error::RecoveryRequired),
             }
             fs::remove_file(binding.host_state_dir.join(FENCE))
@@ -232,4 +286,4 @@ mod unix {
 #[cfg(unix)]
 pub use unix::Guard;
 #[cfg(unix)]
-pub(crate) use unix::{fence_present, host_lock, read_fence};
+pub(crate) use unix::{LockTexts, fence_present, host_lock, lock_file, read_fence};

@@ -161,7 +161,9 @@ fn lifecycle_run_and_resume_refuse_bad_inputs_before_state_effects() {
                 Duration::from_secs(2)
             )
             .unwrap_err(),
-        Error::Refused("lifecycle lock is not private")
+        Error::Refused(
+            "ixp-manager-lifecycle.lock is not a private mode-0600 regular file; fix its mode or remove it while no lifecycle command runs"
+        )
     );
 
     let resume = ResumeOptions {

@@ -39,7 +39,8 @@ const DEADLINE_SETTLE: Duration = Duration::from_secs(1);
 // descriptor into its child until that child execs, and flock locks live on
 // the open file description: a host lock one test just dropped stays held by
 // the ghost copy inside a sibling test's not-yet-exec'd child, and the
-// sibling's next claim is refused with "another host command is active".
+// sibling's next claim is refused with "another host command holds
+// ixp-manager-host.lock; wait for it to finish".
 static ACTIVATION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn activation_test_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -1063,7 +1064,9 @@ fn recovery_boundaries_refuse_before_publication_and_clean_partial_staging() {
     // so this mismatch is the re-verification of the staged copy.
     assert_eq!(
         worker.join().unwrap(),
-        Err(Error::Refused("candidate file hash mismatch"))
+        Err(Error::Refused(
+            "candidate file hash mismatch; re-render the candidate"
+        ))
     );
     assert_eq!(fs::read_dir(state.join("generations")).unwrap().count(), 0);
     let source = include_str!("../src/activation.rs");
@@ -1341,7 +1344,7 @@ mod prune {
         assert_eq!(
             rig.prune(0, true),
             Err(PruneError::Refused(
-                "host fence present; resolve it before pruning (retained state is forensic)"
+                "ixp-manager-host-fence.json exists; resolve it with recover or remove it by hand before pruning (retained state is forensic)"
             ))
         );
         assert!(
@@ -1505,7 +1508,9 @@ mod prune {
         lock.try_lock().unwrap();
         assert_eq!(
             rig.prune(0, true),
-            Err(PruneError::Refused("another host command is active"))
+            Err(PruneError::Refused(
+                "another host command holds ixp-manager-host.lock; wait for it to finish"
+            ))
         );
         assert!(all_present());
         drop(lock);
@@ -1562,7 +1567,9 @@ fn zero_dataset_counts_require_every_client_irrdb_disabled() {
         receipt["irrdb_disabled_clients"] = entries.clone();
         write(&receipt);
         rig.run(&candidate, true, &rig.activation)
-            != Err(Error::Refused("render receipt contract does not match"))
+            != Err(Error::Refused(
+                "render-receipt.json contract does not match; re-render the candidate",
+            ))
     })
     .collect::<Vec<_>>();
     assert!(
