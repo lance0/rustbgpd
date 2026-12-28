@@ -4763,7 +4763,7 @@ const LAST_PERSIST_FILE: &str = "config-last-persist";
 
 /// Open a daemon state file without blocking on a named pipe. Panic reports
 /// also refuse a final symlink; the freshness marker keeps its historical
-/// symlink-following behaviour.
+/// symlink-following behavior.
 #[cfg(unix)]
 fn open_state_file(path: &Path, nofollow: bool) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
