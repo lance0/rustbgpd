@@ -4272,12 +4272,13 @@ the oldest `STATE_CHANGED` event, even if it occurred only once. If none
 remain, it evicts the oldest event of any type. The response
 carries `evicted_total` (events lost since daemon start, all peers, also
 exported as `bgp_session_event_history_evicted_total`) and
-`oldest_retained_unix_ms` (the oldest retained event across all peers, before
-the request filter or limit). A nonzero `evicted_total` means rows were
-dropped: `STATE_CHANGED` rows can be missing at any time, while other
-event types are dropped only once no `STATE_CHANGED` rows remain, oldest first, so those
-newer than `oldest_retained_unix_ms` are retained. `rbgp events sessions`
-prints a note on stderr when `evicted_total` is nonzero.
+`oldest_retained_unix_ms` (the timestamp of the first event in the ring,
+before filtering or limiting). A nonzero `evicted_total` means rows were
+dropped. `STATE_CHANGED` rows can be missing anywhere in the window.
+For other types, the ring retains every event recorded after its first
+remaining row. Use insertion order, not timestamps: the clock can step
+backward. `rbgp events sessions` prints a note on stderr when `evicted_total`
+is nonzero.
 
 `NeighborState.last_error` is not cleared when the session reaches
 Established. `last_error_unix_ms` is when the session recorded it (0 when

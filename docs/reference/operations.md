@@ -1997,6 +1997,11 @@ new TLS connections fail. MRT retention sorts by filename timestamp and
 protects the dump just written. After a backward step, older dumps with
 later timestamps can outlast subsequent dumps.
 
+A confirmed change's Unix deadline reflects the clock at commit. After a
+clock step or suspend, `rbgp doctor` can report that deadline as past
+while the daemon still counts down. Check the transaction status before
+assuming the change rolled back.
+
 ### gRPC server dies unexpectedly
 
 The daemon restarts an unexpectedly ended gRPC server in place and keeps BGP
@@ -2435,8 +2440,11 @@ burst. The daemon does not crash on MRT failures. Dump health is exported as
 the `mrt_*` metrics (see the MRT table under Metrics below):
 `mrt_dump_failures_total{stage}` names the failing stage and
 `mrt_last_dump_success_timestamp_seconds` stops advancing. The shipped
-`MrtDumpStale` alert (severity `warning`) fires when the newest dump has been
-older than twice `dump_interval` for five minutes.
+`MrtDumpStale` alert (severity `warning`) compares Prometheus time with the
+later of process start and the last successful dump timestamp. It fires if
+that age exceeds twice `dump_interval` for five minutes. A slow daemon clock
+can trigger the alert while files are arriving; a fast one can hide a stall.
+Check clock sync and whether `mrt_dump_bytes_written_total` is increasing.
 
 If an on-demand request is already canceled when the RIB actor handles it, the
 actor skips route materialization. Cancellation observed while the manager
@@ -4060,7 +4068,7 @@ the rule uses the samples it has.
 | Metric | What it tells you |
 |--------|-------------------|
 | `bgp_session_event_source_dropped_total{kind,reason}` | Session `state_change` or `notification` events dropped before peer-manager publication because the bounded source channel was `channel_full` or `channel_closed`. All four bounded series exist at zero from startup. |
-| `bgp_session_event_history_evicted_total` | Session lifecycle events evicted from the bounded `ListSessionEvents` ring (4096 events, all peers). The oldest `state_changed` row goes first, even if it was the only such event for that peer. With none left, the oldest event goes. Other event types newer than `oldest_retained_unix_ms` in the response are retained |
+| `bgp_session_event_history_evicted_total` | Session lifecycle events evicted from the bounded `ListSessionEvents` ring (4096 events, all peers). The oldest `state_changed` row goes first, even if it was the only such event for that peer. With none left, the oldest event goes. The ring uses insertion order, even when timestamps go backward |
 | `bgp_event_stream_lagged_total{service,source}` | Events missed by a live subscriber or by a shared FIB or BFD bridge. Bridge losses count once, regardless of watcher count. `service` is `watch_events`; `source` is `route`, `session`, `policy`, `evpn`, `dataplane`, `dataplane_route`, or `bfd` where applicable |
 | `bgp_event_stream_subscribers{service,source}` | Current live stream subscriber count by service/source |
 | `bgp_route_event_history_depth` | Current number of unicast route events retained for `ListRouteEvents` / `rbgp events` history queries |
@@ -4129,8 +4137,8 @@ drop that already recovered.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `mrt_dump_interval_seconds` | The configured `[mrt] dump_interval`. Exported on every instance: 0 when `[mrt]` is not configured, otherwise always > 0. The alert pack's `MrtDumpStale` (severity `warning`) guards on a value > 0 and fires when the newest dump has been older than twice it for five minutes |
-| `mrt_last_dump_success_timestamp_seconds` | Unix time the last periodic or on-demand dump was published successfully; 0 until the first success after start. A failed dump does not advance it, so `time() - <this>` is the age of the newest dump file |
+| `mrt_dump_interval_seconds` | The configured `[mrt] dump_interval`. Exported on every instance: 0 when `[mrt]` is not configured, otherwise always > 0. `MrtDumpStale` checks only positive intervals and uses the wall-clock age described above |
+| `mrt_last_dump_success_timestamp_seconds` | Unix time the last periodic or on-demand dump was published successfully; 0 until the first success after start. A failed dump does not change it. `time() - <this>` estimates age only when clocks agree |
 | `mrt_last_dump_duration_milliseconds` | Wall-clock duration of the last successful dump from trigger to published file (RIB snapshot, encode, write, rename) |
 | `mrt_dump_bytes_written_total` | Bytes of dump files published on disk (after compression) |
 | `mrt_dump_failures_total{stage}` | Failed dumps by bounded stage: `preflight` (output directory), `snapshot` (RIB actor query), `encode`, `write`. The manager logs each failure at error level and returns on-demand failures to the connected caller. Cancellation does not count as a failure |
@@ -5265,6 +5273,11 @@ retain exit status 0.
 Doctor uses retained session transitions to estimate time in state. When
 the history cannot establish when a peer entered its current state, doctor
 reports an unknown duration instead of diagnosing a stuck session by age.
+It ignores timestamps that predate the daemon's possible start according
+to `GetHealth` uptime. If timestamps run backward in the returned history,
+doctor uses none of that window for session ages or recent flap counts.
+Administrative events still apply in the order the daemon recorded them.
+A clock offset that leaves no such evidence can still distort estimates.
 
 Doctor treats a present max-prefix restart countdown, including `0ms`, as an
 intentional yellow hold-down rather than a stuck-session failure; stale

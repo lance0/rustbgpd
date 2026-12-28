@@ -182,6 +182,7 @@ enum SessionHistoryEvidence {
         since_unix: Option<u64>,
         last_loss_unix: Option<u64>,
         latest_admin_state: Option<RetainedAdminState>,
+        clock_gap: bool,
     },
 }
 
@@ -1032,6 +1033,15 @@ fn session_evidence_age(
             (status, format!("for {}", output::format_duration(elapsed)))
         }
         SessionHistoryEvidence::Retained {
+            since_unix: None,
+            clock_gap: true,
+            ..
+        } => (
+            CheckStatus::Warn,
+            "for an unknown duration (inconsistent session timestamps; check clock sync)"
+                .to_string(),
+        ),
+        SessionHistoryEvidence::Retained {
             since_unix: None, ..
         } => (
             CheckStatus::Warn,
@@ -1238,6 +1248,11 @@ fn peer_checks(
                     "; recent correlation is unknown because session-event history is unavailable"
                         .to_string()
                 }
+                SessionHistoryEvidence::Retained {
+                    last_loss_unix: None,
+                    clock_gap: true,
+                    ..
+                } => "; recent correlation is unknown because session timestamps are inconsistent; check clock sync".to_string(),
                 SessionHistoryEvidence::Retained { .. } => format!(
                     "; no session loss within the last {} is retained in the bounded history",
                     output::format_duration(RECENT_FLAP_SECS)
@@ -5731,6 +5746,7 @@ async fn run_with_deadlines(
     let mut effective_config: Option<toml::Value> = None;
     let mut metrics_text: Option<String> = None;
     let mut daemon_started_unix = None;
+    let mut earliest_start_ms = 0;
     let mut metrics_error: Option<String> = None;
     let mut effective_config_error: Option<String> = None;
     let mut transaction_status: Option<Result<ConfigTransactionStatusResponse, tonic::Status>> =
@@ -5813,6 +5829,13 @@ async fn run_with_deadlines(
                         daemon_version = Some(health.daemon_version.clone());
                     }
                     daemon_started_unix = now_unix_seconds().checked_sub(health.uptime_seconds);
+                    // Uptime is rounded down and sampled during the RPC. Bound
+                    // startup from below using collection start, not reply time.
+                    let earliest = started_at
+                        .saturating_sub(health.uptime_seconds)
+                        .saturating_sub(1);
+                    earliest_start_ms =
+                        i64::try_from(earliest.saturating_mul(1000)).unwrap_or(i64::MAX);
                     let check = daemon_healthy_check(Ok(&health), health_first_miss.as_ref());
                     reporter.record(check.name, check.status, check.detail)?;
                     bundle.add_json(
@@ -6232,7 +6255,7 @@ async fn run_with_deadlines(
                     None
                 }
             };
-            let (session_events, session_evictions) = match rpc_with_timeout(
+            let (session_events, session_evictions, timed_from) = match rpc_with_timeout(
                 "ListSessionEvents",
                 read_budget,
                 events.list_session_events(ListSessionEventsRequest {
@@ -6245,6 +6268,17 @@ async fn run_with_deadlines(
             {
                 Ok(resp) => {
                     let history = resp.into_inner();
+                    // The peer manager stamps one ordered ring for all peers. A
+                    // backward step makes ages ambiguous throughout this window.
+                    // Otherwise only the prefix predating startup is impossible.
+                    // Keep the whole ring for admin intent and the bundle.
+                    let timed_from = if history.events.is_sorted_by_key(|e| e.timestamp_unix_ms) {
+                        history
+                            .events
+                            .partition_point(|e| e.timestamp_unix_ms < earliest_start_ms)
+                    } else {
+                        history.events.len()
+                    };
                     // Scoped as `rbgp events` prints them, so a link-local
                     // neighbor's events match its scoped identity.
                     (
@@ -6257,6 +6291,7 @@ async fn run_with_deadlines(
                             })
                             .collect::<Result<Vec<_>, _>>()?,
                         Some(history.evicted_total),
+                        timed_from,
                     )
                 }
                 Err(e) => {
@@ -6276,7 +6311,7 @@ async fn run_with_deadlines(
                             redact_status(&e)
                         ),
                     );
-                    (Vec::new(), None)
+                    (Vec::new(), None, 0)
                 }
             };
             // Earlier RPCs can take minutes. Date the history at its read,
@@ -6384,15 +6419,16 @@ async fn run_with_deadlines(
                         .and(effective_config.as_ref())
                         .map(gtsm_inventory);
                     let md5_peers = effective_config.as_ref().map(md5_configured_peers);
-                    let transitions = last_transition_by_peer(&session_events, evicted);
-                    let crash_holds = crash_holds_by_peer(&session_events);
-                    let max_prefix_holds = max_prefix_holds_by_peer(&session_events);
-                    let losses = last_loss_by_peer(&session_events);
+                    let timed_events = &session_events[timed_from..];
+                    let transitions = last_transition_by_peer(timed_events, evicted);
+                    let crash_holds = crash_holds_by_peer(timed_events);
+                    let max_prefix_holds = max_prefix_holds_by_peer(timed_events);
+                    let losses = last_loss_by_peer(timed_events);
                     let admin_states = latest_admin_state_by_peer(&session_events);
                     let mut records = Vec::with_capacity(neighbors.len());
                     let unnumbered = UnnumberedEvidence::new(
                         effective_config.as_ref(),
-                        daemon_started_unix,
+                        daemon_started_unix.filter(|_| timed_from == 0),
                         metrics_text.as_deref(),
                     );
                     let mut interface_only = false;
@@ -6415,7 +6451,7 @@ async fn run_with_deadlines(
                                 &n.last_error,
                                 output::admin_state_label(n),
                                 n.max_prefix_restart_remaining_millis,
-                                last_event_on_interface(&session_events, &config.interface),
+                                last_event_on_interface(timed_events, &config.interface),
                                 &unnumbered,
                                 now,
                             ) {
@@ -6597,6 +6633,7 @@ async fn run_with_deadlines(
                                 since_unix,
                                 last_loss_unix: losses.get(&record.identity).copied(),
                                 latest_admin_state: admin_states.get(&record.identity).copied(),
+                                clock_gap: timed_from != 0,
                             }
                         } else {
                             SessionHistoryEvidence::Unavailable
@@ -7979,6 +8016,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             since_unix,
             last_loss_unix,
             latest_admin_state,
+            clock_gap: false,
         }
     }
 
@@ -15106,6 +15144,8 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_flags_stuck_peer_and_exits_red() {
         let server = spawn_mock_server(None).await;
+        *server.state.health_uptime_seconds.lock().await = Some(600);
+        let old = i64::try_from(now_unix_seconds() - 300).unwrap() * 1000;
         let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
@@ -15118,21 +15158,21 @@ paths = ["x"]
         *server.state.list_neighbors_response.lock().await = vec![stuck];
         *server.state.session_events.lock().await = vec![
             rustbgpd_api::proto::BgpEvent {
-                timestamp_unix_ms: 1000,
+                timestamp_unix_ms: old,
                 peer_address: "10.0.0.9".to_string(),
                 event_type: rustbgpd_api::proto::BgpEventType::PeerDisabled as i32,
                 summary: "old incarnation disabled".to_string(),
                 ..Default::default()
             },
             rustbgpd_api::proto::BgpEvent {
-                timestamp_unix_ms: 1000,
+                timestamp_unix_ms: old,
                 peer_address: "10.0.0.9".to_string(),
                 event_type: rustbgpd_api::proto::BgpEventType::PeerEnabled as i32,
                 summary: "replacement incarnation added enabled".to_string(),
                 ..Default::default()
             },
             rustbgpd_api::proto::BgpEvent {
-                timestamp_unix_ms: 1000,
+                timestamp_unix_ms: old,
                 peer_address: "10.0.0.9".to_string(),
                 event_type: rustbgpd_api::proto::BgpEventType::SessionStateChanged as i32,
                 summary: "old transition".to_string(),
@@ -16026,13 +16066,15 @@ paths = ["x"]
             BgpEvent, BgpEventType, NeighborAdminState, SessionEvent, bgp_event::Payload,
         };
         let (server, dir, _) = green_pre_upgrade_lab().await;
+        *server.state.health_uptime_seconds.lock().await = Some(600);
+        let old = i64::try_from(now_unix_seconds() - 300).unwrap() * 1000;
         // The daemon builds its message from the same two parts.
         let reason = format!(
             "{SESSION_CRASHED_AT}1 (panic), 3 times in 10 minutes{SESSION_CRASH_LATCHED} run 'rbgp neighbor fe80::1%eth0 enable' to restart it"
         );
         let reason = reason.as_str();
         let event = |kind: BgpEventType, interface: &str, reason: &str| BgpEvent {
-            timestamp_unix_ms: 1000,
+            timestamp_unix_ms: old,
             peer_address: "fe80::1".into(),
             event_type: kind as i32,
             payload: Some(Payload::Session(SessionEvent {
@@ -16136,6 +16178,7 @@ paths = ["x"]
             BgpEvent, BgpEventType, NeighborAdminState, SessionEvent, bgp_event::Payload,
         };
         let (server, dir, _) = green_pre_upgrade_lab().await;
+        *server.state.health_uptime_seconds.lock().await = Some(600);
         let peer = "10.0.0.9";
         let mut row = neighbor(peer, 1, 1, "");
         row.admin_state = NeighborAdminState::MaxPrefixLatched as i32;
@@ -16152,7 +16195,7 @@ paths = ["x"]
             ..Default::default()
         };
         let now = now_unix_seconds();
-        let old_loss = event(BgpEventType::SessionLost, 1000, "idle");
+        let old_loss = event(BgpEventType::SessionLost, now - 300, "idle");
         let disabled = event(BgpEventType::PeerDisabled, now, "");
         let changed = BgpEventType::SessionStateChanged;
         let path = dir.path().join("bundle.tar.gz");
@@ -16251,6 +16294,79 @@ paths = ["x"]
             manifest_check(&manifest, "peer.10.0.0.9.flaps")["status"],
             "fail"
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_does_not_date_a_fresh_outage_to_the_epoch() {
+        use rustbgpd_api::proto::{BgpEvent, BgpEventType, SessionEvent, bgp_event::Payload};
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        let peer = "10.0.0.9";
+        *server.state.list_neighbors_response.lock().await = vec![neighbor(peer, 2, 0, "")];
+        *server.state.session_events.lock().await = vec![BgpEvent {
+            timestamp_unix_ms: 8_000,
+            peer_address: peer.into(),
+            event_type: BgpEventType::SessionStateChanged as i32,
+            payload: Some(Payload::Session(SessionEvent {
+                new_state: "connect".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }];
+        let path = dir.path().join("bundle.tar.gz");
+        let (code, manifest) = run_doctor(&server.addr, &path, None).await;
+        let session = manifest_check(&manifest, "peer.10.0.0.9.session");
+        assert_eq!(session["status"], "warn", "{session}");
+        assert!(
+            session["detail"]
+                .as_str()
+                .unwrap()
+                .contains("unknown duration")
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn doctor_does_not_age_sessions_across_a_backward_clock_step() {
+        use rustbgpd_api::proto::{BgpEvent, BgpEventType, SessionEvent, bgp_event::Payload};
+        let (server, dir, _) = green_pre_upgrade_lab().await;
+        *server.state.health_uptime_seconds.lock().await = Some(7200);
+        let now = i64::try_from(now_unix_seconds()).unwrap() * 1000;
+        let peer = "10.0.0.9";
+        let disabled = "10.0.0.8";
+        *server.state.list_neighbors_response.lock().await = vec![
+            neighbor(peer, 1, FLAP_REPORT_THRESHOLD, ""),
+            neighbor(disabled, 1, 0, ""),
+        ];
+        let event = |address: &str, kind: BgpEventType, time, state: &str| BgpEvent {
+            timestamp_unix_ms: time,
+            peer_address: address.into(),
+            event_type: kind as i32,
+            payload: Some(Payload::Session(SessionEvent {
+                new_state: state.into(),
+                session_role: "primary".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        // All peers share the manager's clock. These events straddle a
+        // backward step, not an hour-long outage.
+        *server.state.session_events.lock().await = vec![
+            event(disabled, BgpEventType::PeerDisabled, now, ""),
+            event(peer, BgpEventType::SessionLost, now - 3_600_000, "idle"),
+        ];
+        let path = dir.path().join("bundle.tar.gz");
+        let (code, manifest) = run_doctor(&server.addr, &path, None).await;
+        let session = manifest_check(&manifest, "peer.10.0.0.9.session");
+        assert_eq!(session["status"], "warn", "{session}");
+        let detail = session["detail"].as_str().unwrap();
+        assert!(detail.contains("unknown duration"), "{detail}");
+        let flaps = manifest_check(&manifest, "peer.10.0.0.9.flaps");
+        assert!(flaps["detail"].as_str().unwrap().contains("clock"));
+        assert_eq!(
+            manifest_check(&manifest, "peer.10.0.0.8.session")["status"],
+            "ok"
+        );
+        assert_eq!(code, 0);
     }
 
     #[tokio::test]

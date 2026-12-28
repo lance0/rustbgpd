@@ -147,6 +147,7 @@ pub(crate) struct MockState {
     pub(crate) liveness_calls: AtomicUsize,
     pub(crate) health_calls: AtomicUsize,
     pub(crate) health_daemon_version: Mutex<Option<String>>,
+    pub(crate) health_uptime_seconds: Mutex<Option<u64>>,
     pub(crate) health_failures_remaining: AtomicUsize,
     /// When set, `GetHealth` fails as a daemon-gate fault: `UNAVAILABLE`
     /// with this `google.rpc.ErrorInfo` reason in the `rustbgpd` domain.
@@ -1284,7 +1285,7 @@ impl rustbgpd_api::proto::control_service_server::ControlService for MockControl
         }
         Ok(Response::new(server_proto::HealthResponse {
             healthy: true,
-            uptime_seconds: 42,
+            uptime_seconds: self.state.health_uptime_seconds.lock().await.unwrap_or(42),
             active_peers: 2,
             total_routes: 10,
             daemon_version: self
