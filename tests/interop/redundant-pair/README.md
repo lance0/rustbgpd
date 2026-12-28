@@ -87,3 +87,42 @@ replace `--previous "$RELEASE_BINARY"` with `--frr` and use a new output
 directory. FRR uses a fixed route-target filter, ordinary process restarts
 and a timed policy undo in place of RT-Constrain, version changes,
 `prepare-restart` and confirmed apply.
+
+## Overlapping maintenance on two route servers
+
+Build the three binaries and supply the separate 0.90.4 executable as above:
+
+```sh
+cargo build --locked --release -p rustbgpd -p rustbgpctl -p rs-config-render \
+  --bin rustbgpd --bin rbgp --bin rs-config-render
+python3 -B tests/interop/redundant-pair/exchange.py \
+  --previous "$RELEASE_BINARY" --out "$out/exchange" --seed 7100
+```
+
+The six containers use one internal bridge (`10.78.143.0/24` and
+`fd78:143::/64`, adjustable with `--lan`). Use the reflector lab's vendor
+images, `NET_ADMIN` and `SYS_ADMIN` for FRR's zebra. Each server has its own RTR cache and
+[rendered filters](../../../docs/cookbook/ixp-filter-pipeline.md). FRR, BIRD,
+GoBGP and 27 scripted members peer with both servers over IPv4 and IPv6.
+Two members send `--size` prefixes per family (default 50); the rest send
+one or two accepted prefixes each.
+
+A seed orders five triples. During each triple one small member sends a
+marked route once a second to the server that stays up. Another small
+member records receipt. A looking glass reads rejected routes throughout.
+The lab restores the inputs after each triple, compares all member paths
+and both server tables with the fresh pair, checks the four deliberate
+rejections and runs `rbgp doctor`. It compares decoded wire attributes
+or native router output, excluding clocks, local IDs and selection annotations.
+`events.jsonl` records checker mutations, groups and marker delays in
+nanoseconds. These include local scheduling and decoding, not forwarding.
+`checks2.jsonl` and `checks3.jsonl` retain the doctor reports. Five recent
+deliberate session losses can turn a flap check red. The lab requires the
+reported count for that address to match the scheduled disconnects.
+
+Use `--count N` for consecutive seeds. To replay selected triples, pass
+`--replay` a JSON file such as `[[7100, ["cold", "deny", "slow"]]]`.
+Replace `--previous "$RELEASE_BINARY"` with `--bird` for the
+[BIRD 2 control](../exchange-filters/). Use a new output directory.
+BIRD uses its own fresh tables, ordinary restarts and explicit undo in
+place of upgrades and confirmed rollback.
