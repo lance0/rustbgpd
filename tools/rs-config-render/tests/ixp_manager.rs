@@ -1,6 +1,8 @@
 use std::fs;
 
-use rs_config_render::ixp_manager::{Error, SchemaVersion, render_document};
+use rs_config_render::ixp_manager::{
+    Error, SchemaVersion, render_document, write_checked_candidate_bytes,
+};
 use rs_config_render::ixp_manager_host::RenderBinding;
 use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
 use rustbgpd_policy::rpol::{RpolFile, run_rpol_tests};
@@ -2164,4 +2166,63 @@ fn cli_prints_irr_disabled_warnings_to_stderr_only() {
         "{stdout:?}"
     );
     assert!(!stdout.contains("IRR filtering disabled"), "{stdout:?}");
+}
+
+#[test]
+fn render_document_refusals_name_input_and_fix() {
+    let mut incomplete = v2_value(V2_SUPPORTED);
+    incomplete["complete"]["ui_filter_count"] = serde_json::json!(999);
+    assert_eq!(
+        rendered_v2(&incomplete).unwrap_err(),
+        Error::Refused("incomplete UI-filter export")
+    );
+    let mut bad_cache = value();
+    bad_cache["policy"]["rtr_caches"] = serde_json::json!(["not-a-socket"]);
+    assert_eq!(
+        rendered(&bad_cache).unwrap_err(),
+        Error::Refused("invalid RPKI or prefix-length policy")
+    );
+    assert_eq!(
+        render_document(FIXTURE, 0, &binding(), SchemaVersion::V1).unwrap_err(),
+        Error::Refused("max-prefix restart must be positive")
+    );
+    let mut handle = value();
+    handle["router"]["handle"] = serde_json::json!("other-handle");
+    handle["complete"]["handle"] = serde_json::json!("other-handle");
+    handle["complete"]["marker"] =
+        serde_json::json!("END_OF_RUSTBGPD_IXP_MANAGER_CONFIG_other-handle");
+    assert_eq!(
+        rendered(&handle).unwrap_err(),
+        Error::Refused("router handle does not match host binding")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn checked_candidate_refuses_unusable_checker() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binding =
+        RenderBinding::new("b2-rs1-lan1-ipv4", &temp.path().join("b2-rs1-lan1-ipv4")).unwrap();
+    let checker = |name: &str, body: &str| {
+        let path = temp.path().join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let nonzero = checker("nonzero", "#!/bin/sh\nexit 1\n");
+    let bad_version = checker("bad-version", "#!/bin/sh\necho invalid 1.0\nexit 0\n");
+    let vanish = checker(
+        "vanish",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'rustbgpd 0.65.0'; rm -- \"$0\"; exit 0; fi\nexit 1\n",
+    );
+    for (index, checker) in [nonzero, bad_version, vanish].iter().enumerate() {
+        let out = temp.path().join(format!("candidate-{index}"));
+        assert_eq!(
+            write_checked_candidate_bytes(V2_SUPPORTED, &out, 300, checker, &binding).unwrap_err(),
+            Error::CheckerUnavailable
+        );
+        assert!(!out.join("config.toml").exists());
+    }
 }
