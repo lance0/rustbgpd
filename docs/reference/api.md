@@ -336,8 +336,8 @@ The API uses gRPC status codes consistently across services:
 | `INVALID_ARGUMENT` | Client-supplied request data is malformed, missing, out of range, uses an unsupported enum value, or combines incompatible filters | Fix the request; do not retry unchanged |
 | `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route. On `ExplainAdvertisedRoute`, a configured neighbor whose session is not Established also returns `NOT_FOUND` (`peer not registered for outbound updates`) | Fix the request. For a repeated delete, the object is already gone. For `ExplainAdvertisedRoute`, `GetNeighborState` tells an unknown neighbor from one that is down |
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range | The existing object can have other settings: read it before you treat the call as done |
-| `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, read the configuration again, build the candidate from it, plan and apply. Otherwise the message names what must change first; do not retry unchanged |
-| `ABORTED` | A listing or policy dry run lost its consistency check, a later `PrepareRestart` or cancel superseded this call, or a config transaction needs recovery. | For `WALK_INVALIDATED` (the routes, policy, dataset, session or lease changed, or the daemon restarted), discard partial results and restart the walk. On unicast route lists, `live_paging` allows table changes. For `PrepareRestart`, check who changed the preparation. For `CONFIG_OUTCOME_UNKNOWN`, check status, history and running state before resubmitting. |
+| `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, read the configuration again, build the candidate from it, plan and apply. Otherwise the message names what must change first; do not retry unchanged unless the method's section below lists the condition as transient |
+| `ABORTED` | A listing or policy dry run lost its consistency check, or a later `PrepareRestart` or cancel superseded this call. | For `WALK_INVALIDATED` (the routes, policy, dataset, session or lease changed, or the daemon restarted), discard partial results and restart the walk. On unicast route lists, `live_paging` allows table changes. For `PrepareRestart`, check who changed the preparation. |
 | `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window cap is reached (64 live owners, 16,384 keys per owner, 64 live windows per owner, 4,096 total). The refused request changed nothing. | Make the request smaller, close unused streams, name a `path_id` for the explain, or wait for leases or windows to expire. Then retry with backoff |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read, or the client's own deadline, expired; this does not mean the targeted runtime state is absent | Retry a read. After a change the outcome is unknown: read the state back first. `DisableNeighbor` with the trailing metadata `rustbgpd-neighbor-outcome: disabled` took effect; do not repeat it |
 | `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet. Clients can also report it when they cannot connect | Retry a read with backoff. After a change the outcome can be unknown: read the state back first. Check certificate requirements and TLS compatibility if handshakes keep failing. `GetHealth` with `ErrorInfo` reason `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE` stays so until the daemon restarts |
@@ -397,13 +397,14 @@ effect.
 Later releases can add reasons. When the reason is absent or unknown to the
 client, check status before resubmitting.
 
-No other call returns these `CONFIG_*` reasons. gNMI `Set`, the neighbor,
-peer-group, policy and FIB-table changes, and the status, history and diff
-reads of `ConfigService` report the status code and message only, also when a
-pending transaction blocks the change.
+A neighbor, dynamic-neighbor, peer-group or policy change, or
+`EnableNeighbor`, that a config transaction blocks returns the same reasons,
+normally `CONFIG_TRANSACTION_PENDING`. Its other errors have no reason. gNMI
+`Set`, the FIB-table changes, and the status, history and diff reads of
+`ConfigService` report the status code and message only.
 
 For neighbor, peer-group, and policy runtime-config mutations, and for
-`ApplyConfigTransaction`, `RollbackConfigTransaction`,
+`SetFibTable`, `DeleteFibTable`, `ApplyConfigTransaction`, `RollbackConfigTransaction`,
 `AbortConfigTransaction`, and gNMI `Set`, a failure after transient runtime
 changes whose forward effects are fully compensated preserves the original
 gRPC status code and appends the original message after this exact prefix:
@@ -421,8 +422,9 @@ disconnected for a static neighbor that then failed to start, a peer-group
 reshape whose replaced sessions were restored, live policy chains re-evaluated
 and then restored, conditional advertisements installed and then restored, or
 `[[fib_tables]]` written to the kernel and then replaced back. A transaction
-that failed before any of these, including one whose only runtime step was
-the staged config snapshot, returns the bare code. The same gate install and
+that failed before any of these returns the bare code. A staged config
+snapshot that moved conditional-advertisement gates and restored them still
+counts as a transient change and carries the marker. The same gate install and
 restore on a refused `SetNeighborPeerGroup` also carries the marker.
 For `ApplyEvpnRuntime`, see its [failure status table](#applyevpnruntime-failure-status).
 
@@ -432,6 +434,30 @@ reply is lost or its effect cannot be proven, or a post-runtime publication
 or commit is ambiguous, the daemon returns no gRPC status: the caller sees a
 closed connection or its own deadline, and the daemon exits 70. Runtime and
 disk state may differ until restart.
+
+### Error answers by service
+
+Each service section has one table of its own error answers. The tables leave
+out what every method can return:
+
+- `UNAUTHENTICATED`, `PERMISSION_DENIED`, and `OUT_OF_RANGE` for a request over
+  the message limit.
+- `INVALID_ARGUMENT` for a malformed name, neighbor selector, filter or
+  `page_token`, and `NOT_FOUND` for an object that does not exist.
+- `UNAVAILABLE` when a part of the daemon has stopped or, for changes and for
+  reads of one neighbor, has not yet registered the configured neighbors.
+- `DEADLINE_EXCEEDED` when a read misses its [budget](#operator-read-deadlines).
+
+The changes of `NeighborService`, `PolicyService` and `PeerGroupService` that
+the config file keeps, and `SetFibTable` and `DeleteFibTable`, add these. In
+each case the running state is as before, and the fully-compensated marker says
+whether it changed for a moment:
+
+- `FAILED_PRECONDITION` when a config transaction is pending. Confirm or abort
+  it, or wait for its rollback.
+- `FAILED_PRECONDITION` with `config persistence failed:` when the config file
+  cannot be written. The message gives the cause.
+- `UNAVAILABLE` when the persistence queue is busy or the daemon is stopping.
 
 ### Operator-read deadlines
 
@@ -1020,6 +1046,25 @@ retain tonic's 4 MiB decode default.
 | `PreviewConfigRollback` | Outside-v1 read-only rollback plan for a retained payload (`rbgp config diff --history N`). Requires index 1 or higher and the same source-provenance checks as rollback. Returns the unchanged redacted `ConfigTransactionPlanResponse`; missing, metadata-only, unreadable, and source-mismatched rows fail without mutation. Available at `sensitive_read` tier. |
 | `RollbackConfigTransaction` | Restore a provenance-verified payload through the same transaction executor as apply — same plan/impact classification and receipts (`rbgp config rollback N`). Metadata-only rows return `FAILED_PRECONDITION` before payload/source access, planning, confirm authority, or mutation; index zero remains `INVALID_ARGUMENT`. Unreadable rows and provenance mismatches fail closed before planning or mutation. |
 
+**Error answers.** The transaction methods carry a reason from the
+[table above](#error-taxonomy). `DiffRuntimeConfig`, `GetEffectiveConfig` and the
+status and history reads return a code and message only. Besides
+[those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `INVALID_ARGUMENT` | diff, plan, apply | The candidate does not load. The message gives the line and the cause. |
+| `FAILED_PRECONDITION` `CONFIG_REPLAN_REQUIRED` | plan, apply | The running configuration or the plan changed since the token was issued. Read it again and plan again. |
+| `FAILED_PRECONDITION` `CONFIG_TRANSACTION_PENDING` | apply, confirm, abort, rollback | Another confirmed transaction waits or is being applied. |
+| `FAILED_PRECONDITION` `CONFIG_NO_PENDING_TRANSACTION` | confirm, abort | Nothing waits. `GetConfigTransactionStatus` says how the last one ended. |
+| `FAILED_PRECONDITION` `CONFIG_OPERATOR_REQUIRED` | apply, confirm, abort, rollback | The daemon cannot make this change in its present state. The message names what to fix. |
+| `UNAVAILABLE` `CONFIG_RETRY_LATER` | plan, apply, confirm, abort, rollback | The peer manager, the RIB or the persistence queue was busy, or the daemon is stopping. Retry. |
+| `DEADLINE_EXCEEDED` `CONFIG_RETRY_LATER` | plan, apply, confirm, abort, rollback | The operation did not get its turn within 30 minutes. Nothing changed. |
+| `DEADLINE_EXCEEDED` or `INTERNAL` `CONFIG_OUTCOME_UNKNOWN` | `StreamApplyConfigTransaction` | The daemon had already taken the plan token, and the apply can still commit. Read the status first. |
+| `RESOURCE_EXHAUSTED` `CONFIG_RETRY_LATER` | streamed plan and apply | Another operator uses the slot. Retry. |
+| `RESOURCE_EXHAUSTED` `CONFIG_INVALID_REQUEST` | streamed plan and apply | A chunk is over 1 MiB or the candidate over 384 MiB. |
+| `INTERNAL` `CONFIG_OPERATOR_REQUIRED` | plan, apply, confirm, abort, rollback | The daemon log has the fault. After a failed abort, the status is `ABORT_FAILED` and the candidate stays live. |
+
 **Repeating a call:** after `ApplyConfigTransaction` changed something, a
 repeat with the same `expected_runtime_snapshot_token` returns
 `FAILED_PRECONDITION`, and a new plan of the same candidate is a `NOOP`.
@@ -1310,7 +1355,7 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 | Value | Meaning |
 |-------|---------|
 | `..._UNSPECIFIED` | Default zero value; not emitted in normal responses. |
-| `..._NONE` | No confirmed transaction is currently tracked. |
+| `..._NONE` | No confirmed transaction is currently tracked. With a non-empty `confirm_id`, the last one failed and the daemon is about to restart; do not start another change. |
 | `..._PENDING` | Applying, awaiting confirmation, or waiting for rollback after expiry. Check the ID and deadline before confirming. |
 | `..._CONFIRMED` | Made permanent by `ConfirmConfigTransaction`. |
 | `..._ABORTED` | Rolled back by `AbortConfigTransaction`. |
@@ -1504,6 +1549,28 @@ reset. The peer group has its own call, `PeerGroupService.SetNeighborPeerGroup`,
 and so have the policy chains, `PolicyService.SetNeighborImportChain` and
 `SetNeighborExportChain`.
 
+**Error answers.** Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `ALREADY_EXISTS` | `AddNeighbor`, `AddDynamicNeighbor` | The neighbor or range is there, perhaps with other settings. |
+| `FAILED_PRECONDITION` | `AddNeighbor`, `DeleteNeighbor`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor` | The change needs a reload or restart, for example a listener password. The message says which. |
+| `FAILED_PRECONDITION` | `DeleteNeighbor` | A dynamic peer. Delete its range instead. |
+| `FAILED_PRECONDITION` | `EnableNeighbor` | No range admits the dynamic peer any more, or route-flap dampening has no room for it. |
+| `FAILED_PRECONDITION` | `ResetNeighbor` | The neighbor is disabled. |
+| `FAILED_PRECONDITION` | `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound` | The session is not Established, or it did not negotiate Route Refresh or the family. Nothing was sent. |
+| `FAILED_PRECONDITION` | methods for one neighbor | An interface-only neighbor has no bound address yet. |
+| `UNAVAILABLE` | `EnableNeighbor`, `ResetNeighbor` | The session took no command within 500 ms, or its dampening stop is not finished. It was not started or reset. Retry. A reset can have closed a pending inbound connection; the message then says so. |
+| `UNAVAILABLE` | `AddNeighbor` | The RIB was too busy for the neighbor's conditional advertisements. Nothing changed. Retry. |
+| `UNAVAILABLE` | `RefreshOutbound`, `ReplayOutbound` | The RIB did not answer within 5 seconds, or another replay runs. A refresh can have started; repeating it is safe. |
+| `DEADLINE_EXCEEDED` | `DisableNeighbor` | With trailer `rustbgpd-neighbor-outcome: disabled`, the neighbor is disabled and its stop is queued. Do not repeat. |
+| `DEADLINE_EXCEEDED` | `SoftResetIn` | The refresh may have been sent. Repeating it is safe. |
+| `INTERNAL` | `DisableNeighbor` | The neighbor is disabled; its session had already ended. |
+| `INTERNAL` | `SoftResetIn` | A later family failed after an earlier one was sent. |
+| `INTERNAL` | `SetGracefulShutdown` | The setting is stored, but the named sessions did not take it. They use it from their next session on. |
+
+`ListNeighbors` reports missing RIB counters in `rib_status`, not as an error.
+
 **Repeating a call:**
 
 - `AddNeighbor` and `AddDynamicNeighbor` return `ALREADY_EXISTS`;
@@ -1519,7 +1586,7 @@ and so have the policy chains, `PolicyService.SetNeighborImportChain` and
 
 | RPC | Description |
 |-----|-------------|
-| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update; a persistence refusal before the peer change leaves no runtime change, while a final publication failure after the peer change ends without a gRPC status (the daemon fences and exits 70; the runtime change remains until restart, and the config file may hold either the prior or new state depending on how far the write got). Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB is too busy to accept that request within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
+| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update; a persistence refusal before the peer change leaves no runtime change, while a final publication failure after the peer change ends without a gRPC status (the daemon fences and exits 70; the runtime change remains until restart, and the config file may hold either the prior or new state depending on how far the write got). Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB is too busy to accept that request within 5 seconds the add returns `UNAVAILABLE` with nothing changed, and can be retried |
 | `DeleteNeighbor` | Remove a peer with its settings, outbound maxima included, and tear down its session (Cease / Peer De-configured, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update; a persistence refusal before teardown leaves the peer running, while a final publication failure after teardown ends without a gRPC status (the daemon fences and exits 70; the peer stays deleted at runtime, while the config file may hold either the prior entry or the deletion depending on how far the write got) |
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
@@ -1671,7 +1738,9 @@ with an empty `NeighborConfig.address` and its `interface`:
   selector stays `INVALID_ARGUMENT`. `GetNeighborState` answers for it bound
   or not.
   Actions that need a session (enable, disable, reset, soft reset, refresh,
-  replay) return `FAILED_PRECONDITION` until an address is bound.
+  replay) and a single-neighbor `SetGracefulShutdown` return
+  `FAILED_PRECONDITION` until an address is bound; the all-peers
+  `SetGracefulShutdown` form (both address and interface empty) does not.
   `SetGracefulShutdown` applies to every peer only when both the address and
   the interface are empty; an interface alone selects that interface's
   neighbor like any other action.
@@ -2015,8 +2084,10 @@ terminal EoRs when using the result as replay evidence.
 
 Named policy definition CRUD plus global and per-neighbor chain assignment.
 Chain changes apply immediately for future route processing. Import-policy
-changes do not retroactively re-evaluate existing Adj-RIB-In state; use
-`SoftResetIn` if you need a full inbound refresh.
+changes also re-evaluate Established peers through a Route Refresh after
+commit, so a change is refused when an Established peer that needs one did not
+negotiate Route Refresh. Use `SoftResetIn` for an independent full inbound
+refresh.
 
 **Repeating a call:** the `Set` and `Clear` RPCs return `OK` again;
 `DeletePolicy` and `DeleteNeighborSet` return `NOT_FOUND`.
@@ -2030,7 +2101,7 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 | `ListNeighborSets` / `GetNeighborSet` | List or fetch a named neighbor set |
 | `SetNeighborSet` / `DeleteNeighborSet` | Create/replace or delete a named neighbor set (`DeleteNeighborSet` returns `NOT_FOUND` if absent and `FAILED_PRECONDITION` while referenced) |
 | `GetGlobalPolicyChains` | Return global import/export chain assignments |
-| `SetGlobalImportChain` / `SetGlobalExportChain` | Replace the global chain assignment. Sessions positively down (Idle/Connect/Active) accept the chain for their next `PeerUp`. A changed import chain withdraws GR/LLGR-retained input at commit if the connection was already down at install or dropped with a required replay still outstanding. If that connection drops after commit with replay still outstanding, it withdraws its input on disconnect instead. See [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart). An export-only change does not withdraw retained input. Ambiguous sessions (`SessionGone` / state-query timeout) fail closed with `INTERNAL` and full compensation. IPv4/IPv6-unicast Route Refresh requires an Established session with Route Refresh negotiated. |
+| `SetGlobalImportChain` / `SetGlobalExportChain` | Replace the global chain assignment. Sessions positively down (Idle/Connect/Active) accept the chain for their next `PeerUp`. A changed import chain withdraws GR/LLGR-retained input at commit if the connection was already down at install or dropped with a required replay still outstanding. If that connection drops after commit with replay still outstanding, it withdraws its input on disconnect instead. See [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart). An export-only change does not withdraw retained input. A session that does not answer before the change begins refuses it with `UNAVAILABLE` and no effect; one that becomes ambiguous during apply fails closed with `INTERNAL` and full compensation. IPv4/IPv6-unicast Route Refresh requires an Established session with Route Refresh negotiated. |
 | `ClearGlobalImportChain` / `ClearGlobalExportChain` | Remove the global chain assignment |
 | `GetNeighborPolicyChains` | Return the named chains assigned directly to one neighbor, not its effective policy |
 | `SetNeighborImportChain` / `SetNeighborExportChain` | Replace one neighbor's chain assignment; the chain also replaces that neighbor's inline `import_policy` / `export_policy` in the same direction, since the two are mutually exclusive. An empty `policy_names` returns `INVALID_ARGUMENT` with no change; use `ClearNeighborImportChain` / `ClearNeighborExportChain` to remove the assignment |
@@ -2039,10 +2110,31 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 | `ListRejectedRoutes` | List rejected inbound routes a peer's session has retained, ordered by `(afi, safi, prefix, path_id)`, each tagged with its canonical reject-reason token (`policy_reject`, `otc_route_leak`, `next_hop_ownership`, `as_path_loop`, `rr_loop`, `treat_as_withdraw`), a bounded sub-reason detail, and a best-effort attribute summary. A named `.rpol` deny identifies its deciding `policy:term`; named TOML/default denies retain policy-only detail. The enumeration complement to `ExplainImportPolicy`'s point lookup. Retention is a bounded per-peer LRU (`[policy.reject_retention]`); the response reports `retention_enabled`, `capacity`, and optional `evictions_since_reset` (absent from older daemons) so completeness is explicit. Supports optional keyset pagination via `page_size` (0 = full store; values above 1000 clamp, trimmed to ~3 MiB while keeping at least one row) and peer-bound signed `page_token` / `next_page_token` + `total_count` (`page_token` with `page_size = 0`, malformed, or cross-peer tokens return `INVALID_ARGUMENT`; a reset or replacement of the retention store returns `ABORTED` on continuation). A bounded read timeout returns `DEADLINE_EXCEEDED`, not `NOT_FOUND`. Side-effect-free; IPv4/IPv6 unicast only. CLI: `rbgp rib received <peer> --rejected`. `SensitiveRead` tier. |
 | `ListPrePolicyRoutes` | List the IPv4 and IPv6 unicast routes a neighbor's session keeps under `retain_pre_policy`, as import policy is given them, each with whether import policy accepted it, and say for every family whether the list is complete. Always paged: at most 1,000 routes, trimmed to ~3 MiB. Outside the v1 inventory. `SensitiveRead` tier. See [List a peer's pre-policy routes](#list-a-peers-pre-policy-routes). |
 | `TestPolicy` | Dry-run a candidate `.rpol` policy (source sent in the request, compiled before RIB access) read-only over a version-fenced walk of the retained post-policy Adj-RIB-In (import) or Loc-RIB best routes (export). Import sees routes admitted by import policy when they were received or last re-evaluated: retained Adj-RIB-In under an active GR/LLGR window, or not yet re-evaluated after an import-policy change, can hold routes the installed chain would now reject, routes a candidate would newly admit are not visible (`ListRejectedRoutes` lists recent rejections), and the candidate sees the attribute values import policy stored, not the ones the neighbor sent. `prepend as self` resolves to the daemon's ASN, and an export candidate that uses `prepend as peer` returns `INVALID_ARGUMENT`, as in `ComparePolicy`. Routes are evaluated in canonical `(prefix, peer, path_id)` order in pages capped at 1,000; family, `limit`, `show_changes`, counts, and term hits apply globally; `limit = 0` evaluates the whole walk. Candidate `datasets` carry `{name, entries}` text, with at most 16 bindings and a 4 MiB encoded-request limit; missing, duplicate, undeclared, or malformed bindings return `INVALID_ARGUMENT`. `show_rejected` returns up to 1,000 candidate rejections among retained post-policy routes, and `show_changes` up to 1,000 diffs; a larger value of either returns `INVALID_ARGUMENT`. Samples of both kinds stop where the response reaches about 3 MiB, with `samples_truncated` set; the counts stay complete. For import, `next-hop self` is the address the source neighbor's session installs, so a route that already has it is not `modified`; when that session is not Established, or did not answer in time, the address is unknown and the write counts as a change. Each listener runs at most two `TestPolicy` and `ComparePolicy` requests at once, and a request holds its slot from compile through its last evaluated page; a request past that returns `RESOURCE_EXHAUSTED`. The compile runs off the async workers under a 30 s bound, and each route page is evaluated on the blocking pool; the RIB and peer reads that set up the walk and the walk itself share a 60 s bound, after which the request returns `DEADLINE_EXCEEDED`, naming how many routes it evaluated (or the read it was waiting on), with no partial response. A page already being evaluated when the client cancels or the deadline passes (at most 1,000 routes) finishes before its slot frees. A conservative mutation of the selected Received/Best table returns `ABORTED` with no partial response: retry the whole RPC from the beginning. Paging-generation exhaustion or an unavailable RIB backend returns `UNAVAILABLE`. No route, session, or counter impact; IPv4/IPv6 unicast (ADR-0096). CLI: `rbgp policy test`. `SensitiveRead` tier. |
-| `ComparePolicy` | Compare a candidate `.rpol` chain with the chain installed for one peer (`peer`, required). `direction` is `export` (the default when empty) or `import`, and the response repeats it. v0.89.1 and older ignore the field and compare the export chain, so check that the response says `import`. Export walks the same version-fenced Loc-RIB best routes as `TestPolicy`. Import walks the routes the peer's session keeps under `retain_pre_policy`, rejected ones included, and returns `FAILED_PRECONDITION` with the reason and the fix when the setting is off, the session is not Established or a requested family is [incomplete](#list-a-peers-pre-policy-routes); `families_without_end_of_rib` names compared families that are still being received. `policies` lists candidate policies from `rpol_source` in chain order (at most 64); with `replace_member`, the single candidate replaces that exactly named installed member and every other installed member stays in place. The installed export chain is read from the peer's live outbound registration when the walk starts; a peer without one, or a `replace_member` request for a peer with no installed chain, returns `FAILED_PRECONDITION`, and a `replace_member` that does not name exactly one installed member returns `INVALID_ARGUMENT`, as does a composed candidate chain that exceeds the configuration structural bound (`MAX_CHAIN_NODES`), whose static loops exceed `MAX_EVAL_COST`, or that references more than 16 datasets. Each member keeps its own dataset binding, so a candidate dataset that shares a name with an installed one does not replace it, and candidate members resolve `prepend as self` to the daemon's ASN. Attribute changes are compared on a canonical form: attribute and community-set order and a next-hop rewrite to the route's own next hop do not count; for import, `next-hop self` is the address the session installs. Returns both chains' member names, `routes_evaluated`, exact `newly_rejected`, `newly_accepted` and `attributes_changed` counts, and up to `max_samples` (at most 1,000) routes per class with their source neighbor (`peer` and `peer_interface`), path ID and each side's rendered attribute changes. Samples stop where the response reaches about 3 MiB, with `samples_truncated` set. Policy chains only: native egress steps (split horizon, iBGP/RR rules, RS control communities, OTC, NO_EXPORT, ORF, families) apply to neither side. `limit = 0` evaluates the whole walk. Compile diagnostics, datasets, size limit, paging, the shared admission slots, the compile and walk deadlines, `ABORTED` and `UNAVAILABLE` behave as for `TestPolicy`. No route, session, or counter impact; IPv4/IPv6 unicast only; outside the v1 inventory. CLI: `rbgp policy compare`. `SensitiveRead` tier. |
+| `ComparePolicy` | Compare a candidate `.rpol` chain with the chain installed for one peer (`peer`, required). `direction` is `export` (the default when empty) or `import`, and the response repeats it. v0.89.1 and older ignore the field and compare the export chain, so check that the response says `import`. Export walks the same version-fenced Loc-RIB best routes as `TestPolicy`. Import walks the routes the peer's session keeps under `retain_pre_policy`, rejected ones included, and returns `FAILED_PRECONDITION` with the reason and the fix when the setting is off, the session is not Established, or a requested family is not negotiated or [incomplete](#list-a-peers-pre-policy-routes); `families_without_end_of_rib` names compared families that are still being received. `policies` lists candidate policies from `rpol_source` in chain order (at most 64); with `replace_member`, the single candidate replaces that exactly named installed member and every other installed member stays in place. The installed export chain is read from the peer's live outbound registration when the walk starts; a peer without one, or a `replace_member` request for a peer with no installed chain, returns `FAILED_PRECONDITION`, and a `replace_member` that does not name exactly one installed member returns `INVALID_ARGUMENT`, as does a composed candidate chain that exceeds the configuration structural bound (`MAX_CHAIN_NODES`), whose static loops exceed `MAX_EVAL_COST`, or that references more than 16 datasets. Each member keeps its own dataset binding, so a candidate dataset that shares a name with an installed one does not replace it, and candidate members resolve `prepend as self` to the daemon's ASN. Attribute changes are compared on a canonical form: attribute and community-set order and a next-hop rewrite to the route's own next hop do not count; for import, `next-hop self` is the address the session installs. Returns both chains' member names, `routes_evaluated`, exact `newly_rejected`, `newly_accepted` and `attributes_changed` counts, and up to `max_samples` (at most 1,000) routes per class with their source neighbor (`peer` and `peer_interface`), path ID and each side's rendered attribute changes. Samples stop where the response reaches about 3 MiB, with `samples_truncated` set. Policy chains only: native egress steps (split horizon, iBGP/RR rules, RS control communities, OTC, NO_EXPORT, ORF, families) apply to neither side. `limit = 0` evaluates the whole walk. Compile diagnostics, datasets, size limit, paging, the shared admission slots, the compile and walk deadlines, `ABORTED` and `UNAVAILABLE` behave as for `TestPolicy`; an `ABORTED` message currently names `TestPolicy` for either RPC. No route, session, or counter impact; IPv4/IPv6 unicast only; outside the v1 inventory. CLI: `rbgp policy compare`. `SensitiveRead` tier. |
 | `GetPolicyStats` | Read live per-term hit counters for installed policy chains (since chain install; direction `import`, `export`, or `both`). Each row's `policy_generation` names its counters: the install generation for import chains, the counter-instance id for export chains. Explicit-peer validation plus export, import, and dataset reads share one absolute 2 s deadline. Peer validation, import counters and dataset status come from the roster the peer manager publishes, and export counters from the roster the RIB manager publishes, not from an actor query, so success does not show that the peer manager or the RIB manager is making progress; readiness and health test that. A request that sees, after its capture, that either owner has stopped returns `UNAVAILABLE`. Reads stop on caller disconnect. By default, errors return no partial rows; unfiltered import/both requests may opt in to partial session-closure results as described below. Chainless sessions contribute no row; unknown peers return `NOT_FOUND`. Export rows derive `peer_interface` from their own chain's neighbor handle (see [scoped neighbor identity](#scoped-neighbor-identity)). CLI: `rbgp policy stats`. `SensitiveRead` tier. |
 | `GetValidationPolicyPosture` | Conservatively classifies RPKI-invalid and ASPA-invalid routes as `ENFORCED`, `UNENFORCED`, `UNKNOWN`, or `NOT_APPLICABLE` for installed static/dynamic peers and one prospective row per accepted dynamic range. ASPA scopes for iBGP sessions are `NOT_APPLICABLE`, and an aggregate with no applicable scopes is `NOT_APPLICABLE`; an incomplete aggregate is never `ENFORCED`. The bounded response reports `complete` and `omitted`. This proves policy disposition only, not validator readiness, connectivity, configured intent, FIB state, or runtime enforcement. `SensitiveRead` tier; outside the narrow v1-stable surface. |
 | `ListConditionalAdvertisements` | List installed conditional-advertisement definitions (ADR-0137), including those referenced by configured interface-only neighbors before binding, sorted by name. Each entry reports `advertise_if`, every condition entry (`prefix` plus optional range `ge`/`le`) with its own `state` (`present`, `absent`, or `unknown`), `present_prefix_count`, and up to eight `present_prefixes` in address order, the tracked `observed` condition and `observed_for_ms`, the `applied` gate (`pending`, `advertise`, or `suppress`), `settle_time_seconds`, `settle_pending` with `settle_remaining_ms`, `selection_deferred` (an RFC 4724 hold), and `attached_neighbors`, one row per static or bound interface-only neighbor sorted by address then interface, with a bare `peer_address` and the `peer_interface` of a link-local neighbor (empty for a numbered one). Unbound interface-only neighbors contribute no attachment row. Attachments retained during neighbor teardown may remain visible; internal retiring copies are omitted. The superseded `attached_peers` field 11 is reserved. One RIB read, bounded by a 2 s deadline covering admission and reply (`DEADLINE_EXCEEDED`); it has no priority over route work. Side-effect-free: it reports the tracker's recorded verdicts and evaluates no policy. CLI: `rbgp policy conditional-advertisements`. `SensitiveRead` tier; alpha, outside the v1-stable surface. |
+
+**Error answers.** Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `INVALID_ARGUMENT` | chain changes | The chain has too many nodes. |
+| `INVALID_ARGUMENT` | `TestPolicy`, `ComparePolicy` | The candidate parses but does not compile. A parse error is a successful answer with `compiled = false`. |
+| `NOT_FOUND` | changes | The change names a policy, neighbor set, peer group or neighbor that does not exist. |
+| `NOT_FOUND` | `ListRejectedRoutes`, `ListPrePolicyRoutes` | The neighbor has no live session. |
+| `FAILED_PRECONDITION` | `DeletePolicy`, `DeleteNeighborSet` | The object is in use. The message lists where. |
+| `FAILED_PRECONDITION` | `SetPolicy`, `DeletePolicy` | The name belongs to an `.rpol` file. Edit that file. |
+| `FAILED_PRECONDITION`, message `policy_preflight_rejected` | changes | An Established neighbor did not negotiate Route Refresh, which the change needs. Nothing changed, and a retry does not help. The daemon log names the neighbor. |
+| `UNAVAILABLE`, message `policy_preflight_busy`, `policy_rib_apply_rejected` or `policy_state_*` | changes | A session or the RIB was busy, or a session still waits for the neighbor's End-of-RIB. Nothing changed. Retry. |
+| `INTERNAL`, a `policy_*` message and the [fully-compensated marker](#error-taxonomy) | changes | A session or the RIB failed during the change, and everything was put back. Check the daemon log, then retry. |
+| `FAILED_PRECONDITION` | `ComparePolicy` | The kept routes are not complete, or the neighbor has no installed chain. The message names the fix. |
+| `RESOURCE_EXHAUSTED` | `TestPolicy`, `ComparePolicy` | Both dry-run slots are in use. Retry. |
+| `RESOURCE_EXHAUSTED` | `ExplainImportPolicy` | More than 4,096 paths match. Name a `path_id`. |
+| `ABORTED` `WALK_INVALIDATED` | `TestPolicy`, `ComparePolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes` | The routes or the session changed. Start again. |
+| `DEADLINE_EXCEEDED` | `TestPolicy`, `ComparePolicy` | The compile took over 30 seconds or the walk over 60. Set a limit or a filter. |
+| `DEADLINE_EXCEEDED` | `ExplainImportPolicy`, `ListRejectedRoutes`, `GetPolicyStats` | A session did not answer in time. Retry. |
+| `UNAVAILABLE` | `GetPolicyStats` | A session ended during the read. Retry. |
 
 Import rows use the selected session's actual installed counters, labels and
 generation. Numeric fields are sampled during collection; neither a row nor
@@ -2155,7 +2247,7 @@ Policy statements support the same match surface as TOML config:
 | `ImportExplainStatementStep` | `term_traces` | Human-readable `.rpol` walk in evaluation order, normally ending each term line with `[matched]` or `[not matched]`. Internal return-flag binds are omitted; loops, bindings and errors can add detail lines. The walk stops at a decision. Export explanations bound non-deciding terms to 32 and always keep the deciding term; import explanations keep every term. Normally empty for TOML; a prepend-limit denial adds an error line for either language. |
 | `ImportExplainStatementStep` | `term_traces_omitted` | Number of tried `.rpol` terms omitted from `term_traces` by the export explanation's 32-term bound; the deciding term is always retained. Zero for import explanations and TOML members. |
 | `ExplainAdvertisedRouteResponse` | `statements` | Export-policy statement trace for the chain the dry run evaluated, using `ImportExplainStatementStep` fields and semantics (including `unmatched_statements`, `term_traces`, and `term_traces_omitted`). Empty when no export policy was evaluated. |
-| `TestPolicyResponse` | `term_hits` | One row per compiled candidate term in order, including zeroes. Each row counts matching guards across evaluated routes in this request, including matches that continue; it does not count live traffic or just deciding terms. An unnamed term is `term N` (zero-based within its policy). Empty when `compiled` is false or there are no terms. |
+| `TestPolicyResponse` | `term_hits` | One row per compiled candidate term in order, including zeroes. Each row counts matching guards across evaluated routes in this request, including matches that continue; it does not count live traffic or just deciding terms. An unnamed term is `term N` (zero-based within its policy). Empty when `compiled` is false or there are no terms. Compile errors in policy selection, dataset binding, semantic compilation, or attachment return `INVALID_ARGUMENT`; only `.rpol` source parse errors return `compiled=false` with diagnostics. |
 | `PolicyTermStat` | `policy_index` | Zero-based position of the policy in this installed chain, shared by all its term rows. Interpret it within the chain and generation reported by `GetPolicyStats`, not as a policy ID. |
 
 ### Explain an import decision
@@ -2371,7 +2463,8 @@ only the non-secret `md5_password_set` presence flag. `SetPeerGroup` preserves
 the existing stored MD5 password when the field is omitted or set to `true`
 without a new `md5_password`. Setting `md5_password_set = false` with no
 `md5_password` creates a new group without a password; it can't remove the
-password of an existing group. On an existing group, any change to
+password of an existing group. On an absent group, `md5_password_set = true`
+without `md5_password` returns `NOT_FOUND`. On an existing group, any change to
 `md5_password`, `ttl_security`, or `ttl_security_hops` returns
 `FAILED_PRECONDITION`, even when the group has no password yet. Edit the
 configuration file and send SIGHUP (or restart the
@@ -2388,6 +2481,15 @@ member, set `families` to `["ipv4_unicast"]` explicitly.
 peer-group CRUD. An empty neighbor list inherits it and cannot clear it; a
 non-empty neighbor list overrides it. Every effective requirement must be a
 subset of the member's effective configured families.
+
+**Error answers.** Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `NOT_FOUND` | `SetPeerGroup`, `SetNeighborPeerGroup` | A named policy, neighbor set or peer group does not exist. Also `md5_password_set = true` without a password for a group that does not exist. |
+| `FAILED_PRECONDITION` | `SetPeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | The change needs a reload or restart: MD5, TTL security, TCP MSS, BFD membership or derived route reflection. |
+| `FAILED_PRECONDITION` | `DeletePeerGroup` | The group is in use. The message lists where. |
+| `FAILED_PRECONDITION`, `UNAVAILABLE` or `INTERNAL` with a `policy_*` message | changes | As for the [PolicyService](#policyservice) changes. |
 
 **Repeating a call:** the `Set` and `Clear` RPCs return `OK` again;
 `DeletePeerGroup` returns `NOT_FOUND`.
@@ -2460,6 +2562,20 @@ route changes through `EventService.WatchEvents`.
 | `DeleteFibTable` | Remove a `[[fib_tables]]` entry by name at runtime; `NOT_FOUND` if absent (`mutating`). An empty name returns `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
 | `ListRouteEvents` | Recent unicast route add / withdraw / best-change / export-policy-filtered event history from the bounded in-memory RIB ring |
 
+**Error answers.** Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `NOT_FOUND` | `ExplainAdvertisedRoute`, `ExplainBestPath` | The neighbor is unknown or has no session, or there is no such path. |
+| `NOT_FOUND` | `LookupBestPath` | No best route covers the prefix. |
+| `FAILED_PRECONDITION` | `ListAdvertisedRoutes`, `ListAdvertisedEvpnRoutes`, `ListVpnRibRoutes`, `ExplainAdvertisedRoute` | The neighbor is being brought up to date, so the daemon does not know what it holds. Retry. |
+| `FAILED_PRECONDITION` | `ExplainAdvertisedRoute` | `source` needs a session that sends Add-Path. A VPN or labeled explain does not support one. |
+| `FAILED_PRECONDITION` | `SetFibTable`, `DeleteFibTable` | The FIB reconciler does not run, or its tables differ from the accepted config file. With the [fully-compensated marker](#error-taxonomy), the tables were applied and put back. |
+| `ABORTED` `WALK_INVALIDATED` | paged route and topology listings | The table changed. Start again with an empty token. |
+
+A peer filter of `ListBestEvpnRoutes` or `ListRouteEvents` that names an unknown
+neighbor gives an empty answer.
+
 Limit-blocked `ListBlackholeDiscards` rows reuse `REJECTED` with stable reason
 text `active_limit_exceeded` or `install_rate_limited`; both are retryable.
 
@@ -2515,8 +2631,9 @@ At startup the gRPC listeners serve before the configured-peer roster is
 installed. If a peer-scoped read would otherwise return `NOT_FOUND` in that
 window, it returns retryable `UNAVAILABLE` until registration completes.
 This includes `GetNeighborState`, `GetNeighborPolicyChains`, scoped
-`GetPolicyStats`, and a concrete-neighbor gNMI `Get`. gNMI `Subscribe` retains
-its empty snapshot behavior for an absent neighbor.
+`GetPolicyStats`, `ExplainAdvertisedRoute`, `ExplainBestPath`, and a
+concrete-neighbor gNMI `Get`. gNMI `Subscribe` retains its empty snapshot
+behavior for an absent neighbor.
 The peer manager registers the whole configured set in one operation:
 a view that reaches it while registration runs waits for the complete roster,
 within its read deadline, and `GetPolicyStats` sees every configured neighbor
@@ -2536,8 +2653,8 @@ registration. The refusal is audited as `result="handler_unavailable"`.
 
 A continuation token that names a peer does not outlive it. Once the
 neighbor is removed, any continuation whose token names it returns
-`INVALID_ARGUMENT` before the RIB is read, because the roster no longer has
-that peer: a unicast, EVPN or other family view scoped to the neighbor, and a
+`INVALID_ARGUMENT`, because the roster no longer has that peer: a unicast, EVPN
+or other family view scoped to the neighbor, and a
 best view filtered by `source_peer_filter` on it. Restart with an empty
 token. An unfiltered best or all-peers walk continues: an EVPN or other
 family walk returns only the rows still retained past its cursor, and a
@@ -2774,7 +2891,7 @@ left over from the old group can therefore show the new winner's verdicts.
 Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
 the daemon does not know which routes a peer holds. The listing's message is
 `advertised routes are unavailable until outbound resynchronization
-completes`. There are two cases:
+completes`. The conditions include:
 
 - A grouped peer missed an update because its outbound queue was full or its
   receiver closed before peer teardown, and no pre-regroup baseline exists.
@@ -2788,6 +2905,9 @@ completes`. There are two cases:
   recovery fallback is set (`update_group_recovery_fallback`). Otherwise it
   still answers, and `already_advertised` can be false for a route the peer
   holds.
+- A peer's private or initial group admission is incomplete (for example while
+  initial member replay changes are pending), or a held export-policy page
+  exists for the peer's family.
 
 Otherwise both RPCs answer a grouped peer that retains a regroup baseline from
 that baseline. The refusal is transient and clears when the peer's next resync
@@ -2819,6 +2939,11 @@ peer config. Empty `peer_address` returns the v0.7.0 global Loc-RIB view
 unchanged. Unknown `peer_address` → `NOT_FOUND`. Import explain is available via
 `PolicyService.ExplainImportPolicy` (ADR-0073), including structured
 statement/term traces for matched policies.
+
+For `ExplainBestPath`, a scoped `peer_address` naming an unknown peer or a
+configured peer with no outbound registration returns `NOT_FOUND` (`peer ...
+not registered with this RIB`), and a prefix with no retained candidates
+returns `NOT_FOUND`.
 
 In `ExplainBestPath`, each `BestPathCandidate` compares the candidate to the selected path, not to the next candidate in the list. `vs_best_ordering` is `better`, `equal`, or `worse` from the candidate's point of view. `vs_best_detail` gives the decisive values candidate-first (for example, `local_pref 100 < 200`; an unknown ORR cost reads `unreachable`). Read `vs_best_reason` for the machine-readable step, not the wording of the detail. A retained `srv6_sid_invalid` candidate reports `worse` and a diagnostic instead of two values, even if there is no eligible best route.
 
@@ -3595,7 +3720,11 @@ or modified tokens return `INVALID_ARGUMENT`. A table change between pages does
 not abort the walk: the next page returns the rows after the cursor in the table
 as it is now (a live walk, not a snapshot). An empty page for an address that names
 no known peer returns `NOT_FOUND`
-([unknown peers](#unknown-peers-in-peer-scoped-views)). Tokens expire on daemon restart.
+([unknown peers](#unknown-peers-in-peer-scoped-views)). `ListAdvertisedEvpnRoutes`
+returns `FAILED_PRECONDITION` (`EVPN advertised routes are unavailable until
+outbound resynchronization completes`) while EVPN outbound resync/recovery or a
+dirty grouped member is pending; that refusal is transient; retry after resync.
+Tokens expire on daemon restart.
 `page_version` is conservative across peers and families in the same table
 class: the same value on every page means the walk saw no change to route
 data, but does not cover live advertised restart flags. A different value
@@ -3705,7 +3834,10 @@ For Type 2, omitting `--ip` (an empty RPC `ip`) selects the MAC-only key;
 it does not match every host IP attached to that MAC. Type 5 prefixes must
 have zero host bits. ESI uses ten colon-separated hex octets; MAC uses six.
 Labels, next hop, and gateway are route payload, not selector fields. Invalid
-selectors return `INVALID_ARGUMENT` before querying the RIB.
+selectors return `INVALID_ARGUMENT` before querying the RIB. The route
+companion's shape and peer-scope consistency are checked after the
+peer-scope lookup, so an unavailable RIB can return `UNAVAILABLE` before a
+malformed companion is rejected.
 
 For Type 6, source and group must be explicit. The CLI accepts an IP or the
 quoted literal `'*'`; RPC selectors use the same `EvpnSmetAddress` oneof as
@@ -4060,6 +4192,15 @@ ADR-0061 per-route FIB apply outcomes, and BFD session state changes.
 | `ListSessionEvents` | Unary: recent session lifecycle events from the peer manager's bounded in-memory history |
 | `ListPolicyEvents` | Unary: recent policy / neighbor-set / peer-group / chain mutation events from the peer manager's bounded in-memory history |
 | `ListEvpnEvents` | Unary: recent EVPN route add / withdraw / best-change events from the RIB's bounded in-memory history |
+
+**Error answers.** Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `RESOURCE_EXHAUSTED` `WATCH_EVENTS_STREAM_LIMIT` | `WatchEvents` | All 64 streams are in use. Close one. |
+| `UNAVAILABLE` | `WatchEvents` | The daemon is stopping, also at the end of an open stream. Reconnect with backoff. |
+
+A stream that falls behind gets a `STREAM_LAGGED` event, not an error.
 
 Every event carries its time as `int64 timestamp_unix_ms`, Unix epoch
 milliseconds captured when the event is recorded: the `BgpEvent` envelope and
@@ -4471,7 +4612,7 @@ export policy).
 | `AddPath` | Inject a route with specified attributes |
 | `DeletePath` | Withdraw a previously injected route |
 | `ListPathExportDispositions` | Per-peer export disposition of one injected unicast route; see [export read-back](#export-read-back) |
-| `BatchListPathExportDispositions` | The same for up to 1000 injected unicast route keys per paged walk; see [batch read-back](#batch-read-back) |
+| `BatchListPathExportDispositions` | Outside v1. The same for up to 1000 injected unicast route keys per paged walk; see [batch read-back](#batch-read-back) |
 | `ListFlowSpecExportDispositions` | The same for one injected FlowSpec rule; see [FlowSpec read-back](#flowspec-read-back) |
 | `BatchListFlowSpecExportDispositions` | The same for up to 1000 injected FlowSpec rule keys per paged walk; see [FlowSpec batch read-back](#flowspec-batch-read-back) |
 | `AddFlowSpec` | Inject a FlowSpec rule with actions |
@@ -4484,6 +4625,26 @@ export policy).
 | `MarkReplayComplete` | Signal that a controller finished replaying after a planned restart; see [replay-complete signal](#replay-complete-signal) |
 | `AddEvpnRoute` | Inject an EVPN Type 2 (MAC/IP), Type 3 (IMET), or Type 5 (IP Prefix) route; Type 5 may be interface-less or carry an overlay-index gateway; returns `FAILED_PRECONDITION` if the key is originated by the daemon |
 | `DeleteEvpnRoute` | Withdraw an EVPN route previously injected via `AddEvpnRoute`; returns `FAILED_PRECONDITION` if the key is originated by the daemon |
+
+**Error answers.** The [reasons](#injectionservice) below come as `ErrorInfo`.
+Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `NOT_FOUND` | `DeletePath`, `DeleteFlowSpec`, `DeleteEvpnRoute`, `ListPathExportDispositions`, `ListFlowSpecExportDispositions` | No such injected entry. `allow_missing` on the first two makes it a success. |
+| `FAILED_PRECONDITION` `OWNER_MISMATCH` or `KEY_UNOWNED` | adds and deletes | Another owner, or nobody, holds the key. Nothing changed. |
+| `FAILED_PRECONDITION` `GENERATION_NOT_LIVE` | `RenewLease`, `RenewGuardedLease` | The lease ended or the daemon restarted. Announce the keys again. |
+| `FAILED_PRECONDITION` `WINDOW_NOT_LIVE` | guarded add and renewal | Issue a new window. |
+| `FAILED_PRECONDITION` `REVISION_MISMATCH` | guarded add and delete | The rule has another revision. Read it again. |
+| `FAILED_PRECONDITION` `INCARNATION_MISMATCH` | `MarkReplayComplete` | The daemon restarted. Replay again. |
+| `FAILED_PRECONDITION` | `AddEvpnRoute`, `DeleteEvpnRoute` | The daemon itself originates the key. |
+| `RESOURCE_EXHAUSTED` with a reason | leased and guarded adds, `IssueMutationWindow` | An owner, key or window limit; see [Error Taxonomy](#error-taxonomy). |
+| `ABORTED` `WALK_INVALIDATED` | paged listings | An entry, a session or the lease changed. Start again. |
+| `UNAVAILABLE` | adds and deletes, `MarkReplayComplete` | The RIB did not take the request. Nothing changed. |
+| `INTERNAL` | adds and deletes, `MarkReplayComplete` | The RIB took the request but its answer was lost. Repeat the same call or read the entry back. |
+
+In a batch listing, a missing or malformed key is an entry of a successful
+answer.
 
 ### Inject an IPv4 route
 
@@ -4882,6 +5043,8 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 ##### Batch read-back
 
+`BatchListPathExportDispositions` is outside the v1 inventory.
+
 `BatchListPathExportDispositions` reads many keys in one paged walk, such as
 every key `ListLeasedKeys` lists for an owner. `keys` takes the same
 `(prefix, prefix_length, path_id)` keys, and `include_configured` works as
@@ -5268,9 +5431,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 #### Connecting a controller
 
-Injection RPCs are `operator_only` in the
-[method inventory](grpc-method-inventory.md), so the controller's principal
-needs the `operator` role. The daemon rejects a TCP listener without
+Mutating Injection RPCs are `operator_only` in the
+[method inventory](grpc-method-inventory.md) (the lease-read RPCs are
+`sensitive_read`), so a controller that mutates state needs the `operator`
+role. The daemon rejects a TCP listener without
 authentication at config load, so a client that only knows plaintext gRPC
 uses one of these transports:
 
@@ -5365,10 +5529,17 @@ written with: `FlowSpecRouteEntry.admission_revision` and
 
 These refusals, and `UNIMPLEMENTED` or `PERMISSION_DENIED`, are definitive:
 the request changed nothing. Any other outcome, such as `DEADLINE_EXCEEDED`,
-`UNAVAILABLE` or a dropped connection, is unknown, because the add may have
-committed while its window was live. Resolve it by reading the rule's
-`admission_revision` back, or by retrying with the same revision under a live window,
-which is `UNCHANGED` for an identical payload. To change a guarded rule,
+`UNAVAILABLE`, `INTERNAL` or a dropped connection, is unknown: an add may
+have committed while its window was live, a guarded delete may have removed
+the rule, a guarded renewal may have changed the deadline, an issued window
+may exist, or a replay signal may have been recorded. Resolve an add by
+reading the rule's `admission_revision` back, or by retrying with the same
+revision under a live window, which is `UNCHANGED` for an identical payload.
+A guarded delete may be repeated at the same revision (`NOT_PRESENT` once
+gone); a guarded renewal or an issued window can be checked with
+`ListLeasedKeys` / `ListInjectionLeases`, while an orphan window expires
+within `window_seconds`; `MarkReplayComplete` is idempotent and may be
+repeated. To change a guarded rule,
 delete it at its revision and add it with a new one; never reuse a revision
 for a different admission of the same key. A daemon without these methods
 answers `UNIMPLEMENTED`, or `PERMISSION_DENIED` to a credential without the
@@ -5893,7 +6064,21 @@ Daemon lifecycle, health checks, and metrics.
 | `GetMetrics` | Returns Prometheus metrics as text. Returns `INTERNAL` if the render thread cannot start; retry once resources are available. Returns `DEADLINE_EXCEEDED` when waiting for the shared one-at-a-time render slot plus the render itself exceeds 5 s; the render itself is not canceled |
 | `Shutdown` | Initiates graceful shutdown. Always sends every neighbor a Cease, also after `PrepareRestart` |
 | `PrepareRestart` | Prepares the running daemon for one planned restart, for 5 minutes: the next SIGTERM or SIGINT closes static neighbors with plain Graceful Restart without a NOTIFICATION, so they keep the routes. Returns what the stop would do with each neighbor. `cancel = true` ends the preparation. `FAILED_PRECONDITION` while the last start is not finished or the daemon is shutting down, `ABORTED` when a later call replaced this one. Outside the narrow v1 contract; older servers return `UNIMPLEMENTED`. See [Planned restart](operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors) |
-| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), canceling an unfinished queued or in-flight dump while leaving an already-published file committed. A post-rename failure such as a parent-directory sync error returns `INTERNAL` although the final file remains on disk |
+| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), canceling an unfinished queued or in-flight dump while leaving an already-published file committed. Returns `FAILED_PRECONDITION` when MRT export is not configured, `UNAVAILABLE` when the manager cannot accept the trigger, and `INTERNAL` for any manager failure: preflight, snapshot, encode, or write (no file published), or a post-rename sync failure (final file remains on disk) |
+
+**Error answers.** Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `UNAVAILABLE` with a reason | `GetHealth` | `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE`: lasts until the daemon restarts. |
+| `UNAVAILABLE` | `GetHealth` | The peer manager or the RIB missed the 200 ms check. Retry once. |
+| `INTERNAL` | `GetHealth` | A part of the daemon has stopped or stalled. |
+| `DEADLINE_EXCEEDED` | `GetMetrics` | Rendering took over 5 seconds. |
+| `FAILED_PRECONDITION` | `PrepareRestart` | The last start is not finished, or the daemon is stopping. |
+| `ABORTED` | `PrepareRestart` | A later call or cancel replaced this one. |
+| `FAILED_PRECONDITION` | `TriggerMrtDump` | MRT export is not configured. |
+| `DEADLINE_EXCEEDED` | `TriggerMrtDump` | The dump was not finished after 30 minutes and was canceled. |
+| `INTERNAL` | `TriggerMrtDump` | The dump failed. The message says why; the file can already be there if only its last sync failed. |
 
 ### Health check
 
@@ -6001,9 +6186,12 @@ across both queueing into the MRT manager and awaiting dump completion. On
 expiry it returns `DEADLINE_EXCEEDED` and drops the reply channel, which
 cancels an unfinished queued or in-flight dump (snapshot queueing, RIB chunk
 wait, and encoding/writing); a file that has already finished publishing
-remains committed. A non-timeout failure after the final file is renamed,
-including a parent-directory sync failure, returns `INTERNAL` and leaves that
-published file on disk.
+remains committed. Any `MrtManager` failure returns `INTERNAL`: a preflight,
+snapshot, encode, or write failure before publication leaves no file (and can
+be a permanent configuration problem), while a non-timeout failure after the
+final file is renamed, including a parent-directory sync failure, leaves that
+published file on disk. `FAILED_PRECONDITION` means MRT export is not
+configured; `UNAVAILABLE` means the manager could not accept the trigger.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
@@ -6039,9 +6227,19 @@ semantics used by both `ApplyEvpnRuntime` and SIGHUP reload.
 | `ListManagedNetdevs` | List configured ADR-0091 managed EVPN bridge, fixed-VNI VXLAN, SVD / collect-metadata VXLAN, VLAN upper, VRF, and L3VXLAN rows joined with the latest Linux link snapshot, plus rustbgpd-stamped orphan/unsafe rows for the configured owner. Reports class, name, desired flag, ownership stamp, state (`desired-absent`, `owned-safe`, `foreign-present`, `owned-unsafe`, `orphaned`, or `unknown`), observed ifindex, bridge `vlan_filtering`, VXLAN/SVD/L3VXLAN `vni` / `local` / `dstport` / `learning` / `collect-metadata` / `vnifilter` / master attributes, VLAN upper `vlan`, VRF `table_id`, L3VXLAN `router_mac`, observed rustbgpd ownership stamps, and reason text. Bridge, fixed-VNI VXLAN, SVD VXLAN, VLAN upper, VRF, and L3VXLAN lifecycle execution is active in the dataplane actor; this RPC remains read-only status. |
 | `GetIpVrf`          | Detail view of a single IP-VRF including the seven readiness predicates (`not_ready_reasons`) when `readiness_state != Ready` and scoped remote Type 5 projection-drop counts |
 | `ListDuplicateMacQuarantines` | List at most 4096 active duplicate-MAC local-origin quarantine keys from one actor-published snapshot, ordered by VNI and raw MAC. `omitted` is exact and `complete` is true exactly when no rows were omitted. |
-| `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when the VNI is configured and no active quarantine exists; an unknown VNI returns `NOT_FOUND`. An inactive clear still resets that key's duplicate-move window and known-key state. An actor reply lost after acceptance returns `UNAVAILABLE` although the clear may have completed; read-only listeners reject it. |
+| `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when the VNI is configured and no active quarantine exists; an unknown VNI returns `NOT_FOUND` only while the originator control is running, while an RR-only or dataplane-disabled daemon returns `UNAVAILABLE` for every VNI. An inactive clear still resets that key's duplicate-move window and known-key state. An absent control or closed channel changed nothing; an actor reply lost after acceptance returns `UNAVAILABLE` although the clear may have completed (read `ListDuplicateMacQuarantines`). Read-only listeners reject it. |
 | `SetEthernetSegmentDrain` | Add or remove the `operator` drain reason on one configured Ethernet Segment (ADR-0084); see [Drain or undrain an Ethernet Segment](#drain-or-undrain-an-ethernet-segment) |
 | `ApplyEvpnRuntime` | Validate or apply a full candidate EVPN runtime model through the ADR-0063 coordinator. `validate_only=true` returns the plan without mutation; no-op applies succeed. Supported live changes include single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds. A binding-only or `[evpn_core_isolation]`-only change returns `COMMITTED` with the EVPN model generation unchanged, and plans report `bindings_changed`; a dry run names what would be updated after the shape or step verdict. L2VNI add/delete republishes the current instance table to the segment actor so later ES add/redefine can bind a VNI added at runtime, including the first segment on a daemon started without one; ES-member L2VNI redefine rebuilds the segment actor's Type 1/4 routes from the candidate instance snapshot. L3VNI/device/table IP-VRF identity changes remain restart-required by design. Unsupported dependency cycles fail closed before commit; mid-sequence convergence failures stop after already committed generations; unrestored failures pin the coordinator and increment `evpn_runtime_decomposed_fail_stops_total`. |
+
+**Error answers.** Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `UNAVAILABLE` | `ClearDuplicateMacQuarantine` | This daemon originates no EVPN routes, for example a route reflector: a retry does not help. Or the answer was lost: list the quarantines before a retry. |
+| `UNAVAILABLE` | `SetEthernetSegmentDrain` | The segment control is not running. |
+
+For the other answers of `ApplyEvpnRuntime`, see its
+[failure status](#applyevpnruntime-failure-status).
 
 No per-instance create or delete RPC exists; instance changes go through
 `ApplyEvpnRuntime` as a full candidate. `GetEvpnRuntime` now reports the daemon-owned ADR-0063
@@ -6111,7 +6309,8 @@ A failed `ApplyEvpnRuntime` status states what the failure left behind:
 
 | Status | Meaning |
 |--------|---------|
-| `FAILED_PRECONDITION` | No new divergence from the failing primitive step. Either the candidate was refused before any side effect, or every effect from the failing primitive converge was rolled back to its previously committed model. Earlier primitive commits in a decomposed apply remain committed. A rolled-back failure is not a no-effect refusal: earlier publishes, such as an acknowledged Type 3 IMET originate and its compensating withdraw, can be observed before the rollback, and a retry can repeat those transient changes. |
+| `INVALID_ARGUMENT` | The candidate TOML is malformed or its EVPN table or link names do not resolve. Nothing was applied. |
+| `FAILED_PRECONDITION` | No new divergence from the failing primitive step. Either the candidate was refused before any side effect, for example because the accepted config file was replaced on disk and the daemon must reload it first, or every effect from the failing primitive converge was rolled back to its previously committed model. Earlier primitive commits in a decomposed apply remain committed. A rolled-back failure is not a no-effect refusal: earlier publishes, such as an acknowledged Type 3 IMET originate and its compensating withdraw, can be observed before the rollback, and a retry can repeat those transient changes. |
 | `INTERNAL` | Known divergence. A rollback step did not restore the committed model, or the failing step may have taken effect without an acknowledgement (for example, a Type 3 inject whose RIB acknowledgement timed out or whose reply was dropped). The message says the state was not restored; live EVPN state may need repair or a restart. A failed candidate-load task before apply also returns `INTERNAL`; nothing was applied. |
 | `UNAVAILABLE` | Daemon shutdown cut the apply off after it published to the EVPN actors. Those publishes are not rolled back, because the same shutdown drains the actors next. A full candidate-load slot, or below `operator_only` a config directory change while the candidate's policy sources were read, also returns `UNAVAILABLE`; nothing was applied, and a retry can succeed. |
 
@@ -6515,6 +6714,8 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.BfdService/GetBfdSessions
 ```
 
+**Error answers.** Only [those of every method](#error-answers-by-service).
+
 `state` is a `BfdSessionState` (`BFD_SESSION_STATE_{ADMIN_DOWN,DOWN,INIT,UP}`).
 `remote_administrative_down` is an explicit-presence boolean: `true` explains
 that the peer disabled BFD and RFC 5882 section 4.1 permits BGP even though the
@@ -6530,6 +6731,13 @@ RPC.
 ---
 
 ## RpkiService
+
+**Error answers.** Besides [those of every method](#error-answers-by-service):
+
+| Answer | Methods | When, and what to do |
+|--------|---------|----------------------|
+| `UNAVAILABLE` | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath` | No cache has delivered the needed table yet. Retry with backoff. |
+| `FAILED_PRECONDITION` | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath` | No cache is configured. |
 
 `ValidateRouteOrigin` is a `sensitive_read`, outside-v1 diagnostic over the
 latest authoritative `VrpTable`. It accepts a bare IP address, an explicitly
@@ -6550,8 +6758,9 @@ table before diagnostic truncation. `covering_vrps` contains at most 256
 effective duplicate-collapsed rows, authorizers first, followed by deterministic
 non-authorizers. `complete` and exact `omitted` describe that listing. AS0 VRPs
 remain visible but always have `authorizes: false`. Before the first
-authoritative snapshot the RPC returns `FAILED_PRECONDITION`; a received empty
-snapshot is authoritative and returns `not_found` with a complete empty list.
+authoritative snapshot the RPC returns `UNAVAILABLE`, or `FAILED_PRECONDITION`
+if no cache is configured. A received empty snapshot is authoritative and returns
+`not_found` with a complete empty list.
 This surface does not expose cache provenance, readiness, raw RTR data, or cache
 management.
 
@@ -6613,8 +6822,9 @@ This is hypothetical eBGP IPv4/IPv6-unicast verification of an **effective
 four-octet AS_PATH**, after AS4 reconstruction. It does not evaluate a complete
 UPDATE, peer admission, other address families, or import policy. Live ingress
 may treat an AS_SET or first-AS mismatch as a withdrawal before reaching ASPA.
-An absent authoritative ASPA table returns `FAILED_PRECONDITION` from both
-methods; an authoritative empty table still runs the verifier, so structural
+Until a cache has delivered an ASPA table, both methods return `UNAVAILABLE`,
+or `FAILED_PRECONDITION` if no cache is configured. An authoritative empty
+table still runs the verifier, so structural
 invalidity is not hidden as `UNKNOWN`. Malformed or oversized requests return
 `INVALID_ARGUMENT` before table lookup. Successful diagnostic verdicts,
 including `invalid`, produce CLI exit 0; malformed CLI input exits 64 before

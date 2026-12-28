@@ -435,13 +435,18 @@ impl SourceRules<'_> {
 pub(crate) enum CandidateLoadError {
     /// The candidate is refused as submitted.
     Invalid(String),
+    /// The accepted config file was replaced on disk: a candidate that names
+    /// source files can load once the daemon has reloaded. Only a caller below
+    /// `operator_only` meets this, and only `ApplyEvpnRuntime` admits one.
+    ConfigReplaced(String),
     /// The config directory changed during the load; retrying can succeed.
     Unavailable(String),
 }
 
 impl std::fmt::Display for CandidateLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Invalid(message) | Self::Unavailable(message)) = self;
+        let (Self::Invalid(message) | Self::ConfigReplaced(message) | Self::Unavailable(message)) =
+            self;
         f.write_str(message)
     }
 }
@@ -449,7 +454,9 @@ impl std::fmt::Display for CandidateLoadError {
 impl From<CandidateLoadError> for rustbgpd_api::peer_types::RuntimeConfigDiffError {
     fn from(error: CandidateLoadError) -> Self {
         match error {
-            CandidateLoadError::Invalid(message) => Self::InvalidCandidate(message),
+            CandidateLoadError::Invalid(message) | CandidateLoadError::ConfigReplaced(message) => {
+                Self::InvalidCandidate(message)
+            }
             CandidateLoadError::Unavailable(message) => Self::Unavailable(message),
         }
     }
@@ -458,7 +465,9 @@ impl From<CandidateLoadError> for rustbgpd_api::peer_types::RuntimeConfigDiffErr
 impl From<CandidateLoadError> for rustbgpd_api::peer_types::RuntimeConfigTransactionPlanError {
     fn from(error: CandidateLoadError) -> Self {
         match error {
-            CandidateLoadError::Invalid(message) => Self::InvalidCandidate(message),
+            CandidateLoadError::Invalid(message) | CandidateLoadError::ConfigReplaced(message) => {
+                Self::InvalidCandidate(message)
+            }
             CandidateLoadError::Unavailable(message) => Self::Unavailable(message),
         }
     }
@@ -468,6 +477,7 @@ impl From<CandidateLoadError> for rustbgpd_api::evpn_service::EvpnRuntimeApplyEr
     fn from(error: CandidateLoadError) -> Self {
         match error {
             CandidateLoadError::Invalid(message) => Self::InvalidArgument(message),
+            CandidateLoadError::ConfigReplaced(message) => Self::FailedPrecondition(message),
             CandidateLoadError::Unavailable(message) => Self::Unavailable(message),
         }
     }
@@ -598,7 +608,8 @@ impl CandidateSourceLimits {
     ) -> Result<rustbgpd_policy::datasets::SourceFileProtection, CandidateLoadError> {
         self.inventory
             .get_or_init(|| {
-                let changed = || CandidateLoadError::Invalid(ACCEPTED_CONFIG_CHANGED.to_string());
+                let changed =
+                    || CandidateLoadError::ConfigReplaced(ACCEPTED_CONFIG_CHANGED.to_string());
                 let target = match (&self.config_file, &self.source_file_target) {
                     (Some(_), Some(target)) => {
                         target.verify_target().map_err(|_| changed())?;

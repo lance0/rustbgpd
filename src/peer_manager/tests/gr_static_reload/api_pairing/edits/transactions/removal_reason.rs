@@ -95,7 +95,7 @@ async fn range_delete_and_rejected_member_delete_do_not_stop_the_member() {
         matches!(
             result,
             OwnedNeighborMutationOutcome::RejectedNoEffect(OwnedNeighborMutationError::Peer(
-                PeerLifecycleError::Invalid(_)
+                PeerLifecycleError::Precondition(_)
             ))
         ),
         "{result:?}"

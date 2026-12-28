@@ -535,8 +535,8 @@ fn resolve_neighbor_set(
 ) -> Result<Arc<NeighborSet>, ConfigError> {
     let set = neighbor_sets
         .get(name)
-        .ok_or_else(|| ConfigError::InvalidNeighborSet {
-            reason: format!("undefined neighbor set {name:?}"),
+        .ok_or_else(|| ConfigError::UndefinedNeighborSet {
+            name: name.to_owned(),
         })?;
     parse_neighbor_set(name, set, peer_groups).map(NeighborSet::shared)
 }

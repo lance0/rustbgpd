@@ -1381,7 +1381,7 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     refused(apply(WINDOW), "CONFIG_TRANSACTION_PENDING");
     refused(confirm("ended-before"), "CONFIG_TRANSACTION_PENDING");
     refused(abort("ended-before"), "CONFIG_TRANSACTION_PENDING");
-    // The single-object calls are blocked too, but name no reason.
+    // A single-object call is blocked with the same reason; gNMI names none.
     let mut neighbors = proto::neighbor_service_client::NeighborServiceClient::new(channel);
     let add = runtime.block_on(async move {
         neighbors
@@ -1401,11 +1401,12 @@ fn a_client_reads_the_reasons_of_a_confirm_window() {
     let set = lab
         .try_gnmi_set(Vec::new(), vec![peer_as("198.51.100.7", 65007)], None)
         .unwrap_err();
-    for status in [add, set] {
+    for status in [&add, &set] {
         assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
         assert!(status.message().contains("is blocked"), "{status:?}");
-        assert!(status.details().is_empty(), "{status:?}");
     }
+    assert!(set.details().is_empty(), "{set:?}");
+    refused(Err(add), "CONFIG_TRANSACTION_PENDING");
 
     abort(WINDOW).expect("the owner's abort must succeed");
     refused(abort(WINDOW), "CONFIG_NO_PENDING_TRANSACTION");

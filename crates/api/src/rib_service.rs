@@ -353,6 +353,10 @@ pub enum FibTableControlError {
     Unavailable(String),
     /// Coordinator lock poisoned, actor channel closed, or other internal fault.
     Internal(String),
+    /// The wrapped refusal came after the tables were applied, and the previous
+    /// ones were put back. The status keeps its code and carries the shared
+    /// fully-compensated marker.
+    FullyCompensated(Box<FibTableControlError>),
 }
 
 impl FibTableControlError {
@@ -363,6 +367,9 @@ impl FibTableControlError {
             Self::FailedPrecondition(message) => Status::failed_precondition(message),
             Self::Unavailable(message) => Status::unavailable(message),
             Self::Internal(message) => Status::internal(message),
+            Self::FullyCompensated(error) => {
+                crate::server::fully_compensated_status(&error.into_status())
+            }
         }
     }
 }
@@ -375,6 +382,7 @@ impl std::fmt::Display for FibTableControlError {
             | Self::FailedPrecondition(message)
             | Self::Unavailable(message)
             | Self::Internal(message) => f.write_str(message),
+            Self::FullyCompensated(error) => error.fmt(f),
         }
     }
 }
@@ -528,8 +536,17 @@ impl RibService {
         self.known_peers.as_ref()?.roster.as_ref()
     }
 
+    /// Whether startup has yet to install the configured neighbors, so that a
+    /// missing one is not proof it is unknown. Read this before the peer is
+    /// looked up: the installation can overtake the reply.
+    fn initial_roster_pending(&self) -> bool {
+        self.known_peers
+            .as_ref()
+            .is_some_and(|known_peers| known_peers.daemon_gate.initial_roster_pending())
+    }
+
     /// Fail an empty listing scoped to `peer` when that peer is unknown.
-    async fn require_known_peer_if_empty(&self, peer: IpAddr, empty: bool) -> Result<(), Status> {
+    async fn require_known_peer_if_empty(&self, peer: &PeerKey, empty: bool) -> Result<(), Status> {
         match &self.known_peers {
             Some(known_peers) if empty => known_peers.require_known(peer).await,
             _ => Ok(()),
@@ -704,11 +721,8 @@ impl RibService {
                 )
             };
         if let Some(key) = &key {
-            self.require_known_peer_if_empty(
-                key.address,
-                routes.is_empty() && received_routes.is_empty(),
-            )
-            .await?;
+            self.require_known_peer_if_empty(key, routes.is_empty() && received_routes.is_empty())
+                .await?;
         }
         let last = received_routes
             .last()
@@ -803,7 +817,7 @@ impl RibService {
                 "EVPN pagination unavailable because its process-local generation is exhausted",
             ),
         })?;
-        self.require_known_peer_if_empty(key.address, page.routes.is_empty())
+        self.require_known_peer_if_empty(&key, page.routes.is_empty())
             .await?;
         let next_page_token = if page.has_more {
             page.routes
@@ -3349,7 +3363,7 @@ impl proto::rib_service_server::RibService for RibService {
             .query_routes_page(scope, &req, filters, &query_identity)
             .await?;
         if let Some(key) = &key {
-            self.require_known_peer_if_empty(key.address, page.routes.is_empty())
+            self.require_known_peer_if_empty(key, page.routes.is_empty())
                 .await?;
         }
         // Received rows carry their source scope: a scoped selector never
@@ -3427,7 +3441,7 @@ impl proto::rib_service_server::RibService for RibService {
         let page = self
             .query_routes_page(scope, &req, filters, &query_identity)
             .await?;
-        self.require_known_peer_if_empty(key.address, page.routes.is_empty())
+        self.require_known_peer_if_empty(&key, page.routes.is_empty())
             .await?;
         Ok(Response::new(route_page_to_response(
             &page,
@@ -3449,6 +3463,7 @@ impl proto::rib_service_server::RibService for RibService {
             "",
             self.roster(),
         )?;
+        let roster_pending = self.initial_roster_pending();
         let peer = self.rib_peer(&target).await?;
         let prefix = parse_prefix_request(&req.prefix, req.prefix_length)?;
         let rd = if req.rd.is_empty() {
@@ -3490,7 +3505,11 @@ impl proto::rib_service_server::RibService for RibService {
         let source_peer = source.as_ref().map(|source| source.peer);
         let explain = self
             .query_explain_advertised_route(peer, prefix, rd, req.labeled, source)
-            .await?;
+            .await
+            .map_err(|status| match status.code() {
+                tonic::Code::NotFound if roster_pending => crate::actor_read::roster_pending(),
+                _ => status,
+            })?;
         // The explained source route records its scope; a selector naming
         // another interface does not identify it.
         if let Some(key) = &source_key
@@ -3519,11 +3538,15 @@ impl proto::rib_service_server::RibService for RibService {
         let req = request.into_inner();
         let prefix = parse_prefix_request(&req.prefix, req.prefix_length)?;
         let key = parse_optional_peer_filter("peer_address", &req.peer_address, self.roster())?;
+        let roster_pending = self.initial_roster_pending();
         let peer = self.optional_rib_peer(key.as_ref()).await?;
         let explain = self
             .query_explain_best_path(prefix, peer)
             .await?
             .ok_or_else(|| {
+                if roster_pending {
+                    return crate::actor_read::roster_pending();
+                }
                 Status::not_found(format!(
                     "peer {} not registered with this RIB",
                     req.peer_address
@@ -3647,7 +3670,7 @@ impl proto::rib_service_server::RibService for RibService {
                 }
             })
             .await?;
-            self.require_known_peer_if_empty(key.address, matched.is_empty())
+            self.require_known_peer_if_empty(&key, matched.is_empty())
                 .await?;
             return Ok(Response::new(proto::ListFlowSpecResponse {
                 routes: Vec::new(),
@@ -3679,7 +3702,7 @@ impl proto::rib_service_server::RibService for RibService {
         })
         .await?;
         if let Some(key) = &advertised_key {
-            self.require_known_peer_if_empty(key.address, matched.is_empty())
+            self.require_known_peer_if_empty(key, matched.is_empty())
                 .await?;
         }
 
@@ -3764,7 +3787,7 @@ impl proto::rib_service_server::RibService for RibService {
         })
         .await?;
         if let Some(key) = &received_from_key {
-            self.require_known_peer_if_empty(key.address, explanation.received.is_none())
+            self.require_known_peer_if_empty(key, explanation.received.is_none())
                 .await?;
         }
         if let Some(key) = &advertised_to_key {
@@ -3772,8 +3795,7 @@ impl proto::rib_service_server::RibService for RibService {
                 .export
                 .as_ref()
                 .is_some_and(|export| export.advertised.is_some());
-            self.require_known_peer_if_empty(key.address, !advertised)
-                .await?;
+            self.require_known_peer_if_empty(key, !advertised).await?;
         }
         Ok(Response::new(explain_evpn_to_proto(
             explanation,
@@ -3833,7 +3855,7 @@ impl proto::rib_service_server::RibService for RibService {
         if scope != RouteQueryScope::Best
             && let Some(key) = &key
         {
-            self.require_known_peer_if_empty(key.address, page.routes.is_empty())
+            self.require_known_peer_if_empty(key, page.routes.is_empty())
                 .await?;
         }
         let next_page_token = if page.has_more {
@@ -3919,7 +3941,7 @@ impl proto::rib_service_server::RibService for RibService {
         if scope != RouteQueryScope::Best
             && let Some(key) = &key
         {
-            self.require_known_peer_if_empty(key.address, page.routes.is_empty())
+            self.require_known_peer_if_empty(key, page.routes.is_empty())
                 .await?;
         }
         let next_page_token = if page.has_more {
@@ -4008,7 +4030,7 @@ impl proto::rib_service_server::RibService for RibService {
         if scope != RouteQueryScope::Best
             && let Some(key) = &key
         {
-            self.require_known_peer_if_empty(key.address, page.routes.is_empty())
+            self.require_known_peer_if_empty(key, page.routes.is_empty())
                 .await?;
         }
         let next_page_token = if page.has_more {
@@ -4091,7 +4113,7 @@ impl proto::rib_service_server::RibService for RibService {
         if scope != RouteQueryScope::Best
             && let Some(key) = &key
         {
-            self.require_known_peer_if_empty(key.address, page.routes.is_empty())
+            self.require_known_peer_if_empty(key, page.routes.is_empty())
                 .await?;
         }
         let next_page_token = if page.has_more {
@@ -9898,6 +9920,78 @@ mod tests {
                 .code(),
             tonic::Code::NotFound
         );
+    }
+
+    /// Neither explain read calls a neighbor unknown that startup has still
+    /// to install.
+    #[test]
+    fn restored_fib_tables_keep_the_code_and_carry_the_marker() {
+        let refused = || FibTableControlError::FailedPrecondition("no file".into());
+        let marked = |status: &Status| {
+            status
+                .metadata()
+                .contains_key("rustbgpd-runtime-config-outcome")
+        };
+        let plain = refused().into_status();
+        let restored = FibTableControlError::FullyCompensated(Box::new(refused())).into_status();
+        assert_eq!(restored.code(), plain.code());
+        assert!(restored.message().ends_with("no file"));
+        assert_eq!((marked(&plain), marked(&restored)), (false, true));
+    }
+
+    #[tokio::test]
+    async fn explain_reads_wait_for_the_startup_roster() {
+        let known = crate::actor_read::mock_known_peer_queries(
+            "192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+        );
+        let gate = known.daemon_gate.clone();
+        gate.arm_initial_roster();
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(update) = rx.recv().await {
+                match update {
+                    RibUpdate::ExplainBestPath { reply, .. } => {
+                        let _ = reply.send(None);
+                    }
+                    RibUpdate::ExplainAdvertisedRoute { reply, .. } => {
+                        let _ = reply.send(Err(ExplainAdvertisedRouteError::NotFound(
+                            "peer not registered for outbound updates".into(),
+                        )));
+                    }
+                    RibUpdate::QueryNeighborRibSnapshots { reply, .. } => {
+                        let _ = reply.send(rustbgpd_rib::NeighborRibSnapshotResponse {
+                            snapshots: Vec::new(),
+                            retained: Vec::new(),
+                            comparison: None,
+                        });
+                    }
+                    _ => panic!("unexpected RIB command"),
+                }
+            }
+        });
+        let svc = RibService::new(tx).with_known_peer_queries(known);
+        for code in [tonic::Code::Unavailable, tonic::Code::NotFound] {
+            let best = svc
+                .explain_best_path(Request::new(proto::ExplainBestPathRequest {
+                    peer_address: "192.0.2.99".into(),
+                    ..explain_best_path_request()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(best.code(), code, "{best:?}");
+            let advertised = svc
+                .explain_advertised_route(Request::new(proto::ExplainAdvertisedRouteRequest {
+                    peer_address: "192.0.2.99".into(),
+                    prefix: "10.0.0.0".into(),
+                    prefix_length: 24,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(advertised.code(), code, "{advertised:?}");
+            gate.complete_initial_roster();
+        }
     }
 
     #[tokio::test]

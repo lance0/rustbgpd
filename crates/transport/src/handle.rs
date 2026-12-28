@@ -80,7 +80,9 @@ pub enum PeerCommandError {
     },
     /// The command requires an Established BGP session.
     NotEstablished,
-    /// Explicit outbound replay is unavailable in the current session state.
+    /// This session, as configured and negotiated, cannot replay outbound.
+    ReplayUnsupported(String),
+    /// Explicit outbound replay is unavailable now; a repeat can succeed.
     ReplayUnavailable(String),
     /// The peer did not negotiate Route Refresh.
     RouteRefreshUnsupported,
@@ -122,7 +124,9 @@ impl fmt::Display for PeerCommandError {
                 operation,
                 deadline,
             } => write!(f, "{operation} timed out after {deadline:?}"),
-            Self::ReplayUnavailable(message) => f.write_str(message),
+            Self::ReplayUnsupported(message) | Self::ReplayUnavailable(message) => {
+                f.write_str(message)
+            }
             Self::NotEstablished => f.write_str("session not Established"),
             Self::RouteRefreshUnsupported => f.write_str("peer lacks Route Refresh capability"),
             Self::AwaitingEndOfRib => {

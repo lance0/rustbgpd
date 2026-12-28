@@ -65,6 +65,32 @@ async fn reset_peer_sends_administrative_reset_and_keeps_peer_enabled() {
     assert_eq!(counters.administrative_reset.load(Ordering::SeqCst), 1);
 }
 
+/// A session that takes no command refuses a reset and an enable as a retry,
+/// and the enable leaves the peer disabled as it was.
+#[tokio::test]
+async fn a_session_that_takes_no_command_refuses_reset_and_enable_as_a_retry() {
+    use rustbgpd_api::peer_types::PeerLifecycleError;
+
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    insert_test_managed_peer(&mut mgr, addr, closed_peer_handle(), false);
+    let error = mgr.reset_peer(key(addr), None).await.unwrap_err();
+    assert!(
+        matches!(&error, PeerLifecycleError::Unavailable(message)
+            if message.contains("nothing changed; retry")),
+        "{error:?}"
+    );
+
+    mgr.peers.get_mut(&key(addr)).unwrap().enabled = false;
+    let error = mgr.enable_peer(key(addr)).await.unwrap_err();
+    assert!(
+        matches!(&error, PeerLifecycleError::Unavailable(message)
+            if message.contains("nothing changed, retry")),
+        "{error:?}"
+    );
+    assert!(!mgr.peers[&key(addr)].enabled);
+}
+
 /// RFC 4271 §8.2.2 ignores a start event outside Idle, so enabling an
 /// enabled, Established neighbor is a no-op. It sends no NOTIFICATION, keeps
 /// the session up and leaves its NOTIFICATION backoff streak unchanged.
@@ -631,8 +657,8 @@ async fn delete_peer_rejects_dynamic_targets() {
         panic!("deleting a dynamic peer must be rejected");
     };
     assert!(
-        matches!(err, PeerLifecycleError::Invalid(_)),
-        "expected Invalid, got {err:?}"
+        matches!(err, PeerLifecycleError::Precondition(_)),
+        "the request is well formed; the peer's state refuses it: {err:?}"
     );
     assert!(
         mgr.peers.contains_key(&key(addr)),

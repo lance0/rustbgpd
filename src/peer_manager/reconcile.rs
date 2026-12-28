@@ -447,7 +447,7 @@ impl PeerManager {
         let live_snapshot = self
             .query_update_group_snapshot()
             .await
-            .map_err(RuntimeConfigTransactionPlanError::Internal)?;
+            .map_err(RuntimeConfigTransactionPlanError::Unavailable)?;
         let live_snapshot_identity = self.snapshot_key.digest_context(&live_snapshot);
         let running = crate::config::persisted_config_document_bounded(&mut self.current_config)
             .map_err(|error| RuntimeConfigTransactionPlanError::Internal(error.to_string()))?;

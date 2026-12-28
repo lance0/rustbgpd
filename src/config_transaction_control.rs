@@ -851,12 +851,7 @@ impl ConfigTransactionController {
         let controller = self.clone();
         Arc::new(move |operation| {
             let controller = controller.clone();
-            Box::pin(async move {
-                controller
-                    .reject_if_pending(operation)
-                    .await
-                    .map_err(|error| error.to_string())
-            })
+            Box::pin(async move { controller.reject_if_pending(operation).await })
         })
     }
 
@@ -3061,7 +3056,8 @@ async fn apply_config_transaction_locked_with_preloaded(
             ))
         })?
         .map_err(|error| match error {
-            crate::config::CandidateLoadError::Invalid(message) => {
+            crate::config::CandidateLoadError::Invalid(message)
+            | crate::config::CandidateLoadError::ConfigReplaced(message) => {
                 ConfigTransactionApplyError::InvalidArgument(message)
             }
             crate::config::CandidateLoadError::Unavailable(message) => {
@@ -5325,6 +5321,9 @@ fn peer_lifecycle_error_to_apply_error(error: PeerLifecycleError) -> ConfigTrans
         | PeerLifecycleError::Precondition(message) => {
             ConfigTransactionApplyError::FailedPrecondition(message)
         }
+        PeerLifecycleError::Unavailable(message) => {
+            ConfigTransactionApplyError::Unavailable(message)
+        }
         error @ (PeerLifecycleError::InterfaceOnlyExists(_)
         | PeerLifecycleError::InterfaceOnlyNotFound(_)) => {
             ConfigTransactionApplyError::FailedPrecondition(error.to_string())
@@ -5452,6 +5451,9 @@ fn fib_error_to_apply_error(
         }
         rustbgpd_api::rib_service::FibTableControlError::Internal(message) => {
             ConfigTransactionApplyError::Internal(message)
+        }
+        rustbgpd_api::rib_service::FibTableControlError::FullyCompensated(error) => {
+            fib_error_to_apply_error(*error).fully_compensated()
         }
     }
 }

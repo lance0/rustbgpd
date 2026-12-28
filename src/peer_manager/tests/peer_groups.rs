@@ -1429,7 +1429,7 @@ async fn peer_group_hot_apply_knob_timeout_withdraws_and_compensates_cleanly() {
                 matches!(
                     outcome,
                     OwnedCatalogMutationOutcome::RejectedNoEffect(
-                        CatalogMutationError::FailedPrecondition(_)
+                        CatalogMutationError::Unavailable(_)
                     )
                 ),
                 "first-member knob timeout must be RejectedNoEffect: {outcome:?}"
@@ -1439,7 +1439,7 @@ async fn peer_group_hot_apply_knob_timeout_withdraws_and_compensates_cleanly() {
                 matches!(
                     outcome,
                     OwnedCatalogMutationOutcome::FullyCompensated(
-                        CatalogMutationError::FailedPrecondition(_)
+                        CatalogMutationError::Unavailable(_)
                     )
                 ),
                 "later-member knob timeout must be FullyCompensated: {outcome:?}"

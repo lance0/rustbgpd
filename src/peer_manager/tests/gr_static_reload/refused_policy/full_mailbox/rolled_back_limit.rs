@@ -103,9 +103,9 @@ async fn refuse(f: &mut Retained, case: Breach, initial: &Config) -> String {
             crate::policy_admin::config_peer_group_to_api(&initial.peer_groups["edge"]);
         definition.max_prefixes = Some(1);
         let outcome = api_pairing::set_peer_group(f, definition).await;
-        let OwnedCatalogMutationOutcome::FullyCompensated(
-            CatalogMutationError::FailedPrecondition(reason),
-        ) = outcome
+        let OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::Unavailable(
+            reason,
+        )) = outcome
         else {
             panic!("expected clean group rollback: {outcome:?}");
         };
@@ -470,7 +470,7 @@ async fn refuse_widening(f: &mut Retained, initial: &Config, case: Widen) -> Str
         else {
             panic!("expected clean group policy rollback: {outcome:?}");
         };
-        assert!(reason.starts_with("policy_preflight_rejected;"), "{reason}");
+        assert!(reason.starts_with("policy_preflight_busy;"), "{reason}");
         return reason;
     }
     let mut candidate = initial.clone();

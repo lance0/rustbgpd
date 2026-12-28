@@ -4274,6 +4274,8 @@ pub enum ConfigError {
         name: String,
         context: Option<String>,
     },
+    #[error("undefined neighbor set {name:?}")]
+    UndefinedNeighborSet { name: String },
     #[error("invalid neighbor set: {reason}")]
     InvalidNeighborSet { reason: String },
     #[error("invalid BMP collector config: {reason}")]

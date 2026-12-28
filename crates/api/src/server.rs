@@ -584,6 +584,7 @@ pub(crate) fn catalog_mutation_error_to_status(error: &CatalogMutationError) -> 
             Status::failed_precondition(error.to_string())
         }
         CatalogMutationError::Invalid(_) => Status::invalid_argument(error.to_string()),
+        CatalogMutationError::Unavailable(_) => Status::unavailable(error.to_string()),
         CatalogMutationError::Internal(_) => Status::internal(error.to_string()),
     }
 }
@@ -938,7 +939,7 @@ pub type ConfigRollbackFn = Arc<
 
 /// Future returned by a daemon-owned runtime config mutation gate.
 pub type ConfigMutationGateFuture =
-    Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+    Pin<Box<dyn std::future::Future<Output = Result<(), ConfigTransactionApplyError>> + Send>>;
 
 /// Hook used by persisted runtime-config mutators to fail closed while a
 /// confirmed config transaction is applying or awaiting confirmation.
@@ -949,14 +950,17 @@ pub type ConfigMutationGateFn =
 ///
 /// # Errors
 ///
-/// Returns `FAILED_PRECONDITION` when the daemon-owned gate rejects `operation`,
-/// for example while a confirmed config transaction is applying or pending.
+/// Returns the gate's refusal of `operation` with the code and `CONFIG_*`
+/// reason `ConfigService` uses for it, for example `FAILED_PRECONDITION` with
+/// `CONFIG_TRANSACTION_PENDING` while a confirmed transaction is pending.
 pub async fn check_config_mutation_gate(
     gate: &Option<ConfigMutationGateFn>,
     operation: &'static str,
 ) -> Result<(), Status> {
     if let Some(gate) = gate {
-        gate(operation).await.map_err(Status::failed_precondition)?;
+        gate(operation)
+            .await
+            .map_err(ConfigTransactionApplyError::into_status)?;
     }
     Ok(())
 }
@@ -4240,6 +4244,10 @@ mod tests {
             (
                 CatalogMutationError::internal("runtime apply failed"),
                 tonic::Code::Internal,
+            ),
+            (
+                CatalogMutationError::Unavailable("session busy".into()),
+                tonic::Code::Unavailable,
             ),
         ];
 

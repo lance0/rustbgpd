@@ -295,14 +295,14 @@ impl PeerSession {
                 .iter()
                 .any(|family| !matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)))
         {
-            let _ = response.send(Err(PeerCommandError::ReplayUnavailable(
+            let _ = response.send(Err(PeerCommandError::ReplayUnsupported(
                 "outbound replay requires a nonempty IPv4/IPv6-unicast-only negotiated session"
                     .into(),
             )));
             return;
         }
         let Some(bmp_tx) = self.bmp_tx.clone().filter(|_| self.config.bmp_rib_out) else {
-            let _ = response.send(Err(PeerCommandError::ReplayUnavailable(
+            let _ = response.send(Err(PeerCommandError::ReplayUnsupported(
                 "outbound replay requires BMP rib_out_post and negotiated unicast".into(),
             )));
             return;

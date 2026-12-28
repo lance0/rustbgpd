@@ -1861,8 +1861,9 @@ rename.
     so the call ends without a gRPC status. The supervisor restarts the
     daemon from the edited file.
   - A FIB-table RPC restores its previous table set and returns
-    `FAILED_PRECONDITION` (`FIB candidate was not published: …`); the
-    daemon keeps running. If that restoration cannot be proven, the daemon
+    `FAILED_PRECONDITION` (`FIB candidate was not published: …`) with the
+    [fully-compensated marker](api.md#error-taxonomy); the daemon keeps
+    running. If that restoration cannot be proven, the daemon
     fences and exits 70 in the same way.
 
 A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while

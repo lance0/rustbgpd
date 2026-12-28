@@ -6,7 +6,7 @@ use rustbgpd_api::peer_types::{
     OwnedDampeningControlOutcome as Outcome, PeerKey, PeerLifecycleError,
 };
 use rustbgpd_rib::RibUpdate;
-use rustbgpd_rib::dampening::DampeningCapacityNotice;
+use rustbgpd_rib::dampening::{DampeningCapacityNotice, DampeningControlError};
 use rustbgpd_rib::update::{PeerSourceContext, ReceivedRouteSource};
 use tokio::sync::oneshot;
 
@@ -155,7 +155,7 @@ impl PeerManager {
         // An operator request may overtake the queued disable while it waits
         // for this coordinator. It must not reopen the still-live old source.
         if managed.enabled || !admission.capacity_disable_complete() {
-            return Outcome::RejectedNoEffect(PeerLifecycleError::Invalid(
+            return Outcome::RejectedNoEffect(PeerLifecycleError::Unavailable(
                 "dampening capacity disable is still settling; retry explicit enable after disable completes".into(),
             ));
         }
@@ -186,7 +186,14 @@ impl PeerManager {
         {
             Ok(Ok(receipt)) => receipt,
             Ok(Err(error)) => {
-                return Outcome::RejectedNoEffect(PeerLifecycleError::Invalid(error.to_string()));
+                let message = error.to_string();
+                return Outcome::RejectedNoEffect(match error {
+                    DampeningControlError::StaleAuthority
+                    | DampeningControlError::RecoveryInProgress => {
+                        PeerLifecycleError::Unavailable(message)
+                    }
+                    _ => PeerLifecycleError::Precondition(message),
+                });
             }
             Err(error) => return Outcome::Ambiguous(error),
         };

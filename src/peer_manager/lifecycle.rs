@@ -1767,7 +1767,7 @@ impl PeerManager {
     /// Install `next_config`'s conditional advertisements ahead of the session
     /// of `peer`, which it adds: the RIB may export as soon as that is up
     /// (ADR-0137). A create that fails later restores the returned install.
-    async fn install_created_peer_gates(
+    pub(super) async fn install_created_peer_gates(
         &mut self,
         peer: &PeerKey,
         next_config: &crate::config::Config,
@@ -1779,7 +1779,7 @@ impl PeerManager {
             .await
             .map_err(|error| match error {
                 ConditionalRequestError::NotDispatched(error) => (
-                    PeerLifecycleError::Precondition(format!(
+                    PeerLifecycleError::Unavailable(format!(
                         "peer {peer} was not added and nothing changed: {error}"
                     )),
                     RuntimeCreatePeerFailureEffect::NoEffect,
@@ -2715,9 +2715,7 @@ impl PeerManager {
                 .pop()
         {
             warn!(error = %failure, "hot update refused before any effect");
-            return OwnedHotUpdatePeerOutcome::RejectedNoEffect(PeerLifecycleError::Precondition(
-                failure.to_string(),
-            ));
+            return OwnedHotUpdatePeerOutcome::RejectedNoEffect(failure.into_refusal());
         }
         if self.hot_update_needs_rib_room(&config)
             && let Err(failure) = self
@@ -2727,7 +2725,7 @@ impl PeerManager {
                 .await
         {
             warn!(error = %failure.message, "hot update refused before any effect");
-            return OwnedHotUpdatePeerOutcome::RejectedNoEffect(PeerLifecycleError::Precondition(
+            return OwnedHotUpdatePeerOutcome::RejectedNoEffect(PeerLifecycleError::Unavailable(
                 failure.message,
             ));
         }
@@ -2744,9 +2742,9 @@ impl PeerManager {
             Ok(stop_pending) => OwnedHotUpdatePeerOutcome::Success { stop_pending },
             // Raised only by a refusal of the update's first step, before
             // any effect.
-            Err(error @ PeerLifecycleError::Precondition(_)) => {
-                OwnedHotUpdatePeerOutcome::RejectedNoEffect(error)
-            }
+            Err(
+                error @ (PeerLifecycleError::Precondition(_) | PeerLifecycleError::Unavailable(_)),
+            ) => OwnedHotUpdatePeerOutcome::RejectedNoEffect(error),
             Err(error) => OwnedHotUpdatePeerOutcome::KnownDivergence(error),
         }
     }
@@ -2824,7 +2822,13 @@ impl PeerManager {
         let result = self
             .apply_hot_update(config, install, after_policy_step, window, operator_reads)
             .await;
-        if held && matches!(result, Ok(_) | Err(PeerLifecycleError::Precondition(_))) {
+        if held
+            && matches!(
+                result,
+                Ok(_)
+                    | Err(PeerLifecycleError::Precondition(_) | PeerLifecycleError::Unavailable(_))
+            )
+        {
             self.set_export_reload_holds(BTreeSet::new())
                 .await
                 .map_err(|error| {
@@ -2938,7 +2942,7 @@ impl PeerManager {
                 // A refused install changed nothing, and the policy step is the
                 // update's first effect, so the whole update had none.
                 if failure.refused_without_effect() {
-                    PeerLifecycleError::Precondition(failure.to_string())
+                    failure.into_refusal()
                 } else {
                     PeerLifecycleError::Internal(failure.to_string())
                 }
@@ -2992,7 +2996,7 @@ impl PeerManager {
                     // (timed-out) knob change is the update's first step, and
                     // it had no effect.
                     if no_effect && !policies_changed {
-                        PeerLifecycleError::Precondition(message)
+                        PeerLifecycleError::Unavailable(message)
                     } else {
                         PeerLifecycleError::Internal(message)
                     }
@@ -3061,8 +3065,8 @@ impl PeerManager {
                     .await?;
             }
             // Earlier steps may already have taken effect, so an enable
-            // refusal here is not a no-effect `Precondition`: that class is
-            // reserved for a refusal of the first step above.
+            // refusal here is not a no-effect `Precondition` or `Unavailable`:
+            // those are reserved for a refusal of the first step above.
             Some(true) if !enabled && self.hold_against_config_enable(&peer, &config).is_none() => {
                 let source = if config.restore_admin_enabled.is_some() {
                     EnableSource::Rollback
@@ -3072,7 +3076,8 @@ impl PeerManager {
                 self.start_enabled_peer(peer.clone(), source)
                     .await
                     .map_err(|error| match error {
-                        PeerLifecycleError::Precondition(message) => {
+                        PeerLifecycleError::Precondition(message)
+                        | PeerLifecycleError::Unavailable(message) => {
                             PeerLifecycleError::Internal(message)
                         }
                         error => error,
@@ -3789,7 +3794,7 @@ impl PeerManager {
             .get(&peer)
             .is_some_and(|managed| managed.is_dynamic)
         {
-            return Err(PeerLifecycleError::Invalid(format!(
+            return Err(PeerLifecycleError::Precondition(format!(
                 "peer {address} is a dynamic-range peer; dynamic peers are removed \
                  automatically when their session ends — delete the dynamic-neighbor \
                  range to stop future accepts"
@@ -4593,7 +4598,7 @@ impl PeerManager {
                 .as_ref()
                 .is_some_and(rustbgpd_rib::dampening::DampeningAdmission::is_blocked)
         }) {
-            return Err(PeerLifecycleError::Invalid(
+            return Err(PeerLifecycleError::Precondition(
                 "dampening capacity recovery requires an owned explicit enable".into(),
             ));
         }
@@ -4662,8 +4667,8 @@ impl PeerManager {
             // from an inbound connection, takes the enabled state.
             Err(PeerCommandError::SessionExited) if stopped => false,
             Err(e) => {
-                return Err(PeerLifecycleError::Internal(format!(
-                    "failed to start peer: {e}"
+                return Err(PeerLifecycleError::Unavailable(format!(
+                    "failed to start peer: {e}; nothing changed, retry"
                 )));
             }
         };
@@ -4841,6 +4846,11 @@ impl PeerManager {
             }
             managed.pending_inbound.take()
         };
+        let effect = if pending.is_some() {
+            "its pending inbound connection was closed, its session was not reset"
+        } else {
+            "nothing changed"
+        };
         if let Some(pending) = pending {
             let _ = self
                 .quiesce_retiring_session(
@@ -4863,7 +4873,9 @@ impl PeerManager {
             "administrative reset",
         ))
         .await
-        .map_err(|e| PeerLifecycleError::Internal(format!("failed to reset peer: {e}")))?;
+        .map_err(|e| {
+            PeerLifecycleError::Unavailable(format!("failed to reset peer: {e}; {effect}; retry"))
+        })?;
         info!(peer = %address, "peer reset");
         Ok(())
     }
@@ -5160,7 +5172,7 @@ impl PeerManager {
         match self
             .refresh_peer_outbound_in_rib(&peer)
             .await
-            .map_err(OutboundRefreshError::Internal)?
+            .map_err(OutboundRefreshError::Unavailable)?
         {
             Ok(()) => Ok(()),
             Err(RibCommandError::NotFound(_)) => Err(OutboundRefreshError::PeerUnavailable(peer)),
@@ -5193,7 +5205,7 @@ impl PeerManager {
             .keys()
             .any(|other| other.address == peer.address && other != &peer)
         {
-            let _ = reply.send(Err(OutboundRefreshError::ReplayUnavailable(
+            let _ = reply.send(Err(OutboundRefreshError::ReplayUnsupported(
                 "outbound replay requires a unique peer IP address among managed peers".into(),
             )));
             return;
@@ -5222,8 +5234,11 @@ impl PeerManager {
                 PeerCommandError::NotEstablished | PeerCommandError::SessionExited => {
                     OutboundRefreshError::PeerUnavailable(peer)
                 }
+                PeerCommandError::ReplayUnsupported(message) => {
+                    OutboundRefreshError::ReplayUnsupported(message)
+                }
                 PeerCommandError::ReplayUnavailable(message) => {
-                    OutboundRefreshError::ReplayUnavailable(message)
+                    OutboundRefreshError::Unavailable(message)
                 }
                 // This deadline starts before the session's, so it usually wins
                 // and cannot tell whether BMP already cleared a view.

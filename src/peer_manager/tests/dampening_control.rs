@@ -262,6 +262,11 @@ async fn a_transaction_arms_no_timer_after_a_capacity_disable() {
     assert!(mgr.max_prefix_latches[&fixture.peer].deadline.is_some());
     let notice = fixture.exhaust().await;
     let mgr = &mut fixture.manager;
+    // An enable that overtakes the disable is a retry, not a state to fix.
+    assert!(matches!(
+        mgr.enable_peer_owned(fixture.peer.clone()).await,
+        Outcome::RejectedNoEffect(rustbgpd_api::peer_types::PeerLifecycleError::Unavailable(_))
+    ));
     assert!(matches!(
         mgr.disable_dampening_capacity(notice).await,
         Outcome::Applied
@@ -564,7 +569,12 @@ async fn capacity_enable_failed_start_reblocks_but_lost_receipts_are_ambiguous()
         }
         let (outcome, manager) = enabling.await.unwrap();
         if lost_reply.is_none() {
-            assert!(matches!(outcome, Outcome::RejectedNoEffect(_)));
+            assert!(matches!(
+                outcome,
+                Outcome::RejectedNoEffect(
+                    rustbgpd_api::peer_types::PeerLifecycleError::Unavailable(_)
+                )
+            ));
             assert!(fixture.admission.is_blocked());
             assert!(fixture.admission.capacity_disable_complete());
             assert!(!manager.peers.get(&fixture.peer).unwrap().enabled);

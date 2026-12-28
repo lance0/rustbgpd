@@ -55,6 +55,18 @@ impl RpkiService {
         self.cache_queries = cache_queries;
         self
     }
+
+    /// The refusal of a check without a `kind` table: a configured cache can
+    /// still deliver one, so only then is a retry of use.
+    fn no_snapshot(&self, kind: &str) -> Status {
+        if self.cache_queries.is_some() {
+            Status::unavailable(format!("no authoritative {kind} snapshot is available yet"))
+        } else {
+            Status::failed_precondition(format!(
+                "no authoritative {kind} snapshot: no RPKI cache is configured"
+            ))
+        }
+    }
 }
 
 fn parse_prefix(request: &ValidateRouteOriginRequest) -> Result<Prefix, Status> {
@@ -155,9 +167,9 @@ impl RpkiServiceTrait for RpkiService {
         if customer_asn == 0 {
             return Err(Status::invalid_argument("customer_asn must be nonzero"));
         }
-        let table = (self.snapshot)().aspa_table.ok_or_else(|| {
-            Status::failed_precondition("no authoritative ASPA snapshot is available yet")
-        })?;
+        let table = (self.snapshot)()
+            .aspa_table
+            .ok_or_else(|| self.no_snapshot("ASPA"))?;
         let providers = table.providers(customer_asn);
         let rows = providers.unwrap_or_default();
         let omitted = rows.len().saturating_sub(MAX_ASPA_PROVIDERS);
@@ -177,9 +189,9 @@ impl RpkiServiceTrait for RpkiService {
         let request = request.into_inner();
         let role = parse_aspa_context(&request)?;
         let path = parse_aspa_path(&request)?;
-        let table = (self.snapshot)().aspa_table.ok_or_else(|| {
-            Status::failed_precondition("no authoritative ASPA snapshot is available yet")
-        })?;
+        let table = (self.snapshot)()
+            .aspa_table
+            .ok_or_else(|| self.no_snapshot("ASPA"))?;
         let context = rustbgpd_rpki::aspa_verify::validation_context(request.neighbor_asn, role);
         let result = rustbgpd_rpki::aspa_verify::verify_detailed(&path, &table, context);
         let validation = match result.state {
@@ -245,9 +257,9 @@ impl RpkiServiceTrait for RpkiService {
 
         // This is the sole snapshot read. The daemon closure clones the Arc and
         // drops its watch borrow before any table walk or response construction.
-        let table = (self.snapshot)().vrp_table.ok_or_else(|| {
-            Status::failed_precondition("no authoritative VRP snapshot is available yet")
-        })?;
+        let table = (self.snapshot)()
+            .vrp_table
+            .ok_or_else(|| self.no_snapshot("VRP"))?;
 
         // Compute the complete-table verdict independently of the bounded
         // diagnostic rows. Truncation can never affect this value.
@@ -769,6 +781,26 @@ mod tests {
         assert_eq!(response.caches[0].address, "192.0.2.1:3323");
         assert!(!response.caches[0].connected);
         assert!(response.caches[0].accepted.is_none());
+        // With a cache to wait for, the missing tables are a retry.
+        for error in [
+            service
+                .validate_route_origin(request("192.0.2.1", Some(24), 64496))
+                .await
+                .unwrap_err(),
+            service
+                .lookup_aspa(Request::new(LookupAspaRequest { customer_asn: 1 }))
+                .await
+                .unwrap_err(),
+            service
+                .verify_as_path(Request::new(path_request(
+                    vec![65_001],
+                    AspaLocalRole::Peer,
+                )))
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+        }
         drop(updates);
         manager.await.unwrap();
     }

@@ -3182,7 +3182,7 @@ async fn catalog_conditional_install_refused_before_dispatch_rejects_cleanly() {
         matches!(
             &outcome,
             OwnedCatalogMutationOutcome::RejectedNoEffect(
-                rustbgpd_api::peer_types::CatalogMutationError::FailedPrecondition(error)
+                rustbgpd_api::peer_types::CatalogMutationError::Unavailable(error)
             ) if error.contains("rib_apply_rejected")
         ),
         "{outcome:?}"
@@ -3208,6 +3208,16 @@ async fn catalog_conditional_install_refused_before_dispatch_rejects_cleanly() {
         ),
         "{outcome:?}"
     );
+    // The same refusal of an added neighbor is a retry too.
+    let added = key(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 77)));
+    let refused = mgr.install_created_peer_gates(&added, &before).await;
+    assert!(matches!(
+        refused,
+        Err((
+            rustbgpd_api::peer_types::PeerLifecycleError::Unavailable(_),
+            _
+        ))
+    ));
     assert!(!mgr.conditional_install_uncertain);
     assert_eq!(mgr.conditional_advertisements, installed);
     assert_eq!(mgr.current_config, before);

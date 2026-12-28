@@ -1616,7 +1616,9 @@ class History:
         self.count[f"gRPC {method.rsplit('/', 1)[-1]} {'ok' if rc == 0 else 'refused'}"] += 1
         if rc:
             text = out + err
-            if "policy_preflight_rejected" in text and "FailedPrecondition" in text:
+            preflight = (("policy_preflight_rejected", "FailedPrecondition"),
+                         ("policy_preflight_busy", "Unavailable"))
+            if any(token in text and code in text for token, code in preflight):
                 self.count[f"gRPC {method.rsplit('/', 1)[-1]} refused policy preflight"] += 1
                 self.expect_disk([self.model], f"refused gRPC {method.rsplit('/', 1)[-1]}")
                 self.check_no_reset(before, f"refused gRPC {method.rsplit('/', 1)[-1]}", ())
