@@ -222,7 +222,9 @@ class WireObserver:
             st = self.streams[key] = {"next": None, "buf": bytearray()}
         if st["next"] is None:
             st["next"] = seq
-        elif seq < st["next"]:
+        # Sequence numbers wrap at 2^32: take the value nearest to the expected one.
+        seq = st["next"] + (seq - st["next"] + 2**31) % 2**32 - 2**31
+        if seq < st["next"]:
             overlap = st["next"] - seq
             if overlap >= len(payload):
                 return
