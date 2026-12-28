@@ -2825,17 +2825,7 @@ fn sweep_crash_reports(crash_dir: &Path, bundle: &mut Bundle) -> (CheckStatus, S
     for name in names {
         let Some(name) = name.to_str() else { continue };
         let path = crash_dir.join(name);
-        let Ok(mut file) = open_state_file(&path, true) else {
-            continue;
-        };
-        if !file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= MAX_CRASH_BYTES)
-        {
-            continue;
-        }
-        let mut contents = String::new();
-        if std::io::Read::read_to_string(&mut file, &mut contents).is_ok() {
+        if let Some(contents) = read_state_file(&path, true, MAX_CRASH_BYTES) {
             bundle.add(
                 &format!("crashes/{name}"),
                 redact_text(&contents).into_bytes(),
@@ -4874,6 +4864,20 @@ fn open_state_file(path: &Path, nofollow: bool) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
+/// Read a daemon state file of at most `max_bytes`. Anything other than a
+/// regular file is refused: a pipe or device can hold any content, or no end.
+fn read_state_file(path: &Path, nofollow: bool, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+
+    let file = open_state_file(path, nofollow).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(max_bytes + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= max_bytes).then_some(text)
+}
+
 /// What a config-file mtime is judged against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FreshnessReference {
@@ -4888,9 +4892,7 @@ enum FreshnessReference {
 /// The daemon's own record of the config file as it last read or wrote it:
 /// `<seconds>.<nanoseconds>`, or whole seconds from an older daemon.
 fn last_persist_marker(state_dir: &Path) -> Option<FreshnessReference> {
-    let mut file = open_state_file(&state_dir.join(LAST_PERSIST_FILE), false).ok()?;
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut file, &mut text).ok()?;
+    let text = read_state_file(&state_dir.join(LAST_PERSIST_FILE), false, 64)?;
     let text = text.trim();
     match text.split_once('.') {
         None => text.parse().ok().map(FreshnessReference::Seconds),
@@ -12487,6 +12489,29 @@ paths = ["x"]
         assert!(marker_meta.file_type().is_fifo());
         assert_eq!(marker_meta.ino(), marker_inode);
         assert_eq!(marker_meta.mode() & 0o7777, 0o600);
+
+        // A pipe that holds a valid marker is still not a state file. The
+        // open reader keeps the bytes after the writer has closed.
+        let _reader = open_state_file(&marker, true).unwrap();
+        fs::write(&marker, "2000.000000000\n").unwrap();
+        let marker_state = state.clone();
+        let filled_result = wait(&marker, "filled config-last-persist", move || {
+            last_persist_marker(&marker_state)
+        });
+        assert_eq!(filled_result, None, "a filled pipe was read as a marker");
+
+        // Nor is an endless device behind a symlink, or a file of any length.
+        fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &marker).unwrap();
+        assert_eq!(last_persist_marker(&state), None);
+        fs::remove_file(&marker).unwrap();
+        fs::write(&marker, format!("2000.000000000{}", " ".repeat(4096))).unwrap();
+        assert_eq!(last_persist_marker(&state), None, "the read is not bounded");
+        fs::write(&marker, format!("{}.999999999\n", u64::MAX)).unwrap();
+        assert!(
+            last_persist_marker(&state).is_some(),
+            "longest valid marker"
+        );
 
         let crash = state.join("crash");
         fs::create_dir(&crash).unwrap();
