@@ -10,13 +10,20 @@ assignees: ''
 A clear description of what went wrong.
 
 **Support bundle**
-If possible, attach the tarball produced by `rbgp doctor`. It is redacted
-(no raw config file, no passwords/tokens) and carries the effective config,
-peer states, recent events, crash reports, and system facts in one file.
+Run `rbgp doctor --output ./support.tar.gz` during the incident, before a
+restart or another reload. Give the UTC time and paste the relevant checks
+from `manifest.json`. Review before posting: the archive can expose peer
+identities, policy names, communities, prefixes, paths and free text. Keep
+it private unless you can share all of it. Never post keys or credentials.
+
+For a routing issue, include the affected family, source and destination
+peers, and one example prefix with expected and observed attributes. For
+unicast, include the redacted decision from
+`rbgp rib --prefix PREFIX advertised PEER --explain` if available.
 
 **To reproduce**
 Steps to reproduce the behavior:
-1. Config (redact sensitive fields):
+1. Minimal config excerpt or before/after edit (redact sensitive fields):
 2. Command or action taken:
 3. Observed behavior:
 
@@ -33,4 +40,6 @@ Relevant log output (JSON structured logs from stdout). Redact peer addresses
 and ASNs if needed.
 
 **Additional context**
-Anything else that helps: config snippets, packet captures, metrics output.
+For a rejected reload, include the redacted error and line number from
+`rbgp config last-reload`. If the daemon exited, include the service manager's
+exit reason.

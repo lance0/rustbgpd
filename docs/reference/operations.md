@@ -5162,7 +5162,13 @@ healthy, peers stuck outside Established with time-in-state, flap loops,
 TCP-AO configuration against the daemon's kernel capability probe, RFC 8212
 directional policy presence, daemon `nofile` rlimits, recent panic reports)
 plus first-deploy environment probes, and writes one redacted
-`rustbgpd-doctor-<ts>.tar.gz`:
+`rustbgpd-doctor-<ts>.tar.gz`.
+
+Run `rbgp doctor --output ./support.tar.gz` during the incident, before
+restarting the daemon or retrying a reload. Use the local Unix socket for
+host evidence. Record the UTC time, the affected peer and address family,
+and what you expected to see. **Review the archive before sharing it.**
+Redaction does not hide routing policy or topology.
 
 Each lightweight gRPC collection call has a 30-second response deadline,
 including response-body transfer, for both TCP and Unix sockets. A timeout
@@ -5511,14 +5517,38 @@ transaction status.
 rustbgpd-doctor-<ts>/
 ├── manifest.json            # versions, redaction note, per-section collected/partial/unavailable status, check results
 ├── config/effective.toml    # GetEffectiveConfig dump (resolved defaults, selected empty lists omitted, secrets <redacted>; 384 MiB max)
+├── config/last-reload.json  # latest completed SIGHUP, if any: timing, counts and optional policy error coordinates
 ├── peers/bfd.json           # BFD state/diagnostic/strict, peer interface and multihop mode, plus remote-AdminDown bool or null when unknown
 ├── peers/dynamic-neighbors.json # configured acceptance ranges; descriptions scrubbed client-side
 ├── peers/neighbors.json     # per-peer state, counters, flap/slow-peer status
 ├── peers/events.json        # recent session + policy events (free text scrubbed)
+├── peers/selection-deferral.json # sample of peers holding up restart convergence, when observed
 ├── logs/tail-1000.jsonl     # only with --log-file; see below
 ├── crashes/panic-*.toml     # panic reports swept from <runtime_state_dir>/crash/
-└── system/                  # environment.json, health.json, global.json, metrics.prom, daemon rlimits
+└── system/                  # environment.json, health.json, global.json, metrics.prom, daemon rlimits, optional local.json
 ```
+
+Use `manifest.json` to find the files collected. These optional format 2
+files supplement the checks without changing the exit code:
+
+- `config/last-reload.json`: compare the start and finish times (Unix
+  milliseconds) with `peers/events.json`. Applied and unapplied totals count
+  operations, not peers. One operation can replace a whole group. For a
+  rejected `.rpol` file, `first_rpol_diagnostic` gives the first recognized
+  compiler code, line and column. A null value does not rule out a load
+  error. Run `rbgp config last-reload` locally for the path and message.
+- `peers/selection-deferral.json`: up to 32 active peer/family waits from
+  the neighbor inventory, with `truncated` set if more matched. Look for
+  `awaiting_session`, `awaiting_eor` (End-of-RIB) or `awaiting_refresh`.
+  A peer waiting for an update need not be the peer blocking selection.
+  Check `sections.peers` before drawing conclusions from missing evidence.
+- `system/local.json`: on Linux, when doctor can verify the Unix socket
+  peer and read its `/proc/<pid>/net/netstat`, compare `TCPMD5Failure`,
+  `TCPMD5NotFound`, `TCPMD5Unexpected` and `TCPMinTTLDrop` with the session
+  checks. These are **network namespace totals**, not counts for this
+  process, peer or incident. Missing counters are unknown. Compare two
+  samples across a connection attempt in that namespace, and check both
+  ends before changing authentication or TTL security.
 
 These `manifest.json` fields are present even when the daemon is unreachable:
 
@@ -5535,7 +5565,9 @@ Dynamic-neighbor range inventory is likewise independent evidence. With no
 active neighbor sessions, doctor distinguishes zero configured ranges from
 configured ranges waiting for a future inbound connection. Zero-and-zero keeps
 the existing yellow first-deploy warning; dormant configured ranges are
-inventory evidence, not a health failure. If `ListDynamicNeighbors` fails, the
+inventory evidence, not a health failure. A range waits for inbound TCP.
+If the member also waits in passive mode, neither side starts the session.
+If `ListDynamicNeighbors` fails, the
 manifest records the inventory as `unavailable` and the check stays yellow
 instead of fabricating a zero-range result.
 
@@ -5669,8 +5701,19 @@ place, so a report is either complete or absent. `rbgp doctor` checks the
 10 newest reports and copies those no larger than 64 KiB into `crashes/`.
 A report in a bug ticket usually pinpoints the crash without a core dump.
 
-Attach the tarball to bug reports — the GitHub bug-report template asks
-for it.
+For a public issue, share reviewed excerpts from `manifest.json` and the
+relevant files. `tar -tzf support.tar.gz` lists the members. The effective
+configuration can include policy names, community values and prefix sets.
+Check peer addresses, ASNs, owner labels, paths, events, panic messages
+and optional logs for confidential text. Keyword scrubbing cannot recognize
+arbitrary secrets. Keep the archive private if you cannot share all of it.
+
+Doctor does not dump the route table. For a missing or changed unicast route,
+compare `rbgp rib --prefix PREFIX --explain` with
+`rbgp rib --prefix PREFIX advertised PEER --explain` and the receiving
+router's view. Share the relevant decision and expected attributes after
+redaction. For a reload, include the smallest relevant before/after edit.
+For a stopped daemon, include the service manager's exit reason.
 
 ---
 
