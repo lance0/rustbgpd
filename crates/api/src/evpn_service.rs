@@ -3260,4 +3260,52 @@ mod tests {
         );
         assert_eq!(resp.remote_prefix_drop_counts[0].count, 3);
     }
+
+    #[test]
+    fn evpn_runtime_apply_errors_keep_their_status_code() {
+        for (error, code) in [
+            (
+                EvpnRuntimeApplyError::InvalidArgument("bad request".into()),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                EvpnRuntimeApplyError::FailedPrecondition("not ready".into()),
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                EvpnRuntimeApplyError::Unavailable("actor down".into()),
+                tonic::Code::Unavailable,
+            ),
+            (
+                EvpnRuntimeApplyError::Internal("bug".into()),
+                tonic::Code::Internal,
+            ),
+        ] {
+            let status = error.clone().into_status();
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), error_message(&error));
+        }
+    }
+
+    fn error_message(error: &EvpnRuntimeApplyError) -> &str {
+        match error {
+            EvpnRuntimeApplyError::InvalidArgument(message)
+            | EvpnRuntimeApplyError::FailedPrecondition(message)
+            | EvpnRuntimeApplyError::Unavailable(message)
+            | EvpnRuntimeApplyError::Internal(message) => message,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_ethernet_segments_refuses_invalid_esi_filter() {
+        let svc = EvpnService::new(Arc::new(EvpnInstanceTable::new()));
+        let error = svc
+            .list_ethernet_segments(Request::new(proto::ListEthernetSegmentsRequest {
+                esi: "bad".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("invalid ESI bad:"), "{error}");
+    }
 }

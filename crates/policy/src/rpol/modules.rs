@@ -1458,4 +1458,26 @@ mod tests {
             diagnostics.0[0]
         );
     }
+
+    #[test]
+    fn excluded_main_source_is_refused_without_reading_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "main.rpol", "policy p { term t { accept } }");
+        let main = dir
+            .path()
+            .join("main.rpol")
+            .canonicalize()
+            .expect("canonical");
+        let error = RpolFile::load_excluding(
+            &main,
+            &[dir.path().to_path_buf()],
+            DEFAULT_MAX_GRAPH_BYTES,
+            std::slice::from_ref(&main),
+        )
+        .expect_err("protected main source must be refused");
+        let LoadError::Io { reason, .. } = error else {
+            panic!("expected an I/O refusal, got {error:?}");
+        };
+        assert_eq!(reason, "is not an admissible policy source");
+    }
 }

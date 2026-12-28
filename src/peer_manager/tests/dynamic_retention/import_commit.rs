@@ -1973,3 +1973,54 @@ async fn compare_once_per_group_and_configured_asn_across_ranges() {
     }
     rib.abort();
 }
+
+/// A snapshot acknowledgement reports failed retained-import settlement
+/// instead of confirming after the RIB says the supplier is unproven.
+#[tokio::test]
+async fn replace_config_snapshot_ack_reports_failed_import_settlement() {
+    let (mut mgr, _peer, rib) = fixture().await;
+    let first = mgr.retained_dynamic[&key(MEMBER)].last_session;
+    assert!(first.is_some(), "the real session registered the retention");
+
+    let downstream = mgr.rib_tx.clone();
+    let (relay_tx, mut relay_rx) = mpsc::channel(16);
+    mgr.rib_tx = relay_tx;
+    let relay = tokio::spawn(async move {
+        while let Some(update) = relay_rx.recv().await {
+            if let RibUpdate::EndRetainedThrough { reply, .. } = update {
+                let _ = reply.send(rustbgpd_rib::RetainedEnd::Unproven);
+                continue;
+            }
+            if downstream.send(update).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(16);
+    mgr.rx = cmd_rx;
+    mgr.internal_rx = Some(internal_rx);
+    let actor = tokio::spawn(mgr.run());
+    let (ack, done) = oneshot::channel();
+    internal
+        .send(InternalCommand::ReplaceConfigSnapshot {
+            config: Box::new(load_test_config(&tightened())),
+            deletions: Vec::new(),
+            ack: Some(ack),
+        })
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), done)
+        .await
+        .expect("actor acknowledges the snapshot")
+        .unwrap()
+        .expect_err("failed import settlement must reject the snapshot ack");
+    assert!(
+        error.contains("retained route supplier unproven"),
+        "{error}"
+    );
+    actor.abort();
+    relay.abort();
+    rib.abort();
+}

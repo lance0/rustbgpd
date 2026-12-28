@@ -1044,3 +1044,85 @@ async fn one_undo_keeps_both_countdowns() {
         }
     }
 }
+
+fn stopped_port_notice(h: &Harness, peer: &PeerKey) -> SessionNotification {
+    SessionNotification::MaxPrefixExceeded {
+        session_id: h.session(peer),
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: peer.address,
+        count: 2,
+        bound: 1,
+        family: None,
+        received: false,
+        path_limit: false,
+    }
+}
+
+/// A trial breach on a port whose restored binding is still pending is reported
+/// as not restored when the trial settles.
+#[tokio::test]
+async fn binding_not_restored_reports_stopped_port() {
+    let old = config_with(&port_stanza(
+        "swp1",
+        "hold_time = 45\nmax_prefixes = 1\nmax_prefix_restart_seconds = 60\n",
+    ));
+    let mut h = harness(&[], &[("swp1", 7, true)]);
+    h.reload(old.clone()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let next = config_with(&port_stanza(
+        "swp1",
+        "max_prefixes = 1\nmax_prefix_action = \"shutdown\"\nmax_prefix_restart_seconds = 60\n",
+    ));
+    let trial = begin(&mut h, next).await;
+    let peer = h.mgr.unnumbered_bound_peer("swp1").unwrap();
+    let notice = stopped_port_notice(&h, &peer);
+    h.mgr.handle_session_notification(notice).await;
+    assert!(h.mgr.max_prefix_latches[&peer].deadline.is_some());
+    h.mgr
+        .stage_transaction_config(old.clone(), FullRestore)
+        .await
+        .unwrap();
+    commit(&mut h).await;
+    h.mgr.unnumbered_runtime.config_due = false;
+    let message = Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+    assert!(message.contains("binding not restored"), "{message}");
+    assert_eq!(h.mgr.unnumbered_bound_peer("swp1").as_ref(), Some(&peer));
+    h.mgr.unnumbered_runtime.config_due = true;
+    h.reconcile().await;
+}
+
+/// An unbound port whose held latch still needs an explicit enable is reported
+/// by the trial settlement.
+#[tokio::test]
+async fn settled_trial_reports_held_latch_needing_binding() {
+    let old = config_with(&port_stanza(
+        "swp1",
+        "max_prefixes = 1\nmax_prefix_restart_seconds = 60\nadmin_down = true\n",
+    ));
+    let next = config_with(&port_stanza(
+        "swp1",
+        "max_prefixes = 1\nmax_prefix_restart_seconds = 60\n",
+    ));
+    let mut h = harness(&[], &[("swp1", 7, true)]);
+    h.reload(old.clone()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let peer = h.mgr.unnumbered_bound_peer("swp1").unwrap();
+    h.mgr.enable_peer(peer.clone()).await.unwrap();
+    let trial = begin(&mut h, next).await;
+    let peer = h.mgr.unnumbered_bound_peer("swp1").unwrap();
+    let notice = stopped_port_notice(&h, &peer);
+    h.mgr.handle_session_notification(notice).await;
+    h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+    h.reconcile().await;
+    assert!(h.mgr.unnumbered_bound_peer("swp1").is_none());
+    assert!(h.mgr.held_latch("swp1").is_some());
+    h.mgr
+        .stage_transaction_config(old, FullRestore)
+        .await
+        .unwrap();
+    commit(&mut h).await;
+    h.mgr.unnumbered_runtime.config_due = false;
+    let message = Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+    assert!(message.contains("an enable needs a binding"), "{message}");
+    h.mgr.unnumbered_runtime.config_due = true;
+}

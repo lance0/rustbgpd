@@ -2169,4 +2169,34 @@ tcp_ao = { key = "ao-secret", algorithm = "hmac-sha-1-96" }
         assert_eq!(preserved.message(), "already named");
         assert_eq!(preserved.details(), b"detail");
     }
+
+    #[test]
+    fn plan_and_diff_actor_failures_keep_their_status_code() {
+        for (status, code, message) in [
+            (
+                plan_error_to_status(RuntimeConfigTransactionPlanError::Unavailable(
+                    "peer manager unavailable".into(),
+                )),
+                tonic::Code::Unavailable,
+                "peer manager unavailable",
+            ),
+            (
+                plan_error_to_status(RuntimeConfigTransactionPlanError::Internal(
+                    "plan worker stopped".into(),
+                )),
+                tonic::Code::Internal,
+                "plan worker stopped",
+            ),
+            (
+                diff_error_to_status(RuntimeConfigDiffError::Unavailable(
+                    "peer manager unavailable".into(),
+                )),
+                tonic::Code::Unavailable,
+                "peer manager unavailable",
+            ),
+        ] {
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), message);
+        }
+    }
 }
