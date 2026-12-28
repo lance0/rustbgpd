@@ -5106,6 +5106,12 @@ the entry is owned intent: the retry joins the owner's lease, or starts a new
 generation if it has expired, and a leased add never becomes permanent
 injection.
 
+List the retained rules again at intervals, for example with every renewal,
+and add back what is missing. An operator can remove a leased FlowSpec rule by
+hand. The lease then stays live, and `WatchEvents` has no event for FlowSpec
+rules, so neither a successful renewal nor a quiet watch shows that a rule is
+still there.
+
 `ListInjectionLeases` keeps listing an owner past its deadline, with
 `lease_remaining_ms: 0`, until the expiry pass scheduled for that deadline
 takes it and hands its routes to the RIB for withdrawal; the routes may still

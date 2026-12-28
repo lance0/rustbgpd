@@ -118,9 +118,12 @@ def _marker_script(commands):
 
 
 class Neighbor:
+    unicast = False
+
     def __init__(self, stack, net, key, ip):
         self.key, self.ip = key, ip
-        self.node = Node(stack, net, int(ip.rsplit(".", 1)[1]), SUBNET_BASE, V6_PREFIX, IMAGES[key]())
+        options = ["--cap-add=SYS_ADMIN"] if self.unicast and key == "frr" else []  # zebra
+        self.node = Node(stack, net, int(ip.rsplit(".", 1)[1]), SUBNET_BASE, V6_PREFIX, IMAGES[key](), options)
         self.node.exec("mkdir -p /lab && chmod 700 /lab")
         self.lock = threading.Lock()
         self.wire = None
@@ -155,7 +158,10 @@ class Neighbor:
                 f" neighbor {ip} timers 30 90",
                 f" neighbor {ip} passive",
             ]
-        for family in ("ipv4 flowspec", "ipv6 flowspec"):
+        families = ["ipv4 flowspec", "ipv6 flowspec"]
+        if self.unicast:
+            families += ["ipv4 unicast", "ipv6 unicast"]
+        for family in families:
             out += [" !", f" address-family {family}"]
             for ip in CONTROLLERS.values():
                 out.append(f"  neighbor {ip} activate")
@@ -172,6 +178,11 @@ class Neighbor:
         ]
         for slot, ip in CONTROLLERS.items():
             proto = "peer_rs1" if slot == "a" else "peer_rs2"
+            unicast = ""
+            if self.unicast:
+                unicast = """  ipv4 { table master4; gateway direct; import all; export filter { reject; }; };
+  ipv6 { table master6; gateway direct; import all; export filter { reject; }; };
+"""
             out.append(f"""protocol bgp {proto} {{
   local {self.ip} as 64512;
   neighbor {ip} as 64512;
@@ -190,7 +201,7 @@ class Neighbor:
   enable extended messages on;
   flow4 {{ table flowtab4; import all; export filter {{ reject; }}; }};
   flow6 {{ table flowtab6; import all; export filter {{ reject; }}; }};
-}}""")
+""" + unicast + "}")
         return "\n".join(out) + "\n"
 
     def _config_gobgp(self):
@@ -225,7 +236,10 @@ class Neighbor:
                 'default-import-policy = "accept-route"',
                 'default-export-policy = "accept-route"',
             ]
-            for family in ("ipv4-flowspec", "ipv6-flowspec"):
+            families = ["ipv4-flowspec", "ipv6-flowspec"]
+            if self.unicast:
+                families += ["ipv4-unicast", "ipv6-unicast"]
+            for family in families:
                 lines += [
                     "[[neighbors.afi-safis]]",
                     "[neighbors.afi-safis.config]",
@@ -261,9 +275,15 @@ class Neighbor:
     def start(self):
         self.node.write(self.config())
         if self.key == "frr":
+            bgpd = "exec /usr/lib/frr/bgpd -S "
             self.node.exec("mkdir -p /etc/frr /var/run/frr; rm -f /var/run/frr/bgpd.vty "
                            "/var/run/frr/bgpd.pid; : > /etc/frr/vtysh.conf")
-            self.node.launch("exec /usr/lib/frr/bgpd -S -Z -n -x -A 127.0.0.1 -f /lab/peer.conf")
+            if self.unicast:
+                self.node.exec("mkdir -p /run/frr; chown frr:frr /run/frr; "
+                               "/usr/lib/frr/zebra -d -f /dev/null")
+            else:
+                bgpd += "-Z "
+            self.node.launch(bgpd + "-n -x -A 127.0.0.1 -f /lab/peer.conf")
             wait_for(lambda: self.node.exec(
                 "vtysh -c 'show running-config' >/dev/null 2>&1 && echo yes").strip() == "yes",
                 15, label="frr vtysh")
