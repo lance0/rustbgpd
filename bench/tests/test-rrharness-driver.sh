@@ -117,11 +117,11 @@ rg -F -- '--profile' <<<"$("$driver" --help)" >/dev/null || {
   # shellcheck disable=SC2016
   write_probe off-ok '[[ ${*: -1} != --profile ]] || exit 9; printf "profiling off\n"'
   # shellcheck disable=SC2016
-  write_probe on-ok '[[ ${*: -1} == --profile ]] || exit 9; printf "profiling on\n"; printf "x\n" >"$5.folded"'
+  write_probe on-ok '[[ ${*: -1} == --profile ]] || exit 9; printf "profiling on\n"; printf "x\n" >"$6.folded"'
   # shellcheck disable=SC2016
   write_probe on-no-folded 'printf "profiling on\n"'
   # shellcheck disable=SC2016
-  write_probe folded-without-flag 'printf "profiling off\n"; printf "x\n" >"$5.folded"'
+  write_probe folded-without-flag 'printf "profiling off\n"; printf "x\n" >"$6.folded"'
   write_probe silent ':'
   write_probe failing 'exit 1'
 
