@@ -954,6 +954,45 @@ async fn collision_during_takeover_and_in_open_confirm_preserves_retention_and_c
     rib_task.abort();
 }
 
+/// The member of an accept-any range establishes, connects again and loses the
+/// first connection, all before the manager handles its first OPEN. The new
+/// session runs on the handle of the old one, which must stay live.
+#[tokio::test]
+async fn takeover_before_the_old_open_is_handled_keeps_the_handle() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    send_bgp_message(&mut old, &Message::Open(restarting_open(MEMBER_ASN))).await;
+    send_bgp_message(&mut old, &Message::Keepalive).await;
+    let until_established = async |mgr: &PeerManager, want: bool| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while mgr.peers[&key(MEMBER)].handle().is_established() != want {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the old session changes state");
+    };
+    until_established(&mgr, true).await;
+    let mut new = accept_at(&mut mgr, MEMBER).await;
+    let new_id = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .expect("the reconnect waits for its OPEN")
+        .session_id;
+    drop(old);
+    until_established(&mgr, false).await;
+    while let Ok(notice) = mgr.session_notify_rx.try_recv() {
+        mgr.handle_session_notification(notice).await;
+    }
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), new_id);
+
+    establish_restarting(&mut mgr, &mut new).await;
+    announce_burst(&mut new, 1, 1).await;
+    let peer = mgr.rib_peer_of(&key(MEMBER));
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+    rib_task.abort();
+}
+
 /// Zero peer Restart Time: takeover must not assume retention when the retired
 /// primary reports nothing retained (`theirs: false, ours_for: None`), and
 /// when a real zero-Restart-Time peer fails its reconnect, settling confirms
