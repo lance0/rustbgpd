@@ -1,0 +1,22 @@
+policy community-param(c: community) {
+    term t {
+        if route.communities has c { accept }
+        reject
+    }
+}
+policy rpki-ne {
+    term t {
+        if route.rpki != valid { reject }
+        if route.aspa != unknown { reject }
+        accept
+    }
+}
+policy computed2 { term t { prepend as peer 3; accept } }
+test community-param-test {
+    route { communities [65000:1] }
+    expect community-param(65000:1) == accept
+}
+test missing-peer {
+    route { communities [65000:1] }
+    expect computed2 == accept
+}

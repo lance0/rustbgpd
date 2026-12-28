@@ -1,0 +1,98 @@
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+cluster_id = "10.0.0.1"
+runtime_state_dir = "/tmp/rustbgpd"
+
+[global.telemetry]
+log_format = "json"
+
+[policy.definitions.p]
+default_action = "permit"
+
+[[policy.definitions.p.statements]]
+action = "permit"
+match_route_type = "external"
+match_next_hop = "192.0.2.9"
+match_neighbor_set = "others"
+match_evpn_route_type = 5
+set_next_hop = "self"
+set_community_add = ["RT:65000:1", "RO:65000:2", "RT:192.0.2.1:7", "RO:192.0.2.1:7"]
+set_community_remove = ["RT:65535:1"]
+set_as_path_prepend = { asn = 65001, count = 2 }
+
+[policy.neighbor_sets.others]
+addresses = ["192.0.2.9"]
+remote_asns = [65002]
+peer_groups = ["members"]
+
+[peer_groups.members]
+hold_time = 60
+families = ["ipv4_unicast"]
+
+[policy]
+import_chain = ["p"]
+export_chain = ["p"]
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+route_reflector_client = true
+orr_vantage = "192.0.2.7"
+families = ["linkstate"]
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65002
+families = ["ipv4_unicast"]
+
+---
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+cluster_id = "10.0.0.1"
+runtime_state_dir = "/tmp/rustbgpd"
+
+[global.telemetry]
+log_format = "json"
+
+[policy.definitions.p]
+default_action = "permit"
+
+[[policy.definitions.p.statements]]
+action = "permit"
+match_route_type = "internal"
+match_next_hop = "192.0.2.10"
+match_neighbor_set = "others"
+match_evpn_route_type = 5
+set_next_hop = "self"
+set_community_add = ["RT:65000:1", "RO:65000:2", "RT:192.0.2.1:7", "RO:192.0.2.1:7"]
+set_community_remove = ["RT:65535:1"]
+set_as_path_prepend = { asn = 65001, count = 3 }
+
+[policy.neighbor_sets.others]
+addresses = ["192.0.2.9", "192.0.2.10"]
+remote_asns = [65002]
+peer_groups = ["members"]
+
+[peer_groups.members]
+hold_time = 90
+families = ["ipv4_unicast"]
+
+[policy]
+import_chain = ["p"]
+export_chain = ["p"]
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+route_reflector_client = true
+orr_vantage = "peer_address"
+families = ["linkstate"]
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65002
+families = ["ipv4_unicast"]

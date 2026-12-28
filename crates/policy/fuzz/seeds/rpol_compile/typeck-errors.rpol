@@ -1,0 +1,34 @@
+community-set stds { 65000:1 }
+community-set larges { 65000:1:1 }
+community-set onlystd { 65000:1 }
+policy wrong-kinds {
+    term a { if route.large-communities in stds { accept } }
+    term b { remove community in larges; accept }
+    term c { remove ext-community not in onlystd; accept }
+    term d { if route.ext-communities in onlystd { accept } }
+    term e { reject }
+}
+policy bad-enum {
+    term t {
+        if route.rpki == bogus { accept }
+        if route.family == 42 { accept }
+        if route.evpn-route-type == 9 { accept }
+        reject
+    }
+}
+policy bad-arg(x: u32) {
+    term t { let n = 1; prepend as n 1; prepend as x n; accept }
+}
+policy bad-param(x: community) {
+    term t { prepend as x 1; accept }
+}
+policy bad-fixture { term t { accept } }
+test bad-fixture {
+    route { family evnp }
+    expect bad-fixture == accept
+}
+community-set bwext { LB:65000:1 }
+policy extra-errors(s: community-set) {
+    term a { remove ext-community not in bwext; accept }
+    term b { if route.communities has s { accept } }
+}

@@ -161,6 +161,8 @@ def trial(binary, library, case):
 def triples(rng, names, events, phases):
     pairs = [(a, b) for a, b in itertools.combinations(events, 2)
              if not ({a, b} <= set(SOURCE) or {a, b} == {'cache-return', 'cache-loss'})]
+    if not pairs:
+        sys.exit('--triples needs two --events that can overlap')
     while True:
         yield rng.choice(names), dict(zip(rng.choice(pairs), rng.sample(phases, 2), strict=True))
 
