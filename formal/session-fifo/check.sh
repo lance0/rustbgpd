@@ -55,14 +55,14 @@ reject live-before-held BarriersInOrder '/^Quiet ==/s/ \/\\ held = <<>>//; /^INV
 reject send-after-close NothingAfterClose 's/^Emits == .*/Emits == TRUE/'
 reject refresh-after-close NothingAfterClose 's/x = "refresh" \/\\ up/x = "refresh"/'
 
-# TLC 1.7.4 returns 13 for a temporal violation and does not name the
-# property, so each of these runs checks only one.
+# TLC 1.8.0 returns 13 for a temporal violation. The liveness configuration
+# has several properties; each of these runs checks only the named one.
 starve() {
     local status=0
     sed "$3" $model.tla >"$work/Fifo.tla"
     { grep -v '^PROPERTY' formal/session-fifo/Liveness.cfg; echo "PROPERTY $2"; } >"$work/Fifo.cfg"
     run_tlc "$1" 300s 2 || status=$?
-    if [[ $status != 13 ]] || ! grep -Fxq "Error: Temporal properties were violated." "$work/$1.log"; then
+    if [[ $status != 13 ]] || ! grep -Fxq "Error: Temporal property $2 was violated." "$work/$1.log"; then
         cat "$work/$1.log"
         echo "$1: expected $2 counterexample (exit 13), got exit $status" >&2
         exit 1

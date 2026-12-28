@@ -44,7 +44,7 @@ accept() {
 }
 # drop RULE INVARIANT [CFG-EDIT] removes one rule and checks that invariant
 # alone. A parse error, timeout or other violation is not a counterexample to
-# it. TLC 1.7.4 returns 12 for a safety violation.
+# it. TLC 1.8.0 returns 12 for a safety violation.
 drop() {
     local status=0 log=$work/$1/log extra=${3:-} edit
     if ! grep -Fq "Rule(\"$1\")" "$model.tla"; then

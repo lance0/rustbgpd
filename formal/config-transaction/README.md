@@ -2,7 +2,7 @@
 
 Run `just check-config-transaction` from the repository root to check the [transaction model](Transaction.tla). It asks one question: whatever fails during a config transaction, a commit-confirm, or the start that recovers from one, do the running configuration, the config file and the last answer to the client still agree? This is a local check, not a CI gate. The recipe also checks [a second, small model](#files-tables-and-interfaces) of the things outside the configuration that an undo depends on.
 
-Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 2 GiB heap and a 300-second timeout. The whole recipe takes a few minutes on a machine with eight free cores.
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 2 GiB heap and a 300-second timeout. The whole recipe takes a few minutes on a machine with eight free cores.
 
 ## What is checked
 

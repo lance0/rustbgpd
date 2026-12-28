@@ -2,7 +2,7 @@
 
 Run `just check-fib-ownership` from the repository root to check two models of the routes that the daemon writes to the Linux kernel: [`FibTables`](FibTables.tla) for `[[fib_tables]]` and [`Discards`](Discards.tla) for BLACKHOLE discard routes. This is a local check, not a CI gate.
 
-Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Two TLC runs share the machine at a time, each with four workers and a 1 GiB heap. The whole recipe takes a little more than a minute.
+Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Two TLC runs share the machine at a time, each with four workers and a 1 GiB heap. The whole recipe takes a little more than a minute.
 
 ## What it covers
 

@@ -7,7 +7,7 @@ the pause, not the time to finish. The check distinguishes access to a turn
 from completion under endless changes. This is an optional local check.
 
 Run from the repository root with Bash, GNU coreutils and Java (tested with
-OpenJDK 21). The script downloads TLA+ tools 1.7.4 and verifies the pinned
+OpenJDK 21). The script downloads TLA+ tools 1.8.0 and verifies the pinned
 SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Each invocation
 gets one worker, a 512 MiB heap and 90 seconds. A timeout is not a proof.
 

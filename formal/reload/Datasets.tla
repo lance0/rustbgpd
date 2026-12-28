@@ -119,7 +119,7 @@ Retry ==
 
 Evaluate == Start \/ Finish \/ Retry \/ \E n \in Names : LoadPrior(n) \/ LoadCurrent(n)
 Next ==
-    \/ \E changed \in SUBSET Handles \ {{}} : Reload(changed)
+    \/ \E changed \in (SUBSET Handles) \ {{}} : Reload(changed)
     \/ Lock \/ Odd \/ Even
     \/ \E n \in Handles : Save(n) \/ Store(n) \/ Clear(n)
     \/ Evaluate

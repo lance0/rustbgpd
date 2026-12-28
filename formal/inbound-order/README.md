@@ -1,7 +1,7 @@
 # Which RIB inputs may pass the queue head?
 
 Run `just check-inbound-order` from the workspace root with Java, Bash and
-GNU coreutils. [The shared runner](../tlc.sh) checks the TLA+ tools 1.7.4
+GNU coreutils. [The shared runner](../tlc.sh) checks the TLA+ tools 1.8.0
 jar against its pinned hash. The first run needs curl unless `TLA2TOOLS_JAR`
 points to a local copy. This is a local TLC check, not a Rust replay.
 

@@ -2,7 +2,7 @@
 
 Run `just check-fsm` from the repository root to check the [session model](Session.tla) and replay its transitions through `rustbgpd-fsm`. This is a local check, not a CI gate.
 
-Use a JDK (tested with OpenJDK 21), Bash, GNU coreutils, curl and the workspace Rust toolchain. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Each TLC invocation has one worker, a 512 MiB heap and a 60-second timeout. The Rust build has no such timeout.
+Use a JDK (tested with OpenJDK 21), Bash, GNU coreutils, curl and the workspace Rust toolchain. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Each TLC invocation has one worker, a 512 MiB heap and a 60-second timeout. The Rust build has no such timeout.
 
 ## Bounds and checks
 

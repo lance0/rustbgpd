@@ -3,8 +3,8 @@
 # with `set -euo pipefail`. Set `model` to a path without its extension, such
 # as formal/fsm/Session, then source this file.
 # Never run a downloaded jar before checking it.
-version=1.7.4
-sha=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+version=1.8.0
+sha=660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8
 cache=${XDG_DATA_HOME:-$HOME/.local/share}/rustbgpd
 jar=${TLA2TOOLS_JAR:-$cache/tla2tools-$version.jar}
 # shellcheck disable=SC2154 # Set by the sourcing script.
@@ -42,7 +42,7 @@ reject() {
     for ext in cfg tla; do sed "$3" "$model.$ext" >"$work/$module.$ext"; done
     sed -i "/^INVARIANT /{/ $2\$/!d}" "$work/$module.cfg"
     run_tlc "$1" || status=$?
-    # TLC 1.7.4 returns 12 for a safety violation. A timeout can happen
+    # TLC 1.8.0 returns 12 for a safety violation. A timeout can happen
     # after the diagnostic, while TLC is still writing the trace.
     if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $2 is violated." "$work/$1.log"; then
         cat "$work/$1.log"

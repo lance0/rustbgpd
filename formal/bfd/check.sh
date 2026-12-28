@@ -39,11 +39,10 @@ accept() {
 }
 # reject NAME PROPERTY RULE [CFG-EDIT] removes the rule and checks only that
 # property. A parse error, timeout or other violation is not a counterexample.
-# TLC 1.7.4 returns 12 for a safety violation. It returns 13 for a temporal
-# one and does not name the property.
+# TLC 1.8.0 returns 12 for a safety violation and 13 for a temporal one.
 reject() {
     local status=0 want=12 said="Error: Invariant $2 is violated." log=$work/$1/log
-    if [[ $2 == Settles ]]; then want=13 said="Error: Temporal properties were violated."; fi
+    if [[ $2 == Settles ]]; then want=13 said="Error: Temporal property $2 was violated."; fi
     run_tlc "$1" "/^INVARIANT/{/ $2\$/!d};${4-};s/Dropped = {}/Dropped = {$3}/" || status=$?
     if [[ $status != "$want" ]] || ! grep -Fxq "$said" "$log"; then
         cat "$log"

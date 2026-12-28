@@ -2,7 +2,7 @@
 
 Run `just check-session-fifo` from the repository root to check the [control queue model](Fifo.tla) of one transport session. This is a local check, not a CI gate.
 
-Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Each TLC run has a 512 MiB heap. The whole recipe takes two to three minutes.
+Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Each TLC run has a 512 MiB heap. The whole recipe takes two to three minutes.
 
 ## What is checked by machine, and what is not
 
@@ -45,7 +45,7 @@ The `RefreshNext` run uses only `refresh` and `replay` and adds `NoRefreshAfterW
 
 ## Seeded mutations
 
-Each edit must fail with the named property and TLC's exit status for it: 12 for an invariant, 13 for a temporal property. TLC does not name a violated temporal property, so each of those runs checks only one.
+Each edit must fail with the named property and TLC's exit status for it: 12 for an invariant, 13 for a temporal property. Each temporal run checks only that property.
 
 | Mutation | Property | Exit |
 |---|---|---|

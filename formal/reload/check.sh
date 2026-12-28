@@ -43,7 +43,7 @@ accept() {
 }
 # reject MODULE NAME INVARIANT CFG-EDIT MODEL-EDIT checks that invariant alone.
 # A parse error, timeout or other violation is not a counterexample to it. TLC
-# 1.7.4 returns 12 for a safety violation.
+# 1.8.0 returns 12 for a safety violation.
 reject() {
     local status=0 log=$work/$2/log
     run_tlc "$1" "$2" "/^INVARIANT/{/ $3\$/!d};$4" "$5" || status=$?
