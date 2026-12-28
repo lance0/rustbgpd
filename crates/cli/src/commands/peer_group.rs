@@ -382,10 +382,11 @@ pub async fn attach(
         }),
     )
     .await?;
-    output::print_result(
+    output::print_result_with(
         json,
         "attach_peer_group",
         address,
+        Some(("peer_group", group.into())),
         &format!("Neighbor {address} attached to peer-group {group}"),
     )
 }

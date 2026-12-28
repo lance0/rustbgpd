@@ -3703,7 +3703,7 @@ _arguments "${_arguments_options[@]}" : \
 '--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
 '--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
 '--list-deps[Print the resolved import graph — each module'\''s path, SHA-256 content hash, and imports — instead of running tests (audit/packaging aid)]' \
-'--coverage[Report which policy terms the in-language tests exercised (evaluated vs. matched, per term) plus static lints (unused sets/datasets/fns, unreachable terms, unreferenced policies). A report only — it never changes the exit code by itself]' \
+'--coverage[Report which policy terms the in-language tests exercised (evaluated vs. matched, per term) plus the static lints that --deny-lints names. A report only — it never changes the exit code by itself]' \
 '(--list-deps)--fail-on-empty[Exit 2 when the file and its imports define no \`test\` block, so an empty suite cannot pass a CI gate]' \
 '-j[Output in JSON format]' \
 '--json[Output in JSON format]' \
@@ -3734,7 +3734,7 @@ _arguments "${_arguments_options[@]}" : \
 (test)
 _arguments "${_arguments_options[@]}" : \
 '--policy=[Policy to evaluate\: a name, or a call-form for parameterized policies, e.g. "customer-in(200, cust-65001)"]:POLICY:_default' \
-'--direction=[Evaluation direction\: import (retained post-policy Adj-RIB-In\: routes admitted when received or last re-evaluated; newly admitted routes are not visible) or export (Loc-RIB best routes)]:DIRECTION:_default' \
+'--direction=[Evaluation direction\: import (retained post-policy Adj-RIB-In\: routes admitted when received or last re-evaluated; newly admitted routes are not visible) or export (Loc-RIB best routes)]:DIRECTION:(import export)' \
 '--neighbor=[Neighbor address\: restricts the import snapshot to one peer'\''s retained post-policy Adj-RIB-In, or sets the export evaluation target]:NEIGHBOR:_default' \
 '-a+[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '--family=[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \

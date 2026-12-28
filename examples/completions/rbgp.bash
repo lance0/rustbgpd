@@ -12277,7 +12277,7 @@ _rbgp() {
                     return 0
                     ;;
                 --direction)
-                    COMPREPLY=($(compgen -f "${cur}"))
+                    COMPREPLY=($(compgen -W "import export" -- "${cur}"))
                     return 0
                     ;;
                 --neighbor)

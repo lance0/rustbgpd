@@ -92,6 +92,43 @@ fn run_with_closed_stdout(args: &[&str]) {
     assert!(!stderr.contains("stack backtrace"));
 }
 
+/// `rbgp doctor | head`: the report is lost, the bundle and its path are not.
+#[test]
+fn doctor_writes_its_bundle_when_stdout_is_closed() {
+    for json in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("bundle.tar.gz");
+        let absent = format!("unix://{}/absent.sock", directory.path().display());
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        let writer: OwnedFd = writer.into();
+        let output = Command::new(env!("CARGO_BIN_EXE_rbgp"))
+            .args(json.then_some("--json"))
+            .args(["--addr", &absent, "doctor", "--output"])
+            .arg(&bundle)
+            .stdout(Stdio::from(writer))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr,
+            format!("Support bundle written: {}\n", bundle.display())
+        );
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(
+            std::fs::File::open(&bundle).unwrap(),
+        ));
+        assert!(
+            archive.entries().unwrap().any(|entry| entry
+                .unwrap()
+                .path()
+                .unwrap()
+                .ends_with("manifest.json"))
+        );
+    }
+}
+
 #[test]
 fn offline_commands_quietly_handle_closed_stdout() {
     run_with_closed_stdout(&["completions", "bash"]);

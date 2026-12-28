@@ -152,23 +152,7 @@ pub fn format_as_path(as_path: &[u32]) -> String {
         .join(" ")
 }
 
-/// Format a standard community (u32), using RFC aliases for well-known values.
-pub fn format_community(c: u32) -> String {
-    match c {
-        rustbgpd_wire::COMMUNITY_NO_EXPORT => return "NO_EXPORT".to_string(),
-        rustbgpd_wire::COMMUNITY_NO_ADVERTISE => return "NO_ADVERTISE".to_string(),
-        rustbgpd_wire::COMMUNITY_NO_EXPORT_SUBCONFED => return "NO_EXPORT_SUBCONFED".to_string(),
-        rustbgpd_wire::COMMUNITY_GRACEFUL_SHUTDOWN => return "GRACEFUL_SHUTDOWN".to_string(),
-        rustbgpd_wire::COMMUNITY_BLACKHOLE => return "BLACKHOLE".to_string(),
-        rustbgpd_wire::COMMUNITY_LLGR_STALE => return "LLGR_STALE".to_string(),
-        rustbgpd_wire::COMMUNITY_NO_LLGR => return "NO_LLGR".to_string(),
-        _ => {}
-    }
-
-    let high = c >> 16;
-    let low = c & 0xFFFF;
-    format!("{high}:{low}")
-}
+pub use rustbgpctl::community::format as format_community;
 
 /// Format origin code: 0=igp, 1=egp, 2=incomplete.
 pub fn format_origin(origin: u32) -> &'static str {
@@ -1563,14 +1547,42 @@ pub(crate) fn lease_text(owner: &str, remaining_ms: Option<u32>) -> String {
     }
 }
 
+/// `page_version` of a paged view. The epoch uses all 64 bits, more than many
+/// JSON readers keep of a number, so it is a decimal string.
+pub(crate) fn page_version_json(
+    version: Option<&crate::proto::RoutePageVersion>,
+) -> Option<serde_json::Value> {
+    version.map(|version| {
+        serde_json::json!({
+            "epoch": version.epoch.to_string(),
+            "generation": version.generation,
+        })
+    })
+}
+
 /// Print a mutating command result, either as JSON or plain text.
 pub fn print_result(json: bool, action: &str, target: &str, message: &str) -> Result<(), CliError> {
+    print_result_with(json, action, target, None, message)
+}
+
+/// [`print_result`] with one more JSON field, for a change that action and
+/// target do not identify.
+pub fn print_result_with(
+    json: bool,
+    action: &str,
+    target: &str,
+    field: Option<(&str, serde_json::Value)>,
+    message: &str,
+) -> Result<(), CliError> {
     if json {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "ok": true,
             "action": action,
             "target": target,
         });
+        if let Some((name, value)) = field {
+            out[name] = value;
+        }
         print_json_pretty(&out)?;
     } else {
         print_line(message)?;
@@ -1817,7 +1829,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|contract| contract["id"] == "rbgp-json/1.8")
+            .find(|contract| contract["id"] == "rbgp-json/1.9")
             .unwrap();
         for payload in [
             serde_json::json!([]),
@@ -1831,13 +1843,13 @@ mod tests {
                 format!("{}\n", serde_json::to_string_pretty(&payload).unwrap()).as_bytes()
             );
             let mut bytes = Vec::new();
-            write_json_document(&mut bytes, &payload, Some("1.8")).unwrap();
+            write_json_document(&mut bytes, &payload, Some("1.9")).unwrap();
             let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_json_shape(&document, contract, "rbgp-json/1.8");
+            assert_json_shape(&document, contract, "rbgp-json/1.9");
             assert_eq!(
                 document,
                 serde_json::json!({
-                    "format": "rbgp-json", "format_version": "1.8", "data": payload
+                    "format": "rbgp-json", "format_version": "1.9", "data": payload
                 })
             );
         }

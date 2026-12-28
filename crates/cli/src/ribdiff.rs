@@ -21,7 +21,8 @@
 //! - reports are deterministic regardless of source ordering (ordered
 //!   containers throughout — no hash-order dependence).
 
-use serde::Serialize;
+use crate::community::JsonCommunities;
+use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
@@ -252,13 +253,16 @@ pub struct PathAttrs {
     pub med: Option<u32>,
     /// `LOCAL_PREF`.
     pub local_pref: Option<u32>,
-    /// RFC 1997 communities.
+    /// RFC 1997 communities, serialized in the [`crate::community`] string form.
+    #[serde(serialize_with = "communities_json")]
     pub communities: Vec<u32>,
     /// RFC 4360 extended communities as their 8 wire octets (big-endian),
     /// serialized in the [`crate::extcomm`] string form.
     #[serde(serialize_with = "crate::extcomm::serialize")]
     pub extended_communities: Vec<u64>,
-    /// RFC 8092 large communities as (global admin, data 1, data 2).
+    /// RFC 8092 large communities as (global admin, data 1, data 2), serialized
+    /// as `global:data1:data2` strings.
+    #[serde(serialize_with = "large_communities_json")]
     pub large_communities: Vec<[u32; 3]>,
     /// Attributes without a typed field above — never dropped.
     pub unknown: Vec<UnknownAttr>,
@@ -778,6 +782,24 @@ fn group_paths(paths: &[RoutePath]) -> Vec<PathReport> {
         .collect()
 }
 
+fn communities_json<S: Serializer>(values: &[u32], serializer: S) -> Result<S::Ok, S::Error> {
+    JsonCommunities(values).serialize(serializer)
+}
+
+fn large_community_strings(values: &[[u32; 3]]) -> Vec<String> {
+    values
+        .iter()
+        .map(|[a, b, c]| format!("{a}:{b}:{c}"))
+        .collect()
+}
+
+fn large_communities_json<S: Serializer>(
+    values: &[[u32; 3]],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    large_community_strings(values).serialize(serializer)
+}
+
 fn json_value<T: Serialize>(value: &T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
 }
@@ -804,9 +826,9 @@ fn attr_deltas(incumbent: &PathAttrs, rustbgpd: &PathAttrs) -> Vec<AttrDelta> {
     delta!(next_hop);
     delta!(med);
     delta!(local_pref);
-    delta!(communities);
+    delta!(communities, JsonCommunities);
     delta!(extended_communities, crate::extcomm::strings);
-    delta!(large_communities);
+    delta!(large_communities, large_community_strings);
     delta!(unknown);
     deltas
 }
@@ -1112,8 +1134,37 @@ mod tests {
         );
         assert_eq!(deltas[0].incumbent, serde_json::json!(10));
         assert_eq!(deltas[0].rustbgpd, serde_json::json!(20));
-        assert_eq!(deltas[1].incumbent, serde_json::json!([100]));
-        assert_eq!(deltas[1].rustbgpd, serde_json::json!([200]));
+        assert_eq!(deltas[1].incumbent, serde_json::json!(["0:100"]));
+        assert_eq!(deltas[1].rustbgpd, serde_json::json!(["0:200"]));
+    }
+
+    #[test]
+    fn report_prints_communities_as_strings() {
+        let mut before = attrs("192.0.2.1", &[65001], Some(10), &[(65001 << 16) | 7]);
+        before.large_communities = vec![[65001, 1, 2]];
+        let mut after = before.clone();
+        after.communities.push(rustbgpd_wire::COMMUNITY_NO_EXPORT);
+        after.large_communities.push([4_200_000_000, 0, 3]);
+        let report = serde_json::to_value(diff(
+            &build(1, vec![("10.0.0.0/24", path(before))]),
+            &build(1, vec![("10.0.0.0/24", path(after))]),
+        ))
+        .unwrap();
+        let entry = &report["entries"][0];
+        let (communities, large) = (
+            serde_json::json!(["65001:7", "NO_EXPORT"]),
+            serde_json::json!(["65001:1:2", "4200000000:0:3"]),
+        );
+        assert_eq!(
+            entry["attribute_deltas"],
+            serde_json::json!([
+                {"attribute": "communities", "incumbent": ["65001:7"], "rustbgpd": communities},
+                {"attribute": "large_communities", "incumbent": ["65001:1:2"], "rustbgpd": large},
+            ])
+        );
+        let attrs = &entry["rustbgpd_paths"][0]["attrs"];
+        assert_eq!(attrs["communities"], communities);
+        assert_eq!(attrs["large_communities"], large);
     }
 
     #[test]

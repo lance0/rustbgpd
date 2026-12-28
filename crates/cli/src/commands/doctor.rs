@@ -196,6 +196,9 @@ enum RetainedAdminState {
 struct Reporter {
     json: bool,
     checks: Vec<Check>,
+    /// The first failed print, for example in `rbgp doctor | head`. It ends
+    /// the live report, not the collection of the bundle.
+    lost_output: Option<CliError>,
 }
 
 impl Reporter {
@@ -210,8 +213,8 @@ impl Reporter {
             status,
             detail: detail.into(),
         };
-        if !self.json {
-            outln!("{}", check.human_text())?;
+        if !self.json && self.lost_output.is_none() {
+            self.lost_output = outln!("{}", check.human_text()).err();
         }
         self.checks.push(check);
         Ok(())
@@ -5734,6 +5737,7 @@ async fn run_with_deadlines(
     let mut reporter = Reporter {
         json: opts.json,
         checks: Vec::new(),
+        lost_output: None,
     };
     let mut bundle = Bundle { files: Vec::new() };
     let mut sections: BTreeMap<&'static str, String> = BTreeMap::new();
@@ -7161,20 +7165,29 @@ async fn run_with_deadlines(
                 observed_at_unix_seconds: observed_at,
                 ok: !failed,
             });
-    if opts.json {
-        output::print_json_line(&json_report(
+    let written = format!("Support bundle written: {}", bundle_path.display());
+    let printed = if let Some(error) = reporter.lost_output {
+        Err(error)
+    } else if opts.json {
+        json_report(
             &bundle_path,
             failed,
             &reporter.checks,
             &sections_summary,
             pre_upgrade.as_ref(),
-        )?)?;
+        )
+        .and_then(|report| output::print_json_line(&report))
     } else {
-        outln!("Support bundle written: {}", bundle_path.display())?;
-        if let Some(summary) = &pre_upgrade {
-            outln!("{}", summary.human_text())?;
-        }
+        outln!("{written}").and_then(|()| {
+            pre_upgrade
+                .as_ref()
+                .map_or(Ok(()), |summary| outln!("{}", summary.human_text()))
+        })
+    };
+    if printed.is_err() {
+        rustbgpctl::report_err!("{written}");
     }
+    printed?;
     Ok(if failed { 2 } else { 0 })
 }
 

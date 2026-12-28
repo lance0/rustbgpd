@@ -1669,7 +1669,9 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
         &self,
         _request: Request<server_proto::SetGracefulShutdownRequest>,
     ) -> Result<Response<server_proto::SetGracefulShutdownResponse>, Status> {
-        Err(Status::unimplemented("not in mock"))
+        Ok(Response::new(
+            server_proto::SetGracefulShutdownResponse::default(),
+        ))
     }
 }
 

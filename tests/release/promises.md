@@ -1,7 +1,7 @@
 # Candidate evidence for the v1 contract
 
 [The contract](../../docs/reference/v1-stable-contract.md) defines the scope.
-This table was reviewed for its text with `git hash-object` `83f7e42b1ebad6d4c2467e75501928d77beebd2d`.
+This table was reviewed for its text with `git hash-object` `0da39002c16a00659c74e4540455b19db10222df`.
 After a change there, review the rows and record the new hash.
 Each row names the tests the [candidate check](candidate.py) must see pass.
 The first word identifies the Cargo package and target or the Python module
@@ -135,7 +135,7 @@ outside the stable inventory does not add it to the contract.
 | 6.8 | Exit codes for `rbgp config abort` | `rustbgpctl:test:config_transaction_exit_codes remaining_config_documents_preserve_plain_and_versioned_payloads`<br>`rustbgpctl:test:config_transaction_exit_codes candidate_diff_exit_codes_follow_diff1` |
 | 6.9 | Exit codes for `diff advertised` | `rustbgpctl:bin:rbgp in_sync_above_pagination_boundary_exits_zero`<br>`rustbgpctl:bin:rbgp divergent_attribute_exits_one`<br>`rustbgpctl:bin:rbgp zero_deadline_exits_two_before_starting_a_live_rpc` |
 | 6.10 | Exit codes for `doctor` | `rustbgpctl:bin:rbgp doctor_bundle_exits_green_for_scoped_administratively_disabled_peer`<br>`rustbgpctl:test:argument_errors detailed_command_failures_exit_one`<br>`rustbgpctl:bin:rbgp doctor_flags_stuck_peer_and_exits_red` |
-| 6.11 | `rbgp-json/1.8` envelope and stable paths | `rustbgpctl:bin:rbgp versioned_json_document_preserves_payload_and_inventory_floor`<br>`rustbgpctl:test:read_deadlines versioned_json_wraps_existing_documents`<br>`rustbgpctl:test:read_deadlines versioned_json_rejects_other_formats_before_dispatch` |
+| 6.11 | `rbgp-json/1.9` envelope and stable paths | `rustbgpctl:bin:rbgp versioned_json_document_preserves_payload_and_inventory_floor`<br>`rustbgpctl:test:read_deadlines versioned_json_wraps_existing_documents`<br>`rustbgpctl:test:read_deadlines versioned_json_rejects_other_formats_before_dispatch` |
 | 6.12 | JSON v2 selector and envelope, including behavior outside the stable command list | `rustbgpctl:bin:rbgp versioned_neighbor_document_preserves_null_sent_count`<br>`rustbgpctl:bin:rbgp json_version_selects_major_2_for_neighbor_and_flowspec`<br>`rustbgpctl:test:read_deadlines neighbor_json_preserves_sessions_with_a_null_sent_count`<br>`rustbgpctl:test:read_deadlines neighbor_json_version_requires_major_two_and_others_reject_it`<br>`rustbgpctl:test:flowspec_json flowspec_json_covers_proto_fields` |
 | 6.13 | `rbgp-rib/1.2` JSON-lines header/route/end & optional `route.lease` | `rustbgpctl:bin:rbgp json_lines_inventory_contract_pins_record_and_route_types` |
 | 6.14 | `rbgp-ribdiff/1` additive-only report + nested shapes | `rustbgpctl:lib json_schema_golden` |

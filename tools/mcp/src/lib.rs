@@ -1742,22 +1742,34 @@ fn render_modifications(modifications: Option<&proto::ExplainModifications>) -> 
     push_list(
         &mut lines,
         "communities_add",
-        &modifications.communities_add,
+        &texts(
+            &modifications.communities_add,
+            rustbgpd_policy::community::format,
+        ),
     );
     push_list(
         &mut lines,
         "communities_remove",
-        &modifications.communities_remove,
+        &texts(
+            &modifications.communities_remove,
+            rustbgpd_policy::community::format,
+        ),
     );
     push_list(
         &mut lines,
         "extended_communities_add",
-        &modifications.extended_communities_add,
+        &texts(
+            &modifications.extended_communities_add,
+            rustbgpd_policy::extcomm::format,
+        ),
     );
     push_list(
         &mut lines,
         "extended_communities_remove",
-        &modifications.extended_communities_remove,
+        &texts(
+            &modifications.extended_communities_remove,
+            rustbgpd_policy::extcomm::format,
+        ),
     );
     push_list(
         &mut lines,
@@ -2155,6 +2167,10 @@ fn render_statements(statements: &[proto::ImportExplainStatementStep]) -> Vec<St
         }
     }
     lines
+}
+
+fn texts<T: Copy>(values: &[T], format: fn(T) -> String) -> Vec<String> {
+    values.iter().map(|value| format(*value)).collect()
 }
 
 fn push_list<T: std::fmt::Display>(lines: &mut Vec<String>, label: &str, values: &[T]) {
@@ -2758,6 +2774,10 @@ mod tests {
 
         let lines = render_modifications(Some(&proto::ExplainModifications {
             set_local_pref: Some(200),
+            communities_add: vec![(65000 << 16) | 1, 0xffff_ff01],
+            communities_remove: vec![0xffff_0000],
+            extended_communities_add: vec![0x0002_fde8_0000_0064],
+            extended_communities_remove: vec![0x030c_0000_0000_0008],
             large_communities_add: vec!["64500:1:2".into()],
             as_path_prepend: vec![64500; 3],
             ..Default::default()
@@ -2766,6 +2786,10 @@ mod tests {
             lines,
             vec![
                 "set_local_pref = 200".to_string(),
+                "communities_add = [65000:1, NO_EXPORT]".to_string(),
+                "communities_remove = [GRACEFUL_SHUTDOWN]".to_string(),
+                "extended_communities_add = [RT:65000:100]".to_string(),
+                "extended_communities_remove = [0x030c000000000008]".to_string(),
                 "large_communities_add = [64500:1:2]".to_string(),
                 "as_path_prepend = 64500 64500 64500".to_string(),
             ]

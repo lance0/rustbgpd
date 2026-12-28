@@ -813,9 +813,10 @@ authority, then attempts to record that accepted snapshot again. History index
 `config diff --history N` previews a retained rollback without changing runtime,
 persisted config, history, or confirmed-commit state. Choose either a candidate
 file or `--history`, with an index of 1 or higher. The preview uses the rollback
-source-provenance checks and prints the same redacted plan, section support,
-reload impact, and update-group projection as `config plan`; retained secrets
-are never exported. Missing, unreadable, metadata-only, or source-mismatched
+source-provenance checks; retained secrets are never exported. A rollback that
+would commit prints the redacted diff with its reload impact; a noop or rejected
+one prints the plan receipt. JSON always carries the plan receipt, as `config
+plan` does. Missing, unreadable, metadata-only, or source-mismatched
 rows fail with a nonzero exit status.
 
 The preview describes the state observed while planning. It does not reserve
@@ -5554,7 +5555,7 @@ transaction status.
 
 ```
 rustbgpd-doctor-<ts>/
-├── manifest.json            # versions, redaction note, per-section collected/partial/unavailable status, check results
+├── manifest.json            # versions, redaction note, per-section collected/partial/unavailable/skipped/detected status, check results
 ├── config/effective.toml    # GetEffectiveConfig dump (resolved defaults, selected empty lists omitted, secrets <redacted>; 384 MiB max)
 ├── config/last-reload.json  # latest completed SIGHUP, if any: timing, counts and optional policy error coordinates
 ├── peers/bfd.json           # BFD state/diagnostic/strict, peer interface and multihop mode, plus remote-AdminDown bool or null when unknown
@@ -5624,8 +5625,9 @@ checks and the bundle are kept either way, and the JSON `ok` field agrees with
 the exit code.
 
 Exit codes: `0` no checks red (green and yellow warnings may be present), `1`
-error, `2` bundle written but one or more checks are red, including a failed
-`GetGlobal` or `ListNeighbors`. A down-daemon run produces a
+error (no bundle written, or its report could not be printed), `2` bundle
+written but one or more checks are red, including a failed `GetGlobal` or
+`ListNeighbors`. A down-daemon run produces a
 bundle (system facts + crash reports) and the manifest records which
 sections are missing.
 
@@ -5633,7 +5635,8 @@ Without `--output` the bundle is written to the first writable of: the
 working directory, `runtime_state_dir`, the temp directory — so the
 container image, whose working directory is not writable by its nonroot
 user, still produces one. The final path is printed on the last line
-(`bundle` in `--json`). If the default name is taken, doctor tries `-1`,
+(`bundle` in `--json`), unless `--pre-upgrade` is given, whose two-line summary
+follows the path line. If the default name is taken, doctor tries `-1`,
 `-2`, and so on before `.tar.gz`. If a directory fills up while writing the
 bundle, it tries the next directory. `--output <FILE>` uses only that exact
 path and overwrites an existing file.
@@ -6900,7 +6903,8 @@ an import chain, over routes kept from before import policy; see
 
 `--from-file` accepts JSON whose shape mirrors the proto message
 (`PolicyDefinition` / `NeighborSetDefinition` / `PeerGroupDefinition`);
-unknown fields are rejected at parse time. Empty
+unknown fields are rejected at parse time. For `peer-group set`, MD5 presence
+is `has_md5_password`, or a `md5_password` string, not the proto name. Empty
 `chain set-{import,export}` is rejected — use the matching `clear-*`
 subcommand to drop a chain.
 

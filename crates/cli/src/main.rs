@@ -261,7 +261,8 @@ pub enum RouteAspaState {
 //   apply-failure count appears only in human output, the gRPC response
 //   and the `evpn_current_apply_failures{vni="unscoped"}` metric.
 // - Empty results: JSON list output prints `[]` (or `{}` for
-//   objects), never nothing; human list output prints a one-line
+//   objects), never nothing, except event output, which is one object per
+//   line and prints no line; human list output prints a one-line
 //   empty state ("No ... recorded/configured").
 // - Exit codes: parser/usage failures are 64 (EX_USAGE), so they never
 //   collide with a detailed code; after parsing, 0 success / 1 error by
@@ -644,7 +645,7 @@ enum Command {
     /// pre-upgrade checks (`upgrade.*`) under the same exit contract.
     #[command(after_help = "Exit codes:\n  \
         0  no checks red (green and yellow warnings may be present)\n  \
-        1  error (could not produce a bundle)\n  \
+        1  error (no bundle written, or its report could not be printed)\n  \
         2  bundle written but one or more checks are red")]
     Doctor {
         /// Output tarball path. Defaults to `rustbgpd-doctor-<unix-seconds>.tar.gz`
@@ -808,10 +809,10 @@ enum ConfigAction {
     /// live-impact class ([hot-applied], [session reset: ...], [restart
     /// required]) and the diff ends with a plan summary line. Exit codes
     /// follow diff(1), like `rbgp diff advertised`: 0 no changes, 1 changes,
-    /// 2 or higher an error. With --history, prints the same redacted plan
-    /// text or JSON as `config plan`, including plan status and rejection
-    /// reasons. The preview does not reserve the row index for a later
-    /// rollback.
+    /// 2 or higher an error. With --history, prints the diff of a rollback that
+    /// would commit, and otherwise the plan with its status and rejection
+    /// reasons; JSON is always the redacted plan, as in `config plan`. The
+    /// preview does not reserve the row index for a later rollback.
     #[command(after_help = "Exit codes:\n  \
         0  candidate matches the runtime config (no changes)\n  \
         1  changes present\n  \
@@ -886,12 +887,18 @@ enum ConfigAction {
     },
 
     /// Confirm a pending confirmed config transaction
+    #[command(after_help = "Exit codes:\n  \
+        0  confirmed\n  \
+        1  error (unknown handle, connection or daemon failure)")]
     Confirm {
         /// Confirmed-commit handle passed to config apply
         confirm_id: String,
     },
 
     /// Abort a pending confirmed config transaction and roll back immediately
+    #[command(after_help = "Exit codes:\n  \
+        0  aborted and rolled back\n  \
+        1  error (unknown handle, connection or daemon failure)")]
     Abort {
         /// Confirmed-commit handle passed to config apply
         confirm_id: String,
@@ -900,7 +907,7 @@ enum ConfigAction {
     /// Show pending or last confirmed-transaction lifecycle state
     ///
     /// Pending with a zero timeout and deadline means the daemon is still
-    /// applying the change. Wait for the confirmation window before confirming.
+    /// applying the change. Confirm once both are set, before the deadline.
     Status,
 
     /// Show the latest process-local SIGHUP outcome and bounded effect receipt
@@ -1036,10 +1043,9 @@ enum PolicyAction {
         #[arg(long)]
         list_deps: bool,
         /// Report which policy terms the in-language tests exercised
-        /// (evaluated vs. matched, per term) plus static lints (unused
-        /// sets/datasets/fns, unreachable terms, unreferenced
-        /// policies). A report only — it never changes the exit code
-        /// by itself
+        /// (evaluated vs. matched, per term) plus the static lints that
+        /// --deny-lints names. A report only — it never changes the exit
+        /// code by itself
         #[arg(long)]
         coverage: bool,
         /// Minimum acceptable exercised-term percentage, from 0 through
@@ -1129,7 +1135,7 @@ enum PolicyAction {
         /// Adj-RIB-In: routes admitted when received or last
         /// re-evaluated; newly admitted routes are not visible) or export
         /// (Loc-RIB best routes)
-        #[arg(long)]
+        #[arg(long, value_parser = ["import", "export"])]
         direction: String,
         /// Neighbor address: restricts the import snapshot to one
         /// peer's retained post-policy Adj-RIB-In, or sets the export
@@ -3835,6 +3841,24 @@ fn parse_cli(binary_name: &'static str) -> Cli {
         .try_get_matches_from_mut(std::env::args_os())
         .map_err(with_command_tip)
         .and_then(|matches| Cli::from_arg_matches(&matches))
+        .and_then(|cli| {
+            // The address precedes the action, so clap cannot require it for
+            // some actions only.
+            if let Command::Neighbor {
+                address: None,
+                action: Some(action),
+                ..
+            } = &cli.command
+                && !matches!(action, NeighborAction::PrefixLimits { .. })
+            {
+                let neighbor = command.find_subcommand_mut("neighbor");
+                return Err(neighbor.expect("parsed as `neighbor`").error(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "this action needs an address, as in `rbgp neighbor 192.0.2.1 ACTION`",
+                ));
+            }
+            Ok(cli)
+        })
         .unwrap_or_else(|error| {
             // `--help` and `--version` arrive here too and still exit 0.
             let code = if error.use_stderr() {
@@ -4743,7 +4767,7 @@ fn confirm(
 
 const JSON_VERSION_DEFAULT: &str = "1";
 const JSON_VERSION_2: &str = "2";
-const JSON_FORMAT_VERSION_DEFAULT: &str = "1.8";
+const JSON_FORMAT_VERSION_DEFAULT: &str = "1.9";
 const JSON_FORMAT_VERSION_2: &str = "2.0";
 
 fn is_neighbor_command_path(path: &str) -> bool {
@@ -5126,9 +5150,7 @@ async fn run_neighbor(cli: Cli, connection: connection::Connection) -> Result<()
             (addr, Some(NeighborAction::PrefixLimits { clients_yml })) => {
                 commands::prefix_limits::run(connection, addr.as_deref(), clients_yml, json).await
             }
-            (None, Some(_)) => Err(CliError::Argument(
-                "neighbor address required for this action".into(),
-            )),
+            (None, Some(_)) => unreachable!("refused while parsing"),
         },
         _ => unreachable!("run sends only `neighbor` commands"),
     }
@@ -5781,13 +5803,6 @@ async fn run_events(cli: Cli, connection: connection::Connection) -> Result<(), 
                 event_types,
                 backfill,
             }) => {
-                reject_events_parent_filters_for_subcommand(
-                    "events watch",
-                    &address,
-                    &family,
-                    &prefix,
-                    limit.or(all.then_some(0)),
-                )?;
                 let family_val = resolve_family(&watch_family)?;
                 commands::watch::events_watch(
                     connection,
@@ -5809,13 +5824,6 @@ async fn run_events(cli: Cli, connection: connection::Connection) -> Result<(), 
                 limit: session_limit,
                 all: session_all,
             }) => {
-                reject_events_parent_filters_for_subcommand(
-                    "events sessions",
-                    &address,
-                    &family,
-                    &prefix,
-                    limit.or(all.then_some(0)),
-                )?;
                 let limit = events_limit(session_limit, session_all);
                 commands::watch::session_history(
                     connection,
@@ -5832,13 +5840,6 @@ async fn run_events(cli: Cli, connection: connection::Connection) -> Result<(), 
                 limit: policy_limit,
                 all: policy_all,
             }) => {
-                reject_events_parent_filters_for_subcommand(
-                    "events policy",
-                    &address,
-                    &family,
-                    &prefix,
-                    limit.or(all.then_some(0)),
-                )?;
                 let limit = events_limit(policy_limit, policy_all);
                 commands::watch::policy_history(
                     connection,
@@ -5857,13 +5858,6 @@ async fn run_events(cli: Cli, connection: connection::Connection) -> Result<(), 
                 limit: evpn_limit,
                 all: evpn_all,
             }) => {
-                reject_events_parent_filters_for_subcommand(
-                    "events evpn",
-                    &address,
-                    &family,
-                    &prefix,
-                    limit.or(all.then_some(0)),
-                )?;
                 let limit = events_limit(evpn_limit, evpn_all);
                 commands::watch::evpn_history(
                     connection,
@@ -6705,16 +6699,43 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         ));
     }
     if let Command::Events {
-        action:
-            Some(EventsAction::Watch {
-                categories,
-                event_types,
-                ..
-            }),
-        ..
+        action: Some(action),
+        address,
+        family,
+        prefix,
+        limit,
+        all,
     } = &cli.command
     {
-        commands::watch::validate_events_watch_filter(categories, event_types)?;
+        reject_events_parent_filters_for_subcommand(
+            match action {
+                EventsAction::Watch { .. } => "events watch",
+                EventsAction::Sessions { .. } => "events sessions",
+                EventsAction::Policy { .. } => "events policy",
+                EventsAction::Evpn { .. } => "events evpn",
+            },
+            address,
+            family,
+            prefix,
+            limit.or(all.then_some(0)),
+        )?;
+        if let EventsAction::Watch {
+            categories,
+            family,
+            prefix,
+            event_types,
+            backfill,
+            ..
+        } = action
+        {
+            commands::watch::events_watch_filter(
+                categories,
+                event_types,
+                resolve_family(family)?,
+                prefix.clone(),
+                *backfill,
+            )?;
+        }
     }
     confirm_daemon_wide(&cli.command, &cli.addr)?;
     // `reload --timeout` bounds the whole command, so its deadline starts
@@ -6930,13 +6951,13 @@ mod tests {
         for (args, format_version) in [
             (
                 &["rbgp", "--json", "--json-version", "1", "global"][..],
-                "1.8",
+                "1.9",
             ),
-            (&["rbgp", "--json", "--json-version", "1", "health"], "1.8"),
-            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.8"),
+            (&["rbgp", "--json", "--json-version", "1", "health"], "1.9"),
+            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.9"),
             (
                 &["rbgp", "--json", "--json-version", "1", "flowspec"],
-                "1.8",
+                "1.9",
             ),
             (
                 &["rbgp", "--json", "--json-version", "2", "flowspec"],
@@ -6952,7 +6973,7 @@ mod tests {
                     "received",
                     "192.0.2.1",
                 ],
-                "1.8",
+                "1.9",
             ),
             (
                 &[
@@ -7730,6 +7751,22 @@ mod tests {
                 help.contains(error),
                 "config {name} --help must document {error:?}: {help}"
             );
+        }
+    }
+
+    #[test]
+    fn every_command_with_detailed_exit_codes_documents_them_in_its_help() {
+        for line in EXIT_CODES_HELP.split_once("--help):\n").unwrap().1.lines() {
+            let path = line.trim_start().split_once("  ").unwrap().0;
+            let mut command = &mut cli_command(BINARY_NAME);
+            for name in path.split(' ').filter(|name| *name != "...") {
+                command = command.find_subcommand_mut(name).unwrap();
+            }
+            if path.ends_with("...") {
+                command = command.find_subcommand_mut("from-mrt").unwrap();
+            }
+            let help = command.render_long_help().to_string();
+            assert!(help.contains("Exit codes"), "{path}: {help}");
         }
     }
 

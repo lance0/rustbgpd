@@ -213,3 +213,24 @@ async fn non_route_prefix_filters_still_fail_before_subscription() {
     }
     assert_eq!(server.state.watch_events_calls.load(Ordering::SeqCst), 0);
 }
+
+/// `jq` and line readers see no event, not an empty array among objects.
+#[tokio::test]
+async fn an_empty_history_prints_no_json_line() {
+    let server = test_support::spawn_mock_server(None).await;
+    for command in ["events", "events sessions", "events policy", "events evpn"] {
+        let run = |json: bool| {
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_rbgp"))
+                .args(["--addr", &server.addr])
+                .args(json.then_some("--json"))
+                .args(command.split_whitespace())
+                .env_remove("RUSTBGPD_TOKEN_FILE")
+                .output()
+        };
+        let (json, human) = (run(true).await.unwrap(), run(false).await.unwrap());
+        assert!(json.status.success() && human.status.success(), "{json:?}");
+        assert!(json.stdout.is_empty(), "{command}: {json:?}");
+        let human = String::from_utf8(human.stdout).unwrap();
+        assert!(human.contains("events recorded"), "{command}: {human}");
+    }
+}

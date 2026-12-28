@@ -3445,6 +3445,7 @@ dependencies = [
  "rcgen",
  "rmcp",
  "rustbgpd-api",
+ "rustbgpd-policy",
  "rustbgpd-tls",
  "schemars",
  "serde",

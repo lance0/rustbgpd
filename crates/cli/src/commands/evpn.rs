@@ -59,7 +59,7 @@ pub async fn list_best_page(
         output::print_json_pretty(&serde_json::json!({
             "view": "best", "neighbor": peer, "routes": JsonEvpnRoutes(&response.routes),
             "total_count": response.total_count, "next_page_token": response.next_page_token,
-            "page_version": response.page_version.as_ref().map(|v| serde_json::json!({"epoch": v.epoch, "generation": v.generation})),
+            "page_version": output::page_version_json(response.page_version.as_ref()),
         }))?;
     } else {
         print_routes(&response.routes, false)?;
@@ -332,10 +332,7 @@ fn peer_page_to_json(
         "routes": JsonEvpnRoutes(&response.routes),
         "next_page_token": response.next_page_token,
         "total_count": response.total_count,
-        "page_version": response.page_version.as_ref().map(|version| serde_json::json!({
-            "epoch": version.epoch.to_string(),
-            "generation": version.generation,
-        })),
+        "page_version": output::page_version_json(response.page_version.as_ref()),
     })
 }
 
