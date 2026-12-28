@@ -376,7 +376,7 @@ fn unicast_edit(prefix: Prefix, pref: Option<u32>) -> RibUpdate {
     msg
 }
 
-fn draws(seed: u64) -> impl FnMut(u16) -> u16 {
+pub(super) fn draws(seed: u64) -> impl FnMut(u16) -> u16 {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5775;
     move |n| {
         state ^= state << 13;

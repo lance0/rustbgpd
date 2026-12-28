@@ -955,6 +955,67 @@ fn mixed_reload_tells_es_import_targets_apart() {
     }
 }
 
+/// Random interests in random communities. Each client is sent the rows whose
+/// communities, as received, match its interest.
+#[test]
+fn mixed_reload_sends_what_random_interests_match() {
+    let pool = [
+        0x0002_FDE9_0000_0064, // two-octet AS target
+        0x4002_FDE9_0000_0064, // the same, non-transitive
+        0x0202_0001_0000_0064, // four-octet AS target
+        0x0102_0A00_0001_0064, // IPv4 address target
+        0x0602_0200_0000_0001, // ES-Import
+        0x0003_FDE9_0000_0064, // Site-of-Origin
+        0x8002_FDE9_0000_0064, // unknown type with the subtype of a target
+    ];
+    let mut some = 0;
+    for seed in 0..8 {
+        let mut draw = super::mixed_histories::draws(seed);
+        let mut community = || pool[usize::from(draw(7))] + u64::from(draw(2));
+        let (mut manager, mut feeds) = mixed_clients(16, 4, &permit_all(), true);
+        for n in 1..=32 {
+            let communities = (0..n % 4).map(|_| ExtendedCommunity::new(community()));
+            let mut row = make_vpn_rib_route_with_rts(SOURCE, n, communities.collect());
+            row.nlri.prefix =
+                rustbgpd_wire::VpnPrefix::v4(Ipv4Addr::new(172, 18, n, 0), 24).unwrap();
+            announce_vpn(&mut manager, peer_v4(SOURCE), 0, row);
+        }
+        for n in 1..=4 {
+            let interest = [96, 96, 95, 48].map(|length| {
+                let mut row = make_rtc_rib_route(MEMBER(n), 0, 100);
+                row.nlri = rustbgpd_wire::RtcNlri::new(65_001, community(), length).unwrap();
+                row
+            });
+            manager.handle_update(RibUpdate::RtcRoutesReceived {
+                peer: receiver(n),
+                session_id: 1,
+                announced: interest[..n.into()].to_vec(),
+                withdrawn: vec![make_rtc_rib_route(MEMBER(n), 100, 100).key()],
+            });
+        }
+        drain_resync_ticks(&mut manager);
+        for feed in &mut feeds {
+            while feed.try_recv().map(delivered).is_ok() {}
+        }
+        assert_eq!(run_reload(&mut manager, &tag_vpn_rows(), 4), []);
+        for (n, feed) in (1..).zip(&mut feeds) {
+            let mut wire = HashMap::new();
+            take_vpn(feed, &mut wire);
+            let interest = manager.member_rt_filter(receiver(n)).unwrap();
+            let rows = manager.loc_rib.iter_vpn();
+            let wanted = rows.filter(|row| interest.matches_any(row.extended_communities()));
+            let wanted: HashSet<_> = wanted.map(VpnRibRoute::key).collect();
+            some += usize::from(!wanted.is_empty());
+            assert_eq!(
+                wire.into_keys().collect::<HashSet<_>>(),
+                wanted,
+                "{seed} {n}"
+            );
+        }
+    }
+    assert!(some >= 16, "only {some} clients want a row");
+}
+
 /// An interest is compared before the client's queue is known to have room.
 /// Five clients without room use up the limit, so the last one moves alone.
 #[test]
