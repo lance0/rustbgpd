@@ -194,7 +194,7 @@ Required. Defines the local BGP speaker identity.
 | Field               | Type   | Required | Default              | Description                        |
 |---------------------|--------|----------|----------------------|------------------------------------|
 | `asn`               | u32    | yes      | --                   | Local autonomous system number; AS 0 is rejected at startup |
-| `router_id`         | string | yes      | --                   | Non-zero BGP Identifier in IPv4 dotted-quad form; `0.0.0.0` is rejected at startup |
+| `router_id`         | string | yes      | --                   | Non-zero BGP Identifier in IPv4 dotted-quad form; `0.0.0.0` is rejected at startup. No [IPv4 interface address](../how-to/deployment.md#run-on-an-ipv6-only-host) is required |
 | `listen_port`       | u16    | yes      | --                   | TCP port to listen on (typically 179). When `listen_addresses` is absent, the daemon uses `0.0.0.0` and `[::]`; an unavailable family is skipped while the other keeps serving, and startup fails only when neither binds. Explicit endpoints instead bind atomically |
 | `listen_addresses`  | array of IP strings | no | -- | Exact local BGP endpoints and active-open source addresses. Omission preserves the tolerant dual-wildcard listener. When present, the list must be nonempty with at most one address per family; every listed address must be a usable unicast endpoint (unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, and IPv6 link-local are rejected); every configured peer and dynamic range must use a listed family; and every bind is atomic. Scoped IPv6 link-local `[[neighbors]]` and `[[dynamic_neighbors]]` entries are not supported alongside an explicit list — keep those deployments on the default dual-wildcard listener. **Restart-required.** |
 | `dynamic_neighbor_limit` | u32 | no     | `100`                | Maximum number of auto-accepted dynamic peers (must be > 0) |
@@ -203,7 +203,7 @@ Required. Defines the local BGP speaker identity.
 | `runtime_state_dir` | string | no       | `"/var/lib/rustbgpd"` | Absolute directory path without `..` components for daemon-owned runtime state (GR restart marker, optional warm checkpoint, FIB and BLACKHOLE ownership receipts, and gRPC socket) |
 | `gr_eor_replay_owners` | array of strings | no | `[]` | Injection controllers whose replay-complete signal releases the [planned-restart End-of-RIB grace window](#planned-restart-end-of-rib-grace-window) early. Release needs every listed controller; the deadline still wins. Names use the lease owner rule (1-64 bytes of `[A-Za-z0-9._-]`), each listed once. Empty keeps the timer-only window. **Restart-required.** |
 | `warm_cache_checkpoint_on_shutdown` | bool | no | `false`             | Publish a bounded daemon-private routing checkpoint during coordinated shutdown. **Restart-required.** Publication only; startup does not restore routes. |
-| `cluster_id`        | string | no       | --                    | Route reflector cluster ID (must be valid IPv4; enables RR mode). **Restart-required.** |
+| `cluster_id`        | string | no       | --                    | Route reflector cluster ID in IPv4 dotted-quad form, not a bind address. Enables RR mode. **Restart-required.** |
 | `honor_graceful_shutdown` | bool | no  | `false`              | Enable RFC 8326 §4 receiver behavior on EBGP imports — see below |
 | `honor_blackhole`   | bool   | no       | `false`              | Enable RFC 7999 receiver scoping on EBGP imports — see below |
 | `install_blackhole_discard` | bool | no | `false`              | Install kernel blackhole routes for accepted RFC 7999 host routes — see below. **Restart-required.** |
@@ -749,7 +749,7 @@ Required. Configures observability and management endpoints.
 
 | Field             | Type   | Required | Default | Description                        |
 |-------------------|--------|----------|---------|------------------------------------|
-| `prometheus_addr` | string | no       | --      | `host:port` for Prometheus metrics and HTTP `/livez` / `/readyz` probes (omit to disable) |
+| `prometheus_addr` | string | no       | --      | IP literal and port, e.g. `[::1]:9179`, for Prometheus metrics and HTTP `/livez` / `/readyz` probes (omit to disable) |
 | `dataplane_readiness` | bool | no | `false` | Enable alpha `/dp-readyz` on the metrics listener. Startup-only; observes configured FIB/EVPN worker progress, not forwarding or convergence. See [HTTP probes](operations.md#http-probes) |
 | `log_format`      | enum   | yes      | --      | `"json"` (one JSON object per line, for log pipelines) or `"text"` (human-readable lines, for a foreground run). Startup-only: a reload keeps the running format |
 
@@ -855,7 +855,7 @@ container/network exposure.
 | Field        | Type   | Required | Default | Description |
 |--------------|--------|----------|---------|-------------|
 | `enabled`    | bool   | no       | `true`  | Enable this listener when the table is present |
-| `address`    | string | yes*     | --      | `host:port` bind address (`required when enabled = true`) |
+| `address`    | string | yes*     | --      | Bind IP literal and port, e.g. `[::1]:50051` (required when `enabled = true`) |
 | `max_tier`   | string | no       | `"operator_only"` | ADR-0064 per-method listener cap: `read`, `sensitive_read`, `mutating`, or `operator_only` |
 | `token_file` | string | no       | --      | Optional bearer token file for listener auth; see [credential file permissions](#grpc-credential-file-permissions) |
 | `principal`  | string | no       | --      | Stable ADR-0064 audit principal label for non-mTLS bearer-token listeners |

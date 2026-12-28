@@ -1495,10 +1495,21 @@ fn table_address_family(
 ) -> Result<i32, HttpError> {
     let mut families = 0_u8;
     for neighbor in neighbors {
-        let config = neighbor.config.clone().unwrap_or_default();
+        let config = neighbor
+            .config
+            .as_ref()
+            .ok_or_else(invalid_table_snapshot)?;
         let peer = parse_upstream_peer_address(&config.address)?;
         if identities.identity(peer).table == table {
-            families |= if peer.is_ipv4() { 1 } else { 2 };
+            // Without aliases there is one global table. Transport addresses
+            // cannot identify its NLRI families (e.g. RFC 8950).
+            families |= if identities.by_peer.is_empty() {
+                3
+            } else if peer.is_ipv4() {
+                1
+            } else {
+                2
+            };
         }
     }
     match families {
@@ -3944,6 +3955,46 @@ mod tests {
         for field in ["source_address", "keepalive", "bgp_session"] {
             assert!(down.get(field).is_none(), "{field}");
         }
+    }
+
+    #[test]
+    fn unaliased_table_keeps_ipv4_routes_over_ipv6_sessions() {
+        let neighbors = [proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                address: "2001:db8::1".into(),
+                families: vec!["ipv4_unicast".into(), "ipv6_unicast".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let identities = IdentityResolver::default();
+        let family = table_address_family(&neighbors, &identities, "master").unwrap();
+        assert_eq!(family, proto::AddressFamily::Unspecified as i32);
+        let store = proto::ListRejectedRoutesResponse {
+            retention_enabled: true,
+            routes: vec![proto::RejectedRoute {
+                prefix: "192.0.2.0".into(),
+                prefix_length: 24,
+                afi_safi: proto::AddressFamily::Ipv4Unicast as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let body = filtered_table_body(
+            &[("2001:db8::1".parse().unwrap(), Some(store))],
+            family,
+            &identities,
+            None,
+            10,
+        );
+        assert_eq!(body["routes"][0]["network"], "192.0.2.0/24");
+        assert!(table_address_family(&neighbors, &identities, "unknown").is_err());
+
+        let split = IdentityResolver::parse(&["p6=2001:db8::1@master6".into()]).unwrap();
+        assert_eq!(
+            table_address_family(&neighbors, &split, "master6").unwrap(),
+            proto::AddressFamily::Ipv6Unicast as i32
+        );
     }
 
     #[test]
