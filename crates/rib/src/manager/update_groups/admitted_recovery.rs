@@ -504,6 +504,7 @@ impl<'a> AdmittedKeyView<'a> {
 
     /// Whether the unicast key of `prefix` at path ID zero is admitted, given
     /// its position in this view's universe.
+    #[inline]
     pub(in crate::manager) fn admitted_at(self, position: u32, prefix: Prefix) -> bool {
         let key = Key::Unicast(prefix, 0);
         match self.universe.resolve(Some(position), &key) {
