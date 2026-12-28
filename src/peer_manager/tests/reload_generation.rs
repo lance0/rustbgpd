@@ -264,7 +264,6 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     state.negotiated_session = Some(test_negotiated_session(
                         !in_task.no_route_refresh.load(Ordering::SeqCst),
                     ));
-                    state.negotiated_hold_time = Some(90);
                     state.four_octet_as = Some(true);
                     if in_task.late_state_queries.lock().unwrap().contains(&query) {
                         tokio::spawn(async move {

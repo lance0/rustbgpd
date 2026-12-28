@@ -1840,7 +1840,6 @@ impl PeerSession {
                 prefix_count_ipv4,
                 prefix_count_ipv6,
             },
-            negotiated_hold_time: neg.map(|n| n.hold_time),
             four_octet_as: neg.map(|n| n.four_octet_as),
             remote_router_id: neg.map(|n| n.peer_router_id),
             negotiated_session,

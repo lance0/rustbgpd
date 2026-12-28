@@ -688,7 +688,6 @@ async fn promoted_dynamic_max_prefix_latch_survives_idle_until_explicit_enable()
                         policy_reject_counts: None,
                         pre_policy_route_counts: None,
                         max_prefix: MaxPrefixState::default(),
-                        negotiated_hold_time: None,
                         four_octet_as: None,
                         remote_router_id: None,
                         negotiated_session: None,

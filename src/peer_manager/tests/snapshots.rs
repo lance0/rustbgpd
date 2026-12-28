@@ -598,7 +598,6 @@ async fn negotiated_snapshot_uses_only_fresh_established_actor_state() {
     managed.transport_config.peer.families = vec![(Afi::Ipv4, Safi::Unicast)];
 
     let mut state = policy_test_peer_state(addr, SessionState::Established);
-    state.negotiated_hold_time = Some(90);
     state.four_octet_as = Some(true);
     state.remote_router_id = Some(Ipv4Addr::new(198, 51, 100, 1));
     state.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {

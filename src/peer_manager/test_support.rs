@@ -176,7 +176,6 @@ fn established_policy_handle(peer: IpAddr, acks: EstablishedPolicyPeerAcks) -> P
                         policy_reject_counts: None,
                         pre_policy_route_counts: None,
                         max_prefix: MaxPrefixState::default(),
-                        negotiated_hold_time: None,
                         four_octet_as: None,
                         remote_router_id: Some(Ipv4Addr::UNSPECIFIED),
                         negotiated_session,
