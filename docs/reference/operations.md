@@ -2272,7 +2272,13 @@ change validation or keep withdrawn records.
 ### RPKI cache unreachable
 
 Each RTR client retries independently. If a cache refuses RTR v2 during
-negotiation, the client tries v1 immediately. For ordinary retries it waits
+negotiation, the client tries v1 immediately. Without retained v2 data,
+a disconnect or timeout before the cache accepts v2 can also trigger
+fallback. Check the `error` field on `RTR v2 negotiation failed, falling
+back to v1 (no ASPA)` before concluding that the cache lacks v2 support.
+A client on v1 probes v2 again at the first refresh at least an hour later.
+
+For ordinary retries the client waits
 for the effective retry interval or until retained data expires, whichever
 comes first.
 The client starts with `retry_interval` (default 600 seconds) and

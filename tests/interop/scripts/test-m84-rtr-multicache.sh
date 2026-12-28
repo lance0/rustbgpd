@@ -59,9 +59,8 @@ ROUTINATOR_IP=""
 STAYRTR_IP=""
 RTRV2_IP=""
 
-# Logged once per v2 probe that a v1-only cache rejects — the only
-# observable signature of a v2 re-probe.
-V1_FALLBACK_MSG="RTR server does not support v2, falling back to v1 (no ASPA)"
+# Count attempts that fell back, regardless of the negotiation error.
+V1_FALLBACK_MSG="RTR v2 negotiation failed, falling back to v1 (no ASPA)"
 
 # ---------------------------------------------------------------------------
 # Setup
