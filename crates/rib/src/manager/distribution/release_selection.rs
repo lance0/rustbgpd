@@ -312,4 +312,17 @@ mod tests {
         assert_eq!(manager.route_event_history.len(), 1);
         assert!(bmp_rx.try_recv().is_err());
     }
+
+    /// The release walk, like ordinary selection, never picks a route whose
+    /// `SRv6` service cannot be used.
+    #[test]
+    fn release_selection_skips_a_route_with_an_unusable_srv6_service() {
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+        let mut route = make_route_with_lp(prefix, Ipv4Addr::new(198, 51, 100, 1), 100);
+        route.attributes =
+            crate::attr_set::AttrSet::new(vec![crate::srv6::tests::unusable_service()]);
+        let mut selection = ReleaseSelection::new(route.prefix);
+        selection.consider(&route, true);
+        assert!(selection.best.is_none());
+    }
 }
