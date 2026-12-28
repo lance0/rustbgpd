@@ -126,3 +126,42 @@ Replace `--previous "$RELEASE_BINARY"` with `--bird` for the
 [BIRD 2 control](../exchange-filters/). Use a new output directory.
 BIRD uses its own fresh tables, ordinary restarts and explicit undo in
 place of upgrades and confirmed rollback.
+
+## Overlapping work on two FlowSpec controllers
+
+Use the release binaries and `RELEASE_BINARY` above, Docker on Linux and
+the `flow.py` subnets and images. FRR needs `SYS_ADMIN` for zebra.
+Leave the bridge gateway free for a
+scripted router. The lab keeps the API listeners on the internal bridge.
+Run one seed (six groups) from the repository root:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+pip install grpcio-tools
+python -B tests/interop/redundant-pair/controller.py \
+  --previous "$RELEASE_BINARY" --out "$out/controller" --seed 8100
+```
+
+Each controller keeps its own `wanted-*.json` and injects leased IPv4 and
+IPv6 rules. During a burst of 10 to 200 rules, one controller can lose an
+RPC reply or stop mid-burst. The other rotates credentials, restarts its
+speaker, changes versions or changes export policy. Other events include
+a manual deletion, a duplicate, a rate change, overlapping rules, matching
+blackhole routes, slow reads, a rule limit and restarts with and without GR.
+After the recording router sends Cease at its rule limit, the operator
+clears the speaker's [reconnect backoff](../../../docs/reference/operations.md#reset-a-peer-session)
+in Idle with `neighbor enable` before the router reconnects.
+
+Before and after withdrawal, compare local intent, selected and advertised
+routes with FRR, BIRD, GoBGP and the recording router. Check the source,
+destination and traffic rate or BLACKHOLE community. `WatchEvents` covers
+sessions and unicast changes. Read the FlowSpec tables after reconnecting
+and to detect manual deletions: there is no per-rule FlowSpec event.
+
+`events.jsonl` records the three checker mutations, the groups and sampled
+delays in nanoseconds. `add` and `withdraw` are the longest call-to-observation
+delays in a group. `last` runs from the end of the burst to the last observed
+removal. Sampling includes time spent reading router tables. These checks
+say nothing about forwarding. Use `--count 25` for 150 groups or `--replay`
+with a JSON array of `begin` objects from the log to isolate a group.
