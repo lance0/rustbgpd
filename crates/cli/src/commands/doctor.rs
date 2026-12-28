@@ -716,11 +716,18 @@ fn redact_text(input: &str) -> String {
 }
 
 /// Text of a failed daemon RPC. `page_token` names a request field, so it alone
-/// hides nothing. The gRPC code stays readable when the message is redacted.
+/// hides nothing. The whole printed form is checked: it can end with the cause
+/// of a client-side error. The gRPC code stays readable in any case.
 fn redact_status(status: &tonic::Status) -> String {
-    let message = status.message().replace("page_token", "");
-    if redact_text(&message) == message {
-        status.to_string()
+    let clean = |text: &str| {
+        let text = text.replace("page_token", "");
+        redact_text(&text) == text
+    };
+    let printed = status.to_string();
+    if clean(&printed) {
+        printed
+    } else if clean(status.message()) {
+        format!("code: '{}', message: {:?}", status.code(), status.message())
     } else {
         format!("code: '{}', message: [REDACTED]", status.code())
     }
@@ -7832,6 +7839,15 @@ address = "192.0.2.1"
             assert!(text.contains(&Code::Unauthenticated.to_string()), "{text}");
             assert!(text.ends_with("message: [REDACTED]"), "{text}");
         }
+        // The printed form also names the cause of a client-side error.
+        let mut status = tonic::Status::unknown("transport error");
+        status.set_source(std::sync::Arc::new(std::io::Error::other("reset by peer")));
+        let text = redact_status(&status);
+        assert!(text.contains("reset by peer"), "{text}");
+        status.set_source(std::sync::Arc::new(std::io::Error::other("Bearer abc123")));
+        let text = redact_status(&status);
+        assert!(!text.contains("abc123"), "{text}");
+        assert!(text.contains("transport error"), "{text}");
     }
 
     #[test]
