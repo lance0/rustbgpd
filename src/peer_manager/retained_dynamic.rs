@@ -406,20 +406,15 @@ impl PeerManager {
     /// The reconnect's OPEN came from `peer_asn`. From another AS it is
     /// another speaker, whose session took a new handle: what was retained
     /// for the last one is purged and its identity released, as for a
-    /// deleted neighbor. The live neighbor keeps the slot.
-    ///
-    /// `false` when that other speaker runs on the retained identity itself:
-    /// it connected beside the last session, before either was bound to an
-    /// AS, and shares its slot. The caller must end it; its next connection
-    /// gets an identity of its own.
+    /// deleted neighbor. The live neighbor keeps the slot. Returns whether
+    /// it released that identity.
     pub(super) fn retained_dynamic_open_from(&mut self, peer: &PeerKey, peer_asn: u32) -> bool {
-        let live = self.rib_peer_of(peer);
         let Some(retained) = self
             .retained_dynamic
             .get_mut(peer)
             .filter(|retained| retained.check_at.is_none())
         else {
-            return true;
+            return false;
         };
         if retained.remote_asn == peer_asn {
             // The same neighbor: its fresh counter block continues the old.
@@ -427,21 +422,29 @@ impl PeerManager {
                 live.absorb(&retained.counters);
                 retained.counters = live.clone();
             }
-            return true;
+            return false;
         }
         let previous_asn = retained.remote_asn;
         let handle = retained.slot.get();
-        if handle == Some(live) {
-            info!(peer = %peer, previous_asn, peer_asn, "a connection from another AS shares the retained identity: closing it");
-            return false;
-        }
         self.remove_retained_dynamic(peer);
         let Some(handle) = handle else {
-            return true;
+            return false;
         };
         info!(peer = %peer, previous_asn, peer_asn, "a reconnect from another AS is another speaker: releasing the retained identity");
         self.release_side_handle(handle);
         true
+    }
+
+    /// Whether the session whose OPEN came from `peer_asn` is another speaker
+    /// on the retained identity itself: it connected beside the last session,
+    /// before either was bound to an AS, and shares its slot. The caller must
+    /// end it; its next connection gets an identity of its own.
+    pub(super) fn shares_another_as_identity(&self, peer: &PeerKey, peer_asn: u32) -> bool {
+        self.retained_dynamic.get(peer).is_some_and(|retained| {
+            retained.check_at.is_none()
+                && retained.remote_asn != peer_asn
+                && retained.slot.get() == Some(self.rib_peer_of(peer))
+        })
     }
 
     /// Delete and release a handle the live neighbor does not use, keeping
@@ -798,7 +801,10 @@ impl PeerManager {
     /// Remove a retention. Its collision candidate's slot is queued, since
     /// once the retention is gone nothing else would release a handle the
     /// candidate resolved for itself.
-    fn remove_retained_dynamic(&mut self, peer: &PeerKey) -> Option<RetainedDynamicPeer> {
+    pub(super) fn remove_retained_dynamic(
+        &mut self,
+        peer: &PeerKey,
+    ) -> Option<RetainedDynamicPeer> {
         let mut retained = self.retained_dynamic.remove(peer)?;
         self.metrics
             .clear_dynamic_neighbor_retention(&peer.label(), &retained_range(&retained));

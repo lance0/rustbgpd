@@ -1,4 +1,4 @@
-reviewed: a1d8e2d12b8fdc29
+reviewed: 6fc13e2b3d49e825
 src/peer_manager/inbound.rs PeerManager::dynamic_takeover_in_range fdede172047fae97
 src/peer_manager/inbound.rs PeerManager::spawn_pending_inbound 5585933111e962c7
 src/peer_manager/inbound.rs PeerManager::close_silent_candidate a95a77b36e8c2e73
@@ -15,7 +15,7 @@ src/peer_manager/inbound.rs PeerManager::replace_with_inbound b4c44d6db9163dcb
 src/peer_manager/notifications.rs PeerManager::replace_unstoppable_primary 13b6784ee776920e
 src/peer_manager/notifications.rs PeerManager::handle_session_task_exit bbb3b3a75b11c2d4
 src/peer_manager/notifications.rs PeerManager::drain_ready_session_notifications d45d5818b24b5e33
-src/peer_manager/notifications.rs PeerManager::prepare_dynamic_notification_retirement b7fb7bc6542ba781
+src/peer_manager/notifications.rs PeerManager::prepare_dynamic_notification_retirement ad593e9d8a6461f4
 src/peer_manager/notifications.rs PeerManager::learn_remote_asn 49a5be0d3e5dc1df
 src/peer_manager/lifecycle.rs PeerManager::quiesce_retiring_session 5b07cf0f98bdc8d9
 crates/transport/src/session/commands.rs PeerSession::restart_negotiated e1647b9f44e2e307
