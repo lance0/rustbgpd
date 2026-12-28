@@ -5,6 +5,7 @@ mod flowspec_work;
 mod grouped_limit_work;
 mod hold_work;
 mod memo_capacity;
+mod mixed_events;
 mod mixed_histories;
 mod mixed_work;
 mod timer_order;
