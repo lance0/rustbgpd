@@ -101,13 +101,16 @@ def session_losses(events: list[dict], probe: list[dict], ops: list[dict]) -> di
 
 
 def retained_restarts(log: Path) -> list[tuple[str, float]]:
-    """(peer, time) of each lost session whose routes the daemon kept as stale."""
+    """(peer, time) of each lost session whose routes the daemon kept as stale. The gate `daemon_log` reports broken records."""
     out = []
-    with log.open(encoding="utf-8") as lines:
+    with log.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
             if RETAINED in line:
-                record = json.loads(line)
-                out.append((record["fields"]["peer"], datetime.fromisoformat(record["timestamp"]).timestamp()))
+                try:
+                    record = json.loads(line)
+                    out.append((record["fields"]["peer"], datetime.fromisoformat(record["timestamp"]).timestamp()))
+                except (ValueError, KeyError, TypeError):
+                    continue
     return out
 
 
