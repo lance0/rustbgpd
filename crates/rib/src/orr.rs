@@ -3009,4 +3009,16 @@ mod tests {
             hex(node_key(X).as_bytes())
         );
     }
+
+    /// Two copies of a link, one without a metric, use the metric.
+    #[test]
+    fn a_link_copy_without_a_metric_does_not_hide_the_metric() {
+        let routes = [
+            link_route(PEER1, A, X, None, &[]),
+            link_route(PEER1, A, X, Some(5), &[]),
+        ];
+        let topology = OrrTopology::build(routes.iter());
+        assert_eq!(topology.link_count(), 1);
+        assert_eq!(topology.links()[0].cost, 5);
+    }
 }

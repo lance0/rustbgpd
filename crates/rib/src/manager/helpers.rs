@@ -627,4 +627,23 @@ mod tests {
         assert_eq!(afi_safi_label(Afi::L2Vpn, Safi::FlowSpec), "unsupported");
         assert_eq!(afi_safi_label(Afi::L2Vpn, Safi::Evpn), "l2vpn_evpn");
     }
+
+    /// A row that is reflected differs from one that is not, even with equal
+    /// attributes: only the reflected one carries `ORIGINATOR_ID`.
+    #[test]
+    fn a_change_between_ibgp_and_ebgp_origin_is_not_an_equal_row() {
+        use crate::route::RouteOrigin::{Ebgp, Ibgp};
+
+        let ebgp = crate::test_support::make_route(
+            rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+            Ipv4Addr::new(192, 0, 2, 1),
+        );
+        let [ebgp, ibgp] = [Ebgp, Ibgp].map(|origin_type| crate::route::Route {
+            origin_type,
+            ..ebgp.clone()
+        });
+        assert!(!routes_equal_for_target(&ibgp, &ebgp, false));
+        assert!(!routes_equal_for_target(&ebgp, &ibgp, false));
+        assert!(routes_equal_for_target(&ebgp, &ebgp, false));
+    }
 }
