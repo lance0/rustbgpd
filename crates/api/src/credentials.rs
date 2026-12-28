@@ -426,16 +426,15 @@ fn stage_listener(
             // Zeroizing scrubs this transient read when it drops; the
             // retained copy inside `BearerAuthSecret` scrubs on its own drop.
             let raw = files.read("token", CredentialKind::Secret, path)?;
+            let name = path.to_string_lossy();
             let token = bearer_token_text(&raw).map_err(|error| match error {
                 BearerTokenTextError::Empty => format!(
-                    "{}: token file {} is empty",
+                    "{}: token file {name:?} is empty",
                     files.location(),
-                    path.display()
                 ),
                 BearerTokenTextError::NotCarryable => format!(
-                    "{}: invalid token file {}: the token must be one line of printable ASCII",
+                    "{}: invalid token file {name:?}: the token must be one line of printable ASCII",
                     files.location(),
-                    path.display()
                 ),
             })?;
             Ok::<_, String>(BearerAuthSecret::from_token(token))
@@ -468,10 +467,8 @@ fn read_file(
     let index = files.index;
     let bytes = files.read(label, kind, path)?;
     if bytes.is_empty() {
-        return Err(format!(
-            "listener {index}: {label} file {} is empty",
-            path.display()
-        ));
+        let name = path.to_string_lossy();
+        return Err(format!("listener {index}: {label} file {name:?} is empty"));
     }
     Ok(bytes)
 }
@@ -2312,8 +2309,8 @@ mod tests {
         .unwrap_err();
         assert!(
             error.contains(&format!(
-                "listener 0: invalid token file {}:",
-                token.path().display()
+                "listener 0: invalid token file {:?}:",
+                token.path()
             )),
             "{error}"
         );
