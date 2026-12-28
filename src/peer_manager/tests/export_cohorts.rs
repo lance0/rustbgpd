@@ -113,7 +113,6 @@ async fn content_equal_policy_fanout_skips_unaffected_peers() {
                             policy_reject_counts: None,
                             pre_policy_route_counts: None,
                             max_prefix: MaxPrefixState::default(),
-                            negotiated_hold_time: Some(90),
                             four_octet_as: Some(true),
                             remote_router_id: None,
                             negotiated_session: None,

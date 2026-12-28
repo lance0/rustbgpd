@@ -28,13 +28,15 @@ pub(super) async fn disable(peers: &mpsc::Sender<PeerManagerCommand>) -> Disable
 
 async fn delete(peers: &mpsc::Sender<PeerManagerCommand>) {
     let (reply, done) = oneshot::channel();
-    let command = PeerManagerCommand::DeletePeer {
-        peer: key(SOURCE),
-        sync_config_snapshot: true,
+    let command = PeerManagerCommand::OwnedNeighborMutation {
+        mutation: rustbgpd_api::peer_types::OwnedNeighborMutation::Delete(key(SOURCE)),
         reply,
     };
     peers.send(command).await.unwrap();
-    done.await.unwrap().unwrap();
+    assert!(matches!(
+        done.await.unwrap(),
+        rustbgpd_api::peer_types::OwnedNeighborMutationOutcome::Success
+    ));
 }
 
 /// Whether the session ends within two seconds, four admission deadlines.

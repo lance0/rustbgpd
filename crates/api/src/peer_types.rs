@@ -1135,8 +1135,6 @@ pub enum PeerManagerCommand {
     AddPeer {
         /// Neighbor configuration.
         config: PeerManagerNeighborConfig,
-        /// Whether to update the live config snapshot.
-        sync_config_snapshot: bool,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerReconfigureError>>,
     },
@@ -1153,8 +1151,6 @@ pub enum PeerManagerCommand {
     DeletePeer {
         /// Peer identity to remove.
         peer: PeerKey,
-        /// Whether to update the live config snapshot.
-        sync_config_snapshot: bool,
         /// Reply channel returning the removed config on success.
         reply: oneshot::Sender<Result<PeerManagerNeighborConfig, PeerLifecycleError>>,
     },
@@ -1788,15 +1784,6 @@ pub enum PeerManagerCommand {
     ListDynamicRanges {
         reply: oneshot::Sender<Vec<DynamicNeighborInfo>>,
     },
-    /// Remove a dynamic neighbor range at runtime. Does not tear down
-    /// already-established dynamic peers — they drain on Idle.
-    DeleteDynamicRange {
-        /// IP prefix range to remove (matched by effective prefix).
-        prefix: String,
-        /// Reply channel: on success carries the removed range so a failed
-        /// persist can roll the deletion back by re-adding the exact range.
-        reply: oneshot::Sender<Result<RemovedDynamicRange, DynamicRangeError>>,
-    },
 }
 
 pub enum OwnedNeighborMutation {
@@ -2103,17 +2090,6 @@ pub struct ValidationPolicyPostureSnapshot {
     pub aspa_invalid: ValidationPolicyDimensionSnapshot,
     pub complete: bool,
     pub omitted: u32,
-}
-
-/// A dynamic neighbor range removed by `DeleteDynamicRange`, returned so the
-/// gRPC handler can roll the deletion back (re-add the exact range) if config
-/// persistence fails after the runtime mutation succeeded.
-#[derive(Debug, Clone)]
-pub struct RemovedDynamicRange {
-    pub prefix: String,
-    pub peer_group: String,
-    pub remote_asn: u32,
-    pub description: Option<String>,
 }
 
 /// Typed failure for runtime dynamic-range mutations so the gRPC layer maps
@@ -2834,16 +2810,6 @@ pub enum ConfigEvent {
         /// Optional persistence acknowledgement.
         ack: Option<ConfigPersistAck>,
     },
-    /// Resolved neighbor for the peer manager's own config snapshot. No RPC
-    /// sends it: a runtime create sends `PresenceAwareNeighborAdded`.
-    NeighborAdded {
-        /// Neighbor configuration that was added.
-        config: PeerManagerNeighborConfig,
-        /// Optional persistence acknowledgement. Runtime CRUD paths hold the
-        /// shared runtime-config lock until this fires, so SIGHUP cannot read a
-        /// stale TOML between runtime mutation and on-disk commit.
-        ack: Option<ConfigPersistAck>,
-    },
     /// A presence-aware neighbor create whose raw intent must reach disk and
     /// the peer-manager actor unchanged.
     PresenceAwareNeighborAdded {
@@ -2856,7 +2822,7 @@ pub enum ConfigEvent {
     NeighborDeleted {
         /// Peer identity that was deleted.
         peer: PeerKey,
-        /// Optional persistence acknowledgement (see `NeighborAdded`).
+        /// Optional persistence acknowledgement (see `PresenceAwareNeighborAdded`).
         ack: Option<ConfigPersistAck>,
     },
     /// The interface-only neighbor (ADR-0142) on `interface` was deleted at
@@ -2864,7 +2830,7 @@ pub enum ConfigEvent {
     InterfaceOnlyNeighborDeleted {
         /// Interface whose `[[neighbors]] interface = ...` stanza was removed.
         interface: String,
-        /// Optional persistence acknowledgement (see `NeighborAdded`).
+        /// Optional persistence acknowledgement (see `PresenceAwareNeighborAdded`).
         ack: Option<ConfigPersistAck>,
     },
     /// A dynamic neighbor range was successfully added at runtime.
@@ -2910,7 +2876,7 @@ pub enum ConfigEvent {
         definition: NamedPolicyDefinition,
         /// Optional persistence acknowledgement. Catalog CRUD paths hold
         /// the shared runtime-config lock until this fires (see
-        /// `NeighborAdded`).
+        /// `PresenceAwareNeighborAdded`).
         ack: Option<ConfigPersistAck>,
     },
     /// Delete a named policy definition.

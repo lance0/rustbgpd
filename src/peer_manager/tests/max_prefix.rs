@@ -108,7 +108,7 @@ async fn a_hold_after_a_failed_replacement_ends_with_a_file_without_the_neighbor
             let mut config = make_config(addr, 65002);
             config.interface = Some(MISSING_INTERFACE.to_string());
             config.scope_id = Some(42);
-            mgr.add_peer(config.clone(), false).await.unwrap();
+            mgr.add_peer(config.clone()).await.unwrap();
             if crashed {
                 while !mgr.session_crash_latched(&peer) {
                     mgr.record_session_crash(&peer, "test");
@@ -688,7 +688,6 @@ async fn promoted_dynamic_max_prefix_latch_survives_idle_until_explicit_enable()
                         policy_reject_counts: None,
                         pre_policy_route_counts: None,
                         max_prefix: MaxPrefixState::default(),
-                        negotiated_hold_time: None,
                         four_octet_as: None,
                         remote_router_id: None,
                         negotiated_session: None,

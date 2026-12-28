@@ -1034,7 +1034,7 @@ impl PeerManager {
                 displaced.insert(peer.clone(), member.peer_group.clone());
             }
             applied.ended_members.insert(peer.clone());
-            if let Err(error) = self.add_peer(config, false).await {
+            if let Err(error) = self.add_peer(config).await {
                 return self
                     .fail_reload_generation(applied, format!("add {peer}: {error}"), false)
                     .await;
@@ -1523,7 +1523,7 @@ impl PeerManager {
         for removed in applied.removed.into_iter().rev() {
             let peer = PeerKey::new(removed.config.address, removed.config.interface.clone());
             if let Err(error) = self
-                .add_peer_with_admin_state(removed.config, false, removed.enabled)
+                .add_peer_with_admin_state(removed.config, removed.enabled)
                 .await
             {
                 failures.push(format!("re-add removed {peer}: {error}"));

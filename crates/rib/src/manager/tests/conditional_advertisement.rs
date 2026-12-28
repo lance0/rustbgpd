@@ -1517,12 +1517,10 @@ async fn status_reports_conditions_applied_state_settle_and_attachments() {
     assert_eq!(backup.settle_time, SETTLE);
     assert_eq!(backup.settle_remaining, Some(SETTLE));
     assert!(!backup.selection_deferred);
-    assert_eq!(backup.attached_peers, [peer(1).addr(), peer(2).addr()]);
     // settle_time 0 applies at install: settled, nothing armed.
     let core = status(&manager, "core");
     assert_eq!((core.observed, core.applied), ("absent", "suppress"));
     assert_eq!(core.settle_remaining, None);
-    assert_eq!(core.attached_peers, [peer(2).addr()]);
 
     // A changed observation restarts the timer; time shows on both clocks.
     advance(Duration::from_secs(2)).await;
@@ -1589,7 +1587,10 @@ async fn status_query_is_served_by_the_running_actor() {
     let statuses = response.await.unwrap();
     assert_eq!(statuses.len(), 1);
     assert_eq!(&*statuses[0].name, NAME);
-    assert_eq!(statuses[0].attached_peers, [peer(1).addr()]);
+    assert_eq!(
+        statuses[0].attached_neighbors,
+        [crate::PeerEndpoint::new(peer(1).addr(), None)]
+    );
     drop(tx);
     actor.await.unwrap();
 }
@@ -2017,8 +2018,7 @@ async fn route_churn_reobserves_only_the_affected_condition_prefix() {
 
 /// Two neighbors on one link-local address, on different interfaces, both
 /// attached: the status names each one with its interface, in address then
-/// interface order, while the superseded bare-address list repeats the
-/// address once per neighbor.
+/// interface order.
 #[tokio::test(start_paused = true)]
 async fn status_names_same_address_attachments_by_interface() {
     let mut manager = manager();
@@ -2035,8 +2035,6 @@ async fn status_names_same_address_attachments_by_interface() {
     );
     let backup = status(&manager, NAME);
     assert_eq!(backup.attached_neighbors, [scoped("eth0"), scoped("eth1")]);
-    let address: std::net::IpAddr = "fe80::1".parse().unwrap();
-    assert_eq!(backup.attached_peers, [address, address]);
 }
 
 /// A retiring copy, which the peer manager installs for a peer still

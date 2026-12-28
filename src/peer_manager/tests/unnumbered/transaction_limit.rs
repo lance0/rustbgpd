@@ -1003,7 +1003,7 @@ async fn one_undo_keeps_both_countdowns() {
         neighbor.max_prefix_restart_seconds = Some(60);
         let mut started = neighbor.clone();
         started.restore_admin_enabled = Some(true);
-        h.mgr.add_peer(started, false).await.unwrap();
+        h.mgr.add_peer(started).await.unwrap();
         let stop = |h: &Harness, peer: &PeerKey| SessionNotification::MaxPrefixExceeded {
             session_id: h.session(peer),
             role: rustbgpd_transport::SessionRole::Primary,
@@ -1026,7 +1026,7 @@ async fn one_undo_keeps_both_countdowns() {
         let staged = h.mgr.stage_transaction_config(old, FullRestore).await;
         staged.unwrap();
         let restored = h.mgr.with_trial_deletion(neighbor);
-        h.mgr.add_peer(restored, false).await.unwrap();
+        h.mgr.add_peer(restored).await.unwrap();
         commit_stage(&mut h).await;
         assert!(!h.mgr.peers[&port].enabled, "{interface}");
         h.mgr.enable_peer(port.clone()).await.unwrap();

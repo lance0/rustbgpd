@@ -291,10 +291,9 @@ async fn peer_group_reshape_noop_update_does_not_bounce_or_publish() {
     let config = load_test_config(EDGE_GROUP_TOML);
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -360,10 +359,9 @@ async fn peer_group_reshape_applies_to_all_members_and_advances_config() {
     let config = load_test_config(EDGE_GROUP_TOML);
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -422,10 +420,9 @@ async fn owned_peer_group_role_reshape_waits_for_owner_publication() {
     let (rib_tx, mut rib_rx) = mpsc::channel(64);
     mgr.rib_tx = rib_tx;
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -598,10 +595,9 @@ async fn peer_group_reshape_mid_fanout_failure_restores_prior_members() {
     let config = load_test_config(EDGE_GROUP_TOML);
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -665,10 +661,9 @@ async fn owned_peer_group_reshape_reports_fully_compensated_failure() {
     let config = load_test_config(EDGE_GROUP_TOML);
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -729,10 +724,9 @@ async fn peer_group_reshape_rollback_failure_still_restores_other_priors() {
     let config = load_test_config(EDGE_GROUP_TOML);
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -814,10 +808,9 @@ async fn owned_peer_group_reshape_reports_ambiguous_rollback_failure() {
     let config = load_test_config(EDGE_GROUP_TOML);
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -922,10 +915,9 @@ async fn peer_group_reshape_rollback_preserves_admin_disabled_state() {
     let config = load_test_config(EDGE_GROUP_TOML);
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -1082,10 +1074,9 @@ fn edge_group_manager_with_members()
         let config = load_test_config(EDGE_GROUP_TOML);
         let mut mgr = peer_group_reshape_manager(config.clone());
         for resolved in config.resolved_neighbors().unwrap() {
-            mgr.add_peer(
-                PeerManager::peer_manager_config_from_resolved(resolved, false),
-                false,
-            )
+            mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+                resolved, false,
+            ))
             .await
             .unwrap();
         }
@@ -1472,10 +1463,9 @@ async fn peer_group_hot_compensation_restores_an_armed_max_prefix_countdown() {
     ));
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -1707,10 +1697,9 @@ async fn set_peer_group_preserves_config_file_only_session_fields() {
     ));
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -1877,10 +1866,9 @@ async fn peer_group_hot_import_edit_leaves_a_member_without_route_refresh_untouc
     ));
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -1958,10 +1946,9 @@ async fn peer_group_hot_compensation_restores_a_member_that_lost_route_refresh()
     ));
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -2046,10 +2033,9 @@ async fn peer_group_hot_members_share_one_refresh_retry_allowance() {
     ));
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -2346,10 +2332,9 @@ async fn readd_rr_client_after_runtime_delete_is_allowed() {
         config.clone(),
     );
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -2388,10 +2373,9 @@ async fn readd_rr_client_after_runtime_delete_is_allowed() {
     let mut neighbor = config.neighbors[0].clone();
     neighbor.address = "10.0.0.10".to_string();
     let resolved = config.resolve_neighbor(&neighbor).unwrap();
-    mgr.add_peer(
-        PeerManager::peer_manager_config_from_resolved(resolved, false),
-        true,
-    )
+    mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+        resolved, false,
+    ))
     .await
     .unwrap();
     for address in ["10.0.0.9", "10.0.0.10"] {
@@ -2466,10 +2450,9 @@ async fn peer_group_hot_rollback_preserves_latched_members_countdown_across_admi
     ));
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }
@@ -2547,10 +2530,9 @@ async fn restore_uncaptured_latch_clears_countdown_for_a_disabled_restore() {
     let config = load_test_config(EDGE_GROUP_TOML);
     let mut mgr = peer_group_reshape_manager(config.clone());
     for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
+        mgr.add_peer(PeerManager::peer_manager_config_from_resolved(
+            resolved, false,
+        ))
         .await
         .unwrap();
     }

@@ -759,7 +759,7 @@ impl Walk {
         for neighbor in &initial.neighbors {
             let resolved = initial.resolve_neighbor(neighbor).unwrap();
             let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
-            mgr.add_peer(config, false).await.unwrap();
+            mgr.add_peer(config).await.unwrap();
         }
         let metrics = mgr.metrics.clone();
         let (mgr, port) = unnumbered::attach_bound_port(mgr).await;

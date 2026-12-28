@@ -435,7 +435,7 @@ async fn link_local_neighbor_series_share_one_scoped_peer_value() {
     let mut config = make_config(addr, 65002);
     config.interface = Some("eth0".to_string());
     config.scope_id = Some(1);
-    mgr.add_peer(config, false).await.unwrap();
+    mgr.add_peer(config).await.unwrap();
     let key = scoped_key(addr, "eth0");
     mgr.refresh_rfc8212_policy_metrics(&key);
     mgr.publish_peer_info_metric(&key);
@@ -544,7 +544,7 @@ async fn reconcile_changed_peer_reaps_metrics_when_replacement_add_fails() {
     let mut original = make_config(addr.addr(), 65002);
     original.interface = Some(interface.to_string());
     original.scope_id = Some(42);
-    mgr.add_peer(original, false).await.unwrap();
+    mgr.add_peer(original).await.unwrap();
 
     // Bare-address emitters land on the neighbor's scoped value.
     let peer_label = "fe80::1%rustbgpd-test-missing0";
@@ -600,7 +600,7 @@ async fn reconcile_changed_peer_failed_start_with_gshut_is_a_known_removal() {
     let addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     let peer = key(addr);
     let mut changed = make_config(addr, 65002);
-    mgr.add_peer(changed.clone(), false).await.unwrap();
+    mgr.add_peer(changed.clone()).await.unwrap();
     mgr.set_graceful_shutdown(Some(peer.clone()), true)
         .await
         .unwrap();
@@ -644,9 +644,7 @@ async fn reconcile_changed_peer_failed_replacement_preserves_scoped_sibling() {
         let mut config = make_config(addr, 65002);
         config.interface = Some(interface.to_string());
         config.scope_id = Some(scope_id);
-        mgr.add_peer_with_admin_state(config, false, false)
-            .await
-            .unwrap();
+        mgr.add_peer_with_admin_state(config, false).await.unwrap();
     }
 
     let peer_label = rustbgpd_telemetry::peer_label(addr);
@@ -735,7 +733,7 @@ async fn peer_presence_idle_dynamic_release_after_shutdown_preserves_scoped_sibl
     let mut sibling_config = make_config(address, 65002);
     sibling_config.interface = Some("eth1".to_string());
     sibling_config.scope_id = Some(2);
-    mgr.add_peer_with_admin_state(sibling_config, false, false)
+    mgr.add_peer_with_admin_state(sibling_config, false)
         .await
         .unwrap();
 
@@ -803,9 +801,7 @@ async fn peer_presence_scoped_siblings_remove_exactly_with_their_own_rib_handles
         let mut config = make_config(address.addr(), 65002);
         config.interface = Some(interface.to_string());
         config.scope_id = Some(scope_id);
-        mgr.add_peer_with_admin_state(config, false, false)
-            .await
-            .unwrap();
+        mgr.add_peer_with_admin_state(config, false).await.unwrap();
     }
     let (first_rib_peer, last_rib_peer) = (mgr.rib_peer_of(&first), mgr.rib_peer_of(&last));
     assert_ne!(first_rib_peer, last_rib_peer);
@@ -1067,9 +1063,9 @@ async fn failed_start_reaps_only_the_provisional_outbound_gauges() {
         peer.scope_id = Some(index);
         peer
     };
-    mgr.add_peer(config("eth1", 2), false).await.unwrap();
+    mgr.add_peer(config("eth1", 2)).await.unwrap();
     mgr.fail_next_peer_start = true;
-    assert!(mgr.add_peer(config("eth0", 1), false).await.is_err());
+    assert!(mgr.add_peer(config("eth0", 1)).await.is_err());
     assert!(!mgr.fail_next_peer_start);
     let families = mgr.metrics.registry().gather();
     for name in ["bgp_peer_slow", "bgp_peer_outbound_queue_depth"] {
@@ -1136,7 +1132,7 @@ async fn peer_info_follows_install_hot_update_and_delete() {
     let peer_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
     let mut config = make_config(peer_addr, 65002);
     config.description = "Example Member".to_string();
-    mgr.add_peer(config, false).await.unwrap();
+    mgr.add_peer(config).await.unwrap();
 
     assert_eq!(
         peer_info_series(&metrics_view, "10.0.0.2"),
@@ -1171,7 +1167,7 @@ fn peer_presence_source_ordering_contracts() {
         .unwrap()
         .0;
     let public_add = public_add.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(public_add.contains("add_peer_impl(config, sync_config_snapshot, enabled, true)"));
+    assert!(public_add.contains("add_peer_impl(config, enabled, true)"));
     let internal_add = lifecycle
         .split_once("pub(super) async fn add_peer_with_admin_state(")
         .unwrap()
@@ -1183,7 +1179,7 @@ fn peer_presence_source_ordering_contracts() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(internal_add.contains("add_peer_impl(config, sync_config_snapshot, enabled, false)"));
+    assert!(internal_add.contains("add_peer_impl(config, enabled, false)"));
 
     let reap = lifecycle
         .split_once("reap_deleted_peer_metric_series_for_key")
@@ -2115,10 +2111,7 @@ async fn bmp_peer_source_drops_seeded_only_when_bmp_configured() {
         rib_tx,
         None,
     );
-    mgr_no_bmp
-        .add_peer(make_config(addr, 65002), false)
-        .await
-        .unwrap();
+    mgr_no_bmp.add_peer(make_config(addr, 65002)).await.unwrap();
     for reason in reasons {
         assert_eq!(
             bmp_source_drop_metric(&metrics_no_bmp, label, reason),
@@ -2143,10 +2136,7 @@ async fn bmp_peer_source_drops_seeded_only_when_bmp_configured() {
         rib_tx2,
         Some(bmp_tx),
     );
-    mgr_bmp
-        .add_peer(make_config(addr, 65002), false)
-        .await
-        .unwrap();
+    mgr_bmp.add_peer(make_config(addr, 65002)).await.unwrap();
     for reason in reasons {
         assert_eq!(
             bmp_source_drop_metric(&metrics_bmp, label, reason),

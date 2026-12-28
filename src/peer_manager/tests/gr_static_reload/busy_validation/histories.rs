@@ -268,7 +268,7 @@ impl Side {
         let config = shaped(self.shape, self.chain);
         let resolved = config.resolve_neighbor(&config.neighbors[0]).unwrap();
         let neighbor = PeerManager::peer_manager_config_from_resolved(resolved, false);
-        Box::pin(self.mgr.add_peer(neighbor, false)).await.unwrap();
+        Box::pin(self.mgr.add_peer(neighbor)).await.unwrap();
     }
 
     async fn connect(&mut self) {

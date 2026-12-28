@@ -54,9 +54,7 @@ async fn started() -> (PeerManager, mpsc::Sender<RibUpdate>) {
         None,
         config,
     );
-    mgr.add_peer(make_config(NEIGHBOR, 65002), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(NEIGHBOR, 65002)).await.unwrap();
     (mgr, rib_tx)
 }
 
@@ -146,9 +144,32 @@ async fn a_deleted_neighbor_added_again_has_no_outbound_limit() {
     let (mut mgr, rib) = started().await;
     assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [1]);
     delete_neighbor(&mut mgr, OwnedNeighborMutation::Delete(key(NEIGHBOR))).await;
-    mgr.add_peer(make_config(NEIGHBOR, 65003), true)
-        .await
-        .unwrap();
+    mgr.runtime_create_peer(Box::new(
+        rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+            address: Some(NEIGHBOR),
+            interface: None,
+            remote_asn: 65003,
+            remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+            description: Some("test-peer".to_string()),
+            peer_group: None,
+            hold_time: None,
+            min_hold_time: None,
+            send_hold_time: None,
+            max_prefixes: None,
+            max_prefix_restart_seconds: None,
+            remove_private_as: None,
+            discard_path_attributes: None,
+            local_role: None,
+            families: None,
+            required_families: None,
+            route_server_client: None,
+            per_client_best: None,
+            strict_role: None,
+            add_path: None,
+        },
+    ))
+    .await
+    .unwrap();
     assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [0; 0]);
     assert_eq!(limits(&rib, LEARNED, Some("swp1"), None).await, [2]);
     assert_eq!(limits(&rib, MEMBER, None, Some("edge")).await, [3]);
@@ -184,7 +205,7 @@ async fn a_session_does_not_start_before_the_removal_of_a_groups_limit() {
 
     assert!(mgr.refuse_inbound_behind_deferred_cleanup(&key(NEIGHBOR), false));
     {
-        let mut add = Box::pin(mgr.add_peer(make_config(MEMBER, 65004), false));
+        let mut add = Box::pin(mgr.add_peer(make_config(MEMBER, 65004)));
         assert!(futures::poll!(&mut add).is_pending(), "the add waits");
         let filler = rib_rx.recv().await;
         assert!(matches!(filler, Some(RibUpdate::ReleasePeer { .. })));

@@ -94,9 +94,7 @@ async fn established_rows_on(
 ) -> (RetainedRows, TcpStream) {
     let mut open = graceful_open(SOURCE_ASN);
     open.capabilities.push(Capability::RouteRefresh);
-    mgr.add_peer(make_config(SOURCE, SOURCE_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(SOURCE, SOURCE_ASN)).await.unwrap();
     let (source, session_id) = establish_source_with(&mut mgr, open).await;
     let source_peer = mgr.rib_peer_of(&key(SOURCE));
     seed_accepted_row(&rib_tx, source_peer, session_id).await;

@@ -1787,7 +1787,6 @@ fn fib_table_snapshots(tables: &[config::FibTableConfig]) -> Vec<FibTableSnapsho
 fn take_config_event_ack(event: &mut ConfigEvent) -> Option<ConfigPersistAck> {
     match event {
         ConfigEvent::FibTablesReplaced { ack, .. }
-        | ConfigEvent::NeighborAdded { ack, .. }
         | ConfigEvent::PresenceAwareNeighborAdded { ack, .. }
         | ConfigEvent::NeighborDeleted { ack, .. }
         | ConfigEvent::InterfaceOnlyNeighborDeleted { ack, .. }
@@ -19244,14 +19243,9 @@ remote_asn = 65002
         assert_eq!(first, Ok("staged"));
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the bridge fixture spells out one complete resolved neighbor literal inline"
-    )]
     #[tokio::test]
     async fn config_bridge_acks_static_neighbor_event_after_persister_ack() {
-        use rustbgpd_api::peer_types::{ConfigEvent, PeerManagerNeighborConfig};
-        use rustbgpd_transport::RemovePrivateAs;
+        use rustbgpd_api::peer_types::{ConfigEvent, PresenceAwareNeighborCreate, RemoteAsnMode};
         use rustbgpd_wire::{Afi, Safi};
         use tokio::sync::oneshot::error::TryRecvError;
         use tokio::time::{Duration, timeout};
@@ -19264,73 +19258,29 @@ remote_asn = 65002
 
         let (ack_tx, mut ack_rx) = oneshot::channel();
         event_tx
-            .send(ConfigEvent::NeighborAdded {
-                config: PeerManagerNeighborConfig {
-                    admin_down: None,
-                    restore_admin_enabled: None,
-                    restore_graceful_shutdown: false,
-                    restore_max_prefix_countdown: None,
-                    restore_deleted_incidents: None,
-                    min_hold_time: None,
-                    address: "10.0.0.9".parse().unwrap(),
+            .send(ConfigEvent::PresenceAwareNeighborAdded {
+                spec: Box::new(PresenceAwareNeighborCreate {
+                    address: Some("10.0.0.9".parse().unwrap()),
                     interface: None,
-                    scope_id: None,
                     remote_asn: 65009,
-                    remote_asn_external: false,
-                    description: "runtime peer".to_string(),
+                    remote_asn_mode: RemoteAsnMode::Numeric,
+                    description: Some("runtime peer".to_string()),
                     peer_group: None,
                     hold_time: Some(90),
+                    min_hold_time: None,
                     send_hold_time: None,
                     max_prefixes: None,
-                    max_prefixes_ipv4: None,
-                    max_prefixes_ipv6: None,
-                    max_prefixes_received_ipv4: None,
-                    max_prefixes_received_ipv6: None,
-                    max_prefixes_family: rustbgpd_transport::FamilyPrefixLimits::default(),
-                    max_prefix_action: rustbgpd_transport::MaxPrefixAction::Shutdown,
-                    max_prefix_warning_percent: None,
                     max_prefix_restart_seconds: None,
-                    md5_password: None,
-                    tcp_ao: None,
-                    tcp_mss: None,
-                    ttl_security_hops: None,
-                    families: vec![(Afi::Ipv4, Safi::Unicast)],
-                    required_families: Vec::new(),
-                    graceful_restart: true,
-                    gr_restart_time: 120,
-                    gr_peer_restart_time_max: 4095,
-                    gr_stale_routes_time: 360,
-                    llgr_stale_time: 0,
-                    gr_restart_eligible: false,
-                    local_ipv6_nexthop: None,
-                    route_reflector_client: false,
-                    orr_vantage: None,
-                    route_server_client: false,
-                    send_non_transitive_extended_communities: false,
-                    per_client_best: false,
-                    next_hop_ownership_strict_peer: false,
-                    slow_peer_threshold_pct: rustbgpd_transport::DEFAULT_SLOW_PEER_THRESHOLD_PCT,
-                    slow_peer_duration: rustbgpd_transport::DEFAULT_SLOW_PEER_DURATION_SECS,
-                    slow_peer_isolation: false,
-                    fast_external_failover: true,
-                    interpret_rfc1997: true,
-                    accept_origin_validation_state: false,
-                    retain_pre_policy: false,
-                    rs_control_communities: false,
-                    remove_private_as: RemovePrivateAs::Disabled,
-                    discard_path_attributes: std::sync::Arc::from([]),
-                    add_path_receive: false,
-                    add_path_send: false,
-                    add_path_send_max: 0,
-                    paths_limit_receive_max: 0,
+                    remove_private_as: None,
+                    discard_path_attributes: None,
                     local_role: None,
-                    strict_role: false,
-                    prefix_orf_receive: false,
-                    disable_ipv4_unicast: false,
-                    link_local_next_hop: false,
-                    import_policy: None,
-                    export_policy: None,
-                },
+                    families: Some(vec![(Afi::Ipv4, Safi::Unicast)]),
+                    required_families: None,
+                    route_server_client: None,
+                    per_client_best: None,
+                    strict_role: None,
+                    add_path: None,
+                }),
                 ack: Some(ConfigPersistAck::immediate(ack_tx)),
             })
             .await
@@ -19372,13 +19322,8 @@ remote_asn = 65002
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the regression keeps persistence failure and snapshot-fence assertions together"
-    )]
     async fn config_bridge_does_not_advance_snapshot_on_acked_static_neighbor_persist_failure() {
-        use rustbgpd_api::peer_types::{ConfigEvent, PeerManagerNeighborConfig};
-        use rustbgpd_transport::RemovePrivateAs;
+        use rustbgpd_api::peer_types::{ConfigEvent, PresenceAwareNeighborCreate, RemoteAsnMode};
         use rustbgpd_wire::{Afi, Safi};
         use tokio::time::{Duration, timeout};
 
@@ -19394,73 +19339,29 @@ remote_asn = 65002
 
         let (ack_tx, ack_rx) = oneshot::channel();
         event_tx
-            .send(ConfigEvent::NeighborAdded {
-                config: PeerManagerNeighborConfig {
-                    admin_down: None,
-                    restore_admin_enabled: None,
-                    restore_graceful_shutdown: false,
-                    restore_max_prefix_countdown: None,
-                    restore_deleted_incidents: None,
-                    min_hold_time: None,
-                    address: "10.0.0.9".parse().unwrap(),
+            .send(ConfigEvent::PresenceAwareNeighborAdded {
+                spec: Box::new(PresenceAwareNeighborCreate {
+                    address: Some("10.0.0.9".parse().unwrap()),
                     interface: None,
-                    scope_id: None,
                     remote_asn: 65009,
-                    remote_asn_external: false,
-                    description: "runtime peer".to_string(),
+                    remote_asn_mode: RemoteAsnMode::Numeric,
+                    description: Some("runtime peer".to_string()),
                     peer_group: None,
                     hold_time: Some(90),
+                    min_hold_time: None,
                     send_hold_time: None,
                     max_prefixes: None,
-                    max_prefixes_ipv4: None,
-                    max_prefixes_ipv6: None,
-                    max_prefixes_received_ipv4: None,
-                    max_prefixes_received_ipv6: None,
-                    max_prefixes_family: rustbgpd_transport::FamilyPrefixLimits::default(),
-                    max_prefix_action: rustbgpd_transport::MaxPrefixAction::Shutdown,
-                    max_prefix_warning_percent: None,
                     max_prefix_restart_seconds: None,
-                    md5_password: None,
-                    tcp_ao: None,
-                    tcp_mss: None,
-                    ttl_security_hops: None,
-                    families: vec![(Afi::Ipv4, Safi::Unicast)],
-                    required_families: Vec::new(),
-                    graceful_restart: true,
-                    gr_restart_time: 120,
-                    gr_peer_restart_time_max: 4095,
-                    gr_stale_routes_time: 360,
-                    llgr_stale_time: 0,
-                    gr_restart_eligible: false,
-                    local_ipv6_nexthop: None,
-                    route_reflector_client: false,
-                    orr_vantage: None,
-                    route_server_client: false,
-                    send_non_transitive_extended_communities: false,
-                    per_client_best: false,
-                    next_hop_ownership_strict_peer: false,
-                    slow_peer_threshold_pct: rustbgpd_transport::DEFAULT_SLOW_PEER_THRESHOLD_PCT,
-                    slow_peer_duration: rustbgpd_transport::DEFAULT_SLOW_PEER_DURATION_SECS,
-                    slow_peer_isolation: false,
-                    fast_external_failover: true,
-                    interpret_rfc1997: true,
-                    accept_origin_validation_state: false,
-                    retain_pre_policy: false,
-                    rs_control_communities: false,
-                    remove_private_as: RemovePrivateAs::Disabled,
-                    discard_path_attributes: std::sync::Arc::from([]),
-                    add_path_receive: false,
-                    add_path_send: false,
-                    add_path_send_max: 0,
-                    paths_limit_receive_max: 0,
+                    remove_private_as: None,
+                    discard_path_attributes: None,
                     local_role: None,
-                    strict_role: false,
-                    prefix_orf_receive: false,
-                    disable_ipv4_unicast: false,
-                    link_local_next_hop: false,
-                    import_policy: None,
-                    export_policy: None,
-                },
+                    families: Some(vec![(Afi::Ipv4, Safi::Unicast)]),
+                    required_families: None,
+                    route_server_client: None,
+                    per_client_best: None,
+                    strict_role: None,
+                    add_path: None,
+                }),
                 ack: Some(ConfigPersistAck::immediate(ack_tx)),
             })
             .await

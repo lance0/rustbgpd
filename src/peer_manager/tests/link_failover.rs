@@ -727,26 +727,49 @@ async fn add_peer_and_reload_still_refuse_missing_link_local_interface() {
     cfg.interface = Some(MISSING.to_string());
     cfg.scope_id = None;
     let err = mgr
-        .add_peer(cfg.clone(), false)
+        .add_peer(cfg)
         .await
         .expect_err("non-startup add_peer must still reject a missing interface");
     assert!(
         matches!(
-            err,
-            rustbgpd_api::peer_types::PeerLifecycleError::Invalid(ref msg)
+            &err,
+            rustbgpd_api::peer_types::PeerLifecycleError::Invalid(msg)
                 if msg.contains("cannot be resolved")
         ),
         "{err:?}"
     );
     let err = mgr
-        .add_peer(cfg, true)
+        .runtime_create_peer(Box::new(
+            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                address: Some("fe80::1".parse().unwrap()),
+                interface: Some(MISSING.to_string()),
+                remote_asn: 65003,
+                remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                description: Some("test-peer".to_string()),
+                peer_group: None,
+                hold_time: None,
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                remove_private_as: None,
+                discard_path_attributes: None,
+                local_role: None,
+                families: None,
+                required_families: None,
+                route_server_client: None,
+                per_client_best: None,
+                strict_role: None,
+                add_path: None,
+            },
+        ))
         .await
-        .expect_err("AddNeighbor snapshot-sync add must still reject a missing interface");
+        .expect_err("runtime AddNeighbor must still reject a missing interface");
     assert!(
         matches!(
-            err,
-            rustbgpd_api::peer_types::PeerLifecycleError::Invalid(ref msg)
-                if msg.contains("cannot be resolved")
+            &err,
+            rustbgpd_api::peer_types::PeerLifecycleError::Invalid(msg)
+                if msg.contains(MISSING) && msg.contains("does not exist")
         ),
         "{err:?}"
     );

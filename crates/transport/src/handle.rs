@@ -1702,8 +1702,6 @@ pub struct PeerSessionState {
     pub pre_policy_route_counts: Option<PrePolicyRouteCounts>,
     /// Family-local counts, effective finite limits, and remaining capacity.
     pub max_prefix: MaxPrefixState,
-    /// Negotiated hold time (seconds), if session reached `OpenConfirm`.
-    pub negotiated_hold_time: Option<u16>,
     /// Whether 4-octet AS was negotiated, if session reached `OpenConfirm`.
     pub four_octet_as: Option<bool>,
     /// Remote BGP router ID, if session reached `OpenConfirm`.

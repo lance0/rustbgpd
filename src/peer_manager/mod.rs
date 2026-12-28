@@ -2962,16 +2962,12 @@ impl PeerManager {
             PeerManagerCommand::ActivePeers { reply } => {
                 let _ = reply.send(self.active_peer_count());
             }
-            PeerManagerCommand::AddPeer {
-                config,
-                sync_config_snapshot,
-                reply,
-            } => {
+            PeerManagerCommand::AddPeer { config, reply } => {
                 let peer = PeerKey::new(config.address, config.interface.clone());
                 let over_member = self.peers.get(&peer).is_some_and(|peer| peer.is_dynamic);
                 let result = boxed(|| {
                     let config = self.with_trial_deletion(config);
-                    self.add_peer(config, sync_config_snapshot)
+                    self.add_peer(config)
                 })
                 .await
                 .map_err(|error| {
@@ -2987,12 +2983,8 @@ impl PeerManager {
                 let result = boxed(|| self.add_configured_peers(configs)).await;
                 let _ = reply.send(result);
             }
-            PeerManagerCommand::DeletePeer {
-                peer,
-                sync_config_snapshot,
-                reply,
-            } => {
-                let result = boxed(|| self.delete_peer_runtime(peer, sync_config_snapshot)).await;
+            PeerManagerCommand::DeletePeer { peer, reply } => {
+                let result = boxed(|| self.delete_peer_runtime(peer, false)).await;
                 if let Ok(prior) = &result {
                     self.note_trial_deletion(prior);
                 }
@@ -3793,17 +3785,6 @@ impl PeerManager {
                     })
                     .collect();
                 let _ = reply.send(ranges);
-            }
-            PeerManagerCommand::DeleteDynamicRange { prefix, reply } => {
-                let result = self.delete_dynamic_range(&prefix).map(|cfg| {
-                    rustbgpd_api::peer_types::RemovedDynamicRange {
-                        prefix: cfg.prefix,
-                        peer_group: cfg.peer_group,
-                        remote_asn: cfg.remote_asn,
-                        description: cfg.description,
-                    }
-                });
-                let _ = reply.send(result);
             }
             stop @ (PeerManagerCommand::Shutdown | PeerManagerCommand::ShutdownForRestart) => {
                 let for_restart = matches!(stop, PeerManagerCommand::ShutdownForRestart);
