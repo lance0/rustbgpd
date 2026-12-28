@@ -4620,6 +4620,9 @@ booted config are withdrawn by the first reconcile.
 
 ### Route-safety alerts
 
+For a missing announcement or an alert without a clear cause, start with
+[doctor and the checks outside the daemon](#what-doctor-can-and-cannot-see).
+
 The shipped Prometheus rule pack alerts only on actionable route-safety event
 counters, using a 15-minute increase window:
 
@@ -5257,8 +5260,9 @@ Doctor treats a present max-prefix restart countdown, including `0ms`, as an
 intentional yellow hold-down rather than a stuck-session failure; stale
 session evidence still takes precedence. An active outbound prefix-limit
 blocking episode is red as
-`peer.<scoped-address>.outbound_prefix_limit.<family>` because that peer is
-intentionally withholding routes until capacity recovers. Merely configured,
+`peer.<scoped-address>.outbound_prefix_limit.<family>`. The episode can
+remain open briefly after withdrawals restore headroom. Check `rbgp neighbor
+ADDRESS` again before changing the limit. Merely configured,
 unlimited, and nonblocking family rows do not add checks. An open inbound
 `max_prefix_action = "block"` episode is yellow as
 `peer.<scoped-address>.inbound_prefix_limit.<family>.<stage>`: the session
@@ -5418,6 +5422,57 @@ it is down, from the local config file (the path a local daemon process
 was started with, else `/etc/rustbgpd/config.toml`) — parsed for
 addresses only, never copied into the bundle.
 
+### What doctor can and cannot see
+
+Read `checks[]` in `rbgp -j doctor` or the format 2 bundle manifest.
+Look up checks by `name`, not position. An `ok` line marked `history:`
+reports an event, not a current outage. Compare successive readings or
+the increase over the incident window. A restart can clear counters.
+A yellow check does not make doctor exit 2.
+
+| Check | Evidence and next step |
+|---|---|
+| `config.transaction` | Plain doctor warns while a change applies or awaits confirmation, on a failed rollback or ambiguous outcome, and when the last automatic rollback's deadline was within the last hour by the CLI clock. Run `rbgp config status`. A deadline is not proof of rollback. Verify the change before confirming it. `--pre-upgrade` uses the stricter `upgrade.transaction` check instead. |
+| `config_history.writable`, `config_history.disk` | Over a verified local socket, check the existing `config-history` directory. Wrong owner, a non-directory, a read-only mount or exhausted space or inodes are red. A mode other than `0700` is yellow: the next write can correct it. `state_dir.disk` covers shared disk space. Inspect both mounts, including `df -i`. An apply can succeed even if history recording fails. |
+| `config_history.current` | Compare `rbgp config history` with the accepted file's mtime from the local last-persist marker. An empty history or unreadable newest row is yellow. An older row alone is informational: identical loads can reuse a row. Check the daemon log for `failed to record applied config in the config history` before relying on rollback. |
+| `policy.rpol_files[i]`, `policy.datasets.<name>` | On the daemon host, a missing or nonregular input is yellow. A file mtime more than a day either side of the full policy load or that dataset's last swap is informational. Only top-level files in the effective config with load timestamps are checked. |
+| `daemon.clock` | A policy load timestamp more than five minutes ahead of the CLI clock is yellow. Compare `date -u` and the time service's offset on both machines. This cannot detect two clocks that agree but are wrong. |
+| `rpki.cache.<addr>.near_expiry` | Yellow above 75% of the reported expire interval, even if TCP stays up. Check `rbgp rpki caches` and the validator's refresh logs. The interval can be from a newer transaction during resync. |
+| `dynamic_neighbors.limit` | No slots free and at least one refusal since startup, without a retained idle neighbor. Check `rbgp dynamic-neighbor list` and look for the rejected address in the daemon log. With retained neighbors see `dynamic_neighbors.retained`. |
+| `peer.<addr>.malformed.<disposition>` | Historical malformed UPDATEs. Check `bgp_update_malformed_causes_total` for the attribute and reason. Removing a peer can remove its counters. |
+| `daemon.log_loss` | Lines lost since startup. Check free space at the destination and verify the reader drains output. Reconcile a known record at the remote sink: the count does not identify lost audit events or verify delivery. |
+| `daemon.grpc.rpc.<result>`, `daemon.grpc.tls.<reason>` | Historical authentication and authorization refusals, selected write failures and failed TLS handshakes by reason. Compare caller errors and `grpc_authz` logs. A failed handshake precedes the RPC audit. |
+| `injection.lease_expired.<owner>` | Expiries without a listed live replacement. A failed lease listing leaves the replacement unknown. `_other` combines owners. An expired lease can be empty. Compare the controller's intended keys with `ListInjectionLeases` and `ListLeasedKeys` for the current generation. |
+| `peer.<addr>.flowspec_not_negotiated.<family>` | Yellow when an Established session did not negotiate a configured global FlowSpec family. Compare `rbgp neighbor ADDRESS` with the remote configuration. |
+| `peer.<addr>.flowspec_export_policy.<family>` | Informational: export policy withheld sampled local rules. Selective export can be intentional. A lower advertised count triggers a sample of up to 100 selected global rules and one batch page of up to 1,000 dispositions for local keys. Only `withheld` with `export_policy` counts. No rule contents go in the report. |
+| `reflection.non_clients` | With an explicit cluster ID and iBGP neighbors but no clients, check the yellow advisory against your inventory. With clients, two or more non-clients get an informational line listing up to ten. Check the role at both ends of an expected reflection path. |
+
+If a route or service still looks wrong, check it from the affected system:
+
+- **Scrape failed:** run `rbgp health` on the daemon host. From the scraper,
+  run `curl -fsS --max-time 5 http://192.0.2.1:9179/metrics` with the actual
+  target. A successful metrics RPC does not test the scrape path.
+- **Policy did not change:** check the timer, the last job exit status and
+  [render and activation receipts](../cookbook/ixp-manager-route-server.md#watch),
+  including no-op activations. A stopped job and a refused render can leave
+  the same files in place. For a rejected reload, use `rbgp config last-reload`
+  and the daemon log for the file and line.
+- **Renewal failed:** run `rbgp health` from the affected client with its
+  usual HTTPS address, `--tls-ca`, `--tls-cert`, `--tls-key` and server name.
+  Check the client's leaf dates with `openssl x509 -in client.pem -noout -dates`.
+  The server's `tls_client_ca_file` authenticates clients. It need not sign
+  the server certificate. Verify the server chain against the client's intended
+  CA, not a replacement bundle supplied by an unverified server.
+- **Mitigation missing:** compare the intended keys and actions with
+  `rbgp flowspec advertised 192.0.2.11` and the router itself. For a complete
+  check, page through the export dispositions for all intended keys. Equal
+  counts, an empty sample and local commit do not prove installation.
+- **Reflection or forwarding failed:** run
+  `rbgp rib --prefix 203.0.113.0/24 advertised 10.0.0.12 --explain` on
+  each reflector. `rr_non_client_to_non_client` identifies the role gate.
+  Check next-hop resolution in the client's routing table and send a
+  [traffic probe from that client](../cookbook/route-reflector.md#prepare-for-the-failure-of-an-exit).
+
 <a id="pre-upgrade-checks"></a>
 ### Pre-upgrade checks (`--pre-upgrade CONFIG`)
 
@@ -5489,7 +5544,8 @@ the evidence the report lacks. `collect.global` (`GetGlobal`) and
 `collect.neighbors` (`ListNeighbors`) are red: without them doctor cannot judge
 the daemon's global state or its peers. `collect.metrics`,
 `collect.effective_config`, `collect.bfd`, `collect.dynamic_neighbors`,
-`collect.session_events` and `collect.policy_events` are yellow. The successful
+`collect.session_events`, `collect.policy_events`, `collect.transaction`,
+`collect.config_history` and `collect.flowspec_export` are yellow. The successful
 checks and the bundle are kept either way, and the JSON `ok` field agrees with
 the exit code.
 

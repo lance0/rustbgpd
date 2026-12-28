@@ -111,7 +111,19 @@ pub(crate) fn rpki_cache_flags(
     prometheus_text: &str,
     name: &str,
 ) -> Option<BTreeMap<SocketAddr, bool>> {
-    let mut flags = BTreeMap::new();
+    rpki_cache_samples(prometheus_text, name, |value| match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    })
+}
+
+pub(crate) fn rpki_cache_samples<T>(
+    prometheus_text: &str,
+    name: &str,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<BTreeMap<SocketAddr, T>> {
+    let mut samples = BTreeMap::new();
 
     for line in prometheus_text.lines().map(str::trim) {
         let Some(rest) = line.strip_prefix(name) else {
@@ -135,16 +147,12 @@ pub(crate) fn rpki_cache_flags(
         }
         let cache = cache.parse::<SocketAddr>().ok()?;
         let mut fields = value_text.split_ascii_whitespace();
-        let value = match fields.next()? {
-            "0" => false,
-            "1" => true,
-            _ => return None,
-        };
-        if fields.next().is_some() || flags.insert(cache, value).is_some() {
+        let value = parse(fields.next()?)?;
+        if fields.next().is_some() || samples.insert(cache, value).is_some() {
             return None;
         }
     }
-    Some(flags)
+    Some(samples)
 }
 
 /// Parse the exact per-cache routed RPKI record-limit refusal counter family.
