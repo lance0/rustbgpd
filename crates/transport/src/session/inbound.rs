@@ -6104,9 +6104,31 @@ mod inbound_row_tests {
             permit,
             routes: Box::new(routes_received(&session, 0)),
         };
-        session.fleet_acquire = Some(fleet.acquire(16));
         assert!(!session.take_fleet_rows(&mut update));
-        assert!(session.fleet_acquire.is_some());
+        let other_permit = session
+            .ingest_budget
+            .as_ref()
+            .unwrap()
+            .charge(FLEET_BYPASS_ROWS + 1);
+        let mut other_update = RibUpdate::SessionRoutes {
+            permit: other_permit,
+            routes: Box::new(routes_received(&session, 0)),
+        };
+        let rows = fleet.rows_needed(&other_update);
+        assert_eq!(rows, 16);
+        let _competitor = fleet
+            .admit_or_queue(&mut other_update, rows)
+            .expect("queued behind the armed head");
+        drop(_held);
+        assert!(!session.take_fleet_rows(&mut update));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(
+                Future::poll(session.fleet_acquire.as_mut().unwrap().as_mut(), &mut cx),
+                std::task::Poll::Ready(Ok(_))
+            ),
+            "the armed acquisition must keep its place ahead of the competitor"
+        );
     }
 
     #[tokio::test]
