@@ -5670,7 +5670,8 @@ Check the peer's effective settings, including those inherited from its
 group. `rbgp neighbor … delete` cannot update the BGP listener. If the
 peer uses `md5_password` or `ttl_security`, remove its entry from the
 config file and [reload](reload-matrix.md#sighup-reload-routes). If it
-uses `tcp_mss`, remove the entry and restart the daemon instead.
+uses `tcp_ao` or `tcp_mss`, with or without the others, remove the entry and
+restart the daemon instead.
 
 For a static peer without those settings:
 

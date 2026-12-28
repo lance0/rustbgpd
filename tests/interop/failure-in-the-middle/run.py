@@ -59,7 +59,8 @@ def inject(x, event):
     elif event in ('slow', 'refresh'):
         sink = x.peers[12]
         sink.paused = event == 'slow'
-        sink.refresh_pending = True
+        # Requests that overlap may share one answer, so only one more is due.
+        sink.refreshes_due = sink.refreshes + 1
         sink.send(wire.refresh('v4'))
     elif event in AUX:
         x.services.begin(event)
@@ -174,6 +175,8 @@ def main():
     parser.add_argument('--seed', type=int, default=14201)
     parser.add_argument('--triples', type=int, metavar='SECONDS')
     args = parser.parse_args()
+    if args.triples and len(set(args.phases)) < 2:
+        parser.error('--triples needs at least two --phases')
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(args.jobs) as pool:
         library = Path(tmp) / 'fault.so'
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared', HERE / 'fault.c', '-o', library], check=True)

@@ -7,7 +7,7 @@ Find the procedure for an exchange member, a route reflector client, or a FlowSp
 ## Exchange members
 
 - [Stage a disabled session or activate it](../reference/configuration.md#administrative-down-admin_down), [add a member](../cookbook/route-server.md#verify), or [remove a session](../reference/operations.md#remove-a-peer).
-- [Change a description or prefix limit without a reset](../reference/reload-matrix.md#neighbors), [add IPv6](../reference/configuration.md#ipv6-only-peering-disable_ipv4_unicast), and [check negotiated families](../reference/operations.md#check-session-status).
+- [Change a description or prefix limit without a reset](../reference/reload-matrix.md#neighbors), [add IPv6](../reference/configuration.md#address-families), and [check negotiated families](../reference/operations.md#check-session-status).
 - [Diagnose an ASN, password, or timer mismatch](../reference/operations.md#debugging-a-session-that-wont-establish), [recover from a low prefix limit](../cookbook/peer-flap-triage.md#3-match-the-teardown-reason), or [trace a flap or cutover](../cookbook/peer-flap-triage.md#2-read-the-session-event-history).
 - [Start, check, or undo a drain](../reference/operations.md#rfc-8326-graceful-shutdown-community-planned-maintenance), [suspend or resume a session](../reference/operations.md#enable--disable-a-peer), or [move or renumber a member](../cookbook/route-server.md#move-or-renumber-a-member).
 - [Verify path and next-hop transparency](../cookbook/route-server.md#verify), [check received routes and page through results](../reference/operations.md#view-received-routes-from-a-peer), or [resend exports](../reference/operations.md#refresh-outbound-re-send-a-peers-adj-rib-out).

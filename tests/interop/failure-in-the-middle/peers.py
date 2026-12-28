@@ -34,8 +34,8 @@ class Peer:
     def __init__(self, n, port):
         self.n = n
         self.table = {}
-        self.refreshes = self.requests = self.announced = 0
-        self.eor = self.refresh_pending = False
+        self.refreshes = self.refreshes_due = self.requests = self.announced = 0
+        self.eor = False
         self.paused = False
         self.sock = socket.create_connection(('127.0.0.1', port), 5, (addr(n), 0))
         self.next_hop = self.sock.getpeername()[0]

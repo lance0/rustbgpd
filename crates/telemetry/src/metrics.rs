@@ -2536,8 +2536,8 @@ impl BgpMetrics {
             "bgp_rib_outbound_dirty_oldest_seconds",
             "Age in whole seconds of the oldest wait counted in \
              bgp_rib_outbound_dirty_peers (0 when no peer waits), sampled once per RIB \
-             manager loop iteration. It ends when the resync or its pages complete, or \
-             the restart hold ends.",
+             manager loop iteration. It ends when the resync or its pages complete, \
+             including the pages that follow a restart hold.",
         )
         .expect("valid metric definition");
         let rib_outbound_credit_rows = IntGauge::new(
