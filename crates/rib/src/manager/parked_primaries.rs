@@ -812,6 +812,7 @@ impl ParkedPrimaries {
     /// is not worth passing: it costs what the candidate costs. One that must
     /// wait for the departure, or that is parked behind the head, is passed
     /// like any other route message, when its session and prefixes differ.
+    /// Rows of every family count: a full VPN message is not small.
     fn small_head(
         &self,
         ribs: &HashMap<PeerId, AdjRibIn>,
@@ -819,6 +820,7 @@ impl ParkedPrimaries {
     ) -> bool {
         self.entries.front().is_some_and(|head| {
             small_routes(&head.update, head.shape)
+                && (head.update.unmetered().route_rows()).is_some_and(|rows| rows <= OVERTAKE_ROWS)
                 && departure.is_none_or(|work| work.independent(ribs, &head.update, head.shape))
         })
     }
