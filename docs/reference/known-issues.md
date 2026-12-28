@@ -258,10 +258,10 @@ resolved.
   path from each of 500 prefixes with 1,000 paths took about 150 ms (one
   4,096-byte UPDATE). An Extended Message that withdrew paths of 8,000
   prefixes with 100 paths each took about 250 ms, and with 10 paths each
-  about 40 ms. The host was busy, so read these
-  figures as orders of magnitude. A client without Add-Path send does not cause this
-  wait. To shorten it, set `add_path.receive_max` on the neighbors that send
-  many paths.
+  about 40 ms. The host was busy, so read these figures as orders of
+  magnitude. A client without Add-Path send does not cause this wait. To
+  shorten it, set `add_path.receive_max` on the neighbors that send many
+  paths.
 
 - **Bulk unicast input delays an unrelated UPDATE past the 50 ms target at
   one measured route-server shape.** On v0.86.0 the longest wait in the

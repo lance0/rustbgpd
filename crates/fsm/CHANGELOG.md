@@ -7,8 +7,11 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 - **Breaking:** `Event` and `Action` now carry wire 0.31 messages. Upgrade
   direct `rustbgpd-wire` dependencies to 0.31, and `rustbgpd-rpki` to 0.13
-  if you share wire types with it. The FSM's own API and behavior are
-  unchanged. See the wire changelog for the decode and encode changes.
+  if you share wire types with it. The FSM's own API is unchanged. See the
+  wire changelog for the decode and encode changes.
+- If an OPEN repeats the Long-Lived Graceful Restart capability,
+  `validate_open` uses the last instance, as it does for Graceful Restart.
+  Before, it used the first one.
 
 ## 0.17.0 - 2026-12-20
 

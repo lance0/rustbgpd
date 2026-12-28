@@ -2286,14 +2286,16 @@ Roles:
 | Add-Path | All of them; the first tuple of a family counts |
 | Paths-Limit | All of them; the first nonzero limit of a family counts |
 | Graceful Restart | The last one (RFC 4724 §3) |
-| Long-Lived Graceful Restart | The first one |
+| Long-Lived Graceful Restart | The last one |
 | Four-Octet AS | The first one |
 | BGP Role | All must be equal, otherwise Role Mismatch (RFC 9234 §4.2) |
 | Route Refresh, Enhanced Route Refresh, Extended Message | Present once is enough |
 
-RFC 9494 does not say which Long-Lived Graceful Restart instance counts. BIRD
-2.19.3 uses the last one, and in FRR 10.7.1 a later instance replaces an
-earlier one per family.
+RFC 9494 does not say which Long-Lived Graceful Restart instance counts.
+rustbgpd takes the last one whole, by the rule of the Graceful Restart
+capability that it extends. BIRD 2.19.3 does the same. In FRR 10.7.1 a later
+instance replaces an earlier one per family, so a family that only an earlier
+instance lists counts there and not in rustbgpd.
 
 ### Experimental Paths-Limit
 
