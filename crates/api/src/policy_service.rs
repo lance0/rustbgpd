@@ -7008,6 +7008,26 @@ policy client-x {
             .collect()
     }
 
+    #[tokio::test]
+    async fn compare_policy_invalid_candidate_source_is_a_diagnostic_response() {
+        let mut request = compare_request("policy p { term t { accept", &["p"], "");
+        request.direction = "import".to_string();
+        let response = run_compare(Vec::new(), None, request)
+            .await
+            .expect("invalid candidate source is a successful RPC");
+        assert!(!response.compiled);
+        assert_eq!(response.direction, "import");
+        assert_eq!(response.routes_evaluated, 0);
+        assert_eq!(response.newly_rejected_routes, Vec::new());
+        assert_eq!(response.newly_accepted_routes, Vec::new());
+        assert_eq!(response.attributes_changed_routes, Vec::new());
+        assert!(
+            response.diagnostics.contains("candidate.rpol"),
+            "{}",
+            response.diagnostics
+        );
+    }
+
     /// `(routes, newly rejected, newly accepted, attributes changed)`.
     fn compare_counts(response: &proto::ComparePolicyResponse) -> (u64, u64, u64, u64) {
         (

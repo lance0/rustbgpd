@@ -34,9 +34,12 @@ OSPF hello and dead intervals are 1 and 4 seconds.
 `report.json` records the time without delivery, not the time without a
 local route. The client sends a timestamp every 10 ms. A missing packet
 counts from its send time to the next send or the end of the window.
+A packet that arrives after the window is missing. Sends in the last 10 ms
+are not scored, so every scored packet has time to arrive.
 `censored` means the last probe was still missing. Inspect `off/` and `on/`
 for configs, reflector logs, client RIBs and binary probe timestamps
-(big-endian 64-bit nanoseconds; 13 sends, 11 and 12 receive).
+(big-endian 64-bit nanoseconds; 13 logs each send time, 11 and 12 log the
+send time and the receipt time of each packet).
 
 To evaluate a next-hop check, look at the single-path loopback trial first.
 Without that check the reflectors can hide B for the whole withdrawal.

@@ -326,8 +326,9 @@ The retention rule, evaluated under the activation state lock:
 the host lock every fence write happens under, and the lock is held until the
 last removal, so no fence can appear mid-prune; a held lock refuses as busy), and
 while the activation receipt or lifecycle journal exists but cannot be parsed; resolve
-the fence with the [manual-recovery
-runbook](../../docs/cookbook/activation-manual-recovery.md) first. Output is
+damaged fences, receipts, and journals with the [manual-recovery
+runbook](../../docs/cookbook/activation-manual-recovery.md#damaged-state-files)
+first. Output is
 exact and stable: one `keep <digest> <reasons>` line per retained generation,
 newest first, one `remove <digest>` line per removal, then a summary. Without
 `--apply` nothing is removed and the `remove` lines are exactly what `--apply`

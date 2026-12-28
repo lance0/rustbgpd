@@ -559,10 +559,10 @@ fn started_activation_uncertainty_retains_remote_lock_for_manual_recovery() {
     fs::remove_file(&path).unwrap();
     let missing = rig.state.join("missing-journal-target");
     std::os::unix::fs::symlink(&missing, &path).unwrap();
-    assert_eq!(
+    assert!(matches!(
         lifecycle::resume(&rig.resume_options(&origin)),
-        Err(Error::ManualRecovery)
-    );
+        Err(Error::ManualRecoveryState(_))
+    ));
     assert_eq!(
         lifecycle::run(&rig.options(&origin)),
         Err(Error::ManualRecovery)
@@ -788,7 +788,7 @@ fn host_lock_is_exclusive_before_any_network_request() {
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("another host command is active")
+            .contains("another host command holds ixp-manager-host.lock; wait for it to finish")
     );
 }
 
@@ -816,7 +816,9 @@ fn per_handle_state_lock_refuses_before_publishing_host_fence() {
     held.try_lock().unwrap();
     assert_eq!(
         lifecycle::run(&rig.options("http://127.0.0.1:9")),
-        Err(Error::Refused("another lifecycle command is active"))
+        Err(Error::Refused(
+            "another lifecycle command holds ixp-manager-lifecycle.lock; wait for it to finish"
+        ))
     );
     assert!(!rig.host.join("ixp-manager-host-fence.json").exists());
 }
@@ -926,7 +928,9 @@ fn killed_run_retains_owner_fence_and_foreign_resume_cannot_bypass_it() {
     };
     assert_eq!(
         lifecycle::resume(&foreign_resume),
-        Err(Error::Refused("foreign host fence"))
+        Err(Error::Refused(
+            "ixp-manager-host-fence.json belongs to another handle or host; resolve it under its own binding"
+        ))
     );
     assert_eq!(
         lifecycle::run(&rig.options(&server.origin)),
@@ -1189,10 +1193,10 @@ fn corrupt_or_contradictory_durable_state_never_sends_a_callback() {
         Err(Error::ManualRecovery)
     );
     fs::write(&journal_path, b"{}\n").unwrap();
-    assert_eq!(
+    assert!(matches!(
         lifecycle::resume(&rig.resume_options(&origin)),
-        Err(Error::ManualRecovery)
-    );
+        Err(Error::ManualRecoveryState(_))
+    ));
 }
 
 #[test]

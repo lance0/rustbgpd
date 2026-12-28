@@ -25,6 +25,9 @@ use crate::ixp_manager_lifecycle::{self as lifecycle, Callback, Journal, Phase};
 use crate::{activation, activation::Health, activation::Republished, activation::RuntimeDiff};
 
 const ACTIVATION_RECEIPT: &str = "activation-receipt.json";
+const LOCK_RELEASED: &str = "upstream lock already released; run recover clear";
+const JOURNAL_IDENTITY: &str = "ixp-manager-lifecycle.json identity does not match this handle; resolve it under its own binding";
+const JOURNAL_WRITE_FAILED: &str = "ixp-manager-lifecycle.json could not be written; fix state directory permissions and free space, then retry";
 /// rbgp gets this long per probe before `status` reports it as invalid.
 const PROBE: Duration = Duration::from_secs(10);
 
@@ -43,6 +46,9 @@ pub enum Error {
     /// The options do not describe one handle's state, or the state is not
     /// one this verb may act on; nothing was changed.
     Refused(&'static str),
+    /// The published `current` generation fails verification; carries the
+    /// underlying reason.
+    RefusedCurrent(&'static str),
     /// A `recover --apply` step did not complete: the state is still manual
     /// recovery (fence and journal retained) and the message names the retry.
     ManualRecovery(&'static str),
@@ -52,7 +58,7 @@ impl Error {
     pub const fn exit_code(&self) -> Exit {
         match self {
             Self::Unreadable(_) => Exit::InvalidInput,
-            Self::Refused(_) => Exit::Refused,
+            Self::Refused(_) | Self::RefusedCurrent(_) => Exit::Refused,
             Self::ManualRecovery(_) => Exit::ManualRecovery,
         }
     }
@@ -63,6 +69,9 @@ impl fmt::Display for Error {
         match self {
             Self::Unreadable(reason) | Self::Refused(reason) | Self::ManualRecovery(reason) => {
                 formatter.write_str(reason)
+            }
+            Self::RefusedCurrent(reason) => {
+                write!(formatter, "{}", activation::Error::CurrentInvalid(reason))
             }
         }
     }
@@ -302,6 +311,7 @@ pub fn status(options: &StatusOptions<'_>) -> Result<Report, Error> {
             Ok(None) => "none".to_owned(),
             Ok(Some(target)) => target.clone(),
             Err(activation::Error::Refused(reason)) => format!("invalid ({reason})"),
+            Err(error @ activation::Error::CurrentInvalid(_)) => format!("invalid ({error})"),
             Err(_) => "invalid".to_owned(),
         },
     );
@@ -531,21 +541,22 @@ struct Session<'a> {
 
 fn host_refusal(error: ixp_manager_host::Error) -> Error {
     match error {
-        ixp_manager_host::Error::Refused("no pending host fence exists") => {
-            Error::Refused("no host fence for this binding; nothing to recover")
+        ixp_manager_host::Error::Refused("ixp-manager-host-fence.json is absent") => {
+            Error::Refused("ixp-manager-host-fence.json is absent; nothing to recover")
         }
         ixp_manager_host::Error::Refused(reason) => Error::Refused(reason),
-        ixp_manager_host::Error::RecoveryRequired => {
-            Error::Refused("host fence is unreadable; inspect it before recovering")
-        }
+        ixp_manager_host::Error::RecoveryRequired => Error::Refused(
+            "ixp-manager-host-fence.json is unreadable; inspect it and remove it by hand before recovering",
+        ),
     }
 }
 
 fn activation_refusal(error: activation::Error) -> Error {
     match error {
         activation::Error::Refused(reason) => Error::Refused(reason),
+        activation::Error::CurrentInvalid(reason) => Error::RefusedCurrent(reason),
         activation::Error::RolledBack | activation::Error::RecoveryRequired => {
-            Error::Refused("activation state is unusable")
+            Error::Refused("activation state is unusable; inspect it with status")
         }
     }
 }
@@ -553,7 +564,7 @@ fn activation_refusal(error: activation::Error) -> Error {
 fn lifecycle_refusal(error: lifecycle::Error) -> Error {
     match error {
         lifecycle::Error::Refused(reason) => Error::Refused(reason),
-        _ => Error::Refused("lifecycle state is unusable"),
+        _ => Error::Refused("lifecycle state is unusable; inspect it with status"),
     }
 }
 
@@ -569,16 +580,15 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
     let guard = Guard::claim_existing(binding).map_err(host_refusal)?;
     let _activation_lock = activation::state_lock(state).map_err(activation_refusal)?;
     let _lifecycle_lock = lifecycle::state_lock(state).map_err(lifecycle_refusal)?;
-    let journal = lifecycle::inspect_journal(state).map_err(|()| {
-        Error::Refused("lifecycle journal is unreadable; inspect it before recovering")
-    })?;
+    let journal = lifecycle::inspect_journal(state)
+        .map_err(|()| Error::Refused(lifecycle::JOURNAL_UNREADABLE))?;
     if let Some(journal) = &journal {
         if journal.host != *binding {
-            return Err(Error::Refused("lifecycle journal identity does not match").into());
+            return Err(Error::Refused(JOURNAL_IDENTITY).into());
         }
         if lifecycle::pending(journal).is_some() {
             return Err(Error::Refused(
-                "lifecycle state is resumable, not manual recovery; run ixp-manager-lifecycle resume",
+                "ixp-manager-lifecycle.json is resumable, not manual recovery; run ixp-manager-lifecycle resume",
             )
             .into());
         }
@@ -596,13 +606,13 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
             )
             .map_err(lifecycle_refusal)?;
             if journal.origin != client.origin || journal.router_handle != client.handle {
-                return Err(Error::Refused("lifecycle journal identity does not match").into());
+                return Err(Error::Refused(JOURNAL_IDENTITY).into());
             }
             Some(client)
         }
         (Some(_), None) if !matches!(verb, Verb::Clear) => {
             return Err(Error::Refused(
-                "lifecycle journal owes the upstream lock; pass --ixp-origin and --api-key-file",
+                "ixp-manager-lifecycle.json owes the upstream lock; pass --ixp-origin and --api-key-file",
             )
             .into());
         }
@@ -638,12 +648,13 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
     match verb {
         Verb::KeepCurrent { rbgp, force } => {
             if lock_released {
-                return Err(
-                    Error::Refused("upstream lock already released; run recover clear").into(),
-                );
+                return Err(Error::Refused(LOCK_RELEASED).into());
             }
             let Some(current) = current.as_deref() else {
-                return Err(Error::Refused("no current generation to keep").into());
+                return Err(Error::Refused(
+                    "current generation symlink is absent; nothing to keep",
+                )
+                .into());
             };
             let probe = runtime_probe(rbgp, binding, state, Some(current));
             let equal = probe.comparison == RuntimeDiff::Equal;
@@ -682,9 +693,7 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
         }
         Verb::Rollback { activation, to } => {
             if lock_released {
-                return Err(
-                    Error::Refused("upstream lock already released; run recover clear").into(),
-                );
+                return Err(Error::Refused(LOCK_RELEASED).into());
             }
             if !activated {
                 return Err(Error::Refused(
@@ -693,12 +702,15 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
                 .into());
             }
             let Some(current) = current.as_deref() else {
-                return Err(Error::Refused("no current generation to roll back from").into());
+                return Err(Error::Refused(
+                    "current generation symlink is absent; nothing to roll back from",
+                )
+                .into());
             };
             let target = match to {
                 Some(to) => to.to_string(),
                 None => receipt_previous.ok_or(Error::Refused(
-                    "previous generation unknown (activation receipt absent or stale); pass --to generations/<digest>",
+                    "previous generation unknown (activation-receipt.json absent or stale); pass --to generations/<digest>",
                 ))?,
             };
             if target == current {
@@ -712,7 +724,10 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
                 .is_some_and(activation::valid_digest)
                 || activation::verify_candidate(&state.join(&target), binding).is_err()
             {
-                return Err(Error::Refused("rollback target is not a published generation").into());
+                return Err(Error::Refused(
+                    "rollback target is not a published generation under generations/; pass --to generations/<digest>",
+                )
+                .into());
             }
             session.activation = Some(*activation);
             plan.push(Step::Republish {
@@ -727,9 +742,10 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
         }
         Verb::ReleaseLock(released) => {
             if journal.is_none() {
-                return Err(
-                    Error::Refused("no lifecycle journal; no upstream lock is owed").into(),
-                );
+                return Err(Error::Refused(
+                    "no ixp-manager-lifecycle.json exists; no upstream lock is owed",
+                )
+                .into());
             }
             plan.push(Step::Callback(match released {
                 Released::Kept => Callback::Updated,
@@ -785,7 +801,11 @@ impl Session<'_> {
                 &self.checker_version,
                 binding,
             )
-            .map_err(|_| Error::ManualRecovery("activation receipt could not be written")),
+            .map_err(|_| {
+                Error::ManualRecovery(
+                    "activation-receipt.json could not be written; fix state directory permissions and free space, then retry",
+                )
+            }),
             Step::Republish { from, to } => {
                 let activation = self.activation.expect("rollback carries its activation");
                 let candidate = from
@@ -806,7 +826,10 @@ impl Session<'_> {
                 )
                 .map_err(|error| match error {
                     activation::Error::Refused(reason) => Error::Refused(reason),
-                    _ => Error::ManualRecovery("activation receipt could not be written"),
+                    activation::Error::CurrentInvalid(reason) => Error::RefusedCurrent(reason),
+                    _ => Error::ManualRecovery(
+                        "activation-receipt.json could not be written; inspect it with status",
+                    ),
                 })?;
                 // A target provably not applied leaves every piece of state as
                 // it was, so it is a refusal (exit 2), not a success (the lock
@@ -834,13 +857,12 @@ impl Session<'_> {
                 journal.callback = Some(*callback);
                 journal.callback_attempts = journal.callback_attempts.saturating_add(1);
                 lifecycle::write_journal(state, journal)
-                    .map_err(|_| Error::ManualRecovery("lifecycle journal could not be written"))?;
+                    .map_err(|_| Error::ManualRecovery(JOURNAL_WRITE_FAILED))?;
                 match client.callback(*callback) {
                     Ok(()) => {
                         journal.lock_released = true;
-                        lifecycle::write_journal(state, journal).map_err(|_| {
-                            Error::ManualRecovery("lifecycle journal could not be written")
-                        })
+                        lifecycle::write_journal(state, journal)
+                            .map_err(|_| Error::ManualRecovery(JOURNAL_WRITE_FAILED))
                     }
                     Err(_) => Err(Error::ManualRecovery(match callback {
                         Callback::Updated => {
@@ -855,12 +877,16 @@ impl Session<'_> {
             // Delivery already marked the journal; the step exists so the plan
             // names the durable effect.
             Step::MarkReleased => Ok(()),
-            Step::RemoveJournal => lifecycle::remove_journal(state)
-                .map_err(|_| Error::ManualRecovery("lifecycle journal could not be removed")),
-            Step::ClearFence => self
-                .guard
-                .clear()
-                .map_err(|_| Error::ManualRecovery("host fence could not be removed")),
+            Step::RemoveJournal => lifecycle::remove_journal(state).map_err(|_| {
+                Error::ManualRecovery(
+                    "ixp-manager-lifecycle.json could not be removed; fix state directory permissions and retry",
+                )
+            }),
+            Step::ClearFence => self.guard.clear().map_err(|_| {
+                Error::ManualRecovery(
+                    "ixp-manager-host-fence.json could not be removed; fix host-state directory permissions and retry",
+                )
+            }),
         }
     }
 }

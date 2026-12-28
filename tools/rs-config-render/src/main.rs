@@ -707,16 +707,7 @@ fn main() -> ExitCode {
                 }))
             }
             Err(error) => {
-                let message = match error {
-                    rs_config_render::activation::Error::Refused(reason) => reason,
-                    rs_config_render::activation::Error::RolledBack => {
-                        "candidate not applied; prior generation restored"
-                    }
-                    rs_config_render::activation::Error::RecoveryRequired => {
-                        "recovery required; inspect private activation state"
-                    }
-                };
-                eprintln!("rs-config-render: activation: {message}");
+                eprintln!("rs-config-render: activation: {error}");
                 error.exit_code().into()
             }
         };

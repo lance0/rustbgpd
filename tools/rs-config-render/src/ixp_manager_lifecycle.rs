@@ -50,6 +50,7 @@ pub enum Error {
     Refused(&'static str),
     RolledBack,
     ManualRecovery,
+    ManualRecoveryState(&'static str),
     CallbackPending,
 }
 
@@ -58,7 +59,7 @@ impl Error {
         match self {
             Self::Refused(_) => Exit::Refused,
             Self::RolledBack => Exit::RolledBack,
-            Self::ManualRecovery => Exit::ManualRecovery,
+            Self::ManualRecovery | Self::ManualRecoveryState(_) => Exit::ManualRecovery,
             Self::CallbackPending => Exit::CallbackPending,
         }
     }
@@ -73,6 +74,7 @@ impl std::fmt::Display for Error {
             Self::ManualRecovery => {
                 formatter.write_str("manual recovery required; upstream lock retained")
             }
+            Self::ManualRecoveryState(reason) => formatter.write_str(reason),
             Self::CallbackPending => formatter.write_str("callback pending; run resume"),
         }
     }
@@ -97,7 +99,7 @@ pub fn resume(_: &ResumeOptions<'_>) -> Result<Status, Error> {
 #[cfg(unix)]
 mod unix {
     use super::{Error, Options, ResumeOptions, Status};
-    use crate::ixp_manager_host::{self, Binding, Guard};
+    use crate::ixp_manager_host::{self, Binding, Guard, LockTexts};
     use crate::{activation, ixp_manager};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
@@ -124,6 +126,21 @@ mod unix {
     const MAX_CONFIG: u64 = 4 * 1024 * 1024;
     const MAX_JOURNAL: u64 = 64 * 1024;
     static TEMPORARY_NONCE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) const JOURNAL_UNREADABLE: &str = "ixp-manager-lifecycle.json is unreadable; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
+    const JOURNAL_NOT_PRIVATE: &str = "ixp-manager-lifecycle.json is not a private mode-0600 regular file; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
+    const JOURNAL_EMPTY: &str = "ixp-manager-lifecycle.json is empty or oversized; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
+    const JOURNAL_INVALID: &str = "ixp-manager-lifecycle.json is invalid; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
+    const JOURNAL_BAD_SCHEMA: &str = "ixp-manager-lifecycle.json has an unsupported schema or version; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing it by hand";
+    const JOURNAL_EXISTS: &str = "ixp-manager-lifecycle.json exists; run ixp-manager-lifecycle resume, or check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and host fence by hand";
+    const JOURNAL_FOREIGN: &str = "ixp-manager-lifecycle.json belongs to another handle or host; resolve it under its own binding";
+    const LIFECYCLE_LOCK_PRIVATE: &str = "ixp-manager-lifecycle.lock is not a private mode-0600 regular file; fix its mode or remove it while no lifecycle command runs";
+    const LIFECYCLE_LOCK_TEXTS: LockTexts = LockTexts {
+        create: "cannot create ixp-manager-lifecycle.lock; make the state directory mode 0700 and writable",
+        open: "cannot open ixp-manager-lifecycle.lock; make the state directory mode 0700 and writable",
+        private: LIFECYCLE_LOCK_PRIVATE,
+        busy: "another lifecycle command holds ixp-manager-lifecycle.lock; wait for it to finish",
+        failed: "cannot lock ixp-manager-lifecycle.lock; remove it while no lifecycle command runs",
+    };
 
     type Result<T> = std::result::Result<T, Error>;
 
@@ -288,34 +305,8 @@ mod unix {
                 "state directory must be a pre-created absolute mode-0700 directory",
             ));
         }
-        let path = state.join(LOCK);
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => {
-                file.sync_all().map_err(|_| Error::ManualRecovery)?;
-                sync_dir(state)?;
-                file
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-                    .map_err(|_| Error::Refused("lifecycle lock is unavailable"))?;
-                if !same_private_file(&path, &file, 0o600) {
-                    return Err(Error::Refused("lifecycle lock is not private"));
-                }
-                file
-            }
-            Err(_) => return Err(Error::Refused("lifecycle lock is unavailable")),
-        };
-        file.try_lock()
-            .map_err(|_| Error::Refused("another lifecycle command is active"))?;
+        let file = ixp_manager_host::lock_file(&state.join(LOCK), &LIFECYCLE_LOCK_TEXTS)
+            .map_err(Error::Refused)?;
         Ok(StateLock { _file: file })
     }
 
@@ -600,24 +591,28 @@ mod unix {
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::Refused("no pending lifecycle callback exists"));
+                return Err(Error::Refused(
+                    "no ixp-manager-lifecycle.json exists; nothing to resume",
+                ));
             }
-            Err(_) => return Err(Error::ManualRecovery),
+            Err(_) => return Err(Error::ManualRecoveryState(JOURNAL_UNREADABLE)),
         }
         if !private(&path, false, 0o600) {
-            return Err(Error::ManualRecovery);
+            return Err(Error::ManualRecoveryState(JOURNAL_NOT_PRIVATE));
         }
-        let metadata = fs::metadata(&path).map_err(|_| Error::ManualRecovery)?;
+        let metadata =
+            fs::metadata(&path).map_err(|_| Error::ManualRecoveryState(JOURNAL_UNREADABLE))?;
         if metadata.len() == 0 || metadata.len() > MAX_JOURNAL {
-            return Err(Error::ManualRecovery);
+            return Err(Error::ManualRecoveryState(JOURNAL_EMPTY));
         }
         let mut bytes = Vec::new();
         File::open(path)
             .and_then(|file| file.take(MAX_JOURNAL + 1).read_to_end(&mut bytes))
-            .map_err(|_| Error::ManualRecovery)?;
-        let journal: Journal = serde_json::from_slice(&bytes).map_err(|_| Error::ManualRecovery)?;
+            .map_err(|_| Error::ManualRecoveryState(JOURNAL_UNREADABLE))?;
+        let journal: Journal = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::ManualRecoveryState(JOURNAL_INVALID))?;
         if journal.schema != JOURNAL_SCHEMA || journal.ixp_manager_version != "7.4.0" {
-            return Err(Error::ManualRecovery);
+            return Err(Error::ManualRecoveryState(JOURNAL_BAD_SCHEMA));
         }
         Ok(journal)
     }
@@ -725,11 +720,22 @@ mod unix {
             Ok(_) if private(&path, false, 0o600) => {
                 // Refusal must not leave the fence this run just wrote.
                 guard.clear().map_err(host_error)?;
-                return Err(Error::Refused("pending lifecycle state requires resume"));
+                let message = match read_journal(options.state_dir) {
+                    Err(Error::ManualRecoveryState(reason)) => reason,
+                    Ok(journal)
+                        if journal.origin != client.origin
+                            || journal.router_handle != client.handle
+                            || journal.host != *options.binding =>
+                    {
+                        JOURNAL_FOREIGN
+                    }
+                    _ => JOURNAL_EXISTS,
+                };
+                return Err(Error::Refused(message));
             }
-            Ok(_) => return Err(Error::ManualRecovery),
+            Ok(_) => return Err(Error::ManualRecoveryState(JOURNAL_NOT_PRIVATE)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(Error::ManualRecovery),
+            Err(_) => return Err(Error::ManualRecoveryState(JOURNAL_UNREADABLE)),
         }
         let mut journal = new_journal(&client.origin, &client.handle, options.binding);
         let finish = |journal: &mut Journal, callback| {
@@ -807,7 +813,7 @@ mod unix {
                     activation::Status::Noop => Status::Noop,
                 })
             }
-            Err(activation::Error::Refused(_)) => {
+            Err(activation::Error::Refused(_) | activation::Error::CurrentInvalid(_)) => {
                 journal.activation_outcome = Some("refused".to_owned());
                 finish(&mut journal, Callback::Release)?;
                 Err(Error::Refused("candidate activation was refused"))
@@ -849,7 +855,9 @@ mod unix {
             || journal.router_handle != client.handle
             || journal.host != *options.binding
         {
-            return Err(Error::Refused("lifecycle journal identity does not match"));
+            return Err(Error::Refused(
+                "ixp-manager-lifecycle.json identity does not match this handle; resolve it under its own binding",
+            ));
         }
         let finish = |journal: &mut Journal, callback| {
             callback_pending(options.state_dir, &client, journal, callback, &guard)
@@ -869,7 +877,9 @@ mod unix {
             }
             Some(Pending::ReleaseBeforeActivation) => {
                 finish(&mut journal, Callback::Release)?;
-                Err(Error::Refused("lock released before activation"))
+                Err(Error::Refused(
+                    "ixp-manager-lifecycle.json records release before activation",
+                ))
             }
             None => Err(Error::ManualRecovery),
         }
@@ -878,8 +888,8 @@ mod unix {
 
 #[cfg(unix)]
 pub(crate) use unix::{
-    Callback, Client, Journal, Phase, candidate_digest, inspect_journal, journal_candidate,
-    pending, remove_journal, state_lock, write_journal,
+    Callback, Client, JOURNAL_UNREADABLE, Journal, Phase, candidate_digest, inspect_journal,
+    journal_candidate, pending, remove_journal, state_lock, write_journal,
 };
 #[cfg(unix)]
 pub use unix::{resume, run};

@@ -3628,6 +3628,7 @@ async fn a_collision_winner_knows_the_stale_routes() {
 /// whose real last session registered its retention.
 #[tokio::test]
 async fn range_edit_with_absent_installed_and_next_import_keeps_supplier() {
+    const GROUP: &str = "ix-members";
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let mut client = accept(&mut mgr).await;
     establish_restarting(&mut mgr, &mut client).await;
@@ -3635,6 +3636,8 @@ async fn range_edit_with_absent_installed_and_next_import_keeps_supplier() {
     let peer = mgr.rib_peer_of(&key(MEMBER));
     announce_burst(&mut client, 1, 1).await;
     until_retention(&rib_tx, peer, |rows, _| rows == 1).await;
+    let member = &mgr.peers[&key(MEMBER)];
+    assert!(member.import_policy.is_none(), "installed import");
     drop(client);
     wait_until_member_leaves(&mut mgr).await;
     until_retention(&rib_tx, peer, |_, retention| retention.stale_routes == 1).await;
@@ -3642,8 +3645,18 @@ async fn range_edit_with_absent_installed_and_next_import_keeps_supplier() {
     assert_eq!(retained.last_session, Some(first));
     assert!(retained.theirs);
 
-    let previous = mgr.current_config.clone();
-    mgr.current_config.dynamic_neighbors[0].description = Some("edited".into());
+    // The session ran before the previous snapshot added a policy, and this
+    // edit removes that policy again.
+    let mut previous = mgr.current_config.clone();
+    let group = previous.peer_groups.get_mut(GROUP).unwrap();
+    group.import_policy =
+        vec![toml::from_str("action = \"deny\"\nmatch_as_path = \"65099\"").unwrap()];
+    let import = |config: &crate::config::Config| {
+        let asn = config.dynamic_neighbors[0].remote_asn;
+        config.retained_dynamic_import(MEMBER, asn, GROUP).unwrap()
+    };
+    assert!(import(&previous).is_some(), "previous import");
+    assert!(import(&mgr.current_config).is_none(), "next import");
     mgr.claim_retained_dynamic_imports(
         &previous,
         crate::peer_manager::retained_dynamic::ImportEdit::Snapshot,

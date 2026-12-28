@@ -5737,6 +5737,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subscribe_poll_rejects_a_non_poll_request_after_setup() {
+        let mut harness = serve(test_service(Vec::new())).await;
+        let list = subscription_list(
+            gnmi::subscription_list::Mode::Poll,
+            gnmi::SubscriptionMode::TargetDefined,
+            mounted_path(&[pe("bgp"), pe("global"), pe("state")]),
+        );
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel(4);
+        req_tx.send(subscribe_msg(list.clone())).await.unwrap();
+        let mut stream = harness
+            .client
+            .subscribe(ReceiverStream::new(req_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            next_bounded(&mut stream).await.unwrap().unwrap().response,
+            Some(gnmi::subscribe_response::Response::Update(_))
+        ));
+        assert_sync(&mut stream).await;
+
+        // Only Poll is accepted after the initial list; another list is a
+        // protocol error that ends the stream.
+        req_tx.send(subscribe_msg(list)).await.unwrap();
+        let error = next_bounded(&mut stream).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            "POLL subscription accepts only Poll requests after setup"
+        );
+        assert!(next_bounded(&mut stream).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn subscribe_poll_absent_neighbor_later_appears_then_outage() {
         // Load-bearing break: strict or tombstoned absence prevents empty sync,
         // later exact peer Update, or the following actor UNAVAILABLE status.

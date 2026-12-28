@@ -396,12 +396,14 @@ fn every_error_variant_maps_to_the_shared_table() {
 
     let activate = [
         (activation::Error::Refused(""), Exit::Refused),
+        (activation::Error::CurrentInvalid(""), Exit::Refused),
         (activation::Error::RolledBack, Exit::RolledBack),
         (activation::Error::RecoveryRequired, Exit::ManualRecovery),
     ];
     for (error, exit) in &activate {
         match error {
             activation::Error::Refused(_)
+            | activation::Error::CurrentInvalid(_)
             | activation::Error::RolledBack
             | activation::Error::RecoveryRequired => {}
         }
@@ -419,12 +421,14 @@ fn every_error_variant_maps_to_the_shared_table() {
     let recovery = [
         (recover::Error::Unreadable(""), Exit::InvalidInput),
         (recover::Error::Refused(""), Exit::Refused),
+        (recover::Error::RefusedCurrent(""), Exit::Refused),
         (recover::Error::ManualRecovery(""), Exit::ManualRecovery),
     ];
     for (error, exit) in &recovery {
         match error {
             recover::Error::Unreadable(_)
             | recover::Error::Refused(_)
+            | recover::Error::RefusedCurrent(_)
             | recover::Error::ManualRecovery(_) => {}
         }
         assert_eq!(error.exit_code(), *exit, "{error:?}");
@@ -438,6 +442,10 @@ fn every_error_variant_maps_to_the_shared_table() {
             Exit::ManualRecovery,
         ),
         (
+            ixp_manager_lifecycle::Error::ManualRecoveryState(""),
+            Exit::ManualRecovery,
+        ),
+        (
             ixp_manager_lifecycle::Error::CallbackPending,
             Exit::CallbackPending,
         ),
@@ -447,6 +455,7 @@ fn every_error_variant_maps_to_the_shared_table() {
             ixp_manager_lifecycle::Error::Refused(_)
             | ixp_manager_lifecycle::Error::RolledBack
             | ixp_manager_lifecycle::Error::ManualRecovery
+            | ixp_manager_lifecycle::Error::ManualRecoveryState(_)
             | ixp_manager_lifecycle::Error::CallbackPending => {}
         }
         assert_eq!(error.exit_code(), *exit, "{error:?}");

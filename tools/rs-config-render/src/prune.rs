@@ -23,6 +23,11 @@ use crate::{Exit, activation, ixp_manager_lifecycle};
 const GENERATIONS: &str = "generations";
 const RECEIPT: &str = "render-receipt.json";
 const ACTIVATION_RECEIPT: &str = "activation-receipt.json";
+const GENERATIONS_UNREADABLE: &str =
+    "generations/ is unreadable; fix its permissions or restore it from backup";
+const RECEIPT_UNREADABLE: &str =
+    "activation-receipt.json is unreadable; restore or remove it before pruning";
+const JOURNAL_UNREADABLE: &str = "ixp-manager-lifecycle.json is unreadable; check status and follow the manual-recovery runbook for any owed IXP Manager lock, then resolve or remove it before pruning";
 
 #[derive(Debug)]
 pub struct Options<'a> {
@@ -124,18 +129,22 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
     let _host_lock = ixp_manager_host::host_lock(&options.binding.host_state_dir).map_err(
         |error| match error {
             ixp_manager_host::Error::Refused(reason) => Error::Refused(reason),
-            ixp_manager_host::Error::RecoveryRequired => Error::Refused("host lock failed"),
+            ixp_manager_host::Error::RecoveryRequired => Error::Refused(
+                "cannot lock ixp-manager-host.lock; check host-state directory permissions",
+            ),
         },
     )?;
     if ixp_manager_host::fence_present(&options.binding.host_state_dir) {
         return Err(Error::Refused(
-            "host fence present; resolve it before pruning (retained state is forensic)",
+            "ixp-manager-host-fence.json exists; resolve it with recover or remove it by hand before pruning (retained state is forensic)",
         ));
     }
     let _lock = activation::state_lock(options.state_dir).map_err(|error| match error {
-        activation::Error::Refused(reason) => Error::Refused(reason),
+        activation::Error::Refused(reason) | activation::Error::CurrentInvalid(reason) => {
+            Error::Refused(reason)
+        }
         activation::Error::RolledBack | activation::Error::RecoveryRequired => {
-            Error::Refused("state lock failed")
+            Error::Refused("cannot lock activation.lock; remove it while no activation runs")
         }
     })?;
     let generations_dir = options.state_dir.join(GENERATIONS);
@@ -146,13 +155,13 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
     match fs::read_dir(&generations_dir) {
         Ok(entries) => {
             for entry in entries {
-                let entry = entry.map_err(|_| Error::Refused("generations are unreadable"))?;
+                let entry = entry.map_err(|_| Error::Refused(GENERATIONS_UNREADABLE))?;
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
                 let metadata = entry
                     .metadata()
-                    .map_err(|_| Error::Refused("generations are unreadable"))?;
+                    .map_err(|_| Error::Refused(GENERATIONS_UNREADABLE))?;
                 if !metadata.file_type().is_dir() {
                     continue;
                 }
@@ -167,7 +176,7 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(Error::Refused("generations are unreadable")),
+        Err(_) => return Err(Error::Refused(GENERATIONS_UNREADABLE)),
     }
     let mut reasons: BTreeMap<&str, Vec<&'static str>> = BTreeMap::new();
     let mut retain = |digest: &str, reason: &'static str| {
@@ -181,40 +190,42 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
                 .to_str()
                 .and_then(generation_digest)
                 .ok_or(Error::Refused(
-                    "current must be a relative generation symlink",
+                    "current must be a relative generations/<digest> symlink; re-point current",
                 ))?;
             if !generations.contains_key(digest) {
                 return Err(Error::Refused(
-                    "current target is not a published generation",
+                    "current target is not a published generation under generations/; re-point current",
                 ));
             }
             retain(digest, "current");
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(Error::Refused("current generation is unreadable")),
+        Err(_) => {
+            return Err(Error::Refused(
+                "current generation symlink is unreadable; re-point current",
+            ));
+        }
     }
     match fs::read(options.state_dir.join(ACTIVATION_RECEIPT)) {
         Ok(bytes) => {
-            let receipt: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::Refused("activation receipt is unreadable"))?;
+            let receipt: Value =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Refused(RECEIPT_UNREADABLE))?;
             let candidate = receipt["candidate_sha256"]
                 .as_str()
                 .filter(|digest| activation::valid_digest(digest))
-                .ok_or(Error::Refused("activation receipt is unreadable"))?;
+                .ok_or(Error::Refused(RECEIPT_UNREADABLE))?;
             retain(candidate, "receipt");
             if let Some(previous) = receipt["previous_generation"].as_str() {
-                let previous = generation_digest(previous)
-                    .ok_or(Error::Refused("activation receipt is unreadable"))?;
+                let previous =
+                    generation_digest(previous).ok_or(Error::Refused(RECEIPT_UNREADABLE))?;
                 retain(previous, "predecessor");
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(Error::Refused("activation receipt is unreadable")),
+        Err(_) => return Err(Error::Refused(RECEIPT_UNREADABLE)),
     }
     if let Some(journal_candidate) = ixp_manager_lifecycle::journal_candidate(options.state_dir)
-        .map_err(|()| {
-            Error::Refused("lifecycle journal is unreadable; resolve it before pruning")
-        })?
+        .map_err(|()| Error::Refused(JOURNAL_UNREADABLE))?
     {
         let referenced: Vec<String> = generations
             .keys()
