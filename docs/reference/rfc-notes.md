@@ -548,9 +548,11 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   - An OPEN on the older connection decides nothing. If that connection
     reaches Established first, the rule for an Established session below
     applies and the newer one is closed.
-  - While the session is not Established, an inbound candidate that has not
-    received its OPEN gives way as soon as the neighbor connects again. It
-    has not proven anything yet, and the configured session is not affected.
+  - An inbound candidate that has not received its OPEN gives way as soon as
+    the neighbor connects again. It has not proven anything yet, and the
+    configured session is not affected. An Established session has such a
+    candidate only for a
+    [graceful restart](#42--procedures-for-the-receiving-speaker).
 
   Neither rule covers a neighbor that vanished after its OPEN on a connection
   that we opened, before its KEEPALIVE. In OpenConfirm the RFC requires the
@@ -1695,15 +1697,15 @@ the old session on the TCP connection alone; waiting for a valid OPEN keeps a
 stray connection from ending a healthy session. A candidate accepted before
 the session reached Established keeps the RFC 4271 §6.8 rule even if its OPEN
 arrives later, as in FRR's `bgp_collision_detect`. Only one such connection is
-read at a time. If the neighbor's host also loses that one before its OPEN
-arrives, without closing TCP, further connections are closed without a
-NOTIFICATION. This ends when either old TCP connection ends, at the latest with
-the old session's hold timer. A returned host normally answers the next
-KEEPALIVE on the old session with a TCP reset, so the wait is about a third of
-the hold time; it is the whole hold time if a firewall drops that reset. If the
-new connection then fails, the routes stay stale until the restart timer or a later session's
-End-of-RIB, as for any graceful restart. While the old session's input waits
-for RIB admission, or while it is inside owned output work past the command
+read at a time. If its OPEN has not arrived when the neighbor connects again,
+it gets Cease 6/7 and the newer one takes its place, so a neighbor that loses
+two connections in a row does not have to wait for the old session's hold
+timer. If its OPEN has arrived, or its session does not answer within 100 ms,
+it stays and the newer connection is closed without a NOTIFICATION. If the
+connection that replaced the old session then fails, the routes stay stale
+until the restart timer or a later session's End-of-RIB, as for any graceful
+restart. While the old session's input waits for RIB admission, or while it is
+inside owned output work past the command
 deadline, the close is refused and the new connection is closed with Cease
 6/7; the peer retries. A `[[dynamic_neighbors]]` member gets the same takeover
 while its accepting range still admits it (matching prefix, peer group, remote

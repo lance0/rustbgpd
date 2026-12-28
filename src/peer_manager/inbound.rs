@@ -385,9 +385,7 @@ impl PeerManager {
         restart_reconnect: bool,
     ) -> bool {
         let peer_addr = peer_key.address;
-        if !restart_reconnect {
-            self.close_silent_candidate(&peer_key).await;
-        }
+        self.close_silent_candidate(&peer_key).await;
         if self
             .peers
             .get(&peer_key)
@@ -397,7 +395,10 @@ impl PeerManager {
             return false;
         }
 
-        let Some(managed) = self.peers.get(&peer_key) else {
+        // Closing a silent candidate also handles this neighbor's waiting
+        // notices, one of which can remove or disable it.
+        let Some(managed) = self.peers.get(&peer_key).filter(|m| m.enabled) else {
+            info!(peer = %peer_addr, "peer was removed or disabled while its silent connection was closed, dropping connection");
             return false;
         };
         let mut transport_config = managed.transport_config.clone();
@@ -1200,15 +1201,11 @@ impl PeerManager {
                 // side sees the old connection fail. The candidate reads the
                 // OPEN off this actor; its verdict decides whether the old
                 // session is closed as a graceful-restart loss. For a dynamic
-                // member this is another dynamic accept, unless a candidate is
-                // already pending, which drops it below. Refused here, the
+                // member this is another dynamic accept, also beside a pending
+                // candidate, which it may replace. Refused here, the
                 // connection closes before our OPEN: a NOTIFICATION could
                 // make the peer back off.
-                if self
-                    .peers
-                    .get(&peer_key)
-                    .is_some_and(|m| m.is_dynamic && m.pending_inbound.is_none())
-                {
+                if self.peers.get(&peer_key).is_some_and(|m| m.is_dynamic) {
                     if !self.admit_dynamic_accept(peer_ip) {
                         return;
                     }
