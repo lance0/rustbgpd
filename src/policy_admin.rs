@@ -11,8 +11,7 @@ use rustbgpd_api::peer_types::{
 
 use crate::config::{
     AddPathConfig, AsPathPrependConfig, BgpRoleConfig, Config, ConfigError, FibTableConfig,
-    NamedPolicyConfig, Neighbor, NeighborSetConfig, NextHopOwnershipConfig, PeerGroupConfig,
-    PolicyStatementConfig, TcpAoConfig, TcpAoKeyringConfig,
+    NamedPolicyConfig, Neighbor, NeighborSetConfig, PeerGroupConfig, PolicyStatementConfig,
 };
 
 /// `None` for a registry role this build has no config form for
@@ -54,22 +53,6 @@ fn api_add_path_to_config(add_path: Option<AddPathDefinition>) -> Option<AddPath
         send_max: add_path.send_max,
         receive_max: add_path.receive_max,
     })
-}
-
-fn transport_tcp_ao_to_config(tcp_ao: &rustbgpd_transport::TcpAoKeyring) -> TcpAoKeyringConfig {
-    TcpAoKeyringConfig(
-        tcp_ao
-            .iter()
-            .map(|key| TcpAoConfig {
-                key: key.key.as_ref().to_owned(),
-                send_id: key.send_id,
-                recv_id: key.recv_id,
-                algorithm: key.algorithm.linux_name().to_string(),
-                preferred: key.preferred,
-                deprecated: key.deprecated,
-            })
-            .collect(),
-    )
 }
 
 fn config_add_path_to_api(add_path: Option<&AddPathConfig>) -> Option<AddPathDefinition> {
@@ -839,145 +822,6 @@ fn apply_config_event_unvalidated(
     event: &ConfigEvent,
 ) -> Result<(), ConfigError> {
     match event {
-        ConfigEvent::NeighborAdded { config: cfg, .. } => {
-            if !config.neighbors.iter().any(|neighbor| {
-                neighbor.address == cfg.address.to_string() && neighbor.interface == cfg.interface
-            }) {
-                let address = cfg.address.to_string();
-                let families = configured_family_labels(&address, "families", &cfg.families)?;
-                let required_families = configured_family_labels(
-                    &address,
-                    "required_families",
-                    &cfg.required_families,
-                )?;
-                config.neighbors.push(Neighbor {
-                    tcp_mss: cfg.tcp_mss,
-                    address: cfg.address.to_string(),
-                    interface: cfg.interface.clone(),
-                    remote_asn: if cfg.remote_asn_external {
-                        crate::config::RemoteAsn::External
-                    } else {
-                        cfg.remote_asn.into()
-                    },
-                    description: Some(cfg.description.clone()),
-                    peer_group: cfg.peer_group.clone(),
-                    admin_down: cfg.admin_down.is_some().then_some(true),
-                    admin_down_reason: cfg.admin_down.clone().filter(|reason| !reason.is_empty()),
-                    hold_time: cfg.hold_time,
-                    min_hold_time: cfg.min_hold_time,
-                    send_hold_time: cfg.send_hold_time,
-                    // Not carried on the runtime neighbor-add surface:
-                    // persist as unset so resolution re-applies the
-                    // compiled-in detection defaults (LAN-470).
-                    slow_peer_threshold_pct: None,
-                    slow_peer_duration: None,
-                    slow_peer_isolation: None,
-                    fast_external_failover: None,
-                    max_prefixes: cfg.max_prefixes,
-                    max_prefixes_ipv4_unicast: cfg.max_prefixes_ipv4,
-                    max_prefixes_ipv6_unicast: cfg.max_prefixes_ipv6,
-                    // Pre-policy received bounds are config-file knobs like
-                    // the per-family accepted bounds above.
-                    max_prefixes_received_ipv4_unicast: None,
-                    max_prefixes_received_ipv6_unicast: None,
-                    max_prefixes_l3vpn_ipv4_unicast: None,
-                    max_prefixes_l3vpn_ipv6_unicast: None,
-                    max_prefixes_ipv4_labeled_unicast: None,
-                    max_prefixes_ipv6_labeled_unicast: None,
-                    max_prefixes_l2vpn_evpn: None,
-                    max_prefixes_ipv4_flowspec: None,
-                    max_prefixes_ipv6_flowspec: None,
-                    max_prefixes_rtc: None,
-                    max_prefixes_linkstate: None,
-                    max_prefixes_linkstate_vpn: None,
-                    max_prefix_action: None,
-                    max_prefix_warning_percent: None,
-                    // Also absent from the runtime neighbor-add surface:
-                    // outbound maxima are edited through the config
-                    // transaction / SIGHUP path (ADR-0113).
-                    max_prefixes_out_ipv4_unicast: None,
-                    max_prefixes_out_ipv6_unicast: None,
-                    max_prefix_restart_seconds: cfg
-                        .max_prefix_restart_seconds
-                        .and_then(std::num::NonZeroU32::new),
-                    md5_password: cfg
-                        .md5_password
-                        .as_ref()
-                        .map(|secret| secret.as_ref().to_owned()),
-                    tcp_ao: cfg.tcp_ao.as_ref().map(transport_tcp_ao_to_config),
-                    bfd: None,
-                    ttl_security: Some(cfg.ttl_security_hops.is_some()),
-                    ttl_security_hops: cfg.ttl_security_hops,
-                    families,
-                    required_families,
-                    graceful_restart: Some(cfg.graceful_restart),
-                    gr_restart_time: Some(cfg.gr_restart_time),
-                    gr_peer_restart_time_max: Some(cfg.gr_peer_restart_time_max),
-                    gr_stale_routes_time: Some(cfg.gr_stale_routes_time),
-                    gr_eor_grace_time: None,
-                    llgr_stale_time: if cfg.llgr_stale_time > 0 {
-                        Some(cfg.llgr_stale_time)
-                    } else {
-                        None
-                    },
-                    local_ipv6_nexthop: cfg.local_ipv6_nexthop.map(|addr| addr.to_string()),
-                    route_reflector_client: Some(cfg.route_reflector_client),
-                    // `cfg` is a resolved TransportConfig, so this is already
-                    // a concrete IGP location — render it literally.
-                    orr_vantage: cfg.orr_vantage.map(|addr| addr.to_string()),
-                    route_server_client: Some(cfg.route_server_client),
-                    send_non_transitive_extended_communities: Some(
-                        cfg.send_non_transitive_extended_communities,
-                    ),
-                    per_client_best: Some(cfg.per_client_best),
-                    next_hop_ownership: cfg
-                        .next_hop_ownership_strict_peer
-                        .then_some(NextHopOwnershipConfig::StrictPeer),
-                    interpret_rfc1997: None,
-                    accept_origin_validation_state: None,
-                    retain_pre_policy: None,
-                    rs_control_communities: None,
-                    role: cfg.local_role.and_then(wire_role_to_config),
-                    strict_role: Some(cfg.strict_role),
-                    prefix_orf_receive: Some(cfg.prefix_orf_receive),
-                    disable_ipv4_unicast: Some(cfg.disable_ipv4_unicast),
-                    link_local_next_hop: Some(cfg.link_local_next_hop),
-                    remove_private_as: match cfg.remove_private_as {
-                        rustbgpd_transport::RemovePrivateAs::Disabled => None,
-                        rustbgpd_transport::RemovePrivateAs::Remove => Some("remove".to_string()),
-                        rustbgpd_transport::RemovePrivateAs::All => Some("all".to_string()),
-                        rustbgpd_transport::RemovePrivateAs::Replace => Some("replace".to_string()),
-                    },
-                    discard_path_attributes: (!cfg.discard_path_attributes.is_empty())
-                        .then(|| cfg.discard_path_attributes.iter().copied().collect()),
-                    add_path: if cfg.add_path_receive || cfg.add_path_send {
-                        Some(crate::config::AddPathConfig {
-                            receive: cfg.add_path_receive,
-                            send: cfg.add_path_send,
-                            send_max: if cfg.add_path_send_max > 0 {
-                                Some(cfg.add_path_send_max)
-                            } else {
-                                None
-                            },
-                            receive_max: if cfg.paths_limit_receive_max > 0 {
-                                Some(cfg.paths_limit_receive_max)
-                            } else {
-                                None
-                            },
-                        })
-                    } else {
-                        None
-                    },
-                    import_policy: Vec::new(),
-                    export_policy: Vec::new(),
-                    import_policy_chain: Vec::new(),
-                    export_policy_chain: Vec::new(),
-                    conditional_advertisements: Vec::new(),
-                    route_flap_dampening: None,
-                    log_level: None,
-                });
-            }
-        }
         ConfigEvent::PresenceAwareNeighborAdded { spec, .. } => {
             let neighbor = raw_neighbor(spec)?;
             if let (None, Some(interface)) = (spec.address, spec.interface.as_deref()) {
@@ -2178,87 +2022,6 @@ peer_group = "fabric"
         );
     }
 
-    fn test_neighbor_config(
-        address: IpAddr,
-    ) -> rustbgpd_api::peer_types::PeerManagerNeighborConfig {
-        rustbgpd_api::peer_types::PeerManagerNeighborConfig {
-            admin_down: None,
-            restore_admin_enabled: None,
-            restore_graceful_shutdown: false,
-            restore_max_prefix_countdown: None,
-            restore_deleted_incidents: None,
-            min_hold_time: Some(30),
-            address,
-            interface: None,
-            scope_id: None,
-            remote_asn: 65003,
-            remote_asn_external: false,
-            description: "protected".to_string(),
-            peer_group: None,
-            hold_time: None,
-            send_hold_time: None,
-            max_prefixes: None,
-            max_prefixes_ipv4: None,
-            max_prefixes_ipv6: None,
-            max_prefixes_received_ipv4: None,
-            max_prefixes_received_ipv6: None,
-            max_prefixes_family: rustbgpd_transport::FamilyPrefixLimits::default(),
-            max_prefix_action: rustbgpd_transport::MaxPrefixAction::Shutdown,
-            max_prefix_warning_percent: None,
-            max_prefix_restart_seconds: None,
-            md5_password: None,
-            tcp_ao: Some(
-                rustbgpd_transport::TcpAoConfig {
-                    key: "ao-secret".into(),
-                    send_id: 7,
-                    recv_id: 9,
-                    algorithm: rustbgpd_transport::TcpAoAlgorithm::HmacSha256,
-                    preferred: true,
-                    deprecated: false,
-                }
-                .into(),
-            ),
-            tcp_mss: None,
-            ttl_security_hops: None,
-            families: vec![(rustbgpd_wire::Afi::Ipv4, rustbgpd_wire::Safi::Unicast)],
-            required_families: Vec::new(),
-            graceful_restart: true,
-            gr_restart_time: 120,
-            gr_peer_restart_time_max: 4095,
-            gr_stale_routes_time: 360,
-            llgr_stale_time: 0,
-            gr_restart_eligible: false,
-            local_ipv6_nexthop: None,
-            route_reflector_client: false,
-            orr_vantage: None,
-            route_server_client: false,
-            send_non_transitive_extended_communities: false,
-            per_client_best: false,
-            next_hop_ownership_strict_peer: false,
-            slow_peer_threshold_pct: rustbgpd_transport::DEFAULT_SLOW_PEER_THRESHOLD_PCT,
-            slow_peer_duration: rustbgpd_transport::DEFAULT_SLOW_PEER_DURATION_SECS,
-            slow_peer_isolation: false,
-            fast_external_failover: true,
-            interpret_rfc1997: true,
-            accept_origin_validation_state: false,
-            retain_pre_policy: false,
-            rs_control_communities: false,
-            remove_private_as: rustbgpd_transport::RemovePrivateAs::Disabled,
-            discard_path_attributes: std::sync::Arc::from([]),
-            add_path_receive: false,
-            add_path_send: false,
-            add_path_send_max: 0,
-            paths_limit_receive_max: 0,
-            local_role: None,
-            strict_role: false,
-            prefix_orf_receive: false,
-            disable_ipv4_unicast: false,
-            link_local_next_hop: false,
-            import_policy: None,
-            export_policy: None,
-        }
-    }
-
     #[test]
     fn neighbor_added_event_persists_canonical_family_labels_that_parse_back() {
         let mut config = minimal_config();
@@ -2270,14 +2033,32 @@ peer_group = "fabric"
             .iter()
             .map(|(label, _, _)| (*label).to_string())
             .collect::<Vec<_>>();
-        let mut neighbor_config = test_neighbor_config("10.0.0.3".parse().unwrap());
-        neighbor_config.families.clone_from(&families);
-        neighbor_config.required_families.clone_from(&families);
 
         apply_config_event(
             &mut config,
-            &ConfigEvent::NeighborAdded {
-                config: neighbor_config,
+            &ConfigEvent::PresenceAwareNeighborAdded {
+                spec: Box::new(PresenceAwareNeighborCreate {
+                    address: Some("10.0.0.3".parse().unwrap()),
+                    interface: None,
+                    remote_asn: 65003,
+                    remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                    description: Some("protected".to_string()),
+                    peer_group: None,
+                    hold_time: None,
+                    min_hold_time: Some(30),
+                    send_hold_time: None,
+                    max_prefixes: None,
+                    max_prefix_restart_seconds: None,
+                    remove_private_as: None,
+                    discard_path_attributes: None,
+                    local_role: None,
+                    families: Some(families.clone()),
+                    required_families: Some(families.clone()),
+                    route_server_client: None,
+                    per_client_best: None,
+                    strict_role: None,
+                    add_path: None,
+                }),
                 ack: None,
             },
         )
@@ -2304,13 +2085,32 @@ peer_group = "fabric"
     #[test]
     fn neighbor_added_event_rejects_an_unconfigured_family_without_mutating() {
         let mut config = minimal_config();
-        let mut neighbor_config = test_neighbor_config("10.0.0.3".parse().unwrap());
-        neighbor_config.families = vec![(rustbgpd_wire::Afi::Ipv4, rustbgpd_wire::Safi::Evpn)];
 
         let error = apply_config_event(
             &mut config,
-            &ConfigEvent::NeighborAdded {
-                config: neighbor_config,
+            &ConfigEvent::PresenceAwareNeighborAdded {
+                spec: Box::new(PresenceAwareNeighborCreate {
+                    address: Some("10.0.0.3".parse().unwrap()),
+                    interface: None,
+                    remote_asn: 65003,
+                    remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                    description: Some("protected".to_string()),
+                    peer_group: None,
+                    hold_time: None,
+                    min_hold_time: Some(30),
+                    send_hold_time: None,
+                    max_prefixes: None,
+                    max_prefix_restart_seconds: None,
+                    remove_private_as: None,
+                    discard_path_attributes: None,
+                    local_role: None,
+                    families: Some(vec![(rustbgpd_wire::Afi::Ipv4, rustbgpd_wire::Safi::Evpn)]),
+                    required_families: None,
+                    route_server_client: None,
+                    per_client_best: None,
+                    strict_role: None,
+                    add_path: None,
+                }),
                 ack: None,
             },
         )
@@ -2326,45 +2126,6 @@ peer_group = "fabric"
                 .iter()
                 .any(|neighbor| neighbor.address == "10.0.0.3")
         );
-    }
-
-    #[test]
-    fn neighbor_added_event_preserves_session_fields() {
-        // Mutation-red for min_hold_time: deleting persistence projection
-        // leaves the inserted neighbor at None instead of 30.
-        let mut config = minimal_config();
-        let mut neighbor_config = test_neighbor_config("10.0.0.3".parse().unwrap());
-        neighbor_config.send_non_transitive_extended_communities = true;
-        neighbor_config.tcp_mss = Some(1234);
-
-        apply_config_event(
-            &mut config,
-            &ConfigEvent::NeighborAdded {
-                config: neighbor_config,
-                ack: None,
-            },
-        )
-        .unwrap();
-
-        let neighbor = config
-            .neighbors
-            .iter()
-            .find(|neighbor| neighbor.address == "10.0.0.3")
-            .unwrap();
-        let tcp_ao = neighbor.tcp_ao.as_ref().expect("tcp_ao preserved");
-        assert_eq!(neighbor.min_hold_time, Some(30));
-        assert_eq!(neighbor.tcp_mss, Some(1234));
-        assert_eq!(
-            neighbor.send_non_transitive_extended_communities,
-            Some(true)
-        );
-        let tcp_ao = &tcp_ao.0[0];
-        assert_eq!(tcp_ao.key, "ao-secret");
-        assert_eq!(tcp_ao.send_id, 7);
-        assert_eq!(tcp_ao.recv_id, 9);
-        assert_eq!(tcp_ao.algorithm, "hmac(sha256)");
-        assert!(tcp_ao.preferred);
-        assert!(!tcp_ao.deprecated);
     }
 
     fn config_with_peer_group_dependencies() -> crate::config::Config {
@@ -2424,7 +2185,7 @@ peer_group = "fabric"
                 max_prefixes_out_ipv4_unicast: std::num::NonZeroU32::new(100),
                 max_prefixes_out_ipv6_unicast: std::num::NonZeroU32::new(50),
                 send_non_transitive_extended_communities: Some(true),
-                next_hop_ownership: Some(NextHopOwnershipConfig::StrictPeer),
+                next_hop_ownership: Some(crate::config::NextHopOwnershipConfig::StrictPeer),
                 interpret_rfc1997: Some(false),
                 accept_origin_validation_state: Some(true),
                 retain_pre_policy: Some(true),

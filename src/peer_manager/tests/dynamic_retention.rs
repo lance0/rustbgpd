@@ -769,9 +769,7 @@ async fn staged_ranges_do_not_delete_a_retained_member() {
 async fn static_neighbor_at_a_retained_address_replaces_the_member() {
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
     assert_eq!(mgr.dynamic_peer_count, 0);
     assert!(mgr.retained_dynamic.is_empty());
     assert_ne!(
@@ -2254,9 +2252,7 @@ async fn a_static_add_replacing_a_retained_member_waits_for_its_deferred_deletio
         }
         admitted
     });
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
     assert!(
         mgr.deferred_rib.queue.is_empty(),
         "the add completes only once the member's deletion is admitted"
@@ -2728,9 +2724,7 @@ async fn a_static_add_replacing_a_retained_member_keeps_its_series_through_the_c
     let (mut mgr, rib_tx, metrics, rib_task) = manager_sharing_metrics_with_rib();
     let old = retained_member(&mut mgr, &rib_tx, THEIRS).await;
     let mut held = hold_rib(&mut mgr);
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
     let new = mgr.rib_peer_of(&key(MEMBER));
     assert_ne!(new, old);
 
@@ -2769,11 +2763,7 @@ async fn a_static_add_that_fails_to_start_keeps_the_retained_member() {
     let rib_gauges = member_gr_gauges(&metrics);
     assert_eq!(rib_gauges, [Some(1.0), Some(3.0), Some(3.0)]);
     mgr.fail_next_peer_start = true;
-    assert!(
-        mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-            .await
-            .is_err()
-    );
+    assert!(mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.is_err());
     loc_rib_count(&rib_tx).await;
     assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
     assert_eq!(mgr.dynamic_peer_count, 1, "the member keeps its place");
@@ -2806,15 +2796,11 @@ async fn a_static_add_that_fails_to_start_keeps_the_retained_member() {
 #[tokio::test]
 async fn a_re_added_static_neighbor_keeps_its_series_through_the_old_cleanup() {
     let (mut mgr, rib_tx, metrics, rib_task) = manager_sharing_metrics_with_rib();
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
     let old = mgr.rib_peer_of(&key(MEMBER));
     let mut held = hold_rib(&mut mgr);
     mgr.delete_peer(key(MEMBER), false).await.unwrap();
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
     assert_ne!(mgr.rib_peer_of(&key(MEMBER)), old);
 
     let before = member_series(&metrics);
@@ -3044,14 +3030,10 @@ fn member_export_rejections(metrics: &BgpMetrics, family: &str, reason: &str) ->
 #[tokio::test]
 async fn a_re_added_neighbor_keeps_its_zero_export_rejection_series() {
     let (mut mgr, rib_tx, metrics, rib_task) = manager_sharing_metrics_with_rib();
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
     let mut held = hold_rib(&mut mgr);
     mgr.delete_peer(key(MEMBER), false).await.unwrap();
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
     assert_eq!(
         member_export_rejections(&metrics, "ipv4_unicast", "message_too_long"),
         Some(0.0)
@@ -3116,9 +3098,7 @@ async fn a_replaced_members_rib_series_go_when_no_successor_reached_the_rib() {
     let old = retained_member(&mut mgr, &rib_tx, THEIRS).await;
     assert_eq!(member_gauge(&metrics, "bgp_gr_active_peers"), Some(1.0));
     let mut held = hold_rib(&mut mgr);
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
     release_held(&mut held, &rib_tx).await;
     assert!(!old.is_live());
     assert_eq!(member_gr_gauges(&metrics), [None, None, None]);
@@ -3162,9 +3142,7 @@ async fn a_static_replacement_inherits_none_of_the_members_rib_counts() {
             }
         }
     });
-    mgr.add_peer(make_config(MEMBER, MEMBER_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(MEMBER, MEMBER_ASN)).await.unwrap();
 
     // The new session registers in the RIB.
     let new = mgr.rib_peer_of(&key(MEMBER));

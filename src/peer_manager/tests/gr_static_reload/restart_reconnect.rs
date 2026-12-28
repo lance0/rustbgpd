@@ -575,9 +575,7 @@ async fn crash_behind_a_held_restart_end(crash_established: bool, disable: bool)
     let (mgr, rib, rib_task) = manager_with_rib();
     let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(32);
     let mut mgr = mgr.with_fleet_ingest(fleet.clone());
-    mgr.add_peer(make_config(SOURCE, SOURCE_ASN), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(SOURCE, SOURCE_ASN)).await.unwrap();
     // Held input parks the socket, so the hold timer finds the closed one.
     let open = OpenMessage {
         hold_time: 3,

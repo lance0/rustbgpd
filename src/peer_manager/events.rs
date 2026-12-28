@@ -125,8 +125,7 @@ impl PeerManager {
             ConfigEvent::DynamicNeighborDeleted { prefix, .. } => {
                 ("delete", "dynamic_neighbor", prefix.clone(), None)
             }
-            ConfigEvent::NeighborAdded { .. }
-            | ConfigEvent::PresenceAwareNeighborAdded { .. }
+            ConfigEvent::PresenceAwareNeighborAdded { .. }
             | ConfigEvent::NeighborDeleted { .. }
             | ConfigEvent::InterfaceOnlyNeighborDeleted { .. } => {
                 ("change", "neighbor", String::new(), None)

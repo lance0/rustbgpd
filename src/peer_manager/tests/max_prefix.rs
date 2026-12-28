@@ -108,7 +108,7 @@ async fn a_hold_after_a_failed_replacement_ends_with_a_file_without_the_neighbor
             let mut config = make_config(addr, 65002);
             config.interface = Some(MISSING_INTERFACE.to_string());
             config.scope_id = Some(42);
-            mgr.add_peer(config.clone(), false).await.unwrap();
+            mgr.add_peer(config.clone()).await.unwrap();
             if crashed {
                 while !mgr.session_crash_latched(&peer) {
                     mgr.record_session_crash(&peer, "test");

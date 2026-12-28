@@ -126,7 +126,7 @@ async fn change_during_a_turn(local: bool, full_queue: bool, policy_owed: bool) 
     mgr.validation_rx = Some(validation_rx);
     for resolved in config.resolved_neighbors().unwrap() {
         let neighbor = PeerManager::peer_manager_config_from_resolved(resolved, false);
-        mgr.add_peer(neighbor, false).await.unwrap();
+        mgr.add_peer(neighbor).await.unwrap();
     }
     let mut open = graceful_open(SOURCE_ASN);
     open.capabilities.extend([

@@ -1436,7 +1436,6 @@ async fn collision_existing_goes_idle_accepts_pending() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -1483,7 +1482,6 @@ async fn disable_peer_stays_disabled() {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::AddPeer {
         config: make_config(addr, 65002),
-        sync_config_snapshot: false,
         reply: reply_tx,
     })
     .await
@@ -4263,7 +4261,7 @@ async fn reconfigure_restore_after_a_failed_add_names_the_detached_session() {
     let mut original = make_config(addr, 65002);
     original.interface = Some(interface.to_string());
     original.scope_id = Some(42);
-    mgr.add_peer(original, false).await.unwrap();
+    mgr.add_peer(original).await.unwrap();
     mgr.disable_peer(peer.clone(), None).await.unwrap();
     let old = mgr.peers[&peer].session_id();
     let _outbound = super::policy_apply::register_rib_session_as(

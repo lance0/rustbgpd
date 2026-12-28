@@ -2393,9 +2393,7 @@ async fn configured_bfd_registration_partial_error_resyncs_and_ends_batch() {
     assert!(mgr.bfd_withholding(&first));
     assert!(!mgr.peers.contains_key(&key(later)));
     desired.borrow_and_update();
-    mgr.add_peer(make_config(later, 65002), false)
-        .await
-        .unwrap();
+    mgr.add_peer(make_config(later, 65002)).await.unwrap();
     assert!(
         desired.has_changed().unwrap(),
         "ordinary adds must no longer be batched"
@@ -2453,14 +2451,14 @@ async fn bfd_registration_preserves_disabled_delete_and_readd() {
     assert!(!mgr.bfd_withholding(&peer));
     mgr.delete_peer(key(peer), false).await.unwrap();
     assert!(!desired.borrow().sessions[0].enabled);
-    mgr.add_peer_with_admin_state(make_config(peer, 65002), false, false)
+    mgr.add_peer_with_admin_state(make_config(peer, 65002), false)
         .await
         .unwrap();
     assert!(!mgr.peers.get(&key(peer)).unwrap().enabled);
     assert!(!desired.borrow().sessions[0].enabled);
     assert!(!mgr.bfd_withholding(&peer));
     mgr.delete_peer(key(peer), false).await.unwrap();
-    mgr.add_peer(make_config(peer, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(peer, 65002)).await.unwrap();
     let readded_revision = {
         let session = &desired.borrow().sessions[0];
         assert!(session.enabled);

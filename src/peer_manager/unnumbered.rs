@@ -3540,7 +3540,7 @@ impl PeerManager {
             self.neighbor_counters
                 .insert(key.clone(), held.counters.clone());
         }
-        let added = self.add_peer_impl(config, false, enabled, true).await;
+        let added = self.add_peer_impl(config, enabled, true).await;
         self.port_mut(name).presence_reason = None;
         if let Err(error) = added {
             self.neighbor_counters.remove(&key);

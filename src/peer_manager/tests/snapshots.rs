@@ -678,9 +678,7 @@ async fn neighbor_counters_are_scoped_to_the_interface_bound_key() {
         let mut config = make_config(address, 65002);
         config.interface = Some(interface.to_string());
         config.scope_id = Some(scope_id);
-        mgr.add_peer_with_admin_state(config, false, false)
-            .await
-            .unwrap();
+        mgr.add_peer_with_admin_state(config, false).await.unwrap();
     }
     let (reset, quiet) = (
         scoped_key(address, "rustbgpd-test-a0"),
@@ -705,7 +703,7 @@ async fn neighbor_counters_survive_reconfigure_and_end_with_deletion() {
     let mut mgr = test_peer_manager();
     let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
     let peer = key(address);
-    mgr.add_peer_with_admin_state(make_config(address, 65002), false, false)
+    mgr.add_peer_with_admin_state(make_config(address, 65002), false)
         .await
         .unwrap();
     mgr.metrics.record_message_received("192.0.2.9", "update");
@@ -725,7 +723,7 @@ async fn neighbor_counters_survive_reconfigure_and_end_with_deletion() {
     let row = mgr.get_peer_info(&peer).await.unwrap();
     assert_eq!((row.messages_received, row.messages_sent), (1, 1));
     mgr.delete_peer(peer.clone(), false).await.unwrap();
-    mgr.add_peer_with_admin_state(make_config(address, 65002), false, false)
+    mgr.add_peer_with_admin_state(make_config(address, 65002), false)
         .await
         .unwrap();
     let row = mgr.get_peer_info(&peer).await.unwrap();
@@ -765,7 +763,7 @@ async fn a_stale_row_keeps_the_neighbor_lifetime_counters() {
     let mut mgr = test_peer_manager();
     let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
     let peer = key(address);
-    mgr.add_peer_with_admin_state(make_config(address, 65002), false, false)
+    mgr.add_peer_with_admin_state(make_config(address, 65002), false)
         .await
         .unwrap();
     let counters = &mgr.peers[&peer].transport_config.neighbor_counters;
@@ -852,7 +850,7 @@ async fn export_policy_totals_follow_the_interface_bound_neighbor() {
         config
     };
     for (interface, scope_id) in [("rustbgpd-test-e0", 51), ("rustbgpd-test-e1", 52)] {
-        mgr.add_peer_with_admin_state(config_on(interface, scope_id), false, false)
+        mgr.add_peer_with_admin_state(config_on(interface, scope_id), false)
             .await
             .unwrap();
     }
@@ -883,7 +881,7 @@ async fn export_policy_totals_follow_the_interface_bound_neighbor() {
         );
         let scope_id = if deleted == &eth0 { 51 } else { 52 };
         let interface = deleted.interface.as_deref().unwrap();
-        mgr.add_peer_with_admin_state(config_on(interface, scope_id), false, false)
+        mgr.add_peer_with_admin_state(config_on(interface, scope_id), false)
             .await
             .unwrap();
         assert_eq!(export_policy_row(&mgr, deleted).await, (0, 0));

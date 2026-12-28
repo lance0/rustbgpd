@@ -179,7 +179,7 @@ impl PeerManager {
                 .get(&addr)
                 .is_none_or(|(enabled, _)| *enabled);
             if let Err(e) = self
-                .add_peer_with_admin_state(cfg.clone(), false, was_enabled)
+                .add_peer_with_admin_state(cfg.clone(), was_enabled)
                 .await
             {
                 warn!(peer = %addr, error = %e, "reconcile: failed to re-add changed peer");
@@ -225,7 +225,7 @@ impl PeerManager {
         // Add new peers
         for cfg in added {
             let addr = PeerKey::new(cfg.address, cfg.interface.clone());
-            if let Err(e) = self.add_peer(cfg, false).await {
+            if let Err(e) = self.add_peer(cfg).await {
                 warn!(peer = %addr, error = %e, "reconcile: failed to add new peer");
                 failures.push(ReconcileFailure {
                     kind: ReconcileFailureKind::Add,

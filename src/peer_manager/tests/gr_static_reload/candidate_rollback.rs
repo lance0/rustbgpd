@@ -106,7 +106,7 @@ async fn rollback(llgr: bool, failure: Failure) {
     );
     config.llgr_stale_time = if llgr { 300 } else { 0 };
     let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(initial);
-    mgr.add_peer(config, false).await.unwrap();
+    mgr.add_peer(config).await.unwrap();
     let old = PeerManager::peer_manager_config_from_resolved(
         prior.resolve_neighbor(&prior.neighbors[0]).unwrap(),
         false,

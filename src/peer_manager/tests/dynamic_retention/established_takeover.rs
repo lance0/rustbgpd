@@ -1704,7 +1704,7 @@ async fn pre_open_hold_expiry_releases_the_dynamic_slot_without_a_dial() {
 async fn pre_open_close_reopens_the_candidate_slot_but_static_primary_retries() {
     let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
     // Start the configured peer on a real accepted socket, without dialing.
-    mgr.add_peer_with_admin_state(make_config(MEMBER, MEMBER_ASN), false, false)
+    mgr.add_peer_with_admin_state(make_config(MEMBER, MEMBER_ASN), false)
         .await
         .unwrap();
     mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = true;

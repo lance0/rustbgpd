@@ -551,7 +551,7 @@ async fn crashes_outside_the_window_do_not_latch() {
 #[tokio::test]
 async fn new_peers_export_a_zero_crash_counter() {
     let mut mgr = test_peer_manager();
-    mgr.add_peer(make_config(PEER, 65002), false).await.unwrap();
+    mgr.add_peer(make_config(PEER, 65002)).await.unwrap();
     assert_eq!(crash_count(&mgr), Some(0.0));
 }
 
@@ -563,7 +563,7 @@ async fn new_peers_export_a_zero_crash_counter() {
 async fn a_reconfigure_keeps_the_crash_latch_and_its_error() {
     let mut mgr = test_peer_manager();
     let mut config = make_config(PEER, 65002);
-    mgr.add_peer(config.clone(), false).await.unwrap();
+    mgr.add_peer(config.clone()).await.unwrap();
     mgr.peers
         .get_mut(&key(PEER))
         .unwrap()
@@ -603,7 +603,7 @@ async fn a_reconfigure_clearing_admin_down_keeps_a_crash_latched_peer_down() {
     let mut mgr = test_peer_manager();
     let mut config = make_config(PEER, 65002);
     config.admin_down = Some("maintenance".to_string());
-    mgr.add_peer(config.clone(), false).await.unwrap();
+    mgr.add_peer(config.clone()).await.unwrap();
     assert!(!mgr.peers[&key(PEER)].enabled);
     for _ in 0..SESSION_CRASH_LATCH {
         let trigger = install_crashing_primary(&mut mgr, &key(PEER));
