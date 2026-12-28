@@ -295,27 +295,28 @@ pub fn load_bearer_authorization(
     let Some(token_file) = token_file else {
         return Ok(None);
     };
-    let raw = std::fs::read_to_string(token_file)?;
-    let token = raw.trim_end();
-    if token.is_empty() {
-        return Err(std::io::Error::new(
+    let raw = std::fs::read(token_file)?;
+    let token = rustbgpd_api::credential_file::bearer_token_text(&raw).map_err(|error| {
+        let message = match error {
+            rustbgpd_api::credential_file::BearerTokenTextError::Empty => {
+                format!("token file is empty: {}", token_file.display())
+            }
+            rustbgpd_api::credential_file::BearerTokenTextError::NotCarryable => format!(
+                "invalid token file {}: the token must be one line of printable ASCII",
+                token_file.display()
+            ),
+        };
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+    })?;
+    let mut value = AsciiMetadataValue::try_from(format!("Bearer {token}")).map_err(|_| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("token file is empty: {}", token_file.display()),
-        ));
-    }
-    // Construction accepts non-ASCII bytes, but listeners refuse them.
-    let mut value = AsciiMetadataValue::try_from(format!("Bearer {token}"))
-        .ok()
-        .filter(|value| value.to_str().is_ok())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "invalid token file {}: the token must be one line of printable ASCII",
-                    token_file.display()
-                ),
-            )
-        })?;
+            format!(
+                "invalid token file {}: the token must be one line of printable ASCII",
+                token_file.display()
+            ),
+        )
+    })?;
     value.set_sensitive(true);
     Ok(Some(value))
 }

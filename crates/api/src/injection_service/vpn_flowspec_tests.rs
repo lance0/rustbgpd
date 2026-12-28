@@ -275,8 +275,7 @@ async fn vpn_flowspec_typed_or_raw_read_back_is_unchanged_with_interleaved_commu
         let service =
             InjectionService::new(rib_tx.clone(), AuthTier::OperatorOnly, Arc::clone(&leases));
         let rib = RibService::new(rib_tx.clone()).with_injection_leases(leases);
-        let rate = flowspec_action_to_ec(&flowspec_rate(123.0))
-            .unwrap()
+        let rate = flowspec_action_to_ec(&flowspec_rate(123.0), 0)
             .unwrap()
             .as_u64();
         let non_rts = [

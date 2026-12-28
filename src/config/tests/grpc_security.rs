@@ -1101,6 +1101,52 @@ fn grpc_token_file_must_be_non_empty() {
     assert!(matches!(err, ConfigError::InvalidGrpcConfig { .. }));
 }
 
+#[test]
+fn grpc_token_file_must_be_text_a_request_can_carry() {
+    let token_file = NamedTempFile::new().unwrap();
+    let toml_str = format!(
+        "{}\n[security.grpc]\nenforcement = \"tier\"\n\n[security.grpc.roles]\n\"automation.example\" = \"automation\"\n\n[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\ntoken_file = {:?}\nprincipal = \"automation.example\"\n",
+        valid_toml_no_grpc_security(),
+        token_file.path()
+    );
+    for (bytes, marker) in [
+        ("sécret\n".as_bytes(), "sécret"),
+        (b"two\nlines\n", "two"),
+        (b"control\x07token\n", "control"),
+        (b"secret\xff\n", "secret"),
+    ] {
+        fs::write(token_file.path(), bytes).unwrap();
+        let err = parse_strict(&toml_str).unwrap_err();
+        let ConfigError::InvalidGrpcConfig { reason } = err else {
+            panic!("expected InvalidGrpcConfig, got {err:?}");
+        };
+        assert!(reason.contains("grpc_tcp.token_file"), "{reason}");
+        assert!(
+            reason.contains(&token_file.path().display().to_string()),
+            "{reason}"
+        );
+        assert!(reason.contains("one line of printable ASCII"), "{reason}");
+        assert!(!reason.contains(marker), "{reason}");
+    }
+
+    fs::write(token_file.path(), b"secret \r\n").unwrap();
+    parse_strict(&toml_str).expect("one printable line with trailing whitespace is accepted");
+
+    let uds = NamedTempFile::new().unwrap();
+    fs::write(uds.path(), "sécret\n").unwrap();
+    let toml_str = format!(
+        "{}\n[security.grpc]\nenforcement = \"tier\"\n\n[security.grpc.roles]\n\"automation.example\" = \"automation\"\n\n[global.telemetry.grpc_uds]\npath = \"/tmp/rustbgpd-uds-token-test.sock\"\ntoken_file = {:?}\nprincipal = \"automation.example\"\n",
+        valid_toml_no_grpc_security(),
+        uds.path()
+    );
+    let err = parse_strict(&toml_str).unwrap_err();
+    let ConfigError::InvalidGrpcConfig { reason } = err else {
+        panic!("expected InvalidGrpcConfig, got {err:?}");
+    };
+    assert!(reason.contains("grpc_uds.token_file"), "{reason}");
+    assert!(!reason.contains("sécret"), "{reason}");
+}
+
 // ── Tier gRPC enforcement (legacy mode removed in v0.63.0) ───────────
 
 #[test]

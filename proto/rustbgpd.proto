@@ -4951,10 +4951,13 @@ message AddFlowSpecRequest {
   // types, and a rule encoding to more than 4095 NLRI bytes, return
   // INVALID_ARGUMENT, as does a value wider than its component's field.
   repeated FlowSpecComponent components = 2;
-  // traffic_rate, traffic_rate_packets, traffic_action and traffic_marking
-  // at most once each; redirect and redirect_ip may repeat with distinct
-  // values. A second single-valued action or an identical action returns
-  // INVALID_ARGUMENT.
+  // Every entry must set a supported oneof action. An entry with no action
+  // set, including one an older daemon cannot decode from a newer client,
+  // returns INVALID_ARGUMENT naming its zero-based index; an empty list is
+  // allowed. traffic_rate, traffic_rate_packets, traffic_action and
+  // traffic_marking may appear at most once each; redirect and redirect_ip
+  // may repeat with distinct values. A second single-valued action or an
+  // identical action returns INVALID_ARGUMENT.
   repeated FlowSpecAction actions = 3;
   repeated uint32 communities = 4;
   // Raw extended communities, sent alongside those built from actions.

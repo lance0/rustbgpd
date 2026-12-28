@@ -2548,11 +2548,14 @@ fn parse_bitmask_value(s: &str, label: &str) -> Result<Vec<BitmaskMatch>, Status
 /// Convert a proto `FlowSpecAction` into a wire `ExtendedCommunity`.
 fn flowspec_action_to_ec(
     action: &proto::FlowSpecAction,
-) -> Result<Option<ExtendedCommunity>, Status> {
+    index: usize,
+) -> Result<ExtendedCommunity, Status> {
     use rustbgpd_wire::flowspec::FlowSpecAction;
-    let Some(ref inner) = action.action else {
-        return Ok(None);
-    };
+    let inner = action.action.as_ref().ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "actions[{index}]: action is not set or is not supported by this daemon"
+        ))
+    })?;
     let wire_action = match inner {
         proto::flow_spec_action::Action::TrafficRate(r) => FlowSpecAction::TrafficRateBytes {
             asn: 0,
@@ -2582,14 +2585,16 @@ fn flowspec_action_to_ec(
                 rate: parse_flowspec_rate(r.rate, "traffic_rate_packets.rate")?,
             }
         }
-        proto::flow_spec_action::Action::Redirect(r) => return parse_redirect(&r.route_target),
+        proto::flow_spec_action::Action::Redirect(r) => {
+            return parse_redirect(&r.route_target);
+        }
         proto::flow_spec_action::Action::RedirectIp(_) => {
             return Err(Status::invalid_argument(
                 "redirect_ip requires family-aware community construction",
             ));
         }
     };
-    Ok(Some(ExtendedCommunity::from_flowspec_action(&wire_action)))
+    Ok(ExtendedCommunity::from_flowspec_action(&wire_action))
 }
 
 /// RFC 8955 §7.1/§7.2: a rate MUST NOT be encoded negative, and the encoder
@@ -2629,7 +2634,7 @@ fn push_typed_flowspec_actions(
 ) -> Result<(), Status> {
     let mut typed_ecs = std::collections::HashSet::new();
     let mut typed_ipv6_ecs = std::collections::HashSet::new();
-    for action in actions {
+    for (index, action) in actions.iter().enumerate() {
         let fresh = if let Some(proto::flow_spec_action::Action::RedirectIp(target)) =
             &action.action
         {
@@ -2650,11 +2655,10 @@ fn push_typed_flowspec_actions(
                     typed_ipv6_ecs.insert(ec)
                 }
             }
-        } else if let Some(ec) = flowspec_action_to_ec(action)? {
+        } else {
+            let ec = flowspec_action_to_ec(action, index)?;
             ecs.push(ec);
             typed_ecs.insert(ec)
-        } else {
-            true
         };
         if !fresh {
             return Err(Status::invalid_argument(
@@ -2671,7 +2675,12 @@ fn push_typed_flowspec_actions(
 /// redirects.
 fn reject_repeated_flowspec_actions(actions: &[proto::FlowSpecAction]) -> Result<(), Status> {
     let mut seen = 0_u8;
-    for inner in actions.iter().filter_map(|action| action.action.as_ref()) {
+    for (index, action) in actions.iter().enumerate() {
+        let inner = action.action.as_ref().ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "actions[{index}]: action is not set or is not supported by this daemon"
+            ))
+        })?;
         let (bit, name) = flowspec_action_kind(inner);
         if seen & bit != 0 {
             return Err(Status::invalid_argument(format!(
@@ -2716,12 +2725,12 @@ fn parse_redirect_ip(address: &str) -> Result<IpAddr, Status> {
 /// RFC 7674 redirect communities. The Route Target grammar picks the form;
 /// RFC 5396 asdot (`high.low:value`) selects the 4-octet-AS form for any ASN,
 /// which is how a listing renders one whose ASN fits in 16 bits.
-fn parse_redirect(s: &str) -> Result<Option<ExtendedCommunity>, Status> {
+fn parse_redirect(s: &str) -> Result<ExtendedCommunity, Status> {
     // RFC 7674 keeps the RT layout under types 0x80-0x82 and subtype 0x08.
     let mut bytes = parse_flowspec_route_target(s)?.as_u64().to_be_bytes();
     bytes[0] |= 0x80;
     bytes[1] = 0x08;
-    Ok(Some(ExtendedCommunity::new(u64::from_be_bytes(bytes))))
+    Ok(ExtendedCommunity::new(u64::from_be_bytes(bytes)))
 }
 
 fn parse_flowspec_route_target(s: &str) -> Result<ExtendedCommunity, Status> {
@@ -6217,11 +6226,7 @@ mod tests {
     }
 
     fn rate_ec(rate: f32) -> Vec<ExtendedCommunity> {
-        vec![
-            flowspec_action_to_ec(&flowspec_rate(rate))
-                .unwrap()
-                .unwrap(),
-        ]
+        vec![flowspec_action_to_ec(&flowspec_rate(rate), 0).unwrap()]
     }
 
     /// A read service holding a one-peer managed roster, as the daemon's
@@ -6966,8 +6971,7 @@ mod tests {
     }
 
     fn redirect_action(route_target: &str) -> Result<FlowSpecAction, Status> {
-        Ok(flowspec_action_to_ec(&flowspec_redirect(route_target))?
-            .unwrap()
+        Ok(flowspec_action_to_ec(&flowspec_redirect(route_target), 0)?
             .as_flowspec_action()
             .expect("a redirect community"))
     }
@@ -7108,7 +7112,7 @@ mod tests {
         assert_eq!(route.actions, actions);
         let raw: Vec<u64> = actions
             .iter()
-            .map(|action| flowspec_action_to_ec(action).unwrap().unwrap().as_u64())
+            .map(|action| flowspec_action_to_ec(action, 0).unwrap().as_u64())
             .collect();
         assert_eq!(route.extended_communities, raw);
 
@@ -7198,7 +7202,7 @@ mod tests {
             expected_raw.extend(
                 actions
                     .iter()
-                    .map(|action| flowspec_action_to_ec(action).unwrap().unwrap().as_u64()),
+                    .map(|action| flowspec_action_to_ec(action, 0).unwrap().as_u64()),
             );
             assert_eq!(route.extended_communities, expected_raw);
         }

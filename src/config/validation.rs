@@ -4730,14 +4730,18 @@ fn validate_grpc_token_file(
         field_name,
         rustbgpd_api::credential_file::CredentialKind::Secret,
     )?;
-    let token = std::str::from_utf8(&bytes).map_err(|_| ConfigError::InvalidGrpcConfig {
-        reason: format!("{field_name} {path:?} is not valid UTF-8"),
+    rustbgpd_api::credential_file::bearer_token_text(&bytes).map_err(|error| {
+        ConfigError::InvalidGrpcConfig {
+            reason: match error {
+                rustbgpd_api::credential_file::BearerTokenTextError::Empty => {
+                    format!("{field_name} {path:?} must contain a non-empty token")
+                }
+                rustbgpd_api::credential_file::BearerTokenTextError::NotCarryable => {
+                    format!("{field_name} {path:?}: the token must be one line of printable ASCII")
+                }
+            },
+        }
     })?;
-    if token.trim_end().is_empty() {
-        return Err(ConfigError::InvalidGrpcConfig {
-            reason: format!("{field_name} {path:?} must contain a non-empty token"),
-        });
-    }
     Ok(())
 }
 

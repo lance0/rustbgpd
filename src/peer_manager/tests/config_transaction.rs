@@ -41,6 +41,10 @@ fn the_plan_text_says_in_plain_words_what_can_be_applied() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one plan fixture checks member retention, global policy definitions and label updates together"
+)]
 async fn transaction_plan_retains_missing_interface_member() {
     assert!(nix::net::if_::if_nametoindex("rbgp-missing").is_err());
     let mut mgr = test_peer_manager();
@@ -61,6 +65,9 @@ hold_time = 90
 [policy.definitions.f]
 default_action = "permit"
 
+[policy.definitions.unused]
+default_action = "deny"
+
 [[neighbors]]
 address = "fe80::5"
 interface = "rbgp-missing"
@@ -74,7 +81,7 @@ import_policy_chain = ["f"]
     let (rib_tx, mut rib_rx) = mpsc::channel(4);
     mgr.rib_tx = rib_tx;
     let responder = tokio::spawn(async move {
-        for _ in 0..6 {
+        for _ in 0..7 {
             let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await else {
                 panic!("transaction plan snapshot query missing");
             };
@@ -101,6 +108,32 @@ import_policy_chain = ["f"]
         changed
             .supported_sections
             .contains(&"[policy] live impact".to_string())
+    );
+    let global_only = mgr
+        .plan_config_transaction(
+            &initial.replace(
+                "[policy.definitions.unused]\ndefault_action = \"deny\"",
+                "[policy.definitions.unused]\ndefault_action = \"permit\"",
+            ),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        global_only.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+    );
+    assert_eq!(
+        global_only.supported_sections,
+        vec!["[policy] definitions".to_string()]
+    );
+    assert!(
+        global_only
+            .human_text
+            .contains("Policy definitions: definition \"unused\" changed."),
+        "{}",
+        global_only.human_text
     );
     // A label rebuilds no session, so it needs no interface.
     let label = "remote_asn = 65005\ndescription = \"changed\"";

@@ -968,14 +968,17 @@ becomes `max_tier` set to the stricter of `"sensitive_read"` and any existing
 a listener.
 
 **Token file lifecycle:** When `token_file` is configured, the file must exist
-and contain a non-empty token at daemon startup. SIGHUP re-reads the bytes behind
-the unchanged path as part of the all-listener credential generation. New RPCs
-on existing HTTP/2 connections use the new token; already-admitted streaming
-RPCs continue. Invalid or missing material rejects the whole credential reload.
-Use a single line of printable ASCII for the token. The file check accepts
-nonempty UTF-8 after trimming trailing whitespace, including a truncated
-token or text that clients cannot send as authorization metadata. Avoid
-rewriting the live file in place.
+and contain a non-empty token at daemon startup. Trailing whitespace is trimmed;
+the remaining token must be one line of printable ASCII, using only bytes an
+HTTP authorization metadata value can carry. A file whose text no request can
+carry — for example non-ASCII text, invalid UTF-8, or an embedded control
+character — is refused at config load, startup, SIGHUP and in `rustbgpd
+--check`; the error names the listener, the config field and the file, and never
+prints the token text. SIGHUP re-reads the bytes behind the unchanged path as
+part of the all-listener credential generation. New RPCs on existing HTTP/2
+connections use the new token; already-admitted streaming RPCs continue.
+Invalid or missing credential material rejects the credential reload and keeps
+the last-known-good generation active. Avoid rewriting the live file in place.
 Changing the path or enabling/disabling token auth remains restart-required.
 
 <a id="grpc-credential-file-permissions"></a>
@@ -8175,7 +8178,7 @@ quoting it:
 | On an enabled UDS listener, `grpc_uds.path` must be absolute and must not contain `..` components | `invalid gRPC config` |
 | `grpc_uds.mode` must be <= `0o777` when `grpc_uds` is enabled | `invalid gRPC config` |
 | `grpc_*.max_tier` must be `read`, `sensitive_read`, `mutating`, or `operator_only` | TOML parse error |
-| On an enabled listener, a configured `grpc_*.token_file` must exist, be readable, and contain a non-empty token | `invalid gRPC config` |
+| On an enabled listener, a configured `grpc_*.token_file` must exist, be readable, and contain a non-empty token of one line of printable ASCII | `invalid gRPC config` |
 | On an enabled listener, a configured `grpc_*.principal` must not be empty | `invalid gRPC config` |
 | On an enabled TCP listener, `grpc_tcp.principal` requires `grpc_tcp.token_file` and is rejected with mTLS because client certificates supply the principal | `invalid gRPC config` |
 | `security.grpc.enforcement = "tier"` requires every enabled listener to have mTLS, an explicit role-mapped principal, or an owner-only UDS mode (implicit `local-operator`); all problems are reported in one error with a paste-ready fix | `invalid gRPC config` |
