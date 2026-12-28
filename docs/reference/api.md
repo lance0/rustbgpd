@@ -3265,8 +3265,11 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.RibService/ListFlowSpecRoutes
 ```
 
-`ADDRESS_FAMILY_UNSPECIFIED` (0) selects only global IPv4 and IPv6 FlowSpec
-(SAFI 133), in every view: selected, local intent, received and advertised.
+These calls list **selected** rules. For the controller's own injections,
+set `received_peer_address` to `0.0.0.0` instead of leaving it unset
+([example](#flowspec-injection-contract)). The family selector narrows one
+view at a time: `ADDRESS_FAMILY_UNSPECIFIED` (0) includes global IPv4 and
+IPv6 FlowSpec (SAFI 133).
 The explicit global families also exclude VPN rules. Select
 `ADDRESS_FAMILY_L3VPN_IPV4_FLOWSPEC` (13) or
 `ADDRESS_FAMILY_L3VPN_IPV6_FLOWSPEC` (14) to read the corresponding VPN

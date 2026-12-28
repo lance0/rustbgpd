@@ -6,7 +6,21 @@ Find the guide, reference, or evidence for the task at hand.
 
 ## Contents
 
-[Tutorials](#tutorials) · [How-to](#how-to) · [Reference](#reference) · [Explanation](#explanation) · [Evidence](#evidence) · [Project](#project)
+[On call](#on-call) · [Tutorials](#tutorials) · [How-to](#how-to) · [Reference](#reference) · [Explanation](#explanation) · [Evidence](#evidence) · [Project](#project)
+
+## On call
+
+| Symptom or task | Start here |
+|---|---|
+| Session up, zero routes | Check [negotiated families](reference/operations.md#check-session-status) with `rbgp neighbor PEER`, then [rejections](how-to/explain.md#filtered-routes) with `rbgp rib received PEER --rejected`. |
+| Missing prefix | [Why did this path win?](how-to/explain.md#best-path-explain) · [Did we advertise it to this member or client?](how-to/explain.md#export-explain) · [Which import rule matched?](how-to/explain.md#import-explain) · [Rule hit counters](reference/rpol-language.md#live-per-term-policy-counters) |
+| Exchange member | [Transparent ASN and next hop, alternate paths](cookbook/route-server.md) · [Skip one ASN with a large community](cookbook/route-server.md#member-set-control-communities) · [Prefix limits and warnings](reference/operations.md#peer-max-prefix-exceeded) · [RPKI and ROA changes](cookbook/route-server.md#before-the-first-rpki-table-arrives) |
+| Member sessions | [Share timers](reference/configuration.md#peer-groups) · [Refresh without a reset](reference/operations.md#refresh-inbound-re-evaluate-import-policy) · [Maintenance and shutdown reason](reference/operations.md#enable--disable-a-peer) · [Compare with BIRD without advertising](cookbook/route-server-shadow-pilot.md#zero-blast-radius-precisely) |
+| Route reflector | [iBGP clients, cluster ID and next hop](reference/configuration.md#route-reflector-rfc-4456) · [Loops and missing routes](cookbook/route-reflector.md#failure-modes) · [Send two paths with Add-Path](cookbook/route-reflector.md#prepare-for-the-failure-of-an-exit) · [Stale routes after restart](reference/operations.md#graceful-restart) · [Compare reflectors](cookbook/route-reflector.md#shadow-trial) |
+| FlowSpec | [Enable IPv4 or IPv6 and check limits](reference/configuration.md#flowspec-rfc-8955) · [List, drop, rate-limit or withdraw](how-to/common-tasks.md#flowspec-rules) · [Expiry and replay after restart](how-to/migrate-gobgp-grpc-clients.md#handle-controller-and-daemon-restarts) |
+| Change the daemon | [Check a file without starting](how-to/deployment.md#config-validation-workflow) · [Preview resets, reload or check what stayed active](how-to/deployment.md#operational-checks) · [Automatic rollback if you lose access](../crates/cli/README.md#config-transactions) · [Undo a config change](reference/operations.md#the-transactional-quartet-check-compare-commit-confirmed-rollback) · [Upgrade or roll back the binary](how-to/deployment.md#package-upgrade-and-rollback) |
+| Monitoring | [Which alerts should page?](how-to/grafana.md#alert-rules) · [Readiness vs liveness](reference/operations.md#http-probes) · [JSON logs](reference/configuration.md#globaltelemetry) · [Limit MRT dumps on disk](reference/configuration.md#retention-and-disk-growth) |
+| Remote access | [Read-only looking glass](reference/security.md#looking-glass-adapter) · [CLI CA and client certificate](../crates/cli/README.md#connection-and-authentication) · [Rotate the server certificate](reference/configuration.md#globaltelemetrygrpc_tcp) |
 
 ## Tutorials
 
@@ -14,7 +28,7 @@ Learn by running a small example.
 
 | Page | Scope |
 |------|-------|
-| [Quickstart](tutorials/quickstart.md) | Start a daemon, establish a session, and use the CLI. |
+| [Quickstart](tutorials/quickstart.md) | [Bring up one test peer](tutorials/quickstart.md#bring-up-a-test-peer) and [verify the session](tutorials/quickstart.md#4-verify) with `rbgp summary`. |
 | [Operator labs](tutorials/operator-labs.md) | Introduce a local policy fault, explain the rejected routes, and recover. |
 | [Docker Compose demo](../examples/docker-compose/README.md) | Run rustbgpd and an FRR peer together. |
 | [EVPN leaf example](../examples/evpn-vtep-leaf/README.md) | Follow a leaf-mode configuration walkthrough. |
@@ -25,12 +39,12 @@ Follow a procedure for a specific task.
 
 | Page | Scope |
 |------|-------|
-| [Common tasks](how-to/common-tasks.md) | Manage exchange members, reflector clients, and FlowSpec rules. |
+| [Common tasks](how-to/common-tasks.md) | [Member timers, refresh and maintenance](how-to/common-tasks.md#exchange-members), [filters](how-to/common-tasks.md#exchange-filters-and-routes), [reflector clients](how-to/common-tasks.md#route-reflector-clients), and [FlowSpec rules](how-to/common-tasks.md#flowspec-rules). |
 | [Size a host](how-to/size-a-host.md) | Estimate memory, CPU, disk and file limits for a route server, reflector or FlowSpec controller. |
 | [Deployment](how-to/deployment.md) | Install, validate, reload, upgrade, [rotate keys or replace a router](how-to/deployment.md#rotate-keys-or-replace-a-router). |
 | [Explain route decisions](how-to/explain.md) | Find why a route was selected, rejected, or advertised. |
 | [Check a config against recorded routes](how-to/offline-import-check.md) | See what the import side accepts before a member connects. |
-| [Compare advertised routes](how-to/ribdiff.md) | Compare a shadow route server with the incumbent. |
+| [Compare advertised routes](how-to/ribdiff.md) | Compare route servers or [two reflector captures](how-to/ribdiff.md#compare-two-wire-captures). |
 | [Migrate GoBGP gRPC clients](how-to/migrate-gobgp-grpc-clients.md) | Port route injection, RIB queries, event streams, and FlowSpec rules. |
 | [Settlement watchdog](how-to/settlement-watchdog.md) | Recover when configuration settlement cannot be proved. |
 | [EVPN VTEP setup](how-to/evpn-vtep-setup.md) | Prepare bridge, VXLAN, and VRF interfaces. |
@@ -47,11 +61,11 @@ Follow a procedure for a specific task.
 | [IXP route server](cookbook/route-server.md) | Configure members and policy by hand. |
 | [IXP filter pipeline](cookbook/ixp-filter-pipeline.md) | Keep an ARouteServer configuration workflow. |
 | [IXP Manager route server](cookbook/ixp-manager-route-server.md) | Provision from IXP Manager and manage activation. |
-| [Route-server shadow pilot](cookbook/route-server-shadow-pilot.md) | Evaluate beside an incumbent without taking authority. |
+| [Route-server shadow pilot](cookbook/route-server-shadow-pilot.md) | Compare routes beside BIRD or OpenBGPD [without advertising to members](cookbook/route-server-shadow-pilot.md#zero-blast-radius-precisely). |
 | [Route-server migration](cookbook/route-server-migration.md) | Plan a shadow trial, cutover, and rollback. |
 | [MANRS IXP Action 1](cookbook/manrs-ixp-action1.md) | Map the requirements to configuration and verification. |
 | [Controller and monitoring feed](cookbook/monitoring-feed.md) | Export BMP, live events, and MRT. |
-| [EVPN fabric route reflector](cookbook/evpn-fabric-rr.md) | Reflect EVPN routes in a leaf/spine fabric. |
+| [EVPN fabric route reflector](cookbook/evpn-fabric-rr.md) | Reflect EVPN between leaves without setting up VXLAN on the reflector. |
 | [Policy quickstart](cookbook/policy-quickstart.md) | Test and activate a typed routing policy. |
 | [Backup route with conditional advertisement](cookbook/conditional-advertisement-backup.md) | Announce to a backup upstream only while the primary route is gone. |
 | [SONiC sidecar](cookbook/sonic-sidecar.md) | Inject routes into a SONiC switch through its own FRR; tested on a virtual switch. |

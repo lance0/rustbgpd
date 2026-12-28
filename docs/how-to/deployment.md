@@ -4,11 +4,9 @@
 
 Install, operate, and upgrade rustbgpd.
 
-This is the end-to-end operator runbook: install, run, validate,
-reload, observe, and upgrade. It's intentionally smaller than the M-
-series interop matrix in [`INTEROP.md`](../interop.md) — that document
-proves rustbgpd interops cleanly with FRR / BIRD / GoBGP, this one gets
-*your* daemon onto *your* box.
+[Check a config](#config-validation-workflow), [reload a running daemon](#operational-checks),
+[undo a config change](../reference/operations.md#the-transactional-quartet-check-compare-commit-confirmed-rollback),
+or [upgrade and roll back a package](#package-upgrade-and-rollback).
 
 For deeper references:
 
@@ -959,6 +957,11 @@ provenance, not kernel-enforced exclusivity).
 
 ### Operational checks
 
+Before replacing the file, run `sudo rbgp config diff FILE` on your candidate.
+Look for `session reset` under each neighbor. For automatic rollback if you
+lose access, use [confirmed apply](../../crates/cli/README.md#config-transactions)
+instead of a reload.
+
 To change an existing neighbor, edit its `[[neighbors]]` entry in
 `/etc/rustbgpd/config.toml`, for example add `hold_time = 30`, and run
 `sudo rbgp reload`. `rbgp neighbor ADDRESS add` only adds a neighbor. To see
@@ -979,6 +982,12 @@ sudo rbgp config diff /etc/rustbgpd/config.toml  # installed file vs running con
 sudo rbgp prepare-restart && sudo systemctl restart rustbgpd  # request route retention during restart
 sudo systemctl restart rustbgpd      # full restart (state drained)
 ```
+
+If broken TOML caused `rejected_no_effect`, the previous config still runs.
+Inspect it with `sudo rbgp config effective` (secrets redacted). [Undo the
+file edit](../reference/configuration.md#undo-an-edit-of-the-config-file) before
+restarting. For `known_partial`, check [which changes took effect](../reference/operations.md#configuration-reload-sighup)
+rather than assuming a rollback.
 
 [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
 explains which neighbors keep the routes and for how long.
@@ -2118,6 +2127,11 @@ contents. To revert a file rotation, restore the files and send SIGHUP.
    checking the rules at the receivers.
 
 ## Package upgrade and rollback
+
+Keep the current package and a private copy of its working config and
+referenced files. Before you [roll back](#rollback), check the intended
+config with the **old** binary. A newer daemon can write fields the old
+one cannot read.
 
 This is the canonical procedure for the release `.deb` and `.rpm` packages.
 The package scripts create the service user and run `systemctl daemon-reload`;

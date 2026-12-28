@@ -4,13 +4,8 @@
 
 Find the `rbgp` command that explains each stage of a route decision.
 
-Every stage of a route's life through the daemon can explain itself,
-from the live RIB, in one command — no debug rebuild, no external
-looking-glass daemon, no packet capture. This page is the catalog:
-which question you have, which command answers it, and what the answer
-looks like. Deep semantics live in
-[OPERATIONS.md](../reference/operations.md); this page gets you to the right
-command.
+For a missing prefix, first check [what we rejected](#filtered-routes),
+then [which path won](#best-path-explain) and [what we advertised](#export-explain).
 
 Every command below also takes `--json` for scripting and portal
 backends.
@@ -53,6 +48,10 @@ for the distinction from malformed Prefix-SID handling and the
 
 <a id="best-path-explain--decisive-comparison-attribution"></a>
 ## Best-path explain
+
+Run `rbgp rib --prefix PREFIX --explain` to compare the winner with each
+alternative. If the earlier stale and validation checks tie, higher local
+preference wins before shorter AS path.
 
 Best-path and export explanations infer IPv4 or IPv6 from the exact prefix.
 An optional `--family` must be a matching IPv4/IPv6 unicast alias; conflicting
@@ -118,11 +117,12 @@ Details: [OPERATIONS.md](../reference/operations.md#explain-a-best-path-decision
 <a id="export-explain--the-full-gate-ladder-from-the-real-export-body"></a>
 ## Export explain
 
-Why did (or didn't) this exact prefix reach this exact peer? The
-answer is produced by a read-only dry run of the *same staging body*
-live distribution executes — update groups, split horizon per member,
-and all — so it cannot drift from what the wire does. The peer must be
-registered for outbound updates; a configured peer that is down or whose
+Check `rbgp rib --prefix PREFIX advertised PEER` for the committed export.
+Add `--explain` to see where the current decision stops. A matching export
+filter alone does not prove an advertisement. Neither the dry run nor the
+advertised table proves receipt: check the other router for that.
+
+The peer must be registered for outbound updates. A peer that is down or whose
 outbound registration is still pending returns `NOT_FOUND`
 (`not found: peer not registered for outbound updates`).
 
@@ -265,9 +265,11 @@ then use `--explain-peer <client>` for the candidate-by-candidate comparison.
 <a id="import-explain--the-per-session-decision-cache"></a>
 ## Import explain
 
-What did import policy decide when this prefix arrived from this
-peer — including paths that were denied and are therefore *not in the
-RIB anymore*?
+To find the rule that rejected a member's prefix, run
+`rbgp policy explain --neighbor PEER --prefix PREFIX --direction import`.
+This reads the recorded decision without changing policy. A dry run on
+accepted routes cannot explain a route that never entered the RIB. If you
+have a recording instead, [check the import offline](offline-import-check.md).
 
 This one is **opt-in**. It is backed by a bounded decision cache held
 **per session**, so its memory cost multiplies by peer count, and a

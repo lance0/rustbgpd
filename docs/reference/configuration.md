@@ -855,8 +855,10 @@ removing another listener's endpoint.
 
 ### `[global.telemetry.grpc_tcp]`
 
-Optional TCP gRPC listener. Use this only when you need remote access or
-container/network exposure.
+Optional TCP gRPC listener for remote or container access. To rotate a
+server certificate without resetting BGP sessions, replace the complete
+credential set at the same paths, reload, and test a new connection.
+Changing the paths requires a restart.
 
 | Field        | Type   | Required | Default | Description |
 |--------------|--------|----------|---------|-------------|
@@ -4236,6 +4238,11 @@ apply. See [ADR-0035](../adr/0035-flowspec.md).
 
 #### Limits and memory growth
 
+There is no outbound FlowSpec rule count limit. If your upstream sets a
+maximum, enforce it in the controller. The `max_prefixes_out_*` limits cover
+unicast only. Check exports with `rbgp flowspec advertised PEER -a ipv4_flowspec`
+or use `-a ipv6_flowspec`.
+
 Received FlowSpec rules are unbounded unless the neighbor configures an
 enforcing limit with `max_prefixes_ipv4_flowspec`, `max_prefixes_ipv6_flowspec`,
 or the aggregate `max_prefixes`; set them for a FlowSpec peer that is not fully
@@ -4365,6 +4372,12 @@ or gRPC does not start reflecting until rustbgpd restarts, and the SIGHUP
 reports `cluster_id (derived)` as restart-required until then. iBGP-learned
 routes from clients are reflected to all iBGP peers, while routes from
 non-clients go to clients only.
+
+For ordinary unicast reflection the next hop stays unchanged unless policy
+rewrites it. Check that clients can [reach the original next hop](../cookbook/route-reflector.md#failure-modes).
+Reflection alone does not [install routes in Linux](#fib_tables).
+If the incoming CLUSTER_LIST already contains this reflector's cluster ID,
+look for `rr_loop` in `rbgp rib received PEER --rejected`.
 
 <!-- reflector-config:unicast -->
 
@@ -5866,6 +5879,10 @@ set_community_add = ["65001:100"]
 ```
 
 ### Prefix length matching
+
+To reject just the default route, put `action = "deny"` with
+`prefix = "0.0.0.0/0"` before broader permits in the member's import policy.
+Use a separate `::/0` entry for IPv6. Omit `ge` and `le` on both.
 
 Without `ge`/`le`, only exact prefix-length matches count. With them, a route
 matches if its prefix falls within the given network *and* its mask length is
