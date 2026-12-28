@@ -4931,3 +4931,53 @@ async fn gr_stale_gauge_sums_evpn_and_unicast_through_receipts_and_sweeps() {
         assert_eq!(gr_gauges(&manager, source), expected);
     }
 }
+
+/// The last sweep of a replaced peer handle does not write over the gauges
+/// that its successor owns, and leaves no state behind.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_of_a_replaced_handle_leaves_its_successors_gauges_alone() {
+    let source_ip = Ipv4Addr::new(10, 0, 0, 62);
+    let endpoint = crate::PeerEndpoint::new(IpAddr::V4(source_ip), None);
+    let peer = PeerId::allocate(endpoint.clone());
+    let _successor = PeerId::allocate(endpoint);
+    let (_tx, mut manager) = direct_manager(None);
+    let _out = establish_peer(&mut manager, peer);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 62, 0), 24);
+    let mut unicast = make_route(prefix, source_ip);
+    unicast.peer = peer;
+    let mut evpn = make_evpn_imet(source_ip, 620);
+    evpn.peer = peer;
+    let mut update = super::lifecycle::test_session_routes_received(peer, 0, vec![unicast]);
+    if let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update {
+        evpn_announced.push(evpn);
+    }
+    manager.handle_update(update);
+    drain_route_chunks(&mut manager);
+    let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::L2Vpn, Safi::Evpn)];
+    let llgr = families
+        .iter()
+        .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
+            afi,
+            safi,
+            forwarding_preserved: true,
+            stale_time: 10,
+        });
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        session_id: 0,
+        peer,
+        restart_time: 2,
+        stale_routes_time: 5,
+        gr_families: families.clone(),
+        peer_notification_gr: false,
+        peer_llgr_capable: true,
+        peer_llgr_families: llgr.collect(),
+        llgr_stale_time: 10,
+    });
+    peer.supersede();
+    manager.sweep_gr_stale(peer);
+    assert_eq!(gr_gauges(&manager, peer), (1.0, 2.0));
+    manager.sweep_llgr_stale(peer, &families);
+    assert_eq!(gr_gauges(&manager, peer), (1.0, 2.0));
+    assert!(!manager.llgr_peer_config.contains_key(&peer));
+    assert!(!manager.ribs.contains_key(&peer));
+}

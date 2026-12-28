@@ -2373,6 +2373,30 @@ fn received_flowspec_attributes_are_interned_across_updates() {
     assert!(stored.iter().all(|set| Arc::ptr_eq(set, stored[0])));
 }
 
+/// A leased rule injected again after its lease ran out, before the sweep,
+/// starts a new lease that the old one's expiry does not end.
+#[tokio::test(start_paused = true)]
+async fn a_leased_rule_injected_after_expiry_starts_a_new_lease() {
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let route = local_flowspec_route(vec![]);
+    let mut generations = Vec::new();
+    for _ in 0..2 {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::InjectLeasedFlowSpec {
+            route: route.clone(),
+            owner: "ctl".to_string(),
+            lease_seconds: 5,
+            reply,
+        });
+        generations.push(response.try_recv().unwrap().unwrap().1);
+        tokio::time::advance(Duration::from_secs(6)).await;
+    }
+    assert_ne!(generations[0], generations[1]);
+    let key = route.selection_key();
+    assert!(manager.loc_rib.get_flowspec(&key).is_some());
+}
+
 #[tokio::test]
 async fn error_means_unchanged_absent_flowspec_withdraw_leaves_pages_and_local_rib_unchanged() {
     let (_tx, rx) = mpsc::channel(1);
