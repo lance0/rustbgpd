@@ -6092,7 +6092,7 @@ mod inbound_row_tests {
     async fn held_route_keeps_its_armed_fleet_acquisition() {
         let (mut session, _rx) = test_session(65002);
         let fleet = FleetIngest::with_rows(16);
-        let _held = fleet.acquire(16).await.unwrap();
+        let held = fleet.acquire(16).await.unwrap();
         session.set_fleet_ingest(fleet.clone());
         session.ingest_budget = Some(rustbgpd_rib::ingest_budget::IngestBudget::new());
         let permit = session
@@ -6119,7 +6119,7 @@ mod inbound_row_tests {
         let _competitor = fleet
             .admit_or_queue(&mut other_update, rows)
             .expect("queued behind the armed head");
-        drop(_held);
+        drop(held);
         assert!(!session.take_fleet_rows(&mut update));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
