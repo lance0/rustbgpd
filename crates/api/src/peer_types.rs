@@ -1784,15 +1784,6 @@ pub enum PeerManagerCommand {
     ListDynamicRanges {
         reply: oneshot::Sender<Vec<DynamicNeighborInfo>>,
     },
-    /// Remove a dynamic neighbor range at runtime. Does not tear down
-    /// already-established dynamic peers — they drain on Idle.
-    DeleteDynamicRange {
-        /// IP prefix range to remove (matched by effective prefix).
-        prefix: String,
-        /// Reply channel: on success carries the removed range so a failed
-        /// persist can roll the deletion back by re-adding the exact range.
-        reply: oneshot::Sender<Result<RemovedDynamicRange, DynamicRangeError>>,
-    },
 }
 
 pub enum OwnedNeighborMutation {
@@ -2099,17 +2090,6 @@ pub struct ValidationPolicyPostureSnapshot {
     pub aspa_invalid: ValidationPolicyDimensionSnapshot,
     pub complete: bool,
     pub omitted: u32,
-}
-
-/// A dynamic neighbor range removed by `DeleteDynamicRange`, returned so the
-/// gRPC handler can roll the deletion back (re-add the exact range) if config
-/// persistence fails after the runtime mutation succeeded.
-#[derive(Debug, Clone)]
-pub struct RemovedDynamicRange {
-    pub prefix: String,
-    pub peer_group: String,
-    pub remote_asn: u32,
-    pub description: Option<String>,
 }
 
 /// Typed failure for runtime dynamic-range mutations so the gRPC layer maps

@@ -3786,17 +3786,6 @@ impl PeerManager {
                     .collect();
                 let _ = reply.send(ranges);
             }
-            PeerManagerCommand::DeleteDynamicRange { prefix, reply } => {
-                let result = self.delete_dynamic_range(&prefix).map(|cfg| {
-                    rustbgpd_api::peer_types::RemovedDynamicRange {
-                        prefix: cfg.prefix,
-                        peer_group: cfg.peer_group,
-                        remote_asn: cfg.remote_asn,
-                        description: cfg.description,
-                    }
-                });
-                let _ = reply.send(result);
-            }
             stop @ (PeerManagerCommand::Shutdown | PeerManagerCommand::ShutdownForRestart) => {
                 let for_restart = matches!(stop, PeerManagerCommand::ShutdownForRestart);
                 info!("peer manager shutting down {} peers", self.peers.len());

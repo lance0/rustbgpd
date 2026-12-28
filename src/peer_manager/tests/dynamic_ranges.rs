@@ -1109,7 +1109,21 @@ async fn assert_disabled_member_released(remove_first: bool) {
         .unwrap();
     }
     let prefix = "127.0.0.0/8".to_string();
-    request!(DeleteDynamicRange { prefix: prefix }).unwrap();
+    let (reply, response) = oneshot::channel();
+    tx.send(PeerManagerCommand::OwnedNeighborMutation {
+        mutation: rustbgpd_api::peer_types::OwnedNeighborMutation::DynamicDelete { prefix },
+        reply,
+    })
+    .await
+    .unwrap();
+    let outcome = tokio::time::timeout(bounded, response)
+        .await
+        .expect("the manager answers")
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        rustbgpd_api::peer_types::OwnedNeighborMutationOutcome::Success
+    ));
     if remove_first {
         // An enabled member keeps running until its session ends.
         assert_eq!(request!(ListPeers {}).len(), 1);
