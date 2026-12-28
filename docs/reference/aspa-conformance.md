@@ -217,7 +217,7 @@ extends only the recommended PDU order to earlier versions.
 | Rule | Text | rustbgpd | Verdict |
 |------|------|----------|---------|
 | Withdrawal in the answer to a Reset Query | §5.5: the router MUST send code 0 | On v2 it sends code 0, uses nothing from that answer and asks for a full table again after the retry interval. On v1 it skips the PDU. | Done |
-| Transport Failure (code 10) received | §13: no longer fatal | Keeps the data and serial, retries. A v1 session does the same; RFC 8210 does not define the code. | Done |
+| Transport Failure (code 10) received | §13: no longer fatal | Keeps the data until expiry or replacement and retries. If the error answers a Serial Query, the next query is a Reset Query. A v1 session does the same; RFC 8210 does not define the code. | Done |
 | Oversized PDU, unused flag bits | §5.1: MUST send code 0 above 65,535 octets; MUST ignore the bits | As required | Done |
 | End of Data with another session ID | §5.7: MUST send code 0 | As required. The answer is discarded and the next query is a Reset Query. | Done |
 | End of Data with another version | §5.7: MUST send code 0. §7: MUST send code 8 for any PDU of another version | Sends code 8 and drops the session | Draft is unclear |

@@ -527,7 +527,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   Neither rule covers a neighbor that vanished after its OPEN on a connection
   that we opened, before its KEEPALIVE. In OpenConfirm the RFC requires the
   comparison, so with the higher identifier on our side its next connection
-  gets Cease 6/7 until the negotiated hold timer of ours ends.
+  gets Cease 6/7 while the old connection remains in OpenConfirm. The
+  negotiated hold timer ends that wait. With a negotiated hold time of zero,
+  only TCP does: by [keepalive probes](#hold-time-floor) on Linux, or by its
+  retransmission limit if our KEEPALIVE was never acknowledged.
 
   FRR 10.7.1 ends the older inbound connection already at accept, or by the
   identifiers once that connection has become the configured peer's. BIRD
@@ -1415,7 +1418,9 @@ every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family
   withholds the route. Configure `local_ipv6_nexthop` for IPv4 transport.
 - iBGP and transparent route-server export keep the route's next hop by
   default. Next-hop self uses the same local address selection as eBGP
-  but falls back to the route's next hop if no local address is usable.
+  and withholds the route if no local address is usable. A scoped
+  link-local session can use its local address when both sides negotiate
+  Link-Local Next Hop.
 - An explicit IPv6 export-policy next hop takes precedence in either
   case. An unspecified next hop cannot go on the wire. The
   [link-local scope rules](#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06)

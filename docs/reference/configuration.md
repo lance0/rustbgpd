@@ -2632,7 +2632,8 @@ policy `set_next_hop = "self"` or an injected next-hop-self route. Without a
 usable one, each such IPv6 route is withheld from that peer and counted in
 `bgp_exact_export_rejections_total{reason="missing_ipv6_next_hop"}`; a copy
 already advertised is withdrawn. The received next hop is never sent instead.
-The first such refusal on a session logs one WARN. An interface-bound link-local
+The first refusal of each cause in a family logs one WARN per session. An
+interface-bound link-local
 session has a usable address only with `local_ipv6_nexthop` or negotiated
 capability 77. `rustbgpd --check` warns when a TOML export policy sends an
 ordinary external IPv6 route to such a neighbor on IPv4 transport with

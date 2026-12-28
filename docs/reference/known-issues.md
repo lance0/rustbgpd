@@ -514,8 +514,13 @@ resolved.
   A client whose connection takes changes more slowly than they arrive now gets
   End-of-RIB too, once it has the table and the changes that were queued by
   then. Until the changes slow down, it stays
-  one of at most 64 clients that get their first table in pages. A client that
-  waits for End-of-RIB, for example after its own restart, uses its own timer.
+  one of at most 64 clients that get their first table in pages. If the send
+  queue of a client in an update group fills in every turn while routes keep
+  changing, its ROUTE-REFRESH can wait indefinitely for the pages to finish,
+  even after End-of-RIB. If all 64 slots stay busy this way, later clients can
+  wait for a slot too. A client that waits for End-of-RIB still uses its own
+  timer. See
+  [first tables](rib-lifecycle.md#session-comes-up).
 
 - **An injected route also goes to the client that is its next hop.** When you
   inject an IPv4 or IPv6 unicast route (`rbgp rib add`, `AddPath`) whose next
@@ -588,10 +593,10 @@ resolved.
   policy changed while the [restart window](configuration.md#planned-restart-window)
   held a family: the client kept the denied routes until the hold ended
   (affected: v0.85.0 to v0.90.4). On an affected version, use
-  `rbgp rib advertised ADDRESS` to see what such a client holds, with `--prefix`
-  for a single route. While a hold delays a policy change, that command fails
-  with "advertised routes are unavailable until outbound resynchronization
-  completes": the client still waits.
+  `rbgp rib --prefix PREFIX advertised ADDRESS` to check what the daemon
+  recorded as sent. The listing can return `FAILED_PRECONDITION` during
+  a hold or while the client still needs changes or withdrawals. Check
+  the client's own table to verify receipt.
 
 - **A resend during a restart release could wait until the end of the restart
   window (affected: v0.84.0 to v0.90.4).** After a planned restart, a session
@@ -1169,8 +1174,8 @@ resolved.
   negotiated IPv4/IPv6 unicast Add-Path send, `ExplainAdvertisedRoute` and
   `rbgp rib --prefix <cidr> advertised <peer> --explain` accept an explicit
   Adj-RIB-In source peer/path ID (including ID 0), then report its outbound path
-  ID and the Adj-RIB-Out state at that ID. Legacy winner, VPN, labeled, ORR,
-  and `ExplainBestPath` behavior is unchanged when the selector is absent.
+  ID and the Adj-RIB-Out state at that ID. This selector applies to
+  unicast, not VPN or labeled routes.
 
 - **Large community duplicates normalized (resolved).** Per RFC 8092,
   received duplicate values are silently removed and locally constructed
@@ -1215,8 +1220,8 @@ resolved.
   positive `tls_expiry_warning_seconds` adds expiry warnings; the default `0`
   disables warnings. [Expiry visibility](operations.md#native-grpc-certificate-expiry)
   does not add date-based startup rejection or imply an effective bundle cutoff.
-  UDS listeners stay
-  file-system-permission-authenticated, unchanged.
+  Unix socket listeners use file permissions and can also require a bearer
+  token through `grpc_uds.token_file`.
 
 - **BMP drop / replay Prometheus counters (resolved).** Four new
   `bmp_*` counters surface what was previously only `tracing::warn!`
@@ -1259,7 +1264,7 @@ resolved.
 
 - **EVPN sticky / static MAC anti-spoof config (resolved).** v0.17.0
   added the operator-facing `[[evpn_instances]].sticky_macs` schema
-  (a list of MAC addresses to originate with the RFC 7432 §15.4
+  (a list of MAC addresses to originate with the RFC 7432 §15.2
   sticky bit set). The originator consults the list on every
   observed local MAC and propagates the sticky flag through
   `OriginationAction::Inject` into the Extended Community on the
@@ -1290,7 +1295,8 @@ resolved.
   recorded prior snapshot at boot — regardless of remaining confirm time, since
   the confirming session died with the old process (NETCONF RFC 6241 §8.4
   cancel-on-session-loss semantics) — saving the unconfirmed candidate aside
-  as `<config>.unconfirmed-<id>`, one copy per reverted transaction. Torn or unusable v3 state refuses boot naming the
+  as `<config>.unconfirmed-<16 hex digits>`. The suffix comes from the
+  metadata digest, not the confirm ID. Torn or unusable v3 state refuses boot naming the
   files, as does a retired locator-free
   `<runtime_state_dir>/commit-confirm-journal.json` or retired v2 locator —
   each is left untouched, and only rustbgpd v0.64.0 can recover it. Proven by
@@ -1341,6 +1347,42 @@ resolved.
   per-stack byte counts.
 
 ## Limitations (by design, not bugs)
+
+- **An export-policy change can finish after the reload returns.** With
+  at least 10,000 unicast routes, eligible clients outside update groups
+  receive changes in pages. They can keep routes the new policy denies
+  while they wait. New dataset changes can keep a slow client pending.
+  Check `rbgp config last-reload` and `rbgp neighbor ADDRESS`. Even
+  `converged` does not confirm receipt. Check the client's table. See
+  [policy changes](rib-lifecycle.md#policy-or-config-change).
+
+- **VPN and labeled export explain cannot select an Add-Path result.**
+  When the family negotiated Add-Path send, `ExplainAdvertisedRoute`
+  returns `FAILED_PRECONDITION` and the CLI exits 1. Use
+  `rbgp rib vpn advertised PEER` or `rbgp rib labeled advertised PEER`.
+
+- **An outgoing connection can still delay a reconnect.** A new inbound
+  OPEN can replace an outgoing OPEN unanswered for five seconds. If both
+  connections are live but slow, each speaker can keep a different one
+  and both connections can close.
+  If the neighbor already sent its OPEN but not its KEEPALIVE and our BGP
+  identifier is the higher one, its new connection gets Cease 6/7 until
+  the negotiated hold timer of the old one ends. With zero negotiated hold
+  time, only TCP ends that wait: [keepalive probes](rfc-notes.md#hold-time-floor)
+  take about two minutes on Linux, and unacknowledged data takes longer.
+  Check the TCP connection before resetting the peer.
+
+- **The first TCP-AO key on an existing unauthenticated dynamic range
+  needs a restart.** The range keeps accepting unauthenticated sessions
+  after SIGHUP. Check `[[dynamic_neighbors]].tcp_ao` in the pending restart
+  fields. A change of the range, or of addresses in it, from TCP MD5 to
+  TCP-AO requires a restart. SIGHUP refuses the whole file.
+
+- **A running FIB table cannot pass to a new IP-VRF in one reload.**
+  Move or remove the FIB table first. Add the IP-VRF in a second reload.
+  If the daemon started without an IP-VRF, the first one needs a restart.
+  A table can go back to the FIB in one reload, unless the change of the
+  IP-VRF itself needs a restart. Then make both changes with a restart.
 
 - **ASPA revalidation and scoped route lookups share a process limit.**
   The daemon remembers up to 65,535 route source contexts, including the
@@ -1427,11 +1469,9 @@ resolved.
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric
   standard capability that makes the remote implementation enforce rustbgpd's
-  advertised set. Configure the equivalent policy independently on both ends;
-  BIRD exposes this as per-channel `mandatory on` (accepted by the pinned
-  BIRD 2.19.3 and 3.3.3 interop images). The rustbgpd rejection
-  interop fixture deliberately leaves BIRD `mandatory` off so rustbgpd remains
-  the rejecting speaker under test.
+  advertised set. Configure the equivalent policy on both ends. For example,
+  BIRD supports `mandatory on` per channel. The [interoperability checks](../interop.md#tested-clients)
+  leave it off in the rejection case so rustbgpd rejects the session.
 
 - **RFC 9687 send hold timer is a per-write deadline, not the RFC's
   free-running timer.** The RFC models a `SendHoldTimer` restarted on
@@ -1458,8 +1498,12 @@ resolved.
   exactly as the pre-policy Adj-RIB-In stream has always started at the
   next inbound UPDATE. The RFC 9069 Loc-RIB view
   (`monitor = ["loc_rib"]`) does NOT share this gap — it performs a
-  full table dump (closed by per-family End-of-RIB) on every collector
-  (re)connect. The client writes the complete Peer Up bootstrap before it
+  dump of IPv4 and IPv6 unicast, VPNv4 and VPNv6 on each connection, with
+  End-of-RIB per family. A best route too large to encode becomes a
+  withdrawal, even during the dump. Watch
+  `bmp_loc_rib_source_drops_total{reason="encode_error"}`. A backward
+  clock step can also omit a route, as described below.
+  The client writes the complete Peer Up bootstrap before it
   drains that connection's fresh live queue; the manager defers the Loc-RIB
   dump until the client confirms that bootstrap write. Thus disconnected or
   prior-generation bytes cannot leak into the new session. If Loc-RIB dump
@@ -1611,6 +1655,14 @@ resolved.
   validation or staging, all listeners retain the last-known-good generation.
   A truncated but nonempty token can still pass validation. UDS listener config
   (`grpc_uds`) shape has the same restart-required semantics.
+
+  Keep the old files until restart, even if the edited config drops the
+  listener. If one disappears, other edits can take effect but the reload
+  reports `known_partial` at `grpc_credentials.reload`. No listener rotates.
+  Restore the file or restart. A missing file for an enabled listener in
+  the edited config fails earlier, at `parse.preflight`. A certificate and
+  key at the live paths can pass that check but fail to match at publication.
+  See [credential reloads](operations.md#configuration-reload-sighup).
 
 - **SIGHUP rollback covers only the generation route.** A candidate
   whose changes are static or interface-only `[[neighbors]]`,

@@ -647,6 +647,81 @@ async fn control_prepend_repeats_member_not_export_policy_asn() {
     }
 }
 
+/// The published `member-prepend` example on a route-server client with the
+/// built-in controls on: a request for one prepend adds one copy of the
+/// member's ASN, whichever of the two mechanisms reads it.
+#[tokio::test]
+async fn example_member_prepend_does_not_repeat_a_control_prepend() {
+    const EXAMPLE_RS_AS: u32 = 64496;
+    let file = rustbgpd_policy::rpol::RpolFile::parse(include_str!(
+        "../../../../../examples/policy-filters.rpol"
+    ))
+    .expect("clean example");
+    for function in [101, 201] {
+        for force_ungrouped in [false, true] {
+            let (tx, rx) = mpsc::channel(64);
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            manager.test_force_ungrouped = force_ungrouped;
+            let handle = tokio::spawn(manager.run());
+            let compiled = file
+                .compile_policy(
+                    "member-prepend",
+                    &[],
+                    &mut rustbgpd_policy::sets::SetStore::new(),
+                )
+                .unwrap();
+            let policy = rustbgpd_policy::PolicyChain::from_named(vec![
+                rustbgpd_policy::NamedPolicy::from_rpol(
+                    "member-prepend".to_string(),
+                    Arc::new(compiled),
+                ),
+            ]);
+            let member = Ipv4Addr::new(198, 51, 100, 42);
+            let route = tagged(
+                make_route_with_as_path(
+                    Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+                    member,
+                    vec![65010, 64510],
+                ),
+                vec![],
+                vec![LargeCommunity {
+                    global_admin: EXAMPLE_RS_AS,
+                    local_data1: function,
+                    local_data2: 0,
+                }],
+            );
+            tx.send(registering_peer_up(peer_v4(member), 0))
+                .await
+                .unwrap();
+            announce_unicast(&tx, peer_v4(member), vec![route]).await;
+            let mut outbound = rs_client_up_full(
+                &tx,
+                peer_v4(Ipv4Addr::new(192, 0, 2, 221)),
+                65001,
+                EXAMPLE_RS_AS,
+                false,
+                Some(policy),
+                false,
+            )
+            .await;
+            let initial = drain_until_eor(&mut outbound, (Afi::Ipv4, Safi::Unicast)).await;
+            let sent = initial
+                .iter()
+                .flat_map(|update| update.announce.iter())
+                .next()
+                .unwrap();
+            assert_eq!(
+                sequence_asns(sent),
+                [65010, 65010, 64510],
+                "{function} {force_ungrouped}"
+            );
+            assert_eq!(sent.large_communities(), &[]);
+            drop(tx);
+            handle.await.unwrap();
+        }
+    }
+}
+
 async fn explain_filtered_best(
     community: u32,
     sibling: Option<Vec<u32>>,
