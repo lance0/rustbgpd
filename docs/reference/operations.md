@@ -5804,10 +5804,10 @@ long-lived restart (RFC 9494), whose routes are still kept. Scalar presence is
 meaningful: a negotiated hold or Restart Time of zero and
 `four_octet_as = false` are explicit values, not missing data.
 
-At startup, the topology banner reports configured static neighbors separately
-from dynamic-neighbor acceptance ranges. A dynamic-only configuration reports
-the range count; zero static neighbors and zero ranges is identified as
-unconfigured rather than mislabeled dynamic-only.
+The startup banner and the `neighbors` field in `starting rustbgpd` count
+every `[[neighbors]]` entry, including ports still waiting for discovery.
+With no static neighbors, the banner shows the number of dynamic-neighbor
+acceptance ranges. It says `dynamic-only` only if at least one range exists.
 
 ### Add a peer at runtime
 
