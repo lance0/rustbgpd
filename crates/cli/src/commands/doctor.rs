@@ -715,6 +715,17 @@ fn redact_text(input: &str) -> String {
         .join("\n")
 }
 
+/// Text of a failed daemon RPC. `page_token` names a request field, so it alone
+/// hides nothing. The gRPC code stays readable when the message is redacted.
+fn redact_status(status: &tonic::Status) -> String {
+    let message = status.message().replace("page_token", "");
+    if redact_text(&message) == message {
+        status.to_string()
+    } else {
+        format!("code: '{}', message: [REDACTED]", status.code())
+    }
+}
+
 /// Redact the free-text leaf fields of one serialized `BgpEvent` in place,
 /// mirroring how `tcp_ao_detail`/metrics are scrubbed. State names, ASNs,
 /// timestamps, and other structured fields are left untouched.
@@ -950,7 +961,7 @@ fn collection_check(
         },
         detail: format!(
             "{rpc} RPC failed ({}); missing evidence: {missing}",
-            redact_text(&error.to_string())
+            redact_status(error)
         ),
     }
 }
@@ -6186,7 +6197,7 @@ async fn run_with_deadlines(
                         "dynamic_neighbors",
                         format!(
                             "unavailable: ListDynamicNeighbors RPC failed: {}",
-                            redact_text(&e.to_string())
+                            redact_status(&e)
                         ),
                     );
                     None
@@ -6233,7 +6244,7 @@ async fn run_with_deadlines(
                         "session_events",
                         format!(
                             "partial: ListSessionEvents RPC failed: {}",
-                            redact_text(&e.to_string())
+                            redact_status(&e)
                         ),
                     );
                     (Vec::new(), None)
@@ -6283,7 +6294,7 @@ async fn run_with_deadlines(
                         "policy_events",
                         format!(
                             "partial: ListPolicyEvents RPC failed: {}",
-                            redact_text(&e.to_string())
+                            redact_status(&e)
                         ),
                     );
                     Vec::new()
@@ -7804,6 +7815,23 @@ address = "192.0.2.1"
     fn redact_text_replaces_sensitive_lines() {
         let redacted = redact_text("ok 1\napi_token=secret\npassword = nope\nok 2");
         assert_eq!(redacted, "ok 1\n[REDACTED]\n[REDACTED]\nok 2");
+    }
+
+    #[test]
+    fn redact_status_keeps_the_reason_or_at_least_the_code() {
+        for message in [
+            "invalid page_token",
+            "page_token belongs to a different list or scope",
+            "range inventory offline",
+        ] {
+            let text = redact_status(&tonic::Status::invalid_argument(message));
+            assert!(text.contains(message), "{text}");
+        }
+        for message in ["token abc123 refused", "page_token bad, password=hunter2"] {
+            let text = redact_status(&tonic::Status::unauthenticated(message));
+            assert!(text.contains(&Code::Unauthenticated.to_string()), "{text}");
+            assert!(text.ends_with("message: [REDACTED]"), "{text}");
+        }
     }
 
     #[test]
@@ -14195,6 +14223,31 @@ paths = ["x"]
         assert!(detail.contains("no active neighbor sessions"));
         assert!(detail.contains("dynamic-neighbor range inventory unavailable"));
         assert!(!detail.contains("0 dynamic-neighbor"));
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_why_the_daemon_refused_a_page() {
+        let server = spawn_mock_server(None).await;
+        *server.state.list_dynamic_neighbors_error.lock().await =
+            Some((Code::InvalidArgument, "invalid page_token".to_string()));
+        let dir = private_tempdir();
+        let bundle_path = dir.path().join("bundle.tar.gz");
+
+        let (_, manifest) = run_doctor(&server.addr, &bundle_path, None).await;
+
+        let check = manifest_check(&manifest, "collect.dynamic_neighbors");
+        assert!(
+            check["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("invalid page_token")),
+            "{check}"
+        );
+        assert!(
+            manifest["sections"]["dynamic_neighbors"]
+                .as_str()
+                .is_some_and(|status| status.contains("invalid page_token")),
+            "{manifest}"
+        );
     }
 
     #[tokio::test]

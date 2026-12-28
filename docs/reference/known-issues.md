@@ -249,6 +249,20 @@ resolved.
     out as one operation per receiver that is not charged against the
     outbound credit, in one RIB turn that grows with the family's table.
 
+- **One UPDATE can hold the route table for more than 100 ms toward an
+  Add-Path client if its prefixes have very many paths.** For each prefix that
+  an UPDATE changes, rustbgpd compares all paths that an Add-Path send client
+  can get, in one step for the whole UPDATE. Other route changes and route
+  reads wait; readiness probes do not. On one lab host, with 1,000,000 IPv4
+  paths from one neighbor and one Add-Path send client, a withdrawal of one
+  path from each of 500 prefixes with 1,000 paths took about 150 ms (one
+  4,096-byte UPDATE). An Extended Message that withdrew paths of 8,000
+  prefixes with 100 paths each took about 250 ms, and with 10 paths each
+  about 40 ms. The host was busy, so read these
+  figures as orders of magnitude. A client without Add-Path send does not cause this
+  wait. To shorten it, set `add_path.receive_max` on the neighbors that send
+  many paths.
+
 - **Bulk unicast input delays an unrelated UPDATE past the 50 ms target at
   one measured route-server shape.** On v0.86.0 the longest wait in the
   bulk window was 468 ms in one run, and later main measures about the

@@ -295,7 +295,12 @@ pub fn load_bearer_authorization(
     let Some(token_file) = token_file else {
         return Ok(None);
     };
-    let raw = std::fs::read(token_file)?;
+    let raw = std::fs::read(token_file).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot read token file {}: {error}", token_file.display()),
+        )
+    })?;
     let token = rustbgpd_api::credential_file::bearer_token_text(&raw).map_err(|error| {
         let message = match error {
             rustbgpd_api::credential_file::BearerTokenTextError::Empty => {
@@ -2534,6 +2539,12 @@ mod tests {
                 "{error}"
             );
         }
+        let absent = directory.path().join("absent");
+        let error = load_bearer_authorization(Some(&absent)).unwrap_err();
+        assert!(
+            error.to_string().contains(absent.to_str().unwrap()),
+            "{error}"
+        );
     }
 
     #[test]
