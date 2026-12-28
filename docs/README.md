@@ -26,6 +26,7 @@ Follow a procedure for a specific task.
 | Page | Scope |
 |------|-------|
 | [Common tasks](how-to/common-tasks.md) | Manage exchange members, reflector clients, and FlowSpec rules. |
+| [Size a host](how-to/size-a-host.md) | Estimate memory, CPU, disk and file limits for a route server, reflector or FlowSpec controller. |
 | [Deployment](how-to/deployment.md) | Install, validate, reload, upgrade, [rotate keys or replace a router](how-to/deployment.md#rotate-keys-or-replace-a-router). |
 | [Explain route decisions](how-to/explain.md) | Find why a route was selected, rejected, or advertised. |
 | [Check a config against recorded routes](how-to/offline-import-check.md) | See what the import side accepts before a member connects. |

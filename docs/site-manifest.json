@@ -1,6 +1,7 @@
 {
   "quickstart.md": "docs/tutorials/quickstart.md",
   "common-tasks.md": "docs/how-to/common-tasks.md",
+  "size-a-host.md": "docs/how-to/size-a-host.md",
   "deployment.md": "docs/how-to/deployment.md",
   "configuration.md": "docs/reference/configuration.md",
   "reload-matrix.md": "docs/reference/reload-matrix.md",
