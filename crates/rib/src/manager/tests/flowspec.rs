@@ -2380,8 +2380,8 @@ async fn a_leased_rule_injected_after_expiry_starts_a_new_lease() {
     let (_tx, rx) = mpsc::channel(16);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let route = local_flowspec_route(vec![]);
-    let mut generations = Vec::new();
-    for _ in 0..2 {
+    let key = route.selection_key();
+    let inject = |manager: &mut RibManager| {
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::InjectLeasedFlowSpec {
             route: route.clone(),
@@ -2389,12 +2389,21 @@ async fn a_leased_rule_injected_after_expiry_starts_a_new_lease() {
             lease_seconds: 5,
             reply,
         });
-        generations.push(response.try_recv().unwrap().unwrap().1);
-        tokio::time::advance(Duration::from_secs(6)).await;
-    }
-    assert_ne!(generations[0], generations[1]);
-    let key = route.selection_key();
+        response.try_recv().unwrap().unwrap().1
+    };
+    let sweep = |manager: &mut RibManager| {
+        let (leases, _) = manager.injection_leases().take_expired();
+        assert_eq!(leases.len(), 1);
+        manager.handle_update(RibUpdate::ExpireInjectionLeases { leases });
+    };
+    let first = inject(&mut manager);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert_ne!(inject(&mut manager), first);
+    sweep(&mut manager);
     assert!(manager.loc_rib.get_flowspec(&key).is_some());
+    tokio::time::advance(Duration::from_secs(6)).await;
+    sweep(&mut manager);
+    assert!(manager.loc_rib.get_flowspec(&key).is_none());
 }
 
 #[tokio::test]
