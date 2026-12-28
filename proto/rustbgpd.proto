@@ -2101,12 +2101,14 @@ message ImportExplainMatch {
   bool trace_superseded_by_dataset = 15;
 }
 
-// One step of the statement-level import-chain trace: how a single
-// policy in the chain disposed of the route. Mirrors the granularity
-// of the export-side policy-clause reasons and the best-path
-// tiebreaker detail: structured identity fields are machine-stable,
-// the rendered condition / modification strings carry a stable leading
-// label with human-oriented detail (not a machine-parsable grammar).
+// One step of a statement-level policy trace: how a single policy in the
+// chain disposed of the route. Shared by ImportExplainMatch.statements and
+// ExplainAdvertisedRouteResponse.statements (and their policy explain
+// wrappers). Mirrors the granularity of the export-side policy-clause
+// reasons and the best-path tiebreaker detail: structured identity fields
+// are machine-stable, the rendered condition / modification strings carry
+// a stable leading label with human-oriented detail (not a
+// machine-parsable grammar).
 message ImportExplainStatementStep {
   // 0-based position of the policy within the resolved import chain.
   uint32 policy_index = 1;
@@ -2148,6 +2150,16 @@ message ImportExplainStatementStep {
   // the decision are traced. Normally empty for TOML; a prepend-limit denial adds
   // an error line for either language.
   repeated string term_traces = 9;
+  // TOML statements tried before the decision that did not match, in order,
+  // each as `statement <index>: <condition> does not match route <value>`.
+  // On default-action fallthrough every statement appears; on a match the
+  // statements before the first match appear. Capped at 32 entries; long
+  // values are cut with a trailing `…`. Empty for rpol members, whose
+  // term_traces carry the per-term walk.
+  repeated string unmatched_statements = 10;
+  // Number of tried non-matching TOML statements omitted from
+  // unmatched_statements by the 32-entry cap.
+  uint32 unmatched_statements_omitted = 11;
 }
 
 message ExplainImportPolicyResponse {
@@ -3296,6 +3308,11 @@ message ExplainAdvertisedRouteResponse {
   // Empty unless the export policy gate stopped with policy_denied;
   // uses the same codes and semantics as PathExportDispositionEntry.
   repeated string deny_validation = 20;
+  // Statement-level trace of the export policy chain this explain
+  // evaluated, one step per policy consulted; empty when no export policy
+  // was evaluated. Uses ImportExplainStatementStep's fields and semantics
+  // (including unmatched_statements and term_traces).
+  repeated ImportExplainStatementStep statements = 21;
 }
 
 message ExplainBestPathRequest {

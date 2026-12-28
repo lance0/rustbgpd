@@ -21,7 +21,7 @@ use crate::connection::{
     rpc_with_timeout,
 };
 use crate::error::CliError;
-use crate::output::{self, outln};
+use crate::output::{self, outln, statement_to_json};
 use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::{
     self, ClearGlobalExportChainRequest, ClearGlobalImportChainRequest,
@@ -2097,27 +2097,9 @@ struct JsonImportExplainMatch {
     // Unconditional key (run-stable): empty for outcomes that carry no
     // statement trace (stale / withdrawn / evicted / not_seen /
     // cache_disabled / no_session, or a chain-less peer).
-    statements: Vec<JsonImportExplainStatement>,
+    statements: Vec<output::JsonExplainStatement>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     trace_superseded_by_dataset: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct JsonImportExplainStatement {
-    policy_index: u32,
-    policy_name: Option<String>,
-    // `None` when the policy fell through to its default action
-    // (`default_action == true`).
-    statement_index: Option<u32>,
-    default_action: bool,
-    action: String,
-    matched_conditions: Vec<String>,
-    modifications: Vec<String>,
-    // rpol deciding-term name (ADR-0096); `None` for TOML statements
-    // and fallthroughs.
-    term: Option<String>,
-    // rpol per-term trace lines; empty for TOML members.
-    term_traces: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -2351,6 +2333,15 @@ pub async fn explain_import(
                     outln!("    statements:")?;
                 }
                 outln!("      {}", statement_line(s))?;
+                for line in &s.unmatched_statements {
+                    outln!("        {line}")?;
+                }
+                if s.unmatched_statements_omitted > 0 {
+                    outln!(
+                        "        {}",
+                        omitted_statements_line(s.unmatched_statements_omitted)
+                    )?;
+                }
                 for trace in &s.term_traces {
                     outln!("        {trace}")?;
                 }
@@ -2424,7 +2415,7 @@ fn decision_attribution_line(m: &proto::ImportExplainMatch) -> String {
 /// `[0] policy lp-bump statement 1 permit  match: community 65001:100  set: local_pref 100 -> 200`
 /// or, for a default-action fallthrough,
 /// `[1] policy guard default-action deny`.
-fn statement_line(s: &proto::ImportExplainStatementStep) -> String {
+pub(crate) fn statement_line(s: &proto::ImportExplainStatementStep) -> String {
     let policy = if s.policy_name.is_empty() {
         "inline"
     } else {
@@ -2462,6 +2453,11 @@ fn statement_line(s: &proto::ImportExplainStatementStep) -> String {
     line
 }
 
+/// The summary line after a capped list of unmatched statements.
+pub(crate) fn omitted_statements_line(omitted: u32) -> String {
+    format!("... {omitted} more statement(s) not shown")
+}
+
 fn blank_dash(s: &str) -> &str {
     if s.is_empty() { "-" } else { s }
 }
@@ -2494,20 +2490,6 @@ fn match_to_json(m: &proto::ImportExplainMatch) -> JsonImportExplainMatch {
         policy_generation: has_decision.then_some(m.policy_generation),
         statements: m.statements.iter().map(statement_to_json).collect(),
         trace_superseded_by_dataset: m.trace_superseded_by_dataset,
-    }
-}
-
-fn statement_to_json(s: &proto::ImportExplainStatementStep) -> JsonImportExplainStatement {
-    JsonImportExplainStatement {
-        policy_index: s.policy_index,
-        policy_name: (!s.policy_name.is_empty()).then(|| s.policy_name.clone()),
-        statement_index: (!s.default_action).then_some(s.statement_index),
-        default_action: s.default_action,
-        action: s.action.clone(),
-        matched_conditions: s.matched_conditions.clone(),
-        modifications: s.modifications.clone(),
-        term: (!s.term.is_empty()).then(|| s.term.clone()),
-        term_traces: s.term_traces.clone(),
     }
 }
 
@@ -3183,6 +3165,7 @@ mod tests {
                     modifications: vec!["med 100 -> 0".into()],
                     term: "accept-customer".into(),
                     term_traces: vec!["condition matched".into(), "action permit".into()],
+                    ..Default::default()
                 }],
             }],
         };
@@ -3291,6 +3274,7 @@ mod tests {
             modifications: vec![],
             term: String::new(),
             term_traces: vec![],
+            ..Default::default()
         };
         assert_eq!(
             serde_json::to_value(statement_to_json(&fallthrough)).unwrap(),
@@ -4752,6 +4736,7 @@ mod tests {
             term_traces: vec![
                 "term rpki-guard: route.rpki == invalid => reject [not matched]".to_string(),
             ],
+            ..Default::default()
         };
         assert_eq!(
             statement_line(&step),
@@ -4775,6 +4760,7 @@ mod tests {
             modifications: vec!["local_pref 100 -> 200".to_string()],
             term: String::new(),
             term_traces: vec![],
+            ..Default::default()
         };
         assert_eq!(
             statement_line(&step),
@@ -4796,6 +4782,7 @@ mod tests {
             modifications: vec![],
             term: String::new(),
             term_traces: vec![],
+            ..Default::default()
         };
         assert_eq!(
             statement_line(&step),
@@ -4815,6 +4802,7 @@ mod tests {
             modifications: vec![],
             term: String::new(),
             term_traces: vec![],
+            ..Default::default()
         };
         let j = statement_to_json(&matched);
         assert_eq!(j.statement_index, Some(3));

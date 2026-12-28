@@ -1778,6 +1778,11 @@ pub(crate) fn explain_to_json(
                 peer_address: source.peer_address.clone(),
                 path_id: source.path_id,
             }),
+        statements: explain
+            .statements
+            .iter()
+            .map(output::statement_to_json)
+            .collect(),
     }
 }
 
@@ -1955,6 +1960,24 @@ fn print_explain_advertised(
         outln!("Gate ladder (live evaluation order):")?;
         for step in &explain.gates {
             outln!("{}", export_gate_line(step, &explain.deny_validation))?;
+        }
+    }
+    if !explain.statements.is_empty() {
+        outln!("Policy statements:")?;
+        for step in &explain.statements {
+            outln!("  {}", super::policy::statement_line(step))?;
+            for line in &step.unmatched_statements {
+                outln!("    {line}")?;
+            }
+            if step.unmatched_statements_omitted > 0 {
+                outln!(
+                    "    {}",
+                    super::policy::omitted_statements_line(step.unmatched_statements_omitted)
+                )?;
+            }
+            for trace in &step.term_traces {
+                outln!("      {trace}")?;
+            }
         }
     }
     if explain.already_advertised {
@@ -4933,6 +4956,7 @@ mod tests {
                 detail: "unicast enabled".into(),
             }],
             deny_validation: vec![],
+            statements: vec![],
             update_group_id: Some(u64::MAX),
             already_advertised: true,
             rd: "65001:36".into(),
@@ -5050,6 +5074,7 @@ mod tests {
         assert!(value.get("already_advertised").is_none());
         assert!(value.get("rd").is_none());
         assert!(value.get("source").is_none());
+        assert!(value.get("statements").is_none());
         assert_eq!(advertised_path_id_line(&resp), None);
         assert_eq!(
             value,

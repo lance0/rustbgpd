@@ -3884,44 +3884,65 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Export-policy evaluation for an explain: the verdict, the
+/// [`policy_label`], the validation codes of a deciding deny term, and
+/// the statement-level trace from the same dataset pin.
+struct ExportPolicyExplain {
+    result: rustbgpd_policy::PolicyResult,
+    evaluation: PolicyEvaluation,
+    label: String,
+    deny_validation: Vec<String>,
+    statements: Vec<rustbgpd_policy::StatementAttribution>,
+}
+
 /// Export-policy evaluation for an explain, with the deny attribution of
 /// its deciding term from the same walk and dataset pin
 /// (`CompiledChain::evaluate_with_deny_attribution`): the
 /// [`policy_label`], and one `rpki_<state>` / `aspa_<state>` code, with the
 /// route's state in `ctx`, for each validation state the term's guard
 /// tests. A second walk could pin a refreshed dataset and name a different
-/// term than the one that decided.
+/// term than the one that decided, so the statement trace reuses the same
+/// [`PinnedFrame`](rustbgpd_policy::PinnedFrame).
 fn explain_export_evaluation(
     export_pol: Option<&PolicyChain>,
     ctx: &RouteContext<'_>,
     frame: Option<&rustbgpd_policy::PinnedFrame>,
-) -> (
-    rustbgpd_policy::PolicyResult,
-    PolicyEvaluation,
-    String,
-    Vec<String>,
-) {
+) -> ExportPolicyExplain {
     let Some(chain) = export_pol else {
-        return (
-            rustbgpd_policy::PolicyResult::permit(),
-            PolicyEvaluation {
+        return ExportPolicyExplain {
+            result: rustbgpd_policy::PolicyResult::permit(),
+            evaluation: PolicyEvaluation {
                 action: PolicyAction::Permit,
                 matched_policy: None,
                 eval_error: None,
             },
-            policy_label(None, None),
-            Vec::new(),
-        );
+            label: policy_label(None, None),
+            deny_validation: Vec::new(),
+            statements: Vec::new(),
+        };
     };
+    let owned_frame = (frame.is_none() && !chain.compiled().datasets.is_empty())
+        .then(|| rustbgpd_policy::PinnedFrame::pin_all([chain.compiled()]));
+    let pinned = frame.or(owned_frame.as_ref().map(|frames| &frames[0]));
     let (result, evaluation, deny_term, tested) = chain
         .compiled()
-        .evaluate_with_deny_attribution_in(ctx, frame);
+        .evaluate_with_deny_attribution_in(ctx, pinned);
+    let trace = rustbgpd_policy::explain_chain_statements_pinned(Some(chain), ctx, pinned);
+    debug_assert_eq!(
+        trace.action, result.action,
+        "export explain policy trace diverged from the evaluated action"
+    );
+    let statements = if trace.action == result.action {
+        trace.steps
+    } else {
+        Vec::new()
+    };
     #[cfg(test)]
     if let Some(hook) = AFTER_EXPORT_EXPLAIN_WALK.take() {
         hook();
     }
     let label = policy_label(evaluation.matched_policy.as_deref(), deny_term);
-    let codes = tested
+    let deny_validation = tested
         .into_iter()
         .map(|dimension| match dimension {
             rustbgpd_policy::ir::ValidationDimension::Rpki => {
@@ -3930,7 +3951,13 @@ fn explain_export_evaluation(
             rustbgpd_policy::ir::ValidationDimension::Aspa => format!("aspa_{}", ctx.aspa_state),
         })
         .collect();
-    (result, evaluation, label, codes)
+    ExportPolicyExplain {
+        result,
+        evaluation,
+        label,
+        deny_validation,
+        statements,
+    }
 }
 
 /// The consumer identity for the shared single-best export tail
@@ -3995,6 +4022,8 @@ pub(in crate::manager) struct ExportGateTrace {
     /// chain, or `"<policy>"` / `"<policy>:<term>"` for Deny. `None` means
     /// the chain is absent or genuinely empty.
     pub policy_label: Option<String>,
+    /// Statement-level trace from the export-policy walk.
+    pub statements: Vec<rustbgpd_policy::StatementAttribution>,
     /// Deny-validation codes of the export-policy evaluation
     /// (`explain_export_evaluation`).
     pub deny_validation: Vec<String>,
@@ -4103,6 +4132,7 @@ impl ExportGateTrace {
             } else {
                 Vec::new()
             },
+            statements: self.statements,
             gates: self.gates,
             update_group_id,
             already_advertised: self.suppressed_identical,
@@ -4213,13 +4243,20 @@ impl<'a> ExportTarget<'a> {
                 ConditionalGate::evaluate_export(conditional, export_pol, ctx)
             }
             Self::Explain { trace, .. } => {
-                let (result, evaluation, label, codes) = explain_export_evaluation(
+                let ExportPolicyExplain {
+                    result,
+                    evaluation,
+                    label,
+                    deny_validation,
+                    statements,
+                } = explain_export_evaluation(
                     export_pol,
                     ctx,
                     conditional.and_then(ConditionalGate::export_frame),
                 );
                 trace.evaluated_label = export_pol.map(|_| label);
-                trace.deny_validation = codes;
+                trace.deny_validation = deny_validation;
+                trace.statements = statements;
                 (result, evaluation)
             }
         }

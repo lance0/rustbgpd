@@ -5914,7 +5914,16 @@ statement rows retain the member walk, but no member rejected the route.
 Matched conditions lead with stable labels (`prefix`, `community`,
 `as_path`, `neighbor_set`, `rpki`, `local_pref`, …; `any` for an
 unconditional statement) and attribute edits render as
-`before -> after` against the route's pre-policy values. The trace is
+`before -> after` against the route's pre-policy values. When a TOML
+statement does not match, the row lists each tried statement as
+`statement <N>: <condition> does not match route <value>` — the first
+failing condition with its configured and route values — before the
+matched row or under `default-action`. At most 32 statements are listed
+per policy; the rest appear as `... N more statement(s) not shown`.
+Long values are cut at 96 bytes on a UTF-8 boundary with a trailing `…`.
+`.rpol` members list every tried term in `term_traces` instead. JSON
+carries `unmatched_statements` and `unmatched_statements_omitted` on
+each statement step (omitted when empty and zero). The trace is
 re-derived on demand from the cached compact pre-policy context, so it
 attaches only to current-generation `permit` / `deny` results — a
 `stale` decision's chain no longer exists and a `withdrawn` tombstone
@@ -6625,6 +6634,11 @@ Add-Path send for the requested VPN or labeled family. Use the advertised
 route listing to see the paths instead. A family still held by
 the initial-ORF gate (RFC 5291 section 6) stops at `orf_gate` before any
 per-prefix work.
+
+When an export policy chain was evaluated, the explanation also prints a
+`Policy statements:` section with the same per-policy rows as import
+explain, including tried TOML statements and the first failing condition
+under a default-action fallthrough; JSON carries it as `statements`.
 
 Truthfulness: the explanation is produced by a read-only dry run of
 the *same staging body* live distribution executes -- including for

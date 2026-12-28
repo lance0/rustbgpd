@@ -639,6 +639,7 @@ impl RibManager {
             orr_vantage: None,
             orr_candidates: Vec::new(),
             deny_validation: Vec::new(),
+            statements: Vec::new(),
             gates: Vec::new(),
             update_group_id: None,
             already_advertised: false,
@@ -976,9 +977,16 @@ impl RibManager {
                 || ConditionalGate::requires_as_path_string(conditional);
             let total = ranked.len();
             let mut winner = None;
+            let mut winner_statements: Option<Vec<rustbgpd_policy::StatementAttribution>> = None;
             let mut policy_memo = super::ExportMemo::default();
             let mut first_no_advertise_suppression = None;
+            let mut first_no_advertise_statements: Option<
+                Vec<rustbgpd_policy::StatementAttribution>,
+            > = None;
             let mut first_otc_blocked = None;
+            let mut first_otc_statements: Option<Vec<rustbgpd_policy::StatementAttribution>> = None;
+            let mut first_denied_statements: Option<Vec<rustbgpd_policy::StatementAttribution>> =
+                None;
             let mut conditional_suppressions = 0_usize;
             let mut first_conditional_step = None;
             for (index, &candidate) in ranked.iter().enumerate() {
@@ -1038,24 +1046,26 @@ impl RibManager {
                 }
                 let otc_blocked = match export_pol {
                     Some(chain) => {
-                        let (result, evaluation, deny_term, _) =
-                            chain.compiled().evaluate_with_deny_attribution_in(
-                                &ctx,
-                                conditional.and_then(ConditionalGate::export_frame),
-                            );
+                        let super::ExportPolicyExplain {
+                            result,
+                            label,
+                            statements,
+                            ..
+                        } = super::explain_export_evaluation(
+                            Some(chain),
+                            &ctx,
+                            conditional.and_then(ConditionalGate::export_frame),
+                        );
                         if result.action == PolicyAction::Permit {
                             let (modified, _) = policy_memo.apply(candidate, &result.modifications);
                             if super::no_advertise_export_suppressed(
                                 &modified.attributes,
                                 interpret_rfc1997,
                             ) {
-                                let label = super::policy_label(
-                                    evaluation.matched_policy.as_deref(),
-                                    deny_term,
-                                );
                                 if first_no_advertise_suppression.is_none() {
                                     first_no_advertise_suppression =
                                         Some((result.modifications.clone(), label.clone()));
+                                    first_no_advertise_statements = Some(statements);
                                 }
                                 explain.reasons.push(ExplainReason {
                                     code: "per_client_candidate_no_advertise",
@@ -1070,12 +1080,19 @@ impl RibManager {
                                 });
                                 continue;
                             }
-                            super::otc_egress_blocked(&modified, target_local_role)
+                            let blocked = super::otc_egress_blocked(&modified, target_local_role);
+                            if blocked {
+                                if first_otc_statements.is_none() {
+                                    first_otc_statements = Some(statements);
+                                }
+                            } else {
+                                winner_statements = Some(statements);
+                            }
+                            blocked
                         } else {
-                            let label = super::policy_label(
-                                evaluation.matched_policy.as_deref(),
-                                deny_term,
-                            );
+                            if first_denied_statements.is_none() {
+                                first_denied_statements = Some(statements);
+                            }
                             explain.reasons.push(ExplainReason {
                                 code: "per_client_candidate_denied",
                                 message: format!(
@@ -1134,6 +1151,7 @@ impl RibManager {
             {
                 explain.decision = ExplainDecision::Deny;
                 explain.modifications = modifications;
+                explain.statements = first_no_advertise_statements.take().unwrap_or_default();
                 gate(
                     &mut explain.gates,
                     "export_policy",
@@ -1160,6 +1178,9 @@ impl RibManager {
             }
             let Some((rank, winner)) = winner else {
                 explain.decision = ExplainDecision::Deny;
+                if let Some(statements) = first_denied_statements.take() {
+                    explain.statements = statements;
+                }
                 let code = if suppressed == 0 {
                     "per_client_all_denied"
                 } else {
@@ -1199,6 +1220,13 @@ impl RibManager {
             } else {
                 "is the first candidate permitted by export policy and OTC egress"
             };
+            if explain.statements.is_empty() {
+                explain.statements = if all_permits_blocked {
+                    first_otc_statements.unwrap_or_default()
+                } else {
+                    winner_statements.unwrap_or_default()
+                };
+            }
             gate(
                 &mut explain.gates,
                 "best_route",
@@ -1478,11 +1506,18 @@ impl RibManager {
         // counts each route once, and double-counting explain calls
         // would skew both metrics (hence the IR-level non-counting
         // evaluation instead of `PolicyChain::evaluate_with_attribution`).
-        let (result, evaluation, policy_label, deny_validation) = super::explain_export_evaluation(
+        let super::ExportPolicyExplain {
+            result,
+            evaluation,
+            label: policy_label,
+            deny_validation,
+            statements,
+        } = super::explain_export_evaluation(
             export_pol,
             &ctx,
             conditional.and_then(ConditionalGate::export_frame),
         );
+        explain.statements = statements;
         if result.action != PolicyAction::Permit {
             explain.decision = ExplainDecision::Deny;
             let (code, message) =
