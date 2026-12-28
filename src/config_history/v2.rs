@@ -2638,6 +2638,42 @@ mod tests {
         assert_eq!(recorded_rows(&dir)[0].sequence, 22);
     }
 
+    /// `rbgp doctor` reports a directory without owner read as a failure and
+    /// every other wrong mode as a warning, because of this difference.
+    #[test]
+    fn writer_repairs_directory_mode_only_with_owner_read() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let parent = File::open(root.path()).unwrap();
+        let dir = root.path().join("history");
+        fs::create_dir(&dir).unwrap();
+        for (mode, repaired) in [
+            (0o000, false),
+            (0o300, false),
+            (0o377, false),
+            (0o400, true),
+            (0o500, true),
+            (0o755, true),
+        ] {
+            for parent in [None, Some(&parent)] {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+                let result = open_or_create_writer_directory(&dir, parent);
+                let after = fs::metadata(&dir).unwrap().mode() & 0o7777;
+                if repaired {
+                    result.unwrap();
+                    assert_eq!(after, 0o700, "mode {mode:04o}");
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                    assert_eq!(after, mode, "mode {mode:04o}");
+                }
+            }
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     /// LOAD-BEARING BREAK: a duplicate or unknown-version newest row cannot be
     /// treated as a valid v2 dedupe target.
     #[test]
