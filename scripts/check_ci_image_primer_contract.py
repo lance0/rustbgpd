@@ -597,8 +597,8 @@ def check(root: Path) -> list[str]:
                 )
         # 6. Classifier checkout.
         classify = jobs.get("classify_changes", "")
-        if not re.search(r"(?m)^    timeout-minutes: 1$", classify):
-            errors.append(f"{name}:classify_changes must keep timeout-minutes: 1")
+        if not re.search(r"(?m)^    timeout-minutes: 3$", classify):
+            errors.append(f"{name}:classify_changes must keep timeout-minutes: 3")
         if "fetch-depth:" in classify:
             errors.append(f"{name}:classify_changes overrides the shallow checkout depth")
         if not re.search(r"(?m)^        run: python3 scripts/classify_heavy_ci_paths\.py$", classify):
