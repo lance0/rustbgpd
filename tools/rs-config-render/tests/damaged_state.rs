@@ -710,8 +710,11 @@ fn journal_damage_refuses_and_hand_removal_recovers() {
         let current = rig.current();
         let output = rig.lifecycle_run("https://127.0.0.1:1");
         if matches!(kind, Kind::NonPrivate | Kind::Symlink) {
-            failed(&output, 5, &["ixp-manager-lifecycle.json", "manual-recovery runbook"], label);
+            failed(&output, 5, &["ixp-manager-lifecycle.json", "manual-recovery runbook", "removing the journal and any host fence by hand"], label);
             assert!(rig.path(FENCE).exists(), "{label}: run must leave its forensic fence");
+            // The fence stops the next run until the operator has removed both.
+            let output = rig.lifecycle_run("https://127.0.0.1:1");
+            failed(&output, 5, &["manual recovery required"], label);
             fs::remove_file(rig.path(FENCE)).unwrap();
         } else if matches!(kind, Kind::ForeignHost | Kind::ForeignOrigin) {
             failed(&output, 2, &["ixp-manager-lifecycle.json", "another handle or host"], label);
