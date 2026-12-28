@@ -30,7 +30,7 @@ RESULT_FIELDS = (
     "clients",
     "candidates",
     "prefixes",
-    "seconds",
+    "run_length",
     "repetition",
     "pair_order",
     "run_position",
@@ -106,9 +106,10 @@ SUMMARY_FIELDS = (
     "reading",
 )
 
+# The last number is the run length: blocks for flood, seconds for churn.
 EXPECTED_SHAPES = {
-    ("flood", 256, 0, 100_000, 20),
-    ("flood", 1000, 0, 100_000, 20),
+    ("flood", 256, 0, 100_000, 60),
+    ("flood", 1000, 0, 100_000, 30),
     ("churn", 256, 256, 3000, 20),
     ("churn", 1000, 1000, 3000, 20),
 }
@@ -139,7 +140,7 @@ MODE_KEYS = {
 }
 
 HEADER_RE = {
-    "flood": re.compile(r"^# flood clients=(\d+) prefixes=(\d+) secs=(\d+)$"),
+    "flood": re.compile(r"^# flood clients=(\d+) prefixes=(\d+) blocks=(\d+)$"),
     "churn": re.compile(
         r"^# churn clients=(\d+) candidates=(\d+) prefixes=(\d+) secs=(\d+)$"
     ),
@@ -281,11 +282,19 @@ def parse_cgroup(path: Path | None) -> dict[str, str]:
     }
 
 
+def check_run_length(mode: str, run_length: int, units: int, window: float) -> None:
+    if mode == "flood":
+        if units != run_length:
+            raise ValueError(f"flood ran {units} blocks instead of {run_length}")
+    elif window < run_length:
+        raise ValueError(f"profile window {window} is shorter than requested {run_length}s")
+
+
 def parse_command(args: argparse.Namespace) -> None:
     profiling, header, values = parse_log(args.log, args.mode)
     cgroup = parse_cgroup(args.cgroup)
     if args.mode == "flood":
-        clients, prefixes, seconds = header
+        clients, prefixes, run_length = header
         candidates = 0
         units = positive_integer(values["sustained_blocks"], "sustained_blocks")
         window = finite_number(values["sustained_window_s"], "sustained_window_s")
@@ -298,7 +307,7 @@ def parse_command(args: argparse.Namespace) -> None:
         rate = units / window if window else 0.0
         converged_rss = finite_number(values["rss_converged_mib"], "rss_converged_mib")
     else:
-        clients, candidates, prefixes, seconds = header
+        clients, candidates, prefixes, run_length = header
         units = positive_integer(values["waves"], "waves")
         window = finite_number(values["window_s"], "window_s")
         setup = finite_number(values["prime_s"], "prime_s")
@@ -311,11 +320,10 @@ def parse_command(args: argparse.Namespace) -> None:
             raise ValueError("printed waves_per_s does not match waves/window_s")
         converged_rss = finite_number(values["rss_primed_mib"], "rss_primed_mib")
 
-    expected_shape = (args.mode, clients, candidates, prefixes, seconds)
+    expected_shape = (args.mode, clients, candidates, prefixes, run_length)
     if expected_shape not in EXPECTED_SHAPES:
         raise ValueError(f"unexpected rrharness shape: {expected_shape}")
-    if window < seconds:
-        raise ValueError(f"profile window {window} is shorter than requested {seconds}s")
+    check_run_length(args.mode, run_length, units, window)
     if rate <= 0:
         raise ValueError(f"{rate_name} must be positive")
     cpu = finite_number(values["mgr_cpu_s"], "mgr_cpu_s")
@@ -365,7 +373,7 @@ def parse_command(args: argparse.Namespace) -> None:
         "clients": clients,
         "candidates": candidates,
         "prefixes": prefixes,
-        "seconds": seconds,
+        "run_length": run_length,
         "repetition": args.repetition,
         "pair_order": args.pair_order,
         "run_position": args.run_position,
@@ -453,9 +461,9 @@ def compare_command(args: argparse.Namespace) -> None:
         clients = positive_integer(row["clients"], "clients")
         candidates = nonnegative_integer(row["candidates"], "candidates")
         prefixes = positive_integer(row["prefixes"], "prefixes")
-        seconds = positive_integer(row["seconds"], "seconds")
+        run_length = positive_integer(row["run_length"], "run_length")
         repetition = positive_integer(row["repetition"], "repetition")
-        shape = (mode, clients, candidates, prefixes, seconds)
+        shape = (mode, clients, candidates, prefixes, run_length)
         if shape not in EXPECTED_SHAPES or repetition not in (1, 2):
             raise ValueError(f"unexpected matrix cell: {shape}, repetition={repetition}")
         expected_order = "base-first" if repetition == 1 else "head-first"
@@ -484,9 +492,10 @@ def compare_command(args: argparse.Namespace) -> None:
         window = finite_number(row["window_s"], "window_s")
         cpu = finite_number(row["mgr_cpu_s"], "mgr_cpu_s")
         busy = finite_number(row["mgr_busy_frac"], "mgr_busy_frac")
-        if window < seconds or cpu > window * 1.05 or busy > 1.05:
+        if cpu > window * 1.05 or busy > 1.05:
             raise ValueError(f"invalid timing/CPU evidence for {shape}")
-        positive_integer(row["work_units"], "work_units")
+        units = positive_integer(row["work_units"], "work_units")
+        check_run_length(mode, run_length, units, window)
         if profiling == "on":
             for digest_field in ("folded_sha256", "classified_sha256"):
                 if not HEX_64_RE.fullmatch(row[digest_field]):
@@ -525,7 +534,7 @@ def compare_command(args: argparse.Namespace) -> None:
 
     expected_keys = {
         (mode, clients, candidates, prefixes, repetition)
-        for mode, clients, candidates, prefixes, _seconds in EXPECTED_SHAPES
+        for mode, clients, candidates, prefixes, _run_length in EXPECTED_SHAPES
         for repetition in (1, 2)
     }
     if set(pairs) != expected_keys or any(set(variants) != {"base", "head"} for variants in pairs.values()):

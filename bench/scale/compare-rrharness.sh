@@ -30,9 +30,10 @@ Usage: bench/scale/compare-rrharness.sh [options]
   --validate-only         Verify refs/tooling and exit before host access
   -h, --help              Show this help
 
-The matrix is fixed: flood 256/1000 x 100k and churn 256x256/1000x1000 x
-3000, each for 20 seconds, with two counterbalanced repetitions of every
-shape (repetition 1 base-first, repetition 2 head-first). The driver requires
+The matrix is fixed: flood 256 x 100k for 60 blocks and 1000 x 100k for 30
+blocks, and churn 256x256/1000x1000 x 3000 for 20 seconds, with two
+counterbalanced repetitions of every shape (repetition 1 base-first,
+repetition 2 head-first). The driver requires
 a clean invoking checkout, an identical bench/scale/rrharness tree at both
 refs, the shared host lock, a performance-governor pinned CPU, load below
 2.0, and no competing build/performance process before every fresh-process
@@ -520,7 +521,7 @@ summary="$output_dir/summary.csv"
 preflight="$output_dir/preflight.tsv"
 execution="$output_dir/execution.tsv"
 printf '%s\n' \
-  'variant,commit,mode,clients,candidates,prefixes,seconds,repetition,pair_order,run_position,rate_name,rate,rss_established_mib,rss_converged_mib,rss_end_mib,setup_s,window_s,work_units,mgr_cpu_s,mgr_busy_frac,folded_sha256,classified_sha256,total_samples,cg_peak_mib,cg_settled_current_mib,cg_settled_anon_mib,cg_settled_file_mib,cg_settled_file_mapped_mib,cg_teardown_anon_mib,cg_teardown_file_mib,cg_teardown_file_mapped_mib,profiling' \
+  'variant,commit,mode,clients,candidates,prefixes,run_length,repetition,pair_order,run_position,rate_name,rate,rss_established_mib,rss_converged_mib,rss_end_mib,setup_s,window_s,work_units,mgr_cpu_s,mgr_busy_frac,folded_sha256,classified_sha256,total_samples,cg_peak_mib,cg_settled_current_mib,cg_settled_anon_mib,cg_settled_file_mib,cg_settled_file_mapped_mib,cg_teardown_anon_mib,cg_teardown_file_mib,cg_teardown_file_mapped_mib,profiling' \
   >"$results"
 printf 'cell\tattempt\tutc\tload_1m\tload_max\tgovernor\tcompeting_count\tcompeting_names\tstatus\n' \
   >"$preflight"
@@ -625,7 +626,7 @@ preflight_cell() {
 }
 
 run_cell() {
-  local variant=$1 mode=$2 clients=$3 candidates=$4 prefixes=$5 seconds=$6
+  local variant=$1 mode=$2 clients=$3 candidates=$4 prefixes=$5 run_length=$6
   local repetition=$7 pair_order=$8 run_position=$9
   local commit binary
   case "$variant" in
@@ -646,11 +647,11 @@ run_cell() {
     logical_argv_suffix=
   fi
   if [[ $mode == flood ]]; then
-    rr_args=(flood "$clients" "$prefixes" "$seconds" "$out_prefix" "${profile_flag[@]}")
-    logical_argv="rrharness flood $clients $prefixes $seconds raw/$cell$logical_argv_suffix"
+    rr_args=(flood "$clients" "$prefixes" "$run_length" "$out_prefix" "${profile_flag[@]}")
+    logical_argv="rrharness flood $clients $prefixes $run_length raw/$cell$logical_argv_suffix"
   else
-    rr_args=(churn "$clients" "$candidates" "$prefixes" "$seconds" "$out_prefix" "${profile_flag[@]}")
-    logical_argv="rrharness churn $clients $candidates $prefixes $seconds raw/$cell$logical_argv_suffix"
+    rr_args=(churn "$clients" "$candidates" "$prefixes" "$run_length" "$out_prefix" "${profile_flag[@]}")
+    logical_argv="rrharness churn $clients $candidates $prefixes $run_length raw/$cell$logical_argv_suffix"
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$cell" "$variant" "$commit" "$repetition" "$pair_order" "$run_position" \
@@ -719,25 +720,25 @@ run_cell() {
 }
 
 run_pair() {
-  local mode=$1 clients=$2 candidates=$3 prefixes=$4 seconds=$5 repetition=$6
+  local mode=$1 clients=$2 candidates=$3 prefixes=$4 run_length=$5 repetition=$6
   if ((repetition == 1)); then
-    run_cell base "$mode" "$clients" "$candidates" "$prefixes" "$seconds" \
+    run_cell base "$mode" "$clients" "$candidates" "$prefixes" "$run_length" \
       "$repetition" base-first first
-    run_cell head "$mode" "$clients" "$candidates" "$prefixes" "$seconds" \
+    run_cell head "$mode" "$clients" "$candidates" "$prefixes" "$run_length" \
       "$repetition" base-first second
   else
-    run_cell head "$mode" "$clients" "$candidates" "$prefixes" "$seconds" \
+    run_cell head "$mode" "$clients" "$candidates" "$prefixes" "$run_length" \
       "$repetition" head-first first
-    run_cell base "$mode" "$clients" "$candidates" "$prefixes" "$seconds" \
+    run_cell base "$mode" "$clients" "$candidates" "$prefixes" "$run_length" \
       "$repetition" head-first second
   fi
 }
 
 for repetition in 1 2; do
-  run_pair flood 256 0 100000 20 "$repetition"
+  run_pair flood 256 0 100000 60 "$repetition"
 done
 for repetition in 1 2; do
-  run_pair flood 1000 0 100000 20 "$repetition"
+  run_pair flood 1000 0 100000 30 "$repetition"
 done
 for repetition in 1 2; do
   run_pair churn 256 256 3000 20 "$repetition"

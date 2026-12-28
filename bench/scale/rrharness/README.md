@@ -188,13 +188,16 @@ RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile scale --locked -p 
 Profiling and join modes (from `src/main.rs`):
 
 ```text
-rrharness flood <n_clients> <n_prefixes> <secs> <out_prefix> [--profile]
+rrharness flood <n_clients> <n_prefixes> <blocks> <out_prefix> [--profile]
 rrharness churn <n_clients> <n_cand> <n_prefixes> <secs> <out_prefix> [--profile]
 rrharness late-join <n_clients> <n_prefixes>
 ```
 
 - `flood`: `n_clients` RR clients, inject `n_prefixes` distinct /24s, then run
-  fresh-block injection for `secs`.
+  `blocks` more blocks of `n_prefixes` new routes each. The number of blocks is
+  fixed, not the time, so every run ends with the same table and its memory can
+  be compared. Hash tables double at about 1.8, 3.7 and 7.3 million routes; pick
+  a count that does not end near one of these.
 - `churn`: prime `n_cand` candidate sources each announcing the full
   `n_prefixes` set, then run best-path flap waves (rotating winning source with
   escalating LOCAL_PREF) for `secs`.
@@ -219,8 +222,8 @@ manager continues answering their query messages.
 Receipt run shapes:
 
 ```text
-rrharness flood 256  100000 20 flood-256-{a,b}
-rrharness flood 1000 100000 20 flood-1000-{a,b}
+rrharness flood 256  100000 60 flood-256-{a,b}
+rrharness flood 1000 100000 30 flood-1000-{a,b}
 rrharness churn 256  256  3000 20 churn-256-{a,b}
 rrharness churn 1000 1000 3000 20 churn-1000-{a,b}
 ```

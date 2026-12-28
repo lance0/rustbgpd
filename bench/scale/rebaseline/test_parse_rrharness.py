@@ -107,12 +107,12 @@ class RrHarnessParserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory_text:
             output = self.parse_cell(
                 Path(directory_text),
-                """# flood clients=256 prefixes=100000 secs=20
+                """# flood clients=256 prefixes=100000 blocks=60
 rss_established_mib 100
 cold_staged_s 1.250
 cold_drained_s 0.750
 rss_converged_mib 200
-sustained_blocks 42
+sustained_blocks 60
 sustained_window_s 20.000
 mgr_cpu_s 10.000
 mgr_busy_frac 0.500
@@ -124,16 +124,16 @@ rss_end_mib 210
             self.assertEqual(len(rows), 1)
             self.assertEqual(tuple(rows[0]), RESULT_FIELDS)
             self.assertEqual(rows[0]["rate_name"], "blocks_per_s")
-            self.assertEqual(rows[0]["rate"], "2.100000000")
+            self.assertEqual(rows[0]["rate"], "3.000000000")
             self.assertEqual(rows[0]["total_samples"], "110")
             self.assertEqual(rows[0]["profiling"], "on")
 
-    FLOOD_LOG = """# flood clients=256 prefixes=100000 secs=20
+    FLOOD_LOG = """# flood clients=256 prefixes=100000 blocks=60
 rss_established_mib 100
 cold_staged_s 1.250
 cold_drained_s 0.750
 rss_converged_mib 200
-sustained_blocks 42
+sustained_blocks 60
 sustained_window_s 20.000
 mgr_cpu_s 10.000
 mgr_busy_frac 0.500
@@ -226,12 +226,12 @@ rss_end_mib 210
 
     def test_rejects_unknown_duplicate_missing_and_nonfinite_metrics(self) -> None:
         valid = """profiling on
-# flood clients=256 prefixes=100000 secs=20
+# flood clients=256 prefixes=100000 blocks=60
 rss_established_mib 100
 cold_staged_s 1.250
 cold_drained_s 0.750
 rss_converged_mib 200
-sustained_blocks 42
+sustained_blocks 60
 sustained_window_s 20.000
 mgr_cpu_s 10.000
 mgr_busy_frac 0.500
@@ -239,6 +239,8 @@ rss_end_mib 210
 """
         mutations = (
             valid + "surprise 1\n",
+            valid.replace("sustained_blocks 60", "sustained_blocks 59"),
+            valid.replace("blocks=60", "secs=60"),
             valid + "rss_end_mib 211\n",
             valid.replace("cold_drained_s 0.750\n", ""),
             valid.replace("mgr_cpu_s 10.000", "mgr_cpu_s NaN"),
@@ -297,7 +299,7 @@ rss_end_mib 210
             self.assertEqual(row["folded_sha256"], "")
             self.assertEqual(row["classified_sha256"], "")
             self.assertEqual(row["total_samples"], "")
-            self.assertEqual(row["rate"], "2.100000000")
+            self.assertEqual(row["rate"], "3.000000000")
 
     def test_rejects_profile_mode_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as directory_text:
@@ -335,7 +337,7 @@ rss_end_mib 210
         raw_dir.mkdir()
         profiled = profiling == "on"
         rows: list[dict[str, object]] = []
-        for mode, clients, candidates, prefixes, seconds in sorted(EXPECTED_SHAPES):
+        for mode, clients, candidates, prefixes, run_length in sorted(EXPECTED_SHAPES):
             for repetition in (1, 2):
                 pair_order = "base-first" if repetition == 1 else "head-first"
                 for variant in ("base", "head"):
@@ -358,7 +360,7 @@ rss_end_mib 210
                             "clients": clients,
                             "candidates": candidates,
                             "prefixes": prefixes,
-                            "seconds": seconds,
+                            "run_length": run_length,
                             "repetition": repetition,
                             "pair_order": pair_order,
                             "run_position": (
@@ -374,7 +376,7 @@ rss_end_mib 210
                             "rss_end_mib": 1,
                             "setup_s": 1,
                             "window_s": 20,
-                            "work_units": 100,
+                            "work_units": run_length if mode == "flood" else 100,
                             "mgr_cpu_s": 10,
                             "mgr_busy_frac": 0.5,
                             "folded_sha256": (
