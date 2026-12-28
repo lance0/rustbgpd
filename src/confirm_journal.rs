@@ -133,7 +133,7 @@ pub(crate) fn write_state_at(
 #[cfg(test)]
 pub(crate) fn write_state_hint(path: &Path, bytes: &[u8]) -> Result<(), AtomicPublishError> {
     let parent = parent_dir(path)
-        .and_then(|parent| File::open(parent))
+        .and_then(File::open)
         .map_err(|error| AtomicPublishError::NotPublished(name_write_failure(path, &error)))?;
     stage_target_at(parent, path.to_path_buf(), bytes, false)
         .map_err(|error| AtomicPublishError::NotPublished(name_write_failure(path, &error)))?

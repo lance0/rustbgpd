@@ -19243,10 +19243,6 @@ remote_asn = 65002
         assert_eq!(first, Ok("staged"));
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the bridge fixture spells out one complete resolved neighbor literal inline"
-    )]
     #[tokio::test]
     async fn config_bridge_acks_static_neighbor_event_after_persister_ack() {
         use rustbgpd_api::peer_types::{ConfigEvent, PresenceAwareNeighborCreate, RemoteAsnMode};
@@ -19326,10 +19322,6 @@ remote_asn = 65002
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the regression keeps persistence failure and snapshot-fence assertions together"
-    )]
     async fn config_bridge_does_not_advance_snapshot_on_acked_static_neighbor_persist_failure() {
         use rustbgpd_api::peer_types::{ConfigEvent, PresenceAwareNeighborCreate, RemoteAsnMode};
         use rustbgpd_wire::{Afi, Safi};
