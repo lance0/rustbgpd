@@ -17,6 +17,8 @@
 [global]
 asn = 65000
 router_id = "10.0.0.100"
+# For loopback peering, assign and route the local loopback, then bind it:
+# listen_addresses = ["10.0.0.100"]
 listen_port = 179
 cluster_id = "10.0.0.100"         # route-reflector cluster identifier
 ebgp_requires_policy = false

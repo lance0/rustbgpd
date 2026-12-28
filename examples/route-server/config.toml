@@ -10,7 +10,7 @@
 #   special-purpose prefix snapshot — see hygiene.rpol)
 #
 # Path-hiding mitigation (RFC 7947 §2.3.2), both flavors:
-# - member-alpha negotiates Add-Path send: it sees up to the eight best
+# - if member-alpha offers Add-Path receive, it sees up to the eight best
 #   export-permitted candidates, subject to configured and negotiated
 #   Paths-Limit, and runs its own selection (the preferred mitigation);
 # - member-beta cannot do Add-Path, so it opts into per_client_best:
@@ -142,15 +142,14 @@ enabled = false
 
 # --- IXP member peers ---
 #
-# An FRR member must set `no neighbor <this route server> enforce-first-as`,
-# or it silently drops every route: this server does not add its own AS.
+# This server does not prepend its own AS. On the member, for this neighbor
+# only, use `no neighbor <this route server> enforce-first-as` (FRR) or
+# `enforce neighbor-as no` (OpenBGPD). Keep the local-AS loop check.
 
 # Add-Path-capable member: sees up to the eight best export-permitted
 # candidates, subject to configured and negotiated Paths-Limit (preferred
-# path-hiding mitigation). Like `per_client_best`, Add-Path send places
-# the member on the per-peer distribution path (the `add_path_send`
-# fallback reason); update-group sharing applies to members using
-# neither mitigation.
+# path-hiding mitigation). Negotiated Add-Path send uses per-peer
+# distribution. Otherwise check for `single_best` in `rbgp neighbor`.
 [[neighbors]]
 address = "198.51.100.2"
 remote_asn = 64501

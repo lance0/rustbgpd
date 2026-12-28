@@ -26,6 +26,7 @@ and [`examples/route-collector/`](../../examples/route-collector/).
 The example is an RR that also feeds the monitoring stack; the same
 `[bmp]` / `[mrt]` blocks bolt onto any of the
 other recipes unchanged.
+For loopback peering, follow the [reflector source-address setup](route-reflector.md#config).
 
 ```toml
 [global]

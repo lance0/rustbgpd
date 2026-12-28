@@ -102,6 +102,31 @@ monitor session of this shape). The shadow receives the incumbent's
 post-policy advertised view — one merged best-path feed — and applies
 the intended import hygiene on top.
 
+Use a **different ASN** for the shadow and the incumbent. On this eBGP
+session the shadow is the **client**. Keep the global policies below,
+including the deny-all export chain. Replace the volunteer blocks with
+this one for an incumbent at `198.51.100.1` in AS 64500:
+
+```toml
+[[neighbors]]
+address = "198.51.100.1"
+remote_asn = 64500
+role = "route_server_client"
+families = ["ipv4_unicast", "ipv6_unicast"]
+```
+
+Do not copy `route_server_client = true` or `role = "route_server"`
+from a volunteer block. They put the shadow on the server side. If the
+incumbent advertises the server role, two servers fail OPEN with Role
+Mismatch (2/11). If it omits the role, the session can come up but the
+shadow rejects transparent member paths with `aspa_first_as_mismatch`.
+The first AS belongs to the member, not the incumbent.
+
+Check `rbgp rib received 198.51.100.1` against the incumbent's exports
+and `rbgp rib received 198.51.100.1 --rejected` for the reasons. Confirm
+`rbgp rib sent 198.51.100.1` is empty. Do not test the export policy by
+asking the shadow to send a route back to its only source.
+
 What this yields: a standing answer to *"what would my intended filters
 reject that production carries today?"* (RPKI-invalids, hygiene
 violations that predate the current filter set), plus daemon behavior
@@ -346,10 +371,11 @@ $ rbgp rib recv 198.51.100.2          # shadow's received view
 $ rbgp rib received 198.51.100.2 --rejected   # what hygiene dropped, with reasons
 ```
 
-The pair (accepted + rejected-with-reason) must account for everything
-the member announced; a count that matches the incumbent's received
-count only after adding the rejections is the expected steady state
-when the shadow's hygiene is stricter than production.
+Compare accepted routes and retained rejections with the member's
+announcements. Check `evictions_since_reset` in the JSON rejection view
+first. The [retention limit](../reference/configuration.md#rejected-route-retention-policyreject_retention)
+defaults to 1,024 entries per peer. After an eviction, the two counts
+cannot establish completeness.
 
 **The rejection ledger — the second opinion itself.** Retained rejected
 routes carry canonical reason tokens (`policy_reject`, `as_path_loop`,
@@ -363,11 +389,13 @@ filters the `policy_reject` detail names the generated term —
 `rs-hygiene:…` or the member's `client-…` policy — so the ledger reads in
 the incumbent's own vocabulary.)
 
-**Per-member spot checks.** For a handful of prefixes per volunteer,
-walk the export gate ladder:
+**Per-member spot checks (topology A).** Set `PREFIX` to a prefix the
+shadow accepted from `198.51.100.2` and check export to the other
+volunteer. The supplied hygiene policy rejects `203.0.113.0/24` on
+import, so it cannot demonstrate the export denial.
 
 ```console
-$ rbgp rib --prefix 203.0.113.0/24 advertised 198.51.100.3 --explain
+$ rbgp rib --prefix "$PREFIX" advertised 198.51.100.3 --explain
 ```
 
 Every rung above export denial evaluates for real against the live staging
@@ -375,8 +403,9 @@ body. Ordinary clients stop at `[STOP] export_policy` on `shadow-receive-only`;
 clients with `per_client_best = true` (such as `member-beta` at `198.51.100.3`
 above) evaluate export policy per candidate and stop at `[STOP] best_route`
 with `per_client_candidate_denied` naming `"shadow-receive-only"` in
-`Reasons:`. Either stop proves the receive-only posture; stopping for any other
-reason, or selecting a different best path than the incumbent, is a finding.
+`Reasons:`. If an earlier gate stops the route, choose another accepted
+prefix that would otherwise reach this peer. An earlier stop does not
+test the deny-all policy.
 
 **The full advertised-view diff.** `rbgp diff advertised`
 ([`docs/how-to/ribdiff.md`](../how-to/ribdiff.md)) compares the shadow's live

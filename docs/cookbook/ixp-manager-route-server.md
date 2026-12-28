@@ -666,6 +666,10 @@ Add, for this mode:
 
 ## Failure modes
 
+**Members drop routes or reset on the first announcement.** Check the
+[member's first-AS and policy settings](route-server.md#verify). The
+server preserves the member's AS path, so its own AS does not come first.
+
 **Render exits 2 and names a refusal.** The member data or the skin is the
 problem, not the daemon: an active BIRD skin override (the exporter lists
 `route_server_skin_files`), a UI filter the bounded subset cannot express,

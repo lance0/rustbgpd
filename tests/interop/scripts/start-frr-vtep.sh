@@ -37,7 +37,7 @@ DUMMY="dummy${VNI}"
 ip link add name "${BRIDGE}" type bridge 2>/dev/null || true
 ip link set dev "${BRIDGE}" up
 
-# 2. VXLAN interface. `nolearning` hands MAC learning to EVPN —
+# 2. Disable both tunnel endpoint and bridge-port MAC learning —
 # the kernel FDB is populated from reflected EVPN routes, not from
 # ingress traffic. `local <ip>` sets the tunnel source IP that appears
 # as next-hop on Type 2 / Type 3 routes FRR originates.
@@ -47,6 +47,7 @@ ip link add "${VXLAN}" type vxlan \
     local "${LOCAL_IP}" \
     nolearning 2>/dev/null || true
 ip link set dev "${VXLAN}" master "${BRIDGE}"
+bridge link set dev "${VXLAN}" learning off
 ip link set dev "${VXLAN}" up
 
 # 3. Make sure the bridge is up as well (some distros leave it down).

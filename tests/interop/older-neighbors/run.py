@@ -224,17 +224,64 @@ def separate(version, rr):
     return version == 'bird1.6.8' or (not rr and version in ('openbgp7.5', 'openbgp8.1'))
 
 
-def run(vendor, version, rr, v6, full, seed, mp=False):
-    image = vendor.image(version)
-    net = 'older-' + uuid4().hex[:10]
+def network(stack, label):
+    net = label + '-' + uuid4().hex[:10]
     subnet = f'10.{random.randrange(1,255)}.{random.randrange(256)}.'
     prefix = f'2001:db8:{random.randrange(1,65536):x}::'
-    print(version, 'RR' if rr else 'RS', subnet, prefix, flush=True)
+    docker('network', 'create', '--internal', '--ipv6', '--subnet', subnet + '0/24', '--subnet', prefix + '/64', net)
+    stack.callback(docker, 'network', 'rm', net)
+    mounts = [arg for name in ('rustbgpd', 'rbgp') for arg in ('-v', f'{BIN/name}:/bin/{name}:ro')]
+    r = Node(stack, net, 2, subnet, prefix, BASE, mounts + ['-v', f'{HERE}/wire.py:/wire.py:ro'])
+    return net, subnet, prefix, r
+
+
+def recipes():
+    import recipe_members
+
+    bird_image = 'bird:v2.19.3-m104'
+    for case, image, v6 in [('reflector', bird_image, False), ('hosting', bird_image, False),
+                            ('shadow', bird_image, False), ('rtbh', bird_image, False),
+                            ('flowspec', openbgp.image('openbgp9.3'), False),
+                            ('openbgp9.3', openbgp.image('openbgp9.3'), False),
+                            ('evpn', 'gobgp:v4.12.0-m104', False),
+                            ('gobgp4.12', 'gobgp:v4.12.0-m104', False),
+                            ('gobgp4.12', 'gobgp:v4.12.0-m104', True)]:
+        print(case, 'IPv6' if v6 else 'IPv4', 'transport', flush=True)
+        with ExitStack() as stack:
+            net, subnet, prefix, r = network(stack, 'rrn')
+            a = Node(stack, net, 3, subnet, prefix, image)
+            b = Node(stack, net, 4, subnet, prefix, bird_image)
+            for x in (r, a, b):
+                x.ip = x.local6 if v6 else x.local
+            r.exec('mkdir -m700 /var/lib/rustbgpd; chmod 700 /lab')
+            try:
+                if case == 'reflector':
+                    docker('run', '--rm', '--name', net + '-lo', '--network', 'container:' + r.name,
+                           '--cap-add=NET_ADMIN', '--entrypoint', 'ip', bird_image,
+                           'addr', 'add', '192.0.2.1/32', 'dev', 'lo')
+                    recipe_members.reflector(r, a, b)
+                elif case in ('flowspec', 'evpn'):
+                    docker('exec', '-d', r.name, 'sh', '-c', 'exec python /wire.py >/tap')
+                    extras.settle(lambda: r.exec('grep -q ready /tap'), 4)
+                    if case == 'evpn':
+                        recipe_members.evpn(r, a, b)
+                    else:
+                        recipe_members.flowspec(r, a, b)
+                elif case == 'rtbh':
+                    recipe_members.rtbh(r, a, b)
+                else:
+                    recipe_members.exercise(r, a, b, case, v6)
+            except (AssertionError, subprocess.CalledProcessError):
+                for node in (r, a, b):
+                    print(node.name, node.exec('tail -30 /log 2>/dev/null || :'))
+                raise
+
+
+def run(vendor, version, rr, v6, full, seed, mp=False):
+    image = vendor.image(version)
     with ExitStack() as stack:
-        docker('network', 'create', '--internal', '--ipv6', '--subnet', subnet + '0/24', '--subnet', prefix + '/64', net)
-        stack.callback(docker, 'network', 'rm', net)
-        mounts = [arg for name in ('rustbgpd', 'rbgp') for arg in ('-v', f'{BIN/name}:/bin/{name}:ro')]
-        r = Node(stack, net, 2, subnet, prefix, BASE, mounts + ['-v', f'{HERE}/wire.py:/wire.py:ro'])
+        net, subnet, prefix, r = network(stack, 'older')
+        print(version, 'RR' if rr else 'RS', subnet, prefix, flush=True)
         r.exec('mkdir -m700 /state; chmod 700 /lab')
         docker('exec', '-d', r.name, 'sh', '-c', 'exec python /wire.py >/tap 2>/tap-error')
         extras.settle(lambda: r.exec('grep -q ready /tap'), 4)
@@ -279,6 +326,7 @@ if __name__ == '__main__':
     parser.add_argument('versions', nargs='*')
     parser.add_argument('--full', action='store_true')
     parser.add_argument('--mp', action='store_true', help='probe non-unicast reflection from GoBGP')
+    parser.add_argument('--recipes', action='store_true', help='check shipped recipes against real peers')
     parser.add_argument('--seed', type=int, default=4711)
     parser.add_argument('--role', choices=['rs', 'rr'])
     args = parser.parse_args()
@@ -286,6 +334,11 @@ if __name__ == '__main__':
         parser.error('--mp requires a reflector')
     if not __debug__:
         parser.error('assertions must be enabled')
+    if args.recipes:
+        if args.versions or args.role or args.mp or args.full:
+            parser.error('--recipes runs a fixed set of member pairs')
+        recipes()
+        raise SystemExit
     for version in args.versions or ['bird2.0.12', 'frr8.4']:
         if version not in VENDORS:
             parser.error('choose from: ' + ', '.join(VENDORS))

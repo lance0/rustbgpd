@@ -44,19 +44,16 @@ its generic deny, and test both the exception and an unauthorized control.
 
 ## Path-hiding (RFC 7947 §2.3), both mitigations
 
-- **member-alpha** negotiates **Add-Path send**: it receives up to the eight
+- If **member-alpha** offers **Add-Path receive**, it receives up to the eight
   best export-permitted candidates, subject to configured and negotiated
-  Paths-Limit, and runs its own best-path selection. Preferred where the
-  member edge supports Add-Path receive. Like `per_client_best`, Add-Path
-  send places the member on the per-peer distribution path (the
-  `add_path_send` reason in `rbgp neighbor <addr>`); update-group sharing
-  applies to members using neither mitigation.
+  Paths-Limit, and runs its own best-path selection. Check `Distribution Mode`
+  in `rbgp neighbor 198.51.100.2`: `add_path` means the server negotiated
+  send, `single_best` means it didn't. `Add-Path Send` shows configuration.
 - **member-beta** cannot do Add-Path, so it sets **`per_client_best = true`**
   (requires `route_server_client`): when its export policy denies the best
   path, the route server advertises the best *permitted* candidate instead
-  of hiding the prefix — the BIRD-`secondary` equivalent. Trade-off: such
-  peers are excluded from update-group sharing (visible as the
-  `per_client_best` reason in `rbgp neighbor <addr>`).
+  of hiding the prefix. This member can share an update group with other
+  unicast members using the same selection mode and shareable policy.
 
 ## RFC 1997 `NO_EXPORT` and route-server transparency
 
@@ -70,6 +67,10 @@ member; plain (non-RS) eBGP neighbors get that enforcement by default.
 
 ## Try it
 
+Check [member settings](../../docs/cookbook/route-server.md#verify) first.
+A transparent route server leaves the member AS first in the path. Check
+the receiving router's table as well as the server's advertised view.
+
 ```bash
 # Validate the config and the rpol policy (both offline):
 rustbgpd --check --strict config.toml
@@ -80,7 +81,9 @@ rbgp policy check hygiene.rpol
 
 # Run, then inspect a member:
 rbgp neighbor 198.51.100.3                 # Distribution Mode: per_client_best
-rbgp rib --prefix 203.0.113.0/24 advertised 198.51.100.3 --explain
+rbgp rib received 198.51.100.2
+# Set PREFIX to an accepted prefix above. hygiene.rpol rejects TEST-NET.
+rbgp rib --prefix "$PREFIX" advertised 198.51.100.3 --explain
 ```
 
 The explain output for a per-client-best member shows the ranked candidate

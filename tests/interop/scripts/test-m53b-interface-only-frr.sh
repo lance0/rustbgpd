@@ -381,6 +381,23 @@ assert_outbound() {
         fi
     done
     ok "both FRR peers received IPv4 with RFC 8950 link-local next hops"
+
+    # Only FRR1 offers capability 77. IPv4 delivery above is not proof
+    # that native IPv6 works on a port with no global address.
+    grpcurl_call -d "{\"prefix\":\"2001:db8:53::\",\"prefix_length\":64,\"next_hop\":\"$LOCAL_LL\",\"origin\":0}" \
+        "$GRPC_ADDR" rustbgpd.v1.InjectionService/AddPath >/dev/null
+    for _ in $(seq 1 30); do
+        if docker exec "$FRR1" vtysh -c 'show bgp ipv6 unicast 2001:db8:53::/64 json' \
+            | jq -e --arg prefix '2001:db8:53::/64' --arg nh "$LOCAL_LL" \
+                -f "$SCRIPT_DIR/m53b-next-hop.jq" >/dev/null 2>&1; then
+            ok "FRR1 received native IPv6 with link-local next hop $LOCAL_LL"
+            return 0
+        fi
+        sleep 1
+    done
+    fail "FRR1 did not receive native IPv6; check link-local capability on both ends"
+    dump_state
+    return 1
 }
 
 # Single-hop BFD on the eth1 binding: rustbgpd registers the session on the

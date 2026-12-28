@@ -35,7 +35,7 @@ ip link set dev "${BRIDGE}" type bridge mcast_snooping 0
 ip link set dev "${BRIDGE}" multicast off
 ip link set dev "${BRIDGE}" up
 
-# VXLAN port: nolearning hands FDB ownership to EVPN. local_ip
+# Disable learning on both the VXLAN device and its bridge port. local_ip
 # must match the [[evpn_instances]] local_vtep_ip in the config so
 # the probe's IP-match check passes.
 ip link add "${VXLAN}" type vxlan \
@@ -44,6 +44,7 @@ ip link add "${VXLAN}" type vxlan \
     local "${LOCAL_IP}" \
     nolearning 2>/dev/null || true
 ip link set dev "${VXLAN}" master "${BRIDGE}"
+bridge link set dev "${VXLAN}" learning off
 ip link set dev "${VXLAN}" multicast off
 ip link set dev "${VXLAN}" up
 

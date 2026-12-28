@@ -88,6 +88,7 @@ sudo ip link set br100 up
 sudo ip link add vxlan10100 type vxlan \
   id 10100 local 10.0.0.10 dstport 4789 nolearning
 sudo ip link set vxlan10100 master br100
+sudo bridge link set dev vxlan10100 learning off
 sudo ip link set vxlan10100 up
 
 # Optional local access port for testing kernel-learned local MAC
@@ -113,11 +114,13 @@ rbgp evpn instances
 rbgp evpn instances --json
 ```
 
-Expected output (human format):
+Example before learning any access-port MACs. The bridge MAC on VNI 10200
+counts because `advertise_svi_mac` is enabled. Traffic from a veth, including
+automatic IPv6 traffic, can increase the count.
 
 ```
 vni=10100 rd=10.0.0.10:10100 vtep=10.0.0.10 rts=[65000:10100] readiness=ready bridge=br100 originated-local-macs=0 current-apply-failures=0
-vni=10200 rd=10.0.0.10:10200 vtep=10.0.0.10 rts=[65000:10200] readiness=ready bridge=br200 advertise-svi-mac originated-local-macs=0 current-apply-failures=0
+vni=10200 rd=10.0.0.10:10200 vtep=10.0.0.10 rts=[65000:10200] readiness=ready bridge=br200 advertise-svi-mac originated-local-macs=1 current-apply-failures=0
 vni=10300 rd=4200000000:300 vtep=10.0.0.10 rts=[65000:10300,65000:55000] readiness=unbound originated-local-macs=0 current-apply-failures=0
 ```
 

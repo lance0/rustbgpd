@@ -32,6 +32,9 @@ and [`rustbgpd-m77-gr-rr.toml`](../../tests/interop/configs/rustbgpd-m77-gr-rr.t
 
 ## Config
 
+If the PEs peer with a reflector loopback, [bind that endpoint](route-reflector.md#config).
+The router ID alone does not select the outgoing source address.
+
 ```toml
 [global]
 asn = 65000

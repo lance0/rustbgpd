@@ -102,10 +102,12 @@ traffic.
 
 ## Config
 
-Two members, dual-stack, RPKI, and a hygiene chain. `member-alpha` can do
-Add-Path; `member-beta` can't, so it opts into per-client best-path. Add
-more `[[neighbors]]` for additional members, or manage them dynamically
-over gRPC as they join and leave the fabric.
+The starter file above enables both families for both members. The example
+below instead checks `member-alpha`'s next hop against its IPv4 session
+address and enables only IPv4 on that session. Only `member-beta` can send
+IPv6 here, so there is no second member to receive its IPv6 routes. For
+dual-stack exchange with strict checking, add a separate IPv6 session for
+`member-alpha` and apply the check there too.
 
 ```toml
 [global]
@@ -383,28 +385,36 @@ Then:
 $ rbgp summary                           # both members Established
 ```
 
-An FRR member that is Established but shows `PfxRcd` 0 needs
-`no neighbor <route-server> enforce-first-as` in its own config: a transparent
-route server is not the first AS in the path, and FRR drops such routes
-without an error. The count stays 0 after that change until the routes are sent
-again: run `rbgp neighbor <member> refresh-out` on the route server. See
-[Failure modes](#failure-modes).
+Check each member's own table too. A transparent route server leaves the
+originating member's AS first in the path. On the **member**, allow this
+for the route-server neighbor only: `no neighbor 198.51.100.1 enforce-first-as`
+on FRR, `enforce neighbor-as no` inside the OpenBGPD `neighbor` block.
+Keep the local-AS loop check. With FRR's traditional defaults, attach
+explicit import and export policies for each family too (RFC 8212).
+Export only the member's own authorized routes, not what the server sent
+it. See [Failure modes](#failure-modes).
 
 Distribution mode per member — the mitigation each one uses is visible in
 the detail view (`single_best` / `add_path` / `per_client_best`):
 
 ```console
-$ rbgp neighbor 198.51.100.2             # Distribution Mode: add_path
+$ rbgp neighbor 198.51.100.2             # add_path if negotiated, otherwise single_best
 $ rbgp neighbor 198.51.100.3             # Distribution Mode: per_client_best
 ```
 
-Transparency and per-member views:
+`Add-Path Send: true` is the configuration. Check `Distribution Mode`
+for the result. The member must offer Add-Path receive for the family
+(RFC 7911 §5). Without it, this first member gets one best path.
+
+For the export check, set `PREFIX` to an IPv4 prefix accepted from
+`member-alpha` in the first command. The starter rejects documentation
+prefixes such as `203.0.113.0/24` before export policy runs.
 
 <!-- rbgp-cli-conformance -->
 ```console
-$ rbgp rib recv 198.51.100.2             # what a member sent us
+$ rbgp rib recv 198.51.100.2             # accepted routes
 $ rbgp rib sent 198.51.100.3             # what we advertise, not proof of acceptance
-$ rbgp rib --prefix 203.0.113.0/24 advertised 198.51.100.3 --explain
+$ rbgp rib --prefix "$PREFIX" advertised 198.51.100.3 --explain
 ```
 
 For a `per-client-best` member the explain output is a ranked candidate
@@ -509,10 +519,25 @@ and ordered accept terms, tagged with the site's
 An IPv6-only fleet can carry IPv4 unicast over its IPv6 sessions (RFC 8950):
 set arouteserver's `rfc8950` and the renderer emits
 `families = ["ipv4_unicast", "ipv6_unicast"]` on each IPv6 session — the
-daemon negotiates the extended next hop — with `strict_peer` accepting an
-IPv4 route only when its IPv6 next hop is that session's own address.
-A member on a shared LAN usually sends a link-local address beside its
-global one; the global address decides, and the link-local one is dropped.
+daemon offers Extended Next Hop. Check the capability on **each** member.
+A session can carry IPv6 while IPv4 stops at `exact_export_rejected`.
+
+- BIRD 2.19.3 and 3.3.3: set `extended next hop on;` in the `ipv4` channel.
+- FRR 10.7.1: on a global IPv6 session, use `neighbor PEER capability extended-nexthop`.
+  Check [automatic router advertisements](https://docs.frrouting.org/en/latest/bgp.html#clicmd-bgp-ipv6-auto-ra)
+  before enabling it on a shared LAN. A Linux host accepting those
+  advertisements can acquire another address and use it on reconnect.
+  Check `ip -6 route get PEER` on the server: `src` should match the
+  address configured on the member. `no bgp ipv6-auto-ra` affects the
+  whole BGP instance, including unnumbered peers.
+- OpenBGPD 9.3: `announce extended nexthop enforce` requires the peer to
+  offer the capability. Enabling it also requires `fib-update no`, so
+  this control-plane test does not provide a forwarding configuration.
+
+Check what each member **sends**, too. With `strict_peer`, the IPv6
+next hop must be the session's own address. A member on a shared LAN
+usually sends a link-local address beside its global one; the global
+address decides, and the link-local one is dropped.
 Transparent export hands that IPv6 next hop on verbatim, so the shape holds
 only while every member is an RFC 8950 IPv6 session; the renderer refuses it
 as soon as an IPv4-session member exists, because that member would need
@@ -530,7 +555,7 @@ Prometheus (`prometheus_addr`, `/metrics`; dashboards in
 | `bgp_session_state_transitions_total` | flat outside member churn |
 | `bgp_rpki_cache_connected{cache}` | `1` for each configured RTR cache; `0` means that session is down, which shows before the VRP count moves because retained data keeps serving until it expires |
 | `sum without (afi) (bgp_rpki_vrps)` | per-target IPv4 + IPv6 total; non-zero once the RTR cache syncs (`rbgp doctor` warns when configured caches have no visible VRPs) |
-| `bgp_update_group_fallback_peers` | ≥ your Add-Path send member count (Add-Path distributes per-peer; shareable-chain unicast-only `per_client_best` members group instead, ADR-0126) |
+| `bgp_update_group_fallback_peers` | At least the number of members with **negotiated** Add-Path send. Shareable-chain unicast-only `per_client_best` members can group (ADR-0126). |
 | `bgp_update_group_runner_up_entries` | tracks announcement overlap across per-client-best groups (O(overlapped prefixes)); a climb toward the table size means heavy overlap, never member-count growth |
 | `bgp_rib_outbound_registered_peers` | outbound registrations; expect the established peer count in steady state, including non-members |
 | `bgp_policy_generation_loaded_timestamp_seconds` | recent — ages past your render/SIGHUP cadence when the filter pipeline is stuck; see "Policy artifact freshness" in [`operations.md`](../reference/operations.md) for the alert expressions |
@@ -625,26 +650,36 @@ sessions use per-peer export. The detail view gives one fallback reason:
 **Unexpected prepends in AS_PATH.** Check the member's control communities
 and your export policy first. Confirm `route_server_client = true` on the member —
 without it, the route server prepends its own ASN and rewrites NEXT_HOP
-like an ordinary eBGP speaker. Some stacks also reject the transparent
-first-AS (the neighbor AS isn't first in the path); disable first-AS
-enforcement on the *member* side. On FRR this must be **per-neighbor**,
-once per route-server neighbor in the member's own config —
-`no neighbor 198.51.100.1 enforce-first-as`. The global
-`no bgp enforce-first-as` alone is **insufficient** in FRR 10.3.1. BIRD
-uses `enforce first as off`.
+like an ordinary eBGP speaker.
 
-**A member is Established but receives nothing, and the route server
-says it sent the routes.** This is the silent form of the first-AS
-rejection above: FRR treats each offending update as withdrawn
-(RFC 7606) rather than resetting the session, so the session stays up,
-the member's `PfxRcd` stays 0, and neither side logs an error. `rbgp rib
-advertised` and the `already_advertised` explain gate report local
-send-side state — BGP carries no acceptance signal, so neither can see
-the member discarding them. Confirm the per-neighbor
-`no neighbor <route-server> enforce-first-as` is present on the member,
-send the routes again with `rbgp neighbor <member> refresh-out`, and re-check
-its received count. Without a resend the count stays 0: the member has
-already dropped the routes.
+**The first transparent route resets the session, or the member receives
+nothing.** Check the member's first-AS check (RFC 7947 §2.2.2.2).
+`rbgp rib advertised` and `already_advertised` report local state. BGP
+does not acknowledge acceptance.
+
+- OpenBGPD 9.3 logs `bad path` and `enforce neighbor-as enabled` and
+  sends NOTIFICATION 3/11. In this case `Malformed AS_PATH` on the server
+  does not mean the path encoding was wrong. Set `enforce neighbor-as no`
+  for this neighbor on OpenBGPD and check the table after reconnection.
+- FRR 10.7.1 logs `incorrect first AS` and treats the update as withdrawn.
+  The session stays Established with `PfxRcd` zero. On the member, use
+  `no neighbor 198.51.100.1 enforce-first-as`. The global setting alone
+  was insufficient on FRR 10.3.1. Run `rbgp neighbor <member> refresh-out`
+  on the server to resend the dropped routes, then check `PfxRcd`.
+- On BIRD, check that `enforce first as` is off for this neighbor.
+
+**An advertised IPv6 route is missing or hidden on the member.** Check
+the next hop in `rbgp rib received <source>`. Over IPv4 transport,
+GoBGP 4.12.0, SR Linux 26.7.2 and vJunos-router 25.4R1.12 can originate
+IPv6 routes with an IPv4-mapped next hop such as `::ffff:198.51.100.2`.
+The server preserves it. BIRD 2.19.3 logs `mismatched address family`
+and treats the route as withdrawn. On vJunos, `show route table inet6.0
+hidden extensive` can show `Protocol nexthop is not on the interface`.
+
+On the originator, supply its reachable global IPv6 address (`gobgp
+global rib add -a ipv6 PREFIX nexthop ADDRESS`) or use a native IPv6
+session. Verify the active route on the receiver. Do not point traffic at
+the route server.
 
 **A member leaks transit routes back into the fabric.** The RFC 9234
 role guards this: with `role = "route_server"` the route server attaches

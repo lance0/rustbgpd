@@ -4,6 +4,8 @@
 # owns the desired rules and injects them over gRPC; rustbgpd originates them
 # as IPv4/IPv6 FlowSpec (RFC 8955 / RFC 8956) to the border routers, which
 # enforce them in their own dataplane.
+# Check the rule and action on each border router. Negotiation alone
+# is not enough: OpenBGPD portable 9.3 ignores received FlowSpec rules.
 #
 #   detection -> controller -> rustbgpd (gRPC) -> border routers (iBGP FlowSpec)
 #
@@ -22,8 +24,8 @@
 # The sessions carry only FlowSpec; the border routers learn unicast routes
 # elsewhere. Receive-side FlowSpec validation on this speaker is a separate
 # opt-in and is not configured here.
-# For send-only sessions, deny imports so a learned rule cannot displace
-# the controller's rule. See reject-edge-routes in docs/explanation/use-cases.md.
+# These sessions are send-only. A received rule with higher LOCAL_PREF
+# could otherwise displace the controller's rule with the same match.
 
 [global]
 asn = 64512
@@ -40,6 +42,12 @@ log_format = "json"
 # The controller connects to the implicit owner-only socket at
 # <runtime_state_dir>/grpc.sock. Filesystem ownership authenticates the
 # implicit local-operator identity, whose operator tier can inject rules.
+
+[policy]
+import_chain = ["reject-edge-routes"]
+
+[policy.definitions.reject-edge-routes]
+default_action = "deny"
 
 # --- Border routers (iBGP, FlowSpec only) ---
 
