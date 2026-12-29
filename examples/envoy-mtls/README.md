@@ -55,7 +55,11 @@ The example expects these files on the Envoy host:
 - `/etc/envoy/certs/server.crt`
 - `/etc/envoy/certs/server.key`
 
-This sample advertises HTTP/2 (`h2`) over ALPN and uses static TLS files.
+This sample enforces TLS 1.3, advertises HTTP/2 (`h2`) over ALPN, configures
+the `X25519MLKEM768` and `P-384` key-exchange groups to match `rbgp` and native
+rustbgpd mTLS (Envoy's default `X25519`/`P-256` list rejects `rbgp` with
+`NO_SHARED_GROUP`), and uses static TLS files. Older Envoy builds that do not
+recognize `X25519MLKEM768` can keep `P-384` alone.
 Replace the complete set, then restart Envoy. Replacing the files alone
 leaves even new connections on the old certificate. A daemon SIGHUP cannot
 refresh the proxy's credentials. Monitor these files separately from the
@@ -82,11 +86,23 @@ meet the same ownership rules. Use a private child directory under `/tmp`,
 not a socket directly in `/tmp`. See
 [Unix socket path integrity](../../docs/reference/security.md#unix-socket-path-integrity).
 
-## Example client call
+## Example client calls
 
-From a rustbgpd checkout on the operator host, run this. Replace
-`envoy.example.net` with the name of the Envoy host. It must match a name in
-the server certificate.
+Run either command on the operator host. Replace `envoy.example.net` with the
+name of the Envoy host; it must match a name in the server certificate.
+
+With `rbgp`:
+
+```bash
+rbgp \
+  --tls-ca /etc/controller/ca.crt \
+  --tls-cert /etc/controller/client.crt \
+  --tls-key /etc/controller/client.key \
+  -s https://envoy.example.net:50052 \
+  health
+```
+
+With `grpcurl` from a rustbgpd checkout:
 
 ```bash
 grpcurl \

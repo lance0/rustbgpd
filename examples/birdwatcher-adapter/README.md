@@ -32,8 +32,12 @@ default member. Build only the adapter with an explicit `-p birdwatcher-adapter`
 ```sh
 cargo run --release -p birdwatcher-adapter -- \
     --grpc-addr unix:///var/lib/rustbgpd/grpc.sock \
-    --listen 0.0.0.0:8080
+    --listen 127.0.0.1:8080
 ```
+
+The REST surface is unauthenticated. Keep `--listen` on loopback (the default)
+behind a reverse proxy, or bind a dedicated private interface intentionally
+rather than `0.0.0.0`.
 
 Flags (also settable via env):
 
@@ -79,6 +83,7 @@ enforcement = "tier"
 address = "127.0.0.1:50051"
 token_file = "/run/secrets/rustbgpd-birdwatcher-token"
 principal = "rustbgpd://observer/birdwatcher"
+max_tier = "sensitive_read"
 ```
 
 Then pass that address and the same `token_file` to the adapter. Keep this

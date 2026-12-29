@@ -15,7 +15,10 @@
 asn = 65000
 router_id = "10.0.0.10"
 listen_port = 179
-ebgp_requires_policy = false
+# RFC 8212 posture: governs eBGP sessions only; the iBGP RR peer below is
+# unaffected, and any eBGP peer added later fails closed until policy is
+# configured.
+ebgp_requires_policy = true
 
 [global.telemetry]
 prometheus_addr = "127.0.0.1:9179"
@@ -40,6 +43,7 @@ address = "10.0.0.100"
 remote_asn = 65000
 description = "spine-rr-01"
 hold_time = 180
+max_prefixes = 100000
 families = ["l2vpn_evpn"]
 
 # --- Local EVPN instances on this leaf ---

@@ -41,14 +41,23 @@ npx tsx main.ts --socket "$SOCKET"
 npx tsx main.ts --socket "$SOCKET" --filter 203.0.113.0/24
 ```
 
+Every RPC in this example is read-only, but rustbgpd's default owner-only
+Unix socket (`mode = 0o600` without an explicit `principal`) authenticates
+local callers as operator-tier `local-operator`. Use that socket only when
+operator-level local trust is acceptable; for a least-privilege read-only
+client, connect to a dedicated listener capped at `max_tier = "sensitive_read"`
+with an `observer` principal.
+
 ## What to copy into a controller
 
 - Reuse one transport per daemon and set an explicit `timeoutMs` on every
-  unary call. For TCP listeners use the 30-second interval / 20-second
-  timeout HTTP/2 keepalive; for bearer authentication add an interceptor
-  that sets `authorization: Bearer <token>`, and for mutual TLS pass the CA,
-  client certificate and key in `nodeOptions`. See the
-  [API reference](../../docs/reference/api.md) for listener and error details.
+  unary call. Keep `baseUrl: "http://localhost"` with `nodeOptions.path`
+  strictly for local Unix sockets (never plaintext remote TCP). For TCP
+  listeners use `https://`, pass the CA, client certificate and key in
+  `nodeOptions` for TLS/mutual TLS, keep the 30-second interval / 20-second
+  timeout HTTP/2 keepalive, and add an interceptor that sets
+  `authorization: Bearer <token>` when bearer authentication is configured.
+  See the [API reference](../../docs/reference/api.md) for listener and error details.
 - Keep `uint64` and `fixed64` values such as lease generations as `bigint`.
   Convert them to decimal strings for JSON, not to `number`.
 - Match failures by `ConnectError.code` and, for rich refusals,

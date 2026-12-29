@@ -12,6 +12,15 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
               require_client_certificate: true
               common_tls_context:
+                tls_params:
+                  # Match rustbgpd native mTLS and rbgp: TLS 1.3 only with
+                  # X25519MLKEM768 and P-384. Envoy's default curve list
+                  # (X25519/P-256) fails rbgp handshakes with NO_SHARED_GROUP.
+                  # Older Envoy builds without X25519MLKEM768 can list [P-384].
+                  tls_minimum_protocol_version: TLSv1_3
+                  ecdh_curves:
+                    - X25519MLKEM768
+                    - P-384
                 alpn_protocols: [h2]
                 tls_certificates:
                   - certificate_chain:
@@ -51,7 +60,11 @@ static_resources:
       type: STATIC
       connect_timeout: 1s
       lb_policy: ROUND_ROBIN
-      http2_protocol_options: {}
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
       load_assignment:
         cluster_name: rustbgpd_grpc
         endpoints:

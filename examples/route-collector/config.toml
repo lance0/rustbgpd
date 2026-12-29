@@ -21,7 +21,8 @@ listen_port = 179
 ebgp_requires_policy = true
 
 [global.telemetry]
-prometheus_addr = "0.0.0.0:9179"
+# Bind loopback by default; change to a management interface if scraped remotely.
+prometheus_addr = "127.0.0.1:9179"
 log_format = "json"
 
 # Local gRPC over a filesystem-gated Unix socket — the working default under
@@ -39,12 +40,14 @@ enforcement = "tier"
 [security.grpc.roles]
 looking-glass = "observer"
 
-# Public looking-glass over TCP. A 0.0.0.0 listener must not be unauthenticated
+# Remote looking-glass over TCP. A TCP listener must not be unauthenticated
 # under tier — provide a bearer token + matching principal (or native mTLS),
-# create the token file, then uncomment. Prefer an mTLS proxy for exposure.
+# create the token file, then uncomment. Bearer tokens do not encrypt traffic
+# on the wire: bind loopback behind an mTLS proxy, or enable native mTLS for
+# off-box access.
 # [global.telemetry.grpc_tcp]
 # enabled = true
-# address = "0.0.0.0:50051"
+# address = "127.0.0.1:50051"
 # token_file = "/etc/rustbgpd/grpc-token"
 # principal = "looking-glass"
 

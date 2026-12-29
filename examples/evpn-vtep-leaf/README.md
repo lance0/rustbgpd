@@ -104,6 +104,13 @@ Repeat the same pattern for `br200` / VNI `10200` and any other
 configured instance, changing the bridge, VXLAN device name, VNI, and
 local VTEP IP as needed.
 
+At runtime this leaf needs Linux privileges matching the configured surfaces:
+binding TCP/179 requires root or `CAP_NET_BIND_SERVICE`, programming Linux
+bridge/VXLAN FDB entries and monitoring netlink requires `CAP_NET_ADMIN`, and
+the daemon user must be able to write `runtime_state_dir` so the local UDS
+socket can be created. `rustbgpd --check --strict` validates the TOML shape
+but does not prove those runtime capabilities or pre-created netdevs exist.
+
 ## Inspecting at runtime
 
 ```bash
