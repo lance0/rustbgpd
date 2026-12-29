@@ -369,6 +369,7 @@ Status:            healthy
 Uptime:            00:00:05
 Established peers: 0
 Routes:            0
+Version:           0.90.4
 datasets: contents not compared (4 declared); a reload re-reads them
 rc=0
 ```
@@ -381,6 +382,10 @@ the diff lists exactly what the daemon is missing:
 
 ```text
 Status:            healthy
+Uptime:            00:00:05
+Established peers: 0
+Routes:            0
+Version:           0.90.4
 Reload-applied changes:
 
   Neighbors:
@@ -389,12 +394,13 @@ Reload-applied changes:
 
 SIGHUP reload route: generation (one owned runtime generation; a late failure restores the prior generation)
 
+datasets: contents not compared (4 declared); a reload re-reads them
 Plan: 1 to change · no session resets expected
 rc=1
 ```
 
 Confirm by diffing the previous generation from the receipt the same way
-(`sed … $STATE/generations/<previous_generation>/config.toml`, still rewriting
+(`sed … $STATE/<previous_generation>/config.toml`, still rewriting
 to the `current/` prefix): `rc=0` (with only the `datasets: contents not
 compared` notice printed) means the daemon runs the previous generation.
 

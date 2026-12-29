@@ -176,7 +176,11 @@ a route server attaches OTC on the wire, so the capture carries it and
 gRPC does not expose it; without the flag every route reports as
 attribute-changed. This flag excludes **all** unknown/opaque attributes, not
 just OTC: the verdict covers the remaining attributes and is not full wire
-attribute equivalence. A refused conversion names the first peer and family
+attribute equivalence. If import policy sets `LOCAL_PREF` (as the
+route-server starter's `prefer-rpki-valid` does), the live gRPC view still
+carries `local_pref` while an eBGP BMP capture omits it on the wire
+(RFC 4271), so add `--ignore-attribute local_pref` as well (or compare two
+BMP captures with `rbgp diff snapshots`). A refused conversion names the first peer and family
 whose End-of-RIB is missing and writes no snapshot; `--neighbor`
 narrows the snapshot to the members that did complete.
 

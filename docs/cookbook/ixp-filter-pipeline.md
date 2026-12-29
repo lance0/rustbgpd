@@ -267,6 +267,7 @@ Reload-applied changes:
 
 SIGHUP reload route: generation (one owned runtime generation; a late failure restores the prior generation)
 
+datasets: contents not compared (4 declared); a reload re-reads them
 Plan: 1 to add · no session resets expected
 ```
 

@@ -216,7 +216,8 @@ soft-reset auto-fire). Peers on unchanged chains are untouched.
 # Per-term trace for .rpol members; backed by the per-session
 # decision cache, which is OPT-IN (ADR-0073) — set
 # `[policy.explain] enabled = true`, reload, and let the session
-# re-establish, or this answers `cache_disabled`.
+# re-establish, or this fails with `import-decision cache is disabled`
+# (`cache_disabled` in `-j`).
 $ rbgp policy explain --neighbor 192.0.2.10 --prefix 203.0.113.0/26 --direction import
 
 # Export: the full gate ladder toward a peer; the export_policy rung
