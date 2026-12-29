@@ -227,6 +227,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
 
 mod flagship;
+mod fleet;
 mod histories;
 mod neighbor_churn;
 mod pacing_windows;
@@ -4652,6 +4653,9 @@ fn convergence_integrity_valid(
 )]
 fn main() {
     let mut a: Vec<String> = std::env::args().collect();
+    if a.get(1).is_some_and(|arg| arg == "--fleet") {
+        return fleet::run(&a[2..]);
+    }
     if a.get(1).is_some_and(|arg| arg == "--histories") {
         return histories::run(a[2].parse().unwrap());
     }

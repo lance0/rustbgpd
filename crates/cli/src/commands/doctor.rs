@@ -3840,9 +3840,10 @@ async fn listener_reachability_check(
             });
             continue;
         }
+        let bound_at_startup = !bound.is_empty() && ip.is_some();
         let spec = ProbeSpec {
             name: "bgp.listener".to_string(),
-            label: if bound.is_empty() || ip.is_none() {
+            label: if !bound_at_startup {
                 "TCP endpoint (owner unverified)".to_string()
             } else if explicit {
                 "TCP endpoint (bound at startup; current owner unverified)".to_string()
@@ -3850,7 +3851,9 @@ async fn listener_reachability_check(
                 "TCP endpoint (wildcard bound at startup; current owner unverified)".to_string()
             },
             addr,
-            advice: if local {
+            advice: if local && bound_at_startup {
+                "check the current listener, firewall and kernel logs for neighbor table overflow or a full conntrack table"
+            } else if local {
                 "check the daemon log for listener bind errors (a port below 1024 needs CAP_NET_BIND_SERVICE)"
             } else {
                 "run doctor on the daemon host to verify listener binds; remote routing or filtering can prevent this CLI probe"
@@ -11494,6 +11497,17 @@ paths = ["x"]
         // probe to the dependency warning semantics makes this red.
         assert_eq!(checks[0].name, "bgp.listener");
         assert_eq!(checks[0].status, CheckStatus::Fail);
+        assert!(checks[0].detail.contains("bound at startup"));
+        assert!(checks[0].detail.contains("conntrack"));
+        assert!(!checks[0].detail.contains("CAP_NET_BIND_SERVICE"));
+        let legacy_failure = listener_reachability_check(
+            &targets,
+            "unix:///run/rustbgpd/grpc.sock",
+            dead.port(),
+            &[],
+        )
+        .await;
+        assert!(legacy_failure.detail.contains("listener bind errors"));
         assert_eq!(
             checks[1].name,
             format!("rpki.cache.{live}.reachable_from_cli")

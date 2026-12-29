@@ -316,16 +316,14 @@ pass-through). Suppression shows up in
 `rbgp rib --prefix <prefix> advertised <addr> --explain` as the
 `rs_control` gate rung.
 
-Cost note: the filter is route-granular at emit (ADR-0101 Decision 3).
-Enabled sessions stay in shared update-groups; a distribution pass
-with no control-tagged route — the overwhelming majority — is
-byte-identical to the feature being off, sharing staging and encoding
-fleet-wide. Only routes actually carrying a control-form community
-diverge per target (suppression/prepend/scrub evaluated against each
-target's ASN), paying a per-target clone for those routes alone. This
-replaced the earlier session-level exclusion, whose per-peer
-Adj-RIB-Out + per-peer encode took a 700-client full-table route
-server from ~1.3 GiB to over 100 GiB of RSS when enabled fleet-wide.
+Members can share an outbound table with control communities enabled.
+On an ordinary incremental update, one control tag can still make the
+server walk the **whole batch of changes** for each enabled member of
+the group. That includes copying and encoding untagged announcements in
+the same batch. Removing a tag can have the same cost. The server checks
+suppression and prepending against each target ASN; it does not make
+a permanent copy of the whole table for each member. Test mixed batches
+as well as untagged feeds when [sizing the host](../how-to/size-a-host.md).
 
 With `per_client_best`, a member whose best path is suppressed toward it
 receives its best eligible candidate instead, exactly as an ungrouped

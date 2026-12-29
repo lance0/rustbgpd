@@ -4,6 +4,53 @@ Deliberate manual performance harness: CI compiles, lints, and unit-tests it, bu
 
 Route-server-scale policy-reload UPDATE-stall driver.
 
+## Concurrent neighbor inventories
+
+Use `target/scale/reloadstall --fleet ROLE N` with a separate daemon on
+`127.0.0.1:1790` in an isolated Linux network namespace. This mode plays
+both ends of the route inventory, not the daemon. It does not write config,
+inject API rules or change the network. Use the build command below.
+
+The first `N` sessions have zero-based IDs `i`, with address
+`127.81.(i / 250).(1 + i % 250)` (integer division). Reserve IDs `N` through
+`N + 199` for extra receivers at `127.82.0.1` through `127.82.0.200`.
+Use a 12-second hold time. Start with no export tag.
+
+- `rr` (static) or `dyn` (one `127.81.0.0/16` range): AS 65000, IPv4 and
+  IPv6 unicast, reflector clients. Set `dynamic_neighbor_limit` above `N`
+  for the range. Two more iBGP sessions at `127.83.0.1` and `127.83.0.2`
+  (IDs `N + 200` and `N + 201`) send 50,000 routes each. Deny exports
+  toward them. The first sends IPv4 /24s from `20.0.0.0/24`; the second
+  sends IPv6 /48s from `3001::/48`.
+- `rs`: IPv4 route-server clients, AS `4200000000 + i / 2`. Add community
+  `64512:(1 + i / 2)` on import at each member's peer group. Session `i`
+  originates indices `[150000 * i / N, 150000 * (i + 1) / N)` in the IPv4
+  sequence. Only the originating session omits those routes on receive.
+  Extra receivers originate nothing.
+- `flow`: AS 65000, IPv4 FlowSpec. Inject the first 2,000 IPv4 /24s above
+  through `AddFlowSpec`, one destination component and zero traffic rate
+  per rule.
+
+Send one command per line on stdin. Ranges are half-open. For example,
+`open 0 1000 gr` and `open 1200 1202 gr` start the clients and both sources
+of a 1,000-client reflector. `open` replaces any existing sessions in range;
+omit `gr` to omit the graceful restart capability. `expect LO HI` marks
+expected disconnects and stops automatic reconnect after the close.
+`close` drops the range. `flap` redials without pause after each first
+KEEPALIVE until replaced. `slow` clears the selected observations, requests
+a fresh table and waits 8 ms after each message. `resume` removes that delay.
+These commands return `ok` on dispatch, not convergence.
+
+`status` checks the untagged inventory. Use `status tag` after adding
+`64513:1` on export. The reply contains, in order: live sessions, exact
+inventories, unexpected disconnects, failed dial or handshake attempts,
+establishments, received Ceases, live peers with the restart bit, longest
+observed KEEPALIVE interval in milliseconds, first incomplete live ID
+(`4294967295` if none) and its key count. Require **both** live and exact
+counts to equal the intended session count. A new connection starts empty.
+This checks the final keys, member and policy tags and discard action, not
+forwarding continuity or every path attribute.
+
 ## Random histories on real sessions
 
 From the workspace root on Linux:

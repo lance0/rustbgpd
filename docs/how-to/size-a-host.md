@@ -24,13 +24,34 @@ The [measurements](../perf/artifacts/host-sizing-2026-12/README.md) show the hig
 
 **CPU:** Start with two cores for a small exchange and four for the other examples. Only the synthetic exchanges ran on one, two, four and eight cores. Loading 150 members took about 1.4 seconds on one core and 0.9 seconds on four. Eight gave no clear gain. Reloads took about 0.9 seconds at all four settings.
 
+## Size for many neighbors
+
+These [0.90.4 measurements](../perf/artifacts/many-neighbors-2026-12/measurements.json) used real TCP sessions on loopback, not a full Internet feed. The daemon and test peers shared a 16-CPU, 32 GiB container without swap. Each row is one run. **The table shows daemon RSS, not a tested memory limit.** The container peak includes the receivers' own copies of the routes.
+
+| rustbgpd 0.90.4 workload | Idle RSS (MiB) | Peak RSS (MiB) | Open files at rest |
+|---|---:|---:|---:|
+| Reflector, 1,000 static clients, 100,000 routes | 267 | 399 | 1,028 |
+| Reflector, 2,000 static clients, 100,000 routes | 445 | 671 | 2,028 |
+| Reflector, 1,000 dynamic clients, 100,000 routes | 255 | 393 | 1,028 |
+| Reflector, 2,000 dynamic clients, 100,000 routes | 455 | 659 | 2,028 |
+| Route server, 900 members, 1,800 sessions, 150,000 IPv4 routes | 493 | 756 | 1,826 |
+| FlowSpec controller, 500 receivers, 2,000 IPv4 discard rules via API | 492 | 897 | 526 |
+
+Each run included restarts, a policy change, adding and removing 200 static neighbors, slow readers, a flapping session and losing half or all connections. The reflectors had two additional static senders, one with 50,000 IPv4 routes and one with 50,000 IPv6 routes. All clients shared one export policy. The route server added a different community on import for each member. It did not use [control communities](../cookbook/route-server.md).
+
+**Measure until the last receiver has its routes.** After a prepared restart of the 0.90.4 reflector with 2,000 dynamic clients, all 2,002 sessions were up in 1.69 seconds. The last table took 34.26 seconds (host load average 21.4). Only the two static senders advertised restart state. Dynamic clients received a Cease. Check `rbgp prepare-restart` for which neighbors can keep routes.
+
+Allow for monitoring traffic too. One scrape of the 0.90.4 reflector with 2,000 static clients returned 174,486 samples in 13.34 MB. It took 261 ms locally (host load average 22.8). Count established sessions with `bgp_peer_session_established`, not every distinct `peer` label. For example, locally injected FlowSpec rules use `peer="0.0.0.0"`.
+
 ## Adjust for your routes
 
 Count received paths, not just winning prefixes. On the 50-client reflector, using 175,487 archived attribute sets instead of two shared sets for the same prefixes added **671 MiB** to the cgroup peak. Keeping 100,000 rejected routes for diagnostics took about 29 MiB above an empty session pair. The default cap is 1,024 rejects per peer.
 
-Clients with the same export policy can share an outbound table. Distinct policies, Add-Path send, EVPN and FlowSpec can each add storage per receiver.
+Unicast clients with the same export policy can share an outbound table. Distinct policies, Add-Path send, EVPN and FlowSpec can each add storage per receiver.
 
-In the [calibration runs](../perf/artifacts/host-sizing-2026-12/README.md), 50,000 VPNv4 routes to one client peaked about 40 MiB above an empty session pair, and each additional client of 20,000 IPv4 routes held about 0.18 MiB. All routes shared their attributes, and export reloads were not included, so expect more. No reflector with 100 clients or a VPNv4 fleet was measured: start from the 50-client row and test.
+For **FlowSpec**, count rules times receivers. In separate 0.90.4 runs, injecting 2,000 IPv4 discard rules added 160, 321, 647 and 1,296 MiB of live allocation at 250, 500, 1,000 and 2,000 receivers. We subtracted `jemalloc_allocated_bytes` with the same connections open but no rules. These rules had just one destination prefix. More complex rules can cost more. The difference excludes idle session memory, kernel buffers and reload peaks.
+
+In the [0.90.4 calibration runs](../perf/artifacts/host-sizing-2026-12/README.md), 50,000 VPNv4 routes to one client peaked about 40 MiB above an empty session pair. Each additional client of 20,000 IPv4 routes held about 0.18 MiB. All routes shared their attributes. These runs did not include export reloads. Do not use that per-client figure for a VPNv4 fleet or a full Internet table. For a full-table reflector, start from the 50-client row and test.
 
 Replay your busiest day, including a reload and a large peer reconnect. Check both the service's memory group (cgroup), which includes TCP buffers, and the process's resident memory (RSS), which can include shared pages charged elsewhere. Use this planning rule, not a guarantee:
 
@@ -51,9 +72,29 @@ LimitNOFILE=65536:524288
 
 For Docker, add `--memory=3g --memory-swap=3g --ulimit nofile=65536:524288` to the [container command](deployment.md). Equal memory and memory-plus-swap limits disable swap. Neither shipped example sets a memory cap. The native service inherits file limits. The container example already sets the file limits above.
 
-- **Files:** Allow one socket per connected peer plus listeners, management clients, files and overlapping reconnects. The 150-member test used 176 open files at rest. rustbgpd raises its soft limit to the hard limit at startup. Check `process_open_fds` against `process_max_fds`.
+- **Files:** Allow one socket per connected peer plus listeners, management clients, files and overlapping reconnects. The 0.90.4 tests used 176 open files at rest for the 150-member exchange and 2,028 for the 2,000-client reflector with two senders. rustbgpd tries to raise its soft limit to the hard limit at startup. Check `process_open_fds` against `process_max_fds` while you can still scrape the daemon.
 - **Disk:** Start with 1 GiB free for [runtime state](deployment.md#persistent-state-on-disk) without dumps or checkpoints. Twenty config history entries for 150 inactive peers took about 1.1 MiB. Larger configs take more space. Recent route events stay in memory. Budget logs separately: one load and the changes above produced about 0.9 MiB at info level for 150 members. At one such cycle per day, predict about 0.9 MiB/day before other activity. Measure your own daily volume and set log retention.
 - **Network:** Leave TCP autotuning on. With one receiver paused, the large exchange used about 2.5 MiB of socket memory. The 640 KiB writer budget per session excludes kernel buffers. Check the host's `net.ipv4.tcp_wmem` and `net.ipv4.tcp_rmem` limits.
+
+## Plan for simultaneous connections on Linux
+
+The native systemd unit sets none of these kernel limits. Check the network namespace that carries BGP. Test a restart with all peers trying to connect at once, not just steady traffic.
+
+- **Listen queue:** rustbgpd 0.90.4 requests a backlog of 1,024. Set `net.core.somaxconn` to at least that to avoid a lower cap. A higher value alone cannot enlarge the daemon's queue. Check `nstat -az TcpExtListenOverflows TcpExtListenDrops` before and after a burst. A drop can mean a retry, not a lost BGP session.
+- **Neighbor cache:** Count directly connected next hops, including other traffic. Routed peers can share a gateway. Check `ip neigh` and `net.ipv4.neigh.default.gc_thresh1`, `gc_thresh2` and `gc_thresh3` (also `net.ipv6.neigh.default` for IPv6). Leave the hard threshold above the busiest on-link population, with room for churn. Keep the lower thresholds in order.
+- **Connection tracking:** If the firewall tracks BGP, compare `net.netfilter.nf_conntrack_count` with `net.netfilter.nf_conntrack_max`. Budget for other traffic and old flows that survive a reconnect. Check kernel logs for a full table before changing BGP timers.
+
+In separate 0.90.4 tests with 250 static reflector clients and two senders:
+
+- With both file limits at 80, only 54 sessions were up after four seconds. The BGP and management listeners logged `Too many open files` and backed off. `rbgp doctor` could not finish within 40 seconds.
+- With `somaxconn=1`, Linux counted 980 listen drops. All tables eventually arrived, but that took 110 seconds instead of 0.44 seconds (host load averages 14.5 and 23.3). The daemon did not report the kernel queue overflow.
+- With all three values of `tcp_rmem` and `tcp_wmem` at 4,096 bytes, all tables still arrived. This short loopback path does not tell you how much buffering a WAN needs.
+
+A failed local TCP probe does not prove a bind failure. In a Linux 6.8 guest with 192 directly connected IPv4 neighbors, rustbgpd 0.90.4 established 63 sessions with neighbor thresholds of 8/32/64. In a separate test with connection tracking capped at 64, it established 64. Both times even local HTTP requests timed out. `rbgp neighbor` still worked over the Unix socket. The kernel log identified `neighbor table overflow` or `nf_conntrack: table full`; the daemon did not. With thresholds of 128/512/1,024 and a tracking limit of 4,096, all 192 connected.
+
+Check `nstat -az TcpExtTCPMemoryPressures TcpExtTCPRcvQDrop` and `/proc/net/sockstat` for TCP memory pressure. In the same 0.90.4 guest setup with `net.ipv4.tcp_mem` reduced to 4/8/16 pages and 256 other connections holding unread data, all 192 peers connected but the metrics scrape timed out partway through. The kernel counted memory pressure and receive queue drops. These counters cover other connections too.
+
+For dynamic ranges, set `dynamic_neighbor_limit` under `[global]`. The default is 100. Count all ranges together and leave room for retained neighbors. The 0.90.4 reflector with 2,000 dynamic clients had a limit of 2,128 and 128 free slots. Watch `bgp_dynamic_neighbor_slots_headroom`.
 
 ## Check the running daemon
 
