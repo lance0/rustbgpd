@@ -9,6 +9,7 @@
 | [RPKI or ASPA](#rpki-and-aspa) | Deny Invalid everywhere on 0.90.4 | Check caches and winners |
 | [TCP-AO or MD5](#authentication-and-reloads) | Keep TTL security | Check active keys |
 | [Envoy](#tls-proxies) | Set TLS groups and ALPN | Test `rbgp` |
+| [MCP](#tls-proxies) | Save the old command and rename credential flags | Check the host can start MCP |
 | [Python unicast example](#python-controller) | Preview the full list | Check leases |
 | [Generated clients](#grpc-clients) | Update retries and fields | Restart paged reads |
 | [JSON or text scripts](#cli-scripts) | Accept both formats | Verify totals and exits |
@@ -36,6 +37,10 @@
   ```sh
   sudo rbgp prepare-restart && sudo systemctl stop rustbgpd
   ```
+- Stop within the preparation window. After the stop, sessions must come
+  back within the neighbors' retention limits, which may be shorter.
+  If preparation reports that the last start is unfinished, wait for
+  route recovery before trying again.
 - Debian and RPM packages do not restart the daemon. After replacing the
   package, start the service and check the running version and sessions.
   Verify routes at the peers before you stop the next router.
@@ -281,12 +286,19 @@
   `--grpc-tls-key-file`, `--grpc-tls-server-name`, and `--grpc-token-file`
   names are removed; using one exits with a usage error that names its
   replacement. `--grpc-addr` and the `RUSTBGPD_GRPC_*` environment variable
-  names are unchanged. Update existing MCP host configurations, or regenerate
-  them with `--print-config`.
+  names are unchanged. Save the old host configuration, then update it
+  or regenerate it with `--print-config`. On rollback, restore the saved
+  configuration. Version 0.90.4 rejects the new flags.
 
 #### Change a script, query or client
 
 ##### CLI scripts
+
+- With either daemon, `rbgp` 0.90.4 omits connection options from
+  confirmation prompts. Repeat them when you run `config confirm` or
+  `config abort` so you reach the same daemon. Before a rollback, preview
+  the recorded row with `rbgp config diff --history N`. Row 0 is the
+  newest snapshot, not necessarily the running configuration.
 
 - If you check the exit code of `rbgp config diff CANDIDATE`, expect `1` when
   a dataset file differs from the entries in use, even if the TOML and the

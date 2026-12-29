@@ -15,11 +15,16 @@ uv pip install --python 3.12 --target ../candidate-wheels grpcio-tools==1.86.1 g
 export TLC_TIMEOUT=780s
 commit=$(git rev-parse HEAD)
 check=(python -B tests/release/candidate.py --commit "$commit" --out ../candidate)
-"${check[@]}" --preflight
-"${check[@]}" --list
+"${check[@]}" --list  # exit 3 is expected before the checks run
 ```
 
 Preload the listed images. See the [comparison](../interop/daemon-comparison/README.md), [monitoring](../interop/monitoring/README.md) and [session](../interop/session-options/run.py) drivers for local image names. Reserve the comparison subnets `10.234.127.0/24` and `fd42:1234::/64`, exchange subnets `10.77.1.0/24` and `fd77:1::/64`, reflector subnet `10.88.77.0/24`, and loopback ports 13323, 19179 and 11179. Use a disposable worker without concurrent labs. The host must reach its private Docker bridges. The fault labs change limits and links inside disposable containers, not on the host.
+
+After loading the images, run preflight. An active containerlab network blocks Docker rows even if its subnet does not overlap. Wait for the other lab to finish or use a separate worker.
+
+```bash
+"${check[@]}" --preflight
+```
 
 `--preflight` checks local prerequisites without pulling images, building binaries or running rows. Fix every reported problem before starting. It checks the `ci` profile definition; the documented-limits row builds the optimized binaries. Keep at least 10 GiB free on the checkout and temporary filesystems, with extra room for cold builds and logs. The check cannot guarantee registry access, workflow permissions or kernel support. Use `--only` to check a worker's assigned rows. The soak host has its own preflight.
 
