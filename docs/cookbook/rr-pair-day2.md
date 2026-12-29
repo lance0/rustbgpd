@@ -222,8 +222,14 @@ routes (`u*>x`) until `gr_restart_time` expired even after `Cease/9`; to clear
 its paths before stopping the RR, wait out `gr_restart_time` or disable the
 peer on SR Linux
 (`set / network-instance default protocols bgp neighbor <rr> admin-state disable`,
-then `commit now`). Check each client's active paths, then stop the daemon. The
-sessions come back when the daemon starts.
+then `commit now`). Check each client's active paths, then stop the daemon.
+
+After the work, start the daemon. The runtime `disable` does not outlast a
+restart, so those sessions come back by themselves. A peer that you disabled on
+SR Linux stays down until you enable it there:
+`set / network-instance default protocols bgp neighbor <rr> admin-state enable`,
+then `commit now`. Check that every session is `Established` before you drain
+the other RR.
 
 **A short restart.** Clients can keep the routes:
 

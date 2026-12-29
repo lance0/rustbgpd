@@ -194,8 +194,16 @@ families = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]
 hold_time = 30
 ```
 
+The commented listener is for a detector on the same host or behind a TLS proxy.
+For any other remote detector use native mTLS: set `tls_cert_file`,
+`tls_key_file` and `tls_client_ca_file`, leave out `principal`, and map the
+identity in the client certificate in `[security.grpc.roles]`. Python clients
+need grpcio 1.83 or newer. The
+[Python example](../../examples/python-client/README.md) shows the complete setup.
+
 After the session comes up, check `negotiated_session.families` in
-`rbgp -j neighbor 10.0.0.1`. After injection, check each family and peer:
+`rbgp -j neighbor 10.0.0.1`. The `Tx Pfx` column of `rbgp neighbor` counts
+unicast routes only. After injection, check each family and peer:
 
 ```bash
 rbgp flowspec received 0.0.0.0 -a ipv4_flowspec
@@ -212,13 +220,19 @@ the enforcing edge.
 
 In Python, a `ListFlowSpecRoutes` request with `received_peer_address="0.0.0.0"`
 returns local intent in `received_routes`, **not** `routes`. Check `received_view`
-before reading each entry's `route` and `selected` fields.
+before reading each entry's `route` and `selected` fields. With
+`advertised_peer_address` the rules are in `routes`, and `advertised_view` is
+true.
 
-**API workflow — inject a FlowSpec rate-limit rule:**
+**API workflow — inject FlowSpec rules and blackholes:**
+
+Component types 1 and 2 (destination and source prefix) take `prefix`; all other
+types take `value`.
 
 ```bash
 # Rate-limit UDP traffic to 203.0.113.10 port 53 at 10 Mbps (1,250,000 bytes/s).
 # Component types: 1 = destination prefix, 3 = IP protocol, 5 = destination port.
+# A rate of 0 discards the traffic.
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
   "afi_safi": "ADDRESS_FAMILY_IPV4_FLOWSPEC",
   "components": [
@@ -227,6 +241,20 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
     {"type": 5, "value": "=53"}
   ],
   "actions": [{"traffic_rate": {"rate": 1250000}}]
+}' -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.InjectionService/AddFlowSpec
+```
+
+```bash
+# Redirect IPv6 traffic to TCP port 80 into a VRF. To redirect to an address, use
+# {"redirect_ip": {"address": "2001:db8::20"}} as the action.
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
+  "afi_safi": "ADDRESS_FAMILY_IPV6_FLOWSPEC",
+  "components": [
+    {"type": 1, "prefix": "2001:db8:100::10/128"},
+    {"type": 3, "value": "=6"},
+    {"type": 5, "value": "=80"}
+  ],
+  "actions": [{"redirect": {"route_target": "65001:999"}}]
 }' -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.InjectionService/AddFlowSpec
 ```
 
@@ -274,6 +302,31 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
 
 Repeat the two FlowSpec reads above. The rate limit should be absent from
 both local intent and each peer's advertised view.
+
+**Operating a detector:**
+
+- **The detector stops.** Rules from `AddPath` and `AddFlowSpec` stay until they
+  are deleted or `rustbgpd` stops. Use
+  [leases](../reference/api.md#leased-injection) (`AddLeasedPath`,
+  `AddLeasedFlowSpec`) to have them withdrawn when the detector no longer renews
+  them. After a restart, the detector finds its rules with `ListLeasedKeys`.
+- **`rustbgpd` restarts.** All injected rules are gone. `RenewLease` then fails
+  with `FAILED_PRECONDITION`; add every rule again that is still needed. A
+  detector without leases does this after each reconnect and at regular
+  intervals. Adding a rule that is still present changes nothing.
+- **A router is down or a rule has no effect.** Call
+  `ListFlowSpecExportDispositions` or `ListPathExportDispositions` with
+  `include_configured` set. Each router is listed as sent (`COMMITTED`), held
+  back with a reason, or without a session (`NOT_ESTABLISHED`). `rustbgpd` sends
+  the current rules again when a session returns. BGP does not report whether
+  the router accepted or applied a rule, so check that on the router.
+- **Two detectors.** Give each its own `owner`. A change to a rule of another
+  owner then fails with `OWNER_MISMATCH`. Two copies with the same `owner`
+  replace each other's rules without an error. For FlowSpec, the
+  [guarded calls](../reference/api.md#guarded-flowspec-mutations) prevent this;
+  blackholes have no such call.
+- **Many rules.** Each call adds one rule; send calls in parallel on one
+  connection. An owner can hold 16,384 leased rules and routes.
 
 **Monitoring:** The full example enables
 [post-policy BMP](../reference/configuration.md#rfc-8671-adj-rib-out-monitoring)

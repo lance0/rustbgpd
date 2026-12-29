@@ -3451,8 +3451,10 @@ once the peer refreshes the rule. In advertised views a rule that arrived
 with `LLGR_STALE` also reports `llgr_stale: true`.
 
 Received mode returns `received_routes` and sets `received_view: true`, even
-when empty; ordinary mode leaves both unset. An empty received view for an
-address that names no known peer returns `NOT_FOUND` instead
+when empty; ordinary mode leaves both unset. Advertised mode
+(`advertised_peer_address`) returns `routes` and sets `advertised_view: true`.
+An empty received view for an address that names no known peer returns
+`NOT_FOUND` instead
 ([unknown peers](#unknown-peers-in-peer-scoped-views)). Clients must check this
 acknowledgement because older servers ignore the additive request field.
 `rbgp flowspec received PEER [-a FAMILY]` performs that
@@ -4965,11 +4967,11 @@ routes, call `RibService.ListReceivedRoutes` with
 
 `AddPath` confirms local acceptance only. To learn which peers the route was
 exported to, call `ListPathExportDispositions` with the same
-`(prefix, prefix_length, path_id)` key. It returns one row per peer with an
-Established session, in peer-address order, and each row has exactly one
-disposition. By default, rows cover Established peers only: a configured peer
-without a session is absent from the list. Absent does not mean withheld; it
-means no session exists to export to.
+`(prefix, prefix_length, path_id)` key. The response returns one row per peer
+with an Established session in `peers`, in peer-address order, and each row has
+exactly one disposition. By default, rows cover Established peers only: a
+configured peer without a session is absent from the list. Absent does not mean
+withheld; it means no session exists to export to.
 
 Set `include_configured` to also list every managed peer without an
 Established session, with disposition `PATH_EXPORT_DISPOSITION_NOT_ESTABLISHED`,
@@ -5681,6 +5683,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 ```
 
 ### Inject a FlowSpec rule
+
+Component types 1 and 2 (destination and source prefix) take `prefix`. All other
+types, such as 3 (IP protocol or IPv6 Next Header), 4 (port) and 5 (destination
+port), take `value`.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

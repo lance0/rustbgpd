@@ -376,3 +376,8 @@ mod aspa_validation_tests {
         );
     }
 }
+
+// One README example needs `tokio-codec`.
+#[cfg(all(doctest, feature = "tokio-codec"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

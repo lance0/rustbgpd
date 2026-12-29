@@ -1249,6 +1249,18 @@ pub(crate) fn mp_unreach_has_no_nlri(mut buf: &[u8]) -> bool {
     }
     false
 }
+/// Whether the `MP_REACH_NLRI` in `buf` holds any octets after its AFI, SAFI,
+/// next-hop length, next hop and reserved octet.
+pub(crate) fn mp_reach_has_nlri(mut buf: &[u8]) -> bool {
+    while let Ok((_, type_code, value)) = split_next_attribute(&mut buf) {
+        if type_code == attr_type::MP_REACH_NLRI {
+            return value
+                .get(3)
+                .is_some_and(|&next_hop_len| value.len() > 5 + usize::from(next_hop_len));
+        }
+    }
+    false
+}
 /// A malformed path attribute recovered during [`decode_path_attributes_revised`].
 ///
 /// Carries enough context for the session layer to log the malformation and

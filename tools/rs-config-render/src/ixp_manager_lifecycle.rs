@@ -654,15 +654,6 @@ mod unix {
         )
     }
 
-    fn candidate_ixp_version(path: &Path) -> Option<String> {
-        let bytes = activation::read_state_file(&path.join("render-receipt.json")).ok()?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        value
-            .pointer("/input/ixp_manager_version")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
-    }
-
     fn callback_pending(
         state: &Path,
         client: &Client,
@@ -765,6 +756,10 @@ mod unix {
                 return Err(Error::Refused("IXP Manager configuration fetch failed"));
             }
         };
+        // A refused candidate is journaled too, so read the version first.
+        if let Some(version) = ixp_manager::supported_version(&input) {
+            journal.ixp_manager_version = version;
+        }
         let render_binding = options.binding.render_binding();
         if ixp_manager::write_checked_candidate_bytes(
             &input,
@@ -781,9 +776,6 @@ mod unix {
             return Err(Error::Refused("IXP Manager candidate was refused"));
         }
         journal.candidate_sha256 = candidate_digest(options.candidate_dir);
-        if let Some(version) = candidate_ixp_version(options.candidate_dir) {
-            journal.ixp_manager_version = version;
-        }
         journal.phase = Phase::ActivationStarted;
         write_journal(options.state_dir, &journal)?;
         let activation_args = activation::Options {

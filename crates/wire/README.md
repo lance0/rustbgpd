@@ -161,9 +161,11 @@ From the repository root, run the captured UPDATE decoder in
 
 For RFC 7606 revised UPDATE handling, call `UpdateMessage::parse_revised`
 (a fatal `Err` is a session reset), take the strongest disposition from
-`revised.malformed`, and run
-`rustbgpd_wire::validate::validate_update_attributes` when the disposition is
-`None` or `AttributeDiscard`. Only `parse_revised` needs the session type:
+`revised.malformed` and
+`rustbgpd_wire::validate::validate_update_attributes`, and then apply RFC 7606
+§5.2: if the UPDATE encodes no reachable NLRI, any disposition stronger than
+`AttributeDiscard` becomes `SessionReset`. Only `parse_revised` needs the
+session type:
 
 ```rust
 use rustbgpd_wire::validate::{ErrorDisposition, validate_update_attributes};
@@ -175,21 +177,20 @@ fn classify_update(update: &UpdateMessage, is_ibgp: bool) -> Option<ErrorDisposi
         Err(_) => return Some(ErrorDisposition::SessionReset),
     };
     let mut disposition = revised.malformed.iter().map(|m| m.disposition).max();
-    if disposition < Some(ErrorDisposition::TreatAsWithdraw) {
-        let has_body_nlri = !revised.update.announced.is_empty();
-        let has_nlri = has_body_nlri
-            || revised
-                .update
-                .attributes
-                .iter()
-                .any(|a| matches!(a, PathAttribute::MpReachNlri(_)));
-        if let Err(err) = validate_update_attributes(
-            &revised.update.attributes,
-            has_nlri,
-            has_body_nlri,
-        ) {
-            disposition = Some(disposition.map_or(err.disposition, |d| d.max(err.disposition)));
-        }
+    let attributes = &revised.update.attributes;
+    let has_body_nlri = !revised.update.announced.is_empty();
+    let has_nlri = has_body_nlri
+        || attributes
+            .iter()
+            .any(|a| matches!(a, PathAttribute::MpReachNlri(_)));
+    if let Err(err) = validate_update_attributes(attributes, has_nlri, has_body_nlri) {
+        disposition = disposition.max(Some(err.disposition));
+    }
+    if disposition >= Some(ErrorDisposition::TreatAsWithdraw)
+        && !has_body_nlri
+        && !update.mp_reach_encodes_nlri()
+    {
+        disposition = Some(ErrorDisposition::SessionReset);
     }
     disposition
 }

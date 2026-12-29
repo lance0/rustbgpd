@@ -125,23 +125,6 @@ fn raw_path_attribute(mut attrs: &[u8], type_code: u8) -> Option<&[u8]> {
     None
 }
 
-/// Whether the raw `MP_REACH_NLRI` encodes any NLRI octets after its AFI,
-/// SAFI, next-hop length, next hop and reserved octet.
-pub(super) fn raw_mp_reach_encodes_nlri(raw_attrs: &[u8]) -> bool {
-    use rustbgpd_wire::constants::{attr_flags, attr_type};
-    raw_path_attribute(raw_attrs, attr_type::MP_REACH_NLRI).is_some_and(|attr| {
-        let header = if attr[0] & attr_flags::EXTENDED_LENGTH != 0 {
-            4
-        } else {
-            3
-        };
-        let value = &attr[header..];
-        value
-            .get(3)
-            .is_some_and(|&next_hop_len| value.len() > 5 + usize::from(next_hop_len))
-    })
-}
-
 /// First ASN of the two-octet `AS_PATH` as received, before `AS4_PATH` is
 /// merged in. `None` if it is empty or does not start with an `AS_SEQUENCE`
 /// that has members.
@@ -3332,7 +3315,7 @@ impl PeerSession {
                         _ => false,
                     })
                 },
-                |update| raw_mp_reach_encodes_nlri(&update.path_attributes),
+                rustbgpd_wire::UpdateMessage::mp_reach_encodes_nlri,
             );
             // RFC 7606 §5.2: an UPDATE with path attributes but no reachable
             // NLRI encoded gives no confidence that its NLRI was parsed

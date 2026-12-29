@@ -258,57 +258,72 @@ impl UpdateMessage {
     /// # Examples
     ///
     /// Combine `parse_revised` with [`crate::validate::validate_update_attributes`]
-    /// to get the effective RFC 7606 disposition:
+    /// to get the effective RFC 7606 disposition. The last step is §5.2: an
+    /// UPDATE that encodes no reachable NLRI has nothing to treat as withdrawn,
+    /// so any error stronger than attribute-discard resets the session.
     ///
     /// ```rust
-    /// use std::net::Ipv4Addr;
+    /// use bytes::Bytes;
     /// use rustbgpd_wire::validate::{ErrorDisposition, validate_update_attributes};
-    /// use rustbgpd_wire::{
-    ///     AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Ipv4UnicastMode, Origin,
-    ///     PathAttribute, UpdateMessage,
-    /// };
+    /// use rustbgpd_wire::{PathAttribute, UpdateMessage};
     ///
-    /// let attrs = vec![
-    ///     PathAttribute::Origin(Origin::Igp),
-    ///     PathAttribute::AsPath(AsPath {
-    ///         segments: vec![AsPathSegment::AsSequence(vec![65001])],
-    ///     }),
-    ///     PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1)),
-    /// ];
-    /// let entry = Ipv4NlriEntry {
-    ///     path_id: 0,
-    ///     prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
-    /// };
-    /// let update = UpdateMessage::try_build(
-    ///     &[entry],
-    ///     &[],
-    ///     &attrs,
-    ///     true,
-    ///     false,
-    ///     Ipv4UnicastMode::Body,
-    /// )
-    /// .unwrap();
-    ///
-    /// let is_ibgp = false;
-    /// let revised = update.parse_revised(true, is_ibgp, false, &[]).unwrap();
-    /// let mut disp = revised.malformed.iter().map(|m| m.disposition).max();
-    /// if disp < Some(ErrorDisposition::TreatAsWithdraw) {
+    /// fn classify_update(update: &UpdateMessage, is_ibgp: bool) -> Option<ErrorDisposition> {
+    ///     let revised = match update.parse_revised(true, is_ibgp, false, &[]) {
+    ///         Ok(r) => r,
+    ///         Err(_) => return Some(ErrorDisposition::SessionReset),
+    ///     };
+    ///     let mut disposition = revised.malformed.iter().map(|m| m.disposition).max();
+    ///     let attributes = &revised.update.attributes;
     ///     let has_body_nlri = !revised.update.announced.is_empty();
     ///     let has_nlri = has_body_nlri
-    ///         || revised
-    ///             .update
-    ///             .attributes
+    ///         || attributes
     ///             .iter()
     ///             .any(|a| matches!(a, PathAttribute::MpReachNlri(_)));
-    ///     if let Err(err) = validate_update_attributes(
-    ///         &revised.update.attributes,
-    ///         has_nlri,
-    ///         has_body_nlri,
-    ///     ) {
-    ///         disp = Some(disp.map_or(err.disposition, |d| d.max(err.disposition)));
+    ///     if let Err(err) = validate_update_attributes(attributes, has_nlri, has_body_nlri) {
+    ///         disposition = disposition.max(Some(err.disposition));
     ///     }
+    ///     if disposition >= Some(ErrorDisposition::TreatAsWithdraw)
+    ///         && !has_body_nlri
+    ///         && !update.mp_reach_encodes_nlri()
+    ///     {
+    ///         disposition = Some(ErrorDisposition::SessionReset);
+    ///     }
+    ///     disposition
     /// }
-    /// assert_eq!(disp, None);
+    ///
+    /// // ORIGIN, AS_PATH, NEXT_HOP and 198.51.100.0/24.
+    /// let attributes = [
+    ///     0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, 0x40, 3, 4, 192, 0, 2, 1,
+    /// ];
+    /// let mut update = UpdateMessage {
+    ///     withdrawn_routes: Bytes::new(),
+    ///     path_attributes: Bytes::copy_from_slice(&attributes),
+    ///     nlri: Bytes::from_static(&[24, 198, 51, 100]),
+    /// };
+    /// assert_eq!(classify_update(&update, false), None);
+    ///
+    /// // A MULTI_EXIT_DISC of three bytes instead of four withdraws the route.
+    /// let with_bad_med = [&attributes[..], &[0x80, 4, 3, 0, 0, 0]].concat();
+    /// update.path_attributes = Bytes::from(with_bad_med.clone());
+    /// assert_eq!(
+    ///     classify_update(&update, false),
+    ///     Some(ErrorDisposition::TreatAsWithdraw)
+    /// );
+    ///
+    /// // The same error without an announced route resets the session.
+    /// update.nlri = Bytes::new();
+    /// assert_eq!(
+    ///     classify_update(&update, false),
+    ///     Some(ErrorDisposition::SessionReset)
+    /// );
+    ///
+    /// // So does an MP_REACH_NLRI attribute that is present but holds no NLRI.
+    /// let empty_mp_reach = [0x80, 14, 9, 0, 1, 1, 4, 192, 0, 2, 1, 0];
+    /// update.path_attributes = Bytes::from([&with_bad_med[..], &empty_mp_reach].concat());
+    /// assert_eq!(
+    ///     classify_update(&update, false),
+    ///     Some(ErrorDisposition::SessionReset)
+    /// );
     /// ```
     pub fn parse_revised(
         &self,
@@ -471,9 +486,10 @@ impl UpdateMessage {
     ///
     /// `four_octet_as` selects 2- or 4-octet AS encoding for `AS_PATH` and
     /// `AGGREGATOR` (deriving `AS4_PATH` / `AS4_AGGREGATOR` when needed). When
-    /// `add_path` is true, 4-byte path IDs are included for body NLRI and MP
-    /// NLRI attributes; when false, only the prefix is encoded (path IDs are
-    /// ignored).
+    /// `add_path` is true, 4-byte path IDs are included for body NLRI and for
+    /// unicast, labeled-unicast and VPN NLRI in MP attributes; when false, only
+    /// the prefix is encoded (path IDs are ignored). `FlowSpec`, EVPN, BGP-LS
+    /// and RT-Constrain NLRI are always encoded without a path ID.
     ///
     /// With [`Ipv4UnicastMode::Body`], `announced` and `withdrawn` are encoded
     /// into the UPDATE body NLRI fields. With [`Ipv4UnicastMode::MpReach`],
@@ -585,6 +601,17 @@ impl UpdateMessage {
             path_attributes: Bytes::from(attrs_buf),
             nlri: Bytes::from(nlri_buf),
         })
+    }
+    /// Whether the `MP_REACH_NLRI` attribute encodes any NLRI. `false` without
+    /// that attribute.
+    ///
+    /// This looks at the encoded bytes, because an `MP_REACH_NLRI` attribute can
+    /// hold no NLRI, and the decoder can drop NLRI it does not support. With an
+    /// empty NLRI field, `false` means that the UPDATE encodes no reachable NLRI
+    /// (RFC 7606 §5.2).
+    #[must_use]
+    pub fn mp_reach_encodes_nlri(&self) -> bool {
+        crate::attribute::mp_reach_has_nlri(&self.path_attributes)
     }
     /// Total encoded size in bytes.
     #[must_use]

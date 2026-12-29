@@ -39,6 +39,14 @@ pub(crate) fn is_supported_ixp_version(version: &str) -> bool {
     })
 }
 
+/// The IXP Manager version that an export names, if this renderer supports it.
+#[cfg(unix)]
+pub(crate) fn supported_version(input: &[u8]) -> Option<String> {
+    let export: serde_json::Value = serde_json::from_slice(input).ok()?;
+    let version = export.pointer("/ixp_manager/version")?.as_str()?;
+    is_supported_ixp_version(version).then(|| version.to_owned())
+}
+
 /// The prefixes `avoid_martians` in IXP Manager v7.4's BIRD templates rejects,
 /// in the same order. Its `0.0.0.0/32-` (0.0.0.0 at every length) is written as
 /// all of 0.0.0.0/8, which `reject-special-purpose` rejects anyway.

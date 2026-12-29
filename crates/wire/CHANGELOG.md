@@ -19,6 +19,10 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   place of a struct literal, start from `ParsedUpdate::default()` and set its
   public fields, or call `RevisedParsedUpdate::new`. There is no constructor
   for `RevisedAttributeDecode`; only the decoder makes one.
+- Added `UpdateMessage::mp_reach_encodes_nlri`, which tells whether
+  `MP_REACH_NLRI` encodes any NLRI. The `parse_revised` example and the README
+  use it for RFC 7606 §5.2: an UPDATE without reachable NLRI resets the session
+  for any error stronger than attribute-discard.
 - Added `ParsedUpdate::end_of_rib_family`, which gives the family of a
   received End-of-RIB marker (RFC 4724 §2), and the constructors
   `MpReachNlri::unicast` and `MpUnreachNlri::unicast` for plain unicast.

@@ -21,9 +21,11 @@ on the host. Build time depends on the machine and available cache; wait for
 the neighbor to reach `Established` before continuing.
 
 If another process on the host already uses loopback port 50051 or 9179, change
-only the host side of those `ports:` entries in `docker-compose.yml` (for
-example `15051:50051`). Commands run inside the container keep using 50051 and
-9179; update any host-side command to the new published port.
+only the host port of those `ports:` entries in `docker-compose.yml`, for
+example to `127.0.0.1:15051:50051`. Keep the `127.0.0.1:` part: without it,
+other machines can reach the API, and the token of this demo is public.
+Commands run inside the container keep using 50051 and 9179; update any
+host-side command to the new published port.
 
 The committed bearer token is intentionally public and test-only: it keeps the
 quick-start runnable while demonstrating tier authorization. The compose
