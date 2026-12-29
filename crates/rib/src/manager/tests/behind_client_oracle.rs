@@ -8,9 +8,11 @@
 //!
 //! Once all is quiet, each client's table, built only from the envelopes it
 //! read, must equal what the same client gets on a new session with an empty
-//! table. No envelope may withdraw a key it also announces, or name one key
-//! twice. A withdrawal of a key the client never held is allowed: the RIB
-//! sends those when it lacks a complete record of the client's table.
+//! table. An operator's refresh also takes away a row that the RIB does not
+//! know about from a client with Enhanced Route Refresh. No envelope may
+//! withdraw a key it also announces, or name one key twice. A withdrawal of a
+//! key the client never held is allowed: the RIB sends those when it lacks a
+//! complete record of the client's table.
 //!
 //! The stalled-receiver oracle compares every step with a client that never
 //! falls behind, and rejects such surplus withdrawals; this one covers the
@@ -227,6 +229,8 @@ enum Op {
     /// Wait for the actor to finish the operations sent so far.
     Sync,
     Refresh(usize),
+    /// `rbgp neighbor ADDRESS refresh-out`.
+    Command(usize),
     RouteRefresh(usize, Fam),
     Policy(usize, u8),
     /// One reload that gives every live client the same policy.
@@ -526,6 +530,9 @@ fn conditional_set(
 type Key = (Fam, String, u32);
 type Table = BTreeMap<Key, String>;
 
+/// A row that only the client knows about ([`Link::plant`]).
+const UNSENT: &str = "unsent";
+
 /// One session and the table its peer built from the envelopes it read.
 struct Link {
     rx: mpsc::Receiver<OutboundRouteUpdate>,
@@ -662,8 +669,20 @@ impl Link {
             .collect()
     }
 
+    /// Hold a row in each family that the RIB did not send. Only a refresh
+    /// with markers takes it away.
+    fn plant(&mut self, families: Vec<Fam>) {
+        if self.enhanced {
+            let rows = families.into_iter().map(|fam| (fam, UNSENT.into(), 0));
+            self.held.extend(rows.map(|key| (key, String::new())));
+        }
+    }
+
     fn apply(&mut self, update: &OutboundRouteUpdate) -> Result<(), String> {
         for fam in self.marked(update, RouteRefreshSubtype::BoRR) {
+            if self.joining.contains(&fam) {
+                return Err(format!("begin: a {fam:?} refresh before End-of-RIB"));
+            }
             let keys = self.held.keys().filter(|key| key.0 == fam);
             let keys = keys.cloned().collect();
             self.unreplaced.insert(fam, keys);
@@ -723,6 +742,7 @@ impl Link {
             return 0;
         }
         let keys = self.held.keys().filter(|key| key.0 == Fam::V4);
+        let keys = keys.filter(|key| key.1 != UNSENT);
         keys.map(|key| &key.1).collect::<BTreeSet<_>>().len()
     }
 
@@ -1210,6 +1230,7 @@ impl Harness {
     #[expect(clippy::too_many_lines, reason = "one match arm per operation")]
     async fn apply(&mut self, op: &Op) -> Result<(), String> {
         if let Op::Refresh(client)
+        | Op::Command(client)
         | Op::RouteRefresh(client, _)
         | Op::Policy(client, _)
         | Op::Slow(client, _)
@@ -1254,6 +1275,18 @@ impl Harness {
                         done: None,
                     })
                     .await;
+            }
+            Op::Command(client) => {
+                let peer = id(client);
+                let accepted = self
+                    .ask(|reply| RibUpdate::OperatorRefreshOutbound { peer, reply })
+                    .await;
+                // Refused while the registration waits. The client has not
+                // read the answer yet.
+                if accepted.is_ok() {
+                    let session = self.sessions[client].as_mut().expect("a live client");
+                    session.plant(self.config.clients[client].families());
+                }
             }
             Op::RouteRefresh(client, fam) => {
                 let session = self.sessions[client].as_ref().expect("a live client");
@@ -1663,7 +1696,8 @@ fn random_update(rng: &mut Rng, config: &Config, Aim { victim, fam }: Aim) -> Op
 /// Something other than a route change that may complete `client`'s resync.
 fn random_event(rng: &mut Rng, config: &Config, client: usize) -> Op {
     match rng.below(16) {
-        0..=2 => Op::Refresh(client),
+        0..=1 => Op::Refresh(client),
+        2 => Op::Command(client),
         3..=4 => Op::RouteRefresh(client, rng.pick(&config.clients[client].families())),
         5..=8 => Op::Policy(client, rng.byte(POLICIES)),
         9 => Op::Reload(rng.byte(POLICIES)),

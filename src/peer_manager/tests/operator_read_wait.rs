@@ -272,7 +272,7 @@ async fn unmarked_refresh_wait_preserves_the_completed_policy_seam() {
         })
         .await
         .unwrap();
-    let RibUpdate::RefreshPeerOutbound { reply: held, .. } =
+    let RibUpdate::OperatorRefreshOutbound { reply: held, .. } =
         recv_after_clean_restore(&mut rib_rx).await.unwrap()
     else {
         panic!("refresh must hold its RIB acknowledgement before reads arrive");

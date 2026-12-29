@@ -2133,9 +2133,9 @@ separate from control-plane-only families advertising F=1.
   request a refresh.
 - Operator inbound refresh: `SoftResetIn` sends ROUTE-REFRESH to the peer.
 - Operator outbound refresh: `RefreshOutbound` re-emits rustbgpd's current
-  exportable outbound inventory to one peer. It sends neither a request
-  nor the BoRR/EoRR markers RFC 7313 §4 requires for a locally initiated
-  refresh to an Enhanced Route Refresh peer.
+  exportable outbound inventory to one peer. It sends no request. With
+  Enhanced Route Refresh the routes go out between BoRR and EoRR, see
+  [below](#rfc-7313--enhanced-route-refresh).
 - See ADR-0027.
 
 ---
@@ -2228,6 +2228,17 @@ separate from control-plane-only families advertising F=1.
   and `IMMEDIATE` ORF refreshes once the family's initial End-of-RIB has been
   sent; legacy peers get routes → EoR on plain refreshes and routes without a
   trailing EoR on `IMMEDIATE` ORF refreshes.
+- RFC 7313 §4 requires the same markers for a refresh "initiated locally".
+  `RefreshOutbound` (`rbgp neighbor ADDRESS refresh-out`) sends them to a
+  peer that advertised capabilities 2 and 70. It gets the
+  answer it would get if it had requested each negotiated family, including
+  an empty family and one that we withhold. A family whose ORF gate is still
+  closed is left out: only the peer opens it. Other peers get the routes
+  without markers and without another EoR.
+- We do not count our own resends to a connected peer as such a refresh, and
+  they carry no markers: a policy change, a graceful shutdown toggle, recovery
+  after a full writer and recovery after a prefix limit. Each withdraws what
+  the peer should no longer have according to our own record of what we sent.
 - A GR restarter's initial flood remains unmarked until its first EoR,
   including ORF-deferred and backpressured initial dumps. Later refreshes
   use the normal BoRR/EoRR brackets. If an ordinary refresh arrives while

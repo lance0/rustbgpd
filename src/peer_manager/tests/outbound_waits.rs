@@ -72,7 +72,7 @@ async fn refresh_outbound_bounds_full_rib_queue_admission() {
         Some(RibUpdate::PeerDown { .. })
     ));
     let late_refresh = match tokio::time::timeout(Duration::from_millis(1), rib_rx.recv()).await {
-        Ok(Some(RibUpdate::RefreshPeerOutbound { reply, .. })) => {
+        Ok(Some(RibUpdate::OperatorRefreshOutbound { reply, .. })) => {
             let _ = reply.send(Ok(()));
             true
         }
@@ -404,7 +404,7 @@ async fn refresh_admission_and_reply_share_one_budget() {
         rib_rx.recv().await,
         Some(RibUpdate::PeerDown { .. })
     ));
-    let Some(RibUpdate::RefreshPeerOutbound { reply, .. }) = rib_rx.recv().await else {
+    let Some(RibUpdate::OperatorRefreshOutbound { reply, .. }) = rib_rx.recv().await else {
         panic!("refresh should be admitted while one second remains");
     };
     let (manager, result) = operation.await.unwrap();

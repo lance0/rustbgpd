@@ -122,6 +122,8 @@ enum Event {
     Add(Loc),
     Remove(Loc),
     Refresh(usize),
+    /// `rbgp neighbor ADDRESS refresh-out`.
+    Command(usize),
     RouteRefresh(usize, Fam),
     Policy(usize, u8),
     Read(usize, u8),
@@ -695,6 +697,21 @@ impl World {
         Ok(read)
     }
 
+    /// A client with Enhanced Route Refresh also gets a row in each family
+    /// that the RIB did not send. The refresh takes it away.
+    async fn command(&mut self, client: usize) {
+        let peer = id(client);
+        let accepted = self
+            .ask(|reply| RibUpdate::OperatorRefreshOutbound { peer, reply })
+            .await;
+        let model = &mut self.clients[client];
+        if accepted.is_ok() && model.opts.enhanced {
+            let families = fams(model.opts.families).into_iter();
+            let rows = families.map(|fam| ((fam, UNSENT.into(), 0), (String::new(), false)));
+            model.held.extend(rows);
+        }
+    }
+
     async fn sync(&self) {
         self.ask(|reply| RibUpdate::QueryBestRoutes {
             deadline: full_snapshot_query_deadline(),
@@ -896,8 +913,10 @@ impl World {
 
     #[expect(clippy::too_many_lines, reason = "one arm per event")]
     async fn apply(&mut self, event: &Event) -> Result<(), String> {
-        if let Event::Refresh(client) | Event::RouteRefresh(client, _) | Event::Policy(client, _) =
-            *event
+        if let Event::Refresh(client)
+        | Event::Command(client)
+        | Event::RouteRefresh(client, _)
+        | Event::Policy(client, _) = *event
             && self.clients[client].session.is_none()
         {
             return Ok(());
@@ -1010,6 +1029,7 @@ impl World {
                     })
                     .await;
             }
+            Event::Command(client) => self.command(client).await,
             Event::RouteRefresh(client, fam) => {
                 if fams(self.clients[client].opts.families).contains(&fam) {
                     self.route_refresh(client, fam).await;
@@ -1099,6 +1119,10 @@ impl World {
         }
         // A refresh now sends the same table again.
         for &(client, opts, _) in &before {
+            if client % 2 == 0 {
+                self.command(client).await;
+                continue;
+            }
             for fam in fams(opts.families) {
                 self.route_refresh(client, fam).await;
             }
@@ -1338,6 +1362,7 @@ fn history(seed: u64) -> (Setup, Vec<Event>) {
             },
             25..=27 => Event::Add(random_loc(rng, used)),
             28..=30 => Event::Remove(random_loc(rng, used)),
+            31 if rng.one_in(2) => Event::Command(client),
             31 => Event::Refresh(client),
             32 => Event::RouteRefresh(client, rng.pick(&used_fams)),
             33 => Event::Policy(client, rng.pick(&[0, 2, 3])),

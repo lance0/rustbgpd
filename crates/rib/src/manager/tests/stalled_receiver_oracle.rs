@@ -22,11 +22,11 @@
 //! Operations: unicast IPv4/IPv6 and EVPN announce, modify and withdraw from
 //! four sources; Add-Path `send_max` 1, 2, 8 and send-all; export-policy
 //! changes (which also regroup); receiver stall, partial and full drain;
-//! session flaps (also while dirty); inbound ROUTE-REFRESH; GR restart of a
-//! source and its End-of-RIB sweep; an RFC 5291 prefix ORF with the initial
-//! IPv4 `EoR` held until the first push; and operator replay. Peers 0 and 1
-//! share one configuration, so they group for unicast while their EVPN feed
-//! stays private.
+//! session flaps (also while dirty); inbound ROUTE-REFRESH and an operator's
+//! refresh; GR restart of a source and its End-of-RIB sweep; an RFC 5291
+//! prefix ORF with the initial IPv4 `EoR` held until the first push; and
+//! operator replay. Peers 0 and 1 share one configuration, so they group for
+//! unicast while their EVPN feed stays private.
 //!
 //! Properties, checked once every subject receiver has drained and no peer
 //! is dirty. Each records a changed value only, so a one-off duplicate of an
@@ -248,6 +248,11 @@ enum Op {
     Refresh {
         peer: usize,
         family: Fam,
+    },
+    /// An operator's refresh of a peer with Enhanced Route Refresh. It
+    /// answers for every family that waits for no ORF.
+    Command {
+        peer: usize,
     },
     /// A GR peer's graceful end and immediate re-establishment; its routes
     /// stay stale until [`Op::SourceEor`].
@@ -1414,6 +1419,16 @@ impl Harness {
                     .await;
                 }
             }
+            Op::Command { peer } => {
+                if self.config[peer].enhanced {
+                    let peer = peer_id(peer);
+                    for arm in &mut self.arms {
+                        let reply = arm.reply();
+                        arm.send(RibUpdate::OperatorRefreshOutbound { peer, reply })
+                            .await;
+                    }
+                }
+            }
             Op::GrRestart { peer } => {
                 if self.config[peer].gr && !self.restarting[peer] {
                     self.coverage.flaps_while_dirty += usize::from(dirty[peer]);
@@ -2163,6 +2178,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => Just(Op::Tick),
         1 => peer().prop_map(|peer| Op::Flap { peer }),
         2 => (peer(), family_strategy()).prop_map(|(peer, family)| Op::Refresh { peer, family }),
+        1 => peer().prop_map(|peer| Op::Command { peer }),
         1 => peer().prop_map(|peer| Op::GrRestart { peer }),
         1 => peer().prop_map(|peer| Op::SourceEor { peer }),
         3 => (peer(), 0..16u8).prop_map(|(peer, deny)| Op::Orf { peer, deny }),

@@ -5076,10 +5076,9 @@ impl PeerManager {
                 return Err(timed_out());
             }
             let (reply, response) = oneshot::channel();
-            permit.send(RibUpdate::RefreshPeerOutbound {
+            permit.send(RibUpdate::OperatorRefreshOutbound {
                 peer: rib_peer,
                 reply,
-                done: None,
             });
             response
                 .await

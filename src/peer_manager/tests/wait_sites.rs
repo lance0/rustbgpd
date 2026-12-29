@@ -289,7 +289,7 @@ fn hold_first_replay(command: &PeerCommand, index: usize) -> SessionAction {
 }
 
 fn is_outbound_refresh(update: &RibUpdate) -> bool {
-    matches!(update, RibUpdate::RefreshPeerOutbound { .. })
+    matches!(update, RibUpdate::OperatorRefreshOutbound { .. })
 }
 
 fn is_installed_export_chain(update: &RibUpdate) -> bool {
@@ -922,7 +922,7 @@ const WAIT_SITES: &[WaitSite] = &[
     },
     WaitSite {
         site: "lifecycle.rs::refresh_peer_outbound_in_rib",
-        awaits: "RibUpdate::RefreshPeerOutbound acknowledgement",
+        awaits: "RibUpdate::OperatorRefreshOutbound acknowledgement",
         drive: Drive::OutboundRefresh,
         rib: RibHold::Reply(is_outbound_refresh),
         session: answer_all,
@@ -1249,6 +1249,7 @@ fn answer_rib(
         }
         RibUpdate::ReplacePeerExportPolicy { reply, .. }
         | RibUpdate::RefreshPeerOutbound { reply, .. }
+        | RibUpdate::OperatorRefreshOutbound { reply, .. }
         | RibUpdate::ReevaluatePeerExportPolicies { reply, .. } => {
             let _ = reply.send(Ok(()));
         }

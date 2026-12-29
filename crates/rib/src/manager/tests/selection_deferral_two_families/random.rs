@@ -1988,21 +1988,29 @@ impl World {
 }
 
 impl World {
-    /// Every neighbor finishes, then the clients read until nothing moves.
-    /// The operator asks for `n`'s whole table again.
+    /// Sends `n` its whole table again. Even clients get the operator's
+    /// command, which ends each family with a marker as a request does. Odd
+    /// clients get the resend after a graceful shutdown toggle, without one.
     async fn resend(&mut self, n: u8) {
+        let command = n.is_multiple_of(2);
         if let Some(client) = self.clients.iter_mut().find(|client| client.n == n) {
             client.owed = client.rows.keys().copied().collect();
+            for family in client.families.iter().filter(|_| command) {
+                client.asked[slot(*family)] += 1;
+            }
         }
         let (reply, _) = oneshot::channel();
-        self.send(RibUpdate::RefreshPeerOutbound {
-            peer: id(n),
-            reply,
-            done: None,
+        let peer = id(n);
+        self.send(if command {
+            RibUpdate::OperatorRefreshOutbound { peer, reply }
+        } else {
+            let done = None;
+            RibUpdate::RefreshPeerOutbound { peer, reply, done }
         })
         .await;
     }
 
+    /// Every neighbor finishes, then the clients read until nothing moves.
     async fn finish(&mut self) {
         for n in 1..=PEERS {
             for family in BOTH {

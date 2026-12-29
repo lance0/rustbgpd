@@ -5276,6 +5276,7 @@ impl RibManager {
             | RibUpdate::InstallConditionalAdvertisements { .. }
             | RibUpdate::RestoreConditionalAdvertisements { .. }
             | RibUpdate::RefreshPeerOutbound { .. }
+            | RibUpdate::OperatorRefreshOutbound { .. }
             | RibUpdate::ReplayPeerOutbound { .. } => self.advance_advertised_pages(),
             RibUpdate::PeerUp { .. }
             | RibUpdate::PeerDeleted { .. }
@@ -7867,6 +7868,13 @@ impl RibManager {
             }
             RibUpdate::RefreshPeerOutbound { peer, reply, done } => {
                 self.handle_refresh_peer_outbound(peer, reply, done);
+            }
+            RibUpdate::OperatorRefreshOutbound { peer, reply } => {
+                if self.outbound_peers.contains_key(&peer) && self.owe_operator_refresh(peer) {
+                    let _ = reply.send(Ok(()));
+                } else {
+                    self.handle_refresh_peer_outbound(peer, reply, None);
+                }
             }
             RibUpdate::ReevaluatePeerExportPolicies {
                 peers,

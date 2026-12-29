@@ -4908,6 +4908,16 @@ pub enum RibUpdate {
         /// when the replay finishes, parks on a full queue or hands back.
         done: Option<oneshot::Sender<()>>,
     },
+    /// An operator asks for a peer's routes to be sent again. A peer with
+    /// Enhanced Route Refresh gets them as if it had asked for its families
+    /// itself, between `BoRR` and `EoRR`. For any other peer this is
+    /// [`Self::RefreshPeerOutbound`].
+    OperatorRefreshOutbound {
+        /// The target peer.
+        peer: PeerId,
+        /// Acknowledges acceptance, not completion of the resend.
+        reply: oneshot::Sender<Result<(), RibCommandError>>,
+    },
     /// Peer sent us a ROUTE-REFRESH — re-advertise our Loc-RIB for this family.
     RouteRefreshRequest {
         /// The requesting peer.
@@ -5668,9 +5678,9 @@ impl RibUpdate {
             | Self::InstallConditionalAdvertisements { .. }
             | Self::RestoreConditionalAdvertisements { .. }
             | Self::ReobserveConditionalAdvertisements { .. } => RibActorTurnKind::OutboundPolicy,
-            Self::ReplayPeerOutbound { .. } | Self::RefreshPeerOutbound { .. } => {
-                RibActorTurnKind::OutboundReplay
-            }
+            Self::ReplayPeerOutbound { .. }
+            | Self::RefreshPeerOutbound { .. }
+            | Self::OperatorRefreshOutbound { .. } => RibActorTurnKind::OutboundReplay,
             Self::RouteRefreshRequest { .. }
             | Self::BeginRouteRefresh { .. }
             | Self::EndRouteRefresh { .. }

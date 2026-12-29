@@ -63,6 +63,7 @@ fn ordered_peer(next: &RibUpdate) -> Option<PeerId> {
         | RibUpdate::ReleasePeer { peer }
         | RibUpdate::RebindPeer { peer, .. }
         | RibUpdate::RefreshPeerOutbound { peer, .. }
+        | RibUpdate::OperatorRefreshOutbound { peer, .. }
         | RibUpdate::ReplayPeerOutbound { peer, .. } => Some(*peer),
         _ => next.session_peer(),
     }
@@ -116,6 +117,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::PeerGracefulRestart { .. }
         | RibUpdate::ReplayPeerOutbound { .. }
         | RibUpdate::RefreshPeerOutbound { .. }
+        | RibUpdate::OperatorRefreshOutbound { .. }
         | RibUpdate::RouteRefreshRequest { .. }
         | RibUpdate::BeginRouteRefresh { .. }
         | RibUpdate::EndRouteRefresh { .. }

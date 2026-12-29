@@ -31,7 +31,9 @@ pub(super) fn session_end(message: &RibUpdate) -> bool {
 pub(super) fn resend(message: &RibUpdate) -> bool {
     matches!(
         operation(message),
-        RibUpdate::RouteRefreshRequest { .. } | RibUpdate::RefreshPeerOutbound { .. }
+        RibUpdate::RouteRefreshRequest { .. }
+            | RibUpdate::RefreshPeerOutbound { .. }
+            | RibUpdate::OperatorRefreshOutbound { .. }
     )
 }
 

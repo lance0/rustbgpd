@@ -2737,3 +2737,258 @@ fn a_refresh_behind_a_full_queue_stays_owed() {
     let mut sent = std::iter::from_fn(|| out_rx.try_recv().ok()).map(delivered);
     assert!(sent.any(|update| update.refresh_markers.contains(&(afi, safi, BoRR))));
 }
+
+/// `rbgp neighbor ADDRESS refresh-out`.
+fn command_refresh(manager: &mut RibManager, peer: PeerId) {
+    let (reply, mut accepted) = oneshot::channel();
+    manager.handle_update(RibUpdate::OperatorRefreshOutbound { peer, reply });
+    accepted.try_recv().unwrap().unwrap();
+}
+
+/// The OPEN context of a session with Enhanced Route Refresh.
+fn enhanced_open(peer: PeerId, session_id: u64) -> RibUpdate {
+    RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id,
+        peer_restart_state: false,
+        peer_gr_helper: false,
+        peer_restart_time: 0,
+        peer_gr_families: vec![],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    }
+}
+
+/// An operator's command is the request the peer could have sent for each
+/// negotiated family: empty ones, and one that we withhold, get their markers
+/// too. A repeated command that meets the first one adds nothing.
+#[test]
+fn an_operator_refresh_brackets_every_negotiated_family() {
+    use super::lifecycle::{test_peer_up, test_routes_received};
+    use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
+
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    let routes = vec![make_route(prefix, source)];
+    manager.handle_update(test_routes_received(peer_v4(source), routes));
+    drain_route_chunks(&mut manager);
+
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let withheld = (Afi::Ipv6, Safi::Unicast);
+    let mut families = vec![
+        (Afi::Ipv4, Safi::Unicast),
+        (Afi::L2Vpn, Safi::Evpn),
+        (Afi::BgpLs, Safi::BgpLs),
+        (Afi::BgpLs, Safi::BgpLsVpn),
+        (Afi::Ipv4, Safi::RtConstrain),
+    ];
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for safi in [
+            Safi::LabeledUnicast,
+            Safi::MplsVpn,
+            Safi::FlowSpec,
+            Safi::FlowSpecVpn,
+        ] {
+            families.push((afi, safi));
+        }
+    }
+    let (sender, mut output) = mpsc::channel(64);
+    let mut up = test_peer_up(peer, 7, sender);
+    if let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut up
+    {
+        sendable_families.clone_from(&families);
+    }
+    families.push(withheld);
+    manager.handle_update(enhanced_open(peer, 7));
+    manager.handle_update(RibUpdate::SetPeerWithheldFamilies {
+        peer,
+        session_id: 7,
+        families: vec![(
+            withheld,
+            crate::update::ExactExportErrorCode::MissingIpv6NextHop,
+        )],
+    });
+    manager.handle_update(up);
+    // Its membership is complete, so no End-of-RIB waits.
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer,
+        session_id: 7,
+        afi: Afi::Ipv4,
+        safi: Safi::RtConstrain,
+    });
+    let mut ended: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+        .flat_map(|update| update.end_of_rib)
+        .collect();
+    let order = |family: &(Afi, Safi)| (family.0 as u16, family.1 as u8);
+    ended.sort_unstable_by_key(order);
+    families.sort_unstable_by_key(order);
+    assert_eq!(ended, families);
+
+    command_refresh(&mut manager, peer);
+    command_refresh(&mut manager, peer);
+    let mut markers = Vec::new();
+    let mut announced = Vec::new();
+    while manager.deferred_refresh_pending() {
+        manager.resync_dirty_peers_bounded();
+        while let Ok(update) = output.try_recv() {
+            announced.extend(update.announce.iter().map(|route| route.prefix));
+            markers.extend(update.refresh_markers);
+        }
+    }
+    for family in families {
+        let own = |&&(afi, safi, _): &&(Afi, Safi, _)| (afi, safi) == family;
+        let own: Vec<_> = markers.iter().filter(own).map(|marker| marker.2).collect();
+        assert_eq!(own, [BoRR, EoRR], "{family:?}");
+    }
+    assert_eq!(announced, [Prefix::V4(prefix)]);
+}
+
+/// The peer's own first request opens a family with an outbound filter, not
+/// the operator's command. Later the command sends what the filter permits.
+#[test]
+fn an_operator_refresh_respects_the_outbound_filter() {
+    use super::lifecycle::{test_peer_up, test_routes_received};
+    use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
+    use rustbgpd_wire::{AddressPrefixOrf, OrfAction, OrfMatch, WhenToRefresh};
+
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let [kept, denied] =
+        [113, 114].map(|third| Ipv4Prefix::new(Ipv4Addr::new(203, 0, third, 0), 24));
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    let routes = vec![make_route(kept, source), make_route(denied, source)];
+    manager.handle_update(test_routes_received(peer_v4(source), routes));
+    drain_route_chunks(&mut manager);
+
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let (v4, v6) = ((Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast));
+    let (sender, mut output) = mpsc::channel(64);
+    let mut up = test_peer_up(peer, 7, sender);
+    if let RibUpdate::PeerUp {
+        negotiated_orf_recv,
+        sendable_families,
+        ..
+    } = &mut up
+    {
+        negotiated_orf_recv.push(v4);
+        *sendable_families = vec![v4, v6];
+    }
+    manager.handle_update(enhanced_open(peer, 7));
+    manager.handle_update(up);
+    while output.try_recv().is_ok() {}
+
+    let mut answer = |manager: &mut RibManager| {
+        command_refresh(manager, peer);
+        manager.resync_dirty_peers_bounded();
+        let (mut markers, mut announced) = (Vec::new(), Vec::new());
+        while let Ok(update) = output.try_recv() {
+            announced.extend(update.announce.iter().map(|route| route.prefix));
+            markers.extend(update.refresh_markers);
+        }
+        markers.sort_by_key(|marker| marker.0 as u16);
+        (markers, announced)
+    };
+    let bracket = |family: (Afi, Safi)| [BoRR, EoRR].map(|kind| (family.0, family.1, kind));
+    assert_eq!(answer(&mut manager), (bracket(v6).to_vec(), vec![]));
+    assert!(manager.peer_orf_pending[&peer].contains(&v4));
+
+    let (reply, _) = oneshot::channel();
+    manager.handle_update(RibUpdate::PeerOrfUpdate {
+        peer,
+        session_id: 7,
+        afi: v4.0,
+        safi: v4.1,
+        when: WhenToRefresh::Immediate,
+        groups: vec![vec![AddressPrefixOrf {
+            action: OrfAction::Add,
+            match_: OrfMatch::Permit,
+            sequence: 10,
+            min_len: 0,
+            max_len: 32,
+            prefix: Some(Prefix::V4(kept)),
+        }]],
+        reply,
+    });
+    // What the filter opened is not part of the command's answer.
+    while manager.deferred_refresh_pending() {
+        manager.resync_dirty_peers_bounded();
+    }
+    let _ = answer(&mut manager);
+    let both = [bracket(v4), bracket(v6)].concat();
+    assert_eq!(answer(&mut manager), (both, vec![Prefix::V4(kept)]));
+}
+
+/// One command reads the peer's table once, as the peer's own request does,
+/// whatever the number of peers beside it.
+#[test]
+fn an_operator_refresh_costs_what_the_peers_request_costs() {
+    use super::lifecycle::{test_peer_up, test_routes_received};
+    use super::work_scaling::checkpoints_in;
+
+    const ROUTES: usize = 1_024;
+    let work = |clients: u8, operator: bool| {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        register_test_peer(&mut manager, peer_v4(source), 0);
+        let routes = (0x0a00_0000_u32..)
+            .take(ROUTES)
+            .map(|address| make_route(Ipv4Prefix::new(Ipv4Addr::from(address), 32), source))
+            .collect();
+        manager.handle_update(test_routes_received(peer_v4(source), routes));
+        drain_route_chunks(&mut manager);
+        let mut outputs = Vec::new();
+        for client in 0..clients {
+            let peer = peer_v4(Ipv4Addr::new(192, 0, 3, client));
+            let (sender, output) = mpsc::channel(64);
+            manager.handle_update(enhanced_open(peer, 7));
+            manager.handle_update(test_peer_up(peer, 7, sender));
+            outputs.push(output);
+        }
+        while manager.registration_runnable() {
+            manager.advance_pending_initial_registration();
+        }
+        let mut routes_sent = move || {
+            let sent = outputs.iter_mut().map(|output| {
+                std::iter::from_fn(|| output.try_recv().ok())
+                    .map(|update| update.announce.len())
+                    .sum::<usize>()
+            });
+            sent.collect::<Vec<_>>()
+        };
+        assert_eq!(routes_sent(), vec![ROUTES; usize::from(clients)]);
+        let peer = peer_v4(Ipv4Addr::new(192, 0, 3, 0));
+        let counts = checkpoints_in(|| {
+            if operator {
+                command_refresh(&mut manager, peer);
+                manager.resync_dirty_peers_bounded();
+            } else {
+                manager.handle_update(RibUpdate::RouteRefreshRequest {
+                    peer,
+                    session_id: 7,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    queued: Arc::default(),
+                });
+            }
+        });
+        let sent = routes_sent();
+        assert_eq!(sent[0], ROUTES);
+        assert_eq!(sent.iter().sum::<usize>(), ROUTES);
+        counts.values().max().copied().unwrap()
+    };
+    let requested = work(8, false);
+    let commanded = work(8, true);
+    assert_eq!(work(32, true), commanded, "work grows with other peers");
+    assert!(
+        commanded < requested + ROUTES / 8,
+        "a command took {commanded} steps, a request {requested}"
+    );
+}
