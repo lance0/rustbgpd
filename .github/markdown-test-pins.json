@@ -36,6 +36,10 @@
   "not_read": {
     "README.md": ["crates/bmp/src/manager.rs", "crates/cli/src/commands/rib.rs", "crates/mrt/src/codec.rs", "tools/rs-config-render/tests/exit_codes.rs"],
     "crates/cli/README.md": ["crates/cli/src/main.rs"],
+    "docs/cookbook/evpn-fabric-rr.md": ["crates/cli/src/importer/mod.rs", "crates/cli/tests/config_import.rs"],
+    "docs/cookbook/l3vpn-route-reflector.md": ["crates/cli/src/importer/mod.rs", "crates/cli/tests/config_import.rs"],
+    "docs/cookbook/route-reflector.md": ["crates/cli/src/importer/mod.rs", "crates/cli/tests/config_import.rs"],
+    "docs/cookbook/route-server-migration.md": ["crates/cli/src/importer/mod.rs", "crates/cli/tests/config_import.rs"],
     "docs/reference/configuration.md": ["src/config/tests/examples.rs", "src/config/tests/grpc_security.rs"],
     "docs/reference/reload-matrix.md": ["src/config/tests/examples.rs"],
     "docs/reference/rpol-language.md": ["src/config/diagnostic.rs", "tests/check_strict.rs"]

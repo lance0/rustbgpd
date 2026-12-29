@@ -56,8 +56,11 @@ Compare the reported neighbor count with your source. A file can translate
 even if some sessions do not. For example, an unsupported VRF or address
 family appears as a single skipped header, not a list of every line inside it.
 Read the defaults section (`defaults` in the JSON report) even if the
-command exits 0. A clean translation says nothing was skipped or flagged,
-not that neighbors will receive the same routes.
+command exits 0. It lists up to eight differences for the role found in the
+source and names the guide to read (`guide`). A clean translation says nothing
+was skipped or flagged, not that neighbors will receive the same routes.
+A source line that asks for what rustbgpd always does, such as FRR
+`bgp always-compare-med`, is not reported.
 
 - **FRR:** `remote-as external` becomes `remote_asn = "external"` on the
   static neighbor, including members of a peer group. This accepts any
@@ -65,7 +68,8 @@ not that neighbors will receive the same routes.
   the peer. Write AS numbers in decimal, not dotted notation. The importer
   does not create dynamic ranges or separate BGP instances for VRFs.
   It also carries over graceful restart and the VPN, labeled unicast and
-  EVPN families. FRR sets `route-reflector-client` per family, rustbgpd per
+  EVPN families, and sets `honor_graceful_shutdown = true` because FRR lowers
+  `LOCAL_PREF` on eBGP routes tagged `GRACEFUL_SHUTDOWN`. FRR sets `route-reflector-client` per family, rustbgpd per
   neighbor: if the families of a neighbor differ, the importer leaves
   `route_reflector_client` off and reports it.
 - **BIRD:** the importer resolves earlier `define` statements with simple
@@ -163,9 +167,10 @@ explicit capability settings:
   also stops it from retaining a restarting peer's routes.
 - To keep routes beyond normal restart as BIRD can by default, set
   `llgr_stale_time` to a positive limit and check the peer's offer.
-- FRR starts its stale-path timer at disconnect, so check both
-  `gr_peer_restart_time_max` for the outage and `gr_stale_routes_time`
-  for the wait after reconnect in rustbgpd.
+- FRR starts its stale-path timer at disconnect. rustbgpd bounds the outage
+  with `gr_peer_restart_time_max` and the wait after reconnect with
+  `gr_stale_routes_time`; the importer sets both to an explicit
+  `stalepath-time`.
 - GoBGP 4.12.0 defaults to plain route refresh without graceful restart.
   The importer sets `graceful_restart = false` unless the peer or its group
   enables restart. Check restart time and per-family negotiation when enabled.

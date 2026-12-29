@@ -17,6 +17,9 @@ use super::{
 
 const INCLUDE_GUIDANCE: &str = "BIRD imports are deliberately single-file; flatten all referenced \
                                  files into one source before importing";
+const FLOWSPEC_GUIDANCE: &str = "FlowSpec is outside the structural subset. If you set [flowspec] \
+    validation = \"rfc9117\", even an iBGP rule with an empty AS_PATH needs a covering unicast \
+    route, which BIRD's `validate` does not require";
 
 #[derive(Debug)]
 enum Event {
@@ -407,6 +410,15 @@ fn top_open(model: &mut Model, line: usize, header: &str) -> Frame {
         }
         // Pure interface-scanner boilerplate; nothing to translate.
         ["protocol", "device", ..] => Frame::Ignore,
+        ["protocol", "rpki", ..] => {
+            skip(
+                model,
+                line,
+                &format!("protocol rpki {}", words.get(2).unwrap_or(&"")),
+                super::RPKI_GUIDANCE,
+            );
+            Frame::Ignore
+        }
         ["protocol", kind, ..] => {
             skip(
                 model,
@@ -475,7 +487,9 @@ fn bgp_open(model: &mut Model, acc: &mut BgpAcc, line: usize, header: &str) -> F
             ) {
                 acc.unsupported_channel = true;
             }
-            let guidance = if header.contains("filter") {
+            let guidance = if matches!(words.first().copied(), Some("flow4" | "flow6")) {
+                FLOWSPEC_GUIDANCE
+            } else if header.contains("filter") {
                 RPOL_GUIDANCE
             } else if matches!(words.as_slice(), ["ipv4" | "ipv6", ..]) {
                 "address family outside the structural subset (ipv4/ipv6 unicast only)"
@@ -501,6 +515,36 @@ fn scope(acc: &BgpAcc) -> String {
     )
 }
 
+/// Settings that ask for what rustbgpd always does. No report entry.
+fn matches_rustbgpd(words: &[&str]) -> bool {
+    let (setting, on) = match words {
+        [setting @ .., "on" | "yes" | "true"] => (setting, true),
+        [setting @ .., "off" | "no" | "false"] => (setting, false),
+        _ => (words, true), // a bare switch means yes
+    };
+    if on {
+        matches!(
+            setting,
+            ["med" | "path", "metric"]
+                | ["enable", "route", "refresh"]
+                | ["enable", "enhanced", "route", "refresh"]
+                | ["enable", "extended", "messages"]
+                | ["enable", "as4"]
+                | ["capabilities"]
+        )
+    } else {
+        matches!(
+            setting,
+            ["igp", "metric"]
+                | ["prefer", "older"]
+                | ["allow", "as", "sets"]
+                | ["advertise" | "require", "hostname"]
+                | ["long", "lived", "graceful", "restart"]
+                | ["require", "route" | "enhanced" | "extended" | "as4", ..]
+        )
+    }
+}
+
 fn bgp_guidance(words: &[&str]) -> &'static str {
     match words {
         ["neighbor", "as", _] | ["neighbor", _] => {
@@ -511,7 +555,54 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
         ["multihop", ..] => {
             "rustbgpd permits multihop; the outbound hop limit is not translated to GTSM"
         }
-        ["connect", "retry", ..] => "rustbgpd uses its own connection retry backoff",
+        ["connect", "retry" | "delay", ..] | ["error", "wait" | "forget", ..] => {
+            "rustbgpd uses its own connection retry backoff"
+        }
+        ["startup", "hold", "time", ..] => "rustbgpd waits a fixed 240 s for the peer's OPEN",
+        ["min", "hold", "time", ..] => "set min_hold_time to this value by hand",
+        ["min", "keepalive", "time", ..] => {
+            "rustbgpd has no such setting; min_hold_time set to three times this value has the \
+             same effect"
+        }
+        ["allow", "as", "sets", ..] => {
+            "rustbgpd treats a route with an AS_SET as withdrawn and has no switch to accept it; \
+             replace such aggregates with ordinary AS sequences"
+        }
+        ["prefer", "older", ..] => {
+            "on tied eBGP paths rustbgpd compares router IDs, never age; set LOCAL_PREF in import \
+             policy to favor a path"
+        }
+        ["default", "bgp_med", ..] => {
+            "rustbgpd counts a missing MED as zero; in import policy, set MED on routes without \
+             one (`!exists route.med`)"
+        }
+        ["med", "metric", ..] | ["deterministic", "med", ..] => {
+            "rustbgpd compares MED across all neighboring ASes, in any order of arrival"
+        }
+        ["path", "metric", ..] => "rustbgpd always compares AS path length",
+        ["igp", "metric", ..] => {
+            "rustbgpd ignores IGP cost; set LOCAL_PREF in import policy to favor an exit"
+        }
+        ["graceful", "restart", "aware"] => super::HELPER_GUIDANCE,
+        ["graceful", "restart", "time", ..] => "set gr_restart_time (1 to 4095) by hand",
+        ["max", "graceful", "restart", "time", ..] => {
+            "set gr_peer_restart_time_max to this value by hand"
+        }
+        ["min", "graceful", "restart", "time", ..] => {
+            "rustbgpd has no lower bound for the restart time that a peer offers"
+        }
+        ["long", "lived", ..] | ["min" | "max", "long", "lived", ..] => {
+            "rustbgpd offers no LLGR unless llgr_stale_time > 0; set it by hand to keep routes \
+             beyond the restart time"
+        }
+        [
+            "enable" | "require",
+            "route" | "enhanced" | "extended" | "as4",
+            ..,
+        ] => "rustbgpd always offers this capability and cannot require it",
+        ["capabilities", ..] => "rustbgpd always sends capabilities",
+        ["advertise" | "require", "hostname", ..] => "rustbgpd does not send or require a hostname",
+        ["flow4" | "flow6", ..] => FLOWSPEC_GUIDANCE,
         _ => GENERIC_GUIDANCE,
     }
 }
@@ -597,6 +688,7 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
         ["rs", "client", ..] | ["interpret", "communities", ..] => {
             community_switch(model, acc, line, &words);
         }
+        _ if matches_rustbgpd(&words) => {}
         _ => {
             if matches!(
                 words.first().copied(),
@@ -693,6 +785,18 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
                 GENERIC_GUIDANCE,
             );
         }
+        ["export", "limit", ..] => {
+            let family = if ipv6 { "ipv6" } else { "ipv4" };
+            skip(
+                model,
+                line,
+                &format!("{acc_scope}: {text}"),
+                format!(
+                    "set max_prefixes_out_{family}_unicast by hand; it withholds the excess and \
+                     never closes the session"
+                ),
+            );
+        }
         ["import" | "export", ..] => {
             skip(model, line, &format!("{acc_scope}: {text}"), RPOL_GUIDANCE);
         }
@@ -721,6 +825,9 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
              keepalive as hold_time/3",
             scope(&acc)
         ));
+    }
+    if acc.communities.rs_client == Some(true) {
+        model.route_server = true;
     }
     if acc.template {
         model.groups.push(Group {

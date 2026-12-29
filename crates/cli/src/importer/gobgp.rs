@@ -8,6 +8,10 @@ use super::{
     Neighbor, RPOL_GUIDANCE, Skip,
 };
 
+const ADD_PATHS_GUIDANCE: &str = "set send, send_max and receive in [neighbors.add_path] by hand. \
+    GoBGP takes the best send-max paths, then drops the ones export policy denies; send_max counts \
+    only permitted paths. GoBGP sends none with send-max = 0, rustbgpd all";
+
 /// Parse the supported structural configuration, recording unsupported keys.
 ///
 /// # Errors
@@ -94,6 +98,7 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
                 key,
                 super::DYNAMIC_GUIDANCE,
             ),
+            "rpki-servers" => skip_key(&mut model, input, key, key, super::RPKI_GUIDANCE),
             _ => skip_key(&mut model, input, key, key, GENERIC_GUIDANCE),
         }
     }
@@ -273,6 +278,15 @@ fn global(model: &mut Model, source: &str, value: &toml::Value) {
                 "global.apply-policy",
                 RPOL_GUIDANCE,
             ),
+            "route-selection-options" => skip_key(
+                model,
+                source,
+                "route-selection-options",
+                "global.route-selection-options",
+                "rustbgpd always compares AS path length, MED across neighboring ASes and router IDs \
+                 on tied eBGP paths, and ignores IGP cost; set LOCAL_PREF in import policy where \
+                 the source chose otherwise",
+            ),
             other => skip_key(
                 model,
                 source,
@@ -375,12 +389,26 @@ fn session(
                 RPOL_GUIDANCE,
             ),
             "route-reflector" => route_reflector(model, source, label, val, &mut s),
-            "route-server" => skip_key(
+            "route-server" => {
+                model.route_server |= val
+                    .get("config")
+                    .and_then(|config| config.get("route-server-client"))
+                    .and_then(toml::Value::as_bool)
+                    == Some(true);
+                skip_key(
+                    model,
+                    source,
+                    &format!("[{header}.route-server"),
+                    &format!("{label}: route-server"),
+                    super::RS_GUIDANCE,
+                );
+            }
+            "add-paths" => skip_key(
                 model,
                 source,
-                &format!("[{header}.route-server"),
-                &format!("{label}: route-server"),
-                super::RS_GUIDANCE,
+                &format!("[{header}.add-paths"),
+                &format!("{label}: add-paths"),
+                ADD_PATHS_GUIDANCE,
             ),
             other => skip_key(
                 model,
@@ -471,6 +499,22 @@ fn session_config(
                     "dropped — set admin_down by hand if the session must stay down",
                 ),
             },
+            "remove-private-as" => skip_key(
+                model,
+                source,
+                "remove-private-as",
+                &format!("{label}: config.remove-private-as"),
+                "set remove_private_as to \"all\" or \"replace\" by hand; like GoBGP, rustbgpd \
+                 leaves route-server clients alone",
+            ),
+            "send-software-version" if cval.as_bool() == Some(false) => {}
+            "send-software-version" => skip_key(
+                model,
+                source,
+                "send-software-version",
+                &format!("{label}: config.send-software-version"),
+                "rustbgpd does not send this capability",
+            ),
             other => skip_key(
                 model,
                 source,
@@ -576,7 +620,8 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
                         ));
                     }
                 }
-                "keepalive-interval" => {}
+                // GoBGP 4.12.0 reads the advertisement interval but never applies it.
+                "keepalive-interval" | "minimum-advertisement-interval" => {}
                 other => skip_key(
                     model,
                     source,
@@ -592,6 +637,10 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single dispatch table keeps one GoBGP AFI-SAFI entry together"
+)]
 fn afi_safi(
     model: &mut Model,
     source: &str,
@@ -659,12 +708,19 @@ fn afi_safi(
         "ipv6-unicast" => ("ipv6_unicast", true),
         other => {
             s.mark_unsupported_family();
+            let guidance = if other == "rtc" {
+                "add \"rtc\" to families by hand. GoBGP also withholds ordinary unicast from a \
+                 peer without RTC interest; rustbgpd limits only VPN and EVPN routes, so use \
+                 export policy for unicast"
+            } else {
+                "address family outside the structural subset (ipv4/ipv6 unicast only)"
+            };
             skip_key(
                 model,
                 source,
                 other,
                 &format!("{label}: afi-safi {other}"),
-                "address family outside the structural subset (ipv4/ipv6 unicast only)",
+                guidance,
             );
             return;
         }
@@ -686,6 +742,21 @@ fn afi_safi(
                     guidance: RPOL_GUIDANCE.to_owned(),
                 });
             }
+            "add-paths" => skip_key(
+                model,
+                source,
+                "add-paths",
+                &format!("{label}: afi-safi {name}: add-paths"),
+                ADD_PATHS_GUIDANCE,
+            ),
+            "long-lived-graceful-restart" => skip_key(
+                model,
+                source,
+                "long-lived-graceful-restart",
+                &format!("{label}: afi-safi {name}: long-lived-graceful-restart"),
+                "rustbgpd offers no LLGR unless llgr_stale_time > 0; set it by hand to keep routes \
+                 beyond the restart time",
+            ),
             other => skip_key(
                 model,
                 source,
@@ -800,6 +871,15 @@ fn prefix_limit(
                         }
                     }
                 }
+                "restart-timer" => skip_key(
+                    model,
+                    source,
+                    "restart-timer",
+                    &format!("{label}: afi-safi {afi_name}: prefix-limit.config.restart-timer"),
+                    "GoBGP 4.12.0 ignores this value and keeps the peer down after a prefix-limit \
+                     shutdown, as rustbgpd does; set max_prefix_restart_seconds by hand if you \
+                     want a retry",
+                ),
                 "shutdown-threshold-pct" => skip_key(
                     model,
                     source,

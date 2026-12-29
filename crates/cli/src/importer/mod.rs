@@ -22,7 +22,9 @@
 //! | 2    | translated with warnings/skips (config written; review it) |
 //! | 3    | refused: no translatable BGP structure in the source       |
 //!
-//! The report also compares source defaults with rustbgpd. Those notes
+//! A line that behaves differently in rustbgpd is a skip or a warning, so it
+//! makes the exit code 2. A line that asks for what rustbgpd always does is
+//! neither. The report also compares source defaults with rustbgpd. Those notes
 //! apply even to a clean structural translation and do not change its exit code.
 
 pub mod bird;
@@ -44,6 +46,11 @@ const DYNAMIC_GUIDANCE: &str = "declare [[dynamic_neighbors]] by hand. Copy any 
 const RS_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand; the importer \
     does not enable transparent route serving. GoBGP relays control communities between clients; \
     set rs_control_communities = false for transparent relay";
+/// Validation state ranks in best path whether or not a policy uses it.
+const RPKI_GUIDANCE: &str = "configure the RPKI cache by hand; with a connected cache rustbgpd \
+    ranks Valid above NotFound above Invalid before LOCAL_PREF even without a validation policy";
+const HELPER_GUIDANCE: &str = "rustbgpd has no helper-only mode; leave graceful_restart on to keep \
+    a restarting peer's routes (it then lists GR families itself), or set it to false to do neither";
 const RETAIN_GUIDANCE: &str = "to retain pre-policy unicast routes, review retain_pre_policy and \
     received-prefix limits by hand (extra memory for operational state)";
 
@@ -93,6 +100,8 @@ pub struct Model {
     pub neighbors: Vec<Neighbor>,
     pub skips: Vec<Skip>,
     pub warnings: Vec<String>,
+    /// The source has a route-server client or role.
+    pub route_server: bool,
 }
 
 /// Normalize an IPv4 dotted-quad or 32-bit decimal cluster ID into IPv4 form.
@@ -319,6 +328,8 @@ pub struct Report {
     pub ebgp_requires_policy: bool,
     /// Source defaults to compare even on a clean structural translation.
     pub defaults: Vec<&'static str>,
+    /// Guide for the role found in the source.
+    pub guide: &'static str,
     pub warnings: Vec<String>,
     pub skipped: Vec<Skip>,
     pub exit_code: i32,
@@ -363,10 +374,6 @@ impl Report {
                  routes by default and requires a restart.\n",
             );
         }
-        out.push_str("\nDefaults to check before cutover:\n");
-        for note in &self.defaults {
-            let _ = writeln!(out, "  - {note}");
-        }
         if !self.warnings.is_empty() {
             let _ = writeln!(out, "\nwarnings:");
             for warning in &self.warnings {
@@ -389,6 +396,14 @@ impl Report {
                     }
                 }
             }
+        }
+        let _ = writeln!(
+            out,
+            "\nDefaults to check before cutover (guide: {}):",
+            self.guide
+        );
+        for note in &self.defaults {
+            let _ = writeln!(out, "  - {note}");
         }
         let _ = writeln!(
             out,
@@ -435,7 +450,8 @@ pub fn detect_format(path: &str, contents: &str) -> Result<SourceFormat, ImportE
     }
     Err(ImportError::Format(format!(
         "{path} does not look like BIRD 2/3 (`protocol bgp`), FRR (`router bgp`), or GoBGP \
-         TOML (`[global.config]`); pass --format to force one"
+         TOML (`[global.config]`); pass --format to force one. OpenBGPD has no importer; use \
+         the manual mapping in docs/cookbook/route-server-migration.md"
     )))
 }
 
@@ -972,6 +988,13 @@ fn finish(
         &model,
         &neighbors,
     );
+    let role = if model.route_server {
+        Role::RouteServer
+    } else if clients.is_empty() {
+        Role::Plain
+    } else {
+        Role::Reflector
+    };
     let mut report = Report {
         source_format: format.name(),
         source_path: source_path.to_owned(),
@@ -984,7 +1007,8 @@ fn finish(
         // only iBGP neighbors is unaffected by it, so there is nothing to
         // gate on.
         ebgp_requires_policy: true,
-        defaults: default_notes(format, local_asn, &model, !clients.is_empty(), &neighbors),
+        defaults: default_notes(format, local_asn, &model, role, &neighbors),
+        guide: guide_for(role, &model, &neighbors),
         warnings: model.warnings,
         skipped: model.skips,
         exit_code: 0,
@@ -996,169 +1020,194 @@ fn finish(
     })
 }
 
-fn external_defaults(format: SourceFormat, notes: &mut Vec<&'static str>) {
-    notes.push(
-        "Source eBGP defaults to one hop; rustbgpd can connect over routed paths. \
-         Check reachability and ttl_security before cutover.",
-    );
-    if format != SourceFormat::Gobgp {
-        notes.push(
-            "On a shared link the source can keep a third-party next hop; ordinary \
-             rustbgpd eBGP exports use self. Check export policy.",
-        );
-    }
-    if format != SourceFormat::Frr {
-        notes.push(
-            "The source accepts a different first AS by default; rustbgpd treats it as \
-             withdrawn. Only a member facing a route server should use role = \"route_server_client\".",
-        );
-    }
-    if format != SourceFormat::Bird {
-        notes.push(
-            "On tied eBGP paths the source favors the older path; rustbgpd compares \
-             router IDs instead. Check import policy.",
-        );
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    RouteServer,
+    Reflector,
+    Plain,
+}
+
+fn guide_for(role: Role, model: &Model, neighbors: &[Neighbor]) -> &'static str {
+    let uses = |name: &str| {
+        let groups = model.groups.iter().flat_map(|group| &group.families);
+        let own = neighbors.iter().flat_map(|neighbor| &neighbor.families);
+        groups.chain(own).any(|family| family.contains(name))
+    };
+    match role {
+        Role::Reflector if uses("l3vpn") => "docs/cookbook/l3vpn-route-reflector.md",
+        Role::Reflector if uses("evpn") => "docs/cookbook/evpn-fabric-rr.md",
+        Role::Reflector => "docs/cookbook/route-reflector.md",
+        Role::RouteServer | Role::Plain => "docs/cookbook/route-server-migration.md",
     }
 }
 
+/// At most eight differences, each with an effect on routes or sessions. The
+/// guide has the rest.
 fn default_notes(
     format: SourceFormat,
     local_asn: u32,
     model: &Model,
-    reflector: bool,
+    role: Role,
     neighbors: &[Neighbor],
 ) -> Vec<&'static str> {
-    let groups = &model.groups;
     let internal = |n: &Neighbor| n.remote_asn == Some(RemoteAsn::Number(local_asn));
     let external = neighbors.iter().any(|n| !internal(n));
-    let limits = groups
+    let limits = model
+        .groups
         .iter()
         .any(|g| g.ipv4_limit.is_some() || g.ipv6_limit.is_some())
         || neighbors
             .iter()
             .any(|n| n.ipv4_limit.is_some() || n.ipv6_limit.is_some());
-    let mut notes = vec![
+    let mut notes = vec![if format == SourceFormat::Bird {
+        "Unlike BIRD's defaults, rustbgpd compares MED across neighboring ASes and ignores IGP \
+         cost. Check best paths and import policy."
+    } else {
         "Unlike the source default, rustbgpd compares MED across neighboring ASes. \
-         Check best paths and import policy.",
-    ];
+         Check best paths and import policy."
+    }];
     if external {
-        external_defaults(format, &mut notes);
+        notes.push(if format == SourceFormat::Gobgp {
+            "Source eBGP defaults to one hop and filters paths containing the destination AS; \
+             rustbgpd does neither. Check reachability, ttl_security and export_policy_chain, \
+             including on route servers."
+        } else {
+            "Source eBGP defaults to one hop and can keep a third-party next hop on a shared \
+             link; rustbgpd can connect over routed paths and ordinary eBGP exports use self. \
+             Check reachability, ttl_security and export policy."
+        });
+        if format != SourceFormat::Frr {
+            notes.push(
+                "The source accepts a different first AS by default; rustbgpd treats it as \
+                 withdrawn. Only a member facing a route server should use role = \"route_server_client\".",
+            );
+        }
+        if format != SourceFormat::Bird {
+            notes.push(
+                "On tied eBGP paths the source favors the older path; rustbgpd compares \
+                 router IDs instead. Check import policy.",
+            );
+        }
     }
     match format {
         SourceFormat::Bird => {
-            notes.push(
-                "BIRD considers IGP cost; rustbgpd does not. Check import policy on tied paths.",
-            );
-            notes.push(
-                "BIRD's send hold is twice the negotiated hold; rustbgpd uses at least 480s \
-                 by default. Review send_hold_time and reconnect timing.",
-            );
-            if neighbors.iter().any(internal) {
-                notes.push(
-                    "BIRD defaults to export none on iBGP; rustbgpd permits eligible routes. \
-                     Set export_policy_chain before connecting.",
-                );
-            }
-            if neighbors
-                .iter()
-                .map(|n| n.bird_communities)
-                .any(|c| c.interpret == Some(false) && c.rs_client != Some(true))
-            {
-                notes.push(
-                    "BIRD interpret communities off relays NO_ADVERTISE to every neighbor; \
-                     rustbgpd relays it only between route-server clients.",
-                );
-            }
-            if limits {
-                notes.push(
-                    "BIRD 2 block needs a reset; BIRD 3.3 and rustbgpd resume below the limit. \
-                     BIRD warns above the limit, rustbgpd at it. Check max_prefix_action.",
-                );
-            }
-            notes.push(
-                "BIRD offers helper-only GR and LLGR by default; rustbgpd lists GR families \
-                 (120s), omits LLGR and offers Extended Message. Review graceful_restart and llgr_stale_time.",
+            bird_default_notes(
+                neighbors.iter().any(internal),
+                limits,
+                neighbors,
+                &mut notes,
             );
         }
-        SourceFormat::Frr => frr_default_notes(model, reflector, limits, &mut notes),
-        SourceFormat::Gobgp => {
-            if external {
-                notes.push(
-                    "GoBGP filters paths containing the destination AS; rustbgpd can send them. \
-                     Check export_policy_chain, including on route servers.",
-                );
-            }
-            if limits {
-                notes.push(
-                    "GoBGP counts received paths; max_prefixes_received_* counts unique prefixes \
-                     before policy and tracks rejected prefixes. Check Add-Path and memory use.",
-                );
-            }
-            notes.push(
-                "GoBGP defaults to plain route refresh and no GR; the import sets graceful_restart \
-                 off by default but rustbgpd also offers enhanced route refresh.",
-            );
-            notes.push(
-                "GoBGP retries after 120s by default; rustbgpd uses backoff and can close \
-                 a stalled writer. Review send_hold_time.",
-            );
-        }
+        SourceFormat::Frr => frr_default_notes(model, role, limits, &mut notes),
+        SourceFormat::Gobgp => gobgp_default_notes(role, limits, &mut notes),
     }
-    open_defaults(format, &mut notes);
+    if role == Role::RouteServer && format != SourceFormat::Gobgp {
+        notes.push(
+            "The source does not pass a member's origin validation communities to other clients; \
+             rustbgpd does. Remove OV_VALID, OV_NOT_FOUND and OV_INVALID in export policy if \
+             they must stay local.",
+        );
+    }
     notes
 }
 
-fn frr_default_notes(model: &Model, reflector: bool, limits: bool, notes: &mut Vec<&'static str>) {
-    if reflector {
+fn bird_default_notes(
+    ibgp: bool,
+    limits: bool,
+    neighbors: &[Neighbor],
+    notes: &mut Vec<&'static str>,
+) {
+    if ibgp {
+        notes.push(
+            "BIRD defaults to export none on iBGP; rustbgpd permits eligible routes. \
+             Set export_policy_chain before connecting.",
+        );
+    }
+    if neighbors
+        .iter()
+        .map(|n| n.bird_communities)
+        .any(|c| c.interpret == Some(false) && c.rs_client != Some(true))
+    {
+        notes.push(
+            "BIRD interpret communities off relays NO_ADVERTISE to every neighbor; \
+             rustbgpd relays it only between route-server clients.",
+        );
+    }
+    if limits {
+        notes.push(
+            "BIRD 2 block needs a reset; BIRD 3.3 and rustbgpd resume below the limit. \
+             BIRD warns above the limit, rustbgpd at it. Check max_prefix_action.",
+        );
+    }
+    notes.push(
+        "BIRD offers helper-only GR and LLGR by default; rustbgpd lists GR families (120s) and \
+         omits LLGR. It also offers Extended Message, and Extended Next Hop with both unicast \
+         families. Review graceful_restart, llgr_stale_time and families.",
+    );
+}
+
+fn frr_default_notes(model: &Model, role: Role, limits: bool, notes: &mut Vec<&'static str>) {
+    if role == Role::Reflector {
         notes.push(
             "FRR withholds non-VPN routes with an unreachable next hop and compares IGP cost; \
              rustbgpd does neither. Test the loss of an exit before cutover.",
         );
     }
     notes.push(
-        "FRR can send a shared update back to its source; rustbgpd excludes the \
-         sender. Account for split horizon when comparing advertised routes.",
+        "FRR adds NO_EXPORT to received routes tagged BLACKHOLE; rustbgpd does not. \
+         Add it in import policy if they must not spread further.",
     );
-    match model.frr_gr_mode {
-        None => notes.push(
-            "FRR offers helper-only GR and zero-time LLGR; rustbgpd lists GR families \
-             (120s) and omits LLGR. Review graceful_restart and llgr_stale_time.",
-        ),
-        Some(true) => {
-            notes.push("FRR offers zero-time LLGR; rustbgpd omits it. Review llgr_stale_time.");
+    notes.push(match model.frr_gr_mode {
+        None => {
+            "FRR offers helper-only GR, zero-time LLGR and Add-Path receive by default; rustbgpd \
+             lists GR families (120s) and omits the other two. Review graceful_restart, \
+             llgr_stale_time and receive = true in [neighbors.add_path]."
         }
-        Some(false) => {}
-    }
-    notes.push(
-        "FRR offers Add-Path receive and Paths-Limit by default; rustbgpd offers neither. \
-         Review receive = true in [neighbors.add_path] and receive_max.",
-    );
+        Some(true) => {
+            "FRR offers zero-time LLGR and Add-Path receive by default; rustbgpd omits both. \
+             Review llgr_stale_time and receive = true in [neighbors.add_path]."
+        }
+        Some(false) => {
+            "FRR offers Add-Path receive by default; rustbgpd does not. \
+             Review receive = true in [neighbors.add_path]."
+        }
+    });
     if limits {
         notes.push(
             "FRR warns above 75% by default; rustbgpd has no early warning unless \
              max_prefix_warning_percent is set (at or above the threshold).",
         );
     }
+    notes.push(
+        "FRR sends a hostname in OPEN (FQDN capability) and leaves Extended Next Hop off for IP \
+         peers; rustbgpd omits the hostname and offers Extended Next Hop with both unicast families or VPNv4. \
+         Check families and any inventory that uses the hostname.",
+    );
 }
 
-fn open_defaults(format: SourceFormat, notes: &mut Vec<&'static str>) {
-    if format != SourceFormat::Bird {
+fn gobgp_default_notes(role: Role, limits: bool, notes: &mut Vec<&'static str>) {
+    notes.push(
+        "GoBGP accepts an AS_SET in AS_PATH; rustbgpd treats the route as withdrawn. \
+         Replace such aggregates with ordinary AS sequences.",
+    );
+    if role == Role::Reflector {
         notes.push(
-            "The source sends a hostname in OPEN; rustbgpd omits it. Check any inventory \
-             that depends on the FQDN capability.",
+            "On tied iBGP paths GoBGP compares the router ID of the sending peer; rustbgpd \
+             compares ORIGINATOR_ID, then the shorter CLUSTER_LIST. Set LOCAL_PREF in import \
+             policy to favor an exit.",
         );
     }
-    if format == SourceFormat::Gobgp {
+    if limits {
         notes.push(
-            "GoBGP offers Extended Next Hop even for IPv4 alone; rustbgpd requires both \
-             unicast families. Check families and OPEN.",
-        );
-    } else {
-        notes.push(
-            "Extended Next Hop defaults off for IP peers in the source; rustbgpd offers it \
-             with both unicast families. Check families and OPEN.",
+            "GoBGP counts received paths; max_prefixes_received_* counts unique prefixes \
+             before policy and tracks rejected prefixes. Check Add-Path and memory use.",
         );
     }
+    notes.push(
+        "GoBGP sends a hostname in OPEN (FQDN capability) and offers Extended Next Hop even for \
+         IPv4 alone; rustbgpd omits the hostname and requires both unicast families. Check families and any \
+         inventory that uses the hostname.",
+    );
 }
 
 fn resolve_group_chains(groups: &mut [Group], warnings: &mut Vec<String>) {
@@ -1705,6 +1754,8 @@ fn write_gr_timers(out: &mut String, model: &Model) {
         let _ = writeln!(out, "gr_restart_time = {restart_time}");
     }
     if let Some(stale_time) = model.gr_stale_routes_time {
+        // FRR starts this timer at disconnect, so it bounds the outage too.
+        let _ = writeln!(out, "gr_peer_restart_time_max = {stale_time}");
         let _ = writeln!(out, "gr_stale_routes_time = {stale_time}");
     }
 }
@@ -1774,6 +1825,12 @@ fn emit_toml(
         out.push_str("multipath_relax = true\n");
     }
     out.push_str(EBGP_REQUIRES_POLICY_BLOCK);
+    if format == SourceFormat::Frr {
+        out.push_str(
+            "# FRR lowers LOCAL_PREF to zero on eBGP routes carrying GRACEFUL_SHUTDOWN.\n\
+             honor_graceful_shutdown = true\n",
+        );
+    }
     out.push_str(
         "\n# Local management surface (`rbgp` over UDS, file-permission gated) —\n\
          # the generated gRPC settings below are self-contained. Add\n\
