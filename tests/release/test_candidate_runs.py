@@ -287,6 +287,27 @@ class CandidateRunTests(unittest.TestCase):
         self.assertEqual(status, 0, text + err)
         self.assertEqual([call.args[1] for call in again.call_args_list], [failed])
 
+    def test_resume_ignores_unpublished_pending_attempt_beside_older_summary(self):
+        out = self.root / "pending"
+        first, second = self.models
+        status, text, err = self.cli(
+            "--only", first, out=out, model=mock.Mock(return_value="completed"))
+        self.assertEqual(status, 0, text + err)
+        original = Path.replace
+
+        def stop_link(path, target):
+            if path.name == "latest":
+                raise RuntimeError("stopped before summary publication")
+            return original(path, target)
+
+        with mock.patch.object(Path, "replace", stop_link):
+            with self.assertRaises(RuntimeError):
+                self.cli("--only", second, out=out, model=mock.Mock(return_value="completed"))
+        again = mock.Mock(return_value="completed")
+        status, text, err = self.cli("--resume", "--only", second, out=out, model=again)
+        self.assertEqual(status, 0, text + err)
+        self.assertEqual([call.args[1] for call in again.call_args_list], [second])
+
     def test_preflight_reads_failed_rows_from_existing_summary(self):
         out = self.root / "failed-summary"
         failed = self.models[1]

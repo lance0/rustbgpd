@@ -174,9 +174,12 @@ def parse_cycles(lines: list[str]) -> dict:
             continue
         r = RECEIPT_RE.match(body)
         if r:
+            receipt = parse_receipt(r.group("fields"))
             if receipt_ts is None:
-                receipt_ts = parse_ts(m.group("ts"))
-            receipts.append(parse_receipt(r.group("fields")))
+                wall_us = receipt.get("wall_us")
+                receipt_ts = (wall_us / 1_000_000 if wall_us is not None
+                              else parse_ts(m.group("ts")))
+            receipts.append(receipt)
     return {"holds": holds, "receipts": receipts, "receipt_ts": receipt_ts,
             "aborts": aborts, "live": live,
             "terminal_start": terminal_start, "recoveries": recoveries,

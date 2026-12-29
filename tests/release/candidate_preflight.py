@@ -180,7 +180,8 @@ def problems(selected, images):
             issues.extend(check(*args))
         except (OSError, ValueError, KeyError, IndexError) as exc:
             issues.append(f"cannot check prerequisites: {exc}")
-    for path in {p.stat().st_dev: p for p in (Path("/tmp"), Path.cwd())}.values():
+    for path in {p.stat().st_dev: p
+                 for p in (Path("/tmp"), Path(tempfile.gettempdir()), Path.cwd())}.values():
         try:
             free = disk_free_gb(path)
             if free < 10:

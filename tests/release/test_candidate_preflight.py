@@ -98,6 +98,17 @@ class PreflightTests(unittest.TestCase):
         lines = self.problems({"build"})
         self.assertTrue(any(line.startswith("cannot check disk space") for line in lines))
 
+    def test_disk_headroom_is_checked_at_the_temp_directory(self):
+        if not Path("/dev/shm").is_dir() or Path("/dev/shm").stat().st_dev == self.root.stat().st_dev:
+            self.skipTest("no separate temporary filesystem")
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as temp:
+            with mock.patch.object(preflight.tempfile, "gettempdir", return_value=temp):
+                self.disk.side_effect = lambda path: 2.0 if Path(path) == Path(temp) else 100.0
+                lines = self.problems({"build"})
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("low disk space: 2.0 GB free at "))
+        self.assertTrue(lines[0].endswith(f"{temp}, need 10 GB"))
+
     def test_ci_profile_is_checked_only_for_rows_that_use_it(self):
         (self.root / "Cargo.toml").write_text("[workspace]\n")
         self.assertIn("Cargo profile ci must inherit release in Cargo.toml",

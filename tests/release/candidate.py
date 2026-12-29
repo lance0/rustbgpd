@@ -580,7 +580,15 @@ def load(out, commit, names):
         for name, row in snapshot["checks"].items():
             if row.get("logs") == path.parent.name:
                 row.pop("previous", None)
-                if expected.pop((path.parent.name, name), None) != row:
+                key = (path.parent.name, name)
+                if key in expected:
+                    if expected.pop(key) != row:
+                        raise ValueError(f"{path}: inconsistent attempt for {name}")
+                elif row.get("result") == "NOT RUN" and row.get("reason") == "pending":
+                    # A stop between the initial save and summary.json link
+                    # leaves a pending snapshot that no completed run references.
+                    continue
+                else:
                     raise ValueError(f"{path}: inconsistent attempt for {name}")
     if expected:
         raise ValueError(f"{out}: missing evidence for {next(iter(expected))}")
@@ -699,6 +707,11 @@ def dispatch(stack):
     requested = {name for item in args.only or names for name in groups.get(item, [item])}
     if not requested or not requested <= set(names):
         parser.error("empty selection or unknown check; use --list")
+    if set(requested).intersection(labs):
+        if not args.list and not args.preflight and (not __debug__ or os.getenv("PYTHONOPTIMIZE")):
+            parser.error("lab assertions require normal Python execution; unset PYTHONOPTIMIZE and remove -O")
+        # A lab selection includes its build before resume filters passed labs.
+        requested.add("build")
     selected = [name for name in names if name in requested]
     if args.resume:
         # Re-read soak receipts; a copied or edited folder must not keep a pass.
@@ -706,14 +719,11 @@ def dispatch(stack):
                     if rows[name]["result"] != "PASS" or name in SOAKS]
     refresh_build = False
     if set(selected).intersection(labs):
-        if not args.list and not args.preflight and (not __debug__ or os.getenv("PYTHONOPTIMIZE")):
-            parser.error("lab assertions require normal Python execution; unset PYTHONOPTIMIZE and remove -O")
         # Cargo reports the executable paths for this checkout, even on resume.
         if args.resume and rows["build"]["result"] == "PASS":
             refresh_build = True
         elif "build" not in selected:
             selected.insert(0, "build")
-        requested.add("build")
     scope = [name for name in names if name in requested]
     if args.list or args.preflight:
         refs = {ref for name in selected for ref in LAB_IMAGES.get(name, ())}

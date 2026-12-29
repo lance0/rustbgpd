@@ -1180,6 +1180,10 @@ duplicates and comments. A range counts as one record, not one per ASN.
 Adding or removing a binding counts all its records. A path change alone
 does not change the entries. `policy_files.rpol_files` names the configured
 top-level files for changed `.rpol` graphs, including edits to imports.
+`.rpol` sets and other definitions are local to their compilation unit (a
+configured file plus its imports), so a configured `.rpol` file whose module
+graph defines no named policy and that is imported by no other file has no
+effect on routing, and a content-only edit to it is not compared.
 These details remain visible when SIGHUP would refuse the combination.
 The diff does not list dataset record values. `token_certificate_and_key_files`
 says `"not compared"`: validation can read these files, but the diff does not

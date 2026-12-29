@@ -1053,6 +1053,10 @@ when the paths and TOML match. For example, `dataset "customers"
 with the dataset in use, not with a previous file on disk. A missing or
 invalid dataset is an error (exit 2). The diff names changed `.rpol` files
 and marks token, certificate and key file contents as `not compared`.
+`.rpol` definitions are local to a file unless imported, so a configured
+`.rpol` file whose module graph defines no named policy and that is imported
+by no other file has no effect on routing and a content-only edit to it is
+not compared.
 
 ## When config changes overlap
 

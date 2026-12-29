@@ -1325,6 +1325,39 @@ mod tests {
     }
 
     #[test]
+    fn pin_all_retries_every_handle_after_a_publication_between_pins() {
+        let left = Arc::new(DatasetHandle::new(
+            "left",
+            DatasetKind::Asn,
+            asn_data(&[64500]),
+        ));
+        let right = Arc::new(DatasetHandle::new(
+            "right",
+            DatasetKind::Asn,
+            asn_data(&[64500]),
+        ));
+        let mut bindings = DatasetBindings::new();
+        bindings.insert(Arc::clone(&left));
+        bindings.insert(Arc::clone(&right));
+        let publish = (Arc::clone(&left), Arc::clone(&right));
+        AFTER_DATASET_PIN.set(Some(Box::new(move || {
+            let (left, right) = publish;
+            AFTER_DATASET_PIN.set(Some(Box::new(move || {
+                drop(DatasetHandle::refresh_batch([
+                    (left, asn_data(&[64501])),
+                    (right, asn_data(&[64501])),
+                ]));
+            })));
+        })));
+        let snapshots = bindings.pin_all();
+        assert!(AFTER_DATASET_PIN.take().is_none());
+        for name in ["left", "right"] {
+            assert_eq!(snapshots[name].data, asn_data(&[64501]), "{name}");
+            assert_eq!(snapshots[name].generation, 2, "{name}");
+        }
+    }
+
+    #[test]
     fn bindings_equality_is_handle_identity() {
         let a = Arc::new(DatasetHandle::new(
             "customers",
