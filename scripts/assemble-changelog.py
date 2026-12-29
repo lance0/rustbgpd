@@ -163,6 +163,17 @@ def subsections(body: str) -> tuple[str, list[tuple[str, str]]]:
     return preamble.strip("\n"), parts
 
 
+def append_text(text: str, addition: str) -> str:
+    """Join two fragments of a category, with a blank line before a heading or table."""
+    if not text:
+        return addition.strip("\n")
+    if not addition:
+        return text.strip("\n")
+    last = text.rstrip("\n").rsplit("\n", 1)[-1]
+    gap = "\n\n" if addition.startswith(("#", "|")) or last.startswith("|") else "\n"
+    return text.rstrip("\n") + gap + addition.strip("\n")
+
+
 def assemble(changelog: str, fragments: list[Fragment]) -> str:
     """Return the changelog with the fragments merged into `[Unreleased]`."""
     head, body, tail = split_unreleased(changelog)
@@ -185,12 +196,15 @@ def assemble(changelog: str, fragments: list[Fragment]) -> str:
                 )
             seen[bullet] = fragment.name
     for category in CATEGORIES:
-        addition = "".join(f.body for f in fragments if f.category == category)
+        addition = ""
+        for fragment in fragments:
+            if fragment.category == category:
+                addition = append_text(addition, fragment.body)
         if not addition:
             continue
         for index, (existing, text) in enumerate(parts):
             if existing == category:
-                parts[index] = (category, f"{text}\n{addition}".strip("\n"))
+                parts[index] = (category, append_text(text, addition))
                 break
         else:
             rank = CATEGORIES.index(category)

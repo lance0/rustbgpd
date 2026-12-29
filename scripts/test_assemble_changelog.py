@@ -142,6 +142,15 @@ class AssembleChangelogTests(unittest.TestCase):
         )
         self.assertEqual((root / "CHANGELOG.md").read_text(), expected)
 
+    def test_heading_fragment_gets_a_blank_line_after_a_bullet_fragment(self):
+        root = self.tree(**{
+            "upgrade-a.md": "### Upgrade notes\n\n- Bullet note.\n",
+            "upgrade-z.md": "### Upgrade notes\n\n#### Good to know\n\n- Heading note.\n",
+        })
+        assemble.run(root, check=False)
+        text = (root / "CHANGELOG.md").read_text()
+        self.assertIn("- Bullet note.\n\n#### Good to know\n\n- Heading note.\n", text)
+
     def test_upgrade_table_does_not_hide_existing_bullet_duplicate(self):
         note = "### Upgrade notes\n\n- Existing upgrade note.\n"
         changelog = CHANGELOG.replace("### Added", note + "\n### Added", 1)

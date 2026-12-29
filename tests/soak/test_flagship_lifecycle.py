@@ -680,6 +680,73 @@ class FlagshipLifecycleContracts(unittest.TestCase):
                 else:
                     self.assertEqual(len(rows), 2, result.stdout + result.stderr)
 
+    def test_rr_scrape_failure_as_terminal_receipt_arrives_is_not_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            fake_bin = directory / "bin"
+            fake_bin.mkdir()
+            curl = fake_bin / "curl"
+            curl.write_text(textwrap.dedent("""\
+                #!/usr/bin/env bash
+                for argument in "$@"; do
+                    [[ $argument == -w ]] && { printf '200 0.001\\n'; exit 0; }
+                done
+                exit 1
+                """))
+            curl.chmod(0o755)
+            environment = os.environ | {
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            }
+            receipt = (
+                "rr_terminal_receipt,peers=16,prefixes=320,per_peer=20,"
+                "expected=300,min_unique=280,max_unique=300,sessions_up=16,"
+                "parse_errors=0,churn_cycles=100,wall_us=1"
+            )
+            for name, arrives in (("receipt", True), ("failure", False)):
+                run_dir = directory / name
+                run_dir.mkdir()
+                log = run_dir / "reloadstall.log"
+                log.write_text("")
+                cycles = run_dir / "cycles.log"
+                samples = run_dir / "samples.csv"
+                if arrives:
+                    scrape = (
+                        "prom_scrape() { printf '%s\\n' '" + receipt
+                        + "' >>\"$RELOADSTALL_LOG\"; return 1; }"
+                    )
+                else:
+                    scrape = "prom_scrape() { return 1; }"
+                script = textwrap.dedent(f"""\
+                    source "$1"
+                    RUN_DIR={run_dir}
+                    CYCLES_LOG={cycles}
+                    RELOADSTALL_LOG={log}
+                    SAMPLES_CSV={samples}
+                    METRICS_SNAPSHOTS_GZ={run_dir / 'metrics-snapshots.txt.gz'}
+                    PROM_TMP={run_dir / '.metrics.prom'}
+                    SAMPLE_INTERVAL=10
+                    METRICS_SNAPSHOT_EVERY=0
+                    SAMPLE_ROWS=0
+                    H_PID=$$
+                    DAEMON_PID=$$
+                    printf 'timestamp,elapsed_sec,rss_mb,intern_size,established,flaps_total,msgs_sent_total,max_prefix_exceeded_total,readyz_code,readyz_ms,registration_pending_oldest_sec\\n' >"$SAMPLES_CSV"
+                    {scrape}
+                    sample_row 10
+                    """)
+                result = subprocess.run(
+                    ["bash", "-c", script, "rr-sampler",
+                     str(HERE / "run-soak-rr-flagship.sh")],
+                    text=True, capture_output=True, check=False,
+                    env=environment, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(samples.read_text().splitlines()), 1)
+                text = cycles.read_text() if cycles.exists() else ""
+                if arrives:
+                    self.assertNotIn("sample scrape failed", text)
+                else:
+                    self.assertIn("sample scrape failed (consecutive=1)", text)
+
     def test_evpn_release_records_a_final_sample_before_draining_the_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             result, events, run_dir = self.run_evpn_release(Path(tmp), last_elapsed=0)

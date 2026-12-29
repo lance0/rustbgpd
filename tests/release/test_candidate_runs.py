@@ -266,6 +266,45 @@ class CandidateRunTests(unittest.TestCase):
         self.assertEqual(status, 2, verdict + err)
         self.assertIn("belongs to another commit", verdict + err)
 
+    def test_resume_adopts_attempt_summary_after_interrupted_first_publish(self):
+        out = self.root / "interrupted"
+        failed = self.models[1]
+
+        def first_model(root, name, **kwargs):
+            if name == failed:
+                raise ValueError("first attempt broke")
+            return "completed"
+
+        status, text, err = self.cli(
+            "--only", *self.models, out=out, model=mock.Mock(side_effect=first_model))
+        self.assertEqual(status, 1, text + err)
+        # A stop after the attempt summary is written but before summary.json
+        # is replaced leaves exactly that attempt to recover from.
+        (out / "summary.json").unlink()
+        again = mock.Mock(return_value="completed")
+        status, text, err = self.cli(
+            "--resume", "--only", *self.models, out=out, model=again)
+        self.assertEqual(status, 0, text + err)
+        self.assertEqual([call.args[1] for call in again.call_args_list], [failed])
+
+    def test_preflight_reads_failed_rows_from_existing_summary(self):
+        out = self.root / "failed-summary"
+        failed = self.models[1]
+
+        def first_model(root, name, **kwargs):
+            if name == failed:
+                raise ValueError("first attempt broke")
+            return "completed"
+
+        status, text, err = self.cli(
+            "--only", *self.models, out=out, model=mock.Mock(side_effect=first_model))
+        self.assertEqual(status, 1, text + err)
+        with mock.patch("candidate_preflight.problems", return_value=[]) as probe:
+            status, text, err = self.cli("--preflight", "--only", "failed", out=out)
+        self.assertEqual(status, 0, text + err)
+        selected, refs = probe.call_args.args
+        self.assertEqual(selected, {failed})
+
     def test_resume_refuses_output_from_another_commit(self):
         out = self.root / "foreign"
         status, text, err = self.cli(

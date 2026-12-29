@@ -210,7 +210,17 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("--dry-run", argv)
         self.assertIn("--python", argv)
         self.assertIn("3.12", argv)
-        self.assertIn("tomli-w==1.2.0", argv)
+        self.assertIn("grpcio-tools==1.86.1", argv)
+        self.assertNotIn("tomli-w==1.2.0", argv)
+        self.assertNotIn("googleapis-common-protos==1.76.0", argv)
         self.assertLessEqual(seconds, 60)
+        for name, required, absent in (
+                ("documented-limits", "googleapis-common-protos==1.76.0", "tomli-w==1.2.0"),
+                ("reload-matrix", "tomli-w==1.2.0", "googleapis-common-protos==1.76.0")):
+            calls.clear()
+            self.problems({"build", name})
+            argv = calls[0][0]
+            self.assertIn(required, argv)
+            self.assertNotIn(absent, argv)
         self.runs.side_effect = lambda argv, seconds=10: (0, "Resolved 6 packages")
         self.assertEqual(self.problems({"build", "everything-on"}), [])

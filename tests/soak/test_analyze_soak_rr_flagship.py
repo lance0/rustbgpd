@@ -428,6 +428,15 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
                 self.assertGreaterEqual(
                     payload["gates"]["readyz"]["value"]["observation_gap_count"], 1)
 
+    def test_tail_gap_before_terminal_receipt_fails(self):
+        cycles = [receipt_line(310) if "rr_terminal_receipt" in line else line
+                  for line in smoke_cycles()]
+        result, payload = run_analyzer(smoke_rows(), cycles, smoke_meta())
+        self.assertEqual(result.returncode, 1)
+        gate = payload["gates"]["readyz"]
+        self.assertFalse(gate["pass"])
+        self.assertGreaterEqual(gate["value"]["observation_gap_count"], 1)
+
     def test_sample_scrape_failure_record_fails(self):
         cycles = smoke_cycles() + [cline(230, "sample scrape failed (consecutive=1)")]
         result, payload = run_analyzer(smoke_rows(), cycles, smoke_meta())
