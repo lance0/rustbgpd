@@ -208,6 +208,11 @@ Live-source limitations (also printed in every `diff advertised` report):
   (the proto exposes a flat ASN list); `AS_SET` structure is not compared.
 - **Unknown attributes**: path attributes outside the typed set are not
   visible over gRPC and are not compared.
+- **LOCAL_PREF**: the advertised view holds the stored value, for example one
+  set by import policy, but no UPDATE to an eBGP neighbor carries it. It is
+  left out on both sides for eBGP neighbors. Every UPDATE to an iBGP neighbor
+  carries it, so there an absent value counts as 100 on both sides and other
+  differences are reported.
 - **Encode-time attributes**: the transport finalizes each UPDATE after the
   advertised view is computed. The eBGP local-ASN prepend and
   remove-private-as, the eBGP next-hop rewrite to the local address (the
@@ -215,7 +220,9 @@ Live-source limitations (also printed in every `diff advertised` report):
   `set next-hop self`), and the `GRACEFUL_SHUTDOWN` community added by
   `rbgp gshut` are attached on the wire only. A BMP `rib_out_post` capture
   carries them; the live side does not. An export `set next-hop <ip>` is
-  applied to the stored route and is visible.
+  applied to the stored route and is visible. The live side still shows a
+  learned MED and non-transitive extended communities that are not sent to an
+  eBGP neighbor that is not a route-server client.
 - **Update groups**: a peer sharing an update group has no stored per-peer
   Adj-RIB-Out. Its live view is synthesized from the group table minus its
   own-sourced routes, exact-export rejections, and outbound prefix-limit
@@ -452,9 +459,7 @@ adapter (and which of its revisions) produced the incumbent side. Common rules:
 - **BIRD export text:** when `BGP.next_hop` lists a global IPv6 address
   followed by a link-local address, the adapter records only the first.
   An `in_sync` result cannot tell you whether both servers sent the
-  link-local address. Check the member's received route or the UPDATE.
-  Also check for a displayed `BGP.local_pref: 100` versus an absent eBGP
-  attribute. See the
+  link-local address. Check the member's received route or the UPDATE. See the
   [BIRD capture procedure](../cookbook/route-server-migration.md#bird-23-verified-2012-and-331)
   before ignoring attributes.
 - **MED presence:** BIRD, GoBGP, and MRT inputs distinguish absence from an

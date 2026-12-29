@@ -9,8 +9,8 @@
 //! per-peer live processing, bounded offline route sets, and the
 //! 0/1/2 exit-code contract.
 //!
-//! Strictly read-only: the live command only issues `ListNeighbors` and
-//! `ListAdvertisedRoutes`.
+//! Strictly read-only: the live command only issues `ListNeighbors`,
+//! `GetGlobal` and `ListAdvertisedRoutes`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
@@ -23,9 +23,12 @@ use crate::commands::neighbor::bare_ip_rpc_address;
 use crate::connection::Connection;
 use crate::error::CliError;
 use crate::output;
+use crate::proto::global_service_client::GlobalServiceClient;
 use crate::proto::neighbor_service_client::NeighborServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
-use crate::proto::{AddressFamily, ListNeighborsRequest, ListRoutesRequest, Route};
+use crate::proto::{
+    AddressFamily, GetGlobalRequest, ListNeighborsRequest, ListRoutesRequest, Route,
+};
 use rustbgpctl::ribdiff::{
     self, DiffClass, DiffLimits, DiffReport, FamilyId, Nlri, PathAttrs, PeerId, RoutePath,
     RouteSet, SnapshotMeta, Verdict,
@@ -66,12 +69,17 @@ const LIVE_SOURCE_NOTES: &[&str] = &[
     "unknown attributes: path attributes outside the typed set (origin, as_path, next_hop, \
      med, local_pref, communities, extended/large communities) are not visible over gRPC \
      and are not compared",
+    "local_pref: no UPDATE to an eBGP neighbor carries LOCAL_PREF, so it is left out on both \
+     sides for eBGP neighbors; every UPDATE to an iBGP neighbor carries it, so there an \
+     absent value counts as 100 on both sides",
     "encode-time attributes: the transport finalizes each UPDATE after the advertised view \
      is computed — the eBGP local-ASN prepend and remove-private-as, the eBGP next-hop \
      rewrite to the local address (default for peers that are not route-server clients, or \
      `set next-hop self`), and the GRACEFUL_SHUTDOWN community added by `rbgp gshut` — so a \
      BMP rib_out_post capture carries them and the live side does not; a `set next-hop <ip>` \
-     is stored and visible",
+     is stored and visible. The live side still shows a learned MED and non-transitive \
+     extended communities that are not sent to an eBGP neighbor that is not a route-server \
+     client",
     "update groups: a peer sharing an update group has no stored per-peer Adj-RIB-Out; its \
      live view is synthesized from the group table minus its own-sourced routes, \
      exact-export rejections, and outbound prefix-limit exclusions",
@@ -416,6 +424,15 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
         neighbor_page_token = page.next_page_token;
     }
     let neighbor_map = live_neighbor_map(&neighbor_rows);
+    let local_asn = with_remaining_budget(
+        deadline,
+        "reading the daemon's ASN",
+        GlobalServiceClient::with_interceptor(connection.channel(), connection.interceptor())
+            .get_global(GetGlobalRequest {}),
+    )
+    .await?
+    .into_inner()
+    .asn;
 
     let mut rib_client =
         RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
@@ -546,7 +563,9 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             },
             limits,
         );
-        for (family, nlri, path) in snapshot_bucket.map(|b| b.records).unwrap_or_default() {
+        let ebgp = *remote_asn != local_asn;
+        for (family, nlri, mut path) in snapshot_bucket.map(|b| b.records).unwrap_or_default() {
+            wire_local_pref(&mut path.attrs, ebgp, &ignored);
             incumbent
                 .insert(peer_id.clone(), family, nlri, path)
                 .map_err(|e| op(format!("snapshot peer {peer_addr}: {e}")))?;
@@ -566,6 +585,7 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             &mut live,
             &family_filter,
             &ignored,
+            ebgp,
             &mut live_capture,
             deadline,
         )
@@ -767,6 +787,7 @@ async fn fetch_advertised_into(
     live: &mut RouteSet,
     family_filter: &[FamilyId],
     ignored: &[String],
+    ebgp: bool,
     capture: &mut LiveCaptureState,
     deadline: Instant,
 ) -> Result<(), CliError> {
@@ -833,6 +854,7 @@ async fn fetch_advertised_into(
             }
             let mut path = path;
             apply_ignores(&mut path.attrs, ignored);
+            wire_local_pref(&mut path.attrs, ebgp, ignored);
             live.insert(peer.clone(), family, nlri, path)
                 .map_err(|e| op(format!("live peer {peer_addr}: {e}")))?;
         }
@@ -856,6 +878,18 @@ async fn fetch_advertised_into(
         )));
     }
     Ok(())
+}
+
+/// Bring `LOCAL_PREF` to its form on the wire. The advertised view holds the
+/// stored attribute, but the encoder never sends it to an eBGP neighbor and
+/// adds the default for an iBGP one. A snapshot can come from such a view too
+/// (another rustbgpd, or BIRD, which displays 100), so both sides need this.
+fn wire_local_pref(attrs: &mut PathAttrs, ebgp: bool, ignored: &[String]) {
+    if ebgp {
+        attrs.local_pref = None;
+    } else if !ignored.iter().any(|name| name == "local_pref") {
+        attrs.local_pref.get_or_insert(100);
+    }
 }
 
 /// Select the narrowest server-side family request that exactly represents
@@ -2448,6 +2482,54 @@ mod tests {
             "the retired MED caveat returned: {notes:?}"
         );
         assert!(!notes.is_empty(), "structural notes remain");
+    }
+
+    /// The advertised view keeps the `LOCAL_PREF` of an import policy, which no
+    /// UPDATE to an eBGP neighbor carries. An iBGP neighbor always gets one.
+    #[tokio::test]
+    async fn local_pref_compares_as_sent() {
+        const IBGP: u32 = 65001; // the mock daemon's own ASN
+        for (asn, snapshot, live, ignore, expected) in [
+            (PEER_ASN, None, Some(200), false, None),
+            (PEER_ASN, Some(100), None, false, None),
+            (PEER_ASN, Some(100), Some(200), false, None),
+            (IBGP, Some(100), None, false, None),
+            (IBGP, None, Some(100), false, None),
+            (
+                IBGP,
+                Some(100),
+                Some(200),
+                false,
+                Some("local_pref: 100 -> 200"),
+            ),
+            (IBGP, Some(200), None, false, Some("local_pref: 200 -> 100")),
+            (IBGP, Some(300), Some(200), true, None),
+        ] {
+            let case = format!("AS{asn}: {snapshot:?} against {live:?}");
+            let mut record: serde_json::Value =
+                serde_json::from_str(&route_line("10.0.0.0/24", None)).unwrap();
+            record["peer_asn"] = asn.into();
+            if let Some(value) = snapshot {
+                record["local_pref"] = value.into();
+            }
+            let file = snapshot_file(&[header_line(), record.to_string(), trailer_line(1)]);
+            let mut route = live_route("10.0.0.0", 0);
+            route.local_pref_attr = live;
+            let server = server_with_pages(vec![page(vec![route], "", 1)]).await;
+            *server.state.list_neighbors_response.lock().await = vec![neighbor(PEER, asn)];
+            let mut opts = opts(file.path());
+            if ignore {
+                opts.ignore_attributes = vec!["local_pref".to_string()];
+            }
+            let (rendered, code) = run_against(&server, &opts).await.unwrap();
+            assert!(rendered.contains("left out on both sides for eBGP neighbors"));
+            if let Some(expected) = expected {
+                assert_eq!(code, EXIT_DIVERGENT, "{case}: {rendered}");
+                assert!(rendered.contains(expected), "{case}: {rendered}");
+            } else {
+                assert_eq!(code, EXIT_IN_SYNC, "{case}: {rendered}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -591,12 +591,9 @@ Prerequisites and limitations:
   `BGP.as_path` / `BGP.next_hop` / `BGP.origin` — those fields are
   omitted, never fabricated. If your capture includes RS-originated
   routes, add `--ignore-attribute` for the missing fields.
-- BIRD can show `BGP.local_pref: 100` for a member route even when the
-  eBGP UPDATE omits LOCAL_PREF. The adapter preserves that value; the live
-  comparison reports an absent attribute as `null`. Inspect the differences
-  first. Only after confirming this is a display default on that eBGP
-  session, repeat with `--ignore-attribute local_pref`. This excludes **all**
-  local preference differences, not just `100` versus `null`.
+- BIRD shows `BGP.local_pref` for a member route even though the eBGP
+  UPDATE omits LOCAL_PREF. The adapter preserves that value, and
+  `rbgp diff advertised` leaves it out for eBGP members on both sides.
 - `BGP.ext_community` is printed symbolically and is skipped (stderr
   note). Compare these communities on the receiving member before using
   `--ignore-attribute extended_communities`.
@@ -743,7 +740,8 @@ schema rbgp-ribdiff/1; normalization v1; ignored attributes: as_path, next_hop
 live-source notes:
   - as_path: the daemon proto exposes a flattened ASN list, so AS_PATH is compared as a single AS_SEQUENCE on both sides; AS_SET structure is not compared
   - unknown attributes: path attributes outside the typed set (origin, as_path, next_hop, med, local_pref, communities, extended/large communities) are not visible over gRPC and are not compared
-  - encode-time attributes: the transport finalizes each UPDATE after the advertised view is computed — the eBGP local-ASN prepend and remove-private-as, the eBGP next-hop rewrite to the local address (default for peers that are not route-server clients, or `set next-hop self`), and the GRACEFUL_SHUTDOWN community added by `rbgp gshut` — so a BMP rib_out_post capture carries them and the live side does not; a `set next-hop <ip>` is stored and visible
+  - local_pref: no UPDATE to an eBGP neighbor carries LOCAL_PREF, so it is left out on both sides for eBGP neighbors; every UPDATE to an iBGP neighbor carries it, so there an absent value counts as 100 on both sides
+  - encode-time attributes: the transport finalizes each UPDATE after the advertised view is computed — the eBGP local-ASN prepend and remove-private-as, the eBGP next-hop rewrite to the local address (default for peers that are not route-server clients, or `set next-hop self`), and the GRACEFUL_SHUTDOWN community added by `rbgp gshut` — so a BMP rib_out_post capture carries them and the live side does not; a `set next-hop <ip>` is stored and visible. The live side still shows a learned MED and non-transitive extended communities that are not sent to an eBGP neighbor that is not a route-server client
   - update groups: a peer sharing an update group has no stored per-peer Adj-RIB-Out; its live view is synthesized from the group table minus its own-sourced routes, exact-export rejections, and outbound prefix-limit exclusions
   - aggregation: AGGREGATOR and ATOMIC_AGGREGATE are exposed over gRPC but rbgp-ribsnap/2 has no field for them, so the live side drops them; a from-bmp snapshot keeps them in unknown_attrs, which diverges unless --ignore-attribute unknown is passed
   - generation: the route-page epoch/generation pair is a process-local consistency fence, compared only across live pages and peers; it is not a RIB snapshot generation and is never compared with the producer-local snapshot header generation
