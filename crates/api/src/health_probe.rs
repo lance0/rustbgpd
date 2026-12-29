@@ -222,6 +222,39 @@ impl DaemonNotReady {
         }
     }
 
+    /// The status that `GetHealth` returns for this gate fault.
+    #[must_use]
+    pub fn status(self) -> tonic::Status {
+        crate::injection_service::status_with_reason(
+            tonic::Code::Unavailable,
+            self.reason(),
+            self.message().to_string(),
+        )
+    }
+
+    /// The gate fault that a `GetHealth` status reports. `None` for every other
+    /// status, such as a missed probe deadline, which a caller may retry.
+    #[must_use]
+    pub fn from_status(status: &tonic::Status) -> Option<Self> {
+        use crate::injection_service::{ERROR_DOMAIN, ErrorInfo, RpcStatus};
+        use prost::Message as _;
+        if status.code() != tonic::Code::Unavailable {
+            return None;
+        }
+        RpcStatus::decode(status.details())
+            .ok()?
+            .details
+            .iter()
+            .filter(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+            .filter_map(|any| ErrorInfo::decode(any.value.as_slice()).ok())
+            .filter(|info| info.domain == ERROR_DOMAIN)
+            .find_map(|info| {
+                Self::ALL
+                    .into_iter()
+                    .find(|gate| gate.reason() == info.reason)
+            })
+    }
+
     /// The operator-facing explanation.
     #[must_use]
     pub const fn message(self) -> &'static str {
@@ -649,6 +682,25 @@ impl std::error::Error for CoreReadinessError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_gate_fault_reads_back_as_one() {
+        use crate::injection_service::status_with_reason;
+        use tonic::{Code, Status};
+        for gate in DaemonNotReady::ALL {
+            assert_eq!(DaemonNotReady::from_status(&gate.status()), Some(gate));
+            let other_code =
+                status_with_reason(Code::FailedPrecondition, gate.reason(), String::new());
+            assert_eq!(DaemonNotReady::from_status(&other_code), None);
+        }
+        for other in [
+            status_with_reason(Code::Unavailable, "CONFIG_RETRY_LATER", String::new()),
+            Status::unavailable("RIB readiness probe timed out"),
+            Status::with_details(Code::Unavailable, "", vec![0xff; 8].into()),
+        ] {
+            assert_eq!(DaemonNotReady::from_status(&other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn a_prepared_restart_expires() {

@@ -193,6 +193,17 @@ fn leaf(issuer: &Issuer<'static, KeyPair>, usage: ExtendedKeyUsagePurpose) -> (S
     )
 }
 
+async fn health_error_category(options: &TlsOptions, endpoint: &DaemonEndpoint) -> String {
+    let error = adapter(options.channel(endpoint).unwrap())
+        .get_health(Parameters(NoParams {}))
+        .await
+        .err()
+        .expect("the TLS connection must fail");
+    let data = error.data.unwrap();
+    assert_eq!(data["retryable"], data["category"] == "transient");
+    data["category"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn mtls_health_requires_trusted_server_and_client_identity() {
     let directory = tempfile::tempdir().unwrap();
@@ -240,34 +251,24 @@ async fn mtls_health_requires_trusted_server_and_client_identity() {
 
     let (foreign_ca, foreign_issuer) = authority();
     std::fs::write(options.ca_file.as_ref().unwrap(), foreign_ca.pem()).unwrap();
-    assert!(
-        adapter(options.channel(&endpoint).unwrap())
-            .get_health(Parameters(NoParams {}))
-            .await
-            .is_err()
-    );
+    assert_eq!(health_error_category(&options, &endpoint).await, "auth");
     std::fs::write(options.ca_file.as_ref().unwrap(), ca.pem()).unwrap();
     let (foreign_cert, foreign_key) = leaf(&foreign_issuer, ExtendedKeyUsagePurpose::ClientAuth);
     std::fs::write(options.cert_file.as_ref().unwrap(), foreign_cert).unwrap();
     std::fs::write(options.key_file.as_ref().unwrap(), foreign_key).unwrap();
-    assert!(
-        adapter(options.channel(&endpoint).unwrap())
-            .get_health(Parameters(NoParams {}))
-            .await
-            .is_err()
-    );
+    // The connection can reset before the daemon's TLS alert is read.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while health_error_category(&options, &endpoint).await != "auth" {}
+    })
+    .await
+    .expect("a refused client certificate is a TLS failure");
     std::fs::write(options.cert_file.as_ref().unwrap(), client_cert).unwrap();
     std::fs::write(options.key_file.as_ref().unwrap(), client_key).unwrap();
     let wrong_name = TlsOptions {
         server_name: Some("wrong.invalid".into()),
         ..options
     };
-    assert!(
-        adapter(wrong_name.channel(&endpoint).unwrap())
-            .get_health(Parameters(NoParams {}))
-            .await
-            .is_err()
-    );
+    assert_eq!(health_error_category(&wrong_name, &endpoint).await, "auth");
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
@@ -378,10 +379,11 @@ impl tokio::io::AsyncWrite for AcceptedTls {
     }
 }
 
-struct HandshakeHealth;
+/// Answers health with one fixed result.
+struct FixedHealth(Result<(), Status>);
 
 #[tonic::async_trait]
-impl proto::control_service_server::ControlService for HandshakeHealth {
+impl proto::control_service_server::ControlService for FixedHealth {
     async fn check_liveness(
         &self,
         _: Request<proto::CheckLivenessRequest>,
@@ -393,6 +395,7 @@ impl proto::control_service_server::ControlService for HandshakeHealth {
         &self,
         _: Request<proto::HealthRequest>,
     ) -> Result<Response<proto::HealthResponse>, Status> {
+        self.0.clone()?;
         Ok(Response::new(proto::HealthResponse {
             healthy: true,
             ..Default::default()
@@ -500,7 +503,7 @@ async fn mcp_client_negotiates_pq_hybrid_with_listener_without_retry() {
         ));
         let _ = Server::builder()
             .add_service(proto::control_service_server::ControlServiceServer::new(
-                HandshakeHealth,
+                FixedHealth(Ok(())),
             ))
             .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(AcceptedTls(
                 tls,
@@ -518,4 +521,203 @@ async fn mcp_client_negotiates_pq_hybrid_with_listener_without_retry() {
     assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
     assert_eq!(kind, Some(HandshakeKind::Full));
     server.abort();
+}
+
+/// Serve `router` on loopback and return an adapter for it.
+async fn serve(router: tonic::transport::server::Router) -> RustbgpdMcp {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint =
+        parse_daemon_endpoint(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(
+        router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    adapter(TlsOptions::default().channel(&endpoint).unwrap())
+}
+
+#[tokio::test]
+async fn a_gate_fault_is_final_and_a_lost_connection_is_not() {
+    let gate = DaemonNotReady::ShuttingDown;
+    let mcp = serve(Server::builder().add_service(
+        proto::control_service_server::ControlServiceServer::new(FixedHealth(Err(gate.status()))),
+    ))
+    .await;
+    let error = mcp.get_health(Parameters(NoParams {})).await.err().unwrap();
+    let data = error.data.unwrap();
+    assert_eq!(data["retryable"], false);
+    assert_eq!(data["reason"], gate.reason());
+
+    // The daemon goes away before and after it starts its answer.
+    for headers in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint =
+            parse_daemon_endpoint(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::select! {
+                () = stall_response(stream, headers, reached_tx) => {}
+                _ = reached_rx => {}
+            }
+        });
+        let mut mcp = adapter(TlsOptions::default().channel(&endpoint).unwrap());
+        mcp.read_timeout = Duration::from_secs(30);
+        let error = mcp.get_health(Parameters(NoParams {})).await.err().unwrap();
+        server.await.unwrap();
+        assert!(
+            error.message.contains("no complete answer"),
+            "headers {headers}: {error:?}"
+        );
+        assert_eq!(error.data.unwrap()["retryable"], true);
+    }
+}
+
+/// The daemon's own policy service, with `answer` in place of its peer manager.
+async fn policy_backend(
+    mut answer: impl FnMut(rustbgpd_api::peer_types::PeerManagerCommand) + Send + 'static,
+) -> RustbgpdMcp {
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(command) = peer_rx.recv().await {
+            answer(command);
+        }
+    });
+    let service = rustbgpd_api::PolicyService::with_runtime_config_coordinator(
+        rustbgpd_api::authz::AuthTier::SensitiveRead,
+        peer_tx,
+        None,
+        None,
+        rustbgpd_api::server::RuntimeConfigCoordinator::new(),
+    );
+    serve(
+        Server::builder().add_service(proto::policy_service_server::PolicyServiceServer::new(
+            service,
+        )),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn explain_import_infers_the_family_and_names_the_way_out_of_too_many_paths() {
+    use rustbgpd_api::peer_types::PeerManagerCommand;
+    use rustbgpd_transport::{AllPathMatchLimitExceeded, SessionQueryOutcome};
+
+    let mcp = policy_backend(|command| {
+        let PeerManagerCommand::ExplainImportPolicy { path_id, reply, .. } = command else {
+            panic!("unexpected peer-manager command");
+        };
+        let outcome = if path_id.is_none() {
+            SessionQueryOutcome::Reply(Err(AllPathMatchLimitExceeded))
+        } else {
+            SessionQueryOutcome::SessionGone
+        };
+        let _ = reply.send(Some(outcome));
+    })
+    .await;
+    let params = |prefix: &str, path_id| {
+        Parameters(ExplainImportParams {
+            peer_address: "192.0.2.1".into(),
+            prefix: prefix.into(),
+            prefix_length: 24,
+            family: Family::Unspecified,
+            path_id,
+        })
+    };
+    for (prefix, family) in [
+        ("172.16.0.0", "ipv4_unicast"),
+        ("2001:d00::", "ipv6_unicast"),
+    ] {
+        let result = mcp.explain_import(params(prefix, Some(1))).await.unwrap().0;
+        assert_eq!(result.family, family);
+    }
+
+    let error = mcp
+        .explain_import(params("172.16.0.0", None))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(error.message.contains("`path_id`"), "{error:?}");
+    let data = error.data.unwrap();
+    assert_eq!(data["retryable"], false);
+    assert_eq!(data["grpc_code"], "resource_exhausted");
+}
+
+#[tokio::test]
+async fn list_rejected_reads_one_page_of_the_size_it_returns() {
+    use rustbgpd_api::peer_types::PeerManagerCommand;
+    use rustbgpd_transport::{
+        ImportDecisionKey, RejectedRouteEntry, RejectedRoutesReply, SessionQueryOutcome,
+    };
+    use rustbgpd_wire::{Afi, Ipv4Prefix, Prefix, Safi};
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reads);
+    let mcp = policy_backend(move |command| {
+        let PeerManagerCommand::ListRejectedRoutes {
+            page_size, reply, ..
+        } = command
+        else {
+            panic!("unexpected peer-manager command");
+        };
+        seen.fetch_add(1, Ordering::SeqCst);
+        let entries = (0..u32::try_from(page_size.unwrap()).unwrap())
+            .map(|index| {
+                let address = Ipv4Addr::from(0x0a00_0000 + index);
+                (
+                    ImportDecisionKey {
+                        afi: Afi::Ipv4,
+                        safi: Safi::Unicast,
+                        prefix: Prefix::V4(Ipv4Prefix::new(address, 32)),
+                        path_id: 0,
+                    },
+                    RejectedRouteEntry {
+                        reason: rustbgpd_telemetry::reason_labels::ImportRejectReason::AsPathLoop,
+                        detail: None,
+                        next_hop: None,
+                        as_path: String::new(),
+                        communities: Vec::new(),
+                        communities_dropped: 0,
+                        large_communities: Vec::new(),
+                        large_communities_dropped: 0,
+                        rpki: None,
+                        aspa: None,
+                        aspa_invalid_hop: None,
+                        rejected_at: std::time::SystemTime::UNIX_EPOCH,
+                    },
+                )
+            })
+            .collect();
+        let _ = reply.send(Some(SessionQueryOutcome::Reply(RejectedRoutesReply {
+            store_instance: 1,
+            enabled: true,
+            capacity: 105_000,
+            evictions_since_reset: 0,
+            entries,
+            has_more: true,
+            total_count: 100_000,
+        })));
+    })
+    .await;
+    // 1000 is the most that the daemon puts in one page.
+    for (call, (limit, expected)) in [(Some(5), 5), (Some(0), 100), (Some(u32::MAX), 1_000)]
+        .into_iter()
+        .enumerate()
+    {
+        let result = mcp
+            .list_rejected(Parameters(ListRejectedParams {
+                peer_address: "192.0.2.1".into(),
+                limit,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reads.load(Ordering::SeqCst), call + 1, "one read per call");
+        assert_eq!(result.applied_limit, expected);
+        assert_eq!(result.routes.len(), expected as usize);
+        assert_eq!(result.total_retained, 100_000);
+        assert_eq!(result.truncated_by_limit, 100_000 - u64::from(expected));
+    }
 }

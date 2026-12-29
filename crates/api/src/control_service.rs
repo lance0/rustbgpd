@@ -129,13 +129,7 @@ impl ControlService {
 /// [`DaemonNotReady::reason`]: crate::health_probe::DaemonNotReady::reason
 fn health_probe_status(error: CoreReadinessError) -> Status {
     match error {
-        CoreReadinessError::DaemonUnavailable(gate) => {
-            crate::injection_service::status_with_reason(
-                tonic::Code::Unavailable,
-                gate.reason(),
-                gate.message().to_string(),
-            )
-        }
+        CoreReadinessError::DaemonUnavailable(gate) => gate.status(),
         CoreReadinessError::PeerManagerTimedOut | CoreReadinessError::RibTimedOut => {
             Status::unavailable(error.to_string())
         }
