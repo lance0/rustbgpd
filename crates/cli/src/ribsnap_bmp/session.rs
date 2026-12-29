@@ -26,7 +26,10 @@ use crate::ribsnap::{EXIT_REFUSED, SnapRoute, hex, route_fields, trailer_line, w
 /// Convert one ordered TCP capture, publishing only a complete snapshot.
 #[must_use]
 pub fn from_bgp(file: &Path, peer: IpAddr, family: CaptureFamily, generation: u64) -> i32 {
-    match prepare(file, peer, family, generation) {
+    let prepared = std::fs::File::open(file)
+        .map_err(|e| e.to_string())
+        .and_then(|input| prepare(input, peer, family, generation));
+    match prepared {
         Ok(mut spool) => write_streamed(&mut std::io::stdout().lock(), "BGP snapshot", |out| {
             std::io::copy(&mut spool, out).map(|_| ())
         }),
@@ -37,11 +40,31 @@ pub fn from_bgp(file: &Path, peer: IpAddr, family: CaptureFamily, generation: u6
     }
 }
 
+/// Convert an in-memory capture into the snapshot text: everything `from-bgp`
+/// does after opening the file. Entry point for the `session_capture` fuzz
+/// target.
+///
+/// # Errors
+///
+/// Returns the refusal message for any TCP, BGP, completeness or bound failure.
+pub fn convert_session(
+    data: &[u8],
+    peer: IpAddr,
+    family: CaptureFamily,
+    generation: u64,
+) -> Result<String, String> {
+    let mut text = String::new();
+    prepare(data, peer, family, generation)?
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
 // Accept repeated bytes only when they are identical, and never guess over a
 // gap. Returns the reflector address and the sent and received streams.
-fn streams(file: &Path, peer: IpAddr, limit: u64) -> Result<(IpAddr, [Bytes; 2]), String> {
+fn streams(input: impl Read, peer: IpAddr, limit: u64) -> Result<(IpAddr, [Bytes; 2]), String> {
     let input = InputBudget {
-        inner: std::fs::File::open(file).map_err(|e| e.to_string())?,
+        inner: input,
         remaining: limit,
         limit,
     };
@@ -264,13 +287,13 @@ impl Table {
 }
 
 fn prepare(
-    file: &Path,
+    input: impl Read,
     peer: IpAddr,
     family: CaptureFamily,
     generation: u64,
 ) -> Result<std::fs::File, String> {
     let limits = Limits::default();
-    let (reflector, [mut sent, mut received]) = streams(file, peer, limits.input_bytes)?;
+    let (reflector, [mut sent, mut received]) = streams(input, peer, limits.input_bytes)?;
     let rr = handshake(&mut sent, family)?;
     let client = handshake(&mut received, family)?;
     let peer_asn = client.four_byte_as();

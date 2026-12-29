@@ -28,6 +28,71 @@ fn validate_parsed(parsed: &rustbgpd_wire::ParsedUpdate) {
     let _ = validate_as_path_ceiling(&parsed.attributes, 4);
 }
 
+/// Flags, type and value of every attribute, split without the decoder.
+fn raw_attributes(mut bytes: &[u8]) -> Vec<(u8, u8, &[u8])> {
+    let mut attributes = Vec::new();
+    while let [flags, kind, rest @ ..] = bytes {
+        let (len, rest) = match rest {
+            [high, low, rest @ ..] if flags & 0x10 != 0 => {
+                (usize::from(u16::from_be_bytes([*high, *low])), rest)
+            }
+            [len, rest @ ..] if flags & 0x10 == 0 => (usize::from(*len), rest),
+            _ => break,
+        };
+        let Some((value, rest)) = rest.split_at_checked(len) else {
+            break;
+        };
+        attributes.push((*flags, *kind, value));
+        bytes = rest;
+    }
+    attributes
+}
+
+/// Compare the End-of-RIB family and the MP_REACH_NLRI route test with a
+/// reading of RFC 4724 section 2 and RFC 4760 section 3 on the raw bytes.
+fn check_markers(update: &rustbgpd_wire::UpdateMessage, parsed: &rustbgpd_wire::ParsedUpdate) {
+    use rustbgpd_wire::PathAttribute;
+
+    // A receiver ignores an optional non-transitive attribute it does not
+    // know, so such an attribute leaves a marker a marker.
+    let mut raw = raw_attributes(&update.path_attributes);
+    raw.retain(|(flags, kind, _)| {
+        flags & 0xc0 != 0x80 || parsed.attributes.iter().any(|a| a.type_code() == *kind)
+    });
+    let expected = match raw.as_slice() {
+        _ if !update.withdrawn_routes.is_empty() || !update.nlri.is_empty() => None,
+        [] if update.path_attributes.is_empty() => Some((1, 1)),
+        [(_, 15, [high, low, safi])] => {
+            Some((u16::from_be_bytes([*high, *low]), *safi)).filter(|family| *family != (1, 1))
+        }
+        _ => None,
+    };
+    let family = parsed.end_of_rib_family();
+    assert_eq!(
+        family.map(|(afi, safi)| (afi as u16, safi as u8)),
+        expected,
+        "End-of-RIB family"
+    );
+
+    let announced = parsed.attributes.iter().any(|attribute| match attribute {
+        PathAttribute::MpReachNlri(mp) => {
+            !(mp.announced.is_empty()
+                && mp.flowspec_announced.is_empty()
+                && mp.evpn_announced.is_empty()
+                && mp.bgpls_announced.is_empty()
+                && mp.vpn_announced.is_empty()
+                && mp.labeled_announced.is_empty()
+                && mp.rtc_announced.is_empty()
+                && mp.vpn_flowspec_announced.is_empty())
+        }
+        _ => false,
+    });
+    assert!(
+        !announced || update.mp_reach_encodes_nlri(),
+        "MP_REACH_NLRI routes without NLRI bytes"
+    );
+}
+
 fuzz_target!(|data: &[u8]| {
     // The session decoder admits an UPDATE body only after framing the full
     // message under the RFC 8654 limit. Keep this body-only harness on that
@@ -71,9 +136,16 @@ fuzz_target!(|data: &[u8]| {
         // branches for every MP family (VPN, labeled-unicast, BGP-LS, RTC).
         use rustbgpd_wire::{Afi, Safi};
         if let Ok(parsed) = update.parse(true, false, &[]) {
+            check_markers(&update, &parsed);
             validate_parsed(&parsed);
         }
         if let Ok(revised) = update.parse_revised(true, false, false, &[]) {
+            // A malformed attribute may be gone from the decoded list.
+            if revised.malformed.is_empty() {
+                check_markers(&update, &revised.update);
+            } else {
+                assert_eq!(revised.update.end_of_rib_family(), None);
+            }
             validate_parsed(&revised.update);
         }
         let _ = update.parse(

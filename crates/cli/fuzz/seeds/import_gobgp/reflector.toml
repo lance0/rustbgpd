@@ -1,0 +1,47 @@
+[global.config]
+as = 65000
+router-id = "192.0.2.10"
+[global.route-selection-options.config]
+always-compare-med = true
+[[rpki-servers]]
+[rpki-servers.config]
+address = "192.0.2.5"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "RR"
+peer-as = 65000
+[peer-groups.route-reflector.config]
+route-reflector-client = true
+route-reflector-cluster-id = "192.0.2.99"
+[peer-groups.graceful-restart.config]
+enabled = true
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "RR"
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.2"
+peer-group = "RR"
+[neighbors.route-reflector.config]
+route-reflector-client = false
+[neighbors.graceful-restart.config]
+enabled = false
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.3"
+peer-as = 65001
+remove-private-as = "all"
+[neighbors.route-server.config]
+route-server-client = true
+secondary-route = true
+[neighbors.route-reflector.config]
+route-reflector-client = true
+[neighbors.add-paths.config]
+receive = true
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[neighbors.afi-safis.prefix-limit.config]
+max-prefixes = 100
+restart-timer = 5

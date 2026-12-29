@@ -85,6 +85,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "session_capture"
+path = "fuzz_targets/session_capture.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "state_file"
 path = "fuzz_targets/state_file.rs"
 test = false

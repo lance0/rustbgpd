@@ -85,17 +85,18 @@ pub fn parse_prefix(prefix: &str) -> Result<(IpAddr, u8, FamilyId), String> {
 /// Decode a lowercase/uppercase hex string into bytes (`unknown_attrs`
 /// values). Odd length or non-hex digits are malformed.
 pub(crate) fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
-    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+    if !s.len().is_multiple_of(2) {
         return Err(format!(
             "invalid hex value {s:?} (expected an even number of hex digits)"
         ));
     }
+    // `u8::from_str_radix` also takes a leading `+`.
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid hex value {s:?} (non-hex digit)"));
+    }
     (0..s.len())
         .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16)
-                .map_err(|_| format!("invalid hex value {s:?} (non-hex digit)"))
-        })
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
         .collect()
 }
 
@@ -724,6 +725,15 @@ mod tests {
             assert!(parse(&bad, &route).is_err());
             bad["capture"] = json!(null);
             assert!(parse(&bad, &route).is_err());
+        }
+    }
+
+    #[test]
+    fn hex_values_take_digits_only() {
+        assert_eq!(parse_hex("0aF0"), Ok(vec![0x0a, 0xf0]));
+        // A sign in place of a digit would change the value.
+        for damaged in ["+aF0", "0a+0", "0a 0", "0a0"] {
+            assert!(parse_hex(damaged).is_err(), "{damaged:?}");
         }
     }
 
