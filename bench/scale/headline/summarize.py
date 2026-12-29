@@ -62,7 +62,7 @@ MATRIX = re.compile(r"^matrix-(.+)-r(\d+)-(s\d)$")
 IRR = re.compile(r"^irr-ov([\d.]+)-(.+)-r(\d+)$")
 # The run-matrix.sh cells. A competitor's daemon.log is its own text log, not
 # rustbgpd's JSON, so it yields no daemon rows.
-DAEMONS = ("rustbgpd", "bird", "openbgpd")
+DAEMONS = ("rustbgpd", "bird", "openbgpd", "gobgp")
 # A cross-daemon queue's leg names, normalised to MATRIX's and IRR's groups.
 QUEUE_MATRIX = (re.compile(rf"^matrix-(s\d)-r(\d+)-({'|'.join(DAEMONS)})$"),
                 lambda scenario, run, daemon: (daemon, run, scenario))

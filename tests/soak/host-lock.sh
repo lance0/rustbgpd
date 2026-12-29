@@ -24,7 +24,9 @@
 #     the per-user default path resolves to one shared file.
 #   - Use `flock -n` so the wait is the operator's problem to resolve,
 #     not the script's. A held lock fails fast (return 75 — "host
-#     busy") with a clear message.
+#     busy") with a clear message. `RUSTBGPD_HOST_LOCK_MODE=shared`
+#     takes a shared flock instead of the default exclusive timing
+#     lock, for non-measuring pipelines and their builds.
 #   - The fd is allocated to the caller's shell (`exec {fd}>...`),
 #     so the lock lives for the rest of the caller's process and is
 #     released automatically on exit. The caller does not need to
@@ -48,14 +50,31 @@
 
 acquire_rustbgpd_host_lock() {
     local host_lock="${RUSTBGPD_HOST_LOCK:-${HOME}/.local/state/rustbgpd-host.lock}"
+    local mode="${RUSTBGPD_HOST_LOCK_MODE:-exclusive}"
     mkdir -p "$(dirname "$host_lock")"
     touch "$host_lock"
     # shellcheck disable=SC1083  # bash {fd} redirection is intentional
     exec {RUSTBGPD_HOST_LOCK_FD}>"$host_lock"
-    if ! flock -n "$RUSTBGPD_HOST_LOCK_FD"; then
-        echo "error: ${host_lock} is held by another process (soak or bench)" >&2
-        echo "       wait for its holder to finish; do not unlink a held lock file" >&2
-        return 75 # EX_TEMPFAIL — host busy, retry later
-    fi
-    echo "acquired host lock: ${host_lock}"
+    case $mode in
+        shared)
+            if ! flock -s -n "$RUSTBGPD_HOST_LOCK_FD"; then
+                echo "error: ${host_lock} is held exclusively by another process (soak or bench)" >&2
+                echo "       wait for its holder to finish; do not unlink a held lock file" >&2
+                return 75 # EX_TEMPFAIL — host busy, retry later
+            fi
+            echo "acquired shared host lock: ${host_lock}"
+            ;;
+        exclusive)
+            if ! flock -n "$RUSTBGPD_HOST_LOCK_FD"; then
+                echo "error: ${host_lock} is held by another process (soak or bench)" >&2
+                echo "       wait for its holder to finish; do not unlink a held lock file" >&2
+                return 75 # EX_TEMPFAIL — host busy, retry later
+            fi
+            echo "acquired host lock: ${host_lock}"
+            ;;
+        *)
+            echo "error: RUSTBGPD_HOST_LOCK_MODE must be exclusive or shared, got '$mode'" >&2
+            return 2
+            ;;
+    esac
 }

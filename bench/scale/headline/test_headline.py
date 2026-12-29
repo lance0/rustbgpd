@@ -639,8 +639,8 @@ class ExtractorFailsClosed(unittest.TestCase):
         (cell / "provenance.json").write_text(json.dumps({**provenance, "cell": "rustbgpd"}))
         with self.assertRaisesRegex(summarize.ExtractionError, "0 completed reloads, harness measured 4"):
             summarize.extract(self.tmp)
-        (cell / "provenance.json").write_text(json.dumps({**provenance, "cell": "gobgp"}))
-        with self.assertRaisesRegex(summarize.ExtractionError, "provenance.json names cell 'gobgp'"):
+        (cell / "provenance.json").write_text(json.dumps({**provenance, "cell": "frr"}))
+        with self.assertRaisesRegex(summarize.ExtractionError, "provenance.json names cell 'frr'"):
             summarize.extract(self.tmp)
 
     def test_cross_daemon_queue_layout(self):
