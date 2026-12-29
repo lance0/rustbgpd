@@ -17,6 +17,7 @@ use rs_config_render::{
     Options, RenderError, SiteLocalFile, SiteLocalInput, render, render_site_local,
 };
 use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
+use rustbgpd_policy::ir::{ValidationDimension, ValidationDisposition};
 use rustbgpd_policy::rpol::RpolFile;
 use rustbgpd_policy::sets::{AsnSet, PrefixSet, PrefixSetEntry, SetStore};
 use rustbgpd_policy::{
@@ -599,6 +600,97 @@ fn rpki_valid_irr_bypass_passes_rpol_and_daemon_checks() {
     .unwrap();
     assert!(candidate.files["policy/client-3.rpol"].contains("&& route.rpki != valid { reject }"));
     assert_candidate_passes_checks(&candidate.files);
+}
+
+/// RPKI and ASPA disposition of every rendered neighbor's import chain, as
+/// `rbgp doctor` reads it. The chain is compiled from the rendered files.
+fn import_dispositions(
+    files: &std::collections::BTreeMap<String, String>,
+) -> Vec<[ValidationDisposition; 2]> {
+    let policies: Vec<RpolFile> = files
+        .iter()
+        .filter(|(path, _)| path.ends_with(".rpol"))
+        .map(|(_, source)| RpolFile::parse(source).unwrap())
+        .collect();
+    let mut store = SetStore::new();
+    let mut bindings = DatasetBindings::new();
+    for (name, kind) in policies.iter().flat_map(RpolFile::dataset_decls) {
+        let data = match kind {
+            DatasetKind::Asn => DatasetData::Asn(AsnSet::new([4444])),
+            _ => DatasetData::Prefix(PrefixSet::new([])),
+        };
+        bindings.insert(Arc::new(DatasetHandle::new(name, kind, data)));
+    }
+    let config: toml::Value = toml::from_str(&files["config.toml"]).unwrap();
+    config["neighbors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|neighbor| {
+            let chain = PolicyChain::from_named(
+                neighbor["import_policy_chain"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| {
+                        let name = name.as_str().unwrap();
+                        let policy = policies
+                            .iter()
+                            .find_map(|file| {
+                                file.compile_policy_bound(name, &[], &mut store, &bindings)
+                                    .ok()
+                            })
+                            .unwrap()
+                            .unwrap();
+                        NamedPolicy::from_rpol(name.to_owned(), Arc::new(policy))
+                    })
+                    .collect(),
+            );
+            [ValidationDimension::Rpki, ValidationDimension::Aspa].map(|dimension| {
+                chain
+                    .compiled()
+                    .invalid_validation_disposition(dimension, &mut 0, 100_000)
+            })
+        })
+        .collect()
+}
+
+/// A renderer that rejects invalid routes must not leave the operator with a
+/// `rbgp doctor` warning about it. The shared hygiene policy loops over the AS
+/// path before its RPKI check.
+#[test]
+fn rendered_import_chains_are_proven_to_deny_invalid_routes() {
+    use ValidationDisposition::{Enforced, Unknown};
+
+    let rendered = |reject_aspa, blackhole| {
+        let context = aspa_context(reject_aspa, blackhole);
+        let files = render(&serde_yaml::to_string(&context).unwrap(), &rtr_options())
+            .unwrap()
+            .files;
+        assert!(files["policy/rs-hygiene.rpol"].contains("for asn in route.as-path"));
+        import_dispositions(&files)
+    };
+    assert_eq!(rendered(true, false), [[Enforced, Enforced]]);
+    assert_eq!(rendered(false, false), [[Enforced, Unknown]]);
+    // An authorized blackhole route is accepted ahead of both checks.
+    assert_eq!(rendered(true, true), [[Unknown, Unknown]]);
+
+    let candidate = rs_config_render::ixp_manager::render_document(
+        include_bytes!("../tools/rs-config-render/tests/fixtures/ixp-manager-v1-supported.json"),
+        300,
+        &rs_config_render::ixp_manager_host::RenderBinding::new(
+            "b2-rs1-lan1-ipv4",
+            std::path::Path::new("/var/lib/rustbgpd/b2-rs1-lan1-ipv4"),
+        )
+        .unwrap(),
+        rs_config_render::ixp_manager::SchemaVersion::V1,
+    )
+    .unwrap();
+    let dispositions = import_dispositions(&candidate.files);
+    assert!(!dispositions.is_empty());
+    for disposition in dispositions {
+        assert_eq!(disposition, [Enforced, Enforced]);
+    }
 }
 
 #[test]
