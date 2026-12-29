@@ -9,18 +9,34 @@ pushing a version tag.
 
 ## 1.0 candidate
 
-From a clean checkout with release tags, run
-`python3 tests/release/candidate.py --commit "$(git rev-parse HEAD)" --out ../candidate`.
-Prepare the [runner dependencies and lab images](../../tests/release/README.md)
-and the [formal tools](../../.github/scripts/install-formal-tools.sh) first.
-Use `--list` for the package and soak commands. After those runs, repeat with
-`--only manual` and the **same `--out`** to check their receipts. Require
-`N of N checks passed` and exit 0. Keep `summary.json` and each run's logs.
+Use clean checkouts of **one full SHA** with release tags. Prepare the
+[runner and images](../../tests/release/README.md) and [formal tools](../../.github/scripts/install-formal-tools.sh).
+Start in Bash with fresh private output folders. Stop on preflight errors.
 
-The checks include four 24-hour soaks on the candidate commit: route server,
-route reflector, EVPN route reflector, and configuration reload. All four must
-pass every [precommitted gate](../soaks/soak-acceptance-gates.md) of their
-scenario. A soak of an older release does not count.
+```bash
+sha=$(git rev-parse HEAD)
+check=(python -B tests/release/candidate.py --commit "$sha")
+"${check[@]}" --preflight
+"${check[@]}" --out ../package --list --only manual  # expect 3 until recorded
+# Dispatch the printed package command on a published ref at $sha.
+# Start the four soaks on the other host as described below.
+"${check[@]}" --out ../local --resume --only contract labs models
+"${check[@]}" --out ../package --resume --only package-install
+"${check[@]}" --out ../soaks --resume --only soaks  # after copying back
+"${check[@]}" --verdict ../local ../package ../soaks
+```
+
+The package workflow and [remote soaks](../../tests/release/README.md#return-the-four-soaks)
+can overlap local work. Run one 24-hour soak per host at a time (96 hours
+on one host), with all [gates](../soaks/soak-acceptance-gates.md). Let the
+runner overlap TLC with serial labs. An earlier 79-row rehearsal took 44 minutes
+without external receipts. A three-row model trial took 14 seconds for two rows
+and 29 seconds to resume the third. Budget 2–4 hours locally with warm caches.
+
+After a stop or environment fix, repeat the same `--resume` line. Keep every
+folder and review failed attempts. Require **82 of 82** and exit 0 from
+`--verdict`. A subset's exit 0 covers only that subset. Exit 1 means failure,
+2 invalid input, 3 incomplete. A new SHA needs fresh folders.
 
 ### From the candidate to 1.0.0
 

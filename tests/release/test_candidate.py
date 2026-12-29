@@ -47,7 +47,7 @@ class CandidateTests(unittest.TestCase):
     def test_partial_run_does_not_qualify_the_candidate(self):
         reviewed = mock.Mock(return_value="1 models: no listed function changed")
         status, checks = self.main("--only", "check-model-functions", run=reviewed)
-        self.assertEqual(status, 1)
+        self.assertEqual(status, 0)
         self.assertEqual(checks.pop("check-model-functions")["result"], "PASS")
         self.assertGreater(len(checks), 40)
         self.assertEqual({row["result"] for row in checks.values()}, {"NOT RUN"})
@@ -61,6 +61,31 @@ class CandidateTests(unittest.TestCase):
         failed = json.loads(receipt.read_text())["checks"][name]
         self.assertEqual(failed["result"], "FAIL")
         self.assertIn("changed model", failed["reason"])
+
+    def test_old_summary_cannot_hide_a_newer_failure(self):
+        name = "check-model-functions"
+        self.main("--only", name, run=mock.Mock(return_value="1 models: no listed function changed"))
+        summary = self.root / "summary.json"
+        passed = summary.read_bytes()
+        self.main("--only", name, run=mock.Mock(side_effect=ValueError("changed model")))
+        summary.unlink()
+        summary.write_bytes(passed)
+        with self.assertRaises(SystemExit) as error, mock.patch("sys.stderr") as err:
+            self.main("--resume", "--only", name)
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("inconsistent attempt", str(err.write.call_args_list))
+
+    def test_resume_rediscovers_lab_artifacts_without_replacing_passed_build(self):
+        def build(root, tests, binaries):
+            binaries["rustbgpd"] = (root / "rustbgpd", root)
+            return "built"
+
+        _, before = self.main("--only", "build", build=build)
+        lab = mock.Mock(return_value="complete")
+        status, after = self.main("--resume", "--only", "histories", build=build, histories=lab)
+        self.assertEqual(status, 0)
+        self.assertEqual(after["build"], before["build"])
+        self.assertEqual(lab.call_args.args[1], self.root / after["histories"]["logs"])
 
     def test_long_receipt_path_preserves_failed_session_evidence(self):
         import socket

@@ -15,18 +15,48 @@ uv pip install --python 3.12 --target ../candidate-wheels grpcio-tools==1.86.1 g
 export TLC_TIMEOUT=780s
 commit=$(git rev-parse HEAD)
 check=(python -B tests/release/candidate.py --commit "$commit" --out ../candidate)
+"${check[@]}" --preflight
 "${check[@]}" --list
 ```
 
 Preload the listed images. See the [comparison](../interop/daemon-comparison/README.md), [monitoring](../interop/monitoring/README.md) and [session](../interop/session-options/run.py) drivers for local image names. Reserve the comparison subnets `10.234.127.0/24` and `fd42:1234::/64`, exchange subnets `10.77.1.0/24` and `fd77:1::/64`, reflector subnet `10.88.77.0/24`, and loopback ports 13323, 19179 and 11179. Use a disposable worker without concurrent labs. The host must reach its private Docker bridges. The fault labs change limits and links inside disposable containers, not on the host.
 
+`--preflight` checks local prerequisites without pulling images, building binaries or running rows. Fix every reported problem before starting. It checks the `ci` profile definition; the documented-limits row builds the optimized binaries. Keep at least 10 GiB free on the checkout and temporary filesystems, with extra room for cold builds and logs. The check cannot guarantee registry access, workflow permissions or kernel support. Use `--only` to check a worker's assigned rows. The soak host has its own preflight.
+
 ## Run and diagnose
 
-1. Run `"${check[@]}"`. Read the table and keep the entire output directory private. It contains test configurations, traces and logs. Each attempt has its own `checks-*` directory. The top-level `summary.json` is the latest combined result.
-2. `FAIL`: read the named log and the driver's saved evidence. For a comparison inspect `tables.jsonl` and replay the seed. Distinguish an incorrect expectation from a product change or an unavailable prerequisite. If the contract changed, review the diff against the blob in [promises.md](promises.md) and map every new obligation to a passing test before updating the hash. Preserve failed attempts. After fixing the environment use `"${check[@]}" --only failed`, or name one check. A source fix needs a new clean commit and output directory.
-3. `NOT RUN`: `--list` shows missing receipts and commands. Dispatch the package workflow on a published branch or tag pointing at the exact SHA, not a pull-request merge. Follow the [soak procedure](../soak/README.md). Use `"${check[@]}" --only manual` with the same output directory. A subset never substitutes for other checks. Exit 0 requires every row to pass; 1 means incomplete or failed, 2 means invalid invocation or checkout.
+Use the [candidate sequence](../../docs/project/release-checklist.md#10-candidate) for release day. Keep each output directory private and intact, including `summary.json` (a relative link), every `checks-*` directory and any external receipts. Logs can contain configurations and traces.
 
-Before repeating a soak, move its previous directory intact outside the output tree. `--only manual` reads receipts; it does not start or replace soaks. After forced termination check for leftover containers and networks using the lab's own names. Remove only resources from that attempt.
+- `--only contract labs models` selects several names or groups. A lab includes the build. Use one writer per output directory. `--resume` works from the first invocation: it skips passes and retries failed, interrupted and missing rows on the same commit. For pending labs Cargo must still locate the executables. After forced termination remove only that attempt's leftover containers and networks.
+- For `FAIL`, read the log and saved evidence. For a comparison inspect `tables.jsonl` and replay the seed. If the contract changed, review the diff against the blob in [promises.md](promises.md) and map each new obligation to a passing test before updating the hash. A source fix needs a new commit and fresh directories.
+- After an environment fix, repeat with `--resume` or `--only failed` in the **same folder**. Omitting `--resume` repeats even passed selections. Review earlier failures alongside later attempts. Across folders a failure still counts even if another folder shows a pass. Do not drop a folder to change the verdict.
+- `NOT RUN` means evidence is outstanding. `--list` shows the commands. Dispatch the package workflow on a published branch or tag at the exact SHA. `--only package-install` checks the completed non-PR run, SHA, jobs and steps. `--only manual` checks package and soak receipts without launching them.
+- Exit 0 means the selection passed, 1 a current failure, 2 invalid input or inconsistent evidence, 3 incomplete. Only `--verdict DIR ...` over **all** output folders qualifies the candidate. It checks each attempt against its snapshot, rejects mixed commits and repeats the soak analysis.
+
+## Return the four soaks
+
+On a quiet host at the same clean SHA, follow the [soak preflight](../soak/README.md). Use a fresh absolute output root outside the checkout. Leave `SOAK_BIN_DIR` unset so the runners build from source. Run one at a time per host:
+
+```bash
+unset SOAK_BIN_DIR
+for name in soak-rs-flagship soak-rr-flagship soak-evpn-rr soak-hot-reload; do
+  RUN_DIR_OVERRIDE="$HOME/candidate-soaks/$name" SOAK_SECONDS=86400 \
+    bash "tests/soak/run-$name.sh" || exit 1
+done
+```
+
+After cleanup, copy the **entire** `candidate-soaks/` tree, for example `rsync -a soak-host:candidate-soaks/ ../soaks/`. Keep the four names directly under `../soaks/`. Copy failed attempts too. Record them with `--only soaks` before moving a failed scenario directory aside intact for a retry. Never merge files from two runs.
+
+Each directory needs `run.json`, `cleanup.complete`, `verdict.json`, `samples.csv` and `rustbgpd.log`, plus these analyzer inputs:
+
+| Directory | Additional files |
+|---|---|
+| `soak-rs-flagship` | `cycles.log`, `management-plane-load.jsonl` and every referenced `doctor-report-*.json` |
+| `soak-rr-flagship` | `cycles.log` |
+| `soak-evpn-rr` | Same as route server, plus `probe.jsonl` and `metrics-snapshots.txt.gz` |
+| `soak-hot-reload` | `events.jsonl`, `probe.jsonl`, `metrics.prom` |
+
+The runner compares `run.json`'s `git_head` to the full `--commit` SHA. `unknown`, `-dirty` and `-untracked` do not match. It checks the scenario settings, at least 86,400 seconds, normal cleanup with exit 0 and a nonempty passing verdict. The candidate's own analyzer must reproduce the saved verdict with every gate passing.
 
 ## What runs locally
 
