@@ -7,7 +7,7 @@ rustbgpd exposes twelve native `rustbgpd.v1` gRPC services (Global, Config,
 Neighbor, Policy, PeerGroup, Rib, BFD, RPKI, Event, Injection, Control, Evpn) plus the
 `gnmi.gNMI` OpenConfig service over one or more configured listeners. The
 gNMI surface is telemetry (`Capabilities` / `Get` / `Subscribe`) plus an
-operator-tier `Set` subset — transaction-backed create/update/delete for static
+`operator_only` `Set` subset — transaction-backed create/update/delete for static
 numbered BGP neighbors, peer-group catalog entries, dynamic-neighbor prefixes,
 and the commit-confirmed extension through ADR-0076. Unsupported `Set` paths
 return `UNIMPLEMENTED`. The default listener is a local Unix domain socket at
@@ -137,6 +137,34 @@ code 1. Set the channel's default authority to a host name:
 | `EvpnService` | `GetEvpnRuntime`, `ListEvpnInstances`, `ListEvpnNexthops`, `ListEthernetSegments`, `ListIpVrfs`, `ListManagedNetdevs`, `GetIpVrf`, `ListDuplicateMacQuarantines`, `ClearDuplicateMacQuarantine`, `SetEthernetSegmentDrain`, `ApplyEvpnRuntime` | Local EVPN VTEP instance state, ADR-0059 FDB-nexthop ownership, ADR-0083/0085 Ethernet Segment multi-homing diagnose state, symmetric IRB (Type-5 / L3VNI) IP-VRF readiness / route counters, ADR-0091 managed-netdev lifecycle/status, duplicate-MAC quarantine status and clear, ADR-0084 Ethernet Segment drain for access-circuit maintenance, and ADR-0063 runtime model status / apply |
 | `gnmi.gNMI` | `Capabilities`, `Get`, `Set`, `Subscribe` | OpenConfig BGP telemetry subset (`Get` / `Subscribe`) plus a transaction-backed `Set` subset (static numbered-neighbor create/update/delete, peer-group config, and dynamic-neighbor-prefix entries, with commit-confirmed via ADR-0076; unsupported paths `UNIMPLEMENTED`; see [gNMI](gnmi.md)); served on UDS and mTLS TCP listeners |
 
+### Access tiers
+
+Authorized listeners enforce one tier per RPC. The table below lists every
+native `rustbgpd.v1` RPC and every `gnmi.gNMI` RPC once with its exact tier
+token: `read`, `sensitive_read`, `mutating`, or `operator_only`. The
+[method inventory](grpc-method-inventory.md) is the expanded source form,
+`grpc-method-inventory.json` is its machine-readable export, and
+`crates/api/src/authz.rs` is the source of truth. `proto/rustbgpd_dialout.proto`
+defines the collector-side `GnmiDialout/Publish` service that the daemon calls
+as a client; rustbgpd does not serve it on a listener and it has no listener
+tier.
+
+| Service | `read` | `sensitive_read` | `mutating` | `operator_only` |
+|---------|--------|------------------|------------|-----------------|
+| `GlobalService` | — | `GetGlobal` | — | — |
+| `ConfigService` | — | `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `PreviewConfigRollback`, `ListConfigHistory` | — | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction`, `StreamApplyConfigTransaction`, `ApplyConfigTransaction`, `ConfirmConfigTransaction`, `AbortConfigTransaction`, `RollbackConfigTransaction` |
+| `NeighborService` | — | `ListNeighbors`, `GetNeighborState`, `ListDynamicNeighbors` | `AddNeighbor`, `DeleteNeighbor`, `EnableNeighbor`, `DisableNeighbor`, `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound`, `ResetNeighbor`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor` | `SetGracefulShutdown` |
+| `PolicyService` | — | `ListPolicies`, `GetPolicy`, `ListNeighborSets`, `GetNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | `DeletePolicy`, `DeleteNeighborSet`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain` | `SetPolicy`, `SetNeighborSet`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain` |
+| `PeerGroupService` | — | `ListPeerGroups`, `GetPeerGroup` | `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | `SetPeerGroup`, `DeletePeerGroup` |
+| `RibService` | — | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `ListRouteEvents`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus` | `SetFibTable`, `DeleteFibTable` | — |
+| `BfdService` | — | `GetBfdSessions` | — | — |
+| `RpkiService` | — | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath`, `ListCaches` | — | — |
+| `EventService` | — | `WatchEvents`, `ListEvpnEvents`, `ListSessionEvents`, `ListPolicyEvents` | — | — |
+| `InjectionService` | — | `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions`, `ListInjectionLeases`, `ListLeasedKeys` | — | `AddPath`, `DeletePath`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` |
+| `ControlService` | `CheckLiveness` | `GetHealth`, `GetMetrics` | — | `Shutdown`, `PrepareRestart`, `TriggerMrtDump` |
+| `EvpnService` | — | `GetEvpnRuntime`, `ListEvpnInstances`, `ListEvpnNexthops`, `ListEthernetSegments`, `ListIpVrfs`, `ListManagedNetdevs`, `GetIpVrf`, `ListDuplicateMacQuarantines` | `ClearDuplicateMacQuarantine`, `ApplyEvpnRuntime` | `SetEthernetSegmentDrain` |
+| `gnmi.gNMI` | — | `Capabilities`, `Get`, `Subscribe` | — | `Set` |
+
 ## Authentication and TLS
 
 The daemon supports three deployment patterns for the gRPC surface:
@@ -208,11 +236,11 @@ gnmic \
   capabilities
 ```
 
-A listener with `max_tier = "sensitive_read"` rejects mutating
-RPCs (neighbor add/delete, route injection, policy changes, peer-group
-changes, shutdown, MRT trigger) with `PERMISSION_DENIED`. Use this
+A listener with `max_tier = "sensitive_read"` rejects `mutating` and
+`operator_only` RPCs (neighbor add/delete, route injection, policy changes,
+peer-group changes, shutdown, MRT trigger) with `PERMISSION_DENIED`. Use this
 on a dedicated monitoring listener that exposes the read surface
-without the mutating control plane.
+without the mutating or operator-only control plane.
 
 Each configured listener sets its own `max_tier`; omitting it serves every
 tier. A listener capped at `sensitive_read` allows query and watch RPCs but
@@ -309,7 +337,7 @@ Operational collection, retention, query examples, and resource-abuse guardrails
 for `grpc_authz` logs and the related Prometheus metrics live in
 [`docs/reference/operations.md`](operations.md#grpc-authorization-audit-and-resource-guardrails).
 
-| Service | Read-only RPCs | Mutating RPCs rejected on a `sensitive_read` ceiling |
+| Service | Read-only RPCs (`read`/`sensitive_read`) | RPCs above `sensitive_read` rejected on its ceiling (`mutating` and `operator_only`) |
 |---------|----------------|---------------------------------------|
 | `GlobalService` | `GetGlobal` | — |
 | `ConfigService` | `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `ListConfigHistory`, `PreviewConfigRollback` | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction` (operator-only: they compare candidate TOML with the live config, including its secrets), `StreamApplyConfigTransaction`, `ApplyConfigTransaction` (pure `[[fib_tables]]`, pure `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members and live dynamic sessions; mixed or unsupported candidates rejected without mutation), `ConfirmConfigTransaction`, `AbortConfigTransaction`, `RollbackConfigTransaction` |
@@ -596,7 +624,7 @@ OpenConfig BGP telemetry surface (ADR-0070). The supported subset is
 deliberately narrow: `Capabilities`, `Get`, and `Subscribe` (`ONCE`, `POLL`,
 `STREAM SAMPLE`, and `STREAM ON_CHANGE` — the last is scoped to the neighbor
 session-state leaf and follows the live session-event stream) for global and neighbor `state` under the
-default network instance. `Set` is operator-only and supports the first durable
+default network instance. `Set` is `operator_only` and supports the first durable
 config subset: static, numbered BGP neighbor create/update/delete for
 `neighbor-address`, `peer-as`, `description`, and `peer-group`, peer-group
 catalog entries, and dynamic-neighbor prefixes, plus graceful-restart config
@@ -1040,11 +1068,11 @@ retain tonic's 4 MiB decode default.
 
 | RPC | Description |
 |-----|-------------|
-| `DiffRuntimeConfig` | Operator-tier. Validate candidate TOML and compare it against the daemon's live runtime config snapshot |
-| `PlanConfigTransaction` | Operator-tier. Validate candidate TOML, return a runtime snapshot token, and classify v1 transaction support without mutating daemon state |
+| `DiffRuntimeConfig` | `operator_only` tier. Validate candidate TOML and compare it against the daemon's live runtime config snapshot |
+| `PlanConfigTransaction` | `operator_only` tier. Validate candidate TOML, return a runtime snapshot token, and classify v1 transaction support without mutating daemon state |
 | `StreamPlanConfigTransaction` | Outside-v1 authenticated operator stream for plan-only candidates larger than the unary ceiling; returns the unchanged plan plus an optional ephemeral plan token |
 | `StreamApplyConfigTransaction` | Outside-v1 authenticated operator stream that consumes an exact streamed-plan binding and invokes the existing transaction executor |
-| `ApplyConfigTransaction` | Operator-tier commit entry point for ADR-0076 config transactions; currently commits one pure runtime family at a time: full-set `[[fib_tables]]`, full-set `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify changes, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members with post-persist best-effort reset of live dynamic sessions |
+| `ApplyConfigTransaction` | `operator_only` commit entry point for ADR-0076 config transactions; currently commits one pure runtime family at a time: full-set `[[fib_tables]]`, full-set `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify changes, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members with post-persist best-effort reset of live dynamic sessions |
 | `ConfirmConfigTransaction` | Confirm a pending confirmed transaction before its timer expires |
 | `AbortConfigTransaction` | Abort a pending confirmed transaction and roll back immediately |
 | `GetConfigTransactionStatus` | Return redacted confirmed-transaction lifecycle state |
@@ -1261,7 +1289,7 @@ Plan a transaction without mutation:
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d @ localhost:50051 rustbgpd.v1.ConfigService/PlanConfigTransaction <<'JSON'
 {
-  "candidate_toml": "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n"
+  "candidate_toml": "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[global.telemetry]\nlog_format = \"json\"\n\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n"
 }
 JSON
 ```
@@ -1393,7 +1421,7 @@ Apply a pure full-set `[[fib_tables]]` transaction:
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d @ localhost:50051 rustbgpd.v1.ConfigService/ApplyConfigTransaction <<'JSON'
 {
-  "candidate_toml": "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n",
+  "candidate_toml": "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[global.telemetry]\nlog_format = \"json\"\n\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n",
   "expected_runtime_snapshot_token": "<runtime-snapshot-token-from-plan>",
   "client_request_id": "deploy-2026-06-03-001",
   "comment": "roll edge FIB table definition"
@@ -1407,7 +1435,7 @@ Apply a pure static-neighbor modify transaction:
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d @ localhost:50051 rustbgpd.v1.ConfigService/ApplyConfigTransaction <<'JSON'
 {
-  "candidate_toml": "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[[neighbors]]\naddress = \"192.0.2.10\"\nremote_asn = 65010\nhold_time = 45\n",
+  "candidate_toml": "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[global.telemetry]\nlog_format = \"json\"\n\n[[neighbors]]\naddress = \"192.0.2.10\"\nremote_asn = 65010\nhold_time = 45\n",
   "expected_runtime_snapshot_token": "<runtime-snapshot-token-from-plan>",
   "client_request_id": "deploy-2026-06-03-002",
   "comment": "adjust neighbor hold timer"
@@ -1421,7 +1449,7 @@ Apply a transaction with a confirm timer:
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d @ localhost:50051 rustbgpd.v1.ConfigService/ApplyConfigTransaction <<'JSON'
 {
-  "candidate_toml": "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[[neighbors]]\naddress = \"192.0.2.10\"\nremote_asn = 65010\nhold_time = 45\n",
+  "candidate_toml": "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[global.telemetry]\nlog_format = \"json\"\n\n[[neighbors]]\naddress = \"192.0.2.10\"\nremote_asn = 65010\nhold_time = 45\n",
   "expected_runtime_snapshot_token": "<runtime-snapshot-token-from-plan>",
   "client_request_id": "deploy-2026-06-03-003",
   "comment": "safe neighbor timer deploy",
@@ -4802,6 +4830,11 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{"prefix": "2001:db8:ff::", "prefix_length": 48}' \
   localhost:50051 rustbgpd.v1.InjectionService/DeletePath
 
+# Unspecified next hop (BLACKHOLE)
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+  -d '{"prefix": "198.51.100.7", "prefix_length": 32}' \
+  localhost:50051 rustbgpd.v1.InjectionService/DeletePath
+
 # Treat an already absent route as success
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{"prefix": "10.99.0.0", "prefix_length": 24, "allow_missing": true}' \
@@ -6085,7 +6118,7 @@ Daemon lifecycle, health checks, and metrics.
 
 | RPC | Description |
 |-----|-------------|
-| `CheckLiveness` | Empty authenticated request; Read tier. A response means only the gRPC handler answered, without actor readiness or topology. Its one field, `incarnation`, is drawn at random at daemon start (the lease `incarnation`) and changes on every start. Outside the narrow v1 contract; older servers return `UNIMPLEMENTED`, or an `incarnation` of zero. |
+| `CheckLiveness` | Empty authenticated request; `read` tier. A response means only the gRPC handler answered, without actor readiness or topology. Its one field, `incarnation`, is drawn at random at daemon start (the lease `incarnation`) and changes on every start. Outside the narrow v1 contract; older servers return `UNIMPLEMENTED`, or an `incarnation` of zero. |
 | `GetHealth` | Returns health status, uptime, active peers and `total_routes` (best routes across all Loc-RIB families, not just unicast); core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
 | `GetMetrics` | Returns Prometheus metrics as text. Returns `INTERNAL` if the render thread cannot start; retry once resources are available. Returns `DEADLINE_EXCEEDED` when waiting for the shared one-at-a-time render slot plus the render itself exceeds 5 s; the render itself is not canceled |
 | `Shutdown` | Initiates graceful shutdown. Always sends every neighbor a Cease, also after `PrepareRestart` |
@@ -6138,7 +6171,7 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.ControlService/GetHealth
 ```
 
-For a handler-liveness probe that needs only the Read tier, call
+For a handler-liveness probe that needs only the `read` tier, call
 `CheckLiveness` or run `rbgp health --liveness`, which prints `alive`. It does
 not check actor readiness. The response's `incarnation` identifies one daemon
 process lifetime, so a client that probes periodically sees a restart even
@@ -6609,7 +6642,7 @@ rbgp evpn duplicate-mac-quarantines --json
 ### Drain or undrain an Ethernet Segment
 
 `SetEthernetSegmentDrain` is the ADR-0084 maintenance control for one
-configured Ethernet Segment. It is an operator-tier mutation; a read-only
+configured Ethernet Segment. It is an `operator_only` mutation; a read-only
 listener returns `PERMISSION_DENIED`.
 
 Request fields:

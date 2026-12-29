@@ -353,10 +353,10 @@ increment inside the bounded window does.
   compare the VPN panel with `rbgp --json rib vpn advertised PEER`, not
   the unicast `prefixes_sent` count in `rbgp --json neighbor`.
 - The graceful restart panel can show zero timer expirations before the
-  first restart window. The active and stale gauges can stay at zero after
-  the window closes. A rate needs at least two scrapes. For counters that
-  first appear on an event, check the raw total as well: the first sample
-  alone cannot show an increase.
+  first restart window. The active and stale gauges can be absent before the
+  first restart window and stay at zero after the window closes. A rate needs
+  at least two scrapes. For counters that first appear on an event, check the
+  raw total as well: the first sample alone cannot show an increase.
 - Exact-export rejection and malformed-UPDATE disposition rates share the
   `$peer` selector, like every other per-peer panel.
   Outbound route-drop and RFC 9687 send-hold alerts preserve that same `peer`
@@ -433,10 +433,16 @@ increment inside the bounded window does.
   administrative/session truth panel above; state history remains available
   via `bgp_session_state_transitions_total`.
 - Some gauges start at zero even with the feature off. Others, such as
-  **BMP divergence repair**, have no series until the first event. Check
-  `rbgp metrics` for the underlying labels and allow at least two scrapes
-  for a rate. With no IP-VRF configured, leave **VRF** on **All** to see
-  any `_unscoped` projection drops.
+  **BMP divergence repair**, have no series until the first event. The BMP
+  drop and replay panels show only the series a configured collector,
+  Loc-RIB source or event has produced; without a collector, the pre-seeded
+  Loc-RIB source-drop counters stay at zero and the other BMP series are
+  absent until their event occurs. Event-only series such as
+  notifications, hold-timer events, active route-refresh windows,
+  selection-deferral state, and config-transaction outcomes are absent until
+  their event occurs. Check `rbgp metrics` for the underlying labels and
+  allow at least two scrapes for a rate. With no IP-VRF configured, leave
+  **VRF** on **All** to see any `_unscoped` projection drops.
 - The "Memory (jemalloc)" panel is populated on every default build:
   `jemalloc` is the default allocator feature (release image, tarballs,
   and a plain `cargo build --release`). Only a stock-glibc
@@ -448,6 +454,15 @@ increment inside the bounded window does.
   total, or generic reconcile-report metric today. Type-3 is therefore visible
   only inside the aggregate EVPN Loc-RIB count; the dashboard does not infer
   unsupported per-route-type or installed-object totals.
+- EVPN Alpha panels have series only when the matching local feature is
+  configured or an event has been recorded: Type-2 local origination needs a
+  bridge-bound L2VNI and local-MAC activity; IP-VRF panels need a configured
+  `[[evpn_ip_vrfs]]` entry; DF, attachment-circuit gate, drain, and
+  core-isolation segment panels need a bound `[[ethernet_segments]]` entry
+  (core-isolation signals also need `[evpn_core_isolation]` enabled); managed
+  netdev state needs `[managed_netdevs]`; duplicate-MAC panels appear after a
+  move or quarantine. An empty panel means the feature is off or the event has
+  not occurred, not a PromQL error.
 - **Time since first recorded move for active quarantines** joins current
   quarantine state to the first move recorded for that series. Clearing and
   re-quarantining a MAC does not reset the timestamp. The daemon can reuse

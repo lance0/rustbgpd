@@ -986,7 +986,9 @@ fn protocol_row(state: &AppState, n: &proto::NeighborState) -> Result<(String, V
         "neighbor_as": cfg.remote_asn,
         "description": cfg.description,
         "table": identity.table,
-        "state_changed": format_rfc3339_secs_ago(n.uptime_seconds),
+        // BIRD prints protocol state changes with its space-separated
+        // timestamp layout, which is what Alice-LG's servertime_short parses.
+        "state_changed": format_secs_ago(n.uptime_seconds),
         "routes": {
             // Same sources the in-daemon server used: current
             // Adj-RIB-In count and current advertised count, both of all
@@ -1007,6 +1009,11 @@ fn protocol_row(state: &AppState, n: &proto::NeighborState) -> Result<(String, V
         },
         "route_limit_at": n.prefixes_received
     });
+    // The daemon keeps last_error after a session recovers; BIRD clears it
+    // on Established, and Alice-LG shows it only for peers that are down.
+    if !n.last_error.is_empty() && n.state != proto::SessionState::Established as i32 {
+        row["last_error"] = Value::from(n.last_error.clone());
+    }
     // Keep the complete Bird's Eye response identical to the pinned contract.
     let status = n.rib_status_label();
     if status != "available" {
@@ -2607,7 +2614,9 @@ fn rejected_route_to_birdwatcher(
         peer,
         identities,
         reject_reason_community(&route.reason),
-        None,
+        // A member can send any large community; scrub the generic
+        // reject-reason namespace so a wire value cannot forge a label.
+        Some([64496, 65520]),
         arouteserver,
     )
 }
@@ -3012,6 +3021,8 @@ fn noexport_route_to_birdwatcher(
     explain: &proto::ExplainAdvertisedRouteResponse,
     identities: &IdentityResolver,
 ) -> Option<Value> {
+    // Not `UnsupportedFamily`: an IPv4-only neighbor would list every IPv6
+    // route here. BIRD has no channel, and so no such rows, for that family.
     if explain.decision != proto::ExplainDecision::Deny as i32 {
         return None;
     }
@@ -3024,10 +3035,19 @@ fn noexport_route_to_birdwatcher(
     let mut json = route_to_birdwatcher(route, identities);
     json["noexport_reason"] = Value::from(gate);
     json["noexport_reason_detail"] = Value::from(detail);
-    json["bgp"]["large_communities"]
+    let large_communities = json["bgp"]["large_communities"]
         .as_array_mut()
-        .expect("route_to_birdwatcher always renders bgp.large_communities")
-        .push(serde_json::json!(noexport_reason_community(gate)));
+        .expect("route_to_birdwatcher always renders bgp.large_communities");
+    // As on the filtered view, a wire value in the synthesized reason
+    // namespace must not forge the displayed noexport reason.
+    large_communities.retain(|community| {
+        !matches!(
+            community.as_array().map(Vec::as_slice),
+            Some([global, data1, _])
+                if global.as_u64() == Some(64496) && data1.as_u64() == Some(65521)
+        )
+    });
+    large_communities.push(serde_json::json!(noexport_reason_community(gate)));
     Some(json)
 }
 
@@ -3235,7 +3255,7 @@ fn format_rfc3339_secs_ago(secs: u64) -> String {
 }
 
 /// Produce a timestamp for an event `secs` seconds in the past
-/// (`last_reboot`, `state_changed`).
+/// (`current_server`, `state_changed`, route `age`).
 fn format_secs_ago(secs: u64) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now()
@@ -3951,9 +3971,18 @@ mod tests {
         neighbor.negotiated_session = None;
         neighbor.state = proto::SessionState::Idle as i32;
         let (_, down) = protocol_row(&state, &neighbor).unwrap();
-        for field in ["source_address", "keepalive", "bgp_session"] {
+        for field in ["source_address", "keepalive", "bgp_session", "last_error"] {
             assert!(down.get(field).is_none(), "{field}");
         }
+        neighbor.last_error = "received NOTIFICATION 6/2".to_string();
+        let (_, failed) = protocol_row(&state, &neighbor).unwrap();
+        assert_eq!(failed["last_error"], "received NOTIFICATION 6/2");
+        neighbor.state = proto::SessionState::Established as i32;
+        let (_, recovered) = protocol_row(&state, &neighbor).unwrap();
+        assert!(
+            recovered.get("last_error").is_none(),
+            "stale error must not render after establishment: {recovered}"
+        );
     }
 
     #[test]
@@ -4206,7 +4235,7 @@ mod tests {
             // Lossless display form incl. an AS_SET — must flatten.
             as_path: "65020 {65030 65031}".to_string(),
             communities: vec![community(65001, 666)],
-            large_communities: vec!["65001:1000:1".to_string()],
+            large_communities: vec!["64496:65520:9".to_string(), "65001:1000:1".to_string()],
             rpki_validation: "not_found".to_string(),
             aspa_validation: "unverified".to_string(),
             // 2026-01-02 03:04:05 UTC
@@ -5132,7 +5161,7 @@ mod tests {
             peer_address: "192.0.2.9".to_string(),
             as_path: vec![65010],
             local_pref: 100,
-            large_communities: vec!["65001:1:2".to_string()],
+            large_communities: vec!["64496:65521:9".to_string(), "65001:1:2".to_string()],
             ..Default::default()
         };
         let explain = proto::ExplainAdvertisedRouteResponse {
@@ -5186,6 +5215,7 @@ mod tests {
             proto::ExplainDecision::Advertise,
             proto::ExplainDecision::Unspecified,
             proto::ExplainDecision::NoBestRoute,
+            proto::ExplainDecision::UnsupportedFamily,
         ] {
             let explain = proto::ExplainAdvertisedRouteResponse {
                 decision: decision as i32,
