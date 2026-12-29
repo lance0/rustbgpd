@@ -113,7 +113,13 @@ impl From<tonic::Status> for CliError {
             tonic::Code::Unauthenticated => "unauthenticated",
             tonic::Code::AlreadyExists => "already exists",
             tonic::Code::ResourceExhausted => "resource exhausted",
-            tonic::Code::Unimplemented => "not supported by this daemon",
+            tonic::Code::Unimplemented => {
+                return CliError::Rpc(if s.message().trim().is_empty() {
+                    "not supported by this daemon".into()
+                } else {
+                    format!("not supported by this daemon: {}", s.message())
+                });
+            }
             tonic::Code::DeadlineExceeded => "deadline exceeded",
             tonic::Code::Aborted => "aborted",
             tonic::Code::OutOfRange => "out of range",
@@ -243,6 +249,24 @@ mod tests {
             assert!(matches!(err, CliError::Rpc(_)));
             assert_eq!(err.to_string(), "temporarily unavailable");
         }
+    }
+
+    #[test]
+    fn unimplemented_without_reason_uses_bounded_fallback() {
+        for message in ["", " \t\n"] {
+            let err = CliError::from(Status::unimplemented(message));
+            assert!(matches!(err, CliError::Rpc(_)));
+            assert_eq!(err.to_string(), "not supported by this daemon");
+        }
+    }
+
+    #[test]
+    fn unimplemented_keeps_a_server_reason() {
+        let err = CliError::from(Status::unimplemented("PrepareRestart is unavailable"));
+        assert_eq!(
+            err.to_string(),
+            "not supported by this daemon: PrepareRestart is unavailable"
+        );
     }
 
     #[test]

@@ -7093,6 +7093,10 @@ graceful restart needs nothing special when the daemon does not forward for it:
 it keeps the routes, and the daemon asks for its address again at the start. If
 it also shows `routes installed in the kernel`, the warning above applies.
 
+A daemon that predates these fields omits them: with `--json`, `is_dynamic` and
+`kernel_routes` are `null`, and the text says that the daemon does not report
+whether routes installed in the kernel go away at the stop.
+
 The time shown is the longest to count on. It starts when the sessions close
 and ends when they are up again, so the start of the daemon counts too. It is
 rustbgpd's own `gr_restart_time` plus, when both sides negotiated long-lived

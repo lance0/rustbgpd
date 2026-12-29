@@ -2258,6 +2258,15 @@ it. An upgrade over a running daemon leaves the old binary running, and the
 package says a restart is required; `rbgp health` reports the version of the
 running daemon, not the file on disk.
 
+Install or extract the new release first and keep the old daemon running. The
+new `rbgp` and regenerated client stubs work against the older daemon, with
+the field omissions and `null` or `-` values the comparison notes below list;
+a command or RPC the older daemon does not implement is refused as unsupported.
+An older client still works against a newer daemon for the commands it knows,
+but it omits fields and columns added after its release and can show older
+JSON forms without a warning. The mixed period ends when the new daemon starts.
+Until then, use only commands that both versions know.
+
 When comparing reports across the upgrade from v0.90.4 or earlier:
 
 - Use the candidate `rbgp doctor` for config freshness. Clients from

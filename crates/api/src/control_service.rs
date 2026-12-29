@@ -155,8 +155,8 @@ fn prepared_restart_neighbor(peer: &PeerInfo) -> proto::PreparedRestartNeighbor 
         without_notification: close.without_notification,
         keeps_routes_seconds: close.keeps_routes_for.as_secs(),
         reason: close.reason.to_owned(),
-        is_dynamic: peer.is_dynamic,
-        kernel_routes: close.kernel_routes,
+        is_dynamic: Some(peer.is_dynamic),
+        kernel_routes: Some(close.kernel_routes),
     }
 }
 
@@ -542,17 +542,33 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("192.0.2.1", "", true, 120, "graceful restart", true, true),
+                (
+                    "192.0.2.1",
+                    "",
+                    true,
+                    120,
+                    "graceful restart",
+                    Some(true),
+                    Some(true)
+                ),
                 (
                     "192.0.2.3",
                     "",
                     false,
                     0,
                     "the session did not answer",
-                    false,
-                    false
+                    Some(false),
+                    Some(false)
                 ),
-                ("fe80::2", "eth1", false, 0, "not established", false, false),
+                (
+                    "fe80::2",
+                    "eth1",
+                    false,
+                    0,
+                    "not established",
+                    Some(false),
+                    Some(false)
+                ),
             ]
         );
         assert!(gate.take_prepared_restart());

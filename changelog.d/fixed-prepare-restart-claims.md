@@ -11,5 +11,8 @@
   It also flags `routes installed in the kernel` when a neighbor keeps routes
   with `notification graceful restart` but traffic on those routes is lost
   while the daemon is down. The API and
-  `--json` have the new fields `is_dynamic` and `kernel_routes`. See
+  `--json` have the new optional fields `is_dynamic` and `kernel_routes`;
+  absence means the daemon does not report the field, and `--json` prints
+  `null`. When `kernel_routes` is absent, the text says that the daemon does
+  not report whether routes installed in the kernel go away at the stop. See
   [planned restart](../docs/reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
