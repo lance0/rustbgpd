@@ -902,7 +902,7 @@ run_cell() {
     fi
     # The sampler's `sleep` outlives a kill by up to one interval. Without the
     # lock descriptor it cannot block a runner started right after this one.
-    "$SAMPLER" "$daemon_pid" "$cdir/rss.csv" 5 "$cgroup" {RUSTBGPD_HOST_LOCK_FD}>&- &
+    "$SAMPLER" "$daemon_pid" "$cdir/rss.csv" 5 "$cgroup" {RUSTBGPD_HOST_LOCK_FD}>&- {RUSTBGPD_MATRIX_LOCK_FD}>&- &
     local sampler_pid=$!
     local probe_pids=()
     if [ "$cell" = rustbgpd ] && [ -n "$PROBE_PREFIXES" ]; then

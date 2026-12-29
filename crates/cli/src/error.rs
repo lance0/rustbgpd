@@ -159,6 +159,11 @@ impl From<tonic::Status> for CliError {
             tonic::Code::AlreadyExists => "already exists",
             tonic::Code::ResourceExhausted => "resource exhausted",
             tonic::Code::Unimplemented => {
+                // The client could not read a compressed reply; the daemon
+                // sent it, so do not describe the method as unsupported.
+                if crate::grpc_size::response_body_failure(&s) {
+                    return CliError::Rpc(s.message().into());
+                }
                 return CliError::Rpc(if s.message().trim().is_empty() {
                     "not supported by this daemon".into()
                 } else {

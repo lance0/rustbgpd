@@ -52,6 +52,134 @@ async fn stall_response(
     std::future::pending::<()>().await;
 }
 
+/// A malformed gRPC reply the generated client must decode itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BadReply {
+    HeadersThenCleanEnd,
+    EndInsideFrame,
+    EmptyOk,
+    Undecodable,
+    CompressedFlag,
+    GzipHeader,
+}
+
+type ReplyParts<'a> = (&'a [u8], Option<&'a [u8]>, bool, Option<&'a [u8]>);
+const BAD_HEADERS: &[u8] = b"\x88\x0f\x10\x10application/grpc";
+const BAD_GZIP_HEADERS: &[u8] = b"\x88\x0f\x10\x10application/grpc\x00\x0dgrpc-encoding\x04gzip";
+const BAD_TRAILERS_OK: &[u8] = b"\x00\x0bgrpc-status\x010";
+
+fn h2_frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(9 + payload.len());
+    let len = u32::try_from(payload.len()).expect("test frame fits a u32 length");
+    frame.extend_from_slice(&len.to_be_bytes()[1..]);
+    frame.push(kind);
+    frame.push(flags);
+    frame.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+async fn bad_reply(mut stream: impl AsyncRead + AsyncWrite + Unpin, reply: BadReply) {
+    stream
+        .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut preface = [0; 24];
+    stream.read_exact(&mut preface).await.unwrap();
+    let mut header = [0; 9];
+    let stream_id = loop {
+        stream.read_exact(&mut header).await.unwrap();
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        stream.read_exact(&mut vec![0; len]).await.unwrap();
+        let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+        if id != 0 && matches!(header[3], 0 | 1) && header[4] & 1 != 0 {
+            break id;
+        }
+    };
+    let (headers, data, ends, trailers): ReplyParts<'_> = match reply {
+        BadReply::HeadersThenCleanEnd => (BAD_HEADERS, None, true, None),
+        BadReply::EndInsideFrame => (BAD_HEADERS, Some(&[0, 0, 0, 0, 4, 0x08, 0x01]), true, None),
+        BadReply::EmptyOk => (BAD_HEADERS, None, false, Some(BAD_TRAILERS_OK)),
+        BadReply::Undecodable => (
+            BAD_HEADERS,
+            Some(&[0, 0, 0, 0, 1, 0xff]),
+            false,
+            Some(BAD_TRAILERS_OK),
+        ),
+        BadReply::CompressedFlag => (
+            BAD_HEADERS,
+            Some(&[1, 0, 0, 0, 0]),
+            false,
+            Some(BAD_TRAILERS_OK),
+        ),
+        BadReply::GzipHeader => (
+            BAD_GZIP_HEADERS,
+            Some(&[0, 0, 0, 0, 0]),
+            false,
+            Some(BAD_TRAILERS_OK),
+        ),
+    };
+    let mut out = h2_frame(1, 0x4, stream_id, headers);
+    if let Some(data) = data {
+        out.extend_from_slice(&h2_frame(0, u8::from(ends), stream_id, data));
+    } else if ends {
+        out.extend_from_slice(&h2_frame(0, 0x1, stream_id, &[]));
+    }
+    if let Some(trailers) = trailers {
+        out.extend_from_slice(&h2_frame(1, 0x5, stream_id, trailers));
+    }
+    let _ = stream.write_all(&out).await;
+}
+
+#[tokio::test]
+async fn bad_reply_bodies_map_to_a_retryable_error() {
+    for reply in [
+        BadReply::HeadersThenCleanEnd,
+        BadReply::EndInsideFrame,
+        BadReply::EmptyOk,
+        BadReply::Undecodable,
+        BadReply::CompressedFlag,
+        BadReply::GzipHeader,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint =
+            parse_daemon_endpoint(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            bad_reply(stream, reply).await;
+        });
+        let mcp = adapter(TlsOptions::default().channel(&endpoint).unwrap());
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            mcp.get_health(Parameters(NoParams {})),
+        )
+        .await
+        .expect("the malformed reply must finish")
+        .err()
+        .expect("the malformed reply must fail");
+        server.await.unwrap();
+        let data = error.data.expect("error class data");
+        assert_eq!(data["retryable"], true, "{reply:?}: {}", error.message);
+        assert!(
+            error.message.contains("no complete answer"),
+            "{reply:?}: {}",
+            error.message
+        );
+        if reply == BadReply::GzipHeader {
+            assert!(
+                !error.message.contains("does not have the method"),
+                "{}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("older than this MCP server"),
+                "{}",
+                error.message
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn tcp_complete_response_deadline_before_and_after_headers() {
     for headers in [false, true] {

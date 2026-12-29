@@ -67,6 +67,7 @@ acquire_rustbgpd_matrix_lock() {
         return 75 # EX_TEMPFAIL — matrix busy, retry later
     fi
     export RUSTBGPD_MATRIX_LOCK_OWNER=$matrix_lock
+    export RUSTBGPD_MATRIX_LOCK_FD
     echo "acquired matrix reservation: ${matrix_lock}"
 }
 
