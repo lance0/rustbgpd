@@ -33,6 +33,23 @@ pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
+/// The IP certificate identity of a scoped IPv6 host, with or without URI
+/// brackets. The zone selects a local interface and is not part of an IP SAN.
+/// Leave other hosts and explicit certificate names to the TLS client.
+#[must_use]
+pub fn scoped_ipv6_identity(host: &str) -> Option<&str> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let (ip, zone) = host.split_once('%')?;
+    if zone.is_empty() || zone.contains('%') {
+        return None;
+    }
+    ip.parse::<std::net::Ipv6Addr>().ok()?;
+    Some(ip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

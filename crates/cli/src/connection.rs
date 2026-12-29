@@ -330,7 +330,11 @@ impl TlsOptions {
             builder.with_no_client_auth()
         };
         config.alpn_protocols = vec![b"h2".to_vec()];
-        let name = self.tls_server_name.as_deref().unwrap_or(host);
+        let name = self
+            .tls_server_name
+            .as_deref()
+            .or_else(|| rustbgpd_tls::scoped_ipv6_identity(host))
+            .unwrap_or(host);
         let name = ServerName::try_from(name.to_string())
             .map_err(|e| invalid(format_args!("server name {name:?}: {e}")))?;
         Ok((TlsConnector::from(Arc::new(config)), name))
@@ -2026,6 +2030,25 @@ IQDrU3jS37gW8ktkola5jhwRfFAklY1PMWsj4mJlTTRTXA==\n\
         let path = dir.path().join(name);
         fs::write(&path, contents).unwrap();
         path
+    }
+
+    #[test]
+    fn tls_verifies_the_ipv6_address_without_the_local_zone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tls = TlsOptions {
+            tls_ca: Some(write_tls_file(&dir, "ca.pem", TEST_CA_CERT)),
+            ..TlsOptions::default()
+        };
+        for host in ["fe80::1%eth0", "fe80::1%2", "fe80::1"] {
+            let (_, name) = tls.connector(host).unwrap();
+            assert_eq!(name, ServerName::try_from("fe80::1").unwrap());
+        }
+        for invalid in ["router.example%eth0", "fe80::1%", "fe80::1%eth0%2"] {
+            assert!(tls.connector(invalid).is_err(), "{invalid}");
+        }
+        tls.tls_server_name = Some("router.example".into());
+        let (_, name) = tls.connector("fe80::1%eth0").unwrap();
+        assert_eq!(name, ServerName::try_from("router.example").unwrap());
     }
 
     #[tokio::test]

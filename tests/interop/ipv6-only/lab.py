@@ -12,7 +12,7 @@ ALPINE = 'alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446
 
 
 def docker(*args, check=True, **kwargs):
-    result = subprocess.run(['docker', *args], capture_output=True, text=True, **kwargs)
+    result = subprocess.run(['docker', *args], capture_output=True, text=True, timeout=45, **kwargs)
     if check and result.returncode:
         raise RuntimeError(f'{args}: {result.stdout} {result.stderr}')
     return result
@@ -76,7 +76,8 @@ class Lab:
         script = 'set -e; '
         if self.strict:
             script += 'ip -4 addr flush dev lo; '
-        addresses = docker('run', '--rm', '--network', 'container:' + name, '--cap-add', 'NET_ADMIN',
+        addresses = docker('run', '--rm', '--name', name + '-ip', '--network', 'container:' + name,
+                           '--cap-add', 'NET_ADMIN',
                            ALPINE, 'sh', '-c', script + 'ip -4 -o addr show').stdout.splitlines()
         expected = not addresses if self.strict else len(addresses) == 1 and ' lo ' in addresses[0]
         if not expected:
