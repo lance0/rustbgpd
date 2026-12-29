@@ -690,11 +690,15 @@ enum Command {
 
     /// Prepare the daemon for a planned restart
     ///
-    /// For 5 minutes, the next SIGTERM or SIGINT is a planned restart: static
-    /// neighbors with plain graceful restart (RFC 4724) are closed without a
-    /// NOTIFICATION, so they keep the routes. Prints which neighbors keep the
-    /// routes and for how long. Refused while the last start is not finished.
-    /// `rbgp shutdown` does not use it.
+    /// For 5 minutes, the next SIGTERM or SIGINT can close plain graceful
+    /// restart sessions without a NOTIFICATION. This excludes dynamic and
+    /// interface-only neighbors, EVPN sessions and sessions for which the
+    /// daemon forwards traffic. Check each neighbor's result and time limit.
+    /// Move traffic off kernel routes before stopping.
+    ///
+    /// Preparation fails during restart recovery or if the daemon cannot
+    /// write its restart marker. Daemons through v0.90.4 skip the disk check.
+    /// `rbgp shutdown` does not use the preparation.
     ///
     /// Example: rbgp prepare-restart && systemctl restart rustbgpd
     PrepareRestart {
@@ -7952,6 +7956,24 @@ mod tests {
                 help.contains("3  rejected by the daemon"),
                 "config {name} --help must document exit code 3: {help}"
             );
+        }
+    }
+
+    #[test]
+    fn prepare_restart_help_distinguishes_eligibility_and_older_daemons() {
+        let help = cli_command(BINARY_NAME)
+            .find_subcommand_mut("prepare-restart")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for warning in [
+            "excludes dynamic and interface-only neighbors",
+            "EVPN sessions",
+            "kernel routes",
+            "through v0.90.4 skip the disk check",
+        ] {
+            assert!(text.contains(warning), "{help}");
         }
     }
 

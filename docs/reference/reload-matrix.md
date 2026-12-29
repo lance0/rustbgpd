@@ -40,10 +40,11 @@ waits for a restart, so `discard_path_attributes = [8]` in the same file is
 refused. SIGHUP then changes nothing, `rustbgpd --diff` and `rbgp config plan`
 print the conflict, and `rbgp config apply` refuses the candidate: make both
 changes with a restart. A reload also changes EVPN before `[[fib_tables]]`, so
-it refuses to give a kernel table of a running `[[fib_tables]]` entry to a new
-`[[evpn_ip_vrfs]]` entry: move or remove the FIB table in one reload and add
-the IP-VRF in the next one. If the daemon started without an IP-VRF, the first
-one needs a restart. See
+it refuses to give a running `[[fib_tables]]` entry's kernel table to a new
+`[[evpn_ip_vrfs]]` entry **that would start on this reload**. Move or remove
+the FIB table in one reload and add the IP-VRF in the next one. If the daemon
+started without an IP-VRF, it can move the FIB table now and leave the first
+IP-VRF pending until restart. See
 [Rejected configurations](#rejected-configurations-parse-time)
 and [Validation-only constraints](#validation-only-constraints).
 
@@ -1232,6 +1233,12 @@ several IP-VRFs at once; one per reload is live. `rbgp config diff` uses the act
 that the running daemon started; `rustbgpd --diff` takes the old file for its
 startup config. Neither can predict an actor that failed to start or a later
 convergence failure; those remain runtime SIGHUP outcomes.
+
+A runtime-only `ApplyEvpnRuntime` change does not update the config snapshot
+that `rbgp config diff` and `config plan` compare. Check `rbgp evpn vrfs` if
+you mix the two interfaces. For example, without an L2VNI, removing two
+IP-VRFs from the file shows a restart in the preview. If the RPC already
+removed one, SIGHUP has only one left to remove and can do it live.
 
 **Managed SVD exception:** adding, removing or remapping a VLAN-to-VNI
 binding on a bridge with a startup-managed SVD requires a restart. SIGHUP

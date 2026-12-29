@@ -1847,18 +1847,21 @@ pub(crate) fn advertised_path_id_line(
 /// A stopped unsourced best candidate can still leave other Add-Path paths
 /// sendable to the same peer. Only report it when a candidate was selected:
 /// family and no-candidate stops do not establish that any path is sent, and
-/// a missing eBGP export policy (RFC 8212) denies every path.
+/// a missing export policy or a full outbound prefix limit blocks every
+/// candidate for this prefix.
 fn other_paths_hint(
     explain: &crate::proto::ExplainAdvertisedRouteResponse,
 ) -> Option<&'static str> {
     (explain.source.is_none()
         && explain.decision == ExplainDecision::Deny as i32
         && !explain.route_peer_address.is_empty()
-        && explain.add_path_send_max > 1
-        && !explain
-            .gates
-            .iter()
-            .any(|step| step.code == "rfc8212_missing_export_policy"))
+        && explain.add_path_send_max != 0
+        && !explain.gates.iter().any(|step| {
+            matches!(
+                step.code.as_str(),
+                "rfc8212_missing_export_policy" | "outbound_prefix_limit_reached"
+            )
+        }))
     .then_some(
         "Other paths for this prefix can still be sent to this peer; use \
          `--source-peer <addr> --source-path-id <id>` to explain each candidate.",
@@ -5078,7 +5081,7 @@ mod tests {
     }
 
     #[test]
-    fn other_paths_hint_only_follows_a_stopped_unsourced_best_with_multiple_paths() {
+    fn other_paths_hint_only_follows_a_stopped_unsourced_add_path_best() {
         let stopped = || crate::proto::ExplainAdvertisedRouteResponse {
             decision: ExplainDecision::Deny as i32,
             route_peer_address: "198.51.100.2".into(),
@@ -5094,12 +5097,12 @@ mod tests {
         response.add_path_send_max = u32::MAX;
         assert!(other_paths_hint(&response).is_some());
 
-        // The CLI hint is limited to effective caps that allow multiple paths.
-        for send_max in [0, 1] {
-            let mut response = stopped();
-            response.add_path_send_max = send_max;
-            assert!(other_paths_hint(&response).is_none());
-        }
+        // A denied best consumes no slot. A sibling can take the only one.
+        let mut response = stopped();
+        response.add_path_send_max = 1;
+        assert!(other_paths_hint(&response).is_some());
+        response.add_path_send_max = 0;
+        assert!(other_paths_hint(&response).is_none());
 
         // RFC 8212: without an export policy no path is sent to this peer.
         let mut response = stopped();

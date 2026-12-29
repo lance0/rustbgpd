@@ -106,10 +106,13 @@
       when: rustbgpd_action == "apply"
       failed_when: false # it may have failed to start, or be undone already
 
-    - name: Check that no change is pending
+    - name: Verify that the daemon undid this change
       ansible.builtin.command: rbgp -j config status
       register: rustbgpd_status
-      until: rustbgpd_status.rc == 0 and (rustbgpd_status.stdout | from_json).confirmation.status != "pending"
+      until: >-
+        rustbgpd_status.rc == 0
+        and (rustbgpd_status.stdout | from_json).confirmation.confirm_id == rustbgpd_confirm_id
+        and (rustbgpd_status.stdout | from_json).confirmation.status in ['aborted', 'auto_reverted']
       retries: "{{ rustbgpd_wait_tries }}"
       delay: "{{ rustbgpd_wait_delay }}"
       changed_when: false

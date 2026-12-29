@@ -15,10 +15,15 @@
   ansible.builtin.command: runuser -u rustbgpd -- rustbgpd --check --strict {{ rustbgpd_work_dir }}/config.toml
   changed_when: false
 
-- name: Stop if somebody else's change waits for confirmation
+- name: Stop if a confirmed change is still open or its outcome is unknown
   ansible.builtin.command: rbgp -j config status
   register: rustbgpd_status
-  failed_when: rustbgpd_status.rc != 0 or (rustbgpd_status.stdout | from_json).confirmation.status == "pending"
+  # "none" with an ID means the daemon cannot tell which config is active.
+  failed_when: >-
+    rustbgpd_status.rc != 0 or not (
+      (rustbgpd_status.stdout | from_json).confirmation.status in ['confirmed', 'aborted', 'auto_reverted']
+      or ((rustbgpd_status.stdout | from_json).confirmation.status == 'none'
+          and (rustbgpd_status.stdout | from_json).confirmation.confirm_id == ''))
   changed_when: false
 
 - name: Compare with the running daemon

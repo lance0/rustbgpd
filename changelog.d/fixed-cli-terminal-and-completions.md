@@ -2,7 +2,8 @@
 
 - `rbgp top` no longer cuts large numbers. AS 4200000010 was shown as
   `4200000` and 1,050,000 prefixes as `1,050,00` at any terminal width, and a
-  large MED lost digits in the same way. Columns now grow with their values,
+  large MED lost digits in the same way. Update rates and flap counts now
+  keep all their digits too. Columns grow with their values,
   and a narrow terminal leaves out whole columns, such as Flaps and Upd/s,
   instead of cutting all of them.
 - In a narrow terminal, the header of `rbgp top` keeps the peer and route

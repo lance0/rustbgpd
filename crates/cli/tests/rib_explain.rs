@@ -87,7 +87,7 @@ async fn advertised_explain_hints_other_paths_only_for_stopped_unsourced_best() 
         String::from_utf8(output.stdout).unwrap()
     };
 
-    for (send_max, expected) in [(2, true), (u32::MAX, true), (1, false), (0, false)] {
+    for (send_max, expected) in [(2, true), (u32::MAX, true), (1, true), (0, false)] {
         *server.state.explain_advertised_response.lock().await = Some(stopped(send_max));
         let text = run(false);
         assert_eq!(text.contains(hint), expected, "{send_max}: {text}");
@@ -104,6 +104,16 @@ async fn advertised_explain_hints_other_paths_only_for_stopped_unsourced_best() 
     assert!(!json.contains("Other paths for this prefix"), "{json}");
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value["add_path_send_max"], 2);
+
+    // A full prefix limit leaves no slot for any path of the new prefix.
+    let mut withheld = stopped(2);
+    withheld.gates[0].gate = "outbound_prefix_limit".into();
+    withheld.gates[0].code = "outbound_prefix_limit_reached".into();
+    withheld.gates[0].detail = "outbound prefix limit reached: limit 1, usage 1".into();
+    *server.state.explain_advertised_response.lock().await = Some(withheld);
+    let text = run(false);
+    assert!(text.contains("outbound_prefix_limit"), "{text}");
+    assert!(!text.contains("Other paths for this prefix"), "{text}");
 
     // An explicitly selected source already describes its own candidate.
     let mut with_source = stopped(2);

@@ -596,7 +596,7 @@ fn family_label(value: i32) -> String {
     )
 }
 
-/// "Why is this prefix not advertised to that peer?"
+/// Explain the selected unicast candidate toward one peer.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ExplainExportParams {
     /// Peer the route would be advertised to; link-local IPv6 uses `fe80::1%eth0`.
@@ -622,7 +622,7 @@ pub struct GateStep {
     pub detail: String,
 }
 
-/// The export-gate ladder plus the decision it produced.
+/// Export decision for one selected candidate, not every path for this prefix.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ExplainExportResult {
     /// `advertise`, `deny`, `no_best_route`, or `unsupported_family`.
@@ -631,6 +631,11 @@ pub struct ExplainExportResult {
     pub peer_address: String,
     /// Prefix explained, in CIDR form.
     pub prefix: String,
+    /// Effective Add-Path send limit, not a count of advertised paths. Even at
+    /// one, another path can pass after this candidate stops. Absent without
+    /// Add-Path send or on older daemons. 4294967295 means unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_path_send_max: Option<u32>,
     /// Next hop the route would carry.
     pub next_hop: String,
     /// Adj-RIB-In source peer of the explained route.
@@ -782,8 +787,8 @@ pub struct BestPathCandidateLine {
     pub multipath: String,
     /// Add-Path identifier this candidate has, or would get, toward the scoped
     /// peer. It says that the candidate is eligible, not that it is advertised
-    /// now; `rbgp_explain_export` answers that. `0` when it is not eligible, and
-    /// always for a peer that gets a single path. Absent in the global view.
+    /// now. `0` when not eligible or without Add-Path send. Absent in the
+    /// global view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advertised_path_id: Option<u32>,
     /// First failing ASPA hop on this candidate when ASPA-invalid.
@@ -1806,9 +1811,11 @@ impl RustbgpdMcp {
     /// ordered gate ladder the live export path evaluates.
     #[tool(
         name = "rbgp_explain_export",
-        description = "Explain why a unicast prefix is or is not advertised to a peer: every \
-                       export gate in order, with the policy trace. A `stop` verdict names \
-                       the gate that halted the route. For an EVPN route, use \
+        description = "Explain the export gates and policy trace for one selected unicast \
+                       candidate. A `stop` applies only to that candidate. An Add-Path peer \
+                       can still receive another path even with a send limit of one. Use \
+                       `rbgp_explain_best_path` with `peer_address` to see eligible paths. \
+                       For an EVPN route, use \
                        `rbgp_explain_evpn_route` with `advertised_to`."
     )]
     pub async fn explain_export(
@@ -1869,7 +1876,7 @@ impl RustbgpdMcp {
         description = "Explain which path won for a unicast prefix: the winner, every other \
                        retained path, and the step that decided against each. With \
                        `peer_address`, also which paths are eligible for Add-Path to that \
-                       peer; use `rbgp_explain_export` for what it is sent now. When no path \
+                       peer, not which paths it currently receives. When no path \
                        is eligible, the `best_*` fields are empty and the candidates say why."
     )]
     pub async fn explain_best_path(
@@ -2580,6 +2587,7 @@ fn explain_export_result(response: proto::ExplainAdvertisedRouteResponse) -> Exp
 
     ExplainExportResult {
         decision: decision_label(response.decision),
+        add_path_send_max: (response.add_path_send_max != 0).then_some(response.add_path_send_max),
         peer_address: scoped_peer_address(&response.peer_address, &response.peer_interface),
         prefix: format!("{}/{}", response.prefix, response.prefix_length),
         next_hop: response.next_hop,
@@ -3754,6 +3762,25 @@ mod tests {
             assert_eq!(result.diffs.len(), returned);
             assert_eq!(result.rejected_routes.len(), returned);
             assert!(!result.samples_truncated, "requested {requested}");
+        }
+    }
+
+    #[test]
+    fn denied_export_preserves_add_path_scope_even_at_one() {
+        for limit in [0, 1, 4, u32::MAX] {
+            let result = explain_export_result(proto::ExplainAdvertisedRouteResponse {
+                decision: proto::ExplainDecision::Deny as i32,
+                route_peer_address: "192.0.2.1".into(),
+                add_path_send_max: limit,
+                ..Default::default()
+            });
+            let json = serde_json::to_value(result).unwrap();
+            assert_eq!(json["decision"], "deny");
+            if limit == 0 {
+                assert!(json.get("add_path_send_max").is_none());
+            } else {
+                assert_eq!(json["add_path_send_max"], limit);
+            }
         }
     }
 
