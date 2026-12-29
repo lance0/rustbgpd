@@ -425,10 +425,10 @@ conditional_advertisements = ["backup"]
     ))
 }
 
-async fn add_to_gated_group(mgr: &mut PeerManager) -> OwnedNeighborMutationOutcome {
-    let (reply, response) = oneshot::channel();
-    let create = PresenceAwareNeighborCreate {
-        address: Some(SOURCE),
+/// `AddNeighbor` for a neighbor of the group `edge`.
+fn create(address: IpAddr) -> PresenceAwareNeighborCreate {
+    PresenceAwareNeighborCreate {
+        address: Some(address),
         interface: None,
         remote_asn: SOURCE_ASN,
         remote_asn_mode: RemoteAsnMode::default(),
@@ -448,9 +448,13 @@ async fn add_to_gated_group(mgr: &mut PeerManager) -> OwnedNeighborMutationOutco
         per_client_best: None,
         strict_role: None,
         add_path: None,
-    };
+    }
+}
+
+async fn add_to_gated_group(mgr: &mut PeerManager) -> OwnedNeighborMutationOutcome {
+    let (reply, response) = oneshot::channel();
     let command = PeerManagerCommand::OwnedNeighborMutation {
-        mutation: OwnedNeighborMutation::Add(Box::new(create)),
+        mutation: OwnedNeighborMutation::Add(Box::new(create(SOURCE))),
         reply,
     };
     let _ = Box::pin(mgr.dispatch_command(command)).await;

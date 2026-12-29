@@ -92,6 +92,8 @@ enum Excess {
 struct Member {
     /// The daemon lists it while it is connected, disabled or latched.
     listed: bool,
+    /// It left with a drain, which waits for its next connection.
+    saved: bool,
     /// The settings of its peer group, for its next connection.
     group: Settings,
 }
@@ -105,6 +107,10 @@ enum Address {
     Found,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is a separate fact that the documents name"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Neighbor {
     member: Option<Member>,
@@ -116,6 +122,8 @@ pub(super) struct Neighbor {
     pub(super) settings: Settings,
     /// Disabled by the operator or by `admin_down`.
     off: bool,
+    /// `rbgp gshut`, for this session or the next one.
+    drained: bool,
     stop: Option<Stop>,
     crashes: Vec<Seconds>,
     crash_latched: bool,
@@ -135,6 +143,7 @@ pub(super) enum Held {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct View {
     pub(super) held: Option<Held>,
+    pub(super) drained: bool,
     /// `None` if it does not report its limit.
     #[expect(
         clippy::option_option,
@@ -155,6 +164,7 @@ impl Neighbor {
     fn new(name: &str, settings: Settings) -> Self {
         let group = Member {
             listed: false,
+            saved: false,
             group: settings,
         };
         Self {
@@ -164,6 +174,7 @@ impl Neighbor {
             disabled: false,
             settings,
             off: settings.down,
+            drained: false,
             stop: None,
             crashes: Vec::new(),
             crash_latched: false,
@@ -294,6 +305,11 @@ impl Neighbor {
             ends.push(waits);
         }
         ends
+    }
+
+    /// It takes an operator's command by its address.
+    fn known(&self) -> bool {
+        self.bound() && self.member.is_none_or(|member| member.listed)
     }
 
     fn bound(&self) -> bool {
@@ -523,7 +539,9 @@ impl Neighbor {
             && self.held().is_none()
             && let Some(member) = &mut self.member
         {
-            member.listed = false;
+            if member.listed {
+                (member.listed, member.saved) = (false, self.drained);
+            }
             self.settings = member.group;
         }
         self
@@ -563,7 +581,7 @@ impl Neighbor {
             Event::Disable => vec![self.disable()],
             Event::Connect(routes) if self.session.is_none() && self.held().is_none() => {
                 if let Some(member) = &mut self.member {
-                    member.listed = true;
+                    (member.listed, member.saved) = (true, false);
                 }
                 self.announce(routes, now)
             }
@@ -573,6 +591,10 @@ impl Neighbor {
                 vec![self.released()]
             }
             Event::Crash if self.session.is_some() => vec![self.crash(now)],
+            Event::Drain { on, all } if all || self.known() => {
+                self.drained = on;
+                vec![self]
+            }
             _ => vec![self],
         }
     }
@@ -610,6 +632,7 @@ impl Neighbor {
         let held = view.held == shown.held();
         let agrees = timer
             && held
+            && view.drained == self.drained
             && view.action == action
             && view.limit.is_none_or(|limit| limit == settings.limit)
             && (view.restart, view.hold) == (settings.restart, settings.hold)
@@ -676,6 +699,11 @@ pub(super) enum Event {
     Lose,
     /// It is up again, with an address on the link.
     Find,
+    /// Start or end a graceful-shutdown drain of this neighbor or of all.
+    Drain {
+        on: bool,
+        all: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -745,11 +773,29 @@ impl World {
         {
             return vec![self];
         }
+        if let Event::Drain { on, all: true } = event {
+            // One that a change deleted can still come back.
+            let deleted = self.trial.iter_mut().flat_map(|trial| {
+                let untouched = trial.untouched.values_mut().flatten();
+                trial.before.values_mut().chain(untouched)
+            });
+            for neighbor in self.neighbors.values_mut().chain(deleted) {
+                neighbor.drained = on;
+            }
+            // Nothing waits for a member that left without a drain, unless it
+            // still owed a refresh.
+            let mut without = self.clone();
+            let member = without.neighbors.get_mut(DYNAMIC);
+            if let Some(gone) = member.filter(|n| n.member.is_some_and(|m| !m.listed && !m.saved)) {
+                gone.drained = false;
+                return vec![self, without];
+            }
+            return vec![self];
+        }
         if let Some(trial) = &mut self.trial {
             // The daemon refuses both for a neighbor without an address, and
             // for a member it does not list.
-            let known = (self.neighbors.get(name))
-                .is_some_and(|n| n.bound() && n.member.is_none_or(|member| member.listed));
+            let known = self.neighbors.get(name).is_some_and(Neighbor::known);
             if known && matches!(event, Event::Enable | Event::Disable) {
                 trial.operator.insert(name, event == Event::Disable);
             }

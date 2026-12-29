@@ -769,18 +769,20 @@ impl PeerManager {
 
     /// A dynamic neighbor's due restart is checked against `current_config`,
     /// which a rollback may replace while a transaction is staged. It waits
-    /// for the commit or restore.
+    /// for the commit or restore. Without its range it waits until the
+    /// transaction can no longer be undone.
     fn max_prefix_restart_waits(&self, peer: &PeerKey) -> bool {
-        self.config_snapshot_staged
-            && self
-                .peers
-                .get(peer)
-                .is_some_and(|managed| managed.is_dynamic)
+        (self.peers.get(peer)).is_some_and(|managed| {
+            managed.is_dynamic
+                && (self.config_snapshot_staged
+                    || self.limit_trial.is_some()
+                        && !self.dynamic_peer_still_allowed_by_current_ranges(managed))
+        })
     }
 
     /// When the run loop next handles due restarts, without the waiting ones.
     pub(super) fn max_prefix_restart_wake(&self) -> Option<tokio::time::Instant> {
-        if !self.config_snapshot_staged {
+        if !self.config_snapshot_staged && self.limit_trial.is_none() {
             return self.next_max_prefix_restart_deadline;
         }
         self.max_prefix_latches
@@ -4954,6 +4956,12 @@ impl PeerManager {
                     .and_then(|trial| trial.deleted.get_mut(&peer))
                 {
                     prior.restore_graceful_shutdown = enabled;
+                }
+                // Only an undo brings back what is saved beside a live member.
+                if self.peers[&peer].is_dynamic
+                    && let Some(saved) = self.dead_lettered_pending.get_mut(&peer.address)
+                {
+                    saved.graceful_shutdown = enabled;
                 }
                 vec![peer]
             }

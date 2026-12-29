@@ -1460,7 +1460,8 @@ async fn dead_lettered_pending_over_cap_evicts_oldest_entry() {
             fake_peer_handle(addr, SessionState::Established, None, counters.clone()),
             true,
         );
-        mgr.dead_letter_pending_for(addr);
+        let (_, _, managed) = mgr.peers.remove(&key(addr)).unwrap().into_parts();
+        mgr.dead_letter_pending_for(addr, &managed);
     }
 
     assert!(

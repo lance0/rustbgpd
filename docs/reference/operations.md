@@ -653,6 +653,12 @@ clears its drain. Confirming the transaction discards this state, and so does a
 restart: the boot revert starts the neighbor as the snapshot configures it, so
 set `admin_down = true` on a neighbor that must stay down across a restart.
 
+A dynamic range the transaction removed takes its disabled and latched peers
+with it only when the transaction is final. Until then they stay listed and keep
+their slots, and `enable` refuses them. After an abort or timer rollback they
+are still disabled or latched. If a `max_prefix_restart_seconds` countdown ran
+out meanwhile, the router can connect again right after the rollback.
+
 A neighbor the transaction only changed keeps its runtime enable or disable. If
 the change was to `admin_down` itself, the abort or timer rollback restores that
 setting: a neighbor restored to `admin_down = true` is disabled, even if an
