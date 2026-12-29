@@ -132,7 +132,7 @@ mod unix {
     const JOURNAL_INVALID: &str = "ixp-manager-lifecycle.json is invalid; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and any host fence by hand";
     const JOURNAL_BAD_SCHEMA: &str = "ixp-manager-lifecycle.json has an unsupported schema or version; check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and any host fence by hand";
     const JOURNAL_EXISTS: &str = "ixp-manager-lifecycle.json exists; run ixp-manager-lifecycle resume, or check status and follow the manual-recovery runbook for any owed IXP Manager lock before removing the journal and host fence by hand";
-    const JOURNAL_FOREIGN: &str = "ixp-manager-lifecycle.json belongs to another handle or host; resolve it under its own binding";
+    pub(crate) const JOURNAL_FOREIGN: &str = "ixp-manager-lifecycle.json belongs to another handle or host; resolve it under its own binding";
     const LIFECYCLE_LOCK_PRIVATE: &str = "ixp-manager-lifecycle.lock is not a private mode-0600 regular file; fix its mode or remove it while no lifecycle command runs";
     const LIFECYCLE_LOCK_TEXTS: LockTexts = LockTexts {
         create: "cannot create ixp-manager-lifecycle.lock; make the state directory mode 0700 and writable",
@@ -617,20 +617,6 @@ mod unix {
         Ok(journal)
     }
 
-    /// The `candidate_sha256` of a pending journal: `Ok(None)` when no journal
-    /// exists or it predates the candidate, `Err(())` when one exists but cannot
-    /// be parsed (callers treat that as forensic state and fail closed).
-    pub(crate) fn journal_candidate(state: &Path) -> std::result::Result<Option<String>, ()> {
-        let bytes = match activation::read_state_file(&journal_path(state)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(()),
-        };
-        serde_json::from_slice::<Journal>(&bytes)
-            .map(|journal| journal.candidate_sha256)
-            .map_err(|_| ())
-    }
-
     pub(crate) fn remove_journal(state: &Path) -> Result<()> {
         fs::remove_file(journal_path(state)).map_err(|_| Error::ManualRecovery)?;
         sync_dir(state)
@@ -888,8 +874,8 @@ mod unix {
 
 #[cfg(unix)]
 pub(crate) use unix::{
-    Callback, Client, JOURNAL_UNREADABLE, Journal, Phase, candidate_digest, inspect_journal,
-    journal_candidate, pending, remove_journal, state_lock, write_journal,
+    Callback, Client, JOURNAL_FOREIGN, JOURNAL_UNREADABLE, Journal, Phase, candidate_digest,
+    inspect_journal, pending, remove_journal, state_lock, write_journal,
 };
 #[cfg(unix)]
 pub use unix::{resume, run};

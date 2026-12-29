@@ -3645,6 +3645,14 @@ async fn rfc8212_presence_change_rejects_retained_stale_routes() {
             .await
             .expect_err("retained stale routes block the presence change");
         let message = failure.to_string();
+        // Retention can last for days, so only the ending session is a retry.
+        assert_eq!(
+            matches!(
+                failure.into_refusal(),
+                rustbgpd_api::peer_types::PeerLifecycleError::Unavailable(_)
+            ),
+            gone
+        );
         if gone {
             assert!(
                 message.contains("session is gone while the RIB retains 3 stale route(s)"),

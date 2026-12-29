@@ -305,7 +305,7 @@
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "max by (instance) (clamp_min(time() - evpn_duplicate_mac_first_move_timestamp_seconds{instance=~\"$instance\"}, 0) and on (instance, vni, mac) (evpn_duplicate_mac_quarantine_active{instance=~\"$instance\"} == 1))",
+          "expr": "max by (instance) (clamp_min(time() - evpn_duplicate_mac_first_move_timestamp_seconds{instance=~\"$instance\"}, 0) and on (instance, vni, mac) (evpn_duplicate_mac_quarantine_active{instance=~\"$instance\"} > 0))",
           "legendFormat": "{{instance}} since first recorded move",
           "refId": "A"
         }

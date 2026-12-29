@@ -197,6 +197,13 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
                     "current target is not a published generation under generations/; re-point current",
                 ));
             }
+            if !activation::verify_candidate(&generations_dir.join(digest), options.binding)
+                .is_ok_and(|verified| verified.digest == digest)
+            {
+                return Err(Error::Refused(
+                    "current generation failed verification; check status, then restore it or re-point current before pruning",
+                ));
+            }
             retain(digest, "current");
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -224,9 +231,15 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err(Error::Refused(RECEIPT_UNREADABLE)),
     }
-    if let Some(journal_candidate) = ixp_manager_lifecycle::journal_candidate(options.state_dir)
-        .map_err(|()| Error::Refused(JOURNAL_UNREADABLE))?
+    let journal = ixp_manager_lifecycle::inspect_journal(options.state_dir)
+        .map_err(|()| Error::Refused(JOURNAL_UNREADABLE))?;
+    if let Some(journal) = &journal
+        && (&journal.host != options.binding
+            || journal.router_handle != options.binding.router_handle)
     {
+        return Err(Error::Refused(ixp_manager_lifecycle::JOURNAL_FOREIGN));
+    }
+    if let Some(journal_candidate) = journal.and_then(|journal| journal.candidate_sha256) {
         let referenced: Vec<String> = generations
             .keys()
             .filter(|digest| {

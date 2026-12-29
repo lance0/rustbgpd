@@ -36,6 +36,9 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   0, close the connection and flush that cache's data. A changed session ID in
   the answer to a Serial Query still leads to a Reset Query, and the held data
   stays in use meanwhile.
+- After a changed Serial Notify, `RtrClient` retries a full transfer even if
+  the cache disconnects. A manager resync no longer hides conflicting idle
+  responses.
 - **Breaking:** `VrpManager` sends one `ValidationTableUpdate` for each
   change, with the VRP table, the ASPA table, or both. `VrpManager::new`
   takes one `mpsc::Sender<ValidationTableUpdate>`, and `with_aspa_tx` is

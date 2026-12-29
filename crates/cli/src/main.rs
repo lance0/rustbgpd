@@ -577,7 +577,7 @@ enum Command {
         action: Option<EvpnAction>,
 
         /// Route type filter (1..=6) — applies when no subcommand is given.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=6))]
         route_type: Option<u32>,
 
         /// Neighbor IP address filter (list mode only)
@@ -2026,8 +2026,8 @@ enum RibAction {
         /// Neighbor IP address filter
         #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Option<String>,
-        /// NLRI type filter (1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)
-        #[arg(long)]
+        /// NLRI type filter (1..=65535; 1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=65535))]
         nlri_type: Option<u32>,
     },
     /// Show VPNv4/VPNv6 best routes or a received/advertised view (RFC 4364/4659)
@@ -2253,7 +2253,7 @@ enum EventsAction {
         #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         address: Option<String>,
 
-        /// Address family filter
+        /// Address family filter (ipv4_unicast or ipv6_unicast)
         #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
 
@@ -2326,7 +2326,7 @@ enum EventsAction {
         address: Option<String>,
 
         /// EVPN route type filter (1..=6)
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=6))]
         route_type: Option<u32>,
 
         /// Route Distinguisher filter, e.g. "65000:100"
@@ -3875,6 +3875,17 @@ fn parse_cli(binary_name: &'static str) -> Cli {
         .map_err(with_command_tip)
         .and_then(|matches| Cli::from_arg_matches(&matches))
         .and_then(|cli| {
+            if let Command::Neighbor {
+                wide: true,
+                action: Some(_),
+                ..
+            } = &cli.command
+            {
+                return Err(command.error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--wide applies only to the neighbor list",
+                ));
+            }
             // The address precedes the action, so clap cannot require it for
             // some actions only.
             if let Command::Neighbor {

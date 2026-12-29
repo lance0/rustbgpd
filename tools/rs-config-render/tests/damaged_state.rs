@@ -657,6 +657,49 @@ fn fence_damage_refuses_and_hand_removal_recovers() {
 
 #[test]
 #[rustfmt::skip]
+fn prune_refuses_damaged_lifecycle_journals() {
+    let _guard = guard();
+    enum Kind { NewSchema, NonPrivate, Symlink, ForeignHost, ForeignHandle }
+    let rows = vec![
+        ("newer schema", Kind::NewSchema),
+        ("wrong mode", Kind::NonPrivate),
+        ("symlink", Kind::Symlink),
+        ("foreign host", Kind::ForeignHost),
+        ("foreign handle", Kind::ForeignHandle),
+    ];
+    for (label, kind) in rows {
+        let rig = Rig::new();
+        let mut value = rig.journal_value();
+        match kind {
+            Kind::NewSchema => { value["schema"] = "rustbgpd.ixp-manager.lifecycle/v2".into(); rig.write_journal(&value); }
+            Kind::NonPrivate => { rig.write_journal(&value); mode(&rig.path(JOURNAL), 0o644); }
+            Kind::Symlink => {
+                let saved = rig.root.join("saved-journal.json");
+                write(&saved, &serde_json::to_vec(&value).unwrap());
+                rig.write_journal(&value);
+                symlink_over(&rig.path(JOURNAL), &saved);
+            }
+            Kind::ForeignHost => {
+                let runtime = rig.root.join("foreign-ipv4"); private_dir(&runtime);
+                let state = runtime.join("activation"); private_dir(&state);
+                let foreign = Binding::new("foreign-ipv4", &runtime, &state, &rig.host, &format!("unix://{}/grpc.sock", runtime.display())).unwrap();
+                value["host"] = serde_json::to_value(foreign).unwrap();
+                rig.write_journal(&value);
+            }
+            Kind::ForeignHandle => { value["router_handle"] = "other-ipv4".into(); rig.write_journal(&value); }
+        }
+        let before = snapshot(&rig.root);
+        let output = rig.prune_cli(true);
+        failed(&output, 2, &[JOURNAL], label);
+        unchanged(&rig, &before, label);
+        fs::remove_file(rig.path(JOURNAL)).unwrap();
+        let output = rig.prune_cli(true);
+        assert_eq!(output.status.code(), Some(0), "{label}: {}", stderr(&output));
+    }
+}
+
+#[test]
+#[rustfmt::skip]
 fn journal_damage_refuses_and_hand_removal_recovers() {
     let _guard = guard();
     let rig = Rig::new();
@@ -853,6 +896,20 @@ fn prune_state_damage_refuses_and_repair_recovers() {
 
 #[test]
 #[rustfmt::skip]
+fn prune_refuses_altered_current_generation() {
+    let _guard = guard();
+    let rig = Rig::new();
+    let current = rig.current();
+    write(&rig.state.join(&current).join("config.toml"), b"corrupted = true\n");
+    let before = snapshot(&rig.root);
+    let output = rig.prune_cli(true);
+    failed(&output, 2, &["current", "generation"], "altered current");
+    unchanged(&rig, &before, "altered current");
+    assert_eq!(rig.current(), current);
+}
+
+#[test]
+#[rustfmt::skip]
 fn crash_between_writes_leftovers_are_ignored_and_cleaned() {
     let _guard = guard();
     let rig = Rig::new();
@@ -965,7 +1022,7 @@ fn state_directory_named_pipes_are_refused_without_blocking() {
     let result = wait(&generation_receipt, "prune generation receipt", move || {
         prune::prune(&prune::Options { state_dir: &state, keep: 0, apply: false, binding: &binding }).map(|_| ())
     });
-    assert!(result.is_ok(), "{result:?}");
+    assert!(matches!(result, Err(prune::Error::Refused(_))), "{result:?}");
     pipe_unchanged(&generation_receipt, ino);
 
     let rig = Rig::new();
@@ -1025,4 +1082,19 @@ fn rollback_with_corrupt_receipt_uses_explicit_target() {
     assert_eq!(rig.current(), previous);
     assert!(!rig.path(FENCE).exists());
     assert_eq!(rig.status_cli().1["advisory_receipt_status"], "rolled_back");
+}
+
+#[test]
+#[rustfmt::skip]
+fn status_reports_single_damaged_current_reason() {
+    let _guard = guard();
+    let rig = Rig::new();
+    let current = rig.current();
+    write(&rig.state.join(&current).join("config.toml"), b"corrupted = true\n");
+    let before = snapshot(&rig.root);
+    let (code, fields, text) = rig.status_cli();
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(fields["current"], "invalid (candidate file hash mismatch)");
+    unchanged(&rig, &before, "damaged current status");
+    assert_eq!(rig.current(), current);
 }

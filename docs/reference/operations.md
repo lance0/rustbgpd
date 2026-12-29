@@ -6439,8 +6439,9 @@ summary changes for the FIB / BLACKHOLE discard reconcilers
 (`dataplane_status_changed`) plus live per-route ADR-0061 FIB outcomes
 (`dataplane_route_installed`, `dataplane_route_withdrawn`,
 `dataplane_route_failed`), and BFD session events (`bfd_up`, `bfd_down`,
-`bfd_state_changed`). Prefix and family filters match route events and
-per-route FIB dataplane events; use `--category session` with peer and type
+`bfd_state_changed`). `events watch --family` accepts only IPv4 and IPv6
+unicast. Prefix and family filters match route events and per-route FIB
+dataplane events; use `--category session` with peer and type
 filters when watching session events, `--category policy` to watch policy /
 neighbor-set / peer-group / chain mutations accepted by the runtime, or
 `--category evpn` when watching EVPN route changes. Use `--category bfd` for

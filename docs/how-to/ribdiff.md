@@ -307,8 +307,10 @@ duplicates; multiplicity is compared):
   match the daemon's configured neighbor and ASN for a live comparison).
   A neighbor configured with `remote_asn = "external"` or `"internal"` is
   compared against the AS its session negotiated, and is incomparable while
-  that session is down. An interface-only neighbor is matched at its learned
-  link-local address (`fe80::2%swp1`) and is incomparable until it has one.
+  that session is down. For an interface-only neighbor, put the learned
+  link-local address without a zone (`fe80::2`) in the snapshot. Until the
+  session learns that address, the result is incomparable. A unique live
+  match supplies the interface automatically.
   When more than one peer uses the same address, select one interface with
   `--neighbor fe80::2%swp1`. A bare address or an omitted selector gives
   exit 2 and lists the matching peers. Compare each interface separately.

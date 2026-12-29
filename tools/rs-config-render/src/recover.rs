@@ -310,8 +310,9 @@ pub fn status(options: &StatusOptions<'_>) -> Result<Report, Error> {
         match &current {
             Ok(None) => "none".to_owned(),
             Ok(Some(target)) => target.clone(),
-            Err(activation::Error::Refused(reason)) => format!("invalid ({reason})"),
-            Err(error @ activation::Error::CurrentInvalid(_)) => format!("invalid ({error})"),
+            Err(activation::Error::Refused(reason) | activation::Error::CurrentInvalid(reason)) => {
+                format!("invalid ({reason})")
+            }
             Err(_) => "invalid".to_owned(),
         },
     );

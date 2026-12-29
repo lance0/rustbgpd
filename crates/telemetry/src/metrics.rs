@@ -2040,7 +2040,7 @@ impl BgpMetrics {
         let injection_lease_expiries = IntCounterVec::new(
             Opts::new(
                 "bgp_injection_lease_expiries_total",
-                "Injection lease generations that expired and had their owner's routes withdrawn (ADR-0141). The owner label takes at most 64 values per process, then _other.",
+                "Injection lease generations that expired, including empty leases (ADR-0141). The owner label takes at most 64 values per process, then _other.",
             ),
             &["owner"],
         )

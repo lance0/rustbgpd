@@ -1906,7 +1906,10 @@ fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor
     {
         let _ = writeln!(out, "route_reflector_client = {rr}");
     }
-    write_communities(out, neighbor.bird_communities);
+    // `interpret_rfc1997` has no effect on iBGP, and only eBGP has RS clients.
+    if neighbor.remote_asn != model.local_asn.map(RemoteAsn::Number) {
+        write_communities(out, neighbor.bird_communities);
+    }
     write_families(out, &neighbor.families);
     if neighbor_omits_ipv4(neighbor, group_ref) {
         out.push_str("disable_ipv4_unicast = true\n");

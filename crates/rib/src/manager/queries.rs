@@ -464,6 +464,18 @@ fn smallest_keys_after<K: Ord>(
     }
     heap.into_sorted_vec()
 }
+
+// A continuation with a known total stops after one page of matches, but
+// a residual filter may reject every remaining path. Count input rows.
+fn until_canceled<T>(
+    rows: impl Iterator<Item = T>,
+    mut canceled: impl FnMut() -> bool,
+) -> impl Iterator<Item = T> {
+    rows.enumerate()
+        .take_while(move |(index, _)| !canceled_at_stride(*index, &mut canceled))
+        .map(|(_, row)| row)
+}
+
 /// One bounded page over an unordered route iterator: the filter-matching
 /// routes with the `page_size` smallest identity keys strictly greater
 /// than `after`, ascending, plus the scope's total matching count.
@@ -1803,9 +1815,11 @@ impl RibManager {
                             });
                             if let Some(total) = total {
                                 Some(page_ordered_routes(
-                                    rib.iter_ordered_prefix_from(query.prefix, after).filter(
-                                        move |route| filter.is_none_or(|filter| filter(route)),
-                                    ),
+                                    until_canceled(
+                                        rib.iter_ordered_prefix_from(query.prefix, after),
+                                        canceled,
+                                    )
+                                    .filter(move |route| filter.is_none_or(|filter| filter(route))),
                                     total,
                                     page_size,
                                 ))
@@ -1847,9 +1861,11 @@ impl RibManager {
                                 .ribs
                                 .values()
                                 .map(|rib| {
-                                    rib.iter_ordered_prefix_from(query.prefix, after).filter(
-                                        move |route| filter.is_none_or(|filter| filter(route)),
+                                    until_canceled(
+                                        rib.iter_ordered_prefix_from(query.prefix, after),
+                                        canceled,
                                     )
+                                    .filter(move |route| filter.is_none_or(|filter| filter(route)))
                                 })
                                 .collect();
                             Some(page_merged_ordered_routes(iterators, total, page_size))
@@ -1931,6 +1947,9 @@ impl RibManager {
                 }
             };
             let Some(page) = scanned else { return };
+            if canceled() {
+                return;
+            }
             page
         } else {
             let family = ordered_family.and_then(|(family, _)| family);

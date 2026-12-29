@@ -276,13 +276,13 @@ Accept ==
             ELSE IF ~s.m.on THEN Popped
             ELSE IF ~Alive(s, p) \/ Pri = "idle" THEN Do(Popped, <<Task("drain", 0, "", 0), Task("recheck", p, "", 0)>>)
             ELSE IF s.m.pend # 0
-            THEN (IF (Pri = "up" /\ ~Admitted(s)) \/ s.ses[s.m.pend].st # "sent" THEN Popped
+            THEN (IF (Pri = "up" /\ ~Admitted(s)) \/ s.ses[s.m.pend].st \notin {"sent", "gone"} THEN Popped
                   ELSE IF ~Rule("renew-candidate") \/ (Pri = "up" /\ ~Rule("renew-reconnect")) THEN [Popped EXCEPT !.barred = TRUE]
                   ELSE LET y == DropCand(bound) IN [y EXCEPT !.m.todo = Append(@, Task("beside", 0, Pri, 0))])
             ELSE IF Pri = "up" THEN (IF Admitted(s) THEN cand(TRUE) ELSE Popped)
             ELSE IF Pri = "conf" THEN Do(cand(FALSE), <<Task("resolve", 0, "dump", 0)>>)
             ELSE cand(FALSE))
-Beside ==   \* the new candidate, once the silent one is gone
+Beside ==   \* the new candidate, once the silent or ended one is gone
     /\ Doing("beside")
     /\ LET n == New(s)
            y == [Popped EXCEPT !.ses[n] = Spawn(s, "sent", "armed"), !.m.pend = n, !.m.rst = Top.k = "up"]

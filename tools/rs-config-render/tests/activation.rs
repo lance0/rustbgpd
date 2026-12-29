@@ -1322,6 +1322,7 @@ mod prune {
         });
         let journal_path = rig.state.join("ixp-manager-lifecycle.json");
         fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        mode(&journal_path, 0o600);
         let plan = rig.prune(0, false).unwrap();
         assert_eq!(
             plan.kept,
