@@ -7301,8 +7301,11 @@ all-peers toggle:
   `dynamic_neighbor_limit` entries and evicts the oldest when full. If you
   later configure a static neighbor at that address, removing it drops the
   entry when the removal commits. A rolled-back deletion or a successful
-  replacement at the same address keeps the entry. A dynamic neighbor
-  without an entry, including an evicted one, is
+  replacement at the same address keeps the entry. If a transaction adds
+  a narrower range, a member accepted through it does not inherit the wider
+  range's saved requests. After rollback, the first matching connection
+  through the restored range gets any requests still saved for it. A dynamic
+  neighbor without an entry, including an evicted one, is
   accepted as a new peer with no graceful-shutdown intent; re-run
   `rbgp gshut --all` after it reconnects.
 

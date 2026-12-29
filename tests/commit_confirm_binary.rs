@@ -831,6 +831,123 @@ fn confirm_then_sigkill_retains_new_config_and_leaves_no_journal() {
     daemon.assert_still_running();
 }
 
+/// A crash during the confirm window, and a confirm followed by a crash, both
+/// start every neighbor from configuration. Runtime enable/disable toggles and
+/// graceful-shutdown drains do not survive, including the drain that
+/// `rbgp gshut --all` set on a neighbor the transaction deleted.
+#[test]
+fn boot_and_confirm_restart_discard_operator_state_for_config() {
+    const DELETED: &str = "203.0.113.10";
+    const DOWN: &str = "203.0.113.11";
+    const CLEARED: &str = "203.0.113.12";
+    let neighbors = |candidate: bool| {
+        let mut text = DYNAMIC_NEIGHBOR_EXTRA.to_owned();
+        for (address, down) in [(DELETED, false), (DOWN, true), (CLEARED, !candidate)] {
+            if candidate && address == DELETED {
+                continue;
+            }
+            use std::fmt::Write as _;
+            writeln!(
+                text,
+                "[[neighbors]]\naddress = \"{address}\"\nremote_asn = 65010\nadmin_down = {down}"
+            )
+            .unwrap();
+        }
+        text
+    };
+    for confirm in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let lab = lab(temp.path());
+        let runtime_dir = lab.journal_path.parent().unwrap();
+        for (path, candidate) in [(&lab.config_path, false), (&lab.candidate_path, true)] {
+            std::fs::write(path, base_toml(runtime_dir, &neighbors(candidate))).unwrap();
+        }
+        let daemon = lab.spawn("first.stderr.log");
+        let run = |args: &[&str]| {
+            let output = rbgp(&lab.grpc_addr, args);
+            assert!(
+                output.status.success(),
+                "rbgp {args:?} failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        };
+        let assert_state = |address: &str, admin: &str, drained: bool| {
+            let state = rbgp_json(&lab.grpc_addr, &["--json", "neighbor", address]);
+            assert_eq!(
+                state["admin_state"], admin,
+                "{address} admin state: {state}"
+            );
+            assert_eq!(
+                state["graceful_shutdown_advertise_intent"],
+                serde_json::json!(drained),
+                "{address} drain: {state}"
+            );
+        };
+
+        // Runtime toggles in the prior snapshot: disable a config-up peer and
+        // enable two config-down peers.
+        run(&["neighbor", DELETED, "disable"]);
+        run(&["neighbor", DOWN, "enable"]);
+        run(&["neighbor", CLEARED, "enable"]);
+        assert_state(DELETED, "operator_disabled", false);
+        assert_state(DOWN, "enabled", false);
+        assert_state(CLEARED, "enabled", false);
+
+        lab.apply_confirmed(&daemon, "op-window", "600");
+        assert!(
+            !rbgp(&lab.grpc_addr, &["--json", "neighbor", DELETED])
+                .status
+                .success(),
+            "the transaction deletes {DELETED}"
+        );
+        assert_state(DOWN, "enabled", false);
+        assert_state(CLEARED, "enabled", false);
+
+        // A drain set inside the window reaches the deleted neighbor and the
+        // live ones; a disable inside the window stays in force.
+        run(&["gshut", "--all", "--yes"]);
+        run(&["neighbor", CLEARED, "disable"]);
+        assert_state(DOWN, "enabled", true);
+        assert_state(CLEARED, "operator_disabled", true);
+
+        if confirm {
+            let confirmed = rbgp_json(
+                &lab.grpc_addr,
+                &["--json", "config", "confirm", "op-window"],
+            );
+            assert_eq!(
+                confirmed["confirmation"]["status"], "confirmed",
+                "{confirmed}"
+            );
+            // Confirm keeps the live runtime state; only the deleted
+            // neighbor's saved state goes with the trial.
+            assert_state(DOWN, "enabled", true);
+            assert_state(CLEARED, "operator_disabled", true);
+        }
+        daemon.sigkill();
+
+        let mut daemon = lab.spawn("second.stderr.log");
+        lab.assert_no_v3_authority("restart after the confirm window");
+        assert_state(DOWN, "config_admin_down", false);
+        if confirm {
+            assert!(
+                !rbgp(&lab.grpc_addr, &["--json", "neighbor", DELETED])
+                    .status
+                    .success(),
+                "the confirmed transaction keeps {DELETED} deleted"
+            );
+            assert_state(CLEARED, "enabled", false);
+            assert!(!daemon.stderr().contains("commit-confirm boot revert"));
+        } else {
+            assert_state(DELETED, "enabled", false);
+            assert_state(CLEARED, "config_admin_down", false);
+            assert!(daemon.stderr().contains("commit-confirm boot revert"));
+        }
+        daemon.assert_still_running();
+    }
+}
+
 #[test]
 fn orderly_stop_in_confirm_window_leaves_the_revert_to_boot() {
     let temp = tempfile::tempdir().expect("failed to create temp dir");

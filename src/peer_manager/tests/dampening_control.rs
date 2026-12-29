@@ -402,6 +402,40 @@ async fn capacity_disable_joins_both_producers_before_primary_barrier() {
     fixture.rib_task.abort();
 }
 
+/// Clearing configured maintenance must neither spend the operator's reset
+/// nor recreate the capacity block if the operator already released it.
+#[tokio::test]
+async fn capacity_reset_before_or_after_clearing_maintenance() {
+    use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
+
+    for reset_first in [false, true] {
+        let mut fixture = Box::pin(CapacityFixture::new()).await;
+        fixture.disable_and_free_capacity().await;
+        let mgr = &mut fixture.manager;
+        let peer = &fixture.peer;
+        for down in [true, false] {
+            let mut config = super::admin_down::forward_config(mgr, peer.address);
+            config.admin_down = down.then(|| "maintenance".into());
+            assert!(matches!(
+                Box::pin(mgr.hot_update_peer_in_place_owned(config)).await,
+                OwnedHotUpdatePeerOutcome::Success { .. }
+            ));
+            let released = reset_first && !down;
+            assert_eq!(mgr.peers[peer].enabled, released);
+            assert_eq!(fixture.admission.is_blocked(), !released);
+            if down == reset_first {
+                assert!(matches!(
+                    mgr.enable_peer_owned(peer.clone()).await,
+                    Outcome::Applied
+                ));
+                assert!(mgr.peers[peer].enabled);
+                assert!(!fixture.admission.is_blocked());
+            }
+        }
+        fixture.rib_task.abort();
+    }
+}
+
 #[tokio::test]
 async fn capacity_enable_waits_for_prepare_and_complete_acknowledgements() {
     let mut fixture = Box::pin(CapacityFixture::new()).await;

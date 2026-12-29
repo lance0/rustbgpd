@@ -132,7 +132,7 @@ impl Daemon {
 
     /// Apply `next`. `before_publish` runs after every runtime change and
     /// before the file is replaced; it returns whether that succeeds.
-    async fn apply<F: Future<Output = bool>>(
+    pub(super) async fn apply<F: Future<Output = bool>>(
         &mut self,
         next: &Config,
         confirm_id: &str,

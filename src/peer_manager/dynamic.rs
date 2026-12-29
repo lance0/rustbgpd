@@ -144,8 +144,12 @@ impl DeadLetteredPending {
         &self,
         accepted_range: Option<&AcceptedDynamicRange>,
         configured_asn: u32,
+        restoring: bool,
     ) -> bool {
-        !self.ends_with_trial
+        // Unmatched admission is closed while a snapshot is staged. Once
+        // rollback reopens it, the old range owns its saved work again,
+        // even before the controller finishes settling the trial limits.
+        (!self.ends_with_trial || restoring)
             && self.accepted_range.as_ref() == accepted_range
             && (configured_asn == 0 || configured_asn == self.remote_asn)
     }
@@ -784,7 +788,11 @@ impl PeerManager {
         let Some(managed) = self.peers.get(&peer_key) else {
             return;
         };
-        if !prev.applies_to(managed.accepted_dynamic_range.as_ref(), managed.remote_asn) {
+        if !prev.applies_to(
+            managed.accepted_dynamic_range.as_ref(),
+            managed.remote_asn,
+            self.undoing_trial().is_some(),
+        ) {
             self.end_dead_lettered_pending(peer_addr);
             return;
         }

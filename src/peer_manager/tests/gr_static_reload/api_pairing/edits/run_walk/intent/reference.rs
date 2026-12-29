@@ -55,8 +55,30 @@ pub(super) enum Event {
     /// Connect and exceed the prefix limit.
     Exceed,
     Close,
+    /// An administrative reset ends the connection, not the admin override.
+    Reset,
     /// The third crash of its session within ten minutes.
     Crash,
+}
+
+/// An absent listing is evidence of premature release, even if the abort
+/// could later recreate an identical neighbor.
+#[test]
+fn an_undoable_range_removal_cannot_hide_a_held_member() {
+    let start = super::START;
+    let removed = Shape {
+        wide: false,
+        ..start
+    };
+    let mut world = World::new(start, 0);
+    world.take(Event::Exceed);
+    for staged in world.begin(removed, true) {
+        assert!(!staged.agrees(None));
+        for pending in staged.publish() {
+            assert!(!pending.agrees(None));
+            assert!(pending.keep().iter().all(|end| end.agrees(None)));
+        }
+    }
 }
 
 /// A listed neighbor.
@@ -143,6 +165,13 @@ impl Peer {
 }
 
 impl World {
+    /// A static member's new session cancels the countdown, not the latch.
+    pub(super) fn replace_session(&mut self) {
+        let peer = self.peer.as_mut().expect("a static member");
+        peer.up = false;
+        peer.stop = peer.stop.map(|_| None);
+    }
+
     /// A daemon that has just started with `shape`.
     pub(super) fn new(shape: Shape, now: Seconds) -> Self {
         Self {
@@ -172,7 +201,7 @@ impl World {
     }
 
     /// A member that nothing holds goes with its session. A held one goes with
-    /// its range, once the change is final or before.
+    /// its range only once the change is final.
     fn released(mut self) -> Vec<Self> {
         let admitted = self.admitted();
         let Some(peer) = &mut self.peer else {
@@ -182,19 +211,14 @@ impl World {
         if admitted && peer.stop.flatten().is_some_and(|due| due <= self.now) {
             peer.stop = None;
         }
-        let peer = *peer;
-        let mut gone = self.clone();
-        match peer.range {
-            Some(_) if !peer.up && peer.held().is_none() => gone.leave(),
-            Some(_) if !peer.up && !admitted => {
-                gone.peer = None;
-                if self.undone.is_some() {
-                    return vec![gone, self];
-                }
+        if peer.range.is_some() && !peer.up {
+            if peer.held().is_none() {
+                self.leave();
+            } else if !admitted && self.undone.is_none() {
+                self.peer = None;
             }
-            _ => {}
         }
-        vec![gone]
+        vec![self]
     }
 
     fn connect(&mut self, exceed: bool) {
