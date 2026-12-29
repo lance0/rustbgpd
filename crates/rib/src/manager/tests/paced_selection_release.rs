@@ -1352,10 +1352,10 @@ async fn a_due_timer_advances_the_release_that_a_validation_update_waits_for() {
     start_release(&mut manager);
     for _ in 0..2 {
         tx.try_send(RibUpdate::ValidationTables {
-            update: rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
-                delta: None,
-            }
+            update: rustbgpd_rpki::RpkiTableUpdate::new(
+                Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+                None,
+            )
             .into(),
             admission: None,
         })
@@ -1385,16 +1385,16 @@ async fn a_waiting_validation_permit_does_not_block_an_update_or_get_lost_at_eof
     start_release(&mut m);
     let gate = Arc::new(tokio::sync::Semaphore::new(1));
     tx.try_send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::ValidationTableUpdate {
-            vrps: Some(rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
-                delta: None,
-            }),
-            aspas: Some(rustbgpd_rpki::AspaTableUpdate {
-                table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
-                changed_customer_asns: None,
-            }),
-        },
+        update: rustbgpd_rpki::ValidationTableUpdate::new(
+            Some(rustbgpd_rpki::RpkiTableUpdate::new(
+                Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+                None,
+            )),
+            Some(rustbgpd_rpki::AspaTableUpdate::new(
+                Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
+                None,
+            )),
+        ),
         admission: Some(gate.clone().try_acquire_owned().unwrap()),
     })
     .unwrap();
@@ -1426,10 +1426,10 @@ async fn a_waiting_validation_permit_does_not_block_an_update_or_get_lost_at_eof
 #[test]
 fn vrp_install_waits_for_older_release_selection_delivery_and_markers() {
     let manager = release_before_snapshot(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
-            delta: None,
-        }
+        update: rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+            None,
+        )
         .into(),
         admission: None,
     });
@@ -1439,10 +1439,10 @@ fn vrp_install_waits_for_older_release_selection_delivery_and_markers() {
 #[test]
 fn aspa_install_waits_for_older_release_selection_delivery_and_markers() {
     let manager = release_before_snapshot(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
-            changed_customer_asns: None,
-        }
+        update: rustbgpd_rpki::AspaTableUpdate::new(
+            Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
+            None,
+        )
         .into(),
         admission: None,
     });
@@ -2820,7 +2820,7 @@ fn a_canceled_stage_keeps_a_second_cache_update_behind_the_open_one() {
     };
     let table = |entries| Arc::new(VrpTable::new(entries));
     let up = |table, delta| RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate { table, delta }.into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(table, delta).into(),
         admission: None,
     };
     let first = table(vec![all(65001)]);
@@ -2886,7 +2886,7 @@ fn stage_then_waiter(walk: bool) {
             origin_asn: 65001,
         }]));
         manager.handle_update(RibUpdate::ValidationTables {
-            update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
+            update: rustbgpd_rpki::RpkiTableUpdate::new(table, None).into(),
             admission: None,
         });
         assert!(manager.validation_walk.is_some());
@@ -2928,18 +2928,14 @@ fn a_waiting_cache_update_keeps_its_place_before_a_newer_one() {
     let mut manager = gated_source(rx);
     start_release(&mut manager);
     let aspa = |table| RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table,
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(table, None).into(),
         admission: None,
     };
     tx.try_send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
-            delta: None,
-        }
+        update: rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+            None,
+        )
         .into(),
         admission: None,
     })

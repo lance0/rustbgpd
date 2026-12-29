@@ -427,26 +427,17 @@ async fn kept_in_both_families(
     });
     let (mut source, _) = establish_source_with(&mut mgr, open).await;
     send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
-    let reach = MpReachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        next_hop: "2001:db8::7".parse().unwrap(),
-        link_local_next_hop: None,
-        announced: vec![rustbgpd_wire::NlriEntry {
+    let reach = MpReachNlri::unicast(
+        Afi::Ipv6,
+        "2001:db8::7".parse().unwrap(),
+        vec![rustbgpd_wire::NlriEntry {
             path_id: 0,
             prefix: Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
                 "2001:db8:feed::".parse().unwrap(),
                 48,
             )),
         }],
-        flowspec_announced: vec![],
-        vpn_flowspec_announced: vec![],
-        vpn_announced: vec![],
-        labeled_announced: vec![],
-        rtc_announced: vec![],
-        evpn_announced: vec![],
-        bgpls_announced: vec![],
-    };
+    );
     let attrs = [
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath {

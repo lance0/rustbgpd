@@ -118,20 +118,11 @@ async fn explain_mp_overlap_distinguishes_add_path_ids() {
         PathAttribute::AsPath(AsPath {
             segments: vec![AsPathSegment::AsSequence(vec![65002])],
         }),
-        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: "2001:db8::2".parse().unwrap(),
-            link_local_next_hop: None,
-            announced: vec![nlri(8)],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+            Afi::Ipv6,
+            "2001:db8::2".parse().unwrap(),
+            vec![nlri(8)],
+        ))),
     ];
     session
         .process_update(UpdateMessage::build(
@@ -147,18 +138,9 @@ async fn explain_mp_overlap_distinguishes_add_path_ids() {
         unreachable!()
     };
     reach.announced[0] = nlri(7);
-    attrs.push(PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        withdrawn: vec![nlri(7), nlri(8)],
-        flowspec_withdrawn: vec![],
-        evpn_withdrawn: vec![],
-        bgpls_withdrawn: vec![],
-        labeled_withdrawn: vec![],
-        vpn_withdrawn: vec![],
-        rtc_withdrawn: vec![],
-        vpn_flowspec_withdrawn: vec![],
-    })));
+    attrs.push(PathAttribute::MpUnreachNlri(Box::new(
+        MpUnreachNlri::unicast(Afi::Ipv6, vec![nlri(7), nlri(8)]),
+    )));
     session
         .process_update(UpdateMessage::build(
             &[],
@@ -313,20 +295,11 @@ async fn denied_mp_add_path_replacements_preserve_sibling_and_deduplicate_overla
     };
 
     let mut attrs = base_attrs();
-    attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        next_hop: "2001:db8::2".parse().unwrap(),
-        link_local_next_hop: None,
-        announced: vec![nlri(11), nlri(22), nlri(33)],
-        flowspec_announced: vec![],
-        evpn_announced: vec![],
-        bgpls_announced: vec![],
-        labeled_announced: vec![],
-        vpn_announced: vec![],
-        rtc_announced: vec![],
-        vpn_flowspec_announced: vec![],
-    })));
+    attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+        Afi::Ipv6,
+        "2001:db8::2".parse().unwrap(),
+        vec![nlri(11), nlri(22), nlri(33)],
+    ))));
     session
         .process_update(UpdateMessage::build(
             &[],
@@ -350,32 +323,14 @@ async fn denied_mp_add_path_replacements_preserve_sibling_and_deduplicate_overla
     }])));
 
     let mut replacement_attrs = base_attrs();
-    replacement_attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        next_hop: "2001:db8::3".parse().unwrap(),
-        link_local_next_hop: None,
-        announced: vec![nlri(11), nlri(22)],
-        flowspec_announced: vec![],
-        evpn_announced: vec![],
-        bgpls_announced: vec![],
-        labeled_announced: vec![],
-        vpn_announced: vec![],
-        rtc_announced: vec![],
-        vpn_flowspec_announced: vec![],
-    })));
-    replacement_attrs.push(PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        withdrawn: vec![nlri(22)],
-        flowspec_withdrawn: vec![],
-        evpn_withdrawn: vec![],
-        bgpls_withdrawn: vec![],
-        labeled_withdrawn: vec![],
-        vpn_withdrawn: vec![],
-        rtc_withdrawn: vec![],
-        vpn_flowspec_withdrawn: vec![],
-    })));
+    replacement_attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+        Afi::Ipv6,
+        "2001:db8::3".parse().unwrap(),
+        vec![nlri(11), nlri(22)],
+    ))));
+    replacement_attrs.push(PathAttribute::MpUnreachNlri(Box::new(
+        MpUnreachNlri::unicast(Afi::Ipv6, vec![nlri(22)]),
+    )));
     session
         .process_update(UpdateMessage::build(
             &[],

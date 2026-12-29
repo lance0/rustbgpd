@@ -306,8 +306,8 @@ fn conditional_step(explanation: &ExplainAdvertisedRoute) -> &crate::update::Exp
 fn vrps(prefix: Ipv4Prefix, origins: &[u32]) -> RibUpdate {
     use rustbgpd_rpki::{VrpEntry, VrpTable};
     RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(VrpTable::new(
+        update: rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::new(VrpTable::new(
                 origins
                     .iter()
                     .map(|&origin_asn| VrpEntry {
@@ -318,8 +318,8 @@ fn vrps(prefix: Ipv4Prefix, origins: &[u32]) -> RibUpdate {
                     })
                     .collect(),
             )),
-            delta: None,
-        }
+            None,
+        )
         .into(),
         admission: None,
     }
@@ -451,13 +451,13 @@ async fn validation_aspa_condition_waits_for_the_complete_sweep() {
     set.settle_time = Duration::ZERO;
     let mut m = manager_with(install_set(set, &[TARGET]));
     let cache = |provider| RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::new(AspaTable::new(vec![AspaRecord {
+        update: rustbgpd_rpki::AspaTableUpdate::new(
+            Arc::new(AspaTable::new(vec![AspaRecord {
                 customer_asn: 65003,
                 provider_asns: vec![provider],
             }])),
-            changed_customer_asns: None,
-        }
+            None,
+        )
         .into(),
         admission: None,
     };
@@ -2385,7 +2385,7 @@ async fn release_condition(walk: bool, settle: Duration) -> String {
             origin_asn: 65001,
         }]));
         manager.handle_update(RibUpdate::ValidationTables {
-            update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
+            update: rustbgpd_rpki::RpkiTableUpdate::new(table, None).into(),
             admission: None,
         });
         assert!(manager.validation_walk.is_some());

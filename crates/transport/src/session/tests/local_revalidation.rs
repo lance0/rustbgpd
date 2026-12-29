@@ -27,10 +27,7 @@ fn vrp(addr: [u8; 4], origin_asn: u32) -> VrpEntry {
 }
 
 fn vrps(entries: Vec<VrpEntry>) -> ValidationSnapshot {
-    ValidationSnapshot {
-        vrp_table: Some(Arc::new(VrpTable::new(entries))),
-        aspa_table: None,
-    }
+    ValidationSnapshot::new(Some(Arc::new(VrpTable::new(entries))), None)
 }
 
 fn deny_invalid(rpki: bool) -> PolicyChain {
@@ -852,9 +849,9 @@ async fn retention_probe_leaves_policy_hit_counters_unchanged() {
 }
 
 fn aspa(records: Vec<(u32, u32)>) -> ValidationSnapshot {
-    ValidationSnapshot {
-        vrp_table: None,
-        aspa_table: Some(Arc::new(AspaTable::new(
+    ValidationSnapshot::new(
+        None,
+        Some(Arc::new(AspaTable::new(
             records
                 .into_iter()
                 .map(|(customer_asn, provider)| AspaRecord {
@@ -863,7 +860,7 @@ fn aspa(records: Vec<(u32, u32)>) -> ValidationSnapshot {
                 })
                 .collect(),
         ))),
-    }
+    )
 }
 
 #[tokio::test]
@@ -924,23 +921,14 @@ async fn aspa_change_revalidates_ipv6_and_add_path_locally() {
                 PathAttribute::AsPath(AsPath {
                     segments: vec![AsPathSegment::AsSequence(as_path)],
                 }),
-                PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                    afi: Afi::Ipv6,
-                    safi: Safi::Unicast,
-                    next_hop: "2001:db8::2".parse().unwrap(),
-                    link_local_next_hop: None,
-                    announced: vec![NlriEntry {
+                PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                    Afi::Ipv6,
+                    "2001:db8::2".parse().unwrap(),
+                    vec![NlriEntry {
                         path_id,
                         prefix: Prefix::V6(v6),
                     }],
-                    flowspec_announced: vec![],
-                    evpn_announced: vec![],
-                    bgpls_announced: vec![],
-                    vpn_announced: vec![],
-                    labeled_announced: vec![],
-                    rtc_announced: vec![],
-                    vpn_flowspec_announced: vec![],
-                })),
+                ))),
             ],
             true,
             true,
@@ -1017,10 +1005,7 @@ async fn ipv6_mp_reach_input_replays_with_its_next_hop() {
         origin_asn,
     };
     let mut f = fixture(
-        ValidationSnapshot {
-            vrp_table: Some(Arc::new(VrpTable::new(vec![covering(65099)]))),
-            aspa_table: None,
-        },
+        ValidationSnapshot::new(Some(Arc::new(VrpTable::new(vec![covering(65099)]))), None),
         deny_invalid(true),
     )
     .await;
@@ -1030,13 +1015,13 @@ async fn ipv6_mp_reach_input_replays_with_its_next_hop() {
     f.session.process_update(ipv6_announce(v6, 0)).await;
     assert_eq!(f.rib_routes(), (vec![], vec![]));
 
-    f.validation.send_replace(ValidationSnapshot {
-        vrp_table: Some(Arc::new(VrpTable::new(vec![
+    f.validation.send_replace(ValidationSnapshot::new(
+        Some(Arc::new(VrpTable::new(vec![
             covering(65099),
             covering(65002),
         ]))),
-        aspa_table: None,
-    });
+        None,
+    ));
     let delta = changed_vrps(vec![covering(65002)]);
     assert!(matches!(
         f.session.revalidate_import(&delta),

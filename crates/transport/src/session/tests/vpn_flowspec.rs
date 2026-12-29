@@ -43,15 +43,11 @@ async fn read_message(server: &mut tokio::net::TcpStream) -> Message {
 
 #[test]
 fn rfc7606_diagnostics_list_vpn_flowspec_nlri() {
-    let parsed = ParsedUpdate {
-        withdrawn: Vec::new(),
-        attributes: vec![
-            reach(Afi::Ipv4, vec![vpn_rule(Afi::Ipv4, 40)]),
-            unreach(Afi::Ipv4, vec![vpn_rule(Afi::Ipv4, 41)]),
-        ],
-        announced: Vec::new(),
-        bgpls_nlri_discarded: 0,
-    };
+    let mut parsed = ParsedUpdate::default();
+    parsed.attributes = vec![
+        reach(Afi::Ipv4, vec![vpn_rule(Afi::Ipv4, 40)]),
+        unreach(Afi::Ipv4, vec![vpn_rule(Afi::Ipv4, 41)]),
+    ];
     let rule = vpn_rule(Afi::Ipv4, 40).to_string();
     assert_eq!(
         super::inbound::treat_as_withdraw_summary(&parsed),

@@ -77,7 +77,7 @@ pub use aspa::{AspaRecord, AspaTable};
 pub use aspa_verify::{AspaInvalidHop, AspaVerificationResult};
 pub use rtr_client::{
     DEFAULT_MAX_CACHE_RECORDS, DEFAULT_MAX_TOTAL_RECORDS, EXPIRE_MAX_SECS as RTR_EXPIRE_MAX_SECS,
-    RecordBudget, RecordLimitKind, RtrClient, RtrClientConfig, VrpUpdate,
+    RecordBudget, RecordLimitKind, RtrClient, RtrClientConfig,
 };
 pub use vrp::{CoveringVrp, CoveringVrps, MAX_COVERING_VRPS, VrpEntry, VrpTable};
 pub use vrp_manager::{
@@ -129,6 +129,7 @@ pub fn rpki_origin(path: Option<&rustbgpd_wire::AsPath>, own_as: Option<u32>) ->
 /// the current snapshot when evaluating import policy.  The RIB manager
 /// keeps its own copy as the authoritative backstop.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ValidationSnapshot {
     /// Current VRP table for origin validation (RFC 6811); `None` means no
     /// table is loaded.
@@ -139,6 +140,14 @@ pub struct ValidationSnapshot {
 }
 
 impl ValidationSnapshot {
+    /// Construct a `ValidationSnapshot` from optional VRP and ASPA tables.
+    #[must_use]
+    pub const fn new(vrp_table: Option<Arc<VrpTable>>, aspa_table: Option<Arc<AspaTable>>) -> Self {
+        Self {
+            vrp_table,
+            aspa_table,
+        }
+    }
     /// Validate a route's origin against the VRP table (RFC 6811).
     ///
     /// Compute `origin_asn` with [`rpki_origin`] rather than

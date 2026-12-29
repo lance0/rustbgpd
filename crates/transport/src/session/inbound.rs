@@ -3011,12 +3011,11 @@ impl PeerSession {
                 attributes.extend(decoded);
             }
         }
-        involved_nlri(&ParsedUpdate {
-            withdrawn: decode(&update.withdrawn_routes),
-            attributes,
-            announced: decode(&update.nlri),
-            bgpls_nlri_discarded: 0,
-        })
+        let mut parsed = ParsedUpdate::default();
+        parsed.withdrawn = decode(&update.withdrawn_routes);
+        parsed.attributes = attributes;
+        parsed.announced = decode(&update.nlri);
+        involved_nlri(&parsed)
     }
 
     /// RFC 7606 §6 debugging facility: capture the entire malformed
@@ -3064,11 +3063,7 @@ impl PeerSession {
         parsed: ParsedUpdate,
         received_at: &RetainedTimes,
     ) {
-        let revised = rustbgpd_wire::RevisedParsedUpdate {
-            update: parsed,
-            malformed: Vec::new(),
-            coalesced_duplicates: 0,
-        };
+        let revised = rustbgpd_wire::RevisedParsedUpdate::new(parsed, Vec::new(), 0);
         Box::pin(self.process_decoded_update(None, revised, Vec::new(), false, Some(received_at)))
             .await;
     }
@@ -3582,94 +3577,49 @@ impl PeerSession {
                 malformed_disposition_label(applied),
             );
         }
-        // 3. End-of-RIB detection (RFC 4724 §2). An UPDATE that only became
-        // empty because malformed attributes were discarded is junk, not an
-        // EoR signal — require a clean decode.
-        if parsed.announced.is_empty() && parsed.withdrawn.is_empty() && malformed.is_empty() {
-            // IPv4 EoR: empty UPDATE (no NLRI, no withdrawn, no attributes).
-            // Gated on `(Ipv4, Unicast)` being negotiated — NOT on scoped
-            // link-local, because RFC 8950 keeps IPv4 unicast EoR on the
-            // classic empty UPDATE. When ignored, still drive `UpdateReceived`
-            // so the hold timer resets just like an unnegotiated MP EoR.
-            if parsed.attributes.is_empty() {
-                // An ignored optional non-transitive attribute can leave the
-                // parsed list empty. Only an empty wire UPDATE is a marker.
-                if update.is_some_and(|wire| wire.path_attributes.is_empty())
-                    && self.ipv4_unicast_negotiated()
-                {
-                    if let Some(suppressed) =
-                        self.marker_log_due(Afi::Ipv4, Safi::Unicast, MarkerLog::EorReceived)
-                    {
-                        info!(peer = %self.peer_label, family = "ipv4_unicast", suppressed, "received End-of-RIB");
-                    }
-                    self.received_eor_families
-                        .insert((Afi::Ipv4, Safi::Unicast));
-                    let _ = self.send_to_rib(RibUpdate::EndOfRib {
-                        peer: self.rib_peer(),
-                        session_id: self.session_identity.id,
-                        afi: Afi::Ipv4,
-                        safi: Safi::Unicast,
-                    });
-                }
-                if from_wire {
-                    self.drive_fsm(Event::UpdateReceived).await;
-                }
-                return;
-            }
-            // MP EoR: UPDATE with only an empty MP_UNREACH_NLRI (IPv6 unicast, FlowSpec, etc.)
-            // The decoder can drop every EVPN NLRI it carried (RFC 7606 §5.4
-            // unsupported types, RFC 9135 §9.1.1 zero-length MAC), so also
-            // require the raw attribute to encode none (RFC 4724 §2): its
-            // value is exactly the 3-octet AFI/SAFI. Other attributes the
-            // decoder ignored do not matter. A local replay is never an
-            // End-of-RIB marker.
-            if parsed.attributes.len() == 1
-                && update
-                    .and_then(|update| {
-                        raw_path_attribute(
-                            &update.path_attributes,
-                            rustbgpd_wire::constants::attr_type::MP_UNREACH_NLRI,
-                        )
-                    })
-                    .is_some_and(|attr| {
-                        let extended =
-                            attr[0] & rustbgpd_wire::constants::attr_flags::EXTENDED_LENGTH != 0;
-                        attr.len() == if extended { 4 } else { 3 } + 3
-                    })
-                && let Some(PathAttribute::MpUnreachNlri(mp)) = parsed.attributes.first()
-                && self.negotiated_families().contains(&(mp.afi, mp.safi))
-                && (mp.afi, mp.safi) != (Afi::Ipv4, Safi::Unicast)
-                && mp.withdrawn.is_empty()
-                && mp.flowspec_withdrawn.is_empty()
-                && mp.evpn_withdrawn.is_empty()
-                && mp.bgpls_withdrawn.is_empty()
-                && mp.vpn_withdrawn.is_empty()
-                && mp.labeled_withdrawn.is_empty()
-                && mp.rtc_withdrawn.is_empty()
-            {
-                if let Some(suppressed) =
-                    self.marker_log_due(mp.afi, mp.safi, MarkerLog::EorReceived)
-                {
+        // 3. End-of-RIB detection (RFC 4724 §2), as the decoder found it in
+        // the received bytes. A local replay is never a marker. RFC 8950 keeps
+        // the IPv4 unicast marker on the classic empty UPDATE, also where a
+        // scoped link-local session carries its routes in MP attributes.
+        if from_wire
+            && let Some((afi, safi)) = parsed.end_of_rib_family()
+            && self.negotiated_families().contains(&(afi, safi))
+        {
+            if let Some(suppressed) = self.marker_log_due(afi, safi, MarkerLog::EorReceived) {
+                if (afi, safi) == (Afi::Ipv4, Safi::Unicast) {
+                    info!(peer = %self.peer_label, family = "ipv4_unicast", suppressed, "received End-of-RIB");
+                } else {
                     info!(
                         peer = %self.peer_label,
-                        afi = ?mp.afi,
-                        safi = ?mp.safi,
+                        afi = ?afi,
+                        safi = ?safi,
                         suppressed,
                         "received End-of-RIB"
                     );
                 }
-                self.received_eor_families.insert((mp.afi, mp.safi));
-                let _ = self.send_to_rib(RibUpdate::EndOfRib {
-                    peer: self.rib_peer(),
-                    session_id: self.session_identity.id,
-                    afi: mp.afi,
-                    safi: mp.safi,
-                });
-                if from_wire {
-                    self.drive_fsm(Event::UpdateReceived).await;
-                }
-                return;
             }
+            self.received_eor_families.insert((afi, safi));
+            let _ = self.send_to_rib(RibUpdate::EndOfRib {
+                peer: self.rib_peer(),
+                session_id: self.session_identity.id,
+                afi,
+                safi,
+            });
+            self.drive_fsm(Event::UpdateReceived).await;
+            return;
+        }
+        // Nothing to apply: a marker for IPv4 unicast when it was not
+        // negotiated, or attributes that the decoder ignored. A received one
+        // still restarts the hold timer.
+        if parsed.announced.is_empty()
+            && parsed.withdrawn.is_empty()
+            && parsed.attributes.is_empty()
+            && malformed.is_empty()
+        {
+            if from_wire {
+                self.drive_fsm(Event::UpdateReceived).await;
+            }
+            return;
         }
         // 4. Build routes from body NLRI (IPv4) and MP-BGP NLRI
         let now = Instant::now();

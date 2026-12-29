@@ -1,9 +1,9 @@
 use super::{
-    Action, AddPathMode, Afi, Arc, Bytes, Duration, Event, IpAddr, Ipv4Addr,
-    MAX_GATE_HOLD_ADMISSIONS, MAX_PARKED_HOLD_RENEWALS, Message, NotificationCode,
-    PARKED_HOLD_PROBE, PeerDownReason, PeerSession, RibUpdate, Safi, SessionDownReason,
-    SessionLifecycleNotification, SessionNotification, SessionNotificationDirection, SessionRole,
-    SessionState, cease_subcode, debug, info, mpsc, warn,
+    Action, Afi, Arc, Bytes, Duration, Event, IpAddr, Ipv4Addr, MAX_GATE_HOLD_ADMISSIONS,
+    MAX_PARKED_HOLD_RENEWALS, Message, NotificationCode, PARKED_HOLD_PROBE, PeerDownReason,
+    PeerSession, RibUpdate, Safi, SessionDownReason, SessionLifecycleNotification,
+    SessionNotification, SessionNotificationDirection, SessionRole, SessionState, cease_subcode,
+    debug, info, mpsc, warn,
 };
 use crate::link::{LinkDown, LinkSnapshot};
 use rustbgpd_rib::update::ExactExportErrorCode;
@@ -1616,17 +1616,7 @@ impl PeerSession {
                         link_local_next_hop = neg.link_local_next_hop,
                         "session established"
                     );
-                    self.add_path_receive_families = neg
-                        .add_path_families
-                        .iter()
-                        .filter_map(|(family, mode)| {
-                            if matches!(mode, AddPathMode::Receive | AddPathMode::Both) {
-                                Some(*family)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
+                    self.add_path_receive_families = neg.add_path_receive_args().1;
 
                     // Compute sendable families: start from negotiated,
                     // then for eBGP remove IPv6 unicast if no valid

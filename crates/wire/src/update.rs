@@ -14,8 +14,8 @@ pub enum Ipv4UnicastMode {
     ///
     /// IPv4 announcements and withdrawals must already be carried in
     /// `MP_REACH_NLRI` / `MP_UNREACH_NLRI` attributes among the supplied
-    /// attributes; the `announced` and `withdrawn` slices passed to the
-    /// builder are ignored.
+    /// attributes; passing non-empty `announced` or `withdrawn` slices returns
+    /// [`EncodeError::ValueOutOfRange`] (and [`UpdateMessage::build`] panics).
     MpReach,
 }
 /// A decoded BGP UPDATE message (RFC 4271 §4.3).
@@ -36,7 +36,11 @@ pub struct UpdateMessage {
 ///
 /// Uses [`Ipv4NlriEntry`] to carry Add-Path path IDs alongside each prefix.
 /// For non-Add-Path peers, `path_id` is always 0.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// To build one by hand, start from [`ParsedUpdate::default`] and set the
+/// public fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParsedUpdate {
     /// Withdrawn IPv4 NLRI entries.
     pub withdrawn: Vec<Ipv4NlriEntry>,
@@ -50,10 +54,33 @@ pub struct ParsedUpdate {
     /// here — they abort the decode. Lets the session observe the otherwise
     /// silent drop with peer context.
     pub bgpls_nlri_discarded: u32,
+    /// The family of the End-of-RIB marker this UPDATE was on the wire.
+    end_of_rib: Option<(Afi, Safi)>,
+}
+
+impl ParsedUpdate {
+    /// The family whose End-of-RIB marker (RFC 4724 §2) this UPDATE is, or
+    /// `None` for every other UPDATE.
+    ///
+    /// - IPv4 unicast: an UPDATE without withdrawn routes, path attributes
+    ///   or NLRI.
+    /// - Every other family: an UPDATE whose only decoded attribute is an
+    ///   `MP_UNREACH_NLRI` that holds nothing after its AFI and SAFI.
+    ///
+    /// This describes the bytes that were received. An UPDATE that only
+    /// decodes to nothing, because an attribute was malformed or unknown or
+    /// because a withdrawal is of an unsupported type, is not a marker, and
+    /// neither is a value that you built or changed yourself. The marker can
+    /// name a family that the session did not negotiate: ignore it then.
+    #[must_use]
+    pub const fn end_of_rib_family(&self) -> Option<(Afi, Safi)> {
+        self.end_of_rib
+    }
 }
 /// A parsed UPDATE from [`UpdateMessage::parse_revised`]: the cleanly decoded
 /// parts plus the malformed attributes recovered per RFC 7606.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RevisedParsedUpdate {
     /// The parsed UPDATE. A successfully decoded attribute that fails
     /// validation may be retained in `update.attributes` for observation
@@ -64,6 +91,23 @@ pub struct RevisedParsedUpdate {
     pub malformed: Vec<crate::attribute::MalformedAttribute>,
     /// See [`crate::attribute::RevisedAttributeDecode::coalesced_duplicates`].
     pub coalesced_duplicates: u32,
+}
+
+impl RevisedParsedUpdate {
+    /// Construct a `RevisedParsedUpdate` from its components (for tests and
+    /// local replay).
+    #[must_use]
+    pub const fn new(
+        update: ParsedUpdate,
+        malformed: Vec<crate::attribute::MalformedAttribute>,
+        coalesced_duplicates: u32,
+    ) -> Self {
+        Self {
+            update,
+            malformed,
+            coalesced_duplicates,
+        }
+    }
 }
 impl UpdateMessage {
     /// Decode an UPDATE message body from a buffer.
@@ -161,12 +205,33 @@ impl UpdateMessage {
         } else {
             crate::nlri::decode_nlri_entries(&self.nlri)?
         };
+        let end_of_rib = self.end_of_rib(&attributes);
         Ok(ParsedUpdate {
             withdrawn,
             attributes,
             announced,
             bgpls_nlri_discarded,
+            end_of_rib,
         })
+    }
+    /// The End-of-RIB marker (RFC 4724 §2) that this UPDATE is, given what its
+    /// path attributes decoded to.
+    fn end_of_rib(&self, attributes: &[PathAttribute]) -> Option<(Afi, Safi)> {
+        const IPV4_UNICAST: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+        if !self.withdrawn_routes.is_empty() || !self.nlri.is_empty() {
+            return None;
+        }
+        match attributes {
+            // The decoder skips an unknown optional non-transitive attribute.
+            [] => self.path_attributes.is_empty().then_some(IPV4_UNICAST),
+            [PathAttribute::MpUnreachNlri(mp)] => {
+                let family = (mp.afi, mp.safi);
+                (family != IPV4_UNICAST
+                    && crate::attribute::mp_unreach_has_no_nlri(&self.path_attributes))
+                .then_some(family)
+            }
+            _ => None,
+        }
     }
     /// Parse the raw UPDATE with RFC 7606 revised error handling.
     ///
@@ -325,6 +390,12 @@ impl UpdateMessage {
         } else {
             crate::nlri::decode_nlri_entries(&self.nlri)?
         };
+        // A malformed attribute that was discarded leaves junk, not a marker.
+        let end_of_rib = decoded
+            .malformed
+            .is_empty()
+            .then(|| self.end_of_rib(&decoded.attributes))
+            .flatten();
         Ok((
             RevisedParsedUpdate {
                 update: ParsedUpdate {
@@ -332,6 +403,7 @@ impl UpdateMessage {
                     attributes: decoded.attributes,
                     announced,
                     bgpls_nlri_discarded: decoded.bgpls_nlri_discarded,
+                    end_of_rib,
                 },
                 malformed: decoded.malformed,
                 coalesced_duplicates: decoded.coalesced_duplicates,
@@ -405,8 +477,8 @@ impl UpdateMessage {
     ///
     /// With [`Ipv4UnicastMode::Body`], `announced` and `withdrawn` are encoded
     /// into the UPDATE body NLRI fields. With [`Ipv4UnicastMode::MpReach`],
-    /// those two slices are ignored and left out of the body; the caller must
-    /// already include the MP attributes.
+    /// those two slices must be empty and the caller must already include the
+    /// MP attributes.
     ///
     /// # Panics
     ///
@@ -441,9 +513,9 @@ impl UpdateMessage {
     /// `try_build` encodes all supplied prefixes into one `UpdateMessage`
     /// without enforcing the session's `max_message_len`; check
     /// [`Self::encoded_len`] and split large prefix lists across multiple
-    /// messages before calling [`Self::encode_with_limit`]. In
-    /// [`Ipv4UnicastMode::MpReach`], the `announced` and `withdrawn` slices
-    /// are ignored silently.
+    /// messages before calling [`Self::encode_with_limit`]. With
+    /// [`Ipv4UnicastMode::MpReach`], non-empty `announced` or `withdrawn`
+    /// slices return [`EncodeError::ValueOutOfRange`].
     ///
     /// # Errors
     ///
@@ -485,6 +557,14 @@ impl UpdateMessage {
         add_path: bool,
         ipv4_unicast_mode: Ipv4UnicastMode,
     ) -> Result<Self, EncodeError> {
+        if matches!(ipv4_unicast_mode, Ipv4UnicastMode::MpReach)
+            && (!announced.is_empty() || !withdrawn.is_empty())
+        {
+            return Err(EncodeError::ValueOutOfRange {
+                field: "Ipv4UnicastMode::MpReach body NLRI",
+                value: (announced.len() + withdrawn.len()).to_string(),
+            });
+        }
         let mut withdrawn_buf = Vec::new();
         if matches!(ipv4_unicast_mode, Ipv4UnicastMode::Body) {
             crate::nlri::try_encode_ipv4_entries(withdrawn, add_path, &mut withdrawn_buf)?;
@@ -745,7 +825,7 @@ mod tests {
     fn build_ipv4_mp_mode_omits_body_nlri() {
         use crate::attribute::{AsPath, AsPathSegment, MpReachNlri, Origin};
         use std::net::{IpAddr, Ipv6Addr};
-        let announced = vec![entry(Ipv4Prefix::new(
+        let announced = [entry(Ipv4Prefix::new(
             std::net::Ipv4Addr::new(10, 0, 0, 0),
             24,
         ))];
@@ -754,32 +834,16 @@ mod tests {
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65001])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv4,
-                safi: Safi::Unicast,
-                next_hop: IpAddr::V6(Ipv6Addr::LOCALHOST),
-                link_local_next_hop: None,
-                announced: vec![NlriEntry {
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv4,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                vec![NlriEntry {
                     path_id: 0,
                     prefix: Prefix::V4(announced[0].prefix),
                 }],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })),
+            ))),
         ];
-        let msg = UpdateMessage::build(
-            &announced,
-            &[],
-            &attrs,
-            true,
-            false,
-            Ipv4UnicastMode::MpReach,
-        );
+        let msg = UpdateMessage::build(&[], &[], &attrs, true, false, Ipv4UnicastMode::MpReach);
         assert!(msg.withdrawn_routes.is_empty());
         assert!(msg.nlri.is_empty());
         let parsed = msg.parse(true, false, &[]).unwrap();
@@ -797,6 +861,254 @@ mod tests {
         assert_eq!(mp.announced.len(), 1);
         assert_eq!(mp.announced[0].prefix, Prefix::V4(announced[0].prefix));
         assert_eq!(mp.next_hop, IpAddr::V6(Ipv6Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn mp_reach_rejects_non_empty_body_nlri() {
+        let entry = entry(Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        ));
+        let err_ann =
+            UpdateMessage::try_build(&[entry], &[], &[], true, false, Ipv4UnicastMode::MpReach)
+                .unwrap_err();
+        assert_eq!(
+            err_ann,
+            EncodeError::ValueOutOfRange {
+                field: "Ipv4UnicastMode::MpReach body NLRI",
+                value: "1".to_string(),
+            }
+        );
+
+        let err_wd =
+            UpdateMessage::try_build(&[], &[entry], &[], true, false, Ipv4UnicastMode::MpReach)
+                .unwrap_err();
+        assert_eq!(
+            err_wd,
+            EncodeError::ValueOutOfRange {
+                field: "Ipv4UnicastMode::MpReach body NLRI",
+                value: "1".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn end_of_rib_family_detects_ipv4_and_mp_markers() {
+        // 1. Empty wire UPDATE -> IPv4 unicast EoR
+        let empty = UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::new(),
+            nlri: Bytes::new(),
+        };
+        assert_eq!(
+            empty.parse(true, false, &[]).unwrap().end_of_rib_family(),
+            Some((Afi::Ipv4, Safi::Unicast))
+        );
+        assert_eq!(
+            empty
+                .parse_revised(true, false, false, &[])
+                .unwrap()
+                .update
+                .end_of_rib_family(),
+            Some((Afi::Ipv4, Safi::Unicast))
+        );
+
+        // 2. MP End-of-RIB for IPv6, FlowSpec, VPN FlowSpec, EVPN, RTC, BGP-LS, BGP-LS-VPN, VPNv4, Labeled
+        for (afi, safi) in [
+            (Afi::Ipv6, Safi::Unicast),
+            (Afi::Ipv4, Safi::FlowSpec),
+            (Afi::Ipv6, Safi::FlowSpec),
+            (Afi::Ipv4, Safi::FlowSpecVpn),
+            (Afi::L2Vpn, Safi::Evpn),
+            (Afi::Ipv4, Safi::RtConstrain),
+            (Afi::BgpLs, Safi::BgpLs),
+            (Afi::BgpLs, Safi::BgpLsVpn),
+            (Afi::Ipv4, Safi::MplsVpn),
+            (Afi::Ipv4, Safi::LabeledUnicast),
+        ] {
+            let afi_be = (afi as u16).to_be_bytes();
+            let wire = UpdateMessage {
+                withdrawn_routes: Bytes::new(),
+                path_attributes: Bytes::copy_from_slice(&[
+                    0x80, 15, 3, afi_be[0], afi_be[1], safi as u8,
+                ]),
+                nlri: Bytes::new(),
+            };
+            assert_eq!(
+                wire.parse(true, false, &[]).unwrap().end_of_rib_family(),
+                Some((afi, safi)),
+                "parse EoR for ({afi:?}, {safi:?})"
+            );
+            assert_eq!(
+                wire.parse_revised(true, false, false, &[])
+                    .unwrap()
+                    .update
+                    .end_of_rib_family(),
+                Some((afi, safi)),
+                "parse_revised EoR for ({afi:?}, {safi:?})"
+            );
+        }
+
+        // 3. MP EoR with ignored unknown optional non-transitive attr + extended-length MP_UNREACH
+        let mp_with_unknown = UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::from_static(&[
+                0x80, 254, 2, 0xaa, 0xbb, 0x90, 15, 0, 3, 0, 2, 1,
+            ]),
+            nlri: Bytes::new(),
+        };
+        assert_eq!(
+            mp_with_unknown
+                .parse_revised(true, false, false, &[])
+                .unwrap()
+                .update
+                .end_of_rib_family(),
+            Some((Afi::Ipv6, Safi::Unicast))
+        );
+    }
+
+    #[test]
+    fn end_of_rib_family_is_none_unless_the_received_bytes_are_a_marker() {
+        // Name, withdrawn routes, path attributes, and how many attributes
+        // and withdrawn VPN FlowSpec rules they decode to.
+        type Case<'a> = (&'a str, &'a [u8], &'a [u8], usize, usize);
+        let cases: &[Case] = &[
+            (
+                "ignored optional non-transitive attribute",
+                &[],
+                &[0x80, 254, 2, 0xaa, 0xbb],
+                0,
+                0,
+            ),
+            (
+                "discarded AGGREGATOR",
+                &[],
+                &[0xc0, 7, 5, 1, 2, 3, 4, 5],
+                0,
+                0,
+            ),
+            (
+                "discarded AGGREGATOR before an empty MP_UNREACH_NLRI",
+                &[],
+                &[0xc0, 7, 5, 1, 2, 3, 4, 5, 0x80, 15, 3, 0, 2, 1],
+                1,
+                0,
+            ),
+            (
+                "body withdrawal with an empty MP_UNREACH_NLRI",
+                &[8, 10],
+                &[0x80, 15, 3, 0, 2, 1],
+                1,
+                0,
+            ),
+            (
+                "MP_UNREACH_NLRI for IPv4 unicast",
+                &[],
+                &[0x80, 15, 3, 0, 1, 1],
+                1,
+                0,
+            ),
+            (
+                "ORIGIN before an empty MP_UNREACH_NLRI",
+                &[],
+                &[0x40, 1, 1, 0, 0x80, 15, 3, 0, 2, 1],
+                2,
+                0,
+            ),
+            (
+                "EVPN withdrawal of unsupported type 99",
+                &[],
+                &[0x80, 15, 7, 0, 25, 70, 99, 2, 0, 0],
+                1,
+                0,
+            ),
+            (
+                // A Node NLRI whose descriptor repeats the AS sub-TLV.
+                "BGP-LS withdrawal with a noncanonical descriptor",
+                &[],
+                &[
+                    0x80, 15, 36, 0x40, 0x04, 71, 0, 1, 0, 29, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+                    16, 2, 0, 0, 4, 0, 0, 0, 1, 2, 0, 0, 4, 0, 0, 0, 2,
+                ],
+                1,
+                0,
+            ),
+            (
+                // RD 0:0:1, destination prefix 10.0.0.0/8.
+                "VPN FlowSpec withdrawal",
+                &[],
+                &[
+                    0x80, 15, 15, 0, 1, 134, 11, 0, 0, 0, 0, 0, 0, 0, 1, 1, 8, 10,
+                ],
+                1,
+                1,
+            ),
+        ];
+        for &(name, withdrawn, attributes, decoded, vpn_flowspec) in cases {
+            let wire = UpdateMessage {
+                withdrawn_routes: Bytes::copy_from_slice(withdrawn),
+                path_attributes: Bytes::copy_from_slice(attributes),
+                nlri: Bytes::new(),
+            };
+            let mut parsed = wire.parse_revised(true, false, false, &[]).unwrap().update;
+            assert_eq!(parsed.attributes.len(), decoded, "{name}");
+            let rules = parsed.attributes.iter().map(|attr| match attr {
+                PathAttribute::MpUnreachNlri(mp) => mp.vpn_flowspec_withdrawn.len(),
+                _ => 0,
+            });
+            assert_eq!(rules.sum::<usize>(), vpn_flowspec, "{name}");
+            assert_eq!(parsed.end_of_rib_family(), None, "{name}");
+            if let Ok(parsed) = wire.parse(true, false, &[]) {
+                assert_eq!(parsed.end_of_rib_family(), None, "{name}");
+            }
+            // Removing what was decoded does not make a marker.
+            parsed.attributes.clear();
+            parsed.withdrawn.clear();
+            assert_eq!(parsed.end_of_rib_family(), None, "{name}");
+        }
+        assert_eq!(ParsedUpdate::default().end_of_rib_family(), None);
+    }
+
+    #[test]
+    fn mp_unicast_constructors_round_trip() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let nh = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap());
+        let pfx = NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(crate::Ipv6Prefix::new(
+                "2001:db8:1::".parse::<Ipv6Addr>().unwrap(),
+                48,
+            )),
+        };
+        let reach = crate::MpReachNlri::unicast(Afi::Ipv6, nh, vec![pfx]);
+        let unreach = crate::MpUnreachNlri::unicast(Afi::Ipv6, vec![pfx]);
+
+        let msg = UpdateMessage::try_build(
+            &[],
+            &[],
+            &[
+                PathAttribute::Origin(crate::Origin::Igp),
+                PathAttribute::AsPath(crate::AsPath { segments: vec![] }),
+                PathAttribute::MpReachNlri(Box::new(reach.clone())),
+                PathAttribute::MpUnreachNlri(Box::new(unreach.clone())),
+            ],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )
+        .unwrap();
+        let parsed = msg.parse(true, false, &[]).unwrap();
+        assert_eq!(parsed.end_of_rib_family(), None);
+        assert!(
+            parsed
+                .attributes
+                .contains(&PathAttribute::MpReachNlri(Box::new(reach)))
+        );
+        assert!(
+            parsed
+                .attributes
+                .contains(&PathAttribute::MpUnreachNlri(Box::new(unreach)))
+        );
     }
     #[test]
     fn build_withdrawal_only() {
@@ -836,7 +1148,7 @@ mod tests {
     #[test]
     fn build_mixed() {
         use crate::attribute::Origin;
-        let announced = vec![entry(Ipv4Prefix::new(
+        let announced = [entry(Ipv4Prefix::new(
             std::net::Ipv4Addr::new(10, 0, 0, 0),
             24,
         ))];

@@ -267,23 +267,14 @@ async fn strict_peer_next_hop_rejects_foreign_ipv4_mp_without_extended_nexthop()
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65002])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv4,
-                safi: Safi::Unicast,
-                next_hop: IpAddr::V4(next_hop),
-                link_local_next_hop: None,
-                announced: vec![NlriEntry {
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv4,
+                IpAddr::V4(next_hop),
+                vec![NlriEntry {
                     path_id: 0,
                     prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
                 }],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })),
+            ))),
         ];
         UpdateMessage::build(&[], &[], &attrs, true, false, Ipv4UnicastMode::MpReach)
     };
@@ -1171,20 +1162,11 @@ async fn strict_peer_ipv4_session_rejects_ipv6_mp_replacement() {
         PathAttribute::AsPath(AsPath {
             segments: vec![AsPathSegment::AsSequence(vec![65002])],
         }),
-        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: "2001:db8::2".parse().unwrap(),
-            link_local_next_hop: None,
-            announced: vec![NlriEntry { path_id: 0, prefix }],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+            Afi::Ipv6,
+            "2001:db8::2".parse().unwrap(),
+            vec![NlriEntry { path_id: 0, prefix }],
+        ))),
     ];
     session
         .process_update(UpdateMessage::build(
@@ -6347,20 +6329,11 @@ async fn import_without_next_hop_self_skips_local_addr_lookup_and_keeps_original
         PathAttribute::AsPath(AsPath {
             segments: vec![AsPathSegment::AsSequence(vec![65002])],
         }),
-        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V6(v6_nh),
-            link_local_next_hop: None,
-            announced: v6_prefixes,
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+            Afi::Ipv6,
+            IpAddr::V6(v6_nh),
+            v6_prefixes,
+        ))),
     ];
     let v6_update = UpdateMessage::build(&[], &[], &v6_attrs, true, false, Ipv4UnicastMode::Body);
 
@@ -6504,20 +6477,11 @@ async fn import_next_hop_self_resolves_once_per_update_for_ipv4_and_ipv6() {
         PathAttribute::AsPath(AsPath {
             segments: vec![AsPathSegment::AsSequence(vec![65002])],
         }),
-        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: "2001:db8::2".parse().unwrap(),
-            link_local_next_hop: None,
-            announced: v6_prefixes,
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+            Afi::Ipv6,
+            "2001:db8::2".parse().unwrap(),
+            v6_prefixes,
+        ))),
     ];
     let v6_update = UpdateMessage::build(&[], &[], &v6_attrs, true, false, Ipv4UnicastMode::Body);
 
@@ -6553,20 +6517,11 @@ async fn import_next_hop_self_ipv6_over_ipv4_preserves_rfc2545_and_resolves_once
         PathAttribute::AsPath(AsPath {
             segments: vec![AsPathSegment::AsSequence(vec![65002])],
         }),
-        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: received_v6_nh,
-            link_local_next_hop: None,
-            announced: v6_prefixes,
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+            Afi::Ipv6,
+            received_v6_nh,
+            v6_prefixes,
+        ))),
     ];
 
     for (local_ipv6_nexthop, expected_nh) in [
@@ -6683,23 +6638,14 @@ async fn import_next_hop_self_on_mp_encoded_ipv4_needs_extended_next_hop() {
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65002])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv4,
-                safi: Safi::Unicast,
-                link_local_next_hop: None,
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-                next_hop: received,
-                announced: vec![NlriEntry {
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv4,
+                received,
+                vec![NlriEntry {
                     path_id: 0,
                     prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)),
                 }],
-            })),
+            ))),
         ];
         session
             .process_update(UpdateMessage::build(

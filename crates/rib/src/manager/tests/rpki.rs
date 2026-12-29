@@ -144,10 +144,8 @@ fn aspa_cache_update_emits_one_bounded_completion_event() {
         tracing::callsite::rebuild_interest_cache();
         captured.lock().unwrap().clear();
 
-        manager.handle_aspa_cache_update(
-            table,
-            Some(crate::fast_hash::AspaAsnSet::from_iter([65003])),
-        );
+        manager
+            .handle_aspa_cache_update(table, Some(std::collections::HashSet::from_iter([65003])));
     });
 
     // Count *the* completion event, not this thread's global event volume.
@@ -224,7 +222,7 @@ fn aspa_delta_revalidates_only_intersecting_paths_across_segments() {
 
     manager.handle_aspa_cache_update(
         Arc::new(AspaTable::new(vec![])),
-        Some(crate::fast_hash::AspaAsnSet::from_iter([65010])),
+        Some(std::collections::HashSet::from_iter([65010])),
     );
 
     let states: Vec<_> = manager.ribs[&peer]
@@ -283,7 +281,7 @@ fn aspa_first_delta_forces_full_rescan() {
 
     manager.handle_aspa_cache_update(
         Arc::new(AspaTable::new(vec![])),
-        Some(crate::fast_hash::AspaAsnSet::from_iter([65010])),
+        Some(std::collections::HashSet::from_iter([65010])),
     );
     assert_eq!(
         manager.ribs[&peer].iter().next().unwrap().aspa_state,
@@ -463,7 +461,7 @@ fn aspa_delta_matches_full_rescan_on_deterministic_sequences() {
         }
         delta_manager.handle_aspa_cache_update(
             Arc::clone(&next),
-            Some(crate::fast_hash::AspaAsnSet::from_iter([customer])),
+            Some(std::collections::HashSet::from_iter([customer])),
         );
         full_manager.handle_aspa_cache_update(Arc::clone(&next), None);
         current = next;
@@ -719,10 +717,10 @@ async fn injected_empty_as_path_validates_against_rib_local_as_and_revalidates()
     };
 
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(VrpTable::new(vec![own_vrp.clone()])),
-            delta: None,
-        }
+        update: rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::new(VrpTable::new(vec![own_vrp.clone()])),
+            None,
+        )
         .into(),
         admission: None,
     })
@@ -754,10 +752,10 @@ async fn injected_empty_as_path_validates_against_rib_local_as_and_revalidates()
 
     // Delta VRP update replacing own_vrp with foreign_vrp must flip to Invalid.
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(VrpTable::new(vec![foreign_vrp.clone()])),
-            delta: Some(vec![own_vrp.clone(), foreign_vrp]),
-        }
+        update: rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::new(VrpTable::new(vec![foreign_vrp.clone()])),
+            Some(vec![own_vrp.clone(), foreign_vrp]),
+        )
         .into(),
         admission: None,
     })
@@ -772,11 +770,8 @@ async fn injected_empty_as_path_validates_against_rib_local_as_and_revalidates()
 
     // Full VRP update restoring own_vrp must flip back to Valid.
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(VrpTable::new(vec![own_vrp])),
-            delta: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(Arc::new(VrpTable::new(vec![own_vrp])), None)
+            .into(),
         admission: None,
     })
     .await
@@ -803,7 +798,7 @@ async fn routes_validated_on_insert_with_vrp_table() {
         origin_asn: 65001,
     }]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(table, None).into(),
         admission: None,
     })
     .await
@@ -882,7 +877,7 @@ async fn rpki_cache_update_revalidates_existing_routes() {
         origin_asn: 65001,
     }]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(table, None).into(),
         admission: None,
     })
     .await
@@ -961,7 +956,7 @@ async fn rpki_cache_update_changes_best_path() {
         origin_asn: 65002,
     }]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(table, None).into(),
         admission: None,
     })
     .await
@@ -1039,7 +1034,7 @@ async fn rpki_cache_update_invalid_demotes_best_path() {
         origin_asn: 65002,
     }]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(table, None).into(),
         admission: None,
     })
     .await
@@ -1112,11 +1107,7 @@ async fn ibgp_aspa_stays_unknown_on_insert_and_cache_revalidation() {
         provider_asns: vec![65002],
     }]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: valid_table,
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(valid_table, None).into(),
         admission: None,
     })
     .await
@@ -1160,11 +1151,7 @@ async fn ibgp_aspa_stays_unknown_on_insert_and_cache_revalidation() {
         provider_asns: vec![65099],
     }]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: invalid_table,
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(invalid_table, None).into(),
         admission: None,
     })
     .await
@@ -1230,11 +1217,7 @@ async fn aspa_cache_update_revalidates_with_stored_downstream_context() {
         },
     ]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table,
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(table, None).into(),
         admission: None,
     })
     .await
@@ -1309,7 +1292,7 @@ async fn rpki_cache_update_no_change_no_redistribution() {
         origin_asn: 65099,
     }]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(table, None).into(),
         admission: None,
     })
     .await
@@ -1344,21 +1327,15 @@ async fn validation_table_updates_release_their_admission_once_applied() {
     };
 
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(VrpTable::new(Vec::new())),
-            delta: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(Arc::new(VrpTable::new(Vec::new())), None)
+            .into(),
         admission: Some(take().await),
     })
     .await
     .unwrap();
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::new(AspaTable::new(Vec::new())),
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(Arc::new(AspaTable::new(Vec::new())), None)
+            .into(),
         admission: Some(take().await),
     })
     .await
@@ -2114,11 +2091,7 @@ async fn aspa_revalidation_keeps_each_route_session_context_across_gr_reconnect(
     tx.send(routes_received(vec![route])).await.unwrap();
 
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table,
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(table, None).into(),
         admission: None,
     })
     .await
@@ -2171,10 +2144,10 @@ fn session_snapshot(
     vrp: &Arc<rustbgpd_rpki::VrpTable>,
     aspa: &Arc<rustbgpd_rpki::AspaTable>,
 ) -> crate::update::ValidationProvenance {
-    crate::update::ValidationProvenance::from(&rustbgpd_rpki::ValidationSnapshot {
-        vrp_table: Some(Arc::clone(vrp)),
-        aspa_table: Some(Arc::clone(aspa)),
-    })
+    crate::update::ValidationProvenance::from(&rustbgpd_rpki::ValidationSnapshot::new(
+        Some(Arc::clone(vrp)),
+        Some(Arc::clone(aspa)),
+    ))
 }
 
 fn receive_batch(
@@ -2620,10 +2593,7 @@ fn batch_validated_against_a_vrp_table_the_rib_lacks_stores_not_found() {
         peer,
         vec![route],
         Some(crate::update::ValidationProvenance::from(
-            &rustbgpd_rpki::ValidationSnapshot {
-                vrp_table: Some(Arc::clone(&vrps)),
-                aspa_table: None,
-            },
+            &rustbgpd_rpki::ValidationSnapshot::new(Some(Arc::clone(&vrps)), None),
         )),
     );
     while manager.process_next_route_chunk() {}
@@ -2648,10 +2618,7 @@ fn batch_validated_against_an_aspa_table_the_rib_lacks_stores_unknown() {
         peer,
         vec![route],
         Some(crate::update::ValidationProvenance::from(
-            &rustbgpd_rpki::ValidationSnapshot {
-                vrp_table: None,
-                aspa_table: Some(Arc::clone(&aspa)),
-            },
+            &rustbgpd_rpki::ValidationSnapshot::new(None, Some(Arc::clone(&aspa))),
         )),
     );
     while manager.process_next_route_chunk() {}

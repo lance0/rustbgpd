@@ -611,20 +611,11 @@ async fn unread_run(
             )
         }
         Prefix::V6(_) => {
-            attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: own.next_hop,
-                link_local_next_hop: None,
-                announced: vec![rustbgpd_wire::NlriEntry { path_id: 0, prefix }],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })));
+            attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                own.next_hop,
+                vec![rustbgpd_wire::NlriEntry { path_id: 0, prefix }],
+            ))));
             UpdateMessage::build(&[], &[], &attrs, true, false, Ipv4UnicastMode::Body)
         }
     };

@@ -1853,26 +1853,17 @@ fn announce6_msgs(i: u32, prefixes: &[Ipv6Prefix]) -> Vec<Message> {
         .chunks(NLRI6_PER_MSG)
         .map(|chunk| {
             let mut attrs = common.clone();
-            attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: IpAddr::V6(stub_next_hop6(i)),
-                link_local_next_hop: None,
-                announced: chunk
+            attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                IpAddr::V6(stub_next_hop6(i)),
+                chunk
                     .iter()
                     .map(|p| NlriEntry {
                         path_id: 0,
                         prefix: Prefix::V6(*p),
                     })
                     .collect(),
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })));
+            ))));
             Message::Update(UpdateMessage::build(
                 &[],
                 &[],
@@ -1886,24 +1877,18 @@ fn announce6_msgs(i: u32, prefixes: &[Ipv6Prefix]) -> Vec<Message> {
 }
 
 fn withdraw6_msg(prefixes: &[Ipv6Prefix]) -> Message {
-    let attrs = [PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        withdrawn: prefixes
-            .iter()
-            .map(|p| NlriEntry {
-                path_id: 0,
-                prefix: Prefix::V6(*p),
-            })
-            .collect(),
-        flowspec_withdrawn: vec![],
-        evpn_withdrawn: vec![],
-        bgpls_withdrawn: vec![],
-        labeled_withdrawn: vec![],
-        vpn_withdrawn: vec![],
-        rtc_withdrawn: vec![],
-        vpn_flowspec_withdrawn: vec![],
-    }))];
+    let attrs = [PathAttribute::MpUnreachNlri(Box::new(
+        MpUnreachNlri::unicast(
+            Afi::Ipv6,
+            prefixes
+                .iter()
+                .map(|p| NlriEntry {
+                    path_id: 0,
+                    prefix: Prefix::V6(*p),
+                })
+                .collect(),
+        ),
+    ))];
     Message::Update(UpdateMessage::build(
         &[],
         &[],

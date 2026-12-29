@@ -159,26 +159,17 @@ fn mp_add_path_unicast_control() {
         .unwrap()
         .update;
     let mut attributes = clean.attributes;
-    attributes.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        next_hop: IpAddr::V6(Ipv6Addr::LOCALHOST),
-        link_local_next_hop: None,
-        announced: vec![NlriEntry {
+    attributes.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+        Afi::Ipv6,
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        vec![NlriEntry {
             path_id: 7,
             prefix: Prefix::V6(Ipv6Prefix::new(
                 Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0),
                 32,
             )),
         }],
-        flowspec_announced: Vec::new(),
-        evpn_announced: Vec::new(),
-        bgpls_announced: Vec::new(),
-        vpn_announced: Vec::new(),
-        labeled_announced: Vec::new(),
-        rtc_announced: Vec::new(),
-        vpn_flowspec_announced: vec![],
-    })));
+    ))));
     let update = UpdateMessage::build(&[], &[], &attributes, true, true, Ipv4UnicastMode::Body);
     let mut bytes = BytesMut::new();
     update.encode(&mut bytes).unwrap();

@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn mp_reach_nlri_no_body_next_hop_required_for_ebgp() {
         use crate::attribute::MpReachNlri;
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         use crate::nlri::{Ipv6Prefix, NlriEntry, Prefix};
         // eBGP UPDATE with MP_REACH_NLRI only (no body NLRI): NEXT_HOP not required
         let attrs = vec![
@@ -686,23 +686,14 @@ mod tests {
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65001])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: std::net::IpAddr::V6("2001:db8::1".parse().unwrap()),
-                link_local_next_hop: None,
-                announced: vec![NlriEntry {
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                std::net::IpAddr::V6("2001:db8::1".parse().unwrap()),
+                vec![NlriEntry {
                     path_id: 0,
                     prefix: Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32)),
                 }],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })),
+            ))),
         ];
         // has_nlri=true, has_body_nlri=false (only MP NLRI)
         assert!(validate_update_attributes(&attrs, true, false).is_ok());
@@ -710,7 +701,7 @@ mod tests {
     #[test]
     fn mixed_update_requires_body_next_hop() {
         use crate::attribute::MpReachNlri;
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         use crate::nlri::{Ipv6Prefix, NlriEntry, Prefix};
         // UPDATE with BOTH body NLRI and MP_REACH_NLRI but no NEXT_HOP attr
         let attrs = vec![
@@ -718,23 +709,14 @@ mod tests {
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65001])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: std::net::IpAddr::V6("2001:db8::1".parse().unwrap()),
-                link_local_next_hop: None,
-                announced: vec![NlriEntry {
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                std::net::IpAddr::V6("2001:db8::1".parse().unwrap()),
+                vec![NlriEntry {
                     path_id: 0,
                     prefix: Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32)),
                 }],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })),
+            ))),
         ];
         // has_nlri=true, has_body_nlri=true (body IPv4 NLRI present)
         // → should require NEXT_HOP for the body NLRI
@@ -745,26 +727,17 @@ mod tests {
     #[test]
     fn mp_reach_nlri_reject_unspecified_v6_next_hop() {
         use crate::attribute::MpReachNlri;
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         let attrs = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65001])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-                link_local_next_hop: None,
-                announced: vec![],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })),
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                vec![],
+            ))),
         ];
         let err = validate_update_attributes(&attrs, true, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
@@ -772,26 +745,17 @@ mod tests {
     #[test]
     fn mp_reach_nlri_reject_link_local_v6_next_hop() {
         use crate::attribute::MpReachNlri;
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         let attrs = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65001])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: std::net::IpAddr::V6("fe80::1".parse().unwrap()),
-                link_local_next_hop: None,
-                announced: vec![],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })),
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                std::net::IpAddr::V6("fe80::1".parse().unwrap()),
+                vec![],
+            ))),
         ];
         let err = validate_update_attributes(&attrs, true, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
@@ -976,26 +940,17 @@ mod tests {
     #[test]
     fn mp_reach_nlri_reject_loopback_v6_next_hop() {
         use crate::attribute::MpReachNlri;
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         let attrs = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65001])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-                link_local_next_hop: None,
-                announced: vec![],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })),
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                vec![],
+            ))),
         ];
         let err = validate_update_attributes(&attrs, true, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);

@@ -444,15 +444,15 @@ fn a_source_that_leaves_before_a_validation_walk_ends_goes_in_pages() {
         for pages in [false, true] {
             let (_tx, mut manager, mut out) = last_source(&[FAMILY], 2048, 2, false, None);
             manager.handle_update(RibUpdate::ValidationTables {
-                update: rustbgpd_rpki::RpkiTableUpdate {
-                    table: Arc::new(VrpTable::new(vec![VrpEntry {
+                update: rustbgpd_rpki::RpkiTableUpdate::new(
+                    Arc::new(VrpTable::new(vec![VrpEntry {
                         prefix: Ipv4Addr::UNSPECIFIED.into(),
                         prefix_len: 0,
                         max_len: 32,
                         origin_asn: 65001,
                     }])),
-                    delta: None,
-                }
+                    None,
+                )
                 .into(),
                 admission: None,
             });

@@ -17,14 +17,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 [dependencies]
 rustbgpd-wire.workspace = true
 smallvec.workspace = true
-socket2.workspace = true
+socket2 = { version = "0.6", default-features = false }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "sync", "time"] }
 tracing.workspace = true
-rustc-hash.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "test-util"] }
 criterion.workspace = true
 tikv-jemallocator.workspace = true
 

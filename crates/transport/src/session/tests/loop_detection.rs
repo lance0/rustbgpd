@@ -934,18 +934,9 @@ async fn rr_originator_loop_withdraws_mp_add_paths_before_gr_and_preserves_sibli
         session.config.peer.local_router_id,
     ));
     loop_attrs.push(reach(vec![nlri(11), nlri(22), nlri(44)]));
-    loop_attrs.push(PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        withdrawn: vec![nlri(22)],
-        flowspec_withdrawn: vec![],
-        evpn_withdrawn: vec![],
-        bgpls_withdrawn: vec![],
-        labeled_withdrawn: vec![],
-        vpn_withdrawn: vec![],
-        rtc_withdrawn: vec![],
-        vpn_flowspec_withdrawn: vec![],
-    })));
+    loop_attrs.push(PathAttribute::MpUnreachNlri(Box::new(
+        MpUnreachNlri::unicast(Afi::Ipv6, vec![nlri(22)]),
+    )));
     session
         .process_update(UpdateMessage::build(
             &[],

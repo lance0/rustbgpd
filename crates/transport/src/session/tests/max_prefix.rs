@@ -3096,23 +3096,14 @@ async fn add_path_receive_max_caps_ipv6_mp_nlri() {
                     PathAttribute::AsPath(AsPath {
                         segments: vec![AsPathSegment::AsSequence(vec![65002])],
                     }),
-                    PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                        afi: Afi::Ipv6,
-                        safi: Safi::Unicast,
-                        next_hop: "2001:db8::2".parse().unwrap(),
-                        link_local_next_hop: None,
-                        announced: vec![NlriEntry {
+                    PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                        Afi::Ipv6,
+                        "2001:db8::2".parse().unwrap(),
+                        vec![NlriEntry {
                             path_id,
                             prefix: Prefix::V6(prefix),
                         }],
-                        flowspec_announced: vec![],
-                        evpn_announced: vec![],
-                        bgpls_announced: vec![],
-                        labeled_announced: vec![],
-                        vpn_announced: vec![],
-                        rtc_announced: vec![],
-                        vpn_flowspec_announced: vec![],
-                    })),
+                    ))),
                 ],
                 true,
                 true,

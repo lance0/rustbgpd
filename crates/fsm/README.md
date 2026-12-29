@@ -82,10 +82,12 @@ wire decode results to its callers, so also read the
   reports it: `Absent` (no Role capability), `Assigned(BgpRole)` (the first
   assigned value), or `Unrecognized(Bytes)` (only unassigned or wrong-length
   values; holds the first one's raw bytes). `#[non_exhaustive]`
-- **`NegotiatedSession`** — post-OPEN capabilities: families, Add-Path modes,
-  `peer_paths_limits` / `effective_add_path_send_limits`, GR state, extended
-  message support, and `negotiated_orf_recv`, the negotiated families where
-  the peer may send Address-Prefix ORF entries (RFC 5291/5292)
+- **`NegotiatedSession`** — post-OPEN capabilities: families, Add-Path modes
+  (use `NegotiatedSession::add_path_receive_args()` to pass the receive flags to
+  `UpdateMessage::parse` / `parse_revised`), `peer_paths_limits` /
+  `effective_add_path_send_limits`, GR state, extended message support, and
+  `negotiated_orf_recv`, the negotiated families where the peer may send
+  Address-Prefix ORF entries (RFC 5291/5292)
 - **`PeerConfig::link_local_next_hop`** / **`NegotiatedSession::link_local_next_hop`** —
   advertise experimental Link-Local Next Hop capability 77 (`bool`, default
   `false`), and whether both speakers advertised it. The embedding transport

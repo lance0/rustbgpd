@@ -893,10 +893,10 @@ policy member { term rest { set local-pref 200; accept } }
                 .collect()
         };
         let validated = |page: &mut PrePolicyPage| {
-            let tables = rustbgpd_rpki::ValidationSnapshot {
-                vrp_table: Some(Arc::new(rustbgpd_rpki::VrpTable::new(vec![]))),
-                aspa_table: None,
-            };
+            let tables = rustbgpd_rpki::ValidationSnapshot::new(
+                Some(Arc::new(rustbgpd_rpki::VrpTable::new(vec![]))),
+                None,
+            );
             page.version = PrePolicyVersion::new((1, 1), Some(tables));
         };
         let withheld = |page: &mut PrePolicyPage| {
@@ -958,16 +958,16 @@ policy member { term rest { set local-pref 200; accept } }
             max_len: 24,
             origin_asn: 1,
         }]);
-        let snapshot = rustbgpd_rpki::ValidationSnapshot {
-            vrp_table: Some(Arc::new(vrps)),
-            // The path 65002 65010 is Valid: 65002 is 65010's provider.
-            aspa_table: Some(Arc::new(rustbgpd_rpki::AspaTable::new(vec![
+        // The path 65002 65010 is Valid: 65002 is 65010's provider.
+        let snapshot = rustbgpd_rpki::ValidationSnapshot::new(
+            Some(Arc::new(vrps)),
+            Some(Arc::new(rustbgpd_rpki::AspaTable::new(vec![
                 rustbgpd_rpki::AspaRecord {
                     customer_asn: 65_010,
                     provider_asns: vec![65_002],
                 },
             ]))),
-        };
+        );
         let (validation_tx, validation_rx) = tokio::sync::watch::channel(snapshot);
         let (rib_tx, mut rib_rx) = mpsc::channel(64);
         let handle = rustbgpd_transport::PeerHandle::spawn(

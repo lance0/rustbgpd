@@ -1903,12 +1903,9 @@ impl PeerSession {
                     Vec::new()
                 }
             };
-            let parsed = ParsedUpdate {
-                withdrawn: Vec::new(),
-                attributes,
-                announced,
-                bgpls_nlri_discarded: 0,
-            };
+            let mut parsed = ParsedUpdate::default();
+            parsed.attributes = attributes;
+            parsed.announced = announced;
             self.process_local_replay(parsed, &times).await;
             // The replay may have dropped the last route with this set.
             if let Some(store) = self.validation_retention.as_mut() {

@@ -3,7 +3,6 @@
 
 use super::paged::{A, B, PAGE, path, routes, withdraw};
 use super::*;
-use crate::fast_hash::AspaAsnSet;
 use crate::manager::vrp_validation::{ASPA_PREFIX_REFRESHES, VALIDATION_WORK};
 use rustbgpd_policy::{Policy, PolicyAction, PolicyChain, PolicyStatement, RouteModifications};
 use rustbgpd_rpki::{
@@ -79,7 +78,7 @@ fn update(old: &Pair, new: &Pair, full: (bool, bool)) -> RibUpdate {
     };
     let mut delta = missing(&old.vrps, &new.vrps);
     delta.extend(missing(&new.vrps, &old.vrps));
-    let changed: AspaAsnSet = old
+    let changed: std::collections::HashSet<u32> = old
         .aspas
         .keys()
         .chain(new.aspas.keys())
@@ -87,16 +86,12 @@ fn update(old: &Pair, new: &Pair, full: (bool, bool)) -> RibUpdate {
         .copied()
         .collect();
     RibUpdate::ValidationTables {
-        update: ValidationTableUpdate {
-            vrps: (old.vrps != new.vrps).then(|| RpkiTableUpdate {
-                table: delta_table(&new.vrps),
-                delta: (!full.0).then_some(delta),
-            }),
-            aspas: (old.aspas != new.aspas).then(|| AspaTableUpdate {
-                table: new.aspa_table(),
-                changed_customer_asns: (!full.1).then_some(changed),
-            }),
-        },
+        update: ValidationTableUpdate::new(
+            (old.vrps != new.vrps)
+                .then(|| RpkiTableUpdate::new(delta_table(&new.vrps), (!full.0).then_some(delta))),
+            (old.aspas != new.aspas)
+                .then(|| AspaTableUpdate::new(new.aspa_table(), (!full.1).then_some(changed))),
+        ),
         admission: None,
     }
 }

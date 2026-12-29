@@ -8,6 +8,24 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 - **Breaking:** `AcceptedCacheState` gains the public field
   `effective_expire_seconds`: the lifetime of the retained data from its
   accepted End of Data, after the RFC 8210 maximum and the configured ceiling.
+- **Breaking:** `VrpUpdate` and `VrpManager::connected_servers` are no longer
+  public. No public function took or returned a `VrpUpdate`. For the state of
+  each cache, use `CacheQueryHandle::list`.
+- **Breaking:** `AspaTableUpdate::changed_customer_asns` is a
+  `std::collections::HashSet<u32>` with the default hasher in place of an
+  `FxHashSet<u32>` from `rustc-hash`, which is no longer a dependency. If you
+  look it up for many routes, copy it into a set with a faster hasher.
+- **Breaking:** `AcceptedCacheState`, `CacheState`, `CacheList`,
+  `ValidationTableUpdate`, `RpkiTableUpdate`, `AspaTableUpdate`,
+  `ValidationSnapshot` and `RtrClientConfig` are `#[non_exhaustive]`. Add `..`
+  to patterns. In place of a struct literal, call `RtrClientConfig::new`,
+  which sets the RFC 8210 §6 default timers, and assign the fields that you
+  want to change, or call `new` on the snapshot or on one of the update types.
+  The three cache state types have no constructor.
+- **Breaking:** The crate enables only the `io-util`, `macros`, `net`, `sync`
+  and `time` features of `tokio`, and no feature of `socket2`. Before, it
+  enabled `full` and `all`. Enable what your own code uses, such as `rt` or
+  `rt-multi-thread`, in your own manifest.
 - **Breaking:** Uses `rustbgpd-wire` 0.31. Upgrade direct wire dependencies to
   0.31, and `rustbgpd-fsm` to 0.18 if you share wire types with it.
 - `RtrClient` enables TCP keepalives on its connections, removes expired data

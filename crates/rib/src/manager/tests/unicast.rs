@@ -5081,7 +5081,7 @@ async fn install_vrp_10_0_0_0_24_as65000(tx: &mpsc::Sender<RibUpdate>) {
         },
     ]));
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(table, None).into(),
         admission: None,
     })
     .await

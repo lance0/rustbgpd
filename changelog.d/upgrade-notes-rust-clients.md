@@ -11,8 +11,16 @@
   and keep the old table for a `None` field. If you use only VRPs, ignore
   `aspas`. See the [crate changelog](../crates/rpki/CHANGELOG.md) and
   [embedding guide](../docs/reference/embedding.md).
-- `rustbgpd-wire` 0.31.0 changes no function signature, but it decodes and
-  encodes some inputs differently. Labels in labeled-unicast and VPN routes
+- In a program that uses `rustbgpd-wire` 0.31.0 or `rustbgpd-rpki` 0.13.0, add
+  `..` to patterns on the result and configuration structs that are now
+  `#[non_exhaustive]`, and replace struct literals of them. Drop the `is_ebgp`
+  argument of the `validate_update_attributes` functions. Pass no body prefixes
+  with `Ipv4UnicastMode::MpReach`. Enable the `tokio` features that your own
+  code uses, because `rustbgpd-rpki` no longer enables all of them. The
+  changelogs of the [wire](../crates/wire/CHANGELOG.md) and
+  [rpki](../crates/rpki/CHANGELOG.md) crates name each type and its
+  replacement.
+- `rustbgpd-wire` 0.31.0 decodes and encodes some inputs differently. Labels in labeled-unicast and VPN routes
   always have `traffic_class` 0 when decoded, and the encoders clear the
   reserved label bits: a nonzero `traffic_class` up to 7 is accepted but not
   sent. The withdrawal decoders accept the `0x800000` and `0x000000`

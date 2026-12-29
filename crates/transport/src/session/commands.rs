@@ -2417,23 +2417,9 @@ impl PeerSession {
                     })
                     .unwrap_or_default();
                 peer_gr_families.sort_by_key(|(afi, safi)| (*afi as u16, *safi as u8));
-                let mut add_path_receive_families = neg
-                    .map(|negotiated| {
-                        negotiated
-                            .add_path_families
-                            .iter()
-                            .filter_map(|(family, mode)| {
-                                matches!(
-                                    mode,
-                                    rustbgpd_wire::AddPathMode::Receive
-                                        | rustbgpd_wire::AddPathMode::Both
-                                )
-                                .then_some(*family)
-                            })
-                            .collect::<Vec<_>>()
-                    })
+                let add_path_receive_families = neg
+                    .map(|negotiated| negotiated.add_path_receive_args().1)
                     .unwrap_or_default();
-                add_path_receive_families.sort_by_key(|(afi, safi)| (*afi as u16, *safi as u8));
                 let state = WarmCheckpointSessionState {
                     fsm_state: self.fsm.state(),
                     peer_asn: neg.map(|negotiated| negotiated.peer_asn),

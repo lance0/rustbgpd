@@ -836,18 +836,9 @@ async fn a_standard_size_update_of_short_prefixes_is_split_by_rows() {
         })
         .collect();
     assert_eq!((v4.len(), v6.len()), (511, 1_026));
-    let attrs = vec![PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        withdrawn: v6,
-        flowspec_withdrawn: vec![],
-        evpn_withdrawn: vec![],
-        bgpls_withdrawn: vec![],
-        labeled_withdrawn: vec![],
-        vpn_withdrawn: vec![],
-        rtc_withdrawn: vec![],
-        vpn_flowspec_withdrawn: vec![],
-    }))];
+    let attrs = vec![PathAttribute::MpUnreachNlri(Box::new(
+        MpUnreachNlri::unicast(Afi::Ipv6, v6),
+    ))];
     let update = UpdateMessage::build(&[], &v4, &attrs, true, false, Ipv4UnicastMode::Body);
     let wire = rustbgpd_wire::encode_message(&Message::Update(update.clone())).unwrap();
     assert_eq!(wire.len(), 3_617, "a standard-size message");

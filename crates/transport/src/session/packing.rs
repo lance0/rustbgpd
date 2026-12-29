@@ -401,9 +401,7 @@ fn tally(entries: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustbgpd_wire::{
-        Afi, Ipv4UnicastMode, Ipv6Prefix, MpReachNlri, Origin, PathAttribute, Safi,
-    };
+    use rustbgpd_wire::{Afi, Ipv4UnicastMode, Ipv6Prefix, MpReachNlri, Origin, PathAttribute};
     use std::net::{IpAddr, Ipv6Addr};
 
     fn entries(count: u32) -> Vec<NlriEntry> {
@@ -436,20 +434,11 @@ mod tests {
     #[test]
     fn overhead_is_the_same_on_both_sides_of_the_extended_length_header() {
         let reach_attr = |count| {
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: IpAddr::V6(Ipv6Addr::LOCALHOST),
-                link_local_next_hop: None,
-                announced: entries(count),
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            }))
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                entries(count),
+            )))
         };
         let reach = |count| message(reach_attr(count));
         let (short, long, near_max) = (reach(1), reach(100), reach(9_300));

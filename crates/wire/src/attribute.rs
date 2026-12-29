@@ -226,6 +226,28 @@ pub struct MpReachNlri {
     /// for AFI 1/2 / SAFI 134.
     pub vpn_flowspec_announced: Vec<crate::flowspec::VpnFlowSpecRule>,
 }
+
+impl MpReachNlri {
+    /// Construct a plain unicast (`Safi::Unicast`) `MP_REACH_NLRI` without
+    /// specifying empty vectors for unrelated address families.
+    #[must_use]
+    pub const fn unicast(afi: Afi, next_hop: IpAddr, announced: Vec<NlriEntry>) -> Self {
+        Self {
+            afi,
+            safi: Safi::Unicast,
+            next_hop,
+            link_local_next_hop: None,
+            announced,
+            flowspec_announced: Vec::new(),
+            evpn_announced: Vec::new(),
+            bgpls_announced: Vec::new(),
+            vpn_announced: Vec::new(),
+            labeled_announced: Vec::new(),
+            rtc_announced: Vec::new(),
+            vpn_flowspec_announced: Vec::new(),
+        }
+    }
+}
 /// RFC 4760 `MP_UNREACH_NLRI` attribute (type 15).
 ///
 /// Uses [`NlriEntry`] to carry Add-Path path IDs alongside each prefix.
@@ -258,6 +280,26 @@ pub struct MpUnreachNlri {
     /// VPN `FlowSpec` NLRI rules withdrawn (RFC 8955 §8). Populated only for
     /// AFI 1/2 / SAFI 134.
     pub vpn_flowspec_withdrawn: Vec<crate::flowspec::VpnFlowSpecRule>,
+}
+
+impl MpUnreachNlri {
+    /// Construct a plain unicast (`Safi::Unicast`) `MP_UNREACH_NLRI` without
+    /// specifying empty vectors for unrelated address families.
+    #[must_use]
+    pub const fn unicast(afi: Afi, withdrawn: Vec<NlriEntry>) -> Self {
+        Self {
+            afi,
+            safi: Safi::Unicast,
+            withdrawn,
+            flowspec_withdrawn: Vec::new(),
+            evpn_withdrawn: Vec::new(),
+            bgpls_withdrawn: Vec::new(),
+            vpn_withdrawn: Vec::new(),
+            labeled_withdrawn: Vec::new(),
+            rtc_withdrawn: Vec::new(),
+            vpn_flowspec_withdrawn: Vec::new(),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MpNlriFamily {
@@ -1196,6 +1238,17 @@ fn split_next_attribute_mp_aware<'a>(
         }
     })
 }
+/// Whether the `MP_UNREACH_NLRI` in `buf` holds only its AFI and SAFI. The
+/// decoder can drop withdrawals it does not support, so an empty decoded
+/// attribute does not prove that none were sent.
+pub(crate) fn mp_unreach_has_no_nlri(mut buf: &[u8]) -> bool {
+    while let Ok((_, type_code, value)) = split_next_attribute(&mut buf) {
+        if type_code == attr_type::MP_UNREACH_NLRI {
+            return value.len() == 3;
+        }
+    }
+    false
+}
 /// A malformed path attribute recovered during [`decode_path_attributes_revised`].
 ///
 /// Carries enough context for the session layer to log the malformation and
@@ -1213,6 +1266,7 @@ pub struct MalformedAttribute {
 /// Result of [`decode_path_attributes_revised`]: the attributes that decoded
 /// cleanly plus the malformations recovered per RFC 7606.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RevisedAttributeDecode {
     /// Attributes that decoded successfully. An attribute that fails validation
     /// may be retained here for observation alongside its treat-as-withdraw
@@ -6006,14 +6060,12 @@ mod tests {
     }
     #[test]
     fn mp_reach_nlri_ipv6_roundtrip() {
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         use crate::nlri::{Ipv6Prefix, Prefix};
-        let mp = MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V6("2001:db8::1".parse().unwrap()),
-            link_local_next_hop: None,
-            announced: vec![
+        let mp = MpReachNlri::unicast(
+            Afi::Ipv6,
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            vec![
                 nlri(Prefix::V6(Ipv6Prefix::new(
                     "2001:db8:1::".parse().unwrap(),
                     48,
@@ -6023,14 +6075,7 @@ mod tests {
                     48,
                 ))),
             ],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        };
+        );
         let attrs = vec![PathAttribute::MpReachNlri(Box::new(mp.clone()))];
         let mut buf = Vec::new();
         encode_path_attributes(&attrs, &mut buf, true, false).unwrap();
@@ -6040,23 +6085,15 @@ mod tests {
     }
     #[test]
     fn mp_unreach_nlri_ipv6_roundtrip() {
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         use crate::nlri::{Ipv6Prefix, Prefix};
-        let mp = MpUnreachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            withdrawn: vec![nlri(Prefix::V6(Ipv6Prefix::new(
+        let mp = MpUnreachNlri::unicast(
+            Afi::Ipv6,
+            vec![nlri(Prefix::V6(Ipv6Prefix::new(
                 "2001:db8:1::".parse().unwrap(),
                 48,
             )))],
-            flowspec_withdrawn: vec![],
-            evpn_withdrawn: vec![],
-            bgpls_withdrawn: vec![],
-            labeled_withdrawn: vec![],
-            vpn_withdrawn: vec![],
-            rtc_withdrawn: vec![],
-            vpn_flowspec_withdrawn: vec![],
-        };
+        );
         let attrs = vec![PathAttribute::MpUnreachNlri(Box::new(mp.clone()))];
         let mut buf = Vec::new();
         encode_path_attributes(&attrs, &mut buf, true, false).unwrap();
@@ -6174,25 +6211,16 @@ mod tests {
     }
     #[test]
     fn mp_reach_nlri_ipv4_roundtrip() {
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         use crate::nlri::Prefix;
-        let mp = MpReachNlri {
-            afi: Afi::Ipv4,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            link_local_next_hop: None,
-            announced: vec![nlri(Prefix::V4(crate::nlri::Ipv4Prefix::new(
+        let mp = MpReachNlri::unicast(
+            Afi::Ipv4,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            vec![nlri(Prefix::V4(crate::nlri::Ipv4Prefix::new(
                 Ipv4Addr::new(10, 1, 0, 0),
                 16,
             )))],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        };
+        );
         let attrs = vec![PathAttribute::MpReachNlri(Box::new(mp.clone()))];
         let mut buf = Vec::new();
         encode_path_attributes(&attrs, &mut buf, true, false).unwrap();
@@ -6201,25 +6229,16 @@ mod tests {
     }
     #[test]
     fn mp_reach_nlri_ipv4_with_ipv6_nexthop_roundtrip() {
-        use crate::capability::{Afi, Safi};
+        use crate::capability::Afi;
         use crate::nlri::Prefix;
-        let mp = MpReachNlri {
-            afi: Afi::Ipv4,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V6("2001:db8::1".parse().unwrap()),
-            link_local_next_hop: None,
-            announced: vec![nlri(Prefix::V4(crate::nlri::Ipv4Prefix::new(
+        let mp = MpReachNlri::unicast(
+            Afi::Ipv4,
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            vec![nlri(Prefix::V4(crate::nlri::Ipv4Prefix::new(
                 Ipv4Addr::new(10, 1, 0, 0),
                 16,
             )))],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        };
+        );
         let attrs = vec![PathAttribute::MpReachNlri(Box::new(mp.clone()))];
         let mut buf = Vec::new();
         encode_path_attributes(&attrs, &mut buf, true, false).unwrap();
@@ -6228,40 +6247,21 @@ mod tests {
     }
     #[test]
     fn mp_reach_nlri_type_code_and_flags() {
-        use crate::capability::{Afi, Safi};
-        let attr = PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            link_local_next_hop: None,
-            announced: vec![],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        }));
+        use crate::capability::Afi;
+        let attr = PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+            Afi::Ipv6,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            vec![],
+        )));
         assert_eq!(attr.type_code(), 14);
         // RFC 4760 §3: MP_REACH_NLRI is optional non-transitive
         assert_eq!(attr.flags(), attr_flags::OPTIONAL);
     }
     #[test]
     fn mp_unreach_nlri_type_code_and_flags() {
-        use crate::capability::{Afi, Safi};
-        let attr = PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            withdrawn: vec![],
-            flowspec_withdrawn: vec![],
-            evpn_withdrawn: vec![],
-            bgpls_withdrawn: vec![],
-            labeled_withdrawn: vec![],
-            vpn_withdrawn: vec![],
-            rtc_withdrawn: vec![],
-            vpn_flowspec_withdrawn: vec![],
-        }));
+        use crate::capability::Afi;
+        let attr =
+            PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri::unicast(Afi::Ipv6, vec![])));
         assert_eq!(attr.type_code(), 15);
         assert_eq!(attr.flags(), attr_flags::OPTIONAL);
     }
@@ -6314,21 +6314,8 @@ mod tests {
     }
     #[test]
     fn mp_reach_nlri_empty_nlri() {
-        use crate::capability::{Afi, Safi};
-        let mp = MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V6("fe80::1".parse().unwrap()),
-            link_local_next_hop: None,
-            announced: vec![],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        };
+        use crate::capability::Afi;
+        let mp = MpReachNlri::unicast(Afi::Ipv6, IpAddr::V6("fe80::1".parse().unwrap()), vec![]);
         let attrs = vec![PathAttribute::MpReachNlri(Box::new(mp.clone()))];
         let mut buf = Vec::new();
         encode_path_attributes(&attrs, &mut buf, true, false).unwrap();
@@ -6474,23 +6461,14 @@ mod tests {
         use crate::capability::{Afi, Safi};
         use crate::nlri::{Ipv6Prefix, Prefix};
         // Build plain (non-Add-Path) MP_REACH_NLRI for IPv6
-        let mp = MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V6("2001:db8::1".parse().unwrap()),
-            link_local_next_hop: None,
-            announced: vec![NlriEntry {
+        let mp = MpReachNlri::unicast(
+            Afi::Ipv6,
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            vec![NlriEntry {
                 path_id: 0,
                 prefix: Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48)),
             }],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        };
+        );
         let attrs = vec![PathAttribute::MpReachNlri(Box::new(mp.clone()))];
         let mut buf = Vec::new();
         encode_path_attributes(&attrs, &mut buf, true, false).unwrap();

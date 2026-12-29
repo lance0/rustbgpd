@@ -296,18 +296,9 @@ fn source_table() -> Vec<Message> {
 /// RFC 4724 End-of-RIB markers for both negotiated families: an empty IPv4
 /// UPDATE and an `MP_UNREACH_NLRI` with no routes for IPv6.
 fn eor_markers() -> Vec<Message> {
-    let v6_attrs = vec![PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        withdrawn: Vec::new(),
-        flowspec_withdrawn: Vec::new(),
-        evpn_withdrawn: Vec::new(),
-        bgpls_withdrawn: Vec::new(),
-        vpn_withdrawn: Vec::new(),
-        labeled_withdrawn: Vec::new(),
-        rtc_withdrawn: Vec::new(),
-        vpn_flowspec_withdrawn: vec![],
-    }))];
+    let v6_attrs = vec![PathAttribute::MpUnreachNlri(Box::new(
+        MpUnreachNlri::unicast(Afi::Ipv6, Vec::new()),
+    ))];
     vec![
         Message::Update(UpdateMessage::build(
             &[],

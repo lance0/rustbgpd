@@ -303,10 +303,7 @@ fn verified_aspa_invalid_verdict(as_path: &AsPath) -> AspaValidation {
         customer_asn: 4444,
         provider_asns: vec![5555],
     }]);
-    let snapshot = ValidationSnapshot {
-        aspa_table: Some(Arc::new(table)),
-        ..ValidationSnapshot::default()
-    };
+    let snapshot = ValidationSnapshot::new(None, Some(Arc::new(table)));
     let verdict = snapshot.validate_aspa(
         Some(as_path),
         (Afi::Ipv4, Safi::Unicast),

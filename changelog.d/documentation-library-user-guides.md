@@ -9,4 +9,4 @@
   UPDATE size packing, `tokio-codec` `Framed` dependencies, wire Cargo
   features, FSM reconnect-from-`Idle`, collision Cease/7, and
   `PeerConfig::send_hold_time` behavior, and documented `rustbgpd-rpki`
-  shutdown and current `tokio` dependency scope.
+  shutdown and `tokio` dependency scope.

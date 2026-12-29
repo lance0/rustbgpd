@@ -75,11 +75,11 @@ statements. In the daemon, `rustbgpd-rib` consumes these validation results in
 best-path selection and `rustbgpd-policy` exposes validation match conditions;
 those are workspace integrations, not capabilities supplied by this package.
 
-The crate's direct dependency set is `rustbgpd-wire`, `smallvec`, `socket2`, `thiserror`,
-`tokio`, `tracing`, and `rustc-hash`. `VrpTable` and `AspaTable` construction
-and lookups are synchronous and do not require starting a runtime, though
-`Cargo.toml` currently depends on `tokio` (with `full` features) and `socket2`
-unconditionally for `RtrClient` and `VrpManager`.
+The crate's direct dependency set is `rustbgpd-wire`, `smallvec`, `socket2`,
+`thiserror`, `tokio` (only `io-util`, `macros`, `net`, `sync`, `time`), and
+`tracing`. `VrpTable` and `AspaTable` construction and lookups are synchronous
+and do not require starting a runtime; applications running `RtrClient` or
+`VrpManager` enable their own Tokio runtime feature (`rt` / `rt-multi-thread`).
 
 ## Usage
 
@@ -163,7 +163,8 @@ The crate-root facade exports the primary application surface:
   `MAX_COVERING_VRPS`, `AspaRecord`, and `AspaTable`
 - `AspaInvalidHop`, `AspaVerificationResult`, and `ValidationSnapshot`
 - `rpki_origin`, which resolves the RFC 6811 §2 origin ASN of an `AS_PATH`
-- `RtrClient`, `RtrClientConfig`, `VrpUpdate`, `RTR_EXPIRE_MAX_SECS`,
+- `RtrClient`, `RtrClientConfig` (`#[non_exhaustive]`; build with
+  `RtrClientConfig::new(server_addr)`), `RTR_EXPIRE_MAX_SECS`,
   `RecordBudget`, `RecordLimitKind`, `DEFAULT_MAX_CACHE_RECORDS`, and
   `DEFAULT_MAX_TOTAL_RECORDS`
 - `CacheInventoryAttachment`, `CacheUpdateHandle`, `CacheQueryHandle`,
@@ -171,7 +172,7 @@ The crate-root facade exports the primary application surface:
   which connect `RtrClient`s to a `VrpManager` and serve its atomic
   accepted-epoch inventory
 - `VrpManager`, `ValidationTableUpdate`, `RpkiTableUpdate`, and
-  `AspaTableUpdate`
+  `AspaTableUpdate` (`changed_customer_asns: Option<HashSet<u32>>`)
 
 The public modules are also part of the public API. They expose the advanced
 ASPA helpers (`ProviderAuth`, `verify`, `verify_detailed`, `verify_upstream`,
@@ -204,7 +205,13 @@ Starting with `0.3.0`, these public enums have explicit evolution contracts:
 | `rtr_client::RtrError` | `#[non_exhaustive]` | Client failure diagnostics can grow. |
 | `aspa::ProviderAuth` | Exhaustive | A lookup finds a provider, finds a non-provider, or lacks an attestation. |
 | `RecordLimitKind` | Exhaustive | A refused transfer exceeded either the per-cache cap or the shared total. |
-| `VrpUpdate` | Exhaustive | A cache's change is a full table, a serial delta, or the removal of its data. No constructor or channel takes it. |
+
+`AcceptedCacheState`, `CacheState`, `CacheList`, `ValidationTableUpdate`,
+`RpkiTableUpdate`, `AspaTableUpdate`, `ValidationSnapshot`, and
+`RtrClientConfig` are `#[non_exhaustive]` starting with `0.13.0`: include `..`
+when destructuring. Build a configuration with `RtrClientConfig::new`, then
+assign any other field. The three update types and the snapshot also have a
+`new`; the cache state types come only from `CacheQueryHandle::list`.
 
 The four attributes are on enums, not their variants. Existing unit, tuple,
 and struct variants remain directly constructible, with the same field access.
@@ -233,8 +240,8 @@ Adding these attributes breaks exhaustive matches accepted by `0.2.x`, including
 irrefutable destructuring of the single `RtrEncodeError` variant. The change is
 part of the `0.3.0` compatibility boundary. Future variants of these four enums
 can be added in a `0.3.x` patch release; changing existing variant fields still
-requires a breaking release. Adding variants to `ProviderAuth` or `VrpUpdate`
-also remains a breaking change.
+requires a breaking release. Adding variants to `ProviderAuth` or
+`RecordLimitKind` also remains a breaking change.
 
 ## License
 
