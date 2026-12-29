@@ -1,39 +1,39 @@
-# rpol decision corpus: 322 programs, 2514 cases. Regenerate with
+# rpol decision corpus: 362 programs, 2914 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
-ast.policy.default-action 87
+ast.policy.default-action 132
 ast.policy.parameters 44
-ast.stmt.if 784
+ast.stmt.if 861
 ast.stmt.else-if 38
 ast.stmt.else 79
 ast.stmt.nested-if 14
-ast.stmt.for 125
+ast.stmt.for 146
 ast.stmt.call 96
-ast.for.field 104
+ast.for.field 125
 ast.for.set 21
-ast.action.accept 1570
+ast.action.accept 1879
 ast.action.done 24
-ast.action.reject 628
-ast.action.set-local-pref 211
-ast.action.set-med 344
-ast.action.set-next-hop-self 3
-ast.action.set-next-hop-address 12
+ast.action.reject 674
+ast.action.set-local-pref 260
+ast.action.set-med 372
+ast.action.set-next-hop-self 13
+ast.action.set-next-hop-address 14
 ast.action.set-next-hop-parameter 1
-ast.action.community-literal 573
-ast.action.large-community-admin-wildcard 23
-ast.action.community-all 89
+ast.action.community-literal 635
+ast.action.large-community-admin-wildcard 33
+ast.action.community-all 99
 ast.action.community-binding 23
-ast.action.community-in-set 55
+ast.action.community-in-set 75
 ast.action.community-not-in-set 23
-ast.community.add 543
-ast.community.remove 214
-ast.community.kind.standard 614
-ast.community.kind.large 124
+ast.community.add 605
+ast.community.remove 254
+ast.community.kind.standard 686
+ast.community.kind.large 144
 ast.community.kind.extended 72
 ast.community.kind.any 2
-ast.literal.standard 533
-ast.literal.large 36
+ast.literal.standard 586
+ast.literal.large 46
 ast.literal.route-target 14
 ast.literal.route-origin 2
 ast.literal.route-target-ipv4 2
@@ -42,17 +42,17 @@ ast.literal.well-known-ext 35
 ast.literal.link-bandwidth 1
 ast.literal.color 1
 ast.literal.raw-ext 1
-ast.action.prepend 83
+ast.action.prepend 93
 ast.action.let 76
 ast.action.break 13
 ast.action.continue 3
-ast.expr.or 20
-ast.expr.and 61
-ast.expr.not 16
-ast.expr.cmp 399
-ast.expr.in 168
-ast.expr.ident-in 49
-ast.expr.has 20
+ast.expr.or 38
+ast.expr.and 66
+ast.expr.not 20
+ast.expr.cmp 417
+ast.expr.in 214
+ast.expr.ident-in 64
+ast.expr.has 23
 ast.expr.has-parameter 2
 ast.expr.exists 7
 ast.expr.matches 26
@@ -65,7 +65,7 @@ ast.call-arg.integer 46
 ast.call-arg.name 23
 ast.call-arg.community 17
 ast.call-arg.ip 14
-ast.value.literal 533
+ast.value.literal 602
 ast.value.community 16
 ast.value.identifier 149
 ast.value.field 269
@@ -76,23 +76,23 @@ ast.arith.sub 35
 ast.arith.mul 136
 ast.arith.div 11
 ast.arith.rem 11
-ast.cmp.eq 281
+ast.cmp.eq 296
 ast.cmp.ne 50
-ast.cmp.ge 265
+ast.cmp.ge 268
 ast.cmp.le 7
-ast.rhs.integer 180
-ast.rhs.identifier 134
+ast.rhs.integer 183
+ast.rhs.identifier 149
 ast.rhs.ip 10
 ast.rhs.prefix 61
 ast.rhs.string 9
 ast.rhs.field 17
-ast.field.route.prefix 184
-ast.field.route.communities 86
+ast.field.route.prefix 230
+ast.field.route.communities 89
 ast.field.route.large-communities 7
 ast.field.route.ext-communities 11
 ast.field.route.any-community 5
-ast.field.route.as-path 99
-ast.field.route.as-path.len 104
+ast.field.route.as-path 120
+ast.field.route.as-path.len 105
 ast.field.route.as-path.first 8
 ast.field.route.as-path.unique-len 6
 ast.field.route.communities.len 4
@@ -100,18 +100,18 @@ ast.field.route.large-communities.len 3
 ast.field.route.ext-communities.len 2
 ast.field.route.origin-as 87
 ast.field.route.local-pref 106
-ast.field.route.med 335
+ast.field.route.med 337
 ast.field.route.next-hop 32
-ast.field.route.rpki 53
+ast.field.route.rpki 63
 ast.field.route.aspa 24
 ast.field.route.route-type 5
 ast.field.route.evpn-route-type 10
-ast.field.route.family 48
+ast.field.route.family 53
 ast.field.peer.address 21
 ast.field.peer.asn 16
 ast.field.peer.group 9
-ast.family.ipv4-unicast 54
-ast.family.ipv6-unicast 52
+ast.family.ipv4-unicast 74
+ast.family.ipv6-unicast 70
 ast.family.ipv4-labeled-unicast 22
 ast.family.ipv6-labeled-unicast 21
 ast.family.vpnv4 20
@@ -124,13 +124,13 @@ ast.family.evpn 34
 ast.family.rtc 14
 ast.family.bgp-ls 13
 ast.family.bgp-ls-vpn 12
-ast.prepend.self 12
+ast.prepend.self 22
 ast.prepend.peer 33
 ast.prepend.origin 11
 ast.prepend.path-first 15
 ast.prepend.literal 33
 ast.prepend.parameter 1
-ast.prepend.count.literal 82
+ast.prepend.count.literal 92
 ast.prepend.count.parameter 1
 ast.param.u32 34
 ast.param.prefix-set 7
@@ -139,10 +139,10 @@ ast.param.asn-set 3
 ast.param.community 6
 ast.param.ip 3
 ast.decl.import 20
-ast.decl.prefix-set 295
-ast.decl.prefix-set.ge-le 110
-ast.decl.community-set 198
-ast.decl.asn-set 141
+ast.decl.prefix-set 393
+ast.decl.prefix-set.ge-le 156
+ast.decl.community-set 218
+ast.decl.asn-set 166
 ast.decl.as-path-set 23
 ast.decl.dataset.prefix-set 2
 ast.decl.dataset.asn-set 5
@@ -164,8 +164,8 @@ ast.set.pattern.route-target 4
 ast.set.pattern.route-origin 1
 ast.set.pattern-field.range 16
 ast.set.pattern-field.private-as 1
-ast.set.asn.range 15
-ast.set.asn.private-as 1
+ast.set.asn.range 22
+ast.set.asn.private-as 2
 ast.test.dataset-override 11
 ast.test.route.prefix 313
 ast.test.route.communities 67
@@ -204,24 +204,24 @@ ast.test.with.without.local-pref 7
 ast.test.with.without.med 5
 ast.test.with.without.next-hop 2
 ast.test.with.without.prepend 3
-ir.guard.true 1783
-ir.guard.prefix-in-set 282
+ir.guard.true 2076
+ir.guard.prefix-in-set 380
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
 ir.guard.prefix-ne 12
-ir.guard.community-contains 89
+ir.guard.community-contains 187
 ir.guard.community-in-set 25
 ir.guard.community-kind-in-set 88
-ir.guard.as-path-matches 129
+ir.guard.as-path-matches 139
 ir.guard.as-path-matches-set 23
-ir.guard.as-path-len 114
+ir.guard.as-path-len 125
 ir.guard.origin-as-eq 29
 ir.guard.origin-as-ne 9
-ir.guard.origin-as-in-set 53
+ir.guard.origin-as-in-set 63
 ir.guard.as-path-in-set 7
 ir.guard.peer-as-in-set 10
 ir.guard.local-pref 19
-ir.guard.med 172
+ir.guard.med 182
 ir.guard.next-hop-eq 15
 ir.guard.next-hop-eq-peer 25
 ir.guard.next-hop-ne 11
@@ -232,48 +232,48 @@ ir.guard.route-type-is 13
 ir.guard.route-type-ne 10
 ir.guard.evpn-route-type-is 19
 ir.guard.evpn-route-type-ne 13
-ir.guard.family-is 117
+ir.guard.family-is 147
 ir.guard.family-ne 12
-ir.guard.rpki-is 76
+ir.guard.rpki-is 106
 ir.guard.aspa-is 90
-ir.guard.value-cmp 352
+ir.guard.value-cmp 362
 ir.guard.exists 14
-ir.guard.local-in-asn-set 39
+ir.guard.local-in-asn-set 54
 ir.guard.local-in-community-set 15
 ir.guard.in-dataset 10
-ir.guard.and 379
-ir.guard.or 29
-ir.guard.not 122
-ir.value.const 380
+ir.guard.and 439
+ir.guard.or 49
+ir.guard.not 131
+ir.value.const 390
 ir.value.community 16
-ir.value.field 303
+ir.value.field 313
 ir.value.local 246
 ir.value.binary 222
 ir.value.min 91
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1512
+ir.action.permit 1821
 ir.action.done 39
-ir.action.deny 576
+ir.action.deny 622
 ir.action.continue 352
 ir.action.bind 213
-ir.action.for-each 137
+ir.action.for-each 158
 ir.action.break 13
 ir.action.continue-loop 3
 ir.action.community-var 23
-ir.action.remove-large-community-admin 22
-ir.action.remove-all-communities 88
-ir.action.remove-communities-in-set 75
-ir.mod.set-local-pref 197
+ir.action.remove-large-community-admin 32
+ir.action.remove-all-communities 98
+ir.action.remove-communities-in-set 95
+ir.mod.set-local-pref 246
 ir.mod.set-local-pref-computed 62
-ir.mod.set-med 235
+ir.mod.set-med 263
 ir.mod.set-med-computed 154
-ir.mod.set-next-hop 25
+ir.mod.set-next-hop 37
 ir.mod.prepend 34
-ir.mod.prepend-computed 48
-ir.mod.community-add 521
+ir.mod.prepend-computed 58
+ir.mod.community-add 573
 ir.mod.community-remove 35
-ir.mod.large-community-add 11
+ir.mod.large-community-add 21
 ir.mod.large-community-remove 19
 ir.mod.ext-community-add 38
 ir.mod.ext-community-remove 13
@@ -839,6 +839,98 @@ docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | customer-in(150) | row cus
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | customer-in(150) | row customer-in(150) transit-guard => #2 reject
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | edge-out | row edge-out no-internal-leak => #1 reject
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | edge-out | row edge-out tag => #2 accept with add community 65000:200
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | row in-aspath-patterns accept-rest => #3 accept
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | row in-aspath-patterns boost-partner => #2 accept with set local-pref 180
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | row in-aspath-patterns drop-transit => #1 reject
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | row in-replace-comm replace => #2 accept with add community 64100:500
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | row in-replace-comm replace.1 => #1 remove community *
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | row out-blackhole-nexthop accept-rest => #3 accept
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | row out-blackhole-nexthop bh-v4 => #1 accept with set next-hop 192.0.2.66; add community 65535:65281
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | row out-blackhole-nexthop bh-v6 => #2 accept with set next-hop 2001:db8::66; add community 65535:65281
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | row in-tag-ingress tag => #1 accept with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | row out-med-by-comm default-med => #3 accept with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | row out-med-by-comm region-a => #1 accept with set med 10
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | row out-med-by-comm region-b => #2 accept with set med 50
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | row out-ibgp-nhs-tag tag-and-nhs => #1 accept with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | row in-lc-scrub-ga scrub => #2 accept
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | row in-lc-scrub-ga scrub.1 => #1 remove large-community 64100:*:*
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | row in-pfxlen-v4 accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | row in-pfxlen-v4 v4-bounds => #1 reject
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | row in-irr-prefix-set irr-prefixes => #1 accept
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | row in-peer-lock-tier1 accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | row in-peer-lock-tier1 peer-lock => #1 for asn in route.as-path { reject }
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | row out-no-export-by-comm accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | row out-no-export-by-comm tag-no-export => #1 accept with add community 65535:65281
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | row in-strip-many-comm accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | row in-strip-many-comm too-many => #1 remove community *
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | row out-pfxlen-strict allowed-len => #1 accept
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | row in-lp-by-large-comm lp-120 => #3 accept with set local-pref 120
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | row in-lp-by-large-comm lp-70 => #1 accept with set local-pref 70
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | row in-lp-by-large-comm lp-80 => #2 accept with set local-pref 80
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | row in-lp-by-large-comm lp-default => #4 accept with set local-pref 100
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | row in-rpki-lp-preference drop-invalid => #1 reject
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | row in-rpki-lp-preference not-found-default => #3 accept with set local-pref 100
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | row in-rpki-lp-preference prefer-valid => #2 accept with set local-pref 150
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | row in-bogon-v4 accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | row in-bogon-v4 reject-bogons => #1 reject
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | row in-customer-cone accept-customer => #6 accept with set local-pref 200; add community 64100:100; add large-community 64100:1:100
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | row in-customer-cone accept-customer.1 => #5 remove community in internal-tags
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | row in-customer-cone drop-bogons => #1 reject
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | row in-customer-cone drop-long-path => #2 reject
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | row in-customer-cone drop-private-asn => #3 for asn in route.as-path { reject }
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | row in-customer-cone drop-rpki-invalid => #4 reject
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | row in-pfxlen-v6 accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | row in-pfxlen-v6 v6-bounds => #1 reject
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | row in-reject-private-asn accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | row in-reject-private-asn drop-private => #1 for asn in route.as-path { reject }
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | row in-rpki-tag-state drop-invalid => #1 reject
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | row in-rpki-tag-state tag-not-found => #3 accept with add community 64100:1002
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | row in-rpki-tag-state tag-valid => #2 accept with add community 64100:1001
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | row in-reset-med reset => #1 accept with set med 0
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | row in-bogon-v6 accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | row in-bogon-v6 reject-bogons => #1 reject
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | row out-prepend-2x add-prepend => #1 accept with prepend as self 2
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | row in-max-aspath accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | row in-max-aspath too-long => #1 reject
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | row in-blackhole-rtbh normal-routes => #2 accept
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | row in-blackhole-rtbh rtbh-host => #1 accept with set local-pref 200; add community 65535:666; add community 65535:65281
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | row in-graceful-shutdown accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | row in-graceful-shutdown gshut => #1 accept with set local-pref 0
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | row in-med-threshold-lp high-med => #1 accept with set local-pref 80; add community 64100:500
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | row in-med-threshold-lp normal => #2 accept with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | row out-customer-cone customer-routes => #2 accept
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | row out-customer-cone customer-routes.1 => #1 remove community in internal-tags
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | row in-lc-tag-match matched => #1 accept with set local-pref 180; add large-community 64100:2:1
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | row in-lc-tag-match unmatched => #2 accept with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | row in-scrub-internal-comm scrub => #2 accept
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | row in-scrub-internal-comm scrub.1 => #1 remove community in internal-tags
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | row in-default-only default-only => #1 accept
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | row out-graceful-shutdown tag-gshut => #1 accept with add community 65535:0
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | row out-strip-internal-comm scrub => #2 accept
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | row out-strip-internal-comm scrub.1 => #1 remove community in internal-tags
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | row in-irr-as-set irr-origins => #1 accept
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | row in-gtsm-edge-hygiene drop-bad-len => #2 reject
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | row in-gtsm-edge-hygiene drop-bogons => #1 reject
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | row in-gtsm-edge-hygiene drop-private-asn => #4 for asn in route.as-path { reject }
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | row in-gtsm-edge-hygiene enforce-first-as => #3 reject
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | row in-gtsm-edge-hygiene normalize => #5 accept with set local-pref 100; set med 0
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | row in-lp-by-comm lp-70 => #1 accept with set local-pref 70
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | row in-lp-by-comm lp-80 => #2 accept with set local-pref 80
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | row in-lp-by-comm lp-90 => #3 accept with set local-pref 90
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | row in-lp-by-comm lp-default => #4 accept with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | row in-prepend-peer-as accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | row in-prepend-peer-as prepend-peer => #1 accept with prepend as peer 1
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | row out-lc-rs-control accept-rest => #5 accept
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | row out-lc-rs-control deny-all-unless-override => #2 reject
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | row out-lc-rs-control deny-peer => #1 reject
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | row out-lc-rs-control prepend-1x => #4 accept with prepend as self 1
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | row out-lc-rs-control prepend-2x => #3 accept with prepend as self 2
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | row in-rpki-reject-invalid accept-rest => #2 accept
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | row in-rpki-reject-invalid drop-invalid => #1 reject
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | row out-prepend-by-comm accept-rest => #4 accept
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | row out-prepend-by-comm prepend-1x => #3 accept with prepend as self 1
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | row out-prepend-by-comm prepend-2x => #2 accept with prepend as self 2
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | row out-prepend-by-comm prepend-3x => #1 accept with prepend as self 3
 docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-only | row shadow-receive-only everything => #1 reject
 docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | row rs-member-export block-all => #1 reject
 docs/perf/artifacts/idle-readiness-checkpoint-2026-10-10/inputs/gen-a.rpol | member-in | row member-in default => #2 accept
@@ -2299,6 +2391,406 @@ docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | edge-out | m07-default => 
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | edge-out | m08-host-routes => permit with add community 65000:200
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | edge-out | m09-evpn => permit with add community 65000:200
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | edge-out | m10-v6-bogon => permit with add community 65000:200
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m01-v4-transit => deny
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m04-bare => deny
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m06-local-as-set => deny
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m07-default => permit
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m09-evpn => deny
+docs/cookbook/policy-side-by-side.md#6d4f5eea85d40b93 | in-bogon-v4 | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m03-v6-tagged => deny
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m07-default => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#84523a925a76b35e | in-bogon-v6 | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m07-default => deny
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#289e2f294a80b3e1 | in-pfxlen-v4 | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m07-default => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#75878d3875539556 | in-pfxlen-v6 | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m07-default => deny
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#45cabdafe3355ddd | out-pfxlen-strict | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m07-default => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#8ae9ea8e9fab3b62 | in-max-aspath | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m01-v4-transit => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m03-v6-tagged => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m04-bare => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m06-local-as-set => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m07-default => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m09-evpn => deny
+docs/cookbook/policy-side-by-side.md#2a330c1e2931b6cb | in-irr-prefix-set | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m01-v4-transit => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m03-v6-tagged => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m04-bare => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m06-local-as-set => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m07-default => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m09-evpn => deny
+docs/cookbook/policy-side-by-side.md#dda56949c3c47369 | in-irr-as-set | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m01-v4-transit => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m03-v6-tagged => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m04-bare => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m06-local-as-set => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m07-default => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m09-evpn => deny
+docs/cookbook/policy-side-by-side.md#72e3b6b3c4d1a26e | in-customer-cone | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m01-v4-transit => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m03-v6-tagged => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m04-bare => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m06-local-as-set => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m07-default => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m09-evpn => deny
+docs/cookbook/policy-side-by-side.md#9e55a63c7cabab73 | out-customer-cone | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m07-default => permit
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#fe561fd524d94982 | in-rpki-reject-invalid | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m01-v4-transit => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m03-v6-tagged => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m04-bare => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m05-internal => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m06-local-as-set => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m07-default => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m08-host-routes => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m09-evpn => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#641c5128971c4b09 | in-rpki-lp-preference | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m01-v4-transit => permit with add community 64100:1001
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m03-v6-tagged => permit with add community 64100:1002
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m04-bare => permit with add community 64100:1002
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m05-internal => permit with add community 64100:1001
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m06-local-as-set => permit with add community 64100:1002
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m07-default => permit with add community 64100:1002
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m08-host-routes => permit with add community 64100:1002
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m09-evpn => permit with add community 64100:1002
+docs/cookbook/policy-side-by-side.md#7f0b00f5c8e82a01 | in-rpki-tag-state | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m01-v4-transit => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m02-v4-invalid-long => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m03-v6-tagged => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m04-bare => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m05-internal => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m06-local-as-set => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m07-default => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m08-host-routes => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m09-evpn => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#0fa396d40c78819f | in-tag-ingress | m10-v6-bogon => permit with set local-pref 120; add community 64100:100; add community 64100:200
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m07-default => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#bb7c5f50470a93d9 | in-scrub-internal-comm | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m01-v4-transit => permit with add community 64100:500; remove community 65000:100; remove community 64500:1
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m02-v4-invalid-long => permit with add community 64100:500; remove community 65000:666; remove community 64512:7
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m03-v6-tagged => permit with add community 64100:500; remove community 65000:200; remove community 65001:999
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m04-bare => permit with add community 64100:500
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m05-internal => permit with add community 64100:500; remove community 65000:1
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m06-local-as-set => permit with add community 64100:500; remove community 64512:1; remove community 65534:65535
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m07-default => permit with add community 64100:500
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m08-host-routes => permit with add community 64100:500; remove community 65000:100; remove community 65000:200; remove community 65000:300
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m09-evpn => permit with add community 64100:500
+docs/cookbook/policy-side-by-side.md#0a52e65d192c3b2a | in-replace-comm | m10-v6-bogon => permit with add community 64100:500; remove community 65000:666
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m07-default => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#31b5b33bec198bd3 | out-no-export-by-comm | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m07-default => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#d50211a0a6a258ba | out-strip-internal-comm | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m07-default => deny
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#8bfc389f7b6cad7d | in-blackhole-rtbh | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m02-v4-invalid-long => permit with set next-hop 192.0.2.66; add community 65535:65281
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m06-local-as-set => permit with set next-hop 192.0.2.66; add community 65535:65281
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m07-default => permit
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#0d32c5ca73dbb09c | out-blackhole-nexthop | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m01-v4-transit => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m02-v4-invalid-long => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m03-v6-tagged => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m04-bare => deny (error absent-prepend-operand)
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m05-internal => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m06-local-as-set => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m07-default => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m08-host-routes => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m09-evpn => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#8acd7839c01d17fc | out-prepend-2x | m10-v6-bogon => permit with prepend as 65000 2
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m07-default => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#ff2a3c26fb4b030b | out-prepend-by-comm | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m07-default => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#f7346eb5de738dcf | in-prepend-peer-as | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m01-v4-transit => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m02-v4-invalid-long => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m03-v6-tagged => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m04-bare => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m05-internal => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m06-local-as-set => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m07-default => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m08-host-routes => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m09-evpn => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#f48142d026667739 | in-lp-by-comm | m10-v6-bogon => permit with set local-pref 150
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m01-v4-transit => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m02-v4-invalid-long => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m03-v6-tagged => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m04-bare => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m05-internal => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m06-local-as-set => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m07-default => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m08-host-routes => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m09-evpn => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#55c1c04b9a27c2e6 | in-lp-by-large-comm | m10-v6-bogon => permit with set local-pref 100
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m01-v4-transit => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m02-v4-invalid-long => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m03-v6-tagged => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m04-bare => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m05-internal => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m06-local-as-set => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m07-default => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m08-host-routes => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m09-evpn => permit with set med 0
+docs/cookbook/policy-side-by-side.md#80dcc810747c4d22 | in-reset-med | m10-v6-bogon => permit with set med 0
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m01-v4-transit => permit with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m02-v4-invalid-long => permit with set local-pref 80; add community 64100:500
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m03-v6-tagged => permit with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m04-bare => permit with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m05-internal => permit with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m06-local-as-set => permit with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m07-default => permit with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m08-host-routes => permit with set local-pref 80; add community 64100:500
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m09-evpn => permit with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#9387fc0eb1dc1e12 | in-med-threshold-lp | m10-v6-bogon => permit with set local-pref 120; set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m01-v4-transit => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m02-v4-invalid-long => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m03-v6-tagged => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m04-bare => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m05-internal => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m06-local-as-set => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m07-default => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m08-host-routes => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m09-evpn => permit with set med 100
+docs/cookbook/policy-side-by-side.md#13bf7afe01cc7fed | out-med-by-comm | m10-v6-bogon => permit with set med 100
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m01-v4-transit => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m03-v6-tagged => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m04-bare => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m06-local-as-set => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m07-default => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m09-evpn => deny
+docs/cookbook/policy-side-by-side.md#e8255c5b99ed920d | in-gtsm-edge-hygiene | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m07-default => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#408f7f6737feda27 | in-strip-many-comm | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m01-v4-transit => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m02-v4-invalid-long => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m03-v6-tagged => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m04-bare => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m05-internal => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m06-local-as-set => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m07-default => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m08-host-routes => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m09-evpn => permit with add community 64100:300
+docs/cookbook/policy-side-by-side.md#14c033dbce60d830 | out-ibgp-nhs-tag | m10-v6-bogon => permit with set next-hop self; add community 64100:300
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m01-v4-transit => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m02-v4-invalid-long => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m03-v6-tagged => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m04-bare => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m05-internal => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m06-local-as-set => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m07-default => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m08-host-routes => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m09-evpn => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#a46a5929918dfc35 | in-lc-tag-match | m10-v6-bogon => permit with add large-community 64100:2:0
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m07-default => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#211342a60c7b3143 | in-lc-scrub-ga | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m07-default => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#f8a8ecadd001509f | out-lc-rs-control | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m01-v4-transit => deny
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m03-v6-tagged => deny
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m06-local-as-set => deny
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m07-default => deny
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#76b868eae4d717a8 | in-reject-private-asn | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m07-default => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#000899480d741d7c | in-aspath-patterns | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m05-internal => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m07-default => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#2d664442d056f24e | in-peer-lock-tier1 | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m01-v4-transit => deny
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m02-v4-invalid-long => deny
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m03-v6-tagged => deny
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m04-bare => deny
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m05-internal => deny
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m06-local-as-set => deny
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m07-default => permit
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m08-host-routes => deny
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m09-evpn => deny
+docs/cookbook/policy-side-by-side.md#c665612ea544aaa0 | in-default-only | m10-v6-bogon => deny
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m01-v4-transit => permit
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m02-v4-invalid-long => permit
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m03-v6-tagged => permit
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m04-bare => permit
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m05-internal => permit with set local-pref 0
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m06-local-as-set => permit
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m07-default => permit
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m08-host-routes => permit
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m09-evpn => permit
+docs/cookbook/policy-side-by-side.md#9011efef57e2eeb7 | in-graceful-shutdown | m10-v6-bogon => permit
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m01-v4-transit => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m02-v4-invalid-long => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m03-v6-tagged => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m04-bare => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m05-internal => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m06-local-as-set => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m07-default => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m08-host-routes => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m09-evpn => permit with add community 65535:0
+docs/cookbook/policy-side-by-side.md#ce8d65c2acd33c8e | out-graceful-shutdown | m10-v6-bogon => permit with add community 65535:0
 docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-only | m01-v4-transit => deny
 docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-only | m02-v4-invalid-long => deny
 docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-only | m03-v6-tagged => deny
