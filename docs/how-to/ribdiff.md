@@ -480,10 +480,10 @@ adapter (and which of its revisions) produced the incumbent side. Common rules:
   omitted, never defaulted. Attribute kinds a source renders only
   symbolically (BIRD/FRR/GoBGP extended communities) are skipped with a
   note on stderr — compare with `--ignore-attribute extended_communities`.
-- **BIRD export text:** when `BGP.next_hop` lists a global IPv6 address
-  followed by a link-local address, the adapter records only the first.
-  An `in_sync` result cannot tell you whether both servers sent the
-  link-local address. Check the member's received route or the UPDATE. See the
+- **Single next hop:** when BIRD export text, MRT or BMP lists a global
+  IPv6 address followed by a link-local address, the adapter records only
+  the first. An `in_sync` result cannot tell you whether both servers sent
+  the link-local address. Check the member's received route or the UPDATE. See the
   [BIRD capture procedure](../cookbook/route-server-migration.md#bird-23-verified-2012-and-331)
   before ignoring attributes.
 - **MED presence:** BIRD, GoBGP, and MRT inputs distinguish absence from an
@@ -613,7 +613,10 @@ conversion fail. For a link-local next hop sent alone, check that both
 OPENs advertise Link-Local Next Hop. For IPv4 unicast with that IPv6 next
 hop, both must also advertise Extended Next Hop for IPv4 unicast over
 IPv6. A VPNv4 entry does not cover unicast. The converter rejects an
-invalid next hop rather than comparing it.
+invalid next hop rather than comparing it. For a 32-byte IPv6 next hop
+(global followed by link-local), the converter accepts the route and
+records only the first (global) address in `next_hop`; the link-local
+companion is not stored, and an `in_sync` result cannot see it.
 
 If a peer also carries other families, the header's
 `source`, a note and the comparison report say `unicast only for` that

@@ -187,17 +187,33 @@ pub fn parse_daemon_endpoint(addr: &str) -> Result<DaemonEndpoint, std::io::Erro
 /// Client-side TLS credentials for the daemon's mutual-TLS listener.
 #[derive(clap::Args, Debug, Default)]
 pub struct TlsOptions {
-    /// PEM CA certificate used to verify the daemon.
-    #[arg(long = "grpc-tls-ca-file", env = "RUSTBGPD_GRPC_TLS_CA_FILE")]
+    /// PEM CA bundle used to verify an HTTPS server (required for HTTPS).
+    #[arg(
+        long = "tls-ca",
+        env = "RUSTBGPD_GRPC_TLS_CA_FILE",
+        value_name = "FILE"
+    )]
     pub ca_file: Option<PathBuf>,
-    /// PEM client certificate presented to the daemon.
-    #[arg(long = "grpc-tls-cert-file", env = "RUSTBGPD_GRPC_TLS_CERT_FILE")]
+    /// PEM client certificate chain for mTLS (requires --tls-key).
+    #[arg(
+        long = "tls-cert",
+        env = "RUSTBGPD_GRPC_TLS_CERT_FILE",
+        value_name = "FILE"
+    )]
     pub cert_file: Option<PathBuf>,
-    /// PEM private key for the client certificate.
-    #[arg(long = "grpc-tls-key-file", env = "RUSTBGPD_GRPC_TLS_KEY_FILE")]
+    /// PEM client private key for mTLS (requires --tls-cert).
+    #[arg(
+        long = "tls-key",
+        env = "RUSTBGPD_GRPC_TLS_KEY_FILE",
+        value_name = "FILE"
+    )]
     pub key_file: Option<PathBuf>,
-    /// TLS verification name and SNI; defaults to the HTTPS URI host.
-    #[arg(long = "grpc-tls-server-name", env = "RUSTBGPD_GRPC_TLS_SERVER_NAME")]
+    /// Server certificate name to verify instead of the HTTPS address host.
+    #[arg(
+        long = "tls-server-name",
+        env = "RUSTBGPD_GRPC_TLS_SERVER_NAME",
+        value_name = "NAME"
+    )]
     pub server_name: Option<String>,
 }
 
@@ -216,9 +232,7 @@ impl TlsOptions {
         let message = if https
             && (self.ca_file.is_none() || self.cert_file.is_none() || self.key_file.is_none())
         {
-            Some(
-                "https:// requires --grpc-tls-ca-file, --grpc-tls-cert-file and --grpc-tls-key-file for mutual TLS",
-            )
+            Some("https:// requires --tls-ca, --tls-cert and --tls-key for mutual TLS")
         } else if !https && any {
             Some("gRPC TLS options require an https:// endpoint")
         } else if self
@@ -226,7 +240,7 @@ impl TlsOptions {
             .as_ref()
             .is_some_and(|name| name.trim().is_empty())
         {
-            Some("--grpc-tls-server-name must not be empty")
+            Some("--tls-server-name must not be empty")
         } else {
             None
         };
@@ -470,7 +484,7 @@ pub fn map_status(status: &Status) -> ErrorData {
         let class = (
             "auth",
             false,
-            "TLS with the daemon failed; check the `--grpc-tls-*` options and both certificates",
+            "TLS with the daemon failed; check the `--tls-*` options and both certificates",
         );
         return tool_error(code, class, &cause);
     }
@@ -533,7 +547,7 @@ fn daemon_error_class(code: tonic::Code) -> (&'static str, bool, &'static str) {
         Code::Unauthenticated => (
             "auth",
             false,
-            "the daemon rejected the credential; check `--grpc-token-file` or the client \
+            "the daemon rejected the credential; check `--token-file` or the client \
              certificate against the listener's principal",
         ),
         Code::FailedPrecondition => (
@@ -2334,25 +2348,13 @@ pub fn print_config(command: &str, grpc_addr: &str, uses_token: bool, tls: &TlsO
         serde_json::Value::from(grpc_addr),
     ];
     if uses_token {
-        args.push(serde_json::Value::from("--grpc-token-file"));
+        args.push(serde_json::Value::from("--token-file"));
         args.push(serde_json::Value::from("/path/to/rustbgpd-observer.token"));
     }
     for (configured, flag, placeholder) in [
-        (
-            tls.ca_file.is_some(),
-            "--grpc-tls-ca-file",
-            "/path/to/ca.pem",
-        ),
-        (
-            tls.cert_file.is_some(),
-            "--grpc-tls-cert-file",
-            "/path/to/client.crt",
-        ),
-        (
-            tls.key_file.is_some(),
-            "--grpc-tls-key-file",
-            "/path/to/client.key",
-        ),
+        (tls.ca_file.is_some(), "--tls-ca", "/path/to/ca.pem"),
+        (tls.cert_file.is_some(), "--tls-cert", "/path/to/client.crt"),
+        (tls.key_file.is_some(), "--tls-key", "/path/to/client.key"),
     ] {
         if configured {
             args.extend([
@@ -2363,7 +2365,7 @@ pub fn print_config(command: &str, grpc_addr: &str, uses_token: bool, tls: &TlsO
     }
     if let Some(name) = &tls.server_name {
         args.extend([
-            serde_json::Value::from("--grpc-tls-server-name"),
+            serde_json::Value::from("--tls-server-name"),
             serde_json::Value::from(name.as_str()),
         ]);
     }
@@ -4139,7 +4141,7 @@ mod tests {
             serde_json::json!([
                 "--grpc-addr",
                 "http://rr1.example.net:50051",
-                "--grpc-token-file",
+                "--token-file",
                 "/path/to/rustbgpd-observer.token"
             ])
         );

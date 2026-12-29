@@ -374,7 +374,7 @@ async fn run_fixture(path: &Path) {
     }
     let mut mcp = Process::spawn(
         Command::new(mcp_binary)
-            .args(["--grpc-addr", &endpoint, "--grpc-token-file"])
+            .args(["--grpc-addr", &endpoint, "--token-file"])
             .arg(path.join("observer.token"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

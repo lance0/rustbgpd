@@ -691,6 +691,22 @@ Migration compatibility covers the current and immediately previous minor
 release. Security fixes support the latest 1.x release; that is a separate
 promise and does not extend migration compatibility into security support.
 
+### Ports, paths and environment variables
+
+- The inventory's `installation` section lists the service name, binary
+  paths, config file and state directory. The [runtime state migration
+  promise](#on-disk-runtime-state) covers only the files listed there.
+- Stable config fields keep their effective defaults. For example, omitting
+  `grpc_uds` enables the owner-only socket at `<runtime_state_dir>/grpc.sock`.
+  The schema's `null` represents omission, not a disabled listener. This
+  differs from the client default `unix:///var/lib/rustbgpd/grpc.sock`:
+  `rbgp` does not discover a custom state directory.
+- Environment variable names, client endpoint defaults, example ports and
+  file names not listed in the inventory or migration promise are outside
+  v1. `[global].listen_port` is required. The daemon connects to peers on
+  TCP port 179, but that number is neither a listener default nor a separate
+  inventory entry.
+
 ### Deprecation floors
 
 Two deprecation floors apply, each to a different set of surfaces:

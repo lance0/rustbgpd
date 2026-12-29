@@ -445,13 +445,13 @@ fn printed_mtls_config_preserves_options_without_credential_paths() {
         serde_json::json!([
             "--grpc-addr",
             "https://127.0.0.1:50051",
-            "--grpc-tls-ca-file",
+            "--tls-ca",
             "/path/to/ca.pem",
-            "--grpc-tls-cert-file",
+            "--tls-cert",
             "/path/to/client.crt",
-            "--grpc-tls-key-file",
+            "--tls-key",
             "/path/to/client.key",
-            "--grpc-tls-server-name",
+            "--tls-server-name",
             "daemon.example"
         ])
     );

@@ -417,6 +417,8 @@ fn vpn_cursor_keeps_legacy_global_forms_and_rejects_impossible_scopes() {
             InjectedKeyCursor::FlowSpec(_, Some(_), _)
         ));
         for bad in [
+            format!("f:{}:+{}", afi as u16, &hex[1..]),
+            format!("{global}:r00020000fde8+001"),
             format!("{global}:rffff000000000001"),
             format!("{global}:r0002"),
             format!("f:{}:{hex}{hex}", afi as u16),

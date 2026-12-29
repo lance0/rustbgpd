@@ -393,7 +393,10 @@ fn parse_leased_key_cursor(token: &str) -> Result<InjectedKeyCursor, Status> {
     // A VPN rule's cursor appends `:r` and its 8-octet Route Distinguisher.
     let (hex, rd) = match hex.split_once(":r") {
         Some((hex, rd)) => {
-            let rd: [u8; 8] = parse_hex(rd)
+            if rd.len() != 16 {
+                return Err(invalid());
+            }
+            let rd: [u8; 8] = crate::list_page::hex_decode(rd)
                 .and_then(|bytes| bytes.try_into().ok())
                 .ok_or_else(invalid)?;
             let rd = RouteDistinguisher(rd);
@@ -406,10 +409,10 @@ fn parse_leased_key_cursor(token: &str) -> Result<InjectedKeyCursor, Status> {
     };
     // A listing's cursor is one rule: at most 4,095 bytes plus a 2-byte
     // length prefix. Refuse anything longer before decoding it.
-    if hex.len() % 2 != 0 || hex.len() > 2 * 4097 || !hex.is_ascii() {
+    if hex.len() > 2 * 4097 {
         return Err(invalid());
     }
-    let nlri = parse_hex(hex).ok_or_else(invalid)?;
+    let nlri = crate::list_page::hex_decode(hex).ok_or_else(invalid)?;
     // Only a cursor a listing could have produced: a FlowSpec AFI and exactly
     // one complete rule. Anything else would silently skip or repeat keys.
     let afi = match (afi.parse::<u16>().map_err(|_| invalid())?, rd) {
@@ -425,17 +428,6 @@ fn parse_leased_key_cursor(token: &str) -> Result<InjectedKeyCursor, Status> {
         }
         _ => Err(invalid()),
     }
-}
-
-/// Bytes from an even-length ASCII hex string.
-fn parse_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) || !hex.is_ascii() {
-        return None;
-    }
-    (0..hex.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
-        .collect()
 }
 
 fn leased_key_to_proto(row: &LeasedKeyRow) -> proto::LeasedKey {
@@ -2560,7 +2552,8 @@ fn split_match_terms(s: &str, label: &str) -> Result<Vec<(String, bool)>, Status
                 let token = current.trim();
                 if token.is_empty() {
                     return Err(Status::invalid_argument(format!(
-                        "{label}: empty term in {s:?}"
+                        "{label}: empty term at position {}",
+                        terms.len() + 1
                     )));
                 }
                 terms.push((token.to_string(), and_bit_for_current));
@@ -2574,7 +2567,8 @@ fn split_match_terms(s: &str, label: &str) -> Result<Vec<(String, bool)>, Status
     let token = current.trim();
     if token.is_empty() {
         return Err(Status::invalid_argument(format!(
-            "{label}: empty term in {s:?}"
+            "{label}: empty term at position {}",
+            terms.len() + 1
         )));
     }
     terms.push((token.to_string(), and_bit_for_current));
@@ -2605,14 +2599,15 @@ fn parse_numeric_value(s: &str, label: &str, max: u64) -> Result<Vec<NumericMatc
             "!=" => (true, true, false),
             ops if ops.contains('!') => {
                 return Err(Status::invalid_argument(format!(
-                    "{label}: invalid operator in {token:?}"
+                    "{label}: invalid operator in term {}",
+                    idx + 1
                 )));
             }
             ops => (ops.contains('<'), ops.contains('>'), ops.contains('=')),
         };
         let value_str = value_part.trim();
         let value: u64 = value_str.parse().map_err(|e| {
-            Status::invalid_argument(format!("{label}: invalid value {token:?}: {e}"))
+            Status::invalid_argument(format!("{label}: invalid value in term {}: {e}", idx + 1))
         })?;
         if value > max {
             return Err(Status::invalid_argument(format!(
@@ -2656,18 +2651,23 @@ fn parse_bitmask_value(s: &str, label: &str) -> Result<Vec<BitmaskMatch>, Status
             Some((mask, "any")) => (mask.trim_end(), false),
             Some(_) => {
                 return Err(Status::invalid_argument(format!(
-                    "{label}: expected at most one /any or /match suffix in {token:?}"
+                    "{label}: expected at most one /any or /match suffix in term {}",
+                    idx + 1
                 )));
             }
         };
         let hex = mask.strip_prefix("0x").or_else(|| mask.strip_prefix("0X"));
         let value: u16 = if let Some(hex) = hex {
-            u16::from_str_radix(hex, 16).map_err(|e| {
-                Status::invalid_argument(format!("{label}: invalid hex value {token:?}: {e}"))
-            })?
+            let invalid = || {
+                Status::invalid_argument(format!("{label}: invalid hex value in term {}", idx + 1))
+            };
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+            u16::from_str_radix(hex, 16).map_err(|_| invalid())?
         } else {
             mask.parse().map_err(|e| {
-                Status::invalid_argument(format!("{label}: invalid value {token:?}: {e}"))
+                Status::invalid_argument(format!("{label}: invalid value in term {}: {e}", idx + 1))
             })?
         };
         result.push(BitmaskMatch {
@@ -5288,6 +5288,26 @@ mod tests {
     }
 
     #[test]
+    fn hex_masks_reject_signs_and_bound_parse_errors() {
+        for mask in ["0x+1", "!0X+2/any", "0x", "0x10000"] {
+            let err = parse_bitmask_value(mask, "tcp_flags").unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        let long = "z".repeat(8192);
+        for mask in [
+            format!("0x{long}"),
+            format!("{long}/bad"),
+            format!("{long},"),
+        ] {
+            let err = parse_bitmask_value(&mask, "tcp_flags").unwrap_err();
+            assert!(err.message().starts_with("tcp_flags:"));
+            assert!(err.message().len() < 128);
+        }
+        let ops = parse_bitmask_value("0XaBcd/any", "tcp_flags").unwrap();
+        assert_eq!(ops[0].value, 0xabcd);
+    }
+
+    #[test]
     fn parse_bitmask_value_supports_multiple_terms() {
         let ops = parse_bitmask_value("0x02 & 0x04", "tcp_flags").unwrap();
         assert_eq!(ops.len(), 2);
@@ -5339,7 +5359,7 @@ mod tests {
         ] {
             let err = parse_bitmask_value(&format!("0x04 & {term}"), "tcp_flags").unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
-            assert!(err.message().contains(term), "{err}");
+            assert!(err.message().contains("term 2"), "{err}");
         }
     }
 

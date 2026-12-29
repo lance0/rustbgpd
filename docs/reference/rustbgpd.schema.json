@@ -716,7 +716,13 @@
         "df_algorithm": {
           "description": "DF algorithm string. Default `\"default-modulo\"`.",
           "type": "string",
-          "default": "default-modulo"
+          "default": "default-modulo",
+          "enum": [
+            "default-modulo",
+            "highest-random-weight",
+            "highest-preference",
+            "lowest-preference"
+          ]
         },
         "df_dont_preempt": {
           "description": "RFC 9785 Don't-Preempt (non-revertive DF). Default `false`. Only\nvalid with `highest-preference` / `lowest-preference`.",
@@ -770,7 +776,11 @@
         "redundancy_mode": {
           "description": "Redundancy mode string. Default `\"all-active\"`.",
           "type": "string",
-          "default": "all-active"
+          "default": "all-active",
+          "enum": [
+            "all-active",
+            "single-active"
+          ]
         }
       },
       "additionalProperties": false,
@@ -1151,7 +1161,11 @@
             "ipv6_unicast"
           ],
           "items": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "ipv4_unicast",
+              "ipv6_unicast"
+            ]
           }
         },
         "max_routes": {
@@ -2213,7 +2227,23 @@
           "type": "array",
           "default": [],
           "items": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "ipv4_unicast",
+              "ipv6_unicast",
+              "ipv4_flowspec",
+              "ipv6_flowspec",
+              "l2vpn_evpn",
+              "linkstate",
+              "linkstate_vpn",
+              "l3vpn_ipv4_unicast",
+              "l3vpn_ipv6_unicast",
+              "ipv4_labeled_unicast",
+              "ipv6_labeled_unicast",
+              "rtc",
+              "l3vpn_ipv4_flowspec",
+              "l3vpn_ipv6_flowspec"
+            ]
           }
         },
         "fast_external_failover": {
@@ -2339,6 +2369,14 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "error",
+            "warn",
+            "info",
+            "debug",
+            "trace",
+            null
           ]
         },
         "max_prefix_action": {
@@ -2618,7 +2656,23 @@
           "type": "array",
           "default": [],
           "items": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "ipv4_unicast",
+              "ipv6_unicast",
+              "ipv4_flowspec",
+              "ipv6_flowspec",
+              "l2vpn_evpn",
+              "linkstate",
+              "linkstate_vpn",
+              "l3vpn_ipv4_unicast",
+              "l3vpn_ipv6_unicast",
+              "ipv4_labeled_unicast",
+              "ipv6_labeled_unicast",
+              "rtc",
+              "l3vpn_ipv4_flowspec",
+              "l3vpn_ipv6_flowspec"
+            ]
           }
         },
         "retain_pre_policy": {
@@ -2929,7 +2983,23 @@
           "type": "array",
           "default": [],
           "items": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "ipv4_unicast",
+              "ipv6_unicast",
+              "ipv4_flowspec",
+              "ipv6_flowspec",
+              "l2vpn_evpn",
+              "linkstate",
+              "linkstate_vpn",
+              "l3vpn_ipv4_unicast",
+              "l3vpn_ipv6_unicast",
+              "ipv4_labeled_unicast",
+              "ipv6_labeled_unicast",
+              "rtc",
+              "l3vpn_ipv4_flowspec",
+              "l3vpn_ipv6_flowspec"
+            ]
           }
         },
         "fast_external_failover": {
@@ -3048,6 +3118,14 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "error",
+            "warn",
+            "info",
+            "debug",
+            "trace",
+            null
           ]
         },
         "max_prefix_action": {
@@ -3303,7 +3381,23 @@
           "type": "array",
           "default": [],
           "items": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "ipv4_unicast",
+              "ipv6_unicast",
+              "ipv4_flowspec",
+              "ipv6_flowspec",
+              "l2vpn_evpn",
+              "linkstate",
+              "linkstate_vpn",
+              "l3vpn_ipv4_unicast",
+              "l3vpn_ipv6_unicast",
+              "ipv4_labeled_unicast",
+              "ipv6_labeled_unicast",
+              "rtc",
+              "l3vpn_ipv4_flowspec",
+              "l3vpn_ipv6_flowspec"
+            ]
           }
         },
         "retain_pre_policy": {
@@ -3642,6 +3736,12 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "valid",
+            "invalid",
+            "unknown",
+            null
           ]
         },
         "match_community": {
@@ -3717,6 +3817,12 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "local",
+            "internal",
+            "external",
+            null
           ]
         },
         "match_rpki_validation": {
@@ -3724,6 +3830,12 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "valid",
+            "invalid",
+            "not_found",
+            null
           ]
         },
         "prefix": {
@@ -3903,7 +4015,12 @@
       "properties": {
         "algorithm": {
           "description": "Linux TCP-AO MAC/KDF algorithm name, e.g. `\"hmac(sha256)\"`.",
-          "type": "string"
+          "type": "string",
+          "enum": [
+            "hmac(sha1)",
+            "hmac(sha256)",
+            "cmac(aes128)"
+          ]
         },
         "deprecated": {
           "description": "Mark this key as deprecated for local startup selection and health\nmetadata. Deprecated keys are still installed and may remain usable\nwhen peer-selected, but rustbgpd never selects one as its startup\nfallback. For BGP neighbors, SIGHUP can deprecate a key only after\nall affected sessions show peer use of the successor in this generation.\nRTR cache key changes require a restart.",

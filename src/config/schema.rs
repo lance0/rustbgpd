@@ -1798,10 +1798,12 @@ define_neighbor_and_peer_group_configs! {
                 /// Default: `["ipv4_unicast"]`. If the neighbor address is IPv6, `"ipv6_unicast"`
                 /// is also included by default.
                 #[serde(default)]
+                #[schemars(with = "Vec<ConfiguredFamilyLabel>")]
             }
             peer_group {
                 /// Address families to negotiate (e.g., `["ipv4_unicast", "ipv6_unicast"]`).
                 #[serde(default)]
+                #[schemars(with = "Vec<ConfiguredFamilyLabel>")]
             }
         }
         required_families: Vec<String> {
@@ -1810,11 +1812,13 @@ define_neighbor_and_peer_group_configs! {
                 /// Empty inherits a non-empty peer-group value; when both are empty,
                 /// partial family intersection remains allowed.
                 #[serde(default)]
+                #[schemars(with = "Vec<ConfiguredFamilyLabel>")]
             }
             peer_group {
                 /// Families every inheriting session must negotiate. Must be a subset
                 /// of each member's effective configured family set.
                 #[serde(default)]
+                #[schemars(with = "Vec<ConfiguredFamilyLabel>")]
             }
         }
         graceful_restart: Option<bool> {
@@ -2153,9 +2157,11 @@ define_neighbor_and_peer_group_configs! {
             neighbor {
                 /// Override log level for this peer: `"error"`, `"warn"`, `"info"`,
                 /// `"debug"`, or `"trace"`.
+                #[schemars(extend("enum" = ["error", "warn", "info", "debug", "trace", null]))]
             }
             peer_group {
                 /// Override log level for peers in this group.
+                #[schemars(extend("enum" = ["error", "warn", "info", "debug", "trace", null]))]
             }
         }
         import_policy: Vec<PolicyStatementConfig> {
@@ -2379,6 +2385,7 @@ pub struct TcpAoConfig {
     /// Receiver `KeyID` (`rcvid` in Linux's TCP-AO UAPI).
     pub recv_id: u8,
     /// Linux TCP-AO MAC/KDF algorithm name, e.g. `"hmac(sha256)"`.
+    #[schemars(extend("enum" = ["hmac(sha1)", "hmac(sha256)", "cmac(aes128)"]))]
     pub algorithm: String,
     /// Mark this key as the preferred current send key for socket installation.
     /// For BGP neighbors, SIGHUP may select an installed successor without
@@ -3481,6 +3488,7 @@ pub struct PolicyStatementConfig {
     /// Named neighbor-set to match against the evaluation peer.
     pub match_neighbor_set: Option<String>,
     /// Route source type to match: `"local"`, `"internal"`, or `"external"`.
+    #[schemars(extend("enum" = ["local", "internal", "external", null]))]
     pub match_route_type: Option<String>,
     /// EVPN route type to match (RFC 7432 §7 / RFC 9136). Numeric: 1
     /// (EAD per-ES/per-EVI), 2 (MAC/IP), 3 (IMET), 4 (Ethernet Segment),
@@ -3503,8 +3511,10 @@ pub struct PolicyStatementConfig {
     /// Exact next-hop address to match.
     pub match_next_hop: Option<String>,
     /// RPKI validation state to match: `"valid"`, `"invalid"`, or `"not_found"`.
+    #[schemars(extend("enum" = ["valid", "invalid", "not_found", null]))]
     pub match_rpki_validation: Option<String>,
     /// ASPA validation state to match: `"valid"`, `"invalid"`, or `"unknown"`.
+    #[schemars(extend("enum" = ["valid", "invalid", "unknown", null]))]
     pub match_aspa_validation: Option<String>,
     /// Set `LOCAL_PREF` on matching routes.
     pub set_local_pref: Option<u32>,
@@ -3961,6 +3971,7 @@ pub struct FibTableConfig {
     /// and IPv6 unicast when the `[[fib_tables]]` block itself is
     /// present.
     #[serde(default = "default_fib_families")]
+    #[schemars(with = "Vec<FibTableFamilyLabel>")]
     pub families: Vec<String>,
     /// Optional peer-group allow-list. When this list or `allowed_neighbors`
     /// is non-empty, only routes from peers that match at least one of the two
@@ -4083,6 +4094,7 @@ pub struct EthernetSegmentConfig {
     pub df_preference: u32,
     /// DF algorithm string. Default `"default-modulo"`.
     #[serde(default = "default_df_algorithm")]
+    #[schemars(extend("enum" = ["default-modulo", "highest-random-weight", "highest-preference", "lowest-preference"]))]
     pub df_algorithm: String,
     /// RFC 9785 Don't-Preempt (non-revertive DF). Default `false`. Only
     /// valid with `highest-preference` / `lowest-preference`.
@@ -4090,6 +4102,7 @@ pub struct EthernetSegmentConfig {
     pub df_dont_preempt: bool,
     /// Redundancy mode string. Default `"all-active"`.
     #[serde(default = "default_redundancy_mode")]
+    #[schemars(extend("enum" = ["all-active", "single-active"]))]
     pub redundancy_mode: String,
     /// Originator IP carried on the Type 4 ES route.
     pub originator_ip: String,
@@ -4166,6 +4179,52 @@ fn default_df_algorithm() -> String {
 
 fn default_redundancy_mode() -> String {
     "all-active".to_string()
+}
+
+/// Schema-only label for the configured address families accepted by
+/// `families` and `required_families` on neighbors and peer groups.
+struct ConfiguredFamilyLabel;
+
+impl JsonSchema for ConfiguredFamilyLabel {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("ConfiguredFamilyLabel")
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        let labels: Vec<&str> = rustbgpd_wire::CONFIGURED_FAMILIES
+            .iter()
+            .map(|&(label, _, _)| label)
+            .collect();
+        schemars::json_schema!({
+            "type": "string",
+            "enum": labels
+        })
+    }
+}
+
+/// Schema-only label for the two unicast families accepted by
+/// `[[fib_tables]].families`.
+struct FibTableFamilyLabel;
+
+impl JsonSchema for FibTableFamilyLabel {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("FibTableFamilyLabel")
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "enum": ["ipv4_unicast", "ipv6_unicast"]
+        })
+    }
 }
 
 struct DiscardPathAttributeCode;

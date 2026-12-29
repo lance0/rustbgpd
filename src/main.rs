@@ -3072,10 +3072,10 @@ rustbgpd \- API\-first BGP daemon with gRPC control plane
 .SH DESCRIPTION
 .B rustbgpd
 is a BGP daemon managed through its gRPC API. It loads a TOML
-configuration file at startup, speaks BGP on the configured listen
-port (179 by default), and exposes a gRPC control plane plus
-Prometheus metrics. Day\-to\-day inspection and runtime changes go
-through the
+configuration file at startup, speaks BGP on the required
+\fBlisten_port\fR (conventionally 179), and exposes a gRPC control
+plane plus Prometheus metrics. Day\-to\-day inspection and runtime
+changes go through the
 .BR rbgp (1)
 CLI.
 .PP
@@ -14083,6 +14083,10 @@ remote_asn = 65002
             assert!(man.contains(flag), "man page missing {flag}");
         }
         assert!(man.contains("SIGHUP"));
+        assert!(
+            man.contains("listen_port") && !man.contains("179 by default"),
+            "man page must not call 179 a listen_port default"
+        );
         // `--strict` is only useful if the codes it selects between are
         // written down where an operator writing a gate will look.
         assert!(

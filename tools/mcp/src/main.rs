@@ -11,13 +11,39 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{CommandFactory, Parser};
 use rmcp::ServiceExt;
 use rustbgpd_mcp::{
     BearerInterceptor, RustbgpdMcp, TlsOptions, load_bearer_authorization, parse_daemon_endpoint,
     print_config,
 };
 use tonic::service::interceptor::InterceptedService;
+
+const RENAMED_FLAGS: [(&str, &str); 5] = [
+    ("--grpc-tls-ca-file", "--tls-ca"),
+    ("--grpc-tls-cert-file", "--tls-cert"),
+    ("--grpc-tls-key-file", "--tls-key"),
+    ("--grpc-tls-server-name", "--tls-server-name"),
+    ("--grpc-token-file", "--token-file"),
+];
+
+fn usage_error(error: &clap::Error) -> ! {
+    if error.kind() == ErrorKind::UnknownArgument
+        && let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg)
+    {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if let Some((old, new)) = RENAMED_FLAGS.iter().find(|(old, _)| *old == flag) {
+            Args::command()
+                .error(
+                    ErrorKind::UnknownArgument,
+                    format!("`{old}` was renamed to `{new}`"),
+                )
+                .exit();
+        }
+    }
+    error.exit()
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,7 +65,7 @@ struct Args {
 
     /// File holding the bearer token for gRPC authentication.
     #[arg(long, env = "RUSTBGPD_GRPC_TOKEN_FILE")]
-    grpc_token_file: Option<PathBuf>,
+    token_file: Option<PathBuf>,
 
     #[command(flatten)]
     tls: TlsOptions,
@@ -52,7 +78,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|error| usage_error(&error));
     let endpoint = parse_daemon_endpoint(&args.grpc_addr)?;
     args.tls.validate(&endpoint)?;
 
@@ -66,7 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_config(
                 &command,
                 &args.grpc_addr,
-                args.grpc_token_file.is_some(),
+                args.token_file.is_some(),
                 &args.tls
             )
         );
@@ -87,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // host spawns it at its own convenience and tool calls report the
     // connection failure when it matters.
     let channel = args.tls.channel(&endpoint)?;
-    let authorization = load_bearer_authorization(args.grpc_token_file.as_deref())?;
+    let authorization = load_bearer_authorization(args.token_file.as_deref())?;
     let upstream = InterceptedService::new(channel, BearerInterceptor::new(authorization));
 
     let service = RustbgpdMcp::new(upstream)
