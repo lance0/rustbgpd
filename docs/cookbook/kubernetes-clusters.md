@@ -8,6 +8,8 @@ Connect a Kubernetes cluster to your network with rustbgpd as the router next to
 
 The nodes announce service addresses (the external IPs of Kubernetes Services) and pod networks. rustbgpd runs on a Linux host in the node network, outside the cluster. It writes the routes into a Linux route table, and the kernel forwards the packets.
 
+**Writing routes to Linux is alpha.** This page needs `[[fib_tables]]`, which is outside the [v1 compatibility promise](../reference/v1-stable-contract.md#role-matrix): its configuration and behavior can change in any release. Read the release notes before each upgrade.
+
 The examples use these addresses:
 
 | Role | Addresses | ASN |
