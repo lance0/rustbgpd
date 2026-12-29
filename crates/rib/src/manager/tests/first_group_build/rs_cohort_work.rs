@@ -1049,11 +1049,7 @@ async fn a_join_cohort_walks_its_group_table_once() {
     }
     eprintln!("proof walk rows at 8 and 32 joiners: {walked:?}");
     assert_eq!(walked[0], walked[1], "{walked:?}");
-    // Each page after the first revisits the row it seeks from.
-    assert!(
-        (ROWS..=ROWS + usize::from(PAGES)).contains(&walked[0]),
-        "{walked:?}"
-    );
+    assert_eq!(walked[0], ROWS);
 }
 
 /// Proof bytes the ledger holds for `joiners` parked replays of one group.
@@ -1205,11 +1201,7 @@ fn a_cohort_keeps_one_walk_through_a_departure_a_joiner_and_a_rewind() {
     let mut members = [(2, second), (3, third)];
     let (peak, paced) = advance_until_complete(&mut manager, &mut members, ROWS, 1);
     assert!(paced.iter().all(|paced| *paced) && peak <= REGISTRATION_PAGE_SIZE);
-    assert!(
-        (ROWS..=ROWS + usize::from(PAGES)).contains(&walked()),
-        "walked {}",
-        walked()
-    );
+    assert_eq!(walked(), ROWS);
     assert!(manager.dirty_peers.is_empty());
     assert_eq!(manager.pending_group_admitted.replay_universes(), 0);
 }

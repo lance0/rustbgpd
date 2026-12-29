@@ -48,7 +48,7 @@ WORKFLOWS = tuple(
 # Floors, not a census: new root Cargo commands need `--locked`. CI floors
 # are job-scoped so scale commands cannot mask removed core checks.
 MIN_ROOT_COMMANDS = {
-    (WORKFLOWS[0], "core"): Counter(check=6, clippy=3, test=1),
+    (WORKFLOWS[0], "core"): Counter(check=6, clippy=3, test=2),
     (WORKFLOWS[0], "bench_smoke"): Counter(test=3),
     (WORKFLOWS[0], "core_tests"): Counter(doc=2, test=3),
     (WORKFLOWS[0], "msrv"): Counter(check=1),

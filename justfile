@@ -312,6 +312,7 @@ gate-rib:
     cargo check --locked -p rustbgpd-rib --features bench-internals --benches
     cargo check --locked -p rustbgpd-transport --features bench-internals --benches
     cargo check --locked -p rustbgpd-transport --features retention-probe --tests
+    cargo test --locked -p rustbgpd-transport --features history-pages --lib reflector_histories
 
 # Execute every Criterion benchmark body once without collecting timings.
 gate-contract:

@@ -233,6 +233,22 @@ impl World {
             fixtures::withdraw(&mp)
         };
         self.send(id, update).await;
+        // Regaining interest can start a private table without another
+        // End-of-RIB. A best-route query can pass that walk between pages.
+        if add {
+            let peer = self.peers[&id].session.rib_peer();
+            loop {
+                let (reply, pending) = oneshot::channel();
+                self.tx
+                    .send(RibUpdate::HistoryVpnScanPending { peer, reply })
+                    .await
+                    .unwrap();
+                if !pending.await.unwrap() {
+                    break;
+                }
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+        }
     }
 
     async fn barrier(&self) {

@@ -2543,27 +2543,24 @@ fn check_on_small_stack(src: String) -> super::CheckReport {
 /// be able to overflow a daemon worker thread.
 #[test]
 fn legal_max_depth_shapes_compile_and_evaluate_on_small_stack() {
-    // Depth 120 of the 128 allowed, one source per recursion shape:
-    // `!` chains (deep unary AST), `&&` chains (deep binary AST),
-    // parenthesized nesting (deep parse recursion, flat AST), a deep
-    // arithmetic chain (value-expression recursion + folding), and a
-    // maximally nested loop (LAN-303) around all of it.
+    // Exercise the depth limit separately for unary and binary trees,
+    // nested parentheses, constant folding, and nested loops.
     let bangs = format!(
         "policy p {{ term t {{ if {}route.med == 0 {{ reject }} accept }} }}",
-        "!".repeat(120),
+        "!".repeat(128),
     );
     let ands = format!(
         "policy p {{ term t {{ if route.med == 0{} {{ reject }} accept }} }}",
-        " && route.med == 0".repeat(120),
+        " && route.med == 0".repeat(128),
     );
     let parens = format!(
         "policy p {{ term t {{ if {}route.med == 0{} {{ reject }} accept }} }}",
-        "(".repeat(120),
-        ")".repeat(120),
+        "(".repeat(128),
+        ")".repeat(128),
     );
     let arith = format!(
         "policy p {{ term t {{ if route.med == 0{} {{ reject }} accept }} }}",
-        " + 1 - 1".repeat(60),
+        " + 1 - 1".repeat(64),
     );
     let loops = "
         asn-set s { 1, 2 }
@@ -2594,7 +2591,7 @@ fn legal_max_depth_shapes_compile_and_evaluate_on_small_stack() {
             .join()
             .unwrap_or_else(|_| panic!("legal-depth `{name}` shape crashed the small stack"));
         // med defaults to 0: `route.med == 0` matches, so every shape
-        // but the loop one rejects (bangs: 120 negations = even).
+        // but the loop one rejects (bangs: 128 negations = even).
         let expect = if name == "loops" {
             PolicyAction::Permit
         } else {
@@ -10365,15 +10362,23 @@ fn nested_ifs(depth: usize) -> String {
 }
 
 /// `if` nests up to four levels, like loops; an `else if` chain of any
-/// length is one level.
+/// length is one level. The legal four-level nest compiles, evaluates,
+/// and drops on the explicit 2 MiB worker stack.
 #[test]
 fn if_nesting_is_capped_at_four_levels() {
-    let chain = compile_ok(&nested_ifs(4));
-    let terms = &chain.policies[0].terms;
-    assert_eq!(terms.len(), 1);
-    assert!(matches!(terms[0].action, TermAction::Permit(_)));
-    let result = chain.evaluate(&med_lp_ctx(Some(3), None));
-    assert_eq!(result.action, PolicyAction::Permit);
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(|| {
+            let chain = compile_ok(&nested_ifs(4));
+            let terms = &chain.policies[0].terms;
+            assert_eq!(terms.len(), 1);
+            assert!(matches!(terms[0].action, TermAction::Permit(_)));
+            let result = chain.evaluate(&med_lp_ctx(Some(3), None));
+            assert_eq!(result.action, PolicyAction::Permit);
+        })
+        .expect("spawn")
+        .join()
+        .expect("max-depth if nesting crashed the 2 MiB stack");
 
     let (diags, rendered) = diagnostics_of(&nested_ifs(5));
     assert_eq!(diags.len(), 1, "{rendered}");

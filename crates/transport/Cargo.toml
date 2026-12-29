@@ -39,6 +39,7 @@ test-support = []
 # the `fanout` and `inbound_attrs` microbenches. Off by default — nothing is
 # reachable outside the crate in a normal build.
 bench-internals = ["rustbgpd-rib/bench-internals"]
+history-pages = ["rustbgpd-rib/history-pages"]
 # Linux allocator probe only; keep its control dependency out of normal benches.
 retention-probe = ["bench-internals", "dep:tikv-jemalloc-ctl"]
 

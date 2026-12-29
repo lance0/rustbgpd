@@ -3839,6 +3839,7 @@ impl RibManager {
         self.loc_rib.get_vpn(key).map(|route| route.path_id)
     }
 
+    #[cfg(feature = "history-pages")]
     /// Force small first-table jobs and hand the caller a resume token
     /// between turns of the first unfinished group build.
     #[must_use]
@@ -3854,7 +3855,8 @@ impl RibManager {
         self
     }
 
-    /// Run the history on a current-thread runtime with four rows per scan.
+    #[cfg(feature = "history-pages")]
+    /// Run the history on a current-thread runtime with one row per scan.
     pub async fn bench_small_pages<F: Future>(work: F) -> F::Output {
         struct Reset(usize);
         impl Drop for Reset {
@@ -3862,7 +3864,7 @@ impl RibManager {
                 crate::loc_rib::TEST_PAGE_ROWS.set(self.0);
             }
         }
-        let _reset = Reset(crate::loc_rib::TEST_PAGE_ROWS.replace(4));
+        let _reset = Reset(crate::loc_rib::TEST_PAGE_ROWS.replace(1));
         work.await
     }
 }

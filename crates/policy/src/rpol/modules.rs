@@ -1138,8 +1138,18 @@ mod tests {
             );
         }
         write(dir.path(), "main.rpol", "import \"m1.rpol\"");
-        let file = load(dir.path(), "main.rpol").expect("depth 8 loads");
-        assert_eq!(file.modules().len(), 9);
+        let path = dir.path().to_path_buf();
+        let modules = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let file = RpolFile::load(&path.join("main.rpol"), &[], DEFAULT_MAX_GRAPH_BYTES)
+                    .expect("depth 8 loads on the 2 MiB stack");
+                file.modules().len()
+            })
+            .expect("spawn")
+            .join()
+            .expect("depth-8 import graph crashed the 2 MiB stack");
+        assert_eq!(modules, 9);
 
         // One more level: m8 imports m9 — the edge at depth 8 exceeds
         // the budget.

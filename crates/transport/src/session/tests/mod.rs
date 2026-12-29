@@ -2526,6 +2526,7 @@ mod outbound_flowspec_actions;
 mod outbound_pacing;
 mod pre_established;
 mod prepared_restart;
+#[cfg(feature = "history-pages")]
 mod reflector_histories;
 mod refresh;
 mod refresh_protocol;

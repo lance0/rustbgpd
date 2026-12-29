@@ -37,28 +37,28 @@ pub(crate) const PAGE_CANDIDATE_BUDGET: usize = 16_384;
 pub(crate) const REGISTRATION_REPAIR_LIMIT: usize = 4096;
 
 /// The rows that one turn of a paged table scan reads.
-#[cfg(not(any(test, feature = "bench-internals")))]
+#[cfg(not(any(test, feature = "history-pages")))]
 pub(crate) const fn registration_page_rows() -> usize {
     REGISTRATION_PAGE_SIZE
 }
 
-#[cfg(any(test, feature = "bench-internals"))]
+#[cfg(any(test, feature = "history-pages"))]
 pub(crate) fn registration_page_rows() -> usize {
     TEST_PAGE_ROWS.get()
 }
 
 /// Candidate paths one turn of a candidate-bounded paged walk may gather.
-#[cfg(not(any(test, feature = "bench-internals")))]
+#[cfg(not(any(test, feature = "history-pages")))]
 pub(crate) const fn page_candidate_budget() -> usize {
     PAGE_CANDIDATE_BUDGET
 }
 
-#[cfg(any(test, feature = "bench-internals"))]
+#[cfg(any(test, feature = "history-pages"))]
 pub(crate) fn page_candidate_budget() -> usize {
     TEST_PAGE_CANDIDATES.get()
 }
 
-#[cfg(any(test, feature = "bench-internals"))]
+#[cfg(any(test, feature = "history-pages"))]
 thread_local! {
     /// Lets a test with a small table send it in many pages.
     pub(crate) static TEST_PAGE_ROWS: std::cell::Cell<usize> =

@@ -206,12 +206,8 @@ async fn paused_initial_member_replay_resumes_at_its_cursor() {
     {
         let work = cold_join_holding(pages, member, true).await;
         let rows = usize::from(pages) * REGISTRATION_PAGE_SIZE;
-        // One proof visit and at most two bucket visits per row, plus one
-        // inclusive seek per proof page.
-        assert!(
-            work.total <= 3 * rows + usize::from(pages),
-            "{member:?} pages={pages}: {work:?}"
-        );
+        // One proof visit and at most two bucket visits per row.
+        assert!(work.total <= 3 * rows, "{member:?} pages={pages}: {work:?}");
         assert!(
             work.peak <= REGISTRATION_PAGE_SIZE,
             "{member:?} pages={pages}: {work:?}"

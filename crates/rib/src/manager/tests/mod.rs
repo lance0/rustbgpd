@@ -2291,6 +2291,7 @@ pub(in crate::manager) fn run_shutdown(
 }
 mod add_path_sources;
 mod held_change_beside_owed_table;
+mod one_row_pages;
 mod orr_and_held_first_table;
 mod own_policy_first_table;
 mod private_reload;

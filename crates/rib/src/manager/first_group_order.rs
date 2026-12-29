@@ -221,6 +221,8 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::TestQueryUncommittedPolicyTransitionGroups { .. } => false,
         #[cfg(any(test, feature = "bench-internals"))]
         RibUpdate::TestQueryOutboundHealth { .. } => false,
+        #[cfg(feature = "history-pages")]
+        RibUpdate::HistoryVpnScanPending { .. } => false,
     }
 }
 
