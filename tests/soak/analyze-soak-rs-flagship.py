@@ -1080,7 +1080,9 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
         "reload_accounting": {
             "value": {"issued": issued, "complete": complete,
                       "planned": planned_reloads},
-            "pass": issued == complete and complete >= 0.9 * planned_reloads,
+            "pass": planned_reloads > 0 and issued == complete == planned_reloads
+            and sorted(cycles["reload_issued"]) == list(range(1, planned_reloads + 1))
+            and sorted(cycles["reload_complete"]) == list(range(1, planned_reloads + 1)),
         },
         "trip_accounting": {
             "value": {"executed": len(executed_trips),

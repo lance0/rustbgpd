@@ -798,6 +798,14 @@ class ReflectorContracts(unittest.TestCase):
         meta["measured_end_monotonic"] -= 1
         self.failure("progress", meta=meta)
 
+    def test_progress_rejects_runtime_beyond_one_epoch_of_slack(self):
+        rows = reflector_run()["rows"]
+        rows[-1]["elapsed_sec"] = "321"
+        rows[-1]["timestamp"] = ts(321)
+        gate = self.failure("progress", rows=rows)
+        self.assertFalse(gate["pass"])
+        self.assertEqual(gate["limit"]["elapsed_at_most"], 320)
+
     def test_probe_peers_are_part_of_wire_and_management_counts(self):
         rows = reflector_run()["rows"]
         rows[0]["established"] = PEERS + 1

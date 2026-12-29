@@ -616,6 +616,70 @@ class FlagshipLifecycleContracts(unittest.TestCase):
             text=True, capture_output=True, check=False, timeout=30,
         ), events, run_dir
 
+    def test_rr_sampler_skips_rows_after_terminal_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            fake_bin = directory / "bin"
+            fake_bin.mkdir()
+            curl = fake_bin / "curl"
+            curl.write_text(textwrap.dedent("""\
+                #!/usr/bin/env bash
+                for argument in "$@"; do
+                    [[ $argument == -w ]] && { printf '200 0.001\\n'; exit 0; }
+                done
+                cat <<'EOF'
+                bgp_rib_attr_intern_global_size 1
+                bgp_peer_session_established 16
+                bgp_session_flaps_total 0
+                bgp_messages_sent_total 1
+                bgp_max_prefix_exceeded_total 0
+                bgp_rib_outbound_registration_pending_oldest_seconds 0
+                EOF
+                """))
+            curl.chmod(0o755)
+            environment = os.environ | {
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            }
+            for name, receipt in (("with_receipt", True), ("without_receipt", False)):
+                run_dir = directory / name
+                run_dir.mkdir()
+                log = run_dir / "reloadstall.log"
+                log.write_text(
+                    "rr_terminal_receipt,peers=16,prefixes=320,per_peer=20,"
+                    "expected=300,min_unique=280,max_unique=300,sessions_up=16,"
+                    "parse_errors=0,churn_cycles=100,wall_us=1\n"
+                    if receipt else "")
+                samples = run_dir / "samples.csv"
+                script = textwrap.dedent(f"""\
+                    source "$1"
+                    RUN_DIR={run_dir}
+                    CYCLES_LOG={run_dir / 'cycles.log'}
+                    RELOADSTALL_LOG={log}
+                    SAMPLES_CSV={samples}
+                    METRICS_SNAPSHOTS_GZ={run_dir / 'metrics-snapshots.txt.gz'}
+                    PROM_TMP={run_dir / '.metrics.prom'}
+                    SAMPLE_INTERVAL=10
+                    METRICS_SNAPSHOT_EVERY=0
+                    SAMPLE_ROWS=0
+                    H_PID=$$
+                    DAEMON_PID=$$
+                    printf 'timestamp,elapsed_sec,rss_mb,intern_size,established,flaps_total,msgs_sent_total,max_prefix_exceeded_total,readyz_code,readyz_ms,registration_pending_oldest_sec\\n' >"$SAMPLES_CSV"
+                    sample_row 10
+                    """)
+                result = subprocess.run(
+                    ["bash", "-c", script, "rr-sampler",
+                     str(HERE / "run-soak-rr-flagship.sh")],
+                    text=True, capture_output=True, check=False,
+                    env=environment, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rows = samples.read_text().splitlines()
+                if receipt:
+                    self.assertEqual(len(rows), 1,
+                                     "a post-receipt teardown row must not be sampled")
+                else:
+                    self.assertEqual(len(rows), 2, result.stdout + result.stderr)
+
     def test_evpn_release_records_a_final_sample_before_draining_the_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             result, events, run_dir = self.run_evpn_release(Path(tmp), last_elapsed=0)

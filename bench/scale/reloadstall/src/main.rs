@@ -313,7 +313,9 @@ const TRIP_TEARDOWN_WINDOW: Duration = Duration::from_secs(60);
 /// loop (the loop itself runs until the configured re-establish deadline).
 const TRIP_ATTEMPT_WINDOW: Duration = Duration::from_secs(30);
 const FLEET_FINISH_TIMEOUT: Duration = Duration::from_secs(15);
-const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(15);
+// The runner may be up to one sampling iteration (readyz + scrape, 10 s)
+// and one management-load drain (timeout + 2 s) late before it acks.
+const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(30);
 const PRE_CHURN_EVIDENCE_TIMEOUT: Duration = Duration::from_secs(60);
 const METRICS_DEADLINE: Duration = Duration::from_secs(5);
 const METRICS_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -5728,6 +5730,9 @@ fn main() {
 
         // --- Reload loop. ---
         for r in 1..=reloads {
+            // Only one reload window's UPDATE observations are ever read;
+            // quiesce and trip cycles are not part of any gap window.
+            ctx.record_events.store(true, Ordering::Release);
             // Snapshot before staging or timing the signal. Wire delivery may
             // finish before an apply acknowledgement fails and compensation
             // restores the prior generation; it is not a commit receipt.
@@ -6377,6 +6382,10 @@ fn main() {
                 }
                 flagship::round(&ctx, &mut stubs, r).await;
             }
+            // Quiesce and trip observations are never consumed; stop
+            // recording so the per-observer Vec stays bounded by one reload
+            // window instead of growing for the whole quiesce.
+            ctx.record_events.store(false, Ordering::Release);
             tokio::time::sleep_until(next_cycle).await;
             if is_trip_slot(r, trip_every) {
                 // The trip resets survivor trackers. Disarm, then fail on
@@ -7687,6 +7696,14 @@ mod tests {
     }
 
     #[test]
+    fn final_evidence_timeout_covers_runner_sample_and_load_drain() {
+        // One sampling iteration (5 s readyz + 5 s metrics scrape) plus a
+        // management-load stop wait (5 s timeout + 2 s) bound the runner's
+        // delay before it writes ack.
+        assert!(EVIDENCE_TIMEOUT >= Duration::from_secs(20));
+    }
+
+    #[test]
     fn generation_progress_counts_unique_prefixes_only() {
         let mut progress = GenerationProgress::default();
         progress.reset(128, 2, 100, 26);
@@ -8259,6 +8276,21 @@ mod tests {
         let quiesce_needle = ["from_secs(cycle_", "quiesce_secs)"].concat();
         let quiesce = source.find(&quiesce_needle).unwrap();
         assert!(csv < drain && drain < quiesce);
+        // Recording stops before the quiesce and resumes at the next reload.
+        let disable = source[drain..]
+            .find("record_events.store(false, Ordering::Release)")
+            .map(|i| i + drain)
+            .unwrap();
+        let sleep_at = source[disable..]
+            .find("tokio::time::sleep_until(next_cycle).await;")
+            .map(|i| i + disable)
+            .unwrap();
+        assert!(drain < disable && disable < sleep_at);
+        let enable = source
+            .find("record_events.store(true, Ordering::Release)")
+            .unwrap();
+        let trigger = source.find("let t_hup = now_us(&ctx);").unwrap();
+        assert!(enable < trigger);
     }
 
     #[test]

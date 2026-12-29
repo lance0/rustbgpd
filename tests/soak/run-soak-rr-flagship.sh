@@ -238,6 +238,10 @@ sample_row() {
     # daemon un-health. Record a row only when the engine was alive on
     # both sides of the scrape.
     pid_running "$H_PID" || return 0
+    # After the terminal receipt the engine deliberately tears down every
+    # session; rows sampled during that shutdown would count the harness's
+    # own Cease fan-out as daemon flaps or lost sessions.
+    grep -q '^rr_terminal_receipt,' "$RELOADSTALL_LOG" 2>/dev/null && return 0
     local readyz code seconds ms
     readyz=$(curl -sS -o /dev/null --max-time 5 -w '%{http_code} %{time_total}' \
         "http://127.0.0.1:${METRICS_PORT}/readyz" 2>/dev/null) || readyz="000 0"
@@ -253,6 +257,7 @@ sample_row() {
     fi
     SCRAPE_FAILS=0
     pid_running "$H_PID" || return 0
+    grep -q '^rr_terminal_receipt,' "$RELOADSTALL_LOG" 2>/dev/null && return 0
     # Keep each command substitution in its own command. Bash 5.2 can fail
     # to parse a signal trap while expanding several substitutions in one
     # printf; a stop request must still run the ordered cleanup below.

@@ -412,6 +412,30 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse(payload["gates"]["readyz"]["pass"])
 
+    def test_readyz_observation_gap_and_missing_edges_fail(self):
+        rows = smoke_rows()
+        gap = rows[:3] + rows[5:]  # 60 s -> 150 s gap (>= 2 intervals)
+        result, payload = run_analyzer(gap, smoke_cycles(), smoke_meta())
+        self.assertEqual(result.returncode, 1)
+        gate = payload["gates"]["readyz"]
+        self.assertFalse(gate["pass"])
+        self.assertEqual(gate["value"]["observation_gap_count"], 1)
+        for bad in (rows[:6], rows[2:]):  # trailing and leading coverage loss
+            with self.subTest(rows=len(bad)):
+                result, payload = run_analyzer(bad, smoke_cycles(), smoke_meta())
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(payload["gates"]["readyz"]["pass"])
+                self.assertGreaterEqual(
+                    payload["gates"]["readyz"]["value"]["observation_gap_count"], 1)
+
+    def test_sample_scrape_failure_record_fails(self):
+        cycles = smoke_cycles() + [cline(230, "sample scrape failed (consecutive=1)")]
+        result, payload = run_analyzer(smoke_rows(), cycles, smoke_meta())
+        self.assertEqual(result.returncode, 1)
+        gate = payload["gates"]["readyz"]
+        self.assertFalse(gate["pass"])
+        self.assertEqual(gate["value"]["sample_scrape_failures"], 1)
+
     def test_rss_over_ceiling_fails(self):
         rows = smoke_rows()
         rows[4]["rss_mb"] = "1500.0"
