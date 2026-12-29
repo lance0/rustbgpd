@@ -27,7 +27,7 @@ use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::Prefix;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::PinnedRuntimeStateDirectory;
 use crate::kernel_route_notify::{
@@ -348,7 +348,7 @@ impl BlackholeHandle {
         match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.task).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                warn!(error = %e, "BLACKHOLE discard task panicked during shutdown");
+                error!(error = %e, "BLACKHOLE discard task panicked during shutdown");
             }
             Err(_) => {
                 warn!(

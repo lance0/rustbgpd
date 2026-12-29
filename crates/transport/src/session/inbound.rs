@@ -54,6 +54,16 @@ pub(super) enum InboundWarningClass {
     OrfNotNegotiated,
 }
 
+/// The markers whose lines [`PeerSession::marker_log_due`] throttles.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum MarkerLog {
+    RefreshReceived,
+    BorrReceived,
+    EorrReceived,
+    EorReceived,
+    EorSent,
+}
+
 impl InboundWarningClass {
     pub(super) const COUNT: usize = Self::OrfNotNegotiated as usize + 1;
 
@@ -1162,6 +1172,20 @@ impl PeerSession {
         let count = &mut self.inbound_warning_updates[class as usize];
         *count = count.saturating_add(1);
         (count.is_power_of_two(), *count)
+    }
+
+    /// Whether the line for this marker may be logged now, with the number
+    /// suppressed since the last one. Metrics count every message.
+    pub(super) fn marker_log_due(
+        &mut self,
+        afi: Afi,
+        safi: Safi,
+        marker: MarkerLog,
+    ) -> Option<u64> {
+        self.marker_logs
+            .entry((afi, safi, marker))
+            .or_default()
+            .should_log()
     }
 
     /// Count a malformed UPDATE under its applied disposition and say
@@ -3581,7 +3605,11 @@ impl PeerSession {
                 if update.is_some_and(|wire| wire.path_attributes.is_empty())
                     && self.ipv4_unicast_negotiated()
                 {
-                    info!(peer = %self.peer_label, family = "ipv4_unicast", "received End-of-RIB");
+                    if let Some(suppressed) =
+                        self.marker_log_due(Afi::Ipv4, Safi::Unicast, MarkerLog::EorReceived)
+                    {
+                        info!(peer = %self.peer_label, family = "ipv4_unicast", suppressed, "received End-of-RIB");
+                    }
                     self.received_eor_families
                         .insert((Afi::Ipv4, Safi::Unicast));
                     let _ = self.send_to_rib(RibUpdate::EndOfRib {
@@ -3627,12 +3655,17 @@ impl PeerSession {
                 && mp.labeled_withdrawn.is_empty()
                 && mp.rtc_withdrawn.is_empty()
             {
-                info!(
-                    peer = %self.peer_label,
-                    afi = ?mp.afi,
-                    safi = ?mp.safi,
-                    "received End-of-RIB"
-                );
+                if let Some(suppressed) =
+                    self.marker_log_due(mp.afi, mp.safi, MarkerLog::EorReceived)
+                {
+                    info!(
+                        peer = %self.peer_label,
+                        afi = ?mp.afi,
+                        safi = ?mp.safi,
+                        suppressed,
+                        "received End-of-RIB"
+                    );
+                }
                 self.received_eor_families.insert((mp.afi, mp.safi));
                 let _ = self.send_to_rib(RibUpdate::EndOfRib {
                     peer: self.rib_peer(),

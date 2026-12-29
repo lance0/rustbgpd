@@ -1883,6 +1883,115 @@ async fn repeated_inbound_drop_logs_are_throttled() {
     }
 }
 
+/// An unmatched source while the configuration is fenced, which can last until
+/// a restart.
+#[tokio::test(start_paused = true)]
+async fn unmatched_drop_log_behind_the_fence_is_throttled() {
+    let mut mgr = dynamic_test_manager();
+    mgr.conditional_reconcile_fenced = true;
+    for _ in 0..5 {
+        let (server_stream, _client_stream) = localhost_inbound_stream().await;
+        mgr.handle_inbound(
+            server_stream,
+            sock(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            None,
+            None,
+        )
+        .await;
+    }
+    tokio::time::advance(LOG_THROTTLE_INTERVAL).await;
+    assert_eq!(mgr.unmatched_fenced_log.should_log(), Some(4));
+}
+
+/// A configured neighbor and a source in a dynamic range can each connect at
+/// will. Their first connections are reported, the rest at debug after one
+/// warning, and a session started by one of those is told so.
+#[tokio::test(start_paused = true)]
+async fn repeated_connections_of_one_peer_are_reported_ten_times() {
+    let (log, _guard) = crate::test_support::capture_json_log();
+    let mut mgr = dynamic_test_manager();
+    let member = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+    let neighbor = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    insert_test_managed_peer(&mut mgr, neighbor, closed_peer_handle(), false);
+    mgr.peers.get_mut(&key(neighbor)).unwrap().enabled = false;
+    for _ in 0..25 {
+        let (server_stream, _client_stream) = localhost_inbound_stream().await;
+        mgr.handle_inbound(server_stream, sock(neighbor), None, None)
+            .await;
+    }
+    let count = |message: &str| {
+        crate::test_support::json_log_rows(&log)
+            .into_iter()
+            .filter(|row| {
+                row["fields"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(message)
+            })
+            .count()
+    };
+    assert_eq!(count("inbound connection for disabled peer"), 10);
+    assert_eq!(count("peer connects repeatedly"), 1);
+
+    let (server_stream, _client_stream) = localhost_inbound_stream().await;
+    mgr.handle_inbound(server_stream, sock(member), None, None)
+        .await;
+    assert!(mgr.peers.contains_key(&key(member)));
+    assert_eq!(count("accepted dynamic neighbor"), 1);
+}
+
+/// The collision verdict is a line of the connection too.
+#[tokio::test]
+async fn the_collision_verdict_of_a_quiet_connection_is_not_reported() {
+    let neighbor = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    for (connections, reported) in [(1, 1), (11, 0)] {
+        let (log, _guard) = crate::test_support::capture_json_log();
+        let mut mgr = test_peer_manager();
+        let handle = |state| {
+            let counters = Arc::new(FakePeerCounters::default());
+            fake_peer_handle(neighbor, state, None, counters)
+        };
+        let primary = handle(SessionState::Established);
+        insert_test_managed_peer(&mut mgr, neighbor, primary, false);
+        attach_test_pending_inbound(&mut mgr, neighbor, handle(SessionState::OpenConfirm), 2);
+        for _ in 0..connections {
+            mgr.connection_log.accept(&key(neighbor));
+        }
+        let router_id = Ipv4Addr::new(10, 0, 0, 2);
+        mgr.resolve_collision(key(neighbor), router_id, 65002, true, false)
+            .await;
+        assert!(mgr.peers[&key(neighbor)].pending_inbound.is_none());
+        let verdicts = crate::test_support::json_log_rows(&log)
+            .into_iter()
+            .filter(|row| row["fields"]["rule"] == "primary_established")
+            .count();
+        assert_eq!(verdicts, reported, "{connections} connections");
+    }
+}
+
+/// Nothing else happens in the manager after the neighbor's last connection.
+#[tokio::test(start_paused = true)]
+async fn the_run_loop_reports_unlogged_connections_of_a_silent_source() {
+    let (log, _guard) = crate::test_support::capture_json_log();
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let router_id = Ipv4Addr::new(10, 0, 0, 1);
+    let metrics = BgpMetrics::new();
+    let mut mgr = PeerManager::new(cmd_rx, 65001, router_id, None, None, metrics, rib_tx, None);
+    for _ in 0..15 {
+        mgr.connection_log
+            .accept(&key(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+    }
+    let running = tokio::spawn(mgr.run());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let suppressed: Vec<_> = crate::test_support::json_log_rows(&log)
+        .into_iter()
+        .filter_map(|row| row["fields"]["suppressed"].as_u64())
+        .collect();
+    assert_eq!(suppressed, [5]);
+    running.abort();
+}
+
 #[tokio::test]
 async fn promote_pending_inbound_keeps_the_primary_when_candidate_rejects_the_sync() {
     let mut mgr = test_peer_manager();

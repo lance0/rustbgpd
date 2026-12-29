@@ -1547,6 +1547,9 @@ pub struct RibManager {
     /// per recompute.
     bmp_tx: Option<mpsc::Sender<rustbgpd_bmp::BmpEvent>>,
     bmp_loc_rib_loss: Option<Arc<tokio::sync::Notify>>,
+    /// Throttles the line about dropped Loc-RIB events: while the channel is
+    /// full, every best-path change drops one.
+    bmp_loc_rib_drop_log: rustbgpd_telemetry::LogThrottles,
     metrics: BgpMetrics,
     rx: mpsc::Receiver<RibUpdate>,
     /// Priority channel for read-only queries (gRPC).
@@ -2723,9 +2726,10 @@ struct SuspendedOrf {
 )]
 pub(super) struct LiveSessionRecord {
     session_id: u64,
-    /// Family and remedy of each next-hop warning, retained across live
+    /// Routes refused at export, per family and cause (a next hop's remedy,
+    /// else the error code), so their warnings stay few. Retained across live
     /// profile changes and collision failback but not a new session.
-    next_hop_warned: Vec<(&'static str, &'static str)>,
+    export_refusals: Vec<((&'static str, &'static str), u64)>,
     /// Start of this session's current outbound-registration wait: its
     /// `PeerUp`, or the collision failback that handed an earlier-registered
     /// survivor the registration again. `None` once its registration installs.
@@ -2831,7 +2835,7 @@ impl LiveSessionRecord {
     ) -> Self {
         Self {
             session_id: 1,
-            next_hop_warned: Vec::new(),
+            export_refusals: Vec::new(),
             registration_wait_since: None,
             registration_policy_fallback: false,
             registration_overflows: 0,
@@ -4164,6 +4168,7 @@ impl RibManager {
             next_evpn_route_event_seq: 1,
             bmp_tx: None,
             bmp_loc_rib_loss: None,
+            bmp_loc_rib_drop_log: rustbgpd_telemetry::LogThrottles::default(),
             metrics,
             rx,
             query_rx,
@@ -4916,7 +4921,7 @@ impl RibManager {
     /// carries the Path Marking payload for announcements (`None` on
     /// withdrawals — a gone path has no status). Uses `try_send`
     /// — monitoring must never backpressure the RIB task; drops are
-    /// surfaced with a warning.
+    /// counted and surfaced with a throttled warning.
     fn emit_bmp_loc_rib(
         &self,
         pdu: Option<bytes::Bytes>,
@@ -4940,7 +4945,9 @@ impl RibManager {
             if let Some(loss) = &self.bmp_loc_rib_loss {
                 loss.notify_one();
             }
-            warn!(error = %e, "BMP event channel full or closed, dropping Loc-RIB route monitoring");
+            if let Some(suppressed) = self.bmp_loc_rib_drop_log.should_log(reason) {
+                warn!(error = %e, suppressed, "BMP event channel full or closed, dropping Loc-RIB route monitoring");
+            }
         }
     }
 
@@ -7495,7 +7502,7 @@ impl RibManager {
                     }
                 });
                 if reply.send(installed).is_err() {
-                    warn!("query caller dropped before receiving installed export chain");
+                    debug!("query caller dropped before receiving installed export chain");
                 }
             }
             RibUpdate::ExplainBestPath {
@@ -7524,7 +7531,7 @@ impl RibManager {
             } => {
                 let page = self.leased_keys_page(&owner, resume.as_ref(), page_size);
                 if reply.send(page).is_err() {
-                    warn!("query caller dropped before receiving response");
+                    debug!("query caller dropped before receiving response");
                 }
             }
             RibUpdate::MarkReplayComplete {
@@ -7534,7 +7541,7 @@ impl RibManager {
             } => {
                 let result = self.mark_replay_complete(&owner, incarnation);
                 if reply.send(result).is_err() {
-                    warn!("replay-complete caller dropped before receiving response");
+                    debug!("replay-complete caller dropped before receiving response");
                 }
             }
             RibUpdate::QueryLocalRouteExport {

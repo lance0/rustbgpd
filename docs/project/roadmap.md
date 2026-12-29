@@ -44,8 +44,8 @@ those.
 | Extensions: Add-Path (7911), Extended Messages (8654), Extended Nexthop (8950) | Partial | Extended Message send/receive directionality and per-type size-limit correction shipped |
 | Graceful Restart (4724) + LLGR (9494) + Notification GR (8538) | Partial | GR helper + minimal restarting speaker shipped; optional bounded shutdown checkpoint publication shipped without boot restore/adoption; real-peer receipts cover IPv4 unicast GR/LLGR (M11/M16), IPv4/IPv6 unicast GR (M85), VPNv4/VPNv6/RTC GR+LLGR and BGP-LS GR (M77), IPv4/IPv6 labeled-unicast GR (M79), and EVPN Types 1–5 RR helper GR/LLGR ([M122 receipt](../artifacts/interop/m122-evpn-rr-gr-20261012/README.md)); IPv6-unicast LLGR, FlowSpec, and BGP-LS VPN restart behavior remains internally tested rather than real-peer receipted |
 | Route Refresh (2918) + Enhanced Route Refresh (7313) | Shipped | |
-| BGP Roles + Only-to-Customer (9234) | Shipped | Static eBGP, IPv4/IPv6 unicast (ADR-0071, M55) |
-| BGP unnumbered / IPv6 link-local peering | Shipped | Static interface-bound link-local (ADR-0069, M53) |
+| BGP Roles + Only-to-Customer (9234) | Shipped | eBGP (static, or a dynamic range through its peer group), IPv4/IPv6 unicast (ADR-0071, M55) |
+| BGP unnumbered / IPv6 link-local peering | Shipped | Static interface-bound link-local and interface-only neighbors (ADR-0069, ADR-0142, M53) |
 | Confederation (5065) | Rejected | See "Researched and rejected" under Next — no demand signal; revival requires a new recorded decision |
 | EVPN-VXLAN: Route Reflector (types 1–5) | Shipped, scoped RR-only v1 | `route-reflector-evpn` [boundary](../reference/v1-stable-contract.md#evpn-route-reflector-boundary): type-filtered received/advertised peer views, their CLI JSON page and named metrics; GR/LLGR receipt M122; the base `rbgp evpn` view stays alpha |
 | EVPN-VXLAN: Type 6 SMET relay | Shipped, alpha | Relay-only; [M113 raw-peer/TShark proof](../artifacts/interop/m113-smet-20261001T180815Z/README.md), vendor interoperability unproven |
@@ -60,7 +60,7 @@ those.
 | Policy: `.rpol` typed compiled language (ADR-0096) | Shipped | Named sets, `u32` parameters, in-language tests (`rbgp policy check`), live-RIB dry run (`rbgp policy test`), per-term explain traces + live hit counters (`rbgp policy stats`); M80 FRR route-map parity receipt |
 | BFD async + RFC 5882 coupling | Partial | M51 receipt revalidated green on current main by #1093 (`8b8f76e8`); receive-work budgeting and remote-AdminDown coupling corrections shipped; RFC 5883 multihop shipped with the M108 routed-loopback FRR receipt; authentication remains demand/interoperability gated by ADR-0117 |
 | Observability & API: gRPC (13 services), Prometheus, structured logs, live event stream | Shipped | `WatchEvents` plus bounded in-memory `List*Events` history; the ADR-0072 durable outbox was removed (watch, then snapshot; BMP, Prometheus, and logs are the durable record) |
-| gNMI / OpenConfig telemetry + Set subset | Partial | `Get` / `Subscribe`, BGP state subset; static numbered-neighbor `Set` + commit-confirmed; broader OpenConfig config/state deferred |
+| gNMI / OpenConfig telemetry + Set subset | Partial | `Get` / `Subscribe`, BGP state subset; static-neighbor, peer-group and dynamic-neighbor-prefix `Set` + commit-confirmed; network gNMI requires an mTLS TCP listener (the UDS extension also serves it); broader OpenConfig config/state and link-local/unnumbered `Set` deferred |
 | BMP trio (7854 + 8671 Adj-RIB-Out + 9069 Loc-RIB) + BMPv4 TLV draft, MRT dump (6396) | Shipped | Per-collector views + `version = 3\|4`; Path Marking temporarily unavailable pending a non-colliding TLV type; ADR-0097, M81 receipt |
 | FlowSpec (8955/8956, IPv4/IPv6) | Shipped | All 13 component types; [scoped controller contract](../reference/v1-stable-contract.md#flowspec-controller-boundary) for local origination, reconciliation and committed advertisements; receive-side RFC 9117 feasibility stays opt-in and alpha |
 | VPN FlowSpec (SAFI 134) | Partial | IPv4/IPv6 controller origination with scoped RD/RT identity; received rules are decoded and discarded. The [VPN API](../reference/api.md#vpn-flowspec-controller-api) remains outside v1; router installation and traffic qualification are separate |
@@ -1269,9 +1269,7 @@ gobmp/pmacct already terminate it into Kafka), and BGPsec.
   attribution — shipped in v0.39.0: per-loser decisive step with
   compared values, the winner's step vs the runner-up, multipath-cut
   classification, `NOT_FOUND` for unknown prefixes).
-  Also: verbose policy trace including non-match steps (the shipped trace
-  reports the deciding statement per policy, not every statement consulted);
-  route history / why-changed timeline;
+  Also: route history / why-changed timeline;
   looking-glass integration for explain; `rustbgpd --diff` output
   cross-referenced line by line against `docs/reference/reload-matrix.md` (the
   output already groups changes by reload class, annotates session resets,
@@ -1487,8 +1485,7 @@ gobmp/pmacct already terminate it into Kafka), and BGPsec.
   [configuration](../reference/configuration.md#conditional-advertisements),
   M115 FRR interop in [interop](../interop.md),
   [backup recipe](../cookbook/conditional-advertisement-backup.md)).
-  Peer-group and dynamic-neighbor attachment, and other families, are not
-  implemented.
+  Dynamic-neighbor attachment and other families are not implemented.
 
 ### Maybe / demand-shaped
 
@@ -1597,8 +1594,9 @@ gobmp/pmacct already terminate it into Kafka), and BGPsec.
   implementation with editions-first design, zero-copy views, and `no_std`
   support. Benchmark against prost/tonic for encode/decode and type ergonomics;
   needs a tonic codec adapter (buffa has no gRPC transport layer).
-- **gNMI breadth.** `Set` + config datastore mapping onto ADR-0076 candidate
-  transactions, per-family/per-neighbor counters, negotiated-capability state,
+- **gNMI breadth.** Broader `Set` config subsets (link-local and unnumbered
+  neighbors, create-peer-group-and-neighbor transactions), per-family and
+  per-neighbor counters, negotiated-capability state,
   wider encodings/AFIs, and BFD / FIB / EVPN OpenConfig-adjacent surfaces — each
   lands on demand or when the underlying snapshot exposes the data. Itemized
   under the ADR-0070 counterpart in Deferred. YANG / NETCONF / RESTCONF stays
@@ -1726,10 +1724,11 @@ an ADR "Deferred" section that points back here. Tightened, not dropped.
 - **gNMI / OpenConfig follow-ups** *(ADR-0070 counterpart).* v1 ships
   `Capabilities` / `Get` / `Subscribe` (`ONCE` / `POLL` / `STREAM SAMPLE`) over
   the strict OpenConfig BGP state subset, `ON_CHANGE` for the neighbor
-  session-state leaf (M54/M56), and a first transaction-backed `Set` subset for
-  static numbered BGP neighbor config. Deferred until the underlying snapshot
-  exposes the data or demand appears: broader `Set` config subsets beyond static
-  neighbors; per-AFI-SAFI prefix counters; per-neighbor
+  session-state leaf (M54/M56), and a transaction-backed `Set` subset for
+  static neighbors, peer groups and dynamic-neighbor prefixes. Deferred until
+  the underlying snapshot exposes the data or demand appears: link-local and
+  unnumbered neighbor `Set`, mixed create-peer-group-and-neighbor transactions,
+  per-AFI-SAFI prefix counters; per-neighbor
   installed/accepted split; `supported-capabilities` + negotiated AFI-SAFI;
   global total-prefixes/total-paths; absolute `last-established`; `PROTO` /
   `ASCII` encodings, multicast / VPN AFIs, full OpenConfig coverage; BFD / FIB /
@@ -1742,10 +1741,9 @@ an ADR "Deferred" section that points back here. Tightened, not dropped.
   helper aware of confederation sub-AS topology. The current gate is correct for
   the traditional EBGP/iBGP topology today.
 
-- **Wire / API strictness items.** Continue typed error variants where
-  API-visible peer-manager / RIB boundaries still return opaque `String`
-  errors. FlowSpec unknown component pass-through was investigated and rejected:
-  RFC 8955 treats unknown component types as malformed NLRI. Inbound BoRR/EoRR
+- **Wire / API strictness items.** FlowSpec unknown component pass-through was
+  investigated and rejected: RFC 8955 treats unknown component types as
+  malformed NLRI. Inbound BoRR/EoRR
   channel-full retry was also investigated and rejected: the receive path already
   backpressures with `send().await`. Remaining work also includes rollback for
   the sequential SIGHUP route (candidates with TCP-AO rotation or in-place
@@ -1913,7 +1911,7 @@ If you need these features, combine rustbgpd with purpose-built tools.
 ### Infrastructure
 
 GitHub Actions CI (fmt / clippy / test on every push/PR), a nightly cargo-fuzz
-campaign across seven crates, a multi-stage Docker image, containerlab interop topologies, automated
+campaign across eight crates, a multi-stage Docker image, containerlab interop topologies, automated
 M-series interop scripts, cross-compiled linux-amd64/arm64 binary releases, and
 crates.io publishing for `rustbgpd-wire`, `rustbgpd-fsm`, and `rustbgpd-rpki`
 (other crates remain internal).

@@ -102,7 +102,7 @@ pub async fn supervise_grpc_server<F, Fut>(
         // Last before the run starts, so shutdown that began during a backoff
         // cancels the restart.
         if gate.is_shutting_down() {
-            warn!("gRPC server not restarted: the daemon is shutting down");
+            info!("gRPC server not restarted: the daemon is shutting down");
             return;
         }
         let started_at = Instant::now();

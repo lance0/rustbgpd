@@ -25,7 +25,7 @@ pub mod reason_labels;
 
 pub use log_writer::{LOG_FLUSH_LIMIT, flush_logs, write_stderr};
 pub use logging::{
-    LOG_THROTTLE_INTERVAL, LogThrottle, LoggingError, PeerLevelHandle, init_logging,
+    LOG_THROTTLE_INTERVAL, LogThrottle, LogThrottles, LoggingError, PeerLevelHandle, init_logging,
     peer_group_level_key, peer_level_layer, reload_per_peer_levels,
 };
 pub use metrics::{

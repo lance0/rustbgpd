@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::IsTerminal as _;
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use tracing::field::{Field, Visit};
 use tracing::subscriber::Interest;
@@ -568,6 +568,19 @@ impl LogThrottle {
             self.suppressed_since_last_log += 1;
             None
         }
+    }
+}
+
+/// One [`LogThrottle`] per kind of event, shared between tasks, so a flood of
+/// one kind does not hide the first line of another.
+#[derive(Debug, Default)]
+pub struct LogThrottles(Mutex<HashMap<&'static str, LogThrottle>>);
+
+impl LogThrottles {
+    /// [`LogThrottle::should_log`] for events of this kind.
+    pub fn should_log(&self, kind: &'static str) -> Option<u64> {
+        let mut throttles = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        throttles.entry(kind).or_default().should_log()
     }
 }
 

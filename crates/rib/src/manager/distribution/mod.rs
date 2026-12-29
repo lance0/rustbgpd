@@ -5894,26 +5894,28 @@ impl RibManager {
 
     // The outbound owner need not be the newest session while a replacement
     // waits for registration. A profile generation is not a new connection.
-    // Each cause has its own fixed remedy, so the list stays short.
-    pub(super) fn first_next_hop_refusal(
+    // Causes are fixed strings, so the list stays short.
+    pub(super) fn count_export_refusal(
         &mut self,
         peer: PeerId,
         family: &'static str,
-        remedy: &'static str,
-    ) -> bool {
+        cause: &'static str,
+    ) -> u64 {
         let Some(record) = self.outbound_session_ids.get(&peer).and_then(|id| {
             self.live_sessions
                 .get_mut(&peer)?
                 .iter_mut()
                 .find(|s| s.session_id == *id)
         }) else {
-            return true;
+            return 1;
         };
-        let first = !record.next_hop_warned.contains(&(family, remedy));
-        if first {
-            record.next_hop_warned.push((family, remedy));
+        let key = (family, cause);
+        if let Some((_, count)) = record.export_refusals.iter_mut().find(|(k, _)| *k == key) {
+            *count = count.saturating_add(1);
+            return *count;
         }
-        first
+        record.export_refusals.push((key, 1));
+        1
     }
 
     pub(in crate::manager) fn outbound_commit_failed(
@@ -8435,21 +8437,29 @@ impl RibManager {
                 // mismatches become apparent only at the first refused route.
                 let advice = error.session_advice();
                 if let Some(action) = advice
-                    && self.first_next_hop_refusal(peer, key.family_label(), action)
+                    && self.count_export_refusal(peer, key.family_label(), action) == 1
                 {
                     warn!(%peer, family = key.family_label(), reason = error.code().as_str(),
                         detail = error.detail(), action,
                         "session cannot export routes with this next hop");
                 }
-                if advice.is_some()
+                // One announcement can be refused for every receiver, and a
+                // neighbor can repeat it: warn at powers of two.
+                let refused = if advice.is_some()
                     || error.code() == crate::update::ExactExportErrorCode::MissingIpv4NextHop
                 {
-                    debug!(%peer, identity = %key.bounded_log_identity(),
+                    None
+                } else {
+                    Some(self.count_export_refusal(peer, key.family_label(), error.code().as_str()))
+                        .filter(|count| count.is_power_of_two())
+                };
+                if let Some(refused_routes) = refused {
+                    warn!(%peer, identity = %key.bounded_log_identity(),
                         reason = error.code().as_str(), detail = error.detail(),
-                        profile_generation = snapshot.generation(),
+                        profile_generation = snapshot.generation(), refused_routes,
                         "route rejected before Adj-RIB-Out commit because its exact wire form is unexportable");
                 } else {
-                    warn!(%peer, identity = %key.bounded_log_identity(),
+                    debug!(%peer, identity = %key.bounded_log_identity(),
                         reason = error.code().as_str(), detail = error.detail(),
                         profile_generation = snapshot.generation(),
                         "route rejected before Adj-RIB-Out commit because its exact wire form is unexportable");

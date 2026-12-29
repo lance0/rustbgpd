@@ -8683,7 +8683,7 @@ async fn run<T>(
 
         match tokio::time::timeout(Duration::from_secs(2), &mut bmp_runtime.manager_handle).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(error = %e, "BMP manager task panicked during shutdown"),
+            Ok(Err(e)) => error!(error = %e, "BMP manager task panicked during shutdown"),
             Err(_) => {
                 warn!("BMP manager did not exit within 2s; aborting task");
                 bmp_runtime.manager_handle.abort();

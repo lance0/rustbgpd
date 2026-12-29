@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_wire::{Afi, AspaValidation, Prefix, RpkiValidation, Safi};
 use tokio::sync::broadcast;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt, unicast_route_family};
 use super::{
@@ -275,7 +275,7 @@ pub(super) fn send_filtered_rows<'a, T: Clone + 'a>(
         return;
     }
     if reply.send(filter_rows(rows, filter)).is_err() {
-        warn!("query caller dropped before receiving response");
+        debug!("query caller dropped before receiving response");
     }
 }
 
@@ -2027,7 +2027,7 @@ impl RibManager {
             self.tag_injected_rows(&mut page);
         }
         if reply.send(Ok(page)).is_err() {
-            warn!("query caller dropped before receiving response");
+            debug!("query caller dropped before receiving response");
         }
     }
     /// Compatibility boundary for the retained ordered route-paging benchmark.
@@ -2075,7 +2075,7 @@ impl RibManager {
             return;
         };
         if reply.send(routes).is_err() {
-            warn!("query caller dropped before receiving response");
+            debug!("query caller dropped before receiving response");
         }
     }
 
@@ -2141,7 +2141,7 @@ impl RibManager {
             return;
         };
         if reply.send(page).is_err() {
-            warn!("query caller dropped before receiving response");
+            debug!("query caller dropped before receiving response");
         }
     }
 
@@ -2388,7 +2388,7 @@ impl RibManager {
             return;
         };
         if reply.send(candidates).is_err() {
-            warn!("query caller dropped before receiving response");
+            debug!("query caller dropped before receiving response");
         }
     }
 
@@ -2415,7 +2415,7 @@ impl RibManager {
             return;
         };
         if reply.send(page).is_err() {
-            warn!("query caller dropped before receiving response");
+            debug!("query caller dropped before receiving response");
         }
     }
 
@@ -2596,7 +2596,7 @@ impl RibManager {
         reply: tokio::sync::oneshot::Sender<std::collections::HashMap<PeerId, String>>,
     ) {
         if reply.send(self.peer_group.clone()).is_err() {
-            warn!("query caller dropped before receiving peer-group map");
+            debug!("query caller dropped before receiving peer-group map");
         }
     }
     pub(super) fn handle_explain_advertised_route(
@@ -2707,7 +2707,7 @@ impl RibManager {
                 .and_then(crate::route::Route::peer_interface);
         }
         if reply.send(Ok(explanation)).is_err() {
-            warn!("query caller dropped before receiving response");
+            debug!("query caller dropped before receiving response");
         }
     }
     /// Answer [`crate::update::RibUpdate::QueryLocalRouteExport`].
@@ -2721,7 +2721,7 @@ impl RibManager {
     ) {
         let page = self.local_route_export_page(keys, managed, resume, page_size);
         if reply.send(page).is_err() {
-            warn!("query caller dropped before receiving response");
+            debug!("query caller dropped before receiving response");
         }
     }
 
@@ -2804,7 +2804,7 @@ impl RibManager {
             |manager, peer, rule| manager.local_flowspec_export(peer, rule),
         );
         if reply.send(page).is_err() {
-            warn!("query caller dropped before receiving response");
+            debug!("query caller dropped before receiving response");
         }
     }
 
@@ -4863,7 +4863,7 @@ impl RibManager {
         };
 
         if reply.send(Some(explanation)).is_err() {
-            warn!("query caller dropped before receiving best-path explanation");
+            debug!("query caller dropped before receiving best-path explanation");
         }
     }
 
@@ -4947,7 +4947,7 @@ impl RibManager {
             best_reason_detail,
         };
         if reply.send(Some(explanation)).is_err() {
-            warn!("query caller dropped before receiving best-path lookup");
+            debug!("query caller dropped before receiving best-path lookup");
         }
     }
     pub(super) fn handle_subscribe_route_events(
@@ -5414,7 +5414,7 @@ impl RibManager {
         }
         let chunk = self.mrt_snapshot_chunk(cursor, crate::update::MRT_SNAPSHOT_CHUNK_ROWS);
         if reply.send(chunk).is_err() {
-            warn!("MRT snapshot query caller dropped before receiving response");
+            debug!("MRT snapshot query caller dropped before receiving response");
         }
     }
 
@@ -5629,7 +5629,7 @@ impl RibManager {
     ) {
         let result = self.build_warm_mrt_snapshot(views, budget);
         if reply.send(result).is_err() {
-            warn!("warm MRT snapshot query caller dropped before receiving response");
+            debug!("warm MRT snapshot query caller dropped before receiving response");
         }
     }
     /// Build a route snapshot and verify the exact active session inventory in

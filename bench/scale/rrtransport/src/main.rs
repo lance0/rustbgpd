@@ -151,6 +151,7 @@ fn transport_config(remote: SocketAddr) -> TransportConfig {
     peer.families = vec![(Afi::Ipv4, Safi::Unicast)];
     TransportConfig {
         supersedes_session: None,
+        quiet_connection: false,
         peer,
         remote_addr: remote,
         local_address: None,

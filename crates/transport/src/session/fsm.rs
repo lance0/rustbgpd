@@ -370,7 +370,9 @@ impl PeerSession {
             .then(|| self.fsm.state().as_str());
         if let Some(reason) = reason {
             let reason = sanitized_notification_reason(reason);
-            info!(
+            connection_log!(
+                self,
+                info,
                 peer = %self.peer_label,
                 session_id = self.session_identity.id,
                 tcp_local = self.connection.map(|c| tracing::field::display(c.local)),
@@ -384,7 +386,9 @@ impl PeerSession {
                 "BGP NOTIFICATION"
             );
         } else {
-            info!(
+            connection_log!(
+                self,
+                info,
                 peer = %self.peer_label,
                 session_id = self.session_identity.id,
                 tcp_local = self.connection.map(|c| tracing::field::display(c.local)),
@@ -1429,7 +1433,12 @@ impl PeerSession {
                     {
                         self.collision_candidate_lost = true;
                     }
-                    info!(
+                    if new == SessionState::Established {
+                        self.config.quiet_connection = false;
+                    }
+                    connection_log!(
+                        self,
+                        info,
                         peer = %self.peer_label,
                         session_id = self.session_identity.id,
                         tcp_local = self.connection.map(|c| tracing::field::display(c.local)),
@@ -1921,7 +1930,9 @@ impl PeerSession {
                         }
                         _ => None,
                     };
-                    warn!(
+                    connection_log!(
+                        self,
+                        warn,
                         peer = %self.peer_label,
                         local_role = role_metric_label(local_role),
                         remote_role = remote_label,

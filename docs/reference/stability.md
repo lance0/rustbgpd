@@ -113,8 +113,13 @@ For operational boundaries and non-goals, see
 
 For operator-provisioned fixed-VNI L2, the upstream feature floor is **Linux
 4.12** for single-destination FDB programming and ingress replication;
-ARP/ND suppression needs **4.15**, and FDB nexthop groups need **5.8**.
-SVD / collect-metadata L2 needs **5.18** for `vnifilter`.
+ARP/ND suppression needs **4.15**, IP-VRF / L3VXLAN Router-MAC FDB writes need
+**5.0** for the single-entry `RTM_GETNEIGH` lookup, and FDB nexthop groups need
+**5.8**. SVD / collect-metadata L2 needs **5.18** for `vnifilter`. Kernels
+before **4.20** lack single-entry bridge FDB reads: a
+[takeover refusal](../how-to/evpn-vtep-setup.md#linux-kernel-feature-floors) there lasts until the VNI is
+removed, its VXLAN devices are gone or the daemon restarts, and a check of
+learned hosts can fail as a whole.
 These are feature floors, not a tested release matrix or a v1 support promise;
 VTEP, IRB, managed netdevs and all Linux dataplane behavior remain alpha.
 

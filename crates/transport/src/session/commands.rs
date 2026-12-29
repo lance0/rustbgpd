@@ -353,7 +353,9 @@ impl PeerSession {
         {
             let _ = purged.send(());
         }
-        info!(
+        connection_log!(
+            self,
+            info,
             peer = %self.peer_label,
             purge_earlier_retention,
             hard_reset,

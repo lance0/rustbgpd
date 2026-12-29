@@ -26,7 +26,7 @@ use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::FibTableConfig;
 use crate::confirm_journal::AtomicPublishError;
@@ -246,7 +246,7 @@ impl FibRuntimeHandle {
             }
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                warn!(error = %e, remaining_owned_rows, "general FIB task panicked during shutdown");
+                error!(error = %e, remaining_owned_rows, "general FIB task panicked during shutdown");
             }
             Err(_) => {
                 warn!(
@@ -1752,6 +1752,9 @@ where
     // Stop after the first unconfirmed request rather than waiting once per
     // remaining route on an unresponsive dependency.
     let mut dependency_unresponsive = false;
+    // One cause, such as a lost permission, fails the whole plan: one line for
+    // each action has the first error; the route states have the others.
+    let mut failed_actions = Vec::<(&str, String, u64)>::new();
     for op in &plan.ops {
         fib.worker_progress().checkpoint();
         if shutdown.is_cancelled() {
@@ -1913,7 +1916,10 @@ where
                 unresolved.routes.remove(&route.key);
                 let action = op_action(op);
                 metrics.record_fib_kernel_failure(action);
-                warn!(action, error = %e, "failed to apply general FIB route op");
+                match failed_actions.iter_mut().find(|(a, ..)| *a == action) {
+                    Some((.., routes)) => *routes += 1,
+                    None => failed_actions.push((action, e.clone(), 1)),
+                }
                 outcome.failed_keys.insert(op_route(op).key);
                 emit_fib_event(
                     event_tx,
@@ -1928,6 +1934,9 @@ where
                 ));
             }
         }
+    }
+    for (action, error, routes) in failed_actions {
+        warn!(action, %error, routes, "failed to apply general FIB route op");
     }
     metrics.set_fib_routes_unresolved(unresolved.routes.len());
     outcome
@@ -12908,6 +12917,28 @@ metric = 200
 
         assert_eq!(unresolved, held);
         assert_eq!(fib.applied.len(), 1);
+    }
+
+    /// One cause fails a whole plan: one line for each action, while the
+    /// route states and the metric name every route.
+    #[tokio::test]
+    async fn failed_plan_warns_once_per_action() {
+        let (log, _guard) = crate::test_support::capture_json_log();
+        let mut fib = FakeFib {
+            fail_apply: vec![FibApplyError::Other("permission denied".to_string()); 5],
+            ..FakeFib::default()
+        };
+        let routes = (24..29)
+            .map(|len| route(v4(len), ip("192.0.2.1")))
+            .collect();
+        let statuses = reconcile_for_test(routes, &mut fib, &mut FibOwnedState::default()).await;
+        assert_eq!(statuses.len(), 5);
+        let warned: Vec<_> = crate::test_support::json_log_rows(&log)
+            .into_iter()
+            .filter(|row| row["fields"]["message"] == "failed to apply general FIB route op")
+            .map(|row| row["fields"]["routes"].as_u64())
+            .collect();
+        assert_eq!(warned, [Some(5)]);
     }
 
     #[tokio::test]

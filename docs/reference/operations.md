@@ -3754,10 +3754,21 @@ The metric HELP text lists the same seven canonical `reason` values.
 There is deliberately no per-source label — source cardinality is unbounded
 exactly under the floods these drops account for.
 The WARN lines for unknown-source, unmatched link-local, dynamic-limit and
-rate-limited drops, and the listener's ERROR line for a transient accept
-error, are each limited to one line per second; a line's `suppressed` field
-counts the events of its kind not logged since the previous one. The drop
-counter still counts every drop.
+rate-limited drops, for unmatched sources while the configuration is staged or
+fenced, and for a transient accept error are each limited to one line per
+second, and those for connections refused by TTL security or TCP-AO on the
+listener to one line per second for each source address; a line's `suppressed`
+field counts the events of its kind not logged since the previous one. The drop
+counter still counts every drop with one of the reasons above.
+
+Connections are reported for the first ten in ten seconds from each configured
+neighbor or address in a dynamic range. Further ones log at DEBUG after a
+`peer connects repeatedly` WARN, until they reach Established. When the ten
+seconds end, one line has their number in `suppressed`. Many addresses in a
+dynamic range each get their own ten: to limit the connections themselves,
+enable
+[`[inbound_admission]`](configuration.md#inbound_admission).
+
 The Grafana overview graphs every reason in "Inbound connection drops by
 reason". `BgpInboundNotificationBackoffDrops` (warning) fires when a
 `notification_backoff` drop was recorded in the last 15 minutes: a configured
@@ -5059,11 +5070,11 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `termination signal received during coordinated shutdown; skipping waits that have no deadline` | WARN | A further SIGINT/SIGTERM arrived after shutdown began with no settlement owner; waits without a deadline are skipped |
 | `termination signal received during coordinated shutdown; the owned runtime-config settlement is already fenced and the daemon will fail-stop` | WARN | A further SIGINT/SIGTERM arrived after the owner had already been fenced; `fence_reason` names why, and exit 70 was already in flight |
 | `termination signal received during coordinated shutdown; the owned runtime-config settlement is fenced and the daemon will fail-stop` | ERROR | A further SIGINT/SIGTERM arrived while a runtime-config owner was still settling; it is fenced as `operator_forced` and exit 70 follows after the grace |
-| `runtime config coordinator permit is still held outside settlement ownership` | ERROR | Shutdown stopped waiting for an unowned coordinator permit (`reason` is `deadline_expired` or `second_signal`) and continues without the warm checkpoint |
-| `SIGHUP reload task is still running with no settlement owner` | ERROR | Shutdown stopped waiting to join the reload task and continues |
+| `runtime config coordinator permit is still held outside settlement ownership; continuing shutdown without the coordinator fence` | ERROR | Shutdown stopped waiting for an unowned coordinator permit (`reason` is `deadline_expired` or `second_signal`) and continues without the warm checkpoint |
+| `SIGHUP reload task is still running with no settlement owner; continuing shutdown without joining it` | ERROR | Shutdown stopped waiting to join the reload task and continues |
 | `gRPC server exited unexpectedly; restarting it in place` | ERROR | A run of the gRPC server ended on its own, or a restart could not start its listeners (`startup_error`). Not fatal: BGP keeps running, `/readyz` is 503 until the restart is up, and the server restarts after `restart_in_ms` (100 ms doubling to a 10 s cap). Counted in `bgp_management_server_crashes_total{server="grpc"}` |
 | `gRPC server restarted` | INFO | Every configured gRPC listener is up again after a restart; `/readyz` no longer reports the server down |
-| `gRPC server not restarted: the daemon is shutting down` | WARN | The server ended during coordinated shutdown, or shutdown began while its restart was waiting, and it stays down for the rest of the shutdown. The crash is still counted |
+| `gRPC server not restarted: the daemon is shutting down` | INFO / WARN | WARN: the server ended during coordinated shutdown. INFO: shutdown began while its restart was waiting. It stays down for the rest of the shutdown. The crash is still counted |
 | `gRPC supervisor exited unexpectedly; the gRPC API stays down until the daemon restarts` | ERROR | The task that restarts the gRPC server ended, which is a defect. Not fatal: BGP keeps running without the API and `/readyz` stays 503 |
 | `RIB manager exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `peer manager task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
@@ -5078,9 +5089,9 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `BGP accept-forwarding task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `metrics/readiness server exited unexpectedly; restarting it in place` | ERROR | The `/metrics`, `/readyz` and `/livez` server ended on its own. Not fatal: BGP keeps running and the server restarts after `restart_in_ms` (100 ms doubling to a 10 s cap), with `exit` naming the cause. Counted in `bgp_management_server_crashes_total{server="metrics"}` |
 | `metrics/readiness listener could not be bound again` | WARN | After an unusable listening socket was closed, binding `prometheus_addr` again failed with `error`. Retried before each restart |
-| `metrics/readiness server not restarted: the daemon is shutting down` | WARN | The server ended during coordinated shutdown, or shutdown began while its restart was waiting, and it stays down for the rest of the shutdown. The crash is still counted |
+| `metrics/readiness server not restarted: the daemon is shutting down` | INFO / WARN | WARN: the server ended during coordinated shutdown. INFO: shutdown began while its restart was waiting. It stays down for the rest of the shutdown. The crash is still counted |
 | `metrics/readiness supervisor exited unexpectedly; /metrics, /readyz and /livez stay down until the daemon restarts` | ERROR | The task that restarts the server ended, which is a defect. Not fatal: BGP keeps running without the listener |
-| `metrics/readiness thread panicked` | WARN | The metrics/readiness thread panicked outside its serving task; logged when the thread is joined before its restart, after the panic report |
+| `metrics/readiness thread panicked` | ERROR | The metrics/readiness thread panicked outside its serving task; logged when the thread is joined before its restart, after the panic report |
 | `End-of-RIB left to the resync tick: the release of its last hold did not send it` | WARN | The resync tick found an End-of-RIB toward `peer` for `families` that nothing held and that no refused send explains, and sent it. The hold that ended last should have sent the marker itself, so it was delayed by at most one tick. Logged once per marker, whether or not the peer's writer had room; a refused send is retried without another log line |
 | `planned restart: End-of-RIB toward Graceful Restart helpers waits for the configured Graceful Restart neighbors to return` | INFO | Logged once at the start after a planned restart. A neighbor without a session is waited for until `return_limit_secs` after daemon start; see [Planned-restart wait for returning neighbors](configuration.md#planned-restart-wait-for-returning-neighbors) |
 | `planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; when End-of-RIB reaches a helper, it removes the routes it still holds stale from before the restart` | WARN | A limit of that wait passed: `neighbors` (up to 16 of `count`) did not return within 30 seconds of the start, lost their session after that before sending End-of-RIB, or had not sent it when the [restart window](configuration.md#planned-restart-window) ended. A helper keeps the routes learned only from them until End-of-RIB reaches it, which another neighbor or another hold can still delay; they return when the neighbor sends them |
@@ -5093,9 +5104,9 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `reload generation failed; the peer manager restored the prior generation and the candidate file is left for correction` | ERROR | A generation-route step failed after effects began and compensation restored the prior generation |
 | `reload generation left runtime state uncertain; fencing` | ERROR | Generation-route compensation could not be proved; the daemon recovery-fences |
 | `config reload stopped at this step; settling the acknowledged partial runtime authority before another reload may begin` | ERROR | A reload step failed after the coordinator established the resulting authority; inspect the structured `bucket`, `target`, and `error` fields |
-| `GR restart marker` | INFO | Restart marker written or read |
-| `neither publication attempt made a new GR restart marker visible` | WARN | An otherwise orderly stop still exits 0. The next start may not advertise the Graceful Restart state bit. Check the marker path and the preceding write errors. |
-| `the GR restart marker could not be written again before the sessions close` | WARN | The first marker is still there, but its time began before the sessions closed. Start the daemon again soon, and check the `error` field and the marker path. After `rbgp prepare-restart`, every neighbor is sent a Cease. |
+| `detected GR restart marker` / `finished GR restart marker publication for coordinated shutdown` | INFO | Restart marker read at startup or written at coordinated shutdown |
+| `neither publication attempt made a new GR restart marker visible — restarting-speaker mode is not guaranteed on the next start` | WARN | An otherwise orderly stop still exits 0. The next start may not advertise the Graceful Restart state bit. Check the marker path and the preceding write errors. |
+| `the GR restart marker could not be written again before the sessions close; it runs out earlier` | WARN | The first marker is still there, but its time began before the sessions closed. Start the daemon again soon, and check the `error` field and the marker path. After `rbgp prepare-restart`, every neighbor is sent a Cease. |
 | `prepared restart: the restart marker was not written, so every neighbor is sent a Cease` | WARN | With Graceful Restart disabled on all neighbors, expect this warning after `prepare-restart`: there is no restart window to record. Otherwise check the preceding marker errors before counting on route retention. |
 | `the prepared restart had run out, so every neighbor is sent the ordinary Cease` | WARN | `rbgp prepare-restart` was run more than 5 minutes before this SIGTERM or SIGINT, and was neither repeated nor canceled. Neighbors with plain graceful restart remove the routes. |
 | `published GR restart marker with wall-clock fallback because boottime protection was unavailable` | WARN | Clock-domain sampling or representation failed; a complete bounded v1/v2 marker was selected. Check `publication_durability` on the final publication log for directory-sync status. |
@@ -5103,7 +5114,8 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `peer latched disabled after max-prefix breach; one automatic restart scheduled` | INFO | The breach latched the peer down. For the aggregate bound, `error` starts with `aggregate max-prefix limit exceeded:`. A per-family breach names the family. The `explicit enable required` variant means no automatic restart is configured |
 | `config enables the peer, but its <hold> keeps it disabled; run 'rbgp neighbor <addr> enable' to restart it` | WARN | A configuration change asked for the peer enabled, usually a reload that cleared `admin_down`, but a max-prefix latch, a session-crash latch or a dampening capacity block (field `hold`) keeps the peer down. Logged whether the reload applies in place or rebuilds the session, and not when a failed change is rolled back. The cleared key is recorded, and the reload succeeds. Run the named enable to acknowledge the incident; an armed `max_prefix_restart_seconds` countdown still restarts a max-prefix latch on its own |
 | `session cannot export routes with this next hop` | WARN | First refusal per session, family and cause, not at establishment. Logged only for refusals that carry session advice: `ipv4_requires_extended_next_hop` and `missing_ipv6_next_hop` with a local or link-local-scope remedy. For `ipv4_requires_extended_next_hop`, negotiate Extended Next Hop for that family or provide an IPv4 next hop. For `missing_ipv6_next_hop`, check `detail`: set `local_ipv6_nexthop` if the route needs a local IPv6 next hop (`no usable local IPv6 next-hop`), or use a reachable global IPv6 next hop if a link-local address would leave its original link. Capability 77 does not extend interface scope. A live policy or capability change does not reset the warning; a new session does. A `missing_ipv6_next_hop` refusal where the route itself has no IPv6 next hop logs only the per-route warning below. |
-| `route rejected before Adj-RIB-Out commit because its exact wire form is unexportable` | WARN / DEBUG | One route withheld from one peer. DEBUG for refusals with session advice and `missing_ipv4_next_hop`; WARN for other refusals, including `missing_ipv6_next_hop` without session advice. `bgp_exact_export_rejections_total` still counts each newly refused route. |
+| `route rejected before Adj-RIB-Out commit because its exact wire form is unexportable` | WARN / DEBUG | One route withheld from one peer. DEBUG for refusals with session advice and `missing_ipv4_next_hop`. For other refusals, including `missing_ipv6_next_hop` without session advice, WARN for the first and then each power-of-two route per session, family and reason, with the count in `refused_routes`; DEBUG for the rest. `bgp_exact_export_rejections_total` still counts each newly refused route. |
+| `peer connects repeatedly; its further connections are logged at debug until the interval ends` | WARN | One neighbor, or one address in a dynamic range, opened more than ten connections in ten seconds. Check why its sessions do not stay up |
 | `IPv6 unicast negotiated but withheld from export for this session: no usable local IPv6 next hop; set local_ipv6_nexthop to export it` | WARN | Once per session, at establishment, for an eBGP session (not a route-server client) with no IPv6 next hop to advertise. Fields `peer`, `family`, `reason`; counted in `bgp_export_family_suppressed_total`. Set `local_ipv6_nexthop` and reload; no session reset is needed |
 | `local_ipv6_nexthop now provides an IPv6 next hop: exporting IPv6 unicast` | INFO | A reload supplied a next hop to a session that withheld IPv6 unicast. The session keeps running and receives its full IPv6 unicast table and End-of-RIB |
 | `gRPC TCP listener bound to a non-loopback address` | WARN | Security posture warning |

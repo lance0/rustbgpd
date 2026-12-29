@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroUsize};
 use std::sync::Arc;
 
 use crate::config::{
@@ -10,6 +10,7 @@ use crate::config::{
     TcpAoRotationPhase, TcpAoRotationStatus,
 };
 use crate::socket_opts::TcpAoInfoSnapshot;
+use lru::LruCache;
 use rustbgpd_telemetry::LogThrottle;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,6 +26,11 @@ pub const ACCEPT_BACKOFF_INITIAL: std::time::Duration = std::time::Duration::fro
 /// Backoff cap — the loop keeps probing at this cadence while the
 /// exhaustion persists.
 pub const ACCEPT_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(1);
+/// Consecutive failures between repeated error logs once the backoff sits
+/// at its cap: about one line per minute while exhaustion persists.
+pub const ACCEPT_LOG_EVERY_FAILURES: u64 = 60;
+/// Sources whose refused connections are throttled separately at once.
+const REJECT_LOG_SOURCES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// How the accept loop reacts to one `accept(2)` error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1162,6 +1168,7 @@ impl BgpListener {
         socket_index: usize,
         stream: TcpStream,
         peer_addr: SocketAddr,
+        reject_logs: &mut LruCache<IpAddr, LogThrottle>,
     ) -> Option<AcceptedConnection> {
         let peer_ip = peer_addr.ip();
         debug!(peer = %peer_ip, "inbound TCP connection");
@@ -1176,7 +1183,9 @@ impl BgpListener {
             && let Err(err) =
                 crate::socket_opts::set_gtsm(&socket2::SockRef::from(&stream), peer_addr, hops)
         {
-            warn!(peer = %peer_ip, error = %err, "rejecting inbound connection: GTSM TTL policy could not be installed");
+            if let Some(suppressed) = reject_log_due(reject_logs, peer_ip) {
+                warn!(peer = %peer_ip, error = %err, suppressed, "rejecting inbound connection: GTSM TTL policy could not be installed");
+            }
             return None;
         }
         let tcp_ao_info = match self.inspect_tcp_ao_accept(
@@ -1186,7 +1195,9 @@ impl BgpListener {
         ) {
             Ok(info) => info,
             Err(err) => {
-                warn!(peer = %peer_ip, error = %err, "rejecting TCP-AO-protected inbound connection");
+                if let Some(suppressed) = reject_log_due(reject_logs, peer_ip) {
+                    warn!(peer = %peer_ip, error = %err, suppressed, "rejecting TCP-AO-protected inbound connection");
+                }
                 return None;
             }
         };
@@ -1218,6 +1229,9 @@ impl BgpListener {
     async fn run_loop(mut self, #[cfg(test)] mut hooks: ListenerTestHooks) {
         let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
         let mut transient_accept_log = LogThrottle::default();
+        let mut reject_logs = LruCache::new(REJECT_LOG_SOURCES);
+        let mut exhausted_log = LogThrottle::default();
+        let mut accept_failures = 0u64;
         let mut rotation_open = true;
         let mut pending_conn: Option<AcceptedConnection> = None;
         let mut backoff_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
@@ -1239,7 +1253,7 @@ impl BgpListener {
                             permit.send(conn);
                         }
                     } else {
-                        warn!("accept channel closed, listener shutting down");
+                        info!("accept channel closed, listener shutting down");
                         return;
                     }
                 }
@@ -1265,8 +1279,9 @@ impl BgpListener {
                     match accepted {
                         Ok((stream, peer_addr)) => {
                             accept_backoff = ACCEPT_BACKOFF_INITIAL;
+                            accept_failures = 0;
                             let Some(conn) =
-                                self.prepare_accepted_connection(socket_index, stream, peer_addr)
+                                self.prepare_accepted_connection(socket_index, stream, peer_addr, &mut reject_logs)
                             else {
                                 continue;
                             };
@@ -1280,7 +1295,7 @@ impl BgpListener {
                                     pending_conn = Some(conn);
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    warn!("accept channel closed, listener shutting down");
+                                    info!("accept channel closed, listener shutting down");
                                     return;
                                 }
                             }
@@ -1293,12 +1308,19 @@ impl BgpListener {
                                 // log. Progressive backoff, reset on the next
                                 // successful accept. Parked in `backoff_sleep` so
                                 // control commands remain responsive.
-                                error!(
-                                    error = %e,
-                                    backoff_ms = u64::try_from(accept_backoff.as_millis())
-                                        .unwrap_or(u64::MAX),
-                                    "BGP listener accept failed on exhausted resources; backing off"
-                                );
+                                if let Some(suppressed) = exhausted_accept_log_due(
+                                    &mut exhausted_log,
+                                    &mut accept_failures,
+                                ) {
+                                    error!(
+                                        error = %e,
+                                        backoff_ms = u64::try_from(accept_backoff.as_millis())
+                                            .unwrap_or(u64::MAX),
+                                        failures = accept_failures,
+                                        suppressed,
+                                        "BGP listener accept failed on exhausted resources; backing off"
+                                    );
+                                }
                                 backoff_sleep = Some(Box::pin(tokio::time::sleep(accept_backoff)));
                                 accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_CAP);
                             }
@@ -2737,12 +2759,34 @@ impl TcpAoListenerKey {
     }
 }
 
+/// Throttle the line about a refused connection for each source, so that one
+/// neighbor's attempts do not hide another's. Only a source with configured
+/// TTL security or TCP-AO keys gets here.
+fn reject_log_due(logs: &mut LruCache<IpAddr, LogThrottle>, source: IpAddr) -> Option<u64> {
+    logs.get_or_insert_mut(source, LogThrottle::default)
+        .should_log()
+}
+
 /// Log a transient accept error, throttled: a remote that aborts its
 /// handshakes repeats one at will.
 fn log_transient_accept_error(log: &mut LogThrottle, err: &std::io::Error) {
     if let Some(suppressed) = log.should_log() {
-        error!(error = %err, suppressed, "BGP listener accept error");
+        warn!(error = %err, suppressed, "BGP listener accept error");
     }
+}
+
+/// Count an accept failure on exhausted resources. Its line is due for the
+/// first failure of an episode, then about once a minute at the backoff cap.
+/// Episodes can follow each other quickly, so the first line is throttled
+/// too; it is then left to the episode's next failure.
+fn exhausted_accept_log_due(log: &mut LogThrottle, failures: &mut u64) -> Option<u64> {
+    let next = *failures + 1;
+    let due = next == 1 || next.is_multiple_of(ACCEPT_LOG_EVERY_FAILURES);
+    let suppressed = if due { log.should_log() } else { None };
+    if !due || suppressed.is_some() {
+        *failures = next;
+    }
+    suppressed
 }
 
 /// Wait for an inbound connection on any bound family socket, returning the
@@ -3241,6 +3285,41 @@ mod tests {
         }
         tokio::time::advance(rustbgpd_telemetry::LOG_THROTTLE_INTERVAL).await;
         assert_eq!(log.should_log(), Some(4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_connections_of_one_source_do_not_hide_another() {
+        let mut logs = LruCache::new(REJECT_LOG_SOURCES);
+        let [source, other] = ["192.0.2.1", "192.0.2.2"].map(|ip| ip.parse::<IpAddr>().unwrap());
+        assert_eq!(reject_log_due(&mut logs, source), Some(0));
+        assert_eq!(reject_log_due(&mut logs, source), None);
+        assert_eq!(reject_log_due(&mut logs, other), Some(0));
+        tokio::time::advance(rustbgpd_telemetry::LOG_THROTTLE_INTERVAL).await;
+        assert_eq!(reject_log_due(&mut logs, source), Some(1));
+    }
+
+    /// A long episode logs its first failure and then each sixtieth; an
+    /// episode that starts within a second of a line logs its next failure.
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_accept_log_is_first_then_once_a_minute() {
+        let mut log = LogThrottle::default();
+        let mut failures = 0;
+        let mut logged = Vec::new();
+        for _ in 1..=130 {
+            if exhausted_accept_log_due(&mut log, &mut failures).is_some() {
+                logged.push(failures);
+            }
+            tokio::time::advance(ACCEPT_BACKOFF_CAP).await;
+        }
+        assert_eq!(logged, [1, 60, 120]);
+
+        failures = 0;
+        assert_eq!(exhausted_accept_log_due(&mut log, &mut failures), Some(0));
+        failures = 0;
+        assert_eq!(exhausted_accept_log_due(&mut log, &mut failures), None);
+        tokio::time::advance(ACCEPT_BACKOFF_CAP).await;
+        assert_eq!(exhausted_accept_log_due(&mut log, &mut failures), Some(1));
+        assert_eq!(failures, 1);
     }
 
     #[test]

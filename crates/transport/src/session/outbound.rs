@@ -3,6 +3,7 @@ use super::export::{
     PreparedMpCandidate, PreparedUnicastCandidate, PreparedWithdrawal, ReachNlri,
     SessionExportProfile, UnreachNlri, has_otc,
 };
+use super::inbound::MarkerLog;
 use super::packing::{ChunkSizer, Fit, entry_len, ipv4_entry_len, prefix_len, within};
 use super::{
     Afi, BgpRole, EvpnRoute, FlowSpecRule, IpAddr, Ipv4Addr, Ipv4NlriEntry, Ipv4UnicastMode,
@@ -3371,7 +3372,9 @@ impl PeerSession {
             .expect("empty End-of-RIB construction is infallible");
         self.enqueue_bulk(&Message::Update(message))
             .map_err(|_| ())?;
-        info!(peer = %self.peer_label, ?afi, ?safi, "sent End-of-RIB");
+        if let Some(suppressed) = self.marker_log_due(afi, safi, MarkerLog::EorSent) {
+            info!(peer = %self.peer_label, ?afi, ?safi, suppressed, "sent End-of-RIB");
+        }
         self.config.neighbor_counters.record_update_sent();
         self.metrics.record_message_sent(&self.peer_label, "update");
         Ok(1)
