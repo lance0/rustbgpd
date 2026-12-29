@@ -74,12 +74,16 @@ address = "10.0.0.100:5000"
 monitor = ["rib_in_pre", "rib_out_post"]
 
 # --- RTBH safety guard ---
-# Keep BLACKHOLE strict at the import policy edge: allow only exact host
-# routes and reject broader BLACKHOLE-tagged prefixes. The global
-# honor_blackhole knob above still appends the implicit RFC 7999 scoping rule
-# after this chain, so accepted BLACKHOLE routes also get NO_ADVERTISE.
+# Keep import policy strict at the edge: allow only exact host routes tagged
+# with BLACKHOLE, explicitly reject broader BLACKHOLE-tagged prefixes so
+# `rbgp policy explain` names this guard, and default-deny everything else
+# (non-BLACKHOLE unicast routes and inbound FlowSpec from edge routers) so
+# this mitigation speaker cannot accidentally import or re-advertise normal
+# routing tables. The global honor_blackhole knob above still appends the
+# implicit RFC 7999 scoping rule after this chain, so accepted BLACKHOLE
+# routes also get NO_ADVERTISE.
 [policy.definitions.blackhole-host-routes]
-default_action = "permit"
+default_action = "deny"
 
 [[policy.definitions.blackhole-host-routes.statements]]
 prefix = "0.0.0.0/0"
@@ -150,6 +154,7 @@ remote_asn = 65001
 description = "edge-router-1"
 families = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]
 hold_time = 30
+max_prefixes = 1000
 
 [[neighbors]]
 address = "10.0.0.2"
@@ -157,3 +162,4 @@ remote_asn = 65001
 description = "edge-router-2"
 families = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]
 hold_time = 30
+max_prefixes = 1000

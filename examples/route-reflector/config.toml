@@ -121,3 +121,6 @@ remote_asn = 64512
 description = "rr-02"
 hold_time = 90
 families = ["ipv4_unicast", "ipv6_unicast"]
+# This peer sends the routes of all its clients, so its limit is far above the
+# limit of one client.
+max_prefixes = 2000000

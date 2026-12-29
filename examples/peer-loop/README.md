@@ -29,7 +29,9 @@ cargo run -p peer-loop -- \
 Options: `--port` (default 179) and `--hold-time` in seconds (default 90; `0`
 disables the hold and keepalive timers, otherwise the value must be at least
 3). Port 179 on the peer side needs no privilege here; only listening on it
-would.
+would. This minimal example opens an unauthenticated plaintext TCP BGP session
+(no TCP-AO, TCP MD5, or TTL security) and is intended for lab use and as an
+embedding reference.
 
 Sample output:
 

@@ -66,6 +66,8 @@ contents:
   # Config skeleton: the minimal example rewritten to production paths.
   # config|noreplace: never overwrite an operator-edited file on
   # upgrade (dpkg keeps the local file; rpm writes .rpmnew).
+  # Any change to the example, comments included, makes dpkg ask every operator
+  # with an edited file on upgrade, and stops a noninteractive upgrade.
   - src: ${PKGROOT}/etc/rustbgpd/config.toml
     dst: /etc/rustbgpd/config.toml
     type: config|noreplace
