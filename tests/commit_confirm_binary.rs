@@ -3797,6 +3797,86 @@ fn a_reload_refused_in_the_confirm_window_keeps_the_waiting_edits() {
     lab.assert_edit_waits("after the refused apply");
 }
 
+#[test]
+fn a_file_edit_in_the_confirm_window_blocks_the_undo_until_restored() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    let original = std::fs::read(&lab.config_path).unwrap();
+    lab.apply_confirmed(&daemon, "window", "600");
+    let applied = std::fs::read(&lab.config_path).unwrap();
+    let history = lab.history_with(2);
+
+    // Even a file that requests the same change as the abort is an unadopted edit.
+    std::fs::write(&lab.config_path, &original).unwrap();
+    let diff = lab.config_answer("diff");
+    assert_eq!(diff["reload_applied"]["dynamic_neighbors_changed"], true);
+    assert_eq!(lab.reload(&daemon)["reason_code"], "transaction_pending");
+    let abort = ["--json", "config", "abort", "window"];
+    let refused = rbgp(&lab.grpc_addr, &abort);
+    assert!(!refused.status.success(), "{refused:?}");
+    let status = rbgp_json(&lab.grpc_addr, &["--json", "config", "status"]);
+    assert_eq!(status["confirmation"]["status"], "abort_failed");
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), original);
+    assert_eq!(lab.config_answer("diff"), diff);
+    assert_eq!(lab.history_with(2), history);
+
+    std::fs::write(&lab.config_path, applied).unwrap();
+    let retry = rbgp_json(&lab.grpc_addr, &abort);
+    assert_eq!(retry["confirmation"]["status"], "aborted");
+    let restored = lab.config_answer("diff");
+    assert_eq!(
+        restored["reload_applied"]["dynamic_neighbors_changed"],
+        false
+    );
+    let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+    assert_eq!(ranges, serde_json::json!([]));
+}
+
+#[test]
+fn targeted_writes_keep_the_dataset_accepted_at_the_last_reload() {
+    let sources = SourcesLab::new(str::to_owned);
+    let lab = &sources.lab;
+    let daemon = lab.spawn("daemon.stderr.log");
+    let dataset = lab.dir.join("v1/customers.list");
+    std::fs::write(&dataset, "64602\n").unwrap();
+
+    let prefix = "192.0.2.0/24";
+    let add = rbgp(
+        &lab.grpc_addr,
+        &[
+            "dynamic-neighbor",
+            "add",
+            prefix,
+            "--peer-group",
+            "ix-members",
+        ],
+    );
+    assert!(add.status.success(), "{add:?}");
+    let file = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(file.contains(prefix));
+    let diff = lab.config_answer("diff");
+    let change = &diff["policy_files"]["datasets"][0];
+    assert_eq!(change["name"], "customers");
+    assert_eq!(change["added"], 1);
+    assert_eq!(change["removed"], 1);
+
+    assert_eq!(lab.reload(&daemon)["outcome"], "complete");
+    assert_eq!(std::fs::read_to_string(&lab.config_path).unwrap(), file);
+    let history = lab.history_with(3);
+    let rows = &history["entries"];
+    assert_eq!(rows[0]["sha256"], rows[1]["sha256"]);
+    assert_ne!(rows[0]["source_sha256"], rows[1]["source_sha256"]);
+
+    let delete = rbgp(&lab.grpc_addr, &["dynamic-neighbor", "delete", prefix]);
+    assert!(delete.status.success(), "{delete:?}");
+    let file = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(!file.contains(prefix));
+    assert_eq!(std::fs::read_to_string(dataset).unwrap(), "64602\n");
+    let diff = lab.config_answer("diff");
+    assert_eq!(diff["policy_files"]["datasets"], serde_json::json!([]));
+}
+
 /// Rolling back or previewing a retained config-history entry that validation
 /// now refuses must name the offending setting and validation reason, state
 /// that nothing was changed, keep `FAILED_PRECONDITION`, and omit secrets.
