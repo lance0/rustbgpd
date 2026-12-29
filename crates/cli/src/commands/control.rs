@@ -385,7 +385,7 @@ const KERNEL_ROUTES: &str = "routes installed in the kernel";
 
 /// The neighbor goes on sending traffic here while nothing forwards it.
 fn loses_traffic(neighbor: &PreparedRestartNeighbor) -> bool {
-    neighbor.kernel_routes && neighbor.keeps_routes_seconds > 0
+    neighbor.kernel_routes == Some(true) && neighbor.keeps_routes_seconds > 0
 }
 
 fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
@@ -411,7 +411,7 @@ fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
         if loses_traffic(neighbor) {
             reason = format!("{reason}, {KERNEL_ROUTES}");
         }
-        if neighbor.is_dynamic && neighbor.reason != DYNAMIC_NEIGHBOR {
+        if neighbor.is_dynamic == Some(true) && neighbor.reason != DYNAMIC_NEIGHBOR {
             reason = format!("{reason}, {DYNAMIC_NEIGHBOR}");
         }
         lines.push(format!("{:<40} {keeps:<13} {reason}", neighbor.address));
@@ -434,7 +434,17 @@ fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if prepared.neighbors.iter().any(|n| n.is_dynamic) {
+    if prepared.neighbors.iter().any(|n| n.kernel_routes.is_none()) {
+        lines.push(
+            "This daemon does not report whether routes installed in the kernel go away at the stop."
+                .to_owned(),
+        );
+    }
+    if prepared
+        .neighbors
+        .iter()
+        .any(|n| n.is_dynamic == Some(true))
+    {
         lines.push(
             "The daemon cannot connect to a dynamic neighbor: allow time until it connects again."
                 .to_owned(),
@@ -561,8 +571,8 @@ mod tests {
             without_notification: silent,
             keeps_routes_seconds: seconds,
             reason: reason.to_owned(),
-            is_dynamic: address.starts_with("198.51.100."),
-            kernel_routes: ["192.0.2.6", "192.0.2.7"].contains(&address),
+            is_dynamic: Some(address.starts_with("198.51.100.")),
+            kernel_routes: Some(["192.0.2.6", "192.0.2.7"].contains(&address)),
         };
         let mut prepared = PrepareRestartResponse {
             valid_seconds: 300,
@@ -641,6 +651,37 @@ mod tests {
             ["No restart is prepared. The next stop is an ordinary one."]
         );
         assert_eq!(prepared_restart_json(&canceled)["prepared"], false);
+    }
+
+    #[test]
+    fn prepared_restart_reports_unreported_fields_as_unknown() {
+        let prepared = PrepareRestartResponse {
+            valid_seconds: 300,
+            neighbors: vec![PreparedRestartNeighbor {
+                address: "192.0.2.1".to_owned(),
+                interface: String::new(),
+                without_notification: true,
+                keeps_routes_seconds: 120,
+                reason: "graceful restart".to_owned(),
+                is_dynamic: None,
+                kernel_routes: None,
+            }],
+        };
+        let lines = prepared_restart_lines(&prepared);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.as_str()
+                    == "This daemon does not report whether routes installed in the kernel go away at the stop.")
+                .count(),
+            1
+        );
+        let json = prepared_restart_json(&prepared);
+        assert_eq!(json["neighbors"][0]["is_dynamic"], serde_json::Value::Null);
+        assert_eq!(
+            json["neighbors"][0]["kernel_routes"],
+            serde_json::Value::Null
+        );
     }
 
     #[tokio::test]
