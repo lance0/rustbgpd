@@ -50,6 +50,37 @@ Read zero-, one- and two-path durations as sampled control-plane observations.
 A retained path may be stale. A zero-length gap in the report does not rule
 out a shorter interruption between samples or establish forwarding behavior.
 
+## Two routers in front of a cluster
+
+Run the [cluster guide](../../../docs/cookbook/kubernetes-clusters.md)
+maintenance procedure with real Linux forwarding. This lab uses static
+eBGP sessions to two BIRD nodes, one FRR node and one FRR upstream. It
+does not run Kubernetes. Use the debug binaries built above and Docker
+on Linux. Leave `198.18.147.0/24` and `fd00:147::/64` free or set `--lan`.
+
+```sh
+python3 -B "$lab/router.py" --out "$out/router" --seed 7117
+python3 -B "$lab/router.py" --out "$out/bulk" --groups 0 --scale
+```
+
+Set `--groups N` to change the default of 108 groups. Each block of 18 groups
+covers all actions in random order. Use `--actions drift link` to run
+specific groups. Read `events.jsonl` for the order, checks and packet counts.
+The lab compares both kernel tables, including old table numbers, with
+the announced prefixes and expected gateways. It checks the native paths
+at each neighbor, `rbgp rib fib`, the table settings, metrics and doctor.
+
+The upstream sends ICMP echo requests every 50 ms per address family.
+`best` follows its routing table. Separate marked streams force paths
+through router 10 and router 11, including during their downtime. Compare
+only `best` with the guide's two-router maintenance results. An echo probes
+IP delivery, not application readiness.
+
+`--scale` adds 100,000 IPv4 host routes and a burst of kernel changes.
+Allow more time and memory for this run. The lab changes forwarding and
+routing rules only in its containers. The routers need `NET_ADMIN` and
+the FRR containers also need `SYS_ADMIN` for zebra.
+
 ## Overlapping maintenance on two route reflectors
 
 Set `RELEASE_BINARY` to the 0.90.4 executable. Build `rustbgpd` and `rbgp`
