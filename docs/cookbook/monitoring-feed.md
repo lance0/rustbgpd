@@ -225,13 +225,25 @@ fresh snapshot and `sync_response`, then streams changes. Neither replays the
 disconnected window. rustbgpd deliberately is not an event bus: the BMP feed
 above, Prometheus, and the JSON logs are the durable record.
 
-**MRT:** force a dump and inspect it with your usual tooling:
+**MRT:** force a dump and inspect it with your usual tooling (the dump
+contains accepted Loc-RIB entries only, not policy-rejected routes, and
+`output_dir` must be owned by the daemon user with no group or world write
+bits):
 
 ```console
 $ rbgp mrt-dump
 $ ls /var/lib/rustbgpd/mrt/
 feed.20260703.120001.123456789.mrt.gz
 ```
+
+**CLI health and Nagios-style checks:** `rbgp health -j` reports daemon
+readiness (`healthy: true`) even when zero BGP peers are Established. Combine
+it with `rbgp doctor -j --output <tmp.tar.gz>`: individual checks report
+`status` as `"ok"`, `"warn"`, or `"fail"`. A down or max-prefix-latched peer
+reports `"warn"` (exit `0`), while red checks report `"fail"` (exit `2`), so a
+monitoring plugin should map `"warn"` to Warning and `"fail"` / exit `2` to
+Critical. Note that `rbgp doctor` opens a brief TCP reachability probe to each
+configured BMP collector.
 
 **Looking glass (optional):** for status, peer, accepted-route,
 filtered-route, and noexport views in an Alice-LG-style frontend, run the

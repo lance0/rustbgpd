@@ -80,6 +80,14 @@ address and port). Reusing a label can merge peers or break identity joins.
 If you rename the job, update `RustbgpdDown`, `RustbgpdRestarted` and
 `MrtDumpStale` in the rule file. Check **Alerts** after reloading Prometheus.
 
+The `/metrics` exposition exceeds 200 KiB even with a single peer. In
+HTTP-scraping collectors with a 64 KiB text-history cap (such as Zabbix
+Prometheus preprocessing), disable history storage on the raw master item so
+only the extracted dependent metrics are stored. When forwarding
+`log_format = "json"` output from systemd journald or a log file into Loki,
+parse `level`, `target`, and `fields.message` from JSON lines; the short
+startup banner is plain text without a `level` field.
+
 ## Import the dashboard
 
 1. Grafana → **Dashboards → New → Import**.
