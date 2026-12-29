@@ -1,6 +1,6 @@
 """Compare public best-route walks and all Loc/Adj-Out metric totals."""
 from collections import Counter
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 import re
 from struct import pack
 
@@ -9,6 +9,43 @@ import rustbgpd_pb2_grpc as rpc
 from config_mix import CONFIG_FAMILY
 from layout import ip
 from special import flow_key
+
+
+def _rd(text):
+    if text.startswith(('0x', '0X')):
+        return bytes.fromhex(text[2:])
+    admin, local = text.split(':')
+    if '.' in admin:
+        return pack('!BB4sH', 1, 0, ip_address(admin).packed, int(local))
+    return pack('!HHI', 0, int(admin), int(local))
+
+
+def _tag(text):
+    return 0xFFFFFFFF if text in ('MAX_ET', 'max_et', '4294967295') else int(text)
+
+
+def evpn_key(r):
+    """Rebuild the wire key `type:hex` from an EvpnRouteEntry."""
+    rd = _rd(r.rd)
+    if r.route_type == 1:
+        return '1:' + (rd + bytes.fromhex(r.esi.replace(':', ''))
+                       + pack('!I', _tag(r.ethernet_tag))).hex()
+    if r.route_type == 2:
+        mac = bytes.fromhex(r.mac.replace(':', ''))
+        rawhop = ip_address(r.ip).packed if r.ip else b''
+        return '2:' + (rd + pack('!I', _tag(r.ethernet_tag)) + b'\x30' + mac
+                       + bytes([len(rawhop) * 8]) + rawhop).hex()
+    if r.route_type == 3:
+        return '3:' + (rd + pack('!I', _tag(r.ethernet_tag)) + b'\x20'
+                       + ip_address(r.ip).packed).hex()
+    if r.route_type == 4:
+        return '4:' + (rd + bytes.fromhex(r.esi.replace(':', '')) + b'\x20'
+                       + ip_address(r.ip).packed).hex()
+    if r.route_type == 5:
+        net = ip_network(r.prefix)
+        return '5:' + (rd + pack('!I', _tag(r.ethernet_tag))
+                       + bytes([net.prefixlen]) + net.network_address.packed).hex()
+    raise ValueError(r.route_type)
 
 
 def key(f, r):
@@ -24,11 +61,7 @@ def key(f, r):
         return flow_key(r)
     if f == 'ls':
         return (pack('!HH', r.nlri_type, len(r.payload)) + r.payload).hex()
-    admin, local = map(int, r.rd.split(':'))
-    rd = pack('!HHI', 0, admin, local)
-    ident = pack('!I', int(r.ethernet_tag)) if r.route_type == 3 else bytes.fromhex(r.esi.replace(':', ''))
-    raw = rd + ident + b'\x20' + ip_address(r.ip).packed
-    return f'{r.route_type}:' + raw.hex()
+    return evpn_key(r)
 
 
 SERIES = re.compile(r'^bgp_rib_(loc|adj_out)_prefixes\{([^}]+)\} (\S+)', re.M)
@@ -60,8 +93,12 @@ class Views:
             while True:
                 page = call(request, timeout=15)
                 for r in page.routes:
+                    fam = f
+                    if f in ('vpn', 'lu4'):
+                        fam = {'vpn': 'vpn6', 'lu4': 'lu6'}[f] if ':' in r.prefix else f
                     nh = '' if f == 'flow' else r.next_hop
-                    drain = ('65535:0' if f in ('lu4', 'vpn', 'rtc') else 0xffff0000) in r.communities
+                    drain = ('65535:0' if fam in ('lu4', 'lu6', 'vpn', 'vpn6', 'rtc')
+                             else 0xffff0000) in r.communities
                     label, ext = None, ()
                     if f in ('vpn', 'lu4'):
                         label, = r.labels
@@ -69,7 +106,7 @@ class Views:
                                            for x in r.extended_communities if x.startswith('RT:')))
                     elif f in ('evpn', 'flow'):
                         ext = tuple(sorted(r.extended_communities))
-                    actual[f, key(f, r), nh, tuple(r.as_path), drain, label, ext] += 1
+                    actual[fam, key(f, r), nh, tuple(r.as_path), drain, label, ext] += 1
                 if not page.next_page_token:
                     break
                 request.page_token = page.next_page_token

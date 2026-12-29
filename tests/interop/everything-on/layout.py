@@ -13,7 +13,7 @@ def families(i):
     if i in (11, 12):
         return ('v6',)
     if i in (7, 8):
-        return ('v4', 'vpn', 'rtc', 'evpn', 'lu4')
+        return ('v4', 'vpn', 'vpn6', 'rtc', 'evpn', 'lu4', 'lu6')
     if i == 9:
         return ('v4', 'flow')
     if i == 10:
@@ -26,7 +26,7 @@ def add(i):
 
 
 def gr(i):
-    return i == 2
+    return i in (2, 7)
 
 
 def row(f, key, attrs):

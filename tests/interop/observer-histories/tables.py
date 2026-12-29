@@ -83,13 +83,16 @@ class Tables:
                 return 'pre-policy not ready', address, pre.families
             before = {key(entry.route): attributes(entry.route) for entry in pre.routes}
             assert len(before) == len(pre.routes)
-            if diff := difference(('pre-policy', address), s.sent[i], before):
+            # ListPrePolicyRoutes and the route walks cover unicast only.
+            want = {k: a for k, a in s.sent[i].items() if k[0] in ('v4', 'v6')}
+            if diff := difference(('pre-policy', address), want, before):
                 return diff
         for i in lab.peers.keys() | s.restarting:
             address = ip(i)
             for (f, prefix, pid), attrs in s.sent[i].items():
                 if accepted(s, i, f, prefix, attrs):
-                    inputs[address, f, prefix, pid] = attrs
+                    if f in ('v4', 'v6'):
+                        inputs[address, f, prefix, pid] = attrs
                     candidate = (i, pid, attrs)
                     old = winners.get((f, prefix))
                     if old is None or rank(candidate, {}) < rank(old, {}):
@@ -102,7 +105,8 @@ class Tables:
         for r in received + best:
             if r.stale != (r.peer_address in stale):
                 return 'GR stale', r.peer_address, r.prefix, r.stale
-        selected = {(ip(i), f, prefix, pid): a for (f, prefix), (i, pid, a) in winners.items()}
+        selected = {(ip(i), f, prefix, pid): a for (f, prefix), (i, pid, a) in winners.items()
+                    if f in ('v4', 'v6')}
         if diff := difference('best', selected, indexed(best)):
             return diff
         for i in lab.peers:
@@ -119,7 +123,28 @@ class Tables:
                     a.setdefault('lp', 100)
                 sent[k] = a
             actual = {k: {field: v for field, v in a.items() if field not in ('oid', 'cluster')}
-                      for k, a in lab.table[i].items()}
+                      for k, a in lab.table[i].items() if k[0] in ('v4', 'v6')}
             if diff := difference(('advertised', i), sent, actual):
                 return diff
         self.best, self.received = best, received
+
+    def mp_stale(self, lab):
+        """Check the stale flag of every non-unicast best row during GR."""
+        stale = {ip(i) for i in self.s.restarting}
+        walks = [
+            ('vpn', self.rib.ListVpnRibRoutes, pb.ListVpnRibRoutesRequest(view=pb.FAMILY_ROUTE_VIEW_BEST)),
+            ('lu', self.rib.ListLabeledRibRoutes,
+             pb.ListLabeledRibRoutesRequest(view=pb.FAMILY_ROUTE_VIEW_BEST)),
+            ('evpn', self.rib.ListBestEvpnRoutes, pb.ListBestEvpnRoutesRequest()),
+        ]
+        for name, call, request in walks:
+            request.page_size, request.page_token = 1000, ''
+            while True:
+                page = call(request, timeout=5)
+                for r in page.routes:
+                    if r.stale != (r.peer_address in stale):
+                        return 'GR stale', name, r.peer_address, r.stale
+                if not page.next_page_token:
+                    break
+                request.page_token = page.next_page_token
+        return None

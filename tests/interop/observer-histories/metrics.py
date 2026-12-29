@@ -6,7 +6,6 @@ import rustbgpd_pb2 as pb
 import rustbgpd_pb2_grpc as rpc
 from config_mix import CONFIG_FAMILY
 from layout import ip
-from tables import key
 from views import LABEL
 
 SAMPLE = re.compile(r'^bgp_(rib_(?:loc_|adj_out_)?prefixes|messages_(?:received|sent)_total|'
@@ -17,13 +16,17 @@ class Metrics:
     def __init__(self, s):
         self.get = rpc.ControlServiceStub(s.channel).GetMetrics
 
-    def check(self, lab, best, received):
+    def check(self, lab, best, received, reference):
         s = lab.s
+        ref_received, ref_best = reference
         want, seen = Counter(), Counter()
-        for r in best:
-            want['rib_loc_prefixes', '', CONFIG_FAMILY[key(r)[0]]] += 1
-        for r in received:
-            want['rib_prefixes', r.peer_address, CONFIG_FAMILY[key(r)[0]]] += 1
+        for f, _ in ref_best:
+            want['rib_loc_prefixes', '', CONFIG_FAMILY[f]] += 1
+        # bgp_rib_prefixes counts unicast, EVPN and FlowSpec only; VPN unicast,
+        # labeled unicast, BGP-LS and RTC are documented absent.
+        for (addr, f, _, _) in ref_received:
+            if f in ('v4', 'v6', 'evpn', 'flow'):
+                want['rib_prefixes', addr, CONFIG_FAMILY[f]] += 1
         for i, table in lab.table.items():
             for f, _, _ in table:
                 want['rib_adj_out_prefixes', ip(i), CONFIG_FAMILY[f]] += 1
@@ -47,6 +50,14 @@ class Metrics:
             if name.startswith('messages_') and (addr not in clean or labels['type'] != 'update'):
                 continue
             seen[name, addr, labels.get('family', labels.get('type', ''))] += int(value)
+        # The received gauge documents VPN unicast, labeled unicast, BGP-LS and
+        # RTC as uncounted: no series may exist for them, not even zero.
+        for name, addr, family in seen:
+            if name == 'rib_prefixes':
+                assert family in ('ipv4_unicast', 'ipv6_unicast', 'l2vpn_evpn',
+                                  'ipv4_flowspec', 'ipv6_flowspec',
+                                  'l3vpn_ipv4_flowspec', 'l3vpn_ipv6_flowspec'), \
+                    ('unexpected received gauge family', name, addr, family)
         if want != seen:
             self.why = 'missing', (want-seen).most_common(3), 'extra', (seen-want).most_common(3)
             return False

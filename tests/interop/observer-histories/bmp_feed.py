@@ -7,6 +7,9 @@ import wire
 from layout import ip
 from tables import attributes, difference, key
 
+# RFC 9069 Loc-RIB streamed families (configuration.md "Streamed families (v1)").
+LOC_FAMILIES = {'v4', 'v6', 'vpn', 'vpn6'}
+
 
 class Collector:
     def __init__(self, s, port):
@@ -23,7 +26,7 @@ class Collector:
         self.adj, self.loc, self.eor = {}, {}, set()
         self.loc_up = False
         assert self.message()[0] == 4, 'missing BMP Initiation'
-        while self.eor != {'v4', 'v6', 'vpn', 'vpn6'}:
+        while self.eor != LOC_FAMILIES:
             self.apply(*self.message())
 
     def message(self):
@@ -41,6 +44,14 @@ class Collector:
             if kind == 3:
                 assert not self.loc_up
                 self.loc_up = True
+                opens = wire._Reader(body[62:])
+                families = []
+                for _ in range(2):
+                    opens.take(16)
+                    size = opens.num(2)
+                    assert opens.num() == 1
+                    families.append(wire.parse_open(opens.take(size - 19))[2])
+                assert families[0] == families[1] == LOC_FAMILIES, families
                 return
             assert self.loc_up and kind == 0
             table, add = self.loc, False
@@ -67,6 +78,8 @@ class Collector:
         typ, data = wire.parse_msg(body[42:])
         assert typ == 2
         for f, prefix, pid, attrs in wire.parse_update(data, add):
+            if ptype == 3:
+                assert f in LOC_FAMILIES, ('loc_rib family outside v1 scope', f)
             if not prefix:
                 if ptype == 3:
                     assert f not in self.eor
@@ -95,8 +108,10 @@ class BMP:
         self.live.accept()
         self.probe.accept()
 
-    def check(self, lab, best, received):
-        loc = {(*key(r)[:2], 0): attributes(r) for r in best}
+    def check(self, lab, best, received, reference):
+        _, ref_best = reference
+        # Loc-RIB streams only v4, v6, vpn and vpn6; other families stay silent.
+        loc = {(f, k, 0): a for (f, k), (_, _, a) in ref_best.items() if f in LOC_FAMILIES}
         for reader in (self.live, self.probe):
             reader.drain()
             if reader.adj.keys() != lab.peers.keys():

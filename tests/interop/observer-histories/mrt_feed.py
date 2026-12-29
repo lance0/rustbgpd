@@ -35,9 +35,16 @@ def attributes(raw):
     return attrs
 
 
+def _evpn_nlri(record):
+    """Read one RFC 7432 EVPN NLRI from a RIB_GENERIC record header."""
+    kind, length = record.num(), record.num()
+    raw = bytes([kind, length]) + record.take(length)
+    return wire._read_evpn(wire._Reader(raw), {})
+
+
 def snapshot(path, s):
     known = {ip(i): asn(i) for i in s.peers}
-    peers, routes = [], {}
+    peers, routes, families = [], {}, set()
     with gzip.open(path, 'rb') as stream:
         data = wire._Reader(stream.read())
     while data:
@@ -56,6 +63,20 @@ def snapshot(path, s):
                 number = record.num(4 if flags & 2 else 2)
                 assert addr not in peers and (rid, number) == (addr, known[addr]), (addr, rid, number)
                 peers.append(addr)
+        elif subtype == 6:
+            # RFC 6396 section 4.3.3 RIB_GENERIC, L2VPN/EVPN only (no Add-Path).
+            assert peers
+            record.take(4)  # sequence number
+            assert (record.num(2), record.num()) == (25, 70), 'non-EVPN RIB_GENERIC record'
+            key, extra = _evpn_nlri(record)
+            assert record.num(2) == 1, 'EVPN RIB_GENERIC entry count'
+            source = peers[record.num(2)]
+            record.take(4)  # originated time
+            attrs = dict(attributes(record.block(2)), **extra)
+            k = source, 'evpn', key, 0
+            assert k not in routes, ('duplicate MRT row', k)
+            routes[k] = attrs
+            families.add('evpn')
         else:
             assert peers and subtype in (2, 4, 8, 10), subtype
             family, width = ('v4', 4) if subtype in (2, 8) else ('v6', 16)
@@ -72,18 +93,25 @@ def snapshot(path, s):
                 assert k not in routes, ('duplicate MRT row', k)
                 routes[k] = attributes(record.block(2))
             assert bool(any(ids)) == (subtype >= 8), (prefix, ids, subtype)
+            families.add(family)
         assert not record, 'trailing MRT data'
     assert peers
-    return routes
+    return routes, families
 
 
 class Mrt:
     def __init__(self, s):
         self.dump = rpc.ControlServiceStub(s.channel).TriggerMrtDump
 
-    def check(self, lab, best, received):
+    def check(self, lab, best, received, reference):
+        ref_received, _ = reference
+        # TABLE_DUMP_V2 carries unicast (with Add-Path when any ID is nonzero)
+        # and EVPN RIB_GENERIC; VPN, labeled, RTC, FlowSpec and BGP-LS stay out.
+        want = {k: a for k, a in ref_received.items() if k[1] in ('v4', 'v6', 'evpn')}
         path = self.dump(pb.TriggerMrtDumpRequest(), timeout=10).file_path
-        diff = difference('MRT', indexed(received), snapshot(path, lab.s))
+        got, families = snapshot(path, lab.s)
+        assert families <= {'v4', 'v6', 'evpn'}, ('unexpected MRT family', families)
+        diff = difference('MRT', want, got)
         assert not diff, diff
         return True
 

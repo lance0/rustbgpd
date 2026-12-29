@@ -18,10 +18,12 @@ from bmp_feed import BMP
 from caches import Caches
 from config_mix import config
 from events import Events
+from evpn_events import EvpnEvents, watch as watch_evpn
 from history import mutate
 from layout import ip
 from metrics import Metrics
 from mrt_feed import Mrt
+from oracle_mix import reference
 from run import Lab, wait
 from sessions_mix import Peer
 from tables import Tables
@@ -51,7 +53,7 @@ class Observers(Lab):
     collector_type = BMP
 
     def __init__(self, args, root):
-        super().__init__(args, root, (1, 2, 3, 4, 5, 6, 11, 12))
+        super().__init__(args, root, (1, 2, 3, 4, 5, 6, 7, 8, 11, 12))
         self.s.monitors = [['rib_in_pre', 'rib_out_post', 'loc_rib']] * 2
         self.s.retain = True
         self.frames = self.s.frames = []
@@ -68,21 +70,26 @@ class Observers(Lab):
         self.tables = Tables(s)
         self.events = Events(s)
         self.resources.callback(self.events.close)
+        self.evpn = EvpnEvents(s)
+        self.resources.callback(self.evpn.close)
         self.mrt = Mrt(s)
-        self.feeds = (self.bmp, self.events, Metrics(s), self.mrt)
+        self.feeds = (self.bmp, self.events, self.evpn, Metrics(s), self.mrt)
         self.bmp.start()
 
     def check_views(self, out, loc):
         try:
             self.why = self.tables.compare(self)
+            if not self.why:
+                self.why = self.tables.mp_stale(self)
         except grpc.RpcError as error:
             if error.code() not in (grpc.StatusCode.ABORTED, grpc.StatusCode.FAILED_PRECONDITION):
                 raise
             self.why = error.details()
         if self.why:
             return False
+        self.reference = reference(self.s)
         for feed in self.feeds:
-            if not feed.check(self, self.tables.best, self.tables.received):
+            if not feed.check(self, self.tables.best, self.tables.received, self.reference):
                 self.why = type(feed).__name__, feed.why
                 return False
         self.points += 1
@@ -129,7 +136,10 @@ class Observers(Lab):
         rng = random.Random(seed)
         blocks = [['announce', 'replace', 'withdraw'], ['v4', 'v4'], ['invalid', 'invalid'],
                   ['policy', 'policy'], ['leave', 'return'], ['gr'], ['limit', 'cap', 'cap', 'limit'],
-                  ['notice', 'remove', 'add'], ['apply', 'rollback'], ['resume'], ['v6', 'v6']]
+                  ['notice', 'remove', 'add'], ['apply', 'rollback'], ['resume'], ['v6', 'v6'],
+                  ['gr7'], ['late-evpn']]
+        for f in ('vpn', 'vpn6', 'lu4', 'lu6', 'evpn'):
+            blocks.append([f'replace-{f}', f'withdraw-{f}', f'announce-{f}'])
         # Exercise the full matrix in the candidate run. Vary both the blocks
         # and their order over longer runs; each seed starts with a fresh daemon.
         if seed > 4:
@@ -142,8 +152,10 @@ class Observers(Lab):
         rng.shuffle(blocks)
         pid = rng.choice([0, 3, 4294967295])
         key = ('v4', f'10.90.{rng.randrange(256)}.0/24', pid)
+        # Large community global admin 65001 keeps the tag outside the
+        # route-server control community space administered by AS 65000.
         a = dict(origin=rng.randrange(3), nh='192.0.2.5', path=[65400, 65401], lp=100,
-                 med=0, comm=[65000 << 16 | rng.randrange(65536)], large=[[65000, seed, 0]],
+                 med=0, comm=[65000 << 16 | rng.randrange(65536)], large=[[65001, seed, 0]],
                  ext=['0002fde800000001'])
         with ExitStack() as stack:
             self.log = stack.enter_context((self.s.root / 'daemon.log').open('wb'))
@@ -152,25 +164,34 @@ class Observers(Lab):
             stack.callback(self.stop)
             self.start()
             self.settle()
+            self.mp_keys = {}
+            for f in ('vpn', 'vpn6', 'lu4', 'lu6', 'evpn'):
+                mpkey = sorted(k for k in self.s.sent[7] if k[0] == f)[0]
+                self.mp_keys[f] = mpkey
+            self.mp_attrs = {f: dict(self.s.sent[7][k]) for f, k in self.mp_keys.items()}
+            self.mp_toggle = {}
             trace = []
             try:
                 for block in blocks:
                     for event in block:
                         trace.append(event)
-                        if event in ('announce', 'replace', 'withdraw'):
+                        if event.startswith(('replace-', 'withdraw-', 'announce-')):
+                            self.mp_event(event)
+                        elif event in ('announce', 'replace', 'withdraw'):
                             if event == 'replace':
-                                a = dict(a, med=rng.randint(1, 65535), large=[[65000, seed, 1]])
+                                a = dict(a, med=rng.randint(1, 65535), large=[[65001, seed, 1]])
                             self.update(5, {key: a}, event == 'withdraw')
-                        elif event == 'gr':
-                            self.peers.pop(2).close()
-                            self.forget(2)
-                            self.wait_down(2)
-                            self.s.down.add(2)
-                            self.s.restarting.add(2)
+                        elif event in ('gr', 'gr7'):
+                            i = 2 if event == 'gr' else 7
+                            self.peers.pop(i).close()
+                            self.forget(i)
+                            self.wait_down(i)
+                            self.s.down.add(i)
+                            self.s.restarting.add(i)
                             self.settle()
-                            self.s.down.remove(2)
-                            self.s.restarting.remove(2)
-                            self.connect(2, restarting=True)
+                            self.s.down.remove(i)
+                            self.s.restarting.remove(i)
+                            self.connect(i, restarting=True)
                         elif event == 'notice':
                             peer = self.peers.pop(4)
                             peer.write(wire.msg(3, b'\x06\x02'))
@@ -182,6 +203,19 @@ class Observers(Lab):
                             self.roster(event == 'remove')
                         elif event == 'reconnect':
                             self.bmp.reconnect()
+                        elif event == 'late-evpn':
+                            self.mp_event('announce-evpn')
+                            self.settle()
+                            before = len(self.evpn.seen)
+                            late = watch_evpn(self.s.channel)
+                            self.mp_event('replace-evpn')
+                            self.settle()
+                            got = next(late)
+                            late.cancel()
+                            assert got.event_type == pb.BGP_EVENT_TYPE_EVPN_ROUTE_BEST_CHANGED, got
+                            assert got.evpn.peer_address == ip(7), got
+                            assert got == self.evpn.seen[-1], ('late EVPN subscriber replay', got)
+                            assert len(self.evpn.seen) > before, 'missing EVPN replacement event'
                         elif event == 'resume':
                             token = self.tables.cursor()
                             self.events.disconnect()
@@ -201,6 +235,23 @@ class Observers(Lab):
                 print('failed seed', seed, ','.join(trace), flush=True)
                 raise
         return self.points
+
+    def mp_event(self, event):
+        action, f = event.split('-')
+        key = self.mp_keys[f]
+        if action == 'replace':
+            turn = self.mp_toggle.get(f, 0)
+            self.mp_toggle[f] = 1 - turn
+            attrs = dict(self.mp_attrs[f], comm=[65000 << 16 | 666, 65000 << 16 | (700 + turn)])
+            self.update(7, {key: attrs})
+        elif action == 'withdraw':
+            if key in self.s.sent[7]:
+                self.update(7, {key: self.s.sent[7][key]}, withdraw=True)
+        elif action == 'announce':
+            if key not in self.s.sent[7]:
+                self.update(7, {key: dict(self.mp_attrs[f])})
+        else:
+            raise ValueError(event)
 
 
 def run_one(args, seed):

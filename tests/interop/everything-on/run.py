@@ -48,7 +48,8 @@ class Lab:
         self.s = s = SimpleNamespace(root=root, grpc=root / 'api.sock', host=host, bgp=1179, metrics=9179,
             bmp=11019, rtr=(3323, 3324), n=len(peers), peers=peers, down=set(), removed=set(),
             monitors=[['rib_in_pre']], retain=False, restarting=set(),
-            policy=False, blocked=False, limit=False, invalid=False, drain=False, local=False)
+            policy=False, blocked=False, mppolicy=False, limit=False, invalid=False, drain=False,
+            local=False)
         s.sent = {i: {} for i in s.peers}
         populate(s, 50000 if args.full else 4)
         self.out = {i: Counter() for i in s.peers}
