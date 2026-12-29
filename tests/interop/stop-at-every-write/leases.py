@@ -36,7 +36,7 @@ def refused(fn, req):
 
 
 def local_rules(d):
-    req = pb.ListFlowSpecRequest(afi_safi=V4FS, received_peer_address='0.0.0.0')
+    req = pb.ListFlowSpecRequest(afi_safi=V4FS, received_peer_address='0.0.0.0', page_size=1000)
     return [row.route for row in d.service('Rib').ListFlowSpecRoutes(req).received_routes]
 
 

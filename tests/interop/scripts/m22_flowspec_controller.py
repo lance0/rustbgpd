@@ -173,7 +173,7 @@ class Lab:
             assert result["outcome"] == f"FLOW_SPEC_DELETE_OUTCOME_{outcome}", result
 
     def snapshot(self, family):
-        request = {"afiSafi": f"ADDRESS_FAMILY_{family}_FLOWSPEC"}
+        request = {"afiSafi": f"ADDRESS_FAMILY_{family}_FLOWSPEC", "pageSize": 1000}
         return {
             "local": self.rpc("RibService/ListFlowSpecRoutes", dict(request, receivedPeerAddress="0.0.0.0")),
             "selected": self.rpc("RibService/ListFlowSpecRoutes", request),

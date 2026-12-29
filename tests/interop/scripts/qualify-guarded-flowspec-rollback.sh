@@ -95,7 +95,7 @@ snapshot() {
         verdict snapshot INVALID "ListInjectionLeases failed for $(basename "$out"); see that file"
         exit 2
     fi
-    if ! rules=$(call '{"afiSafi": "ADDRESS_FAMILY_IPV4_FLOWSPEC", "receivedPeerAddress": "0.0.0.0"}' \
+    if ! rules=$(call '{"afiSafi": "ADDRESS_FAMILY_IPV4_FLOWSPEC", "receivedPeerAddress": "0.0.0.0", "pageSize": 1000}' \
         RibService/ListFlowSpecRoutes 2>&1) \
         || ! printf '%s' "$rules" | python3 -c 'import json,sys; assert json.load(sys.stdin).get("receivedView") is True' 2>/dev/null; then
         printf '%s\n' "$rules" >"$out"

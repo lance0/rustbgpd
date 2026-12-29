@@ -65,7 +65,7 @@ async def other_reads(s):
     async with s.channel() as ch:
         rib, policy = rpc.RibServiceStub(ch), rpc.PolicyServiceStub(ch)
         while not s.stop.is_set():
-            flows = await s.call('flow', rib.ListFlowSpecRoutes, pb.ListFlowSpecRequest())
+            flows = await s.call('flow', rib.ListFlowSpecRoutes, pb.ListFlowSpecRequest(page_size=1000))
             if flows is not None:
                 seen = set()
                 for row in flows.routes:

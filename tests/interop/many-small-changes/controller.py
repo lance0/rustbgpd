@@ -119,7 +119,7 @@ families = ["ipv4_unicast"]
             assert {r.prefix for r in local} == paths, local
             assert all(r.injection_owner == OWNER and r.lease_generation == self.gen for r in local), local
         for addr in ('', ip(31)):
-            page = rib.ListFlowSpecRoutes(pb.ListFlowSpecRequest(afi_safi=3, advertised_peer_address=addr), timeout=2)
+            page = rib.ListFlowSpecRoutes(pb.ListFlowSpecRequest(afi_safi=3, advertised_peer_address=addr, page_size=1000), timeout=2)
             assert {model.key(r) for r in page.routes} == flows.keys(), page
             for row in page.routes:
                 model.check_row(flows[model.key(row)], row)

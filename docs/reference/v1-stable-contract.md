@@ -698,17 +698,20 @@ promise and does not extend migration compatibility into security support.
 
 - The inventory's `installation` section lists the service name, binary
   paths, config file and state directory. The [runtime state migration
-  promise](#on-disk-runtime-state) covers only the files listed there.
+  promise](#on-disk-runtime-state) covers only the files listed in that
+  promise.
 - Stable config fields keep their effective defaults. For example, omitting
   `grpc_uds` enables the owner-only socket at `<runtime_state_dir>/grpc.sock`.
-  The schema's `null` represents omission, not a disabled listener. This
-  differs from the client default `unix:///var/lib/rustbgpd/grpc.sock`:
-  `rbgp` does not discover a custom state directory.
+  For `grpc_uds`, the schema's `null` represents omission, not an opt-out;
+  `enabled = false` is how to opt out. This differs from the client default
+  `unix:///var/lib/rustbgpd/grpc.sock`: `rbgp` does not derive the socket path
+  from a custom state directory (though `rbgp doctor` reads the directory for
+  local disk checks).
 - Environment variable names, client endpoint defaults, example ports and
   file names not listed in the inventory or migration promise are outside
-  v1. `[global].listen_port` is required. The daemon connects to peers on
-  TCP port 179, but that number is neither a listener default nor a separate
-  inventory entry.
+  v1. `[global].listen_port` is required. The daemon currently connects to
+  peers on TCP port 179, but that number is neither a listener default nor a
+  separate inventory entry.
 
 ### Deprecation floors
 

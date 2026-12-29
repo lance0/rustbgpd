@@ -65,7 +65,7 @@ grpc_delete_flowspec() {
 
 grpc_list_flowspec() {
     grpcurl_call \
-        -d '{"afiSafi": "ADDRESS_FAMILY_IPV4_FLOWSPEC"}' \
+        -d '{"afiSafi": "ADDRESS_FAMILY_IPV4_FLOWSPEC", "pageSize": 1000}' \
         "$GRPC_ADDR" rustbgpd.v1.RibService/ListFlowSpecRoutes 2>/dev/null
 }
 
@@ -411,7 +411,7 @@ wait_validation_state() {
     for i in $(seq 1 30); do
         assert_validation_sessions || return 1
         received=$(grpcurl_call \
-            -d '{"afiSafi":"ADDRESS_FAMILY_IPV4_FLOWSPEC","receivedPeerAddress":"10.0.1.2"}' \
+            -d '{"afiSafi":"ADDRESS_FAMILY_IPV4_FLOWSPEC","receivedPeerAddress":"10.0.1.2","pageSize":1000}' \
             "$GRPC_ADDR" rustbgpd.v1.RibService/ListFlowSpecRoutes) || return 1
         loc=$(grpc_list_flowspec) || return 1
         observer=$(docker exec "$FRR" vtysh -c "show bgp ipv4 flowspec json") || return 1

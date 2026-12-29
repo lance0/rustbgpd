@@ -68,15 +68,17 @@ To validate a config from the command line without the daemon:
 taplo check --schema file://$PWD/docs/reference/rustbgpd.schema.json /etc/rustbgpd/config.toml
 ```
 
-Note that the schema checks structure, types, and some enum values, including
-policy `action` and `default_action` (`permit`, `deny`), `max_prefix_action`
-(`shutdown`, `block`, `warning`), and `remove_private_as` (`remove`, `all`,
-`replace`). It takes any string for the others: policy `match_*` states,
-`log_level`, `families`, `df_algorithm` and `redundancy_mode`. Those and the
-semantic rules (ASN/hold-time ranges, cross-field requirements, name
-references) are enforced only by `rustbgpd --check`. Run both for full
-coverage. To check import policy against recorded routes before a member
-connects, see
+Note that the schema checks structure, types, and the closed vocabularies for
+policy `action` and `default_action` (`permit`, `deny`), `match_route_type`,
+`match_rpki_validation` and `match_aspa_validation`, `max_prefix_action`
+(`shutdown`, `block`, `warning`), `remove_private_as` (`remove`, `all`,
+`replace`), neighbor and peer-group `log_level`, `families` and
+`required_families`, TCP-AO `algorithm`, EVPN `df_algorithm` and
+`redundancy_mode`, and `[[fib_tables]].families`. Semantic rules (ASN/hold-time
+ranges, cross-field requirements, name references) and free-form values such
+as addresses and community strings are enforced only by `rustbgpd --check`.
+Run both for full coverage. To check import policy against recorded routes
+before a member connects, see
 [offline import check](../how-to/offline-import-check.md).
 
 Every table in the schema rejects unknown keys, and a typo'd key is
