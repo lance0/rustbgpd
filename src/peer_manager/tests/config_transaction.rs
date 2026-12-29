@@ -2370,19 +2370,39 @@ async fn first_l2vni_needs_a_restart_only_without_its_actors() {
         mgr.current_config = empty.clone();
         let diff = mgr.diff_runtime_config(&candidate).unwrap();
         assert_eq!(diff.has_restart_required_changes, !running);
-        let plan = mgr
-            .plan_config_transaction(&candidate, None, true)
-            .await
-            .unwrap();
-        for text in [&diff.human_text, &plan.diff.human_text] {
-            assert_eq!(text.contains("hot-applied"), running, "{text}");
+        for restore in [false, true] {
+            let mut restore_candidate = with_l2vni.clone();
+            let plan = if restore {
+                mgr.plan_preloaded_config_transaction(&mut restore_candidate, None, true)
+                    .await
+                    .unwrap()
+            } else {
+                mgr.plan_config_transaction(&candidate, None, true)
+                    .await
+                    .unwrap()
+            };
+            for text in [&diff.human_text, &plan.diff.human_text] {
+                assert_eq!(
+                    text.contains("hot-applied"),
+                    running,
+                    "undo: {restore}: {text}"
+                );
+            }
+            assert_eq!(
+                (plan.restart_required_sections.iter()).any(|s| s == "[[evpn_instances]]"),
+                !running,
+                "undo: {restore}: {:?}",
+                plan.restart_required_sections
+            );
+            assert_eq!(
+                plan.unsupported_sections
+                    .iter()
+                    .any(|section| section == "EVPN runtime coordinator"),
+                running,
+                "undo: {restore}: {:?}",
+                plan.unsupported_sections
+            );
         }
-        assert_eq!(
-            (plan.restart_required_sections.iter()).any(|s| s == "[[evpn_instances]]"),
-            !running,
-            "{:?}",
-            plan.restart_required_sections
-        );
     }
 }
 

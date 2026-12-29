@@ -3917,9 +3917,16 @@ struct ExportPolicyExplain {
     statements: Vec<rustbgpd_policy::StatementAttribution>,
 }
 
-fn pin_export_chain_frame(chain: &PolicyChain) -> rustbgpd_policy::PinnedFrame {
+/// Pin once for the entire explain, unless the conditional gate already
+/// pinned this chain alongside its advertisement policies.
+pub(super) fn pin_export_chain_frame(
+    chain: Option<&PolicyChain>,
+    existing: Option<&rustbgpd_policy::PinnedFrame>,
+) -> Option<rustbgpd_policy::PinnedFrame> {
+    let chain =
+        chain.filter(|chain| existing.is_none() && !chain.compiled().datasets.is_empty())?;
     let [frame] = rustbgpd_policy::PinnedFrame::pin_all([chain.compiled()]);
-    frame
+    Some(frame)
 }
 
 /// Evaluate an export chain for explain without building its statement
@@ -4019,8 +4026,7 @@ fn explain_export_evaluation(
             statements: Vec::new(),
         };
     };
-    let owned_frame = (frame.is_none() && !chain.compiled().datasets.is_empty())
-        .then(|| pin_export_chain_frame(chain));
+    let owned_frame = pin_export_chain_frame(Some(chain), frame);
     let pinned = frame.or(owned_frame.as_ref());
     let walk = evaluate_export_policy(Some(chain), ctx, pinned);
     let statements = export_policy_trace(Some(chain), ctx, pinned, walk.result.action);
@@ -4197,6 +4203,7 @@ impl ExportGateTrace {
             prefix,
             next_hop: self.staged_next_hop,
             path_id: self.staged_path_id,
+            add_path_send_max: 0,
             route_peer: self.best_peer,
             route_path_id: self.best_path_id,
             // The dry run records the source peer only; the explain answer
@@ -13405,9 +13412,10 @@ impl RibManager {
 
     /// Owe `peer` the answer to an operator's refresh, as if it had asked for
     /// every negotiated family itself. RFC 7313 section 4 wants the markers
-    /// around a table that we send again unasked, too. `false` for a peer that
-    /// did not negotiate Enhanced Route Refresh: it cannot use them, and its
-    /// resend can go out in pages.
+    /// around a table that we send again unasked, too, whenever the peer
+    /// advertised Enhanced Route Refresh (capability 70), with or without basic
+    /// Route Refresh. `false` for a peer that did not advertise it: it cannot
+    /// use them, and its resend can go out in pages.
     ///
     /// The command does not open a family that waits for the peer's first
     /// request or prefix filter (RFC 5291 section 6). Its table is still to
@@ -13419,7 +13427,7 @@ impl RibManager {
             .zip(self.live_sessions.get(&peer))
             .and_then(|(id, sessions)| sessions.iter().find(|s| s.session_id == *id))
             .and_then(|session| session.gr_context.as_ref())
-            .is_some_and(|open| open.peer_enhanced_refresh);
+            .is_some_and(|open| open.enhanced_refresh != super::EnhancedRefresh::None);
         if !enhanced {
             return false;
         }

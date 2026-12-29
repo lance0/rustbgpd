@@ -1956,6 +1956,13 @@ enum RibAction {
         #[arg(long, conflicts_with = "explain")]
         age: bool,
         /// Explain whether this exact prefix would be advertised to the peer
+        ///
+        /// Without --source-peer and --source-path-id, the explanation covers
+        /// one selected candidate: the ORR vantage winner for an ORR peer, the
+        /// first permitted candidate for a per-client-best peer without
+        /// Add-Path send, otherwise the Loc-RIB best. It is not a verdict on
+        /// every path the peer can receive: with Add-Path send negotiated,
+        /// another ranked path can still be sent after this candidate stops.
         #[arg(long, conflicts_with = "count")]
         explain: bool,
         /// Route Distinguisher ("asn:nn", "ip:nn", or 0x/0X plus 16 hex digits) - explain the
@@ -1968,7 +1975,8 @@ enum RibAction {
         #[arg(long, requires = "explain", conflicts_with = "rd")]
         labeled: bool,
         /// Adj-RIB-In peer that supplied the exact Add-Path candidate to
-        /// explain; must be paired with --source-path-id
+        /// explain instead of the selected best candidate; must be paired
+        /// with --source-path-id
         #[arg(
             long,
             value_name = "PEER",
@@ -1977,7 +1985,8 @@ enum RibAction {
         )]
         source_peer: Option<String>,
         /// Inbound RFC 7911 path identifier of the exact source candidate;
-        /// zero is valid and distinct from omitting the selector
+        /// zero is valid and distinct from omitting the selector. Omitting
+        /// both source flags explains only the selected best candidate.
         #[arg(
             long,
             value_name = "ID",

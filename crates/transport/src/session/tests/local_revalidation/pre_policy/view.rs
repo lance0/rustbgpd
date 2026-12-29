@@ -21,6 +21,40 @@ async fn a_pre_policy_listing_marks_the_routes_of_an_ibgp_session() {
     );
 }
 
+/// A page carries the neighbor endpoint it was read at, so a later rebind
+/// cannot relabel the routes a caller converts after the reply.
+#[tokio::test]
+async fn a_page_keeps_the_neighbor_endpoint_it_was_read_at() {
+    let peer = rustbgpd_rib::PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+        "10.0.0.2".parse().unwrap(),
+        Some("eth0"),
+    ));
+    let mut f = retaining(|config| {
+        config.rib_peer = crate::config::RibPeerSlot::assigned(peer);
+        config.peer_interface = Some("eth0".to_string());
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    f.announce(VALID).await;
+    let page = page(&mut f, None, None, 10);
+    assert_eq!(page.routes.len(), 1);
+    assert_eq!(page.routes[0].route.peer, peer);
+    assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(
+        "10.0.0.3".parse().unwrap(),
+        Some("eth1"),
+    )));
+    assert_eq!(page.peer_scope.display(peer), "10.0.0.2");
+    assert_eq!(
+        page.peer_scope
+            .endpoint(peer)
+            .and_then(|endpoint| endpoint.interface)
+            .as_deref(),
+        Some("eth0")
+    );
+    assert_eq!(peer.to_string(), "10.0.0.3");
+    assert!(peer.release());
+}
+
 fn page(f: &mut Fixture, afi: Option<Afi>, after: Option<Key>, size: usize) -> PrePolicyPage {
     let (reply, mut answer) = tokio::sync::oneshot::channel();
     f.session

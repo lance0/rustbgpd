@@ -66,7 +66,7 @@ fn filters_are_applied_inside_the_actor() {
         filter: Some(Box::new(|row: &FlowSpecRoute| row.afi == Afi::Ipv4)),
         reply,
     });
-    let rows = rx.try_recv().expect("actor replies synchronously");
+    let rows = rx.try_recv().expect("actor replies synchronously").routes;
     assert_eq!(rows.len(), 1, "FlowSpec filter must run inside the actor");
     assert_eq!(rows[0].afi, Afi::Ipv4);
 
@@ -90,7 +90,7 @@ fn absent_filter_returns_every_row() {
         filter: None,
         reply,
     });
-    assert_eq!(rx.try_recv().unwrap().len(), 2);
+    assert_eq!(rx.try_recv().unwrap().routes.len(), 2);
 }
 
 /// An abandoned caller — a canceled RPC whose query was already queued behind

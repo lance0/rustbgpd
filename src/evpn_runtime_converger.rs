@@ -309,6 +309,8 @@ pub(crate) struct EvpnRuntimeReloadApply {
     apply_lock: Arc<tokio::sync::Mutex<()>>,
     converger: Arc<dyn DaemonEvpnRuntimeConverger>,
     committed_config: Arc<Mutex<Config>>,
+    /// The EVPN actors the daemon started with; none starts later.
+    evpn_actors: crate::config::EvpnActors,
     /// Coordinator generation at which the running model and
     /// [`Self::committed_config`] last matched. A partly applied change (a
     /// decomposed step, API call, or reload that failed mid-way) leaves it
@@ -371,6 +373,7 @@ impl EvpnRuntimeReloadApply {
         converger: Arc<dyn DaemonEvpnRuntimeConverger>,
         committed_config: Config,
     ) -> Self {
+        let evpn_actors = crate::config::EvpnActors::of(&committed_config);
         // The coordinator holds the model this committed config was built
         // from, including any derived `auto-lacp` ESIs startup resolved
         // before construction, so its generation is the one both sides
@@ -387,6 +390,7 @@ impl EvpnRuntimeReloadApply {
             coordinator,
             apply_lock,
             converger,
+            evpn_actors,
             source_limits: Arc::new(Mutex::new(committed_config.candidate_source_limits())),
             accepted_source: None,
             candidate_loads: Arc::new(tokio::sync::Semaphore::new(MAX_EVPN_CANDIDATE_LOADS)),
@@ -485,6 +489,11 @@ impl EvpnRuntimeReloadApply {
     ) -> Self {
         self.core_isolation_tx = Some(tx);
         self
+    }
+
+    /// The EVPN actors the daemon started with.
+    pub(crate) fn evpn_actors(&self) -> crate::config::EvpnActors {
+        self.evpn_actors
     }
 
     /// Generation reloads bypass the EVPN executor. Carry the committed

@@ -225,7 +225,7 @@ impl HostBindingArgs {
 #[command(
     name = "rs-config-render ixp-manager-lifecycle",
     bin_name = "rs-config-render ixp-manager-lifecycle",
-    about = "Run the authenticated IXP Manager v7.4 router lifecycle"
+    about = "Run the authenticated IXP Manager v7.4 and v7.5 router lifecycle"
 )]
 struct LifecycleArgs {
     #[command(subcommand)]

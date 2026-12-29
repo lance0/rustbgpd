@@ -273,11 +273,16 @@ async fn apply_report(
     originated: &mut OriginatedSet,
     runtime: &SviRuntime,
 ) {
+    // A report can precede or trail the model change on the other watch.
+    // Neither inject nor withdraw a MAC using another binding's probe.
+    let same_table = Arc::ptr_eq(&report.instance_definitions, &runtime.instances);
     for status in &report.instance_status {
         let Some(inst) = runtime.instances.get(status.vni) else {
             continue;
         };
-        if !inst.advertise_svi_mac {
+        if !inst.advertise_svi_mac
+            || (!same_table && report.instance_definitions.get(status.vni) != Some(inst))
+        {
             continue;
         }
 
@@ -529,6 +534,7 @@ mod tests {
                 current_apply_failure_count: 0,
                 latest_permanent_apply_error: None,
             }],
+            instance_definitions: instance_table(true),
             applied: vec![],
             failed: vec![],
             current_apply_failures: std::collections::BTreeMap::new(),
@@ -707,12 +713,17 @@ mod tests {
         };
         let mut originated = OriginatedSet::new();
         let svi_mac = MacAddress::new([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01]);
-        apply_report(
-            &report_with(100, InstanceState::Ready, Some(svi_mac)),
-            &mut originated,
-            &runtime,
-        )
-        .await;
+        // The same VNI under its old Ethernet Tag must not originate a
+        // route under the new tag, or withdraw a new route on a late loss.
+        let mut ready = report_with(100, InstanceState::Ready, Some(svi_mac));
+        apply_report(&ready, &mut originated, &runtime).await;
+        assert!(originated.is_empty());
+        assert!(captured.lock().await.is_empty());
+        ready.instance_definitions = Arc::clone(&runtime.instances);
+        apply_report(&ready, &mut originated, &runtime).await;
+        let stale_loss = report_with(100, InstanceState::NotReady, None);
+        apply_report(&stale_loss, &mut originated, &runtime).await;
+        assert!(withdraws.lock().await.is_empty());
 
         let injected = captured.lock().await;
         let [route] = injected.as_slice() else {
@@ -875,12 +886,9 @@ mod tests {
         };
         let mut originated = OriginatedSet::new();
 
-        apply_report(
-            &report_with(100, InstanceState::Ready, Some(MacAddress::new([0xaa; 6]))),
-            &mut originated,
-            &runtime,
-        )
-        .await;
+        let mut ready = report_with(100, InstanceState::Ready, Some(MacAddress::new([0xaa; 6])));
+        ready.instance_definitions = Arc::clone(&runtime.instances);
+        apply_report(&ready, &mut originated, &runtime).await;
 
         assert!(originated.is_empty());
         assert!(captured.lock().await.is_empty());
@@ -1041,12 +1049,9 @@ mod tests {
         };
         let mut originated = OriginatedSet::new();
 
-        apply_report(
-            &report_with(100, InstanceState::Ready, Some(svi_mac)),
-            &mut originated,
-            &runtime,
-        )
-        .await;
+        let mut ready = report_with(100, InstanceState::Ready, Some(svi_mac));
+        ready.instance_definitions = Arc::clone(&runtime.instances);
+        apply_report(&ready, &mut originated, &runtime).await;
 
         let injects = captured.lock().await;
         let route = injects.first().expect("Inject must fire on first Ready");

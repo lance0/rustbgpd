@@ -1962,6 +1962,9 @@ pub struct ExplainAdvertisedRoute {
     pub next_hop: Option<IpAddr>,
     /// Add-Path identifier for the advertised route.
     pub path_id: u32,
+    /// Effective unicast send limit for this family, even for a denied path.
+    /// Zero without Add-Path send; `u32::MAX` means unlimited.
+    pub add_path_send_max: u32,
     /// Peer that originated the selected best route.
     pub route_peer: Option<PeerId>,
     /// Adj-RIB-In path ID of the selected unicast route at `route_peer`,
@@ -2045,8 +2048,9 @@ pub enum RouteExportDisposition {
 /// One peer's export disposition for a locally injected unicast route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRouteExport {
-    /// Destination peer.
-    pub peer: PeerId,
+    /// Destination at evaluation time. A registered neighbor can rebind
+    /// before the caller renders this row.
+    pub peer: IpAddr,
     /// Interface of `peer` when it is a scoped (IPv6 link-local) neighbor,
     /// from its registered session's accepted source context.
     pub peer_interface: Option<Arc<str>>,
@@ -2844,6 +2848,17 @@ pub struct RibRowsPage<T> {
     pub peer_scope: PeerScope,
 }
 
+/// One unpaged `FlowSpec` query reply with the peer table as of the same
+/// RIB turn.
+#[derive(Debug, Clone)]
+pub struct FlowSpecQueryRows<T> {
+    /// Matching rows, in table order.
+    pub routes: Vec<T>,
+    /// The peer table as of this reply, for rendering its handles after
+    /// the RIB moves on.
+    pub peer_scope: PeerScope,
+}
+
 /// VPN page identity, excluding mutable labels.
 pub type VpnRouteQueryKey = (rustbgpd_wire::VpnRouteKey, PageSource, u32);
 /// Labeled-unicast page identity, excluding mutable labels.
@@ -3179,7 +3194,7 @@ pub struct GrRetentionFamilyState {
 
 /// RIB-owned neighbor observations in one response. During synchronous policy
 /// replacement, [`RibSummaryQuery`] selects the read boundary per peer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct NeighborRibSnapshotResponse {
     /// Snapshot rows in request order.
     pub snapshots: Vec<NeighborRibSnapshot>,
@@ -3190,6 +3205,9 @@ pub struct NeighborRibSnapshotResponse {
     /// non-empty `gr_retention`. An identity whose address another one has
     /// taken has no row.
     pub retained: Vec<NeighborRibSnapshot>,
+    /// The peer table as of this reply, for resolving row handles after the
+    /// RIB moves on.
+    pub peer_scope: PeerScope,
 }
 
 /// Neighbor-facing ADR-0113 outbound capacity for one unicast family.
@@ -3998,13 +4016,24 @@ pub enum RibUpdate {
         peer_gr_families: Vec<rustbgpd_wire::GracefulRestartFamily>,
         /// Peer negotiated both basic and enhanced route refresh (RFC 7313), so a
         /// collision-failback convergence wait on `BoRR`/`EoRR` is
-        /// fulfillable.
+        /// fulfillable. For capability 70 alone, transport follows with
+        /// [`Self::SetPeerEnhancedRouteRefresh`].
         peer_enhanced_refresh: bool,
         /// Families of the peer's LLGR capability (RFC 9494) with their
         /// Long-Lived Stale Times; empty when LLGR was not negotiated.
         peer_llgr_families: Vec<rustbgpd_wire::LlgrFamily>,
         /// Locally configured `llgr_stale_time` for this session (0 = off).
         local_llgr_stale_time: u32,
+    },
+    /// Stage the exceptional case of capability 70 without capability 2,
+    /// after [`Self::SetPeerGracefulRestartContext`] and before `PeerUp`.
+    /// Send markers on operator refresh without arming a wait for a refresh
+    /// that we cannot request.
+    SetPeerEnhancedRouteRefresh {
+        /// Peer whose OPEN was negotiated.
+        peer: PeerId,
+        /// Transport generation that owns this immutable OPEN context.
+        session_id: u64,
     },
     /// Inject a locally-originated route.
     InjectRoute {
@@ -4911,10 +4940,10 @@ pub enum RibUpdate {
         /// when the replay finishes, parks on a full queue or hands back.
         done: Option<oneshot::Sender<()>>,
     },
-    /// An operator asks for a peer's routes to be sent again. A peer with
-    /// Enhanced Route Refresh gets them as if it had asked for its families
-    /// itself, between `BoRR` and `EoRR`. For any other peer this is
-    /// [`Self::RefreshPeerOutbound`].
+    /// An operator asks for a peer's routes to be sent again. A peer that
+    /// advertised Enhanced Route Refresh (RFC 7313, capability 70) gets them as
+    /// if it had asked for its families itself, between `BoRR` and `EoRR`. For
+    /// any other peer this is [`Self::RefreshPeerOutbound`].
     OperatorRefreshOutbound {
         /// The target peer.
         peer: PeerId,
@@ -5095,7 +5124,7 @@ pub enum RibUpdate {
         /// Row filter evaluated inside the RIB task; `None` copies every row.
         filter: Option<RibRowFilter<FlowSpecRoute>>,
         /// Response channel.
-        reply: oneshot::Sender<Vec<FlowSpecRoute>>,
+        reply: oneshot::Sender<FlowSpecQueryRows<FlowSpecRoute>>,
     },
     /// Query committed post-export-policy `FlowSpec` rows toward one peer.
     QueryAdvertisedFlowSpecRoutes {
@@ -5104,7 +5133,7 @@ pub enum RibUpdate {
         /// Row filter evaluated before copying, inside the RIB task.
         filter: Option<RibRowFilter<FlowSpecRoute>>,
         /// Response channel; abandoning it cancels this diagnostic read.
-        reply: oneshot::Sender<Vec<FlowSpecRoute>>,
+        reply: oneshot::Sender<FlowSpecQueryRows<FlowSpecRoute>>,
     },
     /// Query retained received `FlowSpec` candidates, including infeasible rows.
     QueryReceivedFlowSpecRoutes {
@@ -5113,7 +5142,7 @@ pub enum RibUpdate {
         /// Row filter evaluated during cancellation-aware RIB traversal.
         filter: Option<RibRowFilter<ReceivedFlowSpecRoute>>,
         /// Response channel; abandoning it cancels only this diagnostic read.
-        reply: oneshot::Sender<Vec<ReceivedFlowSpecRoute>>,
+        reply: oneshot::Sender<FlowSpecQueryRows<ReceivedFlowSpecRoute>>,
     },
     /// Query one bounded, version-fenced `FlowSpec` Loc-RIB or advertised page.
     QueryFlowSpecRoutesPage {
@@ -5606,6 +5635,7 @@ impl RibUpdate {
             | Self::SetPeerRsControl { peer, .. }
             | Self::SetPeerExportEncoder { peer, .. }
             | Self::SetPeerGracefulRestartContext { peer, .. }
+            | Self::SetPeerEnhancedRouteRefresh { peer, .. }
             | Self::EndOfRib { peer, .. }
             | Self::PeerGracefulRestart { peer, .. }
             | Self::RouteRefreshRequest { peer, .. }
@@ -5662,7 +5692,8 @@ impl RibUpdate {
             | Self::SetPeerWithheldFamilies { .. }
             | Self::SetPeerRsControl { .. }
             | Self::SetPeerExportEncoder { .. }
-            | Self::SetPeerGracefulRestartContext { .. } => RibActorTurnKind::PeerState,
+            | Self::SetPeerGracefulRestartContext { .. }
+            | Self::SetPeerEnhancedRouteRefresh { .. } => RibActorTurnKind::PeerState,
             Self::PrepareOutboundPrefixLimits { .. }
             | Self::StageOutboundPrefixLimits { .. }
             | Self::ApplyOutboundPrefixLimits { .. }

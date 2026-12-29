@@ -5563,6 +5563,35 @@ async fn a_gtsm_neighbor_binds_only_once_the_listener_has_its_selector() {
     );
 }
 
+/// A connection whose GTSM retry fails before admission still spends its
+/// source's one connection allowance.
+#[tokio::test(start_paused = true)]
+async fn repeated_gtsm_retry_failures_of_one_source_are_reported_ten_times() {
+    let (log, _guard) = crate::test_support::capture_json_log();
+    let (mut h, _gtsm_log) =
+        gtsm_harness(Arc::new(std::sync::Mutex::new(LearnedGtsmOutcome::Applied)));
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(
+        h.mgr.peers[&swp1_key(2)].transport_config.ttl_security_hops,
+        Some(std::num::NonZeroU8::MIN)
+    );
+    // The IPv4 accepted socket cannot install the IPv6 neighbor's Hop Limit
+    // minimum, so every retry fails at the GTSM gate.
+    for _ in 0..25 {
+        let _client = inbound(&mut h, 2, 7).await;
+    }
+    let retries = crate::test_support::json_log_rows(&log)
+        .into_iter()
+        .filter(|row| {
+            row["fields"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("rejecting inbound connection: GTSM TTL policy could not be installed")
+        })
+        .count();
+    assert_eq!(retries, 10);
+}
+
 /// A rebind removes the old endpoint's selector only after that peer is
 /// deleted, then installs the new one before the new peer; a carrier loss
 /// removes it after the peer is gone.

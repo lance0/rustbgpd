@@ -117,6 +117,10 @@ fn parse_dynamic_prefix(prefix: &str) -> Result<(IpAddr, u8), String> {
 /// The RFC 8326 initiator toggle lives here too: dynamic auto-removal drops
 /// the whole `ManagedPeer`, so this side table is the only place to preserve
 /// an operator's maintenance-window `GShut` toggle across re-establishment.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "three independent operator requests and whether they still count"
+)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct DeadLetteredPending {
     pub(super) refresh: bool,
@@ -124,6 +128,9 @@ pub(super) struct DeadLetteredPending {
     pub(super) graceful_shutdown: bool,
     accepted_range: Option<AcceptedDynamicRange>,
     remote_asn: u32,
+    /// The transaction on trial deleted a static neighbor that had the address
+    /// since. Its commit ends this intent; until then no session inherits it.
+    ends_with_trial: bool,
 }
 
 impl DeadLetteredPending {
@@ -137,7 +144,8 @@ impl DeadLetteredPending {
         accepted_range: Option<&AcceptedDynamicRange>,
         configured_asn: u32,
     ) -> bool {
-        self.accepted_range.as_ref() == accepted_range
+        !self.ends_with_trial
+            && self.accepted_range.as_ref() == accepted_range
             && (configured_asn == 0 || configured_asn == self.remote_asn)
     }
 }
@@ -701,6 +709,7 @@ impl PeerManager {
             graceful_shutdown: managed.advertise_graceful_shutdown,
             accepted_range: managed.carry_over_range().cloned(),
             remote_asn: managed.remote_asn,
+            ends_with_trial: false,
         };
         let cap = self.dynamic_neighbor_limit as usize;
         let is_new = !self.dead_lettered_pending.contains_key(&peer_addr);
@@ -735,6 +744,28 @@ impl PeerManager {
         self.dead_lettered_pending_order
             .retain(|candidate| *candidate != peer_addr);
         Some(saved)
+    }
+
+    /// A runtime delete of the static neighbor at `peer_addr` ends the intent
+    /// saved there, or marks it while a transaction can still be undone.
+    pub(super) fn end_dead_lettered_pending(&mut self, peer_addr: IpAddr) {
+        if self.limit_trial.is_none() {
+            self.take_dead_lettered_pending(peer_addr);
+        } else if let Some(saved) = self.dead_lettered_pending.get_mut(&peer_addr) {
+            saved.ends_with_trial = true;
+        }
+    }
+
+    /// The trial is over: its deletions are final, or `undone`.
+    pub(super) fn settle_dead_lettered_pending(&mut self, undone: bool) {
+        self.dead_lettered_pending
+            .retain(|_, saved| undone || !saved.ends_with_trial);
+        for saved in self.dead_lettered_pending.values_mut() {
+            saved.ends_with_trial = false;
+        }
+        let kept = &self.dead_lettered_pending;
+        self.dead_lettered_pending_order
+            .retain(|address| kept.contains_key(address));
     }
 
     /// Drain any dead-lettered hot-apply / Route Refresh intent for a

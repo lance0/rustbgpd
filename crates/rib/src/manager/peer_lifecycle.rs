@@ -3682,7 +3682,7 @@ impl RibManager {
                             session_id,
                             gr_context.peer_restart_state,
                             &eor_families,
-                            gr_context.peer_enhanced_refresh,
+                            gr_context.enhanced_refresh == super::EnhancedRefresh::Bidirectional,
                             &self.metrics,
                         )
                     })

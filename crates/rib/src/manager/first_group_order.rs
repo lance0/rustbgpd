@@ -108,6 +108,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::SetPeerRsControl { .. }
         | RibUpdate::SetPeerExportEncoder { .. }
         | RibUpdate::SetPeerGracefulRestartContext { .. }
+        | RibUpdate::SetPeerEnhancedRouteRefresh { .. }
         | RibUpdate::InjectRoute { .. }
         | RibUpdate::WithdrawInjected { .. }
         | RibUpdate::InjectLeasedRoute { .. }

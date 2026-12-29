@@ -339,7 +339,10 @@ async fn staged_open_context_does_not_replace_live_ingress_authority() {
         current.session_id, 7,
         "PeerUp arrival order owns ingress, not numeric session ID"
     );
-    assert!(current.gr_context.as_ref().unwrap().peer_enhanced_refresh);
+    assert_eq!(
+        current.gr_context.as_ref().unwrap().enhanced_refresh,
+        crate::manager::EnhancedRefresh::Bidirectional
+    );
     assert_current_route(&manager, 200);
     assert!(!manager.outbound_session_ids.contains_key(&peer));
     manager.advance_pending_initial_registration();

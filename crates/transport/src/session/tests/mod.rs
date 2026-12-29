@@ -2410,6 +2410,39 @@ async fn restart_context_carries_refresh_and_restart_time() {
 }
 
 #[tokio::test]
+async fn registration_stages_raw_enhanced_refresh_capability_for_operator_markers() {
+    for basic in [false, true] {
+        for enhanced in [false, true] {
+            let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+            let mut negotiated = negotiated_session(65002, false);
+            negotiated.peer_route_refresh = basic;
+            negotiated.peer_enhanced_route_refresh = enhanced;
+            session
+                .execute_actions(vec![Action::SessionEstablished(Box::new(negotiated))])
+                .await;
+            let mut wait_rule = None;
+            let mut markers_only = false;
+            while let Ok(update) = rib_rx.try_recv() {
+                match update {
+                    RibUpdate::SetPeerGracefulRestartContext {
+                        peer_enhanced_refresh,
+                        ..
+                    } => wait_rule = Some(peer_enhanced_refresh),
+                    RibUpdate::SetPeerEnhancedRouteRefresh { .. } => markers_only = true,
+                    RibUpdate::PeerUp { .. } => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (wait_rule, markers_only),
+                (Some(basic && enhanced), !basic && enhanced),
+                "basic={basic}, enhanced={enhanced}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn direct_action_fallback_rebuilds_fresh_arc_and_add_path_projection() {
     let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
     let mut first = negotiated_session(65002, false);

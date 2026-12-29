@@ -1498,13 +1498,16 @@ the deferrals below applies (`handle_route_refresh_request` in
   is built for it, and the resync tick retries it once the channel
   drains or the operation ends (`retry_deferred_refreshes`, same file).
 
-`refresh-out` to a peer with Enhanced Route Refresh queues an answer for
-every negotiated family, for the next resync tick, 10 ms later if nothing
-else is due. The tick answers them all in one turn, unless the writer has too
-few free slots. Several peers that wait for an answer are served in turn, and
-other input is taken between the ticks. Unlike requests that arrive together,
-they do not share one read of the group's table. An unanswered request of the
-peer and a repeated command share one answer
+`refresh-out` to a peer that advertised Enhanced Route Refresh (capability
+70) queues an answer for every negotiated family for a later resync tick. A
+released latch pulls the tick forward, but an answer that finds a whole-table
+operation still live waits for a later tick, at up to the ordinary 1 s retry
+interval. The tick answers all due families in one turn unless a selection
+hold, missing admission proof, owed End-of-RIB, another deferral above, or a
+full writer holds one back. Several peers that wait for an answer are served
+in turn, and other input is taken between the ticks. Unlike requests that
+arrive together, they do not share one read of the group's table. An
+unanswered request of the peer and a repeated command share one answer
 (`owe_operator_refresh` in
 [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
 

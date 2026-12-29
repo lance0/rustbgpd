@@ -124,6 +124,20 @@ async fn selected(tx: &mpsc::Sender<RibUpdate>, safi: Safi, source: PeerId) -> (
             };
             (row.peer_router_id, row.is_stale)
         }};
+        (routes $query:ident) => {{
+            let (reply, result) = oneshot::channel();
+            tx.send(RibUpdate::$query {
+                filter: Some(Box::new(move |route| route.peer == source)),
+                reply,
+            })
+            .await
+            .unwrap();
+            let rows = result.await.unwrap().routes;
+            let [row] = rows.as_slice() else {
+                panic!("{safi:?}: expected one selected row, got {}", rows.len());
+            };
+            (row.peer_router_id, row.is_stale)
+        }};
         (page $query:ident) => {{
             let (reply, result) = oneshot::channel();
             tx.send(RibUpdate::$query {
@@ -144,7 +158,7 @@ async fn selected(tx: &mpsc::Sender<RibUpdate>, safi: Safi, source: PeerId) -> (
         }};
     }
     match safi {
-        Safi::FlowSpec => row!(QueryFlowSpecRoutes),
+        Safi::FlowSpec => row!(routes QueryFlowSpecRoutes),
         Safi::Evpn => row!(QueryEvpnRoutes),
         Safi::MplsVpn => row!(page QueryVpnRoutesPage),
         Safi::LabeledUnicast => row!(page QueryLabeledRoutesPage),

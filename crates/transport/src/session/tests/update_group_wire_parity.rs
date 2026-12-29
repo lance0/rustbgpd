@@ -455,7 +455,7 @@ impl Run {
         policy: PolicyChain,
         identity: SessionIdentity,
     ) {
-        self.open_session(addr, config, policy, identity, None)
+        self.open_session(addr, config, policy, identity, false, false)
             .await;
     }
 
@@ -465,7 +465,8 @@ impl Run {
         config: TransportConfig,
         policy: PolicyChain,
         identity: SessionIdentity,
-        refresh: Option<bool>,
+        route_refresh: bool,
+        enhanced_route_refresh: bool,
     ) {
         let remote_asn = config.peer.remote_asn;
         let mut capabilities: Vec<_> = config
@@ -484,11 +485,11 @@ impl Run {
             let families = config.peer.families.iter().map(family).collect();
             capabilities.push(Capability::AddPath(families));
         }
-        if let Some(enhanced) = refresh {
+        if route_refresh {
             capabilities.push(Capability::RouteRefresh);
-            if enhanced {
-                capabilities.push(Capability::EnhancedRouteRefresh);
-            }
+        }
+        if enhanced_route_refresh {
+            capabilities.push(Capability::EnhancedRouteRefresh);
         }
         let (commands, cmd_rx) = mpsc::channel(8);
         let mut session = PeerSession::new_with_identity_and_lifecycle(

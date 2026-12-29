@@ -575,18 +575,18 @@ interface of the neighbor they name. FIB and blackhole rows, FIB route events an
 `TestPolicy` and `ComparePolicy` samples take the interface recorded with the
 route they describe, and FIB owned state keeps it across a daemon restart.
 `PolicyChainStats` rows
-report the interface of the neighbor whose chain they count. Export rows take
-that interface from the chain's own neighbor handle, so neighbors sharing a
-link-local address keep their counters under their own scope.
+report the interface of the neighbor whose chain they count. Export rows
+keep the address and interface from the published export roster, so a later
+address change cannot relabel a captured counter.
 
 EVPN route events retain both peers' interfaces when recorded, including after
 a neighbor moves or is deleted. Scoped event filters match that recorded
 identity; dataplane and BFD filters use the interface in their payload.
 EVPN, VPN, labeled, RTC, BGP-LS and FlowSpec route rows, EVPN explanations and
 the source neighbor in a VPN or labeled `ExplainAdvertisedRoute` report the
-neighbor's address and interface as of the RIB read that built the reply. An
-unpaged `ListFlowSpecRoutes` reply (`page_size` 0) resolves both when it is
-sent. The rows in an EVPN route event carry the event's recorded pair.
+neighbor's address and interface as of the RIB read that built the reply.
+This includes unpaged `ListFlowSpecRoutes` replies (`page_size` 0).
+The rows in an EVPN route event carry the event's recorded pair.
 
 **Selectors.** Every request field that selects a neighbor by address requires
 the scope of a link-local address: `fe80::1%eth0` in the address field, or the
@@ -2683,8 +2683,9 @@ installed. If a peer-scoped read would otherwise return `NOT_FOUND` in that
 window, it returns retryable `UNAVAILABLE` until registration completes.
 This includes `GetNeighborState`, `GetNeighborPolicyChains`, scoped
 `GetPolicyStats`, `ExplainAdvertisedRoute`, `ExplainBestPath`, and a
-concrete-neighbor gNMI `Get`. gNMI `Subscribe` retains its empty snapshot
-behavior for an absent neighbor.
+concrete-neighbor gNMI `Get`. A link-local `WatchEvents` filter that needs
+the initial roster to check its scope also returns `UNAVAILABLE`. gNMI
+`Subscribe` retains its empty snapshot behavior for an absent neighbor.
 The peer manager registers the whole configured set in one operation:
 a view that reaches it while registration runs waits for the complete roster,
 within its read deadline, and `GetPolicyStats` sees every configured neighbor
@@ -2879,6 +2880,13 @@ Route-server control prepends are separate from the policy action. When
 one applies, the `rs_control_prepend` step shows the resulting `AS_PATH`,
 including the member copies before any policy prepend. Compare it with
 `ListAdvertisedRoutes`.
+
+Without `source`, an ORR or Add-Path query explains the best candidate
+(the vantage winner for ORR). A stop applies to that candidate. Another
+path can still pass the export gates and reach an Add-Path peer.
+`add_path_send_max` reports the effective send limit for this family, not
+the number of paths sent. Zero means no Add-Path send or an older daemon
+that omits this field. `4294967295` means unlimited.
 
 For an IPv4/IPv6 unicast peer with negotiated Add-Path send, set the optional
 presence-bearing `source` message to explain one exact Adj-RIB-In candidate:
@@ -4256,7 +4264,7 @@ ADR-0061 per-route FIB apply outcomes, and BFD session state changes.
 | Answer | Methods | When, and what to do |
 |--------|---------|----------------------|
 | `RESOURCE_EXHAUSTED` `WATCH_EVENTS_STREAM_LIMIT` | `WatchEvents` | All 64 streams are in use. Close one. |
-| `UNAVAILABLE` | `WatchEvents` | The daemon is stopping, also at the end of an open stream. Reconnect with backoff. |
+| `UNAVAILABLE` | `WatchEvents` | The initial roster is not yet available to check a link-local filter, or the daemon is stopping, also at the end of an open stream. Reconnect with backoff. |
 
 A stream that falls behind gets a `STREAM_LAGGED` event, not an error.
 
@@ -4994,6 +5002,12 @@ counts as this route's export: when another path is a peer's selected route,
 this route is `WITHHELD` with reason `not_selected`, even though the peer has
 a route for the prefix.
 
+If no path passes per-client best, `reason` describes the injected path.
+A conditional advertisement stop on that path gives `export_rule`, even if
+export policy denied a sibling. A denial on the injected path gives
+`export_policy`, even if a sibling stopped at the condition. The unsourced
+export explanation can show both stops.
+
 | `reason` | Disposition | Meaning |
 |---|---|---|
 | `family_suppressed:<reason>` | Withheld | The session negotiated the family but withholds it from export, for example `family_suppressed:missing_ipv6_next_hop` for eBGP IPv6 unicast without an IPv6 next hop. A reload that supplies `local_ipv6_nexthop` restores it. |
@@ -5084,8 +5098,9 @@ so `NOT_FOUND` on a first page always means no local route has the key.
 
 The route check compares content, not identity. Removing the route and
 restoring identical content between pages cannot be told apart from no change,
-and the walk stays valid, because every disposition is a function of that
-content. Changes to other local routes do not abort a walk, unless they
+and the walk stays valid. Each row keeps the destination address and
+interface used for that page, even if the neighbor changes address before
+the reply arrives. Changes to other local routes do not abort a walk, unless they
 change the applied state of a conditional advertisement attached to a
 listed peer.
 
@@ -6401,8 +6416,11 @@ RIB acknowledgement.
 
 Operators configure instances via the `[[evpn_instances]]` TOML block.
 SIGHUP reload submits EVPN table edits through the same coordinator for
-supported ADR-0063 shapes. Unsupported dependency cycles, L3VNI/device/table
-IP-VRF identity changes, or missing EVPN actors fail closed before commit.
+supported ADR-0063 shapes. If an edit needs an actor absent from the
+startup configuration, SIGHUP reports a pending restart and can apply
+independent edits. `ApplyEvpnRuntime` cannot start that actor. Unsupported
+dependency cycles and L3VNI/device/table IP-VRF identity changes do not
+commit through the coordinator.
 Actor convergence failures inside a decomposed sequence fail-stop on the last
 committed generation and keep the drift visible instead of silently advancing
 the config snapshot.

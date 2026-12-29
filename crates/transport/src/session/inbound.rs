@@ -5576,6 +5576,7 @@ fn is_registration_context(update: &RibUpdate) -> bool {
             | RibUpdate::SetPeerExportEncoder { .. }
             | RibUpdate::SetPeerExportPolicyCounters { .. }
             | RibUpdate::SetPeerGracefulRestartContext { .. }
+            | RibUpdate::SetPeerEnhancedRouteRefresh { .. }
             | RibUpdate::SetPeerPolicyContext { .. }
             | RibUpdate::SetPeerSourceContext { .. }
             | RibUpdate::SetPeerWithheldFamilies { .. }

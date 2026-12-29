@@ -122,6 +122,18 @@ impl<V> PendingSessionMap<V> {
     }
 
     /// One session's staged value.
+    pub(super) fn get_mut(&mut self, key: &(PeerId, u64)) -> Option<&mut V> {
+        let (peer, session_id) = *key;
+        match self.by_peer.get_mut(&peer)? {
+            StagedSessions::One {
+                session_id: existing,
+                value,
+            } => (*existing == session_id).then_some(value),
+            StagedSessions::Many(map) => map.get_mut(&session_id),
+        }
+    }
+
+    /// One session's staged value.
     #[cfg(test)]
     pub(super) fn get(&self, key: &(PeerId, u64)) -> Option<&V> {
         let (peer, session_id) = *key;

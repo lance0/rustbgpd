@@ -2400,6 +2400,7 @@ mod tests {
                 route_peer_address: "192.0.2.2".into(),
                 route_type: "external".into(),
                 path_id: 42,
+                add_path_send_max: 0,
                 rd: "65000:100".into(),
                 source: Some(crate::proto::RouteSourceIdentity {
                     peer_interface: Default::default(),

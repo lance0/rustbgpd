@@ -525,10 +525,18 @@ fn refused_candidate_journals_the_fetched_ixp_manager_version() {
 #[test]
 fn failed_callback_is_durable_and_resume_never_refetches_or_activates() {
     let _lifecycle_guard = lifecycle_test_guard();
+    for version in ["7.4.0", "7.5.2"] {
+        check_callback_resume(version);
+    }
+}
+
+fn check_callback_resume(version: &str) {
     let rig = Rig::new();
+    let mut export: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    export["ixp_manager"]["version"] = version.into();
     let server = Server::start(vec![
         Response::json(200),
-        Response::config(FIXTURE),
+        Response::config(&serde_json::to_vec(&export).unwrap()),
         Response::json(500).after_state_contains(
             rig.state.join("ixp-manager-lifecycle.json"),
             "updated_pending",
@@ -541,6 +549,9 @@ fn failed_callback_is_durable_and_resume_never_refetches_or_activates() {
     );
     let journal = fs::read_to_string(rig.state.join("ixp-manager-lifecycle.json")).unwrap();
     assert!(journal.contains("updated_pending"));
+    let recorded: serde_json::Value = serde_json::from_str(&journal).unwrap();
+    assert!(recorded["candidate_sha256"].is_string());
+    assert_eq!(recorded["ixp_manager_version"], version);
     assert!(rig.host.join("ixp-manager-host-fence.json").exists());
     assert!(!journal.contains(API_KEY));
     assert_eq!(
@@ -1067,6 +1078,10 @@ fn additive_cli_help_pins_run_and_callback_only_resume() {
     assert!(root.status.success());
     let root = String::from_utf8(root.stdout).unwrap();
     assert!(root.contains("run") && root.contains("resume"));
+    assert!(
+        root.contains("IXP Manager v7.4 and v7.5 router lifecycle"),
+        "{root}"
+    );
     let resume = Command::new(binary)
         .args(["ixp-manager-lifecycle", "resume", "--help"])
         .output()

@@ -203,6 +203,9 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
         }
         | RibUpdate::SetPeerGracefulRestartContext {
             peer, session_id, ..
+        }
+        | RibUpdate::SetPeerEnhancedRouteRefresh {
+            peer, session_id, ..
         } => Parked::Context(*peer, *session_id),
         _ => Parked::Barrier,
     }

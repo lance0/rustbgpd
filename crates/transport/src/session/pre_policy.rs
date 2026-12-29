@@ -14,7 +14,7 @@ use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_policy::ir::CompiledChain;
 use rustbgpd_rib::route::AspaContextId;
-use rustbgpd_rib::{AttrSet, Route, RouteOrigin};
+use rustbgpd_rib::{AttrSet, PeerId, PeerScope, Route, RouteOrigin};
 use rustbgpd_rpki::ValidationSnapshot;
 use rustbgpd_wire::{
     Afi, AspaValidation, Ipv4Prefix, Ipv6Prefix, PathAttribute, Prefix, RpkiValidation, Safi,
@@ -197,6 +197,9 @@ pub struct PrePolicyPage {
     pub routes: Vec<PrePolicyRoute>,
     /// More routes follow the last one.
     pub has_more: bool,
+    /// Neighbor table as of the turn the page was read, so rows keep the
+    /// endpoint they were read with across a later rebind.
+    pub peer_scope: PeerScope,
     /// What the page was read from.
     pub version: PrePolicyVersion,
     /// Neighbor ASN import policy sees.
@@ -274,6 +277,7 @@ impl PeerSession {
             families: Vec::new(),
             routes: Vec::new(),
             has_more: false,
+            peer_scope: PeerScope::default(),
             version: PrePolicyVersion::new(
                 store.map_or((0, 0), ValidationRetention::version),
                 validation,
@@ -289,22 +293,27 @@ impl PeerSession {
         if let Some(store) = store.filter(|_| established) {
             page.families = self.pre_policy_families(store);
             let limit = page_size.clamp(1, PRE_POLICY_MAX_PAGE_SIZE);
-            let mut rows = store.rows(afi, after);
+            let mut rows = store.rows(afi, after).peekable();
             let mut shared = HashMap::new();
-            page.routes = rows
-                .by_ref()
-                .take(limit)
-                .map(|(key, input)| PrePolicyRoute {
-                    route: self.pre_policy_route(
-                        *key,
-                        input,
-                        page.version.validation.as_ref(),
-                        aspa_context,
-                        &mut shared,
-                    ),
-                    accepted: input.permitted(),
-                })
-                .collect();
+            if rows.peek().is_some() {
+                let rib_peer = self.rib_peer();
+                page.peer_scope = PeerScope::capture();
+                page.routes = rows
+                    .by_ref()
+                    .take(limit)
+                    .map(|(key, input)| PrePolicyRoute {
+                        route: self.pre_policy_route(
+                            *key,
+                            input,
+                            page.version.validation.as_ref(),
+                            aspa_context,
+                            rib_peer,
+                            &mut shared,
+                        ),
+                        accepted: input.permitted(),
+                    })
+                    .collect();
+            }
             page.has_more = rows.next().is_some();
         }
         let _ = reply.send(page);
@@ -374,6 +383,7 @@ impl PeerSession {
         input: &RetainedRoute,
         validation: Option<&ValidationSnapshot>,
         aspa_context: AspaContextId,
+        peer: PeerId,
         shared: &mut HashMap<(*const AttrSet, bool, Afi), SharedInput>,
     ) -> Route {
         let is_ebgp = self
@@ -433,7 +443,7 @@ impl PeerSession {
             next_hop,
             link_local_next_hop,
             next_hop_scope: self.link_local_next_hop_scope(next_hop, link_local_next_hop),
-            peer: self.rib_peer(),
+            peer,
             attributes: Arc::clone(&common.attributes),
             received_as_path: None,
             received_at: input.received_at(),

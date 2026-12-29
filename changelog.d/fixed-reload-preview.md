@@ -2,8 +2,8 @@
 
 - `rustbgpd --diff`, `rbgp config diff` and `rbgp config plan` now list the
   first L2VNI, the first `advertise_svi_mac` and the first IP-VRF as
-  restart-required. A reload refuses them on a daemon that started without one,
-  but the preview called them hot-applied. The same holds for removing several
+  restart-required on a daemon that started without the required actors.
+  The preview used to call them hot-applied. The same holds for removing several
   IP-VRFs at once on a daemon without an L2VNI. `rbgp config diff` and
   `rbgp config plan` know what the running daemon started with.
 - If SIGHUP would reject a file, `rustbgpd --diff` and `rbgp config diff` no

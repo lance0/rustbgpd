@@ -266,7 +266,8 @@ async fn resend(family: (Afi, Safi), path: Path, enabled: bool, enhanced: bool, 
         config,
         export_chain(matches!(path, Path::Private)),
         SessionIdentity::primary(1),
-        Some(enhanced),
+        true,
+        enhanced,
     )
     .await;
     run.settle().await;

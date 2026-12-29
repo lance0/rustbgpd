@@ -724,6 +724,84 @@ local_vtep_ip = "10.0.0.100"
 }
 
 #[test]
+fn evpn_missing_actors_stage_restart_beside_an_independent_live_edit() {
+    let neighbor = |hold: u32| {
+        format!("\n[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nhold_time = {hold}\n")
+    };
+    let vni = |vni: u32| {
+        format!(
+            "[[evpn_instances]]\nvni = {vni}\nrd = \"65000:{vni}\"\n\
+             route_targets = [\"65000:{vni}\"]\nlocal_vtep_ip = \"10.0.0.1\"\n"
+        )
+    };
+
+    // The daemon started without actors: the live neighbor edit still applies
+    // beside the EVPN edit that waits for a restart.
+    let without_evi = parse(&evpn_toml_with(&neighbor(90))).unwrap();
+    let mixed_missing = parse(&evpn_toml_with(&format!("{}{}", neighbor(45), vni(100)))).unwrap();
+    let missing = diff_config(&without_evi, &mixed_missing);
+    assert!(missing.evpn_actor_missing);
+    assert_eq!(
+        missing.evpn_runtime_change_class,
+        EvpnRuntimeChangeClass::RestartRequired
+    );
+    assert!(!missing.neighbors.changed.is_empty());
+    assert!(
+        missing.has_reload_applied_changes(),
+        "the independent neighbor edit must still apply"
+    );
+    assert!(missing.has_restart_required_changes());
+    assert_eq!(
+        missing.sighup_route,
+        SighupReloadRoute::Generation,
+        "a restart-required EVPN edit must not reject the live neighbor edit"
+    );
+    let text = format_config_diff(&missing);
+    assert!(text.contains("Reload-applied changes:"), "{text}");
+    assert!(text.contains("[[evpn_instances]] changed"), "{text}");
+    assert!(text.contains("the first L2VNI"), "{text}");
+
+    // Started with L2VNI 200: the actors exist, so adding another L2VNI is
+    // hot-applied. It cannot share a reload with a neighbor edit, and alone it
+    // takes the sequential route.
+    let started = parse(&evpn_toml_with(&format!("{}{}", neighbor(90), vni(200)))).unwrap();
+    let mixed_with_actors = parse(&evpn_toml_with(&format!(
+        "{}{}{}",
+        neighbor(45),
+        vni(200),
+        vni(100)
+    )))
+    .unwrap();
+    let with_actors = diff_config(&started, &mixed_with_actors);
+    assert!(!with_actors.evpn_actor_missing);
+    assert_eq!(
+        with_actors.evpn_runtime_change_class,
+        EvpnRuntimeChangeClass::ReloadApplied
+    );
+    assert!(matches!(
+        &with_actors.sighup_route,
+        SighupReloadRoute::Rejected { reasons }
+            if reasons.iter().any(|reason| reason == "EVPN runtime tables")
+    ));
+    assert!(!with_actors.has_reload_applied_changes());
+
+    let alone_candidate = parse(&evpn_toml_with(&format!(
+        "{}{}{}",
+        neighbor(90),
+        vni(200),
+        vni(100)
+    )))
+    .unwrap();
+    let alone = diff_config(&started, &alone_candidate);
+    assert_eq!(
+        alone.sighup_route,
+        SighupReloadRoute::Sequential {
+            reasons: Vec::new()
+        }
+    );
+}
+
+#[test]
 fn evpn_instance_reordering_is_not_a_change() {
     let row = |vni: u32| {
         format!(

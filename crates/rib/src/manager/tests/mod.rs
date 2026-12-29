@@ -1265,7 +1265,7 @@ async fn query_flowspec_routes(tx: &mpsc::Sender<RibUpdate>) -> Vec<FlowSpecRout
     })
     .await
     .unwrap();
-    reply_rx.await.unwrap()
+    reply_rx.await.unwrap().routes
 }
 
 async fn query_explain_best_path(

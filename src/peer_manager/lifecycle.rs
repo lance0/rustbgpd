@@ -2394,7 +2394,7 @@ impl PeerManager {
         let address = peer.address;
         let deleted = self.delete_peer(peer, sync_config_snapshot).await?;
         if !undone {
-            self.take_dead_lettered_pending(address);
+            self.end_dead_lettered_pending(address);
         }
         Ok(deleted)
     }

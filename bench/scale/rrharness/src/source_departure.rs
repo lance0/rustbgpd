@@ -558,6 +558,7 @@ async fn trial(name: &str, mode: Mode, clients: u32, rows: usize) -> io::Result<
         if !answer
             .await
             .map_err(|_| invalid_stat("FlowSpec Loc-RIB query closed"))?
+            .routes
             .is_empty()
         {
             return Err(invalid_stat(

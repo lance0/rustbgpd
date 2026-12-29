@@ -1,4 +1,4 @@
-//! Strict, manual IXP Manager v7.4 candidate rendering.
+//! Strict, manual IXP Manager v7.4 and v7.5 candidate rendering.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -29,13 +29,16 @@ const MAX_COMPILED_RECEIVE_CELLS: usize = 4096;
 const MAX_PROTOCOL_ALIASES: usize = 4096;
 const BASE_HYGIENE: &str = include_str!("../../../examples/route-server/hygiene.rpol");
 
-/// IXP Manager 7.4 and 7.5, with any patch release. A new minor release can
-/// change the data behind the export, so it is refused until it was tried.
+/// IXP Manager 7.4 and 7.5, with a canonical decimal patch release no larger
+/// than `u64::MAX` (at most 20 digits). The bounded text keeps the version
+/// copied into the render receipt (1 MiB bound) and the lifecycle journal
+/// (64 KiB bound) far inside both limits. A new minor release can change the
+/// data behind the export, so it is refused until it was tried.
 pub(crate) fn is_supported_ixp_version(version: &str) -> bool {
     ["7.4.", "7.5."].iter().any(|minor| {
         version
             .strip_prefix(minor)
-            .is_some_and(|patch| patch.parse::<u16>().is_ok_and(|n| n.to_string() == patch))
+            .is_some_and(|patch| patch.parse::<u64>().is_ok_and(|n| n.to_string() == patch))
     })
 }
 

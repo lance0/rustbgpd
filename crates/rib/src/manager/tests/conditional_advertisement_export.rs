@@ -4,7 +4,7 @@
 //! clock and observes the target's outbound UPDATE stream and Adj-RIB-Out.
 
 use crate::PeerId;
-use crate::test_support::peer_v4;
+use crate::test_support::{make_route, peer_v4};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -1427,6 +1427,172 @@ async fn explain_names_the_definition_condition_and_state() {
     );
 }
 
+fn live_hits(
+    chain: &PolicyChain,
+) -> (
+    u64,
+    u64,
+    Option<rustbgpd_policy::EvalError>,
+    Vec<rustbgpd_policy::TermHitRow>,
+) {
+    let hits = chain.hit_counters();
+    (
+        hits.evals(),
+        hits.eval_errors(),
+        hits.last_error(),
+        hits.term_hit_rows(),
+    )
+}
+
+/// Explain renders the condition-policy error recorded with the unknown
+/// observation, even after an unobserved dataset publication swaps its input;
+/// it never re-evaluates the condition policy.
+#[tokio::test(start_paused = true)]
+async fn explain_keeps_the_observed_condition_error_across_a_dataset_refresh() {
+    let handle = Arc::new(DatasetHandle::new(
+        "allowed",
+        DatasetKind::Prefix,
+        data(Some(condition())),
+    ));
+    let condition_policy = condition_dataset_guard(&handle);
+    let counters = condition_policy.share();
+    let mut set = install_set(
+        definition(prefix_predicate(), ConditionalAdvertiseIf::Present),
+        &[TARGET],
+    );
+    set.definitions[0].condition_policy = Some(condition_policy);
+    let mut manager = manager_with(set);
+
+    let mut failing = make_route(condition(), SOURCE);
+    AttrSet::edit(&mut failing.attributes, |attrs| {
+        attrs.push(PathAttribute::Med(u32::MAX));
+    });
+    announce(
+        &mut manager,
+        SOURCE,
+        vec![route(controlled(), SOURCE, 100, false), failing],
+    );
+    let _target = peer_up(&mut manager, TARGET, Shape::default());
+    assert_eq!(
+        manager.conditional_advertisement_status()[0].observed,
+        "unknown"
+    );
+
+    let before_hits = live_hits(&counters);
+    let before = conditional_step(&explain(&mut manager, TARGET, controlled()))
+        .detail
+        .clone();
+    assert!(
+        before.contains("condition unknown: condition_policy guard failed in term "),
+        "{before}"
+    );
+    assert_eq!(
+        live_hits(&counters),
+        before_hits,
+        "explain must not evaluate the condition policy"
+    );
+
+    handle.refresh(data(None));
+    assert_eq!(
+        manager.conditional_advertisement_status()[0].observed,
+        "unknown",
+        "the publication alone does not re-observe the condition"
+    );
+    let after = conditional_step(&explain(&mut manager, TARGET, controlled()))
+        .detail
+        .clone();
+    assert_eq!(
+        after, before,
+        "explain keeps the recorded condition-policy error"
+    );
+    assert_eq!(
+        live_hits(&counters),
+        before_hits,
+        "explain must not evaluate the condition policy after a dataset refresh"
+    );
+}
+
+/// Explain never evaluates a condition policy to render a known observed
+/// state, even when another in-range entry is unknown.
+#[tokio::test(start_paused = true)]
+async fn explain_does_not_evaluate_the_condition_policy_for_a_known_state() {
+    let condition_policy = rpol(
+        "policy guard { term t { if route.med == 0 { accept } if route.med == 4294967295 { set med route.origin-as } } term rest { reject } }",
+        "guard",
+    );
+    let counters = condition_policy.share();
+    let mut set = install_set(
+        definition(prefix_predicate(), ConditionalAdvertiseIf::Present),
+        &[TARGET],
+    );
+    set.definitions[0].condition_prefixes = [condition(), other()]
+        .map(|p| PrefixSetEntry::exact(v4(p)))
+        .to_vec();
+    set.definitions[0].condition_policy = Some(condition_policy);
+    let mut manager = manager_with(set);
+
+    let med_route = |prefix, med| {
+        let mut route = make_route(prefix, SOURCE);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Med(med));
+        });
+        route
+    };
+    announce(
+        &mut manager,
+        SOURCE,
+        vec![
+            route(controlled(), SOURCE, 100, false),
+            med_route(condition(), u32::MAX),
+            med_route(other(), 0),
+        ],
+    );
+    let _target = peer_up(&mut manager, TARGET, Shape::default());
+    {
+        let statuses = manager.conditional_advertisement_status();
+        let status = &statuses[0];
+        assert_eq!(status.observed, "present");
+        let verdicts: Vec<_> = status
+            .conditions
+            .iter()
+            .map(|condition| condition.state)
+            .collect();
+        assert_eq!(verdicts, ["unknown", "present"]);
+    }
+
+    let before_hits = live_hits(&counters);
+    let explained = explain(&mut manager, TARGET, controlled());
+    let step = conditional_step(&explained);
+    assert!(
+        step.detail.contains("pending initial evaluation"),
+        "{}",
+        step.detail
+    );
+    assert!(
+        !step.detail.contains("condition unknown"),
+        "{}",
+        step.detail
+    );
+    assert_eq!(
+        live_hits(&counters),
+        before_hits,
+        "a known observed state must not evaluate the unknown entry's policy"
+    );
+
+    // The earlier prefix now fails too. Withdrawing it must not quote its
+    // error for the remaining prefix or reevaluate that prefix on a read.
+    announce(&mut manager, SOURCE, vec![med_route(other(), u32::MAX)]);
+    withdraw(&mut manager, SOURCE, other());
+    let before_hits = live_hits(&counters);
+    let explained = explain(&mut manager, TARGET, controlled());
+    let detail = &conditional_step(&explained).detail;
+    assert!(
+        detail.contains("condition unknown: condition_policy evaluation failed; holding"),
+        "{detail}"
+    );
+    assert_eq!(live_hits(&counters), before_hits);
+}
+
 /// An attached peer takes the per-peer path with the visible
 /// `conditional_advertisement` reason; detaching restores grouping.
 #[tokio::test(start_paused = true)]
@@ -1567,6 +1733,23 @@ pub(super) fn data(prefix: Option<Ipv4Prefix>) -> DatasetData {
     DatasetData::Prefix(PrefixSet::new(
         prefix.map(|prefix| PrefixSetEntry::exact(v4(prefix))),
     ))
+}
+
+fn condition_dataset_guard(handle: &Arc<DatasetHandle>) -> PolicyChain {
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(handle));
+    let compiled = RpolFile::parse(
+        "dataset prefix-set allowed\n\
+         policy guard { term t { if route.prefix in allowed && route.med == 4294967295 { set med route.origin-as } } term rest { reject } }",
+    )
+    .expect("clean rpol")
+    .compile_policy_bound("guard", &[], &mut SetStore::new(), &bindings)
+    .expect("bound compilation")
+    .expect("policy exists");
+    PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
+        "guard".to_string(),
+        Arc::new(compiled),
+    )])
 }
 
 pub(super) fn dataset_chain(name: &str, handle: &Arc<DatasetHandle>, rule: &str) -> PolicyChain {

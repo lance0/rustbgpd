@@ -151,8 +151,8 @@ pub use dataplane::{
     BumEnforcementReadiness, BumEnforcementStatus, BumEnforcementTable, BumForwardingAction,
     CurrentApplyFailureSummary, DataplaneIntent, DataplaneOpKind, DataplaneReport, FailedOp,
     FdbNexthopDataplaneStatus, FdbNexthopGroupStatus, FdbNexthopMemberStatus, FdbNhgDriftCounters,
-    ForeignStateCounters, InstanceDataplaneStatus, InstanceState, IpVrfDataplaneStatus,
-    L3AdoptionCounters, SameEsiBiasTable, SingleActiveCounters,
+    ForeignStateCounters, InstanceDataplaneStatus, InstanceState, InstanceStatusSnapshot,
+    IpVrfDataplaneStatus, L3AdoptionCounters, SameEsiBiasTable, SingleActiveCounters,
 };
 pub use df_election::{DfCandidate, DfElection, DfElectionError};
 pub use duplicate_ip::{

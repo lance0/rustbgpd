@@ -1215,9 +1215,11 @@ earlier steps stay committed (no cross-step rollback). A fully compensated
 failing step preserves the prior model; unrestored or unacknowledged effects pin
 the coordinator. SIGHUP fences either partial sequence for recovery. The runtime
 snapshot advances only after the coordinator and daemon actor converger
-accept the candidate. Unsupported shapes, missing EVPN actors, or actor
-convergence failure are pinned back to the committed runtime model and
-logged at `ERROR`, so repeated SIGHUPs keep surfacing the drift. Static
+accept the candidate. If an edit needs an EVPN actor outside the startup
+configuration, SIGHUP keeps the running EVPN tables before choosing the
+reload route, reports a pending restart and can apply unrelated edits.
+An actor convergence failure leaves the last committed runtime model in
+place and logs the error. Static
 `rustbgpd --diff` is shape-aware: it lists coordinator-supported EVPN edits
 under reload-applied — a decomposable mixed edit shows as "hot-applied
 through the ADR-0063 coordinator (decomposed: N steps, one runtime
@@ -1241,7 +1243,7 @@ targets without changing the binding does not trigger this restriction.
 
 | Section | Class | Notes |
 |---|---|---|
-| `[[evpn_instances]]` | coordinator-gated | Supported ADR-0063 L2VNI shapes hot-apply, including standalone L2VNI swaps and L2VNI-only batch redefines; mixed edits decompose into ordered primitive steps ([#268](https://github.com/lance0/rustbgpd/issues/268)), one committed generation per step; undecomposable shapes, missing actors, or convergence failure pin/log. The first L2VNI on a daemon started without one, and the first `advertise_svi_mac = true` on a daemon started with it off on every instance, need a restart. |
+| `[[evpn_instances]]` | coordinator-gated | Supported ADR-0063 L2VNI shapes hot-apply, including standalone L2VNI swaps and L2VNI-only batch redefines; mixed edits decompose into ordered primitive steps ([#268](https://github.com/lance0/rustbgpd/issues/268)), one committed generation per step. The first L2VNI on a daemon started without one, and the first `advertise_svi_mac = true` on a daemon started with it off on every instance, need a restart. |
 | `[[evpn_instances]].duplicate_ip_detection` | coordinator-gated | Uses the full L2VNI redefine path even for a diagnostic-only edit: withdraws/replays local routes and clears duplicate-MAC quarantine. Clears IP move windows and removed-owner history while seeding preserved local/remote bindings without recounting them. Disabled by default. |
 | `[[evpn_ip_vrfs]]` | coordinator-gated | Supported IP-VRF add/delete/redefine and `ip_vrf` relink hot-apply (except the [first IP-VRF on a daemon started without one](configuration.md#evpn_ip_vrfs)), including decomposed mixed edits ([#268](https://github.com/lance0/rustbgpd/issues/268)); L3VNI/device/table identity changes stay restart-required by design — kernel VRF identity lifecycle (destroy + recreate); a runtime drain/recreate risks a dual-state window (see the ADR-0063 amendment). |
 | `[[ethernet_segments]]` | coordinator-gated | Supported ES add/delete/redefine and atomic tenant teardown hot-apply when the segment actor can converge; the first segment on a daemon started without one starts the actor live; mixed edits decompose ([#268](https://github.com/lance0/rustbgpd/issues/268)) with ES redefines applied one segment per generation. |

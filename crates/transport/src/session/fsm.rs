@@ -1701,6 +1701,7 @@ impl PeerSession {
                         });
                     let peer_restart_time = neg.peer_restart_time;
                     let peer_gr_families = neg.peer_gr_families.clone();
+                    let markers_only = neg.peer_enhanced_route_refresh && !neg.peer_route_refresh;
                     // This value only tells the RIB whether to wait for
                     // BoRR/EoRR after WE request a refresh; we request only
                     // from peers with basic Route Refresh, so an enhanced-only
@@ -1805,6 +1806,12 @@ impl PeerSession {
                         peer_llgr_families,
                         local_llgr_stale_time: self.config.llgr_stale_time,
                     });
+                    if markers_only {
+                        let _ = self.send_to_rib(RibUpdate::SetPeerEnhancedRouteRefresh {
+                            peer: self.rib_peer(),
+                            session_id: self.session_identity.id,
+                        });
+                    }
 
                     // Stage the peer-group policy context before `PeerUp`
                     // for the same reason as the contexts above: `PeerUp`

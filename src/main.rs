@@ -6459,12 +6459,13 @@ async fn run<T>(
     let (evpn_ip_vrf_status_tx, evpn_ip_vrf_status_rx) =
         tokio::sync::watch::channel(Vec::<rustbgpd_evpn::IpVrfDataplaneStatus>::new());
 
-    // Latest snapshot of `DataplaneReport.instance_status` rows for
-    // the gRPC / CLI `ListEvpnInstances` L2 readiness surface. Empty
-    // means either cold start before the first reconcile report or an
-    // RR-only / dataplane-disabled deployment.
+    // Latest snapshot of `DataplaneReport.instance_status` rows and the
+    // instance definitions they were produced for, for the gRPC / CLI
+    // `ListEvpnInstances` L2 readiness surface. Empty means either cold
+    // start before the first reconcile report or an RR-only /
+    // dataplane-disabled deployment.
     let (evpn_instance_status_tx, evpn_instance_status_rx) =
-        tokio::sync::watch::channel(Vec::<rustbgpd_evpn::InstanceDataplaneStatus>::new());
+        tokio::sync::watch::channel(rustbgpd_evpn::InstanceStatusSnapshot::default());
     let (evpn_unscoped_failure_tx, evpn_unscoped_failure_rx) =
         tokio::sync::watch::channel(rustbgpd_evpn::CurrentApplyFailureSummary::default());
 
@@ -6565,7 +6566,12 @@ async fn run<T>(
                         // updates the value in place and wakes any
                         // pending watchers. Safe to call from inside
                         // a tokio task without blocking the worker.
-                        evpn_instance_status_tx.send_replace(report.instance_status);
+                        evpn_instance_status_tx.send_replace(
+                            rustbgpd_evpn::InstanceStatusSnapshot {
+                                statuses: report.instance_status,
+                                definitions: report.instance_definitions,
+                            },
+                        );
                         evpn_unscoped_failure_tx.send_replace(report.unscoped_apply_failures);
                         evpn_fdb_nexthops_tx.send_replace(report.fdb_nexthops);
                         evpn_ip_vrf_status_tx.send_replace(report.ip_vrf_status);
@@ -6966,6 +6972,7 @@ async fn run<T>(
         )
         .with_runtime_config_settlement(runtime_config_settlement.clone(), daemon_gate.clone())
         .with_preloaded_planner(peer_mgr_internal_tx.clone())
+        .with_evpn_actors(config::EvpnActors::of(&config))
         .with_state_directory(Arc::clone(
             runtime_state_directory
                 .as_ref()
@@ -10267,6 +10274,7 @@ mod tests {
             intent_generation: 1,
             reconcile_generation: 1,
             instance_status: Vec::new(),
+            instance_definitions: std::sync::Arc::new(rustbgpd_evpn::EvpnInstanceTable::default()),
             applied: Vec::new(),
             failed: Vec::new(),
             current_apply_failures: BTreeMap::new(),
@@ -10613,6 +10621,7 @@ mod tests {
             intent_generation: 1,
             reconcile_generation: 1,
             instance_status: Vec::new(),
+            instance_definitions: std::sync::Arc::new(rustbgpd_evpn::EvpnInstanceTable::default()),
             applied: Vec::new(),
             failed: Vec::new(),
             current_apply_failures: BTreeMap::from([

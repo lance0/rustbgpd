@@ -3918,6 +3918,45 @@ families = ["ipv4_unicast"]
 #FIB
 "#;
 
+#[test]
+fn empty_optional_tables_are_no_change_in_either_direction() {
+    let load = |tables: &str| parse(&format!("{}\n{tables}", valid_toml())).unwrap();
+    let absent = load("");
+    for tables in [
+        "[bmp]",
+        "[bmp]\nsys_name = ''",
+        "[rpki]",
+        "[rpki]\nmax_records_per_cache = 4000000\nmax_records_total = 10000000",
+        "[gnmi_dialout]",
+    ] {
+        let empty = load(tables);
+        for (old, new) in [(&absent, &empty), (&empty, &absent)] {
+            let diff = super::diff_config(old, new);
+            assert!(!diff.has_any_changes(), "{tables}");
+            assert!(super::classify_config_transaction_v1(&diff).is_noop());
+        }
+    }
+    for tables in [
+        "[bmp]\nsys_name = 'edge'",
+        "[bmp]\nsys_descr = 'edge'",
+        "[[bmp.collectors]]\naddress = '192.0.2.1:5000'",
+        "[rpki]\nlocal_revalidation = true",
+        "[rpki]\nmax_records_per_cache = 100",
+        "[rpki]\nmax_records_total = 5000000",
+        "[[rpki.cache_servers]]\naddress = '192.0.2.1:3323'",
+    ] {
+        let active = load(tables);
+        for (old, new) in [(&absent, &active), (&active, &absent)] {
+            let diff = super::diff_config(old, new);
+            assert!(diff.rpki_changed || diff.bmp_changed, "{tables}");
+        }
+    }
+    let mut active = absent.clone();
+    active.gnmi_dialout = parse(&gnmi_dialout_toml("")).unwrap().gnmi_dialout;
+    assert!(super::diff_config(&absent, &active).gnmi_dialout_changed);
+    assert!(super::diff_config(&active, &absent).gnmi_dialout_changed);
+}
+
 /// Writing out a default value, or leaving one out again, changes nothing.
 #[test]
 fn a_written_default_value_is_no_change() {

@@ -2216,8 +2216,10 @@ separate from control-plane-only families advertising F=1.
 - Capability code 70, unconditionally advertised.
 - A peer that advertises only capability 70 (without capability 2) may still
   send BoRR/EoRR; RECEIVING those markers does not depend on the legacy Route
-  Refresh capability. Requiring the peer to wait for our requested refresh
-  still follows capability 2.
+  Refresh capability, and a locally initiated operator refresh brackets its
+  tables for that peer too. Waiting for BoRR/EoRR after our own ROUTE-REFRESH
+  request still requires capability 2 as well, because that request is sent
+  only to peers that advertised it.
 - BoRR/EoRR markers demarcate the refresh window.
 - Inbound BoRR marks existing routes as refresh-stale; EoRR sweeps
   unreplaced routes. 5-minute timeout on the refresh window.
@@ -2227,13 +2229,15 @@ separate from control-plane-only families advertising F=1.
   --rejected` and BMP types 22 and 7/18/19 drop them with the accepted stale
   routes. Until then they stay listed and counted, like the stale accepted
   routes still in the Adj-RIB-In.
-- In response to peer requests, Enhanced peers get BoRR → routes → EoRR for both plain refreshes
-  and `IMMEDIATE` ORF refreshes once the family's initial End-of-RIB has been
-  sent; legacy peers get routes → EoR on plain refreshes and routes without a
+- In response to peer requests, peers that advertised Enhanced Route Refresh
+  (capability 70) get BoRR → routes → EoRR for both plain refreshes and
+  `IMMEDIATE` ORF refreshes once the family's initial End-of-RIB has been
+  sent; other peers get routes → EoR on plain refreshes and routes without a
   trailing EoR on `IMMEDIATE` ORF refreshes.
 - RFC 7313 §4 requires the same markers for a refresh "initiated locally".
   `RefreshOutbound` (`rbgp neighbor ADDRESS refresh-out`) sends them to a
-  peer that advertised capabilities 2 and 70. It gets the
+  peer that advertised Enhanced Route Refresh (capability 70), whether or not
+  it also advertised basic Route Refresh (capability 2). It gets the
   answer it would get if it had requested each negotiated family, including
   an empty family and one that we withhold. A family whose ORF gate is still
   closed is left out: only the peer opens it. Other peers get the routes

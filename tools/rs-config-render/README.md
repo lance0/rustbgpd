@@ -53,7 +53,11 @@ sudo -u rustbgpd /usr/bin/rs-config-render \
   --check-with /usr/bin/rustbgpd
 ```
 
-The input must be a regular, non-symlink mode-0600 file. The output directory
+The input must be a regular, non-symlink mode-0600 file. Its
+`ixp_manager.version` must name IXP Manager 7.4 or 7.5 with a canonical decimal
+patch number (no leading zero, at most 20 digits, no larger than
+`18446744073709551615`), such as `7.5.0` or `7.5.65536`; prereleases, signs,
+and other minor releases are refused. The output directory
 must be absent or an empty, non-symlink mode-0700 directory; generated
 configuration and policy files are mode 0600. Keep the input, candidate, and
 activation-state parent owned by the `rustbgpd` service identity shown here.
@@ -289,11 +293,16 @@ sudo -u rustbgpd /usr/bin/rs-config-render ixp-manager-lifecycle resume \
   --rbgp-addr unix:///var/lib/rustbgpd/rs1-ipv4/grpc.sock
 ```
 
-Callback delivery is at-least-once because IXP Manager v7.4 supplies no lease
+Callback delivery is at-least-once because IXP Manager supplies no lease
 or idempotency token. `resume` never refetches, rerenders, or activates. It has
 no automatic action for exit 5; inspect retained activation/lifecycle state and
 the live daemon before explicitly resolving the upstream router lock, following
 the [activation manual-recovery runbook](../../docs/cookbook/activation-manual-recovery.md).
+
+In the v1 lifecycle journal, `ixp_manager_version` identifies the export only
+once `candidate_sha256` names a render receipt. Before that, including after
+an ambiguous lock request or a failed fetch, the journal uses `7.4.0` for
+compatibility. That value does not identify the server.
 
 ### Pruning retained generations
 

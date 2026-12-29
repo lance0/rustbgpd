@@ -479,6 +479,7 @@ impl PeerManager {
         {
             return String::new();
         }
+        self.settle_dead_lettered_pending(restore);
         if !restore {
             self.limit_trial = None;
             self.settle_trial_deleted_ports();

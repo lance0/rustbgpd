@@ -506,6 +506,9 @@ fn receipt_and_toml_runtime_bindings_are_independently_enforced() {
     fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
     assert_refused(rig.run(&toml_mismatch, true, &rig.activation));
     assert!(!rig.state.join("current").exists());
+
+    // A correctly bound 7.5 receipt must pass the same activation checks.
+    check_ixp_manager_75_activation(&rig);
 }
 
 #[test]
@@ -1583,6 +1586,32 @@ fn zero_dataset_counts_require_every_client_irrdb_disabled() {
         rig.run(&candidate, true, &rig.activation),
         Ok(Status::Activated)
     );
+}
+
+fn check_ixp_manager_75_activation(rig: &Rig) {
+    let mut input: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    input["ixp_manager"]["version"] = "7.5.65536".into();
+    let context = rig.root.join("candidate-75.json");
+    fs::write(&context, serde_json::to_vec(&input).unwrap()).unwrap();
+    mode(&context, 0o600);
+    let candidate = rig.root.join("candidate-75");
+    rs_config_render::ixp_manager::write_checked_candidate(
+        &context,
+        &candidate,
+        300,
+        &rig.checker,
+        &rig.binding(&rig.state).render_binding(),
+        rs_config_render::ixp_manager::SchemaVersion::V1,
+    )
+    .unwrap();
+    let render_receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(candidate.join("render-receipt.json")).unwrap()).unwrap();
+    assert_eq!(render_receipt["input"]["ixp_manager_version"], "7.5.65536");
+    assert_eq!(
+        rig.run(&candidate, true, &rig.activation),
+        Ok(Status::Activated)
+    );
+    assert_eq!(rig.receipt()["status"], "activated");
 }
 
 #[test]

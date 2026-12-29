@@ -78,11 +78,20 @@ fn a_neighbor_key_without_its_other_half_is_reported() {
             &[],
         ),
         (
-            "one family limit",
+            "IPv4 limit on the default family",
             neighbor(
                 2,
                 "65002",
                 &format!("max_prefixes_received_ipv4_unicast = 9\n{limits}"),
+            ),
+            &[],
+        ),
+        (
+            "IPv6 limit on an IPv4-only neighbor still supplies a configured limit",
+            neighbor(
+                2,
+                "65002",
+                &format!("max_prefixes_received_ipv6_unicast = 9\n{limits}"),
             ),
             &[],
         ),

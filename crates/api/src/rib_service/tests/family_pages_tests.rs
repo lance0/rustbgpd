@@ -2156,6 +2156,7 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
                             snapshots: Vec::new(),
                             retained: Vec::new(),
                             comparison: None,
+                            peer_scope: rustbgpd_rib::PeerScope::capture(),
                         })
                         .unwrap();
                     continue;

@@ -8195,9 +8195,10 @@ credential, listener, session, or catalog effect.
 route`, unless the reload would be accepted and apply nothing; `--json` always
 has it in `sighup_reload`. For a `rejected` route they list no applied changes.
 Writing out a default value of a key in an existing non-neighbor table is no
-change. Adding or removing an omitted top-level optional table (`[rpki]`,
-`[bmp]`, `[gnmi_dialout]`, or `[evpn_core_isolation]`) can still be reported
-as a change. The
+change. Adding or removing an empty `[rpki]`, `[bmp]`, or `[gnmi_dialout]`
+table also leaves the reload plan and history unchanged. This includes tables
+that spell out only defaults. Nondefault settings still count, even with no
+caches or collectors. `[evpn_core_isolation]` has separate startup rules. The
 [reload matrix](reload-matrix.md#sighup-reload-routes) has the full table and
 the [operations guide](operations.md#configuration-reload-sighup) the
 settlement detail. `rbgp reload` sends the signal and waits for that reload's
@@ -8312,9 +8313,11 @@ first L2VNI, the first `advertise_svi_mac = true` and the
 [first IP-VRF](#evpn_ip_vrfs) on a daemon started without one), additive build-up,
 atomic tenant teardown, `ip_vrf` relink, and decomposable mixed
 edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds.
-Unsupported dependency cycles, missing actors,
-actor convergence failure, or restart-only IP-VRF identity changes pin back to
-or fail-stop on the committed runtime model and keep the drift visible. The ADR-0061 `[[fib_tables]]` table is another
+When an edit needs an actor absent from the startup configuration, SIGHUP
+keeps the running EVPN tables and reports a pending restart. Independent
+edits can still apply. Unsupported dependency cycles, actor convergence
+failures, or restart-only IP-VRF identity changes leave the last committed
+runtime model in place and keep the drift visible. The ADR-0061 `[[fib_tables]]` table is another
 reload-applied surface: when the FIB reconciler is running it
 **hot-applies** table edits on SIGHUP (see the `[[fib_tables]]` section),
 advancing the snapshot only after the actor acks the new set; only *starting*

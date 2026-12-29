@@ -219,7 +219,7 @@ fn removing_blackhole_from_same_key(prefix: Prefix, leased: bool) {
     assert_eq!(
         exports(&mut manager, prefix)
             .iter()
-            .find(|row| row.peer == existing)
+            .find(|row| row.peer == existing.addr())
             .unwrap()
             .disposition,
         RouteExportDisposition::Committed
@@ -253,7 +253,7 @@ fn removing_blackhole_from_same_key(prefix: Prefix, leased: bool) {
     let replacement_exports = exports(&mut manager, prefix);
     let existing_export = replacement_exports
         .iter()
-        .find(|row| row.peer == existing)
+        .find(|row| row.peer == existing.addr())
         .unwrap();
     assert_eq!(
         (existing_export.disposition, existing_export.reason.as_str()),
@@ -268,7 +268,7 @@ fn removing_blackhole_from_same_key(prefix: Prefix, leased: bool) {
     let late_explain = explain(&mut manager, late, prefix);
     let late_export = exports(&mut manager, prefix)
         .into_iter()
-        .find(|row| row.peer == late)
+        .find(|row| row.peer == late.addr())
         .unwrap();
     assert_eq!(
         (late_export.disposition, late_export.reason.as_str()),

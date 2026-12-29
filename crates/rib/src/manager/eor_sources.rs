@@ -202,8 +202,8 @@ impl RibManager {
         failback: bool,
     ) {
         self.change_eor_source(peer, |family, _, _| {
-            let refreshes =
-                open.peer_enhanced_refresh && crate::route::requests_route_refresh(family);
+            let refreshes = open.enhanced_refresh == super::EnhancedRefresh::Bidirectional
+                && crate::route::requests_route_refresh(family);
             let awaited = if failback {
                 Awaited::Refresh
             } else {

@@ -223,6 +223,15 @@ struct EntryMatches {
     unknown: BTreeSet<Prefix>,
 }
 
+/// One condition prefix's evaluation error, retained from the observation
+/// that produced an `unknown` verdict so explain renders the same
+/// attribution without re-evaluating a live policy.
+#[derive(Clone, Debug)]
+struct ConditionError {
+    prefix: Prefix,
+    failure: rustbgpd_policy::EvalError,
+}
+
 /// A definition's verdicts, kept per condition entry (in
 /// `condition_prefixes` order) so the status view reads each entry's count
 /// and sample without walking the others. The totals count set members
@@ -233,6 +242,9 @@ struct ConditionMatches {
     /// Generations at the start of the last full scan. The peer manager can
     /// publish new handle contents before it submits the RIB refresh.
     dataset_generations: Box<[u64]>,
+    /// One attribution for the current unknown state, in addition to the
+    /// per-entry sets. Bounded to one error per definition.
+    first_error: Option<ConditionError>,
     present: usize,
     unknown: usize,
 }
@@ -242,18 +254,20 @@ impl ConditionMatches {
         Self {
             entries: vec![EntryMatches::default(); entries],
             dataset_generations: Box::default(),
+            first_error: None,
             present: 0,
             unknown: 0,
         }
     }
 
-    /// Record `prefix`'s verdict in every entry of `definition` whose range
-    /// holds it.
+    /// Record `prefix`'s verdict (and its evaluation error when `unknown`)
+    /// in every entry of `definition` whose range holds it.
     fn record(
         &mut self,
         definition: &ConditionalAdvertisement,
         prefix: Prefix,
         verdict: ConditionObservation,
+        error: Option<rustbgpd_policy::EvalError>,
     ) {
         for (entry, matches) in definition.condition_prefixes.iter().zip(&mut self.entries) {
             if !entry.matches(prefix) {
@@ -270,6 +284,15 @@ impl ConditionMatches {
                 }
                 ConditionObservation::Absent => {}
             }
+        }
+        // Keep one attribution per definition. When its prefix resolves, drop
+        // it instead of walking the other unknown prefixes for another error;
+        // exact attribution across independent prefix changes would need
+        // per-prefix storage.
+        if self.first_error.as_ref().is_none_or(|current| {
+            prefix == current.prefix || (error.is_some() && prefix < current.prefix)
+        }) {
+            self.first_error = error.map(|failure| ConditionError { prefix, failure });
         }
     }
 
@@ -685,8 +708,8 @@ impl RibManager {
             let matches = Arc::make_mut(&mut state.matches);
             let prior = self.validation_walk.as_ref().map(|_| matches.observation());
             for prefix in prefixes {
-                let verdict = self.observe_condition_prefix(&state.definition, &prefix);
-                matches.record(&state.definition, prefix, verdict);
+                let (verdict, error) = self.observe_condition_prefix(&state.definition, &prefix);
+                matches.record(&state.definition, prefix, verdict, error);
             }
             // An intermediate page can lose the only match before another
             // page supplies it. Only a real change between pages can restart
@@ -1230,11 +1253,8 @@ impl RibManager {
         }
         for prefix in prefixes {
             self.condition_scan_checkpoint();
-            matches.record(
-                definition,
-                prefix,
-                self.observe_condition_prefix(definition, &prefix),
-            );
+            let (verdict, error) = self.observe_condition_prefix(definition, &prefix);
+            matches.record(definition, prefix, verdict, error);
         }
         matches
     }
@@ -1249,43 +1269,43 @@ impl RibManager {
         );
     }
 
-    /// One condition prefix's observation from its own candidates.
+    /// One condition prefix's observation from its own candidates, with the
+    /// first evaluation error when the verdict is `unknown`.
     fn observe_condition_prefix(
         &self,
         definition: &ConditionalAdvertisement,
         prefix: &Prefix,
-    ) -> ConditionObservation {
-        let mut errored = false;
+    ) -> (ConditionObservation, Option<rustbgpd_policy::EvalError>) {
+        let mut errored = None;
         for route in self.condition_candidates(prefix) {
             #[cfg(test)]
             self.conditional_advertisements
                 .candidate_visits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(policy) = &definition.condition_policy else {
-                return ConditionObservation::Present;
+                return (ConditionObservation::Present, None);
             };
-            match self.condition_candidate_verdict(policy, route, true) {
-                CandidateVerdict::Match => return ConditionObservation::Present,
-                CandidateVerdict::Error(_) => errored = true,
+            match self.condition_candidate_verdict(policy, route) {
+                CandidateVerdict::Match => return (ConditionObservation::Present, None),
+                CandidateVerdict::Error(error) => {
+                    if errored.is_none() {
+                        errored = Some(error);
+                    }
+                }
                 CandidateVerdict::Miss => {}
             }
         }
-        if errored {
-            ConditionObservation::Unknown
+        if let Some(error) = errored {
+            (ConditionObservation::Unknown, Some(error))
         } else {
-            ConditionObservation::Absent
+            (ConditionObservation::Absent, None)
         }
     }
 
     /// Evaluate `condition_policy` for one candidate. A received candidate
     /// sees its source peer's address, configured ASN, and group; a locally
     /// injected one (`LOCAL_PEER`) has no peer context at all.
-    fn condition_candidate_verdict(
-        &self,
-        policy: &PolicyChain,
-        route: &Route,
-        count_errors: bool,
-    ) -> CandidateVerdict {
+    fn condition_candidate_verdict(&self, policy: &PolicyChain, route: &Route) -> CandidateVerdict {
         let (peer_address, peer_asn, peer_group): (Option<IpAddr>, Option<u32>, Option<&str>) =
             if route.peer == LOCAL_PEER {
                 (None, None, None)
@@ -1326,11 +1346,8 @@ impl RibManager {
         };
         let (_, evaluation) = policy.evaluate_with_attribution(&ctx);
         if let Some(error) = evaluation.eval_error {
-            // Live observations count; the explain walk must not skew metrics.
-            if count_errors {
-                self.metrics
-                    .record_policy_eval_error("condition", error.kind.label());
-            }
+            self.metrics
+                .record_policy_eval_error("condition", error.kind.label());
             CandidateVerdict::Error(error)
         } else if evaluation.action == PolicyAction::Permit {
             CandidateVerdict::Match
@@ -1676,7 +1693,7 @@ impl RibManager {
                     } else if explain {
                         state.map_or_else(
                             || "definition is not installed; failing closed".to_string(),
-                            |state| self.explain_condition(state),
+                            Self::explain_condition,
                         )
                     } else {
                         String::new()
@@ -1709,11 +1726,10 @@ impl RibManager {
 
     /// Explain rendering of the condition behind a definition's applied
     /// state, plus any observation still waiting out `settle_time`.
-    fn explain_condition(&self, state: &DefinitionState) -> String {
+    fn explain_condition(state: &DefinitionState) -> String {
         let definition = &state.definition;
         let mode = definition.advertise_if;
         let first_present = state.matches.first_present();
-        let condition_error = self.first_condition_error(state);
         let applied_basis = match state.applied {
             AppliedConditionalState::Pending => None,
             AppliedConditionalState::Advertise => Some(mode),
@@ -1761,19 +1777,15 @@ impl RibManager {
         };
         let applied_label = state.applied.label();
         if state.observed == ConditionObservation::Unknown {
-            let (policy, term) = condition_error.map_or_else(
-                || ("condition_policy".to_string(), "unknown".to_string()),
-                |error| {
-                    (
-                        error.policy.unwrap_or_else(|| "inline".to_string()),
-                        error.term.unwrap_or_else(|| "unnamed".to_string()),
-                    )
-                },
-            );
-            let _ = write!(
-                detail,
-                "; condition unknown: condition_policy {policy} failed in term {term}; holding {applied_label}"
-            );
+            detail.push_str("; condition unknown: condition_policy");
+            if let Some(ConditionError { failure, .. }) = &state.matches.first_error {
+                let policy = failure.policy.as_deref().unwrap_or("inline");
+                let term = failure.term.as_deref().unwrap_or("unnamed");
+                let _ = write!(detail, " {policy} failed in term {term}");
+            } else {
+                detail.push_str(" evaluation failed");
+            }
+            let _ = write!(detail, "; holding {applied_label}");
         } else if state.deadline.is_some() {
             let observed = state.observed.label();
             let for_secs = Instant::now()
@@ -1786,25 +1798,6 @@ impl RibManager {
             );
         }
         detail
-    }
-
-    /// Explain-only: the first evaluation error among the in-range prefixes
-    /// whose verdict is unknown. Not counted in the error metric.
-    fn first_condition_error(&self, state: &DefinitionState) -> Option<rustbgpd_policy::EvalError> {
-        let policy = state.definition.condition_policy.as_ref()?;
-        let mut unknown = state
-            .matches
-            .entries
-            .iter()
-            .flat_map(|entry| &entry.unknown);
-        unknown.find_map(|prefix| {
-            self.condition_candidates(prefix).find_map(|route| {
-                match self.condition_candidate_verdict(policy, route, false) {
-                    CandidateVerdict::Error(error) => Some(error),
-                    CandidateVerdict::Match | CandidateVerdict::Miss => None,
-                }
-            })
-        })
     }
 
     /// Serve `QueryConditionalAdvertisements`: every installed definition in

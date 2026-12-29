@@ -16,7 +16,7 @@
 //! published instances; a request checks the closure after capture, so a
 //! roster loaded before the owner stopped cannot report its values as success.
 
-use crate::PeerId;
+use crate::{PeerId, PeerScope};
 use std::sync::Arc;
 use std::sync::TryLockError;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,8 @@ pub struct ExportRoster {
     version: u64,
     peers: Vec<ExportRosterPeer>,
     global: Option<Arc<PolicyHitCounters>>,
+    /// Neighbor endpoints as of publication.
+    peer_scope: PeerScope,
 }
 
 #[cfg(test)]
@@ -60,6 +62,13 @@ impl ExportRoster {
     #[must_use]
     pub fn peers(&self) -> &[ExportRosterPeer] {
         &self.peers
+    }
+
+    /// The neighbor table as of this publication, so rows keep the endpoint
+    /// they were published with across a later rebind.
+    #[must_use]
+    pub fn peer_scope(&self) -> &PeerScope {
+        &self.peer_scope
     }
 
     /// The global fallback instance, used by peers without an entry.
@@ -120,6 +129,7 @@ impl ExportRosterPublisher {
         mut peers: Vec<ExportRosterPeer>,
         global: Option<Arc<PolicyHitCounters>>,
     ) {
+        let peer_scope = PeerScope::capture();
         #[cfg(test)]
         let _phase = crate::manager::grouped_move_work::enter("roster publication");
         #[cfg(test)]
@@ -133,6 +143,7 @@ impl ExportRosterPublisher {
             version: self.version,
             peers,
             global,
+            peer_scope,
         }));
     }
 
@@ -221,6 +232,7 @@ async fn capture_export_until(
             .into_iter()
             .collect()
     } else {
+        let peer_scope = roster.peer_scope();
         let mut peers: Vec<_> = roster
             .peers
             .iter()
@@ -228,8 +240,9 @@ async fn capture_export_until(
                 counters.as_ref().map(|counters| (Some(*peer), counters))
             })
             .collect();
-        // Rows list peers in address order, not handle order.
-        peers.sort_by_cached_key(|(peer, _)| peer.map(PeerId::addr));
+        // Rows list peers in the address order the roster published, not
+        // handle order.
+        peers.sort_by_cached_key(|(peer, _)| peer.map(|peer| peer_scope.addr(peer)));
         peers
             .into_iter()
             .chain(roster.global.iter().map(|counters| (None, counters)))
@@ -533,6 +546,53 @@ mod tests {
         assert!(retired.upgrade().is_some(), "an in-flight request keeps it");
         drop(in_flight);
         assert!(retired.upgrade().is_none());
+    }
+
+    /// A publication keeps the endpoint each row was published with: a later
+    /// rebind changes neither the fleet order nor the displayed neighbor.
+    #[tokio::test]
+    async fn published_roster_keeps_peer_endpoints_across_a_rebind() {
+        let first = PeerId::allocate(crate::PeerEndpoint::new(
+            "fe80::1".parse().unwrap(),
+            Some("eth0"),
+        ));
+        let second = PeerId::allocate(crate::PeerEndpoint::new(
+            "fe80::2".parse().unwrap(),
+            Some("eth0"),
+        ));
+        let mut publisher = ExportRosterPublisher::new();
+        publisher.publish(
+            vec![(second, Some(counters(1))), (first, Some(counters(1)))],
+            None,
+        );
+        let roster = publisher.reader().load();
+        assert!(first.rebind(crate::PeerEndpoint::new(
+            "fe80::9".parse().unwrap(),
+            Some("eth1"),
+        )));
+        let rows = capture_in_one_poll(&roster, None, |_| false).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.peer).collect::<Vec<_>>(),
+            [Some(first), Some(second)],
+            "fleet order follows the published endpoints"
+        );
+        assert_eq!(
+            roster.peer_scope().display(first),
+            "fe80::1",
+            "a later rebind does not rename the published row"
+        );
+        assert_eq!(
+            roster
+                .peer_scope()
+                .endpoint(first)
+                .and_then(|endpoint| endpoint.interface)
+                .as_deref(),
+            Some("eth0")
+        );
+        assert_eq!(roster.peer_scope().display(second), "fe80::2");
+        for peer in [first, second] {
+            assert!(peer.release());
+        }
     }
 
     /// A capture that meets a busy error lock gives other tasks a turn, then

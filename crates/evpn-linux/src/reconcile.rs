@@ -206,6 +206,15 @@ struct InstanceFailureSummary<'a> {
     latest_permanent: Option<(u64, &'a str)>,
 }
 
+impl InstanceFailureSummary<'_> {
+    fn into_apply_failure_summary(self) -> rustbgpd_evpn::CurrentApplyFailureSummary {
+        rustbgpd_evpn::CurrentApplyFailureSummary {
+            count: self.count,
+            latest_permanent_error: self.latest_permanent.map(|(_, error)| error.to_string()),
+        }
+    }
+}
+
 fn current_failure_key(op: &DataplaneOp) -> CurrentFailureKey {
     match op {
         DataplaneOp::AddFloodFdb { vni, dst } | DataplaneOp::RemoveFloodFdb { vni, dst } => {
@@ -789,6 +798,7 @@ impl ManagedNetdevOpKey {
 
 struct ReconcileReportPayload {
     instance_status: Vec<InstanceDataplaneStatus>,
+    instance_definitions: Arc<EvpnInstanceTable>,
     applied: Vec<AppliedOp>,
     failed: Vec<FailedOp>,
     bum_enforcement: Vec<rustbgpd_evpn::BumEnforcementStatus>,
@@ -2064,6 +2074,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let managed_netdevs = build_managed_netdev_status(&intent.managed_netdevs, None);
         self.emit_report(ReconcileReportPayload {
             instance_status: status,
+            instance_definitions: Arc::clone(&intent.instances),
             applied: vec![],
             failed: vec![],
             bum_enforcement,
@@ -2646,6 +2657,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 let managed_netdevs = build_managed_netdev_status(&intent.managed_netdevs, None);
                 self.emit_report(ReconcileReportPayload {
                     instance_status: status,
+                    instance_definitions: Arc::clone(&intent.instances),
                     applied: vec![],
                     failed: vec![],
                     bum_enforcement,
@@ -2739,6 +2751,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             build_managed_netdev_status(&intent.managed_netdevs, Some(&snapshot));
                         self.emit_report(ReconcileReportPayload {
                             instance_status: status,
+                            instance_definitions: Arc::clone(&intent.instances),
                             applied: vec![],
                             failed: vec![],
                             bum_enforcement,
@@ -4613,6 +4626,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             build_managed_netdev_status(&intent.managed_netdevs, Some(&managed_status_snapshot));
         self.emit_report(ReconcileReportPayload {
             instance_status: status,
+            instance_definitions: Arc::clone(&intent.instances),
             applied,
             failed,
             bum_enforcement,
@@ -9477,12 +9491,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     summary.latest_permanent.map(|(_, error)| error.to_string());
             }
         }
-        let unscoped_apply_failures = rustbgpd_evpn::CurrentApplyFailureSummary {
-            count: unscoped.count,
-            latest_permanent_error: unscoped
-                .latest_permanent
-                .map(|(_, error)| error.to_string()),
-        };
+        let unscoped_apply_failures = unscoped.into_apply_failure_summary();
         self.warn_managed_netdev_status_once(&payload.managed_netdevs);
 
         // Gate 9 slice 6c: snapshot installed-route counts per VRF
@@ -9520,6 +9529,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             intent_generation: self.state.last_intent_generation,
             reconcile_generation: self.state.reconcile_generation,
             instance_status: payload.instance_status,
+            instance_definitions: payload.instance_definitions,
             applied: payload.applied,
             failed: payload.failed,
             current_apply_failures,

@@ -1,5 +1,5 @@
-reviewed: 259e55c968245e9e
-crates/rib/src/manager/parked_primaries.rs classify 70c827b91d3ee64b
+reviewed: 64e5ba1b10069e61
+crates/rib/src/manager/parked_primaries.rs classify e0b34696c27077a5
 crates/rib/src/manager/parked_primaries.rs Ahead::could_pass f73e3e62d014ceeb
 crates/rib/src/manager/parked_primaries.rs Ahead::passes 82bbdbd1261a7ca3
 crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::admitted d75e3df67205d623

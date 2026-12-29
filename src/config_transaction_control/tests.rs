@@ -10406,11 +10406,19 @@ fn a_revert_drops_the_waiting_edit_only_if_that_helps() {
     let unrelated = load(&unrelated);
     let names_file = load(&names_file);
 
-    let nothing = check_revertible(&names_file, &running);
+    let nothing = check_revertible(
+        &names_file,
+        &running,
+        crate::config::EvpnActors::of(&running),
+    );
     assert!(nothing.dropped.is_none() && nothing.invalid.is_none());
 
     std::fs::remove_file(&waiting_token).unwrap();
-    let RevertCheck { dropped, invalid } = check_revertible(&names_file, &running);
+    let RevertCheck { dropped, invalid } = check_revertible(
+        &names_file,
+        &running,
+        crate::config::EvpnActors::of(&running),
+    );
     let (error, edits) = dropped.expect("the edit names the missing file");
     assert!(error.contains("waiting-token"), "{error}");
     assert!(edits.contains("grpc_tcp"), "{edits}");
@@ -10418,13 +10426,63 @@ fn a_revert_drops_the_waiting_edit_only_if_that_helps() {
 
     std::fs::remove_file(&running_token).unwrap();
     for accepted in [&running, &unrelated] {
-        let RevertCheck { dropped, invalid } = check_revertible(accepted, &running);
+        let RevertCheck { dropped, invalid } =
+            check_revertible(accepted, &running, crate::config::EvpnActors::of(&running));
         assert_eq!(dropped, None, "dropping the edit does not help");
         assert!(invalid.unwrap().contains("running-token"));
     }
-    let RevertCheck { dropped, invalid } = check_revertible(&names_file, &running);
+    let RevertCheck { dropped, invalid } = check_revertible(
+        &names_file,
+        &running,
+        crate::config::EvpnActors::of(&running),
+    );
     assert!(dropped.unwrap().0.contains("waiting-token"));
     assert!(invalid.unwrap().contains("running-token"));
+}
+
+/// A revert classifies dropped edits with the actors the daemon started with,
+/// not the EVPN tables that its running config now holds.
+#[test]
+fn check_revertible_uses_startup_evpn_actors_after_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let running_token = dir.path().join("running-token");
+    let waiting_token = dir.path().join("waiting-token");
+    let running_toml = waiting_listener_toml(&running_token);
+    let _ = waiting_listener_toml(&waiting_token);
+    let accepted_toml = format!(
+        "{}\n[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
+         route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
+        running_toml.replace(
+            running_token.to_str().unwrap(),
+            waiting_token.to_str().unwrap()
+        )
+    );
+    let load = |toml: &str| Config::load_toml_with_diagnostics(toml, "test").unwrap();
+    let running = load(&running_toml);
+    let accepted = load(&accepted_toml);
+    std::fs::remove_file(&waiting_token).unwrap();
+
+    let startup_actors = crate::config::EvpnActors::of(&accepted);
+    let RevertCheck { dropped, .. } = check_revertible(&accepted, &running, startup_actors);
+    let (error, edits) = dropped.expect("the missing listener token drops the waiting edit");
+    assert!(error.contains("waiting-token"), "{error}");
+    assert!(
+        edits.contains("EVPN runtime coordinator"),
+        "startup actors make the EVPN edit reload-applied: {edits}"
+    );
+    assert!(
+        !edits.contains("[[evpn_instances]]"),
+        "the EVPN edit must not be named as restart-required: {edits}"
+    );
+
+    let RevertCheck { dropped, .. } =
+        check_revertible(&accepted, &running, crate::config::EvpnActors::of(&running));
+    assert!(
+        dropped
+            .expect("the missing listener token drops the waiting edit")
+            .1
+            .contains("[[evpn_instances]]")
+    );
 }
 
 /// A Set that changes nothing that runs is refused if the accepted file would

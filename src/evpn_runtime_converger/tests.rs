@@ -6802,7 +6802,11 @@ async fn runtime_actor_converger_additive_build_up_publishes_all_actor_models() 
     let svi_mac = rustbgpd_evpn::MacAddress::new([0x02, 0, 0, 0, 0, 0xcd]);
     let svi_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let _ = svi_report_tx.send(svi_dataplane_report(200, svi_mac));
+        let _ = svi_report_tx.send(svi_dataplane_report(
+            200,
+            svi_mac,
+            evpn_instances_rx.borrow().clone(),
+        ));
         if injects.lock().await.iter().any(|key| {
             matches!(
                 key,
@@ -10037,6 +10041,7 @@ async fn runtime_actor_converger_tenant_teardown_drains_imet_and_es_routes() {
 fn svi_dataplane_report(
     vni: u32,
     bridge_mac: rustbgpd_evpn::MacAddress,
+    instance_definitions: Arc<rustbgpd_evpn::EvpnInstanceTable>,
 ) -> rustbgpd_evpn::DataplaneReport {
     rustbgpd_evpn::DataplaneReport {
         intent_generation: 0,
@@ -10049,6 +10054,7 @@ fn svi_dataplane_report(
             current_apply_failure_count: 0,
             latest_permanent_apply_error: None,
         }],
+        instance_definitions,
         applied: vec![],
         failed: vec![],
         current_apply_failures: std::collections::BTreeMap::new(),
@@ -10353,7 +10359,11 @@ async fn runtime_actor_converger_tenant_teardown_drains_svi_mac() {
     // Drive the SVI MAC origination via a Ready dataplane report, then
     // capture the originated Type 2 key.
     svi_report_tx
-        .send(svi_dataplane_report(100, svi_mac))
+        .send(svi_dataplane_report(
+            100,
+            svi_mac,
+            current_instances.clone(),
+        ))
         .unwrap();
     let svi_deadline = StdInstant::now() + Duration::from_secs(2);
     let svi_key = loop {

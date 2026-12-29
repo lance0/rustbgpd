@@ -457,9 +457,9 @@ pub struct BumEnforcementStatus {
 ///
 /// A report is emitted after every reconcile, including no-op passes
 /// where `applied` and `failed` are empty — that's the heartbeat the
-/// daemon uses to verify the actor is healthy. `instance_status` is
-/// re-emitted on every report so subscribers don't need to track
-/// transitions themselves.
+/// daemon uses to verify the actor is healthy. `instance_status` and
+/// the matching `instance_definitions` are re-emitted on every report so
+/// subscribers don't need to track transitions themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataplaneReport {
     /// Echoes [`DataplaneIntent::generation`] of the snapshot this
@@ -471,6 +471,13 @@ pub struct DataplaneReport {
     pub reconcile_generation: u64,
     /// One status row per instance in the desired snapshot.
     pub instance_status: Vec<InstanceDataplaneStatus>,
+    /// The configured L2 EVPN instance definitions for this pass.
+    ///
+    /// Mirrors [`Self::ip_vrf_definitions`]: `instance_status` rows were
+    /// built from this table, so consumers must compare it with their
+    /// current model before joining a row by VNI or attributing an apply
+    /// failure to a live definition.
+    pub instance_definitions: Arc<EvpnInstanceTable>,
     /// Successfully-applied operations from this pass.
     pub applied: Vec<AppliedOp>,
     /// Operations that failed and are queued for retry.
@@ -751,6 +758,19 @@ pub struct InstanceDataplaneStatus {
     pub current_apply_failure_count: u64,
     /// Latest still-current permanent apply error, bounded for display.
     pub latest_permanent_apply_error: Option<String>,
+}
+
+/// Point-in-time L2 instance readiness rows and the definitions they describe.
+///
+/// The daemon mirrors `DataplaneReport.instance_status` and
+/// `DataplaneReport.instance_definitions` together on one watch channel so
+/// readers cannot pair rows with a different model revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstanceStatusSnapshot {
+    /// Latest per-instance status rows.
+    pub statuses: Vec<InstanceDataplaneStatus>,
+    /// Configured instance definitions the rows were produced for.
+    pub definitions: Arc<EvpnInstanceTable>,
 }
 
 /// Coarse-grained per-instance dataplane state.

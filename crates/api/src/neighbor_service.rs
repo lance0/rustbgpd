@@ -1,6 +1,6 @@
 //! gRPC neighbor service — add, remove, enable, disable, and list BGP peers.
 
-use rustbgpd_rib::PeerId;
+use rustbgpd_rib::{PeerId, PeerScope};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -534,14 +534,21 @@ fn apply_rib_snapshot(state: &mut proto::NeighborState, snapshot: &NeighborRibSn
 /// Move a listed neighbor's kept routes from `retained` to its own row in
 /// `rows`. A dynamic neighbor that has reconnected but not sent its OPEN is
 /// listed without a RIB identity. `infos` is sorted by address and interface.
+/// Keys resolve through the reply's captured peer table.
 fn fold_retained_into_listed(
     infos: &[PeerInfo],
     rows: &mut [NeighborRibSnapshot],
     retained: &mut Vec<NeighborRibSnapshot>,
+    peer_scope: &PeerScope,
 ) {
     retained.retain(|snapshot| {
-        let interface = snapshot.peer.interface();
-        let key = (snapshot.peer.addr(), interface.as_deref());
+        let endpoint = peer_scope.endpoint(snapshot.peer);
+        let key = (
+            peer_scope.addr(snapshot.peer),
+            endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.interface.as_deref()),
+        );
         let listed =
             infos.binary_search_by(|info| (info.address, info.interface.as_deref()).cmp(&key));
         if let Ok(index) = listed
@@ -556,15 +563,19 @@ fn fold_retained_into_listed(
 /// A row for an address with no neighbor-inventory entry whose GR/LLGR stale
 /// routes the RIB still retains (a dynamic neighbor whose session went idle).
 /// Only the address, the ASN the RIB last recorded, and the RIB-owned fields
-/// are known; everything else stays at its default.
-fn retention_only_neighbor(snapshot: &NeighborRibSnapshot) -> proto::NeighborState {
+/// are known; everything else stays at its default. The address and interface
+/// resolve through the reply's captured peer table.
+fn retention_only_neighbor(
+    snapshot: &NeighborRibSnapshot,
+    peer_scope: &PeerScope,
+) -> proto::NeighborState {
+    let endpoint = peer_scope.endpoint(snapshot.peer);
     let mut state = proto::NeighborState {
         config: Some(proto::NeighborConfig {
-            address: snapshot.peer.to_string(),
-            interface: snapshot
-                .peer
-                .interface()
-                .map(|iface| iface.to_string())
+            address: peer_scope.display(snapshot.peer),
+            interface: endpoint
+                .and_then(|endpoint| endpoint.interface)
+                .map(|interface| interface.to_string())
                 .unwrap_or_default(),
             remote_asn: snapshot.remote_asn.unwrap_or(0),
             ..Default::default()
@@ -1826,13 +1837,17 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
 
         let mut rows = Vec::new();
         let mut retained = Vec::new();
+        let mut peer_scope = PeerScope::default();
         if status == RibStatus::Available {
             match self.list_rib_snapshots(&infos).await {
-                Ok(reply) => (rows, retained) = (reply.snapshots, reply.retained),
+                Ok(reply) => {
+                    peer_scope = reply.peer_scope;
+                    (rows, retained) = (reply.snapshots, reply.retained);
+                }
                 Err(error) => status = missing_summary(error)?,
             }
         }
-        fold_retained_into_listed(&infos, &mut rows, &mut retained);
+        fold_retained_into_listed(&infos, &mut rows, &mut retained, &peer_scope);
         let mut keyed: Vec<(NeighborPageKey, proto::NeighborState)> =
             Vec::with_capacity(infos.len() + retained.len() + unbound.len());
         for (index, info) in infos.iter().enumerate() {
@@ -1860,14 +1875,14 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                 keyed.push((
                     (
                         0,
-                        Some(snapshot.peer.addr()),
-                        snapshot
-                            .peer
-                            .interface()
-                            .map(|iface| iface.to_string())
+                        Some(peer_scope.addr(snapshot.peer)),
+                        peer_scope
+                            .endpoint(snapshot.peer)
+                            .and_then(|endpoint| endpoint.interface)
+                            .map(|interface| interface.to_string())
                             .unwrap_or_default(),
                     ),
-                    retention_only_neighbor(snapshot),
+                    retention_only_neighbor(snapshot, &peer_scope),
                 ));
             }
             keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
@@ -1941,19 +1956,24 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             }
             // It has left the roster too, so find it among the RIB's
             // retained neighbors by address.
-            let snapshot = query_neighbor_rib_snapshots(
+            let reply = query_neighbor_rib_snapshots(
                 &self.rib_tx,
                 self.rib_summary_tx.as_ref(),
                 Vec::new(),
                 None,
                 RetainedRows::At(peer.address),
             )
-            .await?
-            .retained
-            .into_iter()
-            .next()
-            .ok_or_else(|| missing_peer(&peer))?;
-            return Ok(Response::new(retention_only_neighbor(&snapshot)));
+            .await?;
+            let peer_scope = reply.peer_scope;
+            let snapshot = reply
+                .retained
+                .into_iter()
+                .next()
+                .ok_or_else(|| missing_peer(&peer))?;
+            return Ok(Response::new(retention_only_neighbor(
+                &snapshot,
+                &peer_scope,
+            )));
         };
 
         if let Some(compare_peer) = &compare_peer {
@@ -2005,10 +2025,14 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             .filter(|snapshot| snapshot.peer == rib_peer)
             .ok_or_else(|| Status::internal("RIB snapshot did not include requested neighbor"))?;
         // Asked for only before the neighbor's OPEN, as in `list_neighbors`.
-        let kept = snapshots
-            .retained
-            .iter()
-            .find(|kept| kept.peer.interface().as_deref() == info.interface.as_deref());
+        let kept = snapshots.retained.iter().find(|kept| {
+            snapshots
+                .peer_scope
+                .endpoint(kept.peer)
+                .and_then(|endpoint| endpoint.interface)
+                .as_deref()
+                == info.interface.as_deref()
+        });
         apply_rib_snapshot(&mut state, kept.unwrap_or(&snapshot));
         if compare_peer.is_some() {
             let comparison = snapshots.comparison.ok_or_else(|| {
@@ -2426,6 +2450,7 @@ mod tests {
                     snapshots: Vec::new(),
                     retained: Vec::new(),
                     comparison: None,
+                    peer_scope: PeerScope::capture(),
                 })
                 .unwrap();
         });
@@ -2709,6 +2734,7 @@ mod tests {
                         }],
                         retained: Vec::new(),
                         comparison: None,
+                        peer_scope: PeerScope::capture(),
                     })
                     .unwrap();
             });
@@ -2868,6 +2894,7 @@ mod tests {
                         snapshots,
                         retained: Vec::new(),
                         comparison: None,
+                        peer_scope: PeerScope::capture(),
                     })
                     .unwrap();
             }
@@ -2942,6 +2969,7 @@ mod tests {
                     snapshots: vec![snapshot],
                     retained: vec![retained],
                     comparison: None,
+                    peer_scope: PeerScope::capture(),
                 })
                 .unwrap();
             // Hold the continuation's query past the snapshot deadline.
@@ -3021,6 +3049,7 @@ mod tests {
                     snapshots: Vec::new(),
                     retained: Vec::new(),
                     comparison: None,
+                    peer_scope: PeerScope::capture(),
                 })
                 .unwrap();
         };
@@ -3663,6 +3692,7 @@ mod tests {
                     }],
                     retained: Vec::new(),
                     comparison: None,
+                    peer_scope: PeerScope::capture(),
                 })
                 .unwrap();
         });
@@ -5669,6 +5699,7 @@ mod tests {
                             }],
                             retained: Vec::new(),
                             comparison: None,
+                            peer_scope: PeerScope::capture(),
                         });
                     }
                     _ => panic!("expected one aggregate RIB snapshot"),
@@ -5832,6 +5863,7 @@ mod tests {
                     ],
                     retained: Vec::new(),
                     comparison: None,
+                    peer_scope: PeerScope::capture(),
                 })
                 .unwrap();
             assert!(matches!(rib_rx.try_recv(), Err(TryRecvError::Empty)));
@@ -5948,6 +5980,7 @@ mod tests {
                 ],
                 retained: Vec::new(),
                 comparison: None,
+                peer_scope: PeerScope::capture(),
             })
             .unwrap();
         let neighbors = read.await.unwrap().unwrap().into_inner().neighbors;
@@ -6004,6 +6037,7 @@ mod tests {
                         snapshots,
                         retained: Vec::new(),
                         comparison: None,
+                        peer_scope: PeerScope::capture(),
                     })
                     .unwrap();
             });
@@ -6055,6 +6089,7 @@ mod tests {
                     }],
                     retained: Vec::new(),
                     comparison: None,
+                    peer_scope: PeerScope::capture(),
                 })
                 .unwrap();
         });
@@ -6121,6 +6156,7 @@ mod tests {
                     }],
                     retained: Vec::new(),
                     comparison: None,
+                    peer_scope: PeerScope::capture(),
                 })
                 .unwrap();
         });
@@ -6176,6 +6212,7 @@ mod tests {
                         snapshots: Vec::new(),
                         retained: vec![crate::test_support::neighbor_rib_snapshot(primary)],
                         comparison: None,
+                        peer_scope: PeerScope::capture(),
                     })
                     .unwrap();
             }
@@ -6325,6 +6362,7 @@ mod tests {
                     outbound_resync: rustbgpd_rib::OutboundResyncState::default(),
                 }],
                 retained: Vec::new(),
+                peer_scope: PeerScope::capture(),
                 comparison: Some(UpdateGroupPeerComparison {
                     primary_update_group: "group:7".into(), verdict: UpdateGroupComparisonVerdict::Separate,
                     primary_membership: UpdateGroupComparisonMembership::Grouped,
@@ -6498,6 +6536,7 @@ mod tests {
                     .send(NeighborRibSnapshotResponse {
                         snapshots: vec![snapshot.clone()],
                         retained: Vec::new(),
+                        peer_scope: PeerScope::capture(),
                         comparison: comparison.map(|_| UpdateGroupPeerComparison {
                             primary_update_group: "group:7".into(),
                             verdict: UpdateGroupComparisonVerdict::Separate,
@@ -7610,6 +7649,7 @@ mod tests {
                         snapshots,
                         retained: Vec::new(),
                         comparison: None,
+                        peer_scope: PeerScope::capture(),
                     })
                     .unwrap();
             }
@@ -7699,6 +7739,7 @@ mod tests {
                         snapshots,
                         retained: Vec::new(),
                         comparison: None,
+                        peer_scope: PeerScope::capture(),
                     });
                 }
             }
@@ -7834,6 +7875,7 @@ mod tests {
                         snapshots: Vec::new(),
                         retained: retained_rows,
                         comparison: None,
+                        peer_scope: PeerScope::capture(),
                     });
                 }
             }
@@ -7869,6 +7911,144 @@ mod tests {
                 ("fe80::1".to_string(), "swp2".to_string(), 65002),
             ]
         );
+    }
+
+    /// A retained neighbor row keeps the endpoint captured with the RIB
+    /// summary even if its identity rebinds before the API renders the reply.
+    /// Break-to-red: resolving the handle after the await reports the rebound
+    /// address on a row that still holds the old endpoint's retained routes.
+    #[tokio::test]
+    async fn list_neighbors_renders_retained_row_at_capture_time_endpoint_after_rebind() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let old_addr: IpAddr = "fe80::1".parse().unwrap();
+        let new_addr: IpAddr = "fe80::2".parse().unwrap();
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, Some("swp1")));
+        tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                if let PeerManagerCommand::ListPeers { reply } = cmd {
+                    let _ = reply.send(Vec::new());
+                }
+            }
+        });
+        let rib = tokio::spawn(async move {
+            let Some(RibUpdate::QueryNeighborRibSnapshots { reply, .. }) = rib_rx.recv().await
+            else {
+                panic!("expected RIB snapshots");
+            };
+            let peer_scope = PeerScope::capture();
+            assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, Some("swp1"))));
+            let mut row = crate::test_support::neighbor_rib_snapshot(peer);
+            row.remote_asn = Some(65001);
+            row.gr_retention = vec![rustbgpd_rib::GrRetentionFamilyState {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                phase: rustbgpd_rib::GrRetentionPhase::GrRestart,
+                remaining_secs: Some(30),
+                stale_routes: 1,
+            }];
+            let _ = reply.send(NeighborRibSnapshotResponse {
+                snapshots: Vec::new(),
+                retained: vec![row],
+                comparison: None,
+                peer_scope,
+            });
+            peer
+        });
+        let svc = NeighborService::new(65000, AuthTier::SensitiveRead, peer_tx, rib_tx, None);
+        let response = svc
+            .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let [row] = &response.neighbors[..] else {
+            panic!("expected the retained neighbor");
+        };
+        let config = row.config.as_ref().unwrap();
+        assert_eq!(config.address, old_addr.to_string());
+        assert_eq!(config.interface, "swp1");
+        assert_eq!(row.retention_only, Some(true));
+        let peer = rib.await.unwrap();
+        assert!(peer.release());
+    }
+
+    /// A retention-only `GetNeighborState` row keeps the address captured with
+    /// the RIB summary after its identity rebinds. Break-to-red: reading the
+    /// handle after the await renders the rebound address.
+    #[tokio::test]
+    async fn get_neighbor_state_renders_retained_row_at_capture_time_endpoint_after_rebind() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let old_addr: IpAddr = "192.0.2.50".parse().unwrap();
+        let new_addr: IpAddr = "192.0.2.51".parse().unwrap();
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, None));
+        let peer_actor = tokio::spawn(async move {
+            let PeerManagerCommand::GetPeerState { peer, reply } =
+                peer_rx.recv().await.expect("peer lookup")
+            else {
+                panic!("expected peer lookup");
+            };
+            assert_eq!(peer.address, old_addr);
+            reply.send(None).unwrap();
+        });
+        let rib = tokio::spawn(async move {
+            let Some(RibUpdate::QueryNeighborRibSnapshots {
+                reply,
+                include_retained,
+                ..
+            }) = rib_rx.recv().await
+            else {
+                panic!("expected RIB snapshots");
+            };
+            assert_eq!(include_retained, RetainedRows::At(old_addr));
+            let peer_scope = PeerScope::capture();
+            assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, None)));
+            let _ = reply.send(NeighborRibSnapshotResponse {
+                snapshots: Vec::new(),
+                retained: vec![crate::test_support::neighbor_rib_snapshot(peer)],
+                comparison: None,
+                peer_scope,
+            });
+            peer
+        });
+        let svc = NeighborService::new(65000, AuthTier::SensitiveRead, peer_tx, rib_tx, None);
+        let state = svc
+            .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
+                address: old_addr.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let config = state.config.as_ref().unwrap();
+        assert_eq!(config.address, old_addr.to_string());
+        assert_eq!(state.retention_only, Some(true));
+        peer_actor.await.unwrap();
+        let peer = rib.await.unwrap();
+        assert!(peer.release());
+    }
+
+    /// Retained rows match listed neighbors by the endpoint captured with the
+    /// RIB reply, not a later rebind. Break-to-red: matching the rebound
+    /// endpoint folds the old retained routes into the row now listed there.
+    #[test]
+    fn fold_retained_into_listed_keeps_capture_time_endpoint_after_rebind() {
+        let old_addr: IpAddr = "fe80::1".parse().unwrap();
+        let new_addr: IpAddr = "fe80::2".parse().unwrap();
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, Some("swp1")));
+        let peer_scope = PeerScope::capture();
+        assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, Some("swp1"))));
+        let retained_row = crate::test_support::neighbor_rib_snapshot(peer);
+        let mut infos = vec![peer_info(new_addr)];
+        infos[0].interface = Some("swp1".into());
+        let mut rows = vec![crate::test_support::neighbor_rib_snapshot(
+            PeerId::UNASSIGNED,
+        )];
+        let mut retained = vec![retained_row];
+        fold_retained_into_listed(&infos, &mut rows, &mut retained, &peer_scope);
+        assert_eq!(rows[0].peer, PeerId::UNASSIGNED);
+        assert_eq!(retained.len(), 1);
+        assert!(peer.release());
     }
 
     /// A neighbor that a graceful restart keeps, with a route or without one,

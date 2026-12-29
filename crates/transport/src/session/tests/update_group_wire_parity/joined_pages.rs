@@ -123,7 +123,8 @@ async fn pages_of_one_turn_share_update_messages() {
             config(B, client),
             export_chain(client == Client::OwnPolicy),
             SessionIdentity::default(),
-            None,
+            false,
+            false,
         )
         .await;
         let wire = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);

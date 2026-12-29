@@ -277,6 +277,7 @@ async fn add_path_source_explain_separates_inbound_identity_from_outbound_rank_a
     let legacy = query_explain_advertised_route(&tx, target, Prefix::V4(prefix)).await;
     assert_eq!(legacy.source, None);
     assert_eq!(legacy.route_peer, Some(peer_v4(source_a)));
+    assert_eq!(legacy.add_path_send_max, 3);
 
     // Load-bearing proof: removing request→RIB selector plumbing makes the
     // route_peer/source assertions red; copying the inbound path ID to the
@@ -309,6 +310,13 @@ async fn add_path_source_explain_compacts_policy_rank_and_enforces_send_max() {
             .unwrap();
         feed_routes(&tx, peer_v4(peer), vec![route]).await;
     }
+
+    // An unsourced explain stops at the winner, even though another
+    // candidate fills its slot after export policy.
+    let winner = query_explain_advertised_route(&tx, target, Prefix::V4(prefix)).await;
+    assert_eq!(winner.decision, crate::update::ExplainDecision::Deny);
+    assert_eq!(winner.route_peer, Some(peer_v4(sources[0].0)));
+    assert_eq!(winner.add_path_send_max, 1);
 
     let denied = query_explain_advertised_source(
         &tx,
