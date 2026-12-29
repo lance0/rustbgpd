@@ -2213,35 +2213,99 @@ contents. To revert a file rotation, restore the files and send SIGHUP.
 
 ### Replace the machine
 
-1. For a planned move, freeze writes and check `rbgp config status`. Confirm
-   or abort any pending change before backing up the config and its policy,
-   dataset and credential files. After a loss, use a known accepted backup.
-   Without the adjacent locator a pending candidate can boot as final.
-   An intact old locator can undo a newer config at the same path. Copying
-   the prior to a new inode breaks the journal's identity check. Preserve
-   the originals for [recovery](../reference/operations.md#what-state-persists)
-   rather than deleting a locator to make the daemon start.
-2. For the same address, stop or isolate the old machine before bringing up
-   the replacement. Use a private, fresh `runtime_state_dir` on the new host.
-   Do not copy a live directory, a GR marker or kernel ownership receipts.
-   Plan for a cold start: no sessions or routes transfer. A copied GR
-   marker can still signal a restart on a different machine. Without
-   `config-history/` you lose the old rollback targets. If you restore
-   history, preserve ownership and private modes and check `rbgp config history`.
-3. For a new reflector or route-server address, keep the old service up.
-   Add the new session on each neighbor before removing any old sessions.
-   Otherwise clients on separate servers can lose each other's routes
-   while both report `Established`.
-   Check that the new server has all the sources and that clients receive
-   the expected paths through it. Retire old sessions one at a time,
-   checking paths at the receivers after each removal.
-4. Check `rbgp health`, `rbgp neighbor`, `rbgp rpki caches` and the routes
-   at both ends. Have controllers compare `CheckLiveness.incarnation` on
-   reconnect. A new process has no injected rules or leases. On a changed
-   incarnation or `GENERATION_NOT_LIVE`, [replay the full desired state](../reference/api.md#leased-injection)
-   and retain the new generation. Verify `ListLeasedKeys` and the local
-   `ListFlowSpecRoutes` view (`received_peer_address = "0.0.0.0"`) before
-   checking the rules at the receivers.
+If the machine is gone:
+
+1. Keep it off the network: power it off or shut its switch port. Two machines
+   with one address break each other's sessions.
+2. Install the [package](#debian--rpm-packages) of the same release. An older
+   one can [reject the config](#rollback).
+3. Copy the files on the [backup list](#what-to-back-up) to their old paths.
+   Render generated configs again instead.
+4. Run `sudo ls /etc/rustbgpd`. If it shows a `*.commit-confirm-locator.json`
+   file, stop and read [unconfirmed change](#unconfirmed-change-in-the-backup).
+5. For the config and each token and private key, run
+   `sudo chown root:rustbgpd FILE && sudo chmod 0640 FILE`.
+6. If the address changed, [edit the config](#new-address).
+7. Run `sudo -u rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml`.
+   It finds missing files, unknown fields and exposed secrets.
+8. Run `sudo systemctl daemon-reload`, then
+   `sudo systemctl enable --now rustbgpd`.
+9. Check `sudo rbgp health`, `sudo rbgp neighbor`, `sudo rbgp rpki caches`, and
+   the routes at both ends. All routes come from the neighbors again.
+10. Have controllers [send all routes and rules again](../reference/api.md#leased-injection)
+    (`CheckLiveness.incarnation` has changed). Check them at the receivers.
+
+#### What to back up
+
+First finish any change that `sudo rbgp config status` shows as pending.
+
+- `/etc/rustbgpd/config.toml`. It can hold BGP passwords.
+- Every file it names, wherever it is: policies and their imports, datasets,
+  tokens, certificates, keys.
+- `/etc/systemd/system/rustbgpd.service.d/`, and the input of any tool that
+  renders the config.
+- Optional, for `rbgp config rollback`: `/var/lib/rustbgpd/config-history/`,
+  mode `0700`, owner `rustbgpd`. It can hold passwords too.
+
+Restore nothing else from `/var/lib/rustbgpd`: an old `gr-restart.toml` can
+announce a false restart, and the `*-owned.json` files describe the old
+machine's kernel ([all files](../reference/operations.md#what-state-persists)).
+For IXP Manager, [activate again](../cookbook/ixp-manager-route-server.md#3-activate-atomically)
+without the old locks and journals.
+
+#### Unconfirmed change in the backup
+
+The locator file means that `config.toml` still waited for `rbgp config confirm`.
+After a file copy, the daemon refuses to start (`v3 commit-confirm boot
+authority is invalid or unavailable`). From a disk image, it can put the earlier
+config back over a newer one. Without the locator, it runs the unconfirmed
+config as final.
+
+So do not just delete the locator. Keep the backup unchanged and install a
+config that you know was accepted, without the locator. The config from before
+the change is `/var/lib/rustbgpd/commit-confirm-v3-prior.toml` in the backup.
+
+#### New address
+
+Where they hold the old address, change `listen_addresses` in `[global]`,
+`prometheus_addr` in `[global.telemetry]`, `address` in
+`[global.telemetry.grpc_tcp]`, and the server certificate. Update neighbors,
+firewalls, monitoring and controllers.
+
+For a planned move, freeze config changes, take the backup and keep the old
+machine up. Give the new one its own `router_id`. Then:
+
+1. Add the new session on every neighbor before you remove an old one.
+   Otherwise clients on separate servers can lose each other's routes while
+   both report `Established`.
+2. Check that the new machine has all sources and that clients receive the
+   expected paths through it.
+3. Remove the old sessions one at a time. Check the receivers each time.
+
+#### Only part is lost
+
+- **Only `/var/lib/rustbgpd`:** restore any files that the config names there
+  and start the daemon. The config history is gone. After a crash without a
+  reboot, [routes and links](../reference/operations.md#what-state-persists) that
+  the daemon changed in the kernel need cleaning up by hand.
+- **Only the config:** do not start the package's example config. The
+  `config-history` file with the highest number after `v2-` or `v4-` holds the
+  last config, but no policies, datasets, tokens or keys. With `jq` installed:
+
+  ```sh
+  sudo sh -c 'umask 077; jq -er .normalized_toml "$1" > /root/config.toml' sh FILE
+  ```
+
+#### Full or read-only disk
+
+Sessions stay up and `rbgp reload` still works. API changes that must be saved to
+a config file on that disk are refused. `sudo rbgp doctor` names the problem. Fix
+the disk before you restart:
+
+- If `/var/lib/rustbgpd` is read-only, the daemon does not start. The journal
+  shows `Read-only file system` for `grpc.sock`.
+- If it is full or read-only, neighbors can drop the routes at the stop, even
+  after a successful `rbgp prepare-restart`.
 
 ## Package upgrade and rollback
 
