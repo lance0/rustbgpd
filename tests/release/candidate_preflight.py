@@ -180,12 +180,17 @@ def problems(selected, images):
             issues.extend(check(*args))
         except (OSError, ValueError, KeyError, IndexError) as exc:
             issues.append(f"cannot check prerequisites: {exc}")
-    for path in {p.stat().st_dev: p
-                 for p in (Path("/tmp"), Path(tempfile.gettempdir()), Path.cwd())}.values():
+    checked = set()
+    for find in (lambda: "/tmp", tempfile.gettempdir, Path.cwd):
         try:
+            path = Path(find())
+            device = path.stat().st_dev
+            if device in checked:
+                continue
+            checked.add(device)
             free = disk_free_gb(path)
             if free < 10:
                 issues.append(f"low disk space: {free:.1f} GB free at {path}, need 10 GB")
         except OSError as exc:
-            issues.append(f"cannot check disk space for {path}: {exc}")
+            issues.append(f"cannot check disk space: {exc}")
     return issues
