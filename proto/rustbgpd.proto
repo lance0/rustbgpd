@@ -285,7 +285,8 @@ message DiffRuntimeConfigResponse {
   bool has_informational_changes = 4;
   // True if the underlying runtime diff contains a reload-applied,
   // restart-required or informational change, or SIGHUP would refuse the
-  // candidate. Does not compare file contents.
+  // candidate. For DiffRuntimeConfig it compares compiled dataset and .rpol
+  // contents; it does not compare token, certificate or key file contents.
   bool has_any_changes = 5;
   // Plain-text diff suitable for terminal display. Secret-bearing
   // values follow the same redaction policy as `rustbgpd --diff`.

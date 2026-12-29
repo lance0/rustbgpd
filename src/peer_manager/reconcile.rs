@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rustbgpd_api::peer_types::{
     FibTableSnapshot, PeerKey, PeerLifecycleError, PeerManagerNeighborConfig,
@@ -39,11 +39,11 @@ pub(super) fn load_runtime_candidate(
     )
 }
 
+type RpolGraphs = HashMap<String, Option<std::sync::Arc<rustbgpd_policy::rpol::RpolFile>>>;
+
 /// Several named policies can share one graph. Compare it once per configured
 /// path, including paths without a policy in the registry.
-fn rpol_graphs(
-    policy: &crate::config::PolicyConfig,
-) -> HashMap<String, Option<std::sync::Arc<rustbgpd_policy::rpol::RpolFile>>> {
+fn rpol_graphs(policy: &crate::config::PolicyConfig) -> RpolGraphs {
     let mut graphs: HashMap<_, _> = policy
         .rpol_files
         .iter()
@@ -56,6 +56,41 @@ fn rpol_graphs(
         }
     }
     graphs
+}
+
+/// Name files whose compiled graph changed, not files whose identical graph
+/// moved to another configured path.
+fn changed_rpol_files(mut prior: RpolGraphs, next: RpolGraphs) -> BTreeSet<String> {
+    let same = |a: &Option<std::sync::Arc<rustbgpd_policy::rpol::RpolFile>>,
+                b: &Option<std::sync::Arc<rustbgpd_policy::rpol::RpolFile>>| {
+        match (a, b) {
+            (Some(a), Some(b)) => a.content_eq(b),
+            (None, None) => true,
+            _ => false,
+        }
+    };
+    let mut changed = BTreeSet::new();
+    let mut added = Vec::new();
+    for (path, new) in next {
+        match prior.remove(&path) {
+            Some(old) if same(&old, &new) => {}
+            Some(_) => {
+                changed.insert(path);
+            }
+            None => added.push((path, new)),
+        }
+    }
+    // A configured file list is short; pair each new path with one old path.
+    let mut removed: Vec<_> = prior.into_iter().collect();
+    for (path, new) in added {
+        if let Some(moved) = removed.iter().position(|(_, old)| same(old, &new)) {
+            removed.swap_remove(moved);
+        } else {
+            changed.insert(path);
+        }
+    }
+    changed.extend(removed.into_iter().map(|(path, _)| path));
+    changed
 }
 
 impl PeerManager {
@@ -322,18 +357,8 @@ impl PeerManager {
         let prior = diff.policy.rpol_changed.then(|| rpol_graphs(current));
         move || {
             let policy = &candidate.policy;
-            if let Some(mut prior) = prior {
-                for (path, new) in rpol_graphs(policy) {
-                    let same = match (prior.remove(&path), new) {
-                        (Some(Some(old)), Some(new)) => old.content_eq(&new),
-                        (Some(None), None) => true,
-                        _ => false,
-                    };
-                    if !same {
-                        files.rpol_files.insert(path);
-                    }
-                }
-                files.rpol_files.extend(prior.into_keys());
+            if let Some(prior) = prior {
+                files.rpol_files = changed_rpol_files(prior, rpol_graphs(policy));
             }
             for handle in policy.dataset_bindings.handles() {
                 let name = handle.name();
