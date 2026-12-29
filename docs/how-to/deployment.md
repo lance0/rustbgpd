@@ -89,8 +89,8 @@ sh packaging/install.sh --tag v0.90.4 --download-only ./rustbgpd-v0.90.4
 A release candidate has a tag such as `vX.Y.Z-rc.N` and is meant for testing.
 Nothing selects one by itself: `releases/latest`, the `:latest` and `:X.Y`
 images, and the installer without `--tag` stay on stable releases. Name the
-candidate explicitly, and use its own installer, because installers from older
-releases refuse such a tag:
+candidate explicitly. Use its own installer because versions before 0.90.4
+refuse candidate tags:
 
 ```sh
 TAG=vX.Y.Z-rc.N
@@ -101,7 +101,8 @@ docker pull "ghcr.io/lance0/rustbgpd:${TAG#v}"
 ```
 
 The `.deb` and `.rpm` packages carry the version as `X.Y.Z~rc.N`, so a later
-`X.Y.Z` package installs as a normal upgrade.
+`X.Y.Z` package installs as a normal upgrade. The filenames, `rustbgpd --version`
+and `rbgp health` use `X.Y.Z-rc.N` instead.
 
 ### Pre-built binary tarball
 
@@ -2584,11 +2585,11 @@ once on VPN, labeled and BGP-LS route listings.
    sudo -u rustbgpd rbgp summary
    ```
 
-   Confirm that the `Version:` line from `rbgp health`, which the running
-   daemon reports, matches the package you selected. `rustbgpd --version`
-   reads the binary on disk, which an unrestarted daemon no longer runs. Wait
-   for every expected session to return to `Established`; `systemd` active
-   alone does not prove routing convergence.
+   Compare the `Version:` line from `rbgp health` with the version from
+   `/usr/bin/rustbgpd --version`. The first reports the running daemon's
+   version, the second the binary on disk. They should match after restart.
+   Wait for every expected session to return to `Established`; `systemd`
+   active alone does not prove routing convergence.
 
    If the general FIB installer has a v1–v4 `fib-owned.json`, first start
    v0.87.0, the last release that reads those versions, with the existing FIB

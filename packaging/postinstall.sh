@@ -64,7 +64,7 @@ if [ -n "$active" ]; then
         echo "    systemctl restart $unit"
     done
     echo "Then check that 'rbgp health' on each unit's API (--addr for a template"
-    echo "instance) reports the package version."
+    echo "instance) reports the version shown by /usr/bin/rustbgpd --version."
 elif [ -n "$replaced" ]; then
     echo "rustbgpd package replaced. It is not running; start it with: systemctl start rustbgpd"
 else

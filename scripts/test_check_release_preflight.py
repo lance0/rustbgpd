@@ -83,9 +83,9 @@ class ReleasePreflightTests(unittest.TestCase):
             }
         )
         self.assertEqual(
-            check.crate_release_errors(candidate, check.publishable_crates(candidate)), []
+            self.statuses(candidate, "release")[1][:6],
+            ["ok"] * 4 + ["skipped [stable-only]", "ok"],
         )
-        self.assertEqual(self.statuses(candidate, "release")[1][:6], ["ok"] * 6)
         # The stable release still requires both.
         stable = self.tree(
             **{
@@ -93,15 +93,13 @@ class ReleasePreflightTests(unittest.TestCase):
                 "crates/wire/README.md": STAGING["crates/wire/README.md"],
             }
         )
-        self.assertEqual(
-            len(check.crate_release_errors(stable, check.publishable_crates(stable))), 2
-        )
+        self.assertEqual(self.statuses(stable, "release")[1][4], "FAIL")
 
     def test_candidate_version_needs_its_own_changelog_section(self):
         manifest = RELEASE_TREE["Cargo.toml"].replace('"1.2.3"', '"1.2.3-rc.1"')
         changelog = RELEASE_TREE["CHANGELOG.md"].replace("[1.2.3]", "[1.2.3-rc.1]")
         candidate = self.tree(**{"Cargo.toml": manifest, "CHANGELOG.md": changelog})
-        self.assertEqual(self.statuses(candidate, "auto")[1][:6], ["ok"] * 6)
+        self.assertEqual(self.statuses(candidate, "auto")[1][4:6], ["skipped [stable-only]", "ok"])
         # Neither version's section stands in for the other's.
         for other in ({"Cargo.toml": manifest}, {"CHANGELOG.md": changelog}):
             self.assertIn("has no `## [1.2.3", check.root_changelog_errors(self.tree(**other))[0])

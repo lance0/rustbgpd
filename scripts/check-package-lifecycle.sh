@@ -85,6 +85,8 @@ echo "$out"
 grep -q 'restart required' <<<"$out" || fail "upgrade printed no restart notice"
 grep -qx '    systemctl restart rustbgpd.service' <<<"$out" \
     || fail "upgrade notice did not name the running unit"
+grep -qF '/usr/bin/rustbgpd --version' <<<"$out" \
+    || fail "restart notice did not tell operators how to check the installed binary version"
 systemctl is-active --quiet rustbgpd.service || fail "upgrade stopped rustbgpd"
 [ "$(systemctl show -P MainPID rustbgpd.service)" = "$pid" ] \
     || fail "upgrade restarted rustbgpd"
