@@ -16987,10 +16987,21 @@ paths = ["x"]
             &row,
             &["no clients", "192.0.2.2", "192.0.2.3", "rbgp -j neighbor"],
         );
-        peers.push(peer("192.0.2.4", true));
+        let mut retained = peer("192.0.2.4", true);
+        retained.retention_only = Some(true);
+        peers.push(retained);
+        assert!(check(&mesh, &peers).is_none());
+        peers[2].retention_only = None;
         assert_eq!(check(&rr, &peers).unwrap().status, CheckStatus::Ok);
         peers[0].route_reflector_client = true;
         assert!(check(&rr, &peers).is_none());
+
+        let mut non_clients: Vec<_> = (1..=11)
+            .map(|n| peer(&format!("192.0.2.{n}"), false))
+            .collect();
+        non_clients[0].retention_only = Some(true);
+        let row = check(&rr, &non_clients).unwrap();
+        assert_detail_mentions(&row, &["10 iBGP non-clients", "192.0.2.11"]);
     }
 
     #[tokio::test]

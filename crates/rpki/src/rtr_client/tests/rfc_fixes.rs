@@ -318,6 +318,104 @@ async fn rfc_fix_no_data_retries_reset_until_new_epoch() {
     }
 }
 
+/// An Error Report answering a Serial Query means the incremental path
+/// is dead: the next connection asks for a full table instead of
+/// resuming the held serial, including for non-fatal codes 10 and 12.
+#[tokio::test(start_paused = true)]
+async fn error_report_answering_serial_query_forces_a_reset() {
+    for code in [10, 12] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(8);
+        let task = tokio::spawn(zero_retry_client(server, tx).run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut updates, 0, 3600).await;
+        write_pdu(
+            &mut stream,
+            RtrPdu::SerialNotify {
+                session_id: 7,
+                serial: 101,
+            },
+        )
+        .await;
+        assert_eq!(
+            read_pdu(&mut stream).await,
+            RtrPdu::SerialQuery {
+                session_id: 7,
+                serial: 100,
+            }
+        );
+        write_pdu(
+            &mut stream,
+            RtrPdu::ErrorReport {
+                code,
+                pdu: vec![],
+                text: format!("error code {code}"),
+            },
+        )
+        .await;
+        drop(stream);
+        let (mut retry, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap_or_else(|_| panic!("code {code}: no reconnect"))
+            .unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut retry).await,
+            (RTR_VERSION_2, RtrPdu::ResetQuery),
+            "code {code}: the refused serial was resumed"
+        );
+        assert!(
+            updates.try_recv().is_err(),
+            "code {code}: held data was flushed"
+        );
+        task.abort();
+    }
+}
+
+/// 8210bis §8.4: "No Data Available" answering a Reset Query keeps the
+/// retry on Reset. A held v1 epoch whose v2 re-probe receives code 2
+/// must not resume its old serial after falling back to v1.
+#[tokio::test(start_paused = true)]
+async fn no_data_answering_v2_reprobe_reset_retries_reset() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let (tx, mut updates) = updates(8);
+    let task = tokio::spawn(zero_retry_client(server, tx).run());
+    let v1 = establish_v1_epoch(&listener, &mut updates, 7200).await;
+
+    advance(V2_REPROBE_INTERVAL).await;
+    let (mut probe, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("no v2 re-probe connection")
+        .unwrap();
+    assert_eq!(
+        read_pdu_with_version(&mut probe).await,
+        (RTR_VERSION_2, RtrPdu::ResetQuery)
+    );
+    write_pdu(
+        &mut probe,
+        RtrPdu::ErrorReport {
+            code: 2,
+            pdu: vec![],
+            text: "no data".to_string(),
+        },
+    )
+    .await;
+    drop(probe);
+    drop(v1);
+    let (mut resumed, _) = timeout(Duration::from_secs(30), listener.accept())
+        .await
+        .expect("no v1 reconnect after No Data")
+        .unwrap();
+    assert_eq!(
+        read_pdu_with_version(&mut resumed).await,
+        (RTR_VERSION, RtrPdu::ResetQuery),
+        "No Data must retry Reset"
+    );
+    assert!(updates.try_recv().is_err(), "held data was flushed");
+    task.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn rfc_fix_serial_epoch_expires_during_connected_admission() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -349,7 +447,13 @@ async fn rfc_fix_serial_epoch_expires_during_connected_admission() {
         read_pdu_with_version(&mut stream).await,
         (RTR_VERSION, RtrPdu::ResetQuery)
     );
-    assert_eq!(updates.recv().await, Some(VrpUpdate::ServerDown { server }));
+    assert!(
+        matches!(
+            updates.rx.recv().await,
+            Some(EnhancedVrpUpdate::Expired { server: expired }) if expired == server
+        ),
+        "admission expiry must remove the stale table without a flush disconnect"
+    );
     task.abort();
 }
 

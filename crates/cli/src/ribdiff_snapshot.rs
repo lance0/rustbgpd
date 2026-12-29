@@ -691,10 +691,24 @@ mod tests {
                 )
             };
             let snapshot = parse(&header, &route).unwrap();
-            let (id, _, path) = &snapshot.peers.values().next().unwrap().records[0];
+            let (id, decoded, path) = &snapshot.peers.values().next().unwrap().records[0];
             assert_eq!(id.safi, if family == "evpn" { 70 } else { 128 });
             if family != "evpn" {
                 assert_eq!(path.attrs.labels, [100]);
+                let (addr, len): (IpAddr, u8) = if family == "vpnv4" {
+                    ("192.0.2.0".parse().unwrap(), 24)
+                } else {
+                    ("2001:db8::".parse().unwrap(), 32)
+                };
+                assert_eq!(
+                    decoded,
+                    &Nlri::VpnPrefix {
+                        rd: crate::ribdiff::Rd([0, 0, 253, 232, 0, 0, 0, 1]),
+                        addr,
+                        len,
+                    },
+                    "{family}"
+                );
             }
             let pair = nlri.repeat(2);
             for invalid in ["", "0363", &crate::ribsnap::hex(&pair)] {

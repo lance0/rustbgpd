@@ -1314,8 +1314,8 @@ fn retention_page_takes_prefixes_up_to_exact_row_and_candidate_budgets() {
     }
 }
 
-/// Once the page removed the only stale route, End-of-RIB is done even
-/// though fresh prefixes after the cursor remain in the table.
+/// Once the page removed the only GR-stale route, a GR-only End-of-RIB is
+/// done even though fresh prefixes and LLGR-stale paths remain in the table.
 #[test]
 fn an_end_of_rib_page_ends_once_no_stale_route_is_owed() {
     use crate::manager::graceful_restart::{EndOfRibSweep, RetentionPages};
@@ -1324,11 +1324,12 @@ fn an_end_of_rib_page_ends_once_no_stale_route_is_owed() {
     announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
     let source = peer_v4(SOURCE);
     let stale = Prefix::V4(prefix(0));
-    manager
-        .ribs
-        .get_mut(&source)
-        .unwrap()
-        .mark_prefix_stale(&stale, true, None, &mut || {});
+    let long_lived = Prefix::V4(prefix(1));
+    let rib = manager.ribs.get_mut(&source).unwrap();
+    rib.mark_prefix_stale(&stale, true, None, &mut || {});
+    rib.mark_prefix_stale(&long_lived, true, None, &mut || {});
+    let mut intern = crate::attr_intern::AttrInternTable::new();
+    assert!(rib.promote_prefix_to_llgr_stale(&long_lived, &mut intern, &mut || {}));
     manager.retention_page_rows = 1;
     let sweep = EndOfRibSweep {
         family: FAMILY,
@@ -1339,8 +1340,20 @@ fn an_end_of_rib_page_ends_once_no_stale_route_is_owed() {
     let mut work = RetentionPages::for_end_of_rib(sweep, true);
     let affected = manager.retention_page(source, &mut work, &mut || {});
     assert_eq!(affected, std::collections::HashSet::from([stale]));
-    assert!(work.done, "fresh prefixes do not owe End-of-RIB");
-    assert_eq!(manager.ribs[&source].len(), 7, "fresh prefixes stay");
+    assert!(
+        work.done,
+        "fresh prefixes and LLGR-stale paths do not owe a GR-only End-of-RIB"
+    );
+    assert_eq!(
+        manager.ribs[&source].len(),
+        7,
+        "fresh prefixes and the LLGR-stale path stay"
+    );
+    assert!(
+        manager.ribs[&source]
+            .get(&long_lived, 0)
+            .is_some_and(|route| route.is_llgr_stale && !route.is_stale)
+    );
 }
 
 /// Removing the first prefix of a large table reserves the left list once;

@@ -3000,17 +3000,28 @@ fn neighbor(rendered: &rs_config_render::Rendered, address: &str) -> toml::Table
 /// and that member's MD5-signed session never establishes.
 fn client_password_renders_as_md5_password() {
     let mut value = healthy_value();
-    set_client(&mut value, 0, &["password"], "s3cr\"et\\key".into());
+    let password = format!("s3cr\"et\\key{}", "x".repeat(69));
+    assert_eq!(password.len(), 80);
+    set_client(&mut value, 0, &["password"], password.clone().into());
     set_client(&mut value, 1, &["password"], serde_yaml::Value::Null);
     let rendered = render(&to_yaml(&value), &rtr_options()).expect("render");
     assert_eq!(
         neighbor(&rendered, "192.0.2.11")["md5_password"].as_str(),
-        Some("s3cr\"et\\key")
+        Some(password.as_str())
     );
     assert!(!neighbor(&rendered, "2001:db8:0:1::22").contains_key("md5_password"));
     assert!(
         !rendered.receipt.to_string().contains("s3cr"),
         "the receipt must not carry the key"
+    );
+    let mut too_long = healthy_value();
+    set_client(&mut too_long, 0, &["password"], "x".repeat(81).into());
+    let items = refusals(render(&to_yaml(&too_long), &rtr_options()));
+    assert!(
+        items
+            .iter()
+            .any(|item| item.starts_with("client AS4242_1: password exceeds 80 bytes")),
+        "{items:?}"
     );
 }
 
@@ -4269,6 +4280,13 @@ fn malformed_context_prefixes_are_refused_before_rendering() {
             ),
             "client AS4242_1: white_list_pref[0]: prefix \"not-a-prefix\" is not an IP address",
         ),
+        (
+            "",
+            Some(
+                "as_set_bundle_ids: [AS4242_bundle]\nwhite_list_route:\n  - prefix: 'not-a-prefix'\n    length: 24\n",
+            ),
+            "client AS4242_1: white_list_route[0]: prefix \"not-a-prefix\" is not an IP address",
+        ),
     ];
     for (yaml, client_irrdb, marker) in cases {
         let mut value = healthy_value();
@@ -4288,6 +4306,38 @@ fn malformed_context_prefixes_are_refused_before_rendering() {
             "no refusal containing {marker:?}: {items:?}"
         );
     }
+}
+
+#[test]
+fn prefix_maxima_and_white_list_windows_render() {
+    let mut value = healthy_value();
+    set_path(
+        &mut value,
+        &["cfg", "filtering", "ipv4_pref_len"],
+        yaml("{min: 32, max: 32}"),
+    );
+    set_path(
+        &mut value,
+        &["cfg", "filtering", "ipv6_pref_len"],
+        yaml("{min: 128, max: 128}"),
+    );
+    set_client(
+        &mut value,
+        0,
+        &["cfg", "filtering", "irrdb", "white_list_route"],
+        serde_yaml::from_str(
+            "[{prefix: 198.51.100.7, length: 32, ge: 32, le: 32, asn: 64502}, \
+             {prefix: '2001:db8::1', length: 128, ge: 128, le: 128}]",
+        )
+        .unwrap(),
+    );
+    let rendered = render(&to_yaml(&value), &rtr_options()).expect("valid maxima render");
+    let policy = &rendered.files["policy/client-as4242-1.rpol"];
+    assert!(
+        policy.contains("prefix-set client-as4242-1-white-list-route-1 { 198.51.100.7/32 }"),
+        "{policy}"
+    );
+    assert!(run_rpol_tests(policy).unwrap().all_passed());
 }
 
 #[test]

@@ -2528,11 +2528,14 @@ mod tests {
             assert!(peer_rx.try_recv().is_err());
             assert!(spool_is_anonymous(runtime.path()));
         }
+        // Exactly seven bytes must reach the spool read, unlike the eight above.
         state.corrupt_before_read.store(true, Ordering::SeqCst);
         let error = listener
             .client
             .clone()
-            .stream_plan_config_transaction(futures::stream::iter(frames(b"same", None)))
+            .stream_plan_config_transaction(futures::stream::iter(complete_chunks(&[
+                b"abcd", b"efg",
+            ])))
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Internal);

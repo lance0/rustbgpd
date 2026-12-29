@@ -2558,20 +2558,21 @@ mod tests {
     async fn local_pref_compares_as_sent() {
         const IBGP: u32 = 65001; // the mock daemon's own ASN
         for (asn, snapshot, live, ignore, expected) in [
-            (PEER_ASN, None, Some(200), false, None),
-            (PEER_ASN, Some(100), None, false, None),
-            (PEER_ASN, Some(100), Some(200), false, None),
-            (IBGP, Some(100), None, false, None),
-            (IBGP, None, Some(100), false, None),
+            (PEER_ASN, None, Some(200), None, None),
+            (PEER_ASN, Some(100), None, None, None),
+            (PEER_ASN, Some(100), Some(200), None, None),
+            (IBGP, Some(100), None, None, None),
+            (IBGP, None, Some(100), None, None),
+            (IBGP, Some(100), None, Some("med"), None),
             (
                 IBGP,
                 Some(100),
                 Some(200),
-                false,
+                None,
                 Some("local_pref: 100 -> 200"),
             ),
-            (IBGP, Some(200), None, false, Some("local_pref: 200 -> 100")),
-            (IBGP, Some(300), Some(200), true, None),
+            (IBGP, Some(200), None, None, Some("local_pref: 200 -> 100")),
+            (IBGP, Some(300), Some(200), Some("local_pref"), None),
         ] {
             let case = format!("AS{asn}: {snapshot:?} against {live:?}");
             let mut record: serde_json::Value =
@@ -2586,8 +2587,8 @@ mod tests {
             let server = server_with_pages(vec![page(vec![route], "", 1)]).await;
             *server.state.list_neighbors_response.lock().await = vec![neighbor(PEER, asn)];
             let mut opts = opts(file.path());
-            if ignore {
-                opts.ignore_attributes = vec!["local_pref".to_string()];
+            if let Some(name) = ignore {
+                opts.ignore_attributes.push(name.to_string());
             }
             let (rendered, code) = run_against(&server, &opts).await.unwrap();
             assert!(rendered.contains("left out on both sides for eBGP neighbors"));

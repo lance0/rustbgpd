@@ -14087,6 +14087,17 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         store.remove().unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn only_a_signal_stop_honors_a_live_preparation() {
+        for signal in [false, true] {
+            let gate = DaemonGate::new();
+            assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::from_secs(60)));
+            gate.begin_shutdown();
+            assert_eq!(take_shutdown_preparation(&gate, signal), signal);
+            assert!(!gate.take_prepared_restart());
+        }
+    }
+
     #[test]
     fn only_a_signal_stop_warns_about_an_expired_preparation() {
         let (log, _guard) = capture_json_log();

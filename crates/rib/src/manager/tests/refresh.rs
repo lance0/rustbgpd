@@ -2830,17 +2830,27 @@ fn an_operator_refresh_brackets_every_negotiated_family() {
     families.sort_unstable_by_key(order);
     assert_eq!(ended, families);
 
+    let latch = Arc::clone(&manager.outbound_latch_released);
+    // Consume any permit left by the initial dump.
+    let _ = std::pin::pin!(latch.notified()).enable();
     command_refresh(&mut manager, peer);
+    assert!(
+        std::pin::pin!(latch.notified()).enable(),
+        "wake the resync tick"
+    );
     command_refresh(&mut manager, peer);
     let mut markers = Vec::new();
     let mut announced = Vec::new();
+    let mut ended = Vec::new();
     while manager.deferred_refresh_pending() {
         manager.resync_dirty_peers_bounded();
         while let Ok(update) = output.try_recv() {
             announced.extend(update.announce.iter().map(|route| route.prefix));
             markers.extend(update.refresh_markers);
+            ended.extend(update.end_of_rib);
         }
     }
+    assert!(ended.contains(&(Afi::Ipv4, Safi::Unicast)));
     for family in families {
         let own = |&&(afi, safi, _): &&(Afi, Safi, _)| (afi, safi) == family;
         let own: Vec<_> = markers.iter().filter(own).map(|marker| marker.2).collect();

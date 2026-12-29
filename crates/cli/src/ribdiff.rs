@@ -1511,6 +1511,7 @@ mod tests {
             .insert(peer(), family, nlri.clone(), path(many))
             .unwrap_err();
         assert_eq!(err.limit, "max_attrs_per_path");
+        assert_eq!(err.actual, 5);
 
         // max_record_bytes
         let mut set = RouteSet::with_limits(
