@@ -1,5 +1,8 @@
 ### Upgrade notes
 
+- Short [soaks](../tests/soak/README.md) now exit 1 if a required memory
+  slope cannot be measured. Allow the full sampling window.
+
 - **CLI output changes before 1.0.** `--json-version 1` now reports
   `rbgp-json/1.9`. Check scripts that read these commands:
 
@@ -18,19 +21,18 @@
   | `doctor` with closed stdout, as in `doctor \| head` | exit 1, no bundle | exit 1, bundle written, path on stderr |
 
 - **`rbgp` options and text output.**
-  - Options before a subcommand that were ignored are now rejected. Remove route
-    filters such as `--prefix` before `rib add` and `rib delete`, `--family`
-    before `flowspec add` and `flowspec delete` (keep it after them), and
-    `--route-type`, `--neighbor` and `--rd` before `evpn` subcommands that do
-    not list routes.
-  - Give `--family` only once in FlowSpec received and advertised views and in
-    VPN, labeled-unicast and BGP-LS listings. Using it both before and after the
-    subcommand is now exit 1.
+  - Drop formerly ignored filters: `--prefix` before `rib add` or `delete`,
+    `--family` before `flowspec add` or `delete` (keep it after them), and
+    `--route-type`, `--neighbor` or `--rd` before non-list EVPN commands.
+  - In FlowSpec received/advertised, VPN, labeled and BGP-LS listings,
+    `--family` both before and after the subcommand now exits 1.
   - Use `--json` if a script reads the text of `rbgp config plan`, `apply` or
     `rollback`. The `Status:`, section and `update_group_impact` lines are gone,
     and the text names at most ten affected neighbors.
-  - Config diffs, plans and reload logs now list neighbors in file order.
-    `rbgp config diff --history N` prints the changes, not only section names.
+  - Diffs, plans and reload logs list peers in file order. `config diff
+    --history N` prints the changes. If `rbgp reload` sent SIGHUP but lost
+    the result, use the new token for `config last-reload` after rotation
+    before signaling again.
   - In `rbgp neighbor ADDRESS`, `GR When Peer Restarts` replaces
     `Graceful Restart`. The JSON fields are the same.
   - `rbgp summary` and `rbgp rib received PEER` print a note on stderr for a
@@ -46,15 +48,12 @@
     (bgp_rib_loc_prefixes{family=~"ipv4_unicast|ipv6_unicast"})`.
 - **`rbgp doctor`: review automation that uses its exit code** (2 for a failed
   check, 0 for warnings only, 1 for a command or output error).
-  - These now fail: any panic report on the daemon's host, and a failed EVPN
-    core isolation action even if doctor cannot read the daemon's config.
-  - These can now fail: an unusable config history directory
-    (`config_history.writable`, `config_history.disk`), and a neighbor held for
-    at least two minutes after repeated crashes or by a prefix limit. A
-    prefix-limit hold with an armed restart only warns.
-  - These now warn: a neighbor that is down for an unknown time (it could fail
-    before), and an unreadable crash directory or a missing parent of it. A
-    missing crash directory under an existing parent still passes.
+  - Failures include panic reports, failed EVPN core isolation even without
+    config access, unusable history (`config_history.writable`,
+    `config_history.disk`) and holds of at least two minutes after crashes
+    or prefix limits. An armed prefix restart only warns.
+  - Unknown downtime, an unreadable crash directory or a missing parent now
+    warn. A missing directory under an existing parent passes.
   - New checks include `config_history.current`, `config.transaction`,
     `daemon.clock`, `daemon.log_loss`, `dynamic_neighbors.limit`,
     `reflection.non_clients` and `fib.kernel_failures`, and checks for RPKI
@@ -76,10 +75,12 @@
   - To find a neighbor that did not answer, use `stale`, not a zero message
     count. `rbgp summary` marks peers kept only for restart recovery as
     `retention only`, and `rbgp top` shows `Retained`.
-- **`rustbgpd-mcp`:** the explain tools now write communities as `65000:1` or
-  `RT:65000:100`, not as numbers. If it reaches the daemon through a TLS proxy,
-  check that the proxy supports TLS 1.3 with X25519MLKEM768 or P-384. A proxy
-  with only TLS 1.2, or only X25519 and P-256, now refuses the connection.
+- **`rustbgpd-mcp`.** Require TLS 1.3 with X25519MLKEM768 or P-384 on
+  TLS proxies. Explain tools print `65000:1` or `RT:65000:100`, not numbers.
+  `rbgp_list_rejected` returns 100 by default, up to 1,000 with `limit`;
+  check `truncated_by_limit`. For unresponsive peers `rbgp_list_peers`
+  returns `stale`, not `idle`. It adds description, last error, limits and
+  stale routes and counts all families in `routes_advertised`.
 - **Packages and installer.** Scripts that search Debian or RPM output for
   `rustbgpd upgraded` must now look for `rustbgpd package replaced`. Running
   services still need a restart. `install.sh --prefix` stops if it cannot check

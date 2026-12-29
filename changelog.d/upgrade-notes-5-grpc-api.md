@@ -1,8 +1,7 @@
 ### Upgrade notes
 
-- **gRPC status codes.** Some refusals have a new code, so that a client can
-  tell a retry (`UNAVAILABLE`) from a refusal that a retry cannot clear. Check
-  automation that matches these codes. `rbgp` exit codes do not change.
+- **gRPC status codes.** Update retry rules. These changes keep `rbgp`
+  exit codes.
 
   | Method | Case | Before | Now |
   |---|---|---|---|
@@ -38,11 +37,25 @@
     `rustbgpd-runtime-config-outcome: fully-compensated`.
   - Without a configured RPKI cache, the message is now
     `no RPKI cache is configured`.
+  - `rbgp` falls back to unary config calls only for `UNIMPLEMENTED`
+    without a reason or details. For dynamic MD5 or GTSM use SIGHUP,
+    as the refusal now suggests.
+- **Audit parsers.** `grpc_authz` now names targets in `request_summary`
+  even for changes that fail in the handler. Expect canonical prefixes,
+  `peer=fe80::1 interface=eth0`, owners and FlowSpec family, RD and prefixes.
+  Values with spaces, `=` or quotes can be quoted. Chain names escape commas
+  and backslashes. Do not split on spaces. See the
+  [queries](../docs/reference/operations.md#grpc-audit-and-resource-guardrails).
+- **Export checks.** In `ListPathExportDispositions`, match the injected
+  path's `explain_code`, `detail` and `deny_validation`, not
+  `per_client_all_denied` or `per_client_none_exportable`. Expect codes
+  such as `policy_denied`, `rfc8212_missing_export_policy` and, during
+  reload, `outbound_resync`. Older daemons omit `prefix_admission` from
+  `ExplainAdvertisedRoute`; absence does not prove admission.
 - **gRPC requests and paging.**
-  - Each `AddFlowSpecRequest.actions` entry must set an action that the daemon
-    supports. An unset or newer one now returns `INVALID_ARGUMENT` with its
-    index; before, the rule was added without it. An empty list is still
-    accepted.
+  - Set a supported action in each `AddFlowSpecRequest.actions` entry.
+    Unset or unknown actions return `INVALID_ARGUMENT` with the index
+    instead of being skipped. Empty lists still work.
   - Discard saved `ListRejectedRoutes` page tokens; old ones return
     `INVALID_ARGUMENT`. On `ABORTED` with `WALK_INVALIDATED`, discard all pages
     and start again without a token. A neighbor without a session task returns
@@ -53,13 +66,12 @@
     `rbgp rib labeled advertised PEER`.
   - `ExplainBestPath` for one neighbor no longer adds to policy hit counters.
     Without Add-Path send, `rbgp` omits the `Adv-PathID` column.
-- **Generated gRPC clients.** Clients that you already built keep working. When
-  you generate code again:
-  - In `SighupReloadRecord`, `applied_count` is now `applied_total` and
-    `unapplied_count` is now `unapplied_total` (JSON `appliedTotal`,
-    `unappliedTotal`). In Java, use `getAppliedTotal()`: `getAppliedCount()`
-    counts only the listed entries, at most 32. The keys of
-    `rbgp --json config last-reload` do not change.
+- **Generated gRPC clients.** Existing binaries still work. On regeneration:
+  - `SighupReloadRecord` renames `applied_count` and `unapplied_count` to
+    `applied_total` and `unapplied_total` (JSON `appliedTotal`,
+    `unappliedTotal`). Use Java `getAppliedTotal()`: `getAppliedCount()`
+    counts at most 32 listed entries. `rbgp --json config last-reload`
+    keys stay the same.
   - The new field `failure_detail` says why the config file did not load.
   - `rustbgpd_dialout.proto` now gives the Go package `gnmidialoutv1` at
     `github.com/lance0/rustbgpd/proto/rustbgpd/gnmi_dialout/v1`, without an `M`
@@ -77,10 +89,9 @@
     not stop in time, or a failed TCP-AO key change or full route-flap dampening
     ends it. A late `SESSION_ESTABLISHED` can come just before it.
   - Session events of link-local neighbors now keep the interface.
-  - In BFD and FIB route watches, `event bridge lagged` means that the daemon
-    lost events before any watcher got them; `event stream lagged` means that
-    your client was too slow. `missed_count` includes events that your filter
-    would exclude.
+  - In BFD and FIB route watches, `event bridge lagged` means loss before
+    fan-out and `event stream lagged` means a slow reader. `missed_count`
+    includes filtered events.
   - `PolicyEvent.affected_peer_count` now counts the neighbors of one edit; zero
     means none. Do not add the counts up: a neighbor can use several objects.
   - In `rbgp config last-reload` with route `generation`, the count of a policy
