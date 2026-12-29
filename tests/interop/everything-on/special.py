@@ -12,6 +12,7 @@ wire._NAMES[(1, 133)] = "flow"
 RT = "0002fde800000001"
 ES_IMPORT = "0602020000000002"
 DROP = "8006000000000000"
+TAG = 65000 << 16 | 666
 _NUMERIC = {3, 4, 5, 6, 7, 8, 10, 11, 13}
 _NUMERIC_HEX = _NUMERIC
 
@@ -154,32 +155,53 @@ def _canonical(family, send_key, send_attrs):
 
 
 def _route(i, path, **extra):
-    return dict(origin=0, path=path, lp=100, nh=f"192.0.2.{i}", **extra)
+    return dict(dict(origin=0, path=path, lp=100, nh=f"192.0.2.{i}"), **extra)
 
 
 def special(s):
     """Populate s.sent[7], s.sent[8] and s.sent[9] with canonical MP routes."""
+    present = set(s.sent)
     for peer in (7, 8, 9):
-        s.sent.setdefault(peer, {})
+        if peer in present:
+            s.sent.setdefault(peer, {})
     path_a, path_b = [65400], [65400, 65401]
-    for edge, cost in [('xb', 1), ('xc', 20)]:
-        for direction in (edge, edge[::-1]):
-            metric = _tlv(1095, pack('!H', cost)).hex()
-            s.sent[10]['ls', LINKS[direction], 0] = _route(10, [], unknown=[[128, 29, metric]])
+    if 10 in present:
+        for edge, cost in [('xb', 1), ('xc', 20)]:
+            for direction in (edge, edge[::-1]):
+                metric = _tlv(1095, pack('!H', cost)).hex()
+                s.sent[10]['ls', LINKS[direction], 0] = _route(10, [], unknown=[[128, 29, metric]])
     for i, exit_node in [(7, 'c'), (9, 'b')]:
-        s.sent[i]['v4', '10.60.0.0/24', 0] = dict(origin=0, path=path_a, lp=100, nh=NODES[exit_node])
+        if i in present:
+            s.sent[i]['v4', '10.60.0.0/24', 0] = dict(origin=0, path=path_a, lp=100, nh=NODES[exit_node])
 
-    # Peer 7: VPNv4, labeled unicast and EVPN.
+    # Peer 7: VPNv4/v6, labeled unicast and EVPN types 1-5.
     routes7 = [
-        ("vpn", "65000:1|100|10.81.0.0/24", _route(7, path_a, ext=[RT])),
+        ("vpn", "65000:1|100|10.81.0.0/24", _route(7, path_a, ext=[RT], comm=[TAG])),
         ("vpn", "65000:1|101|10.81.1.0/24", _route(7, path_b, ext=[RT])),
-        ("lu4", "200|10.82.0.0/24", _route(7, path_a)),
+        ("vpn6", "65000:2|100|2001:db8:810::/64", _route(7, path_a, nh='2001:db8::7', ext=[RT], comm=[TAG])),
+        ("vpn6", "65000:2|101|2001:db8:811::/64", _route(7, path_b, nh='2001:db8::7', ext=[RT])),
+        ("lu4", "200|10.82.0.0/24", _route(7, path_a, comm=[TAG])),
         ("lu4", "201|10.82.1.0/24", _route(7, path_b)),
-        ("evpn", "3:1", _route(7, path_a, ext=[RT])),
-        ("evpn", "4:2", _route(7, path_b, ext=[RT, ES_IMPORT])),
+        ("lu6", "200|2001:db8:820::/64", _route(7, path_a, nh='2001:db8::7', comm=[TAG])),
+        ("lu6", "201|2001:db8:821::/64", _route(7, path_b, nh='2001:db8::7')),
+        ("evpn", "1:1", _route(7, path_a, ext=[RT], comm=[TAG])),
+        ("evpn", "1:2", _route(7, path_b, ext=[RT])),
+        ("evpn", "2:3", _route(7, path_a, ext=[RT], comm=[TAG])),
+        ("evpn", "3:4", _route(7, path_b, ext=[RT], comm=[TAG])),
+        ("evpn", "4:5", _route(7, path_a, ext=[RT, ES_IMPORT], comm=[TAG])),
+        ("evpn", "5:6", _route(7, path_b, ext=[RT], comm=[TAG])),
+        ("rtc", "*", _route(7, path_a)),
     ]
-    # Peer 8: default route-target constraint.
-    routes8 = [("rtc", "*", _route(8, path_a))]
+    # Peer 8: RT default plus overlapping and distinct MP routes.
+    routes8 = [
+        ("vpn", "65000:1|102|10.81.0.0/24", _route(8, path_b, ext=[RT])),
+        ("vpn6", "65000:2|103|2001:db8:812::/64", _route(8, path_b, nh='2001:db8::8', ext=[RT])),
+        ("lu4", "210|10.82.2.0/24", _route(8, path_a)),
+        ("lu6", "210|2001:db8:822::/64", _route(8, path_a, nh='2001:db8::8')),
+        ("evpn", "2:8", _route(8, path_b, ext=[RT])),
+        ("evpn", "5:9", _route(8, path_a, ext=[RT])),
+        ("rtc", "*", _route(8, path_a)),
+    ]
     # Peer 9: IPv4 FlowSpec rules.
     routes9 = [
         ("flow", "1:10.91.0.0/24", dict(origin=0, path=path_a, lp=100, ext=[DROP])),
@@ -191,6 +213,8 @@ def special(s):
         ),
     ]
     for peer, routes in ((7, routes7), (8, routes8), (9, routes9)):
+        if peer not in present:
+            continue
         for family, send_key, send_attrs in routes:
             if family == "flow":
                 frame = flow_update(send_key, send_attrs)

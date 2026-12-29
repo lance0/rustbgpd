@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from ipaddress import IPv4Network
 from struct import unpack
 
-from layout import add, families, row
+from layout import add, families, ip, row
 
 VRP = IPv4Network('10.40.0.0/24')
 
@@ -34,13 +34,20 @@ def rank(candidate, distance):
     return len(path), distance.get(attrs.get('nh'), 65536), src, pid
 
 
-def permitted(s, i, key):
-    if i != 3:
-        return True
-    return not ((s.policy and key == '10.1.0.0/24') or (s.blocked and key == '10.2.0.0/24'))
+TAG = 65000 << 16 | 666
 
 
-def expected(s):
+def permitted(s, i, f, key, attrs):
+    if i == 3 and f == 'v4':
+        if (s.policy and key == '10.1.0.0/24') or (s.blocked and key == '10.2.0.0/24'):
+            return False
+    if i == 8 and s.mppolicy and TAG in attrs.get('comm', ()):
+        return False
+    return True
+
+
+def _collect(s):
+    """Candidates, receivers, and IGP distances from inputs only."""
     groups = defaultdict(list)
     targets = defaultdict(list)
     distance = {}
@@ -61,6 +68,33 @@ def expected(s):
     if s.local:
         groups['v4', '10.50.0.0/24'].append((0, 0, dict(nh='192.0.2.50', path=[])))
     groups['rtc', '*'].append((0, 0, dict(nh='0.0.0.0', path=[])))
+    return groups, targets, distance
+
+
+def reference(s):
+    """Sender-derived Adj-RIB-In rows and Loc-RIB winners for every family.
+
+    received: {(peer_address, family, key, path_id): attrs}
+    best:     {(family, key): (winner_peer, path_id, attrs)}
+    """
+    groups, _, _ = _collect(s)
+    received = {}
+    for i in s.peers:
+        if i in s.down and i not in s.restarting:
+            continue
+        for (f, key, pid), attrs in s.sent[i].items():
+            if accepted(s, i, f, key, attrs):
+                received[ip(i), f, key, pid] = attrs
+    best = {}
+    for (f, key), candidates in groups.items():
+        ordered = sorted(candidates, key=lambda c: rank(c, {})) if len(candidates) > 1 else candidates
+        i, pid, attrs = ordered[0]
+        best[f, key] = (ip(i), pid, attrs)
+    return received, best
+
+
+def expected(s):
+    groups, targets, distance = _collect(s)
     loc = Counter()
     out = {i: Counter() for i in s.peers}
     for (f, key), candidates in groups.items():
@@ -69,9 +103,9 @@ def expected(s):
         best = candidates[0]
         loc[row(f, key, best[2])] += 1
         for i in targets[f]:
-            if not permitted(s, i, key):
+            if not permitted(s, i, f, key, best[2]):
                 continue
-            if f in ('vpn', 'evpn') and ('rtc', '*', 0) not in s.sent[i]:
+            if f in ('vpn', 'vpn6', 'evpn') and ('rtc', '*', 0) not in s.sent[i]:
                 continue  # only default membership is generated
             if i <= 4 or add(i):
                 choices = candidates

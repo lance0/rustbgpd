@@ -20,6 +20,7 @@ class Events:
         self.cursor = 0
         self.winners, self.attrs = {}, {}
         self.changed = set()
+        self.filtered = []
         self.slow_channel = None
         self.target = f'unix://{s.grpc}'
 
@@ -29,9 +30,15 @@ class Events:
     def apply(self, e):
         assert e.event_id == self.cursor + 1, ('route event gap', self.cursor, e)
         self.cursor = e.event_id
+        # Route events are unicast only; no VPN, labeled-unicast, EVPN or RTC
+        # event may appear in this stream.
+        assert e.afi_safi in (pb.ADDRESS_FAMILY_IPV4_UNICAST,
+                              pb.ADDRESS_FAMILY_IPV6_UNICAST), e
+        assert (e.afi_safi == pb.ADDRESS_FAMILY_IPV6_UNICAST) == (':' in e.prefix), e
         k = key(e)[:2]
         if e.event_type == pb.ROUTE_EVENT_TYPE_POLICY_FILTERED:
             assert e.target_peer_address and e.reason == 'policy_denied', e
+            self.filtered.append(f'{e.prefix}/{e.prefix_length}')
             return
         if e.event_type == pb.ROUTE_EVENT_TYPE_WITHDRAWN:
             assert self.winners.pop(k) == (e.previous_peer_address, e.path_id), e
@@ -56,13 +63,16 @@ class Events:
                 self.apply(event)
         assert self.cursor > previous, 'missing backfill'
 
-    def check(self, lab, best, received):
+    def check(self, lab, best, received, reference):
         for event in self.recent(512):
             if event.event_id > self.cursor:
                 live = next(self.stream)
                 assert live.route == event and live.category == pb.EVENT_CATEGORY_ROUTE, (live, event)
                 assert live.event_type == event.event_type and live.prefix == event.prefix, live
+                assert live.afi_safi == event.afi_safi, live
                 self.apply(live.route)
+        unicast = {k[1] for i in lab.s.sent for k in lab.s.sent[i] if k[0] in ('v4', 'v6')}
+        assert set(self.filtered) <= unicast, ('route event for a non-unicast prefix', self.filtered)
         want = {key(r)[:2]: (r.peer_address, r.path_id) for r in best}
         self.why = difference('winner', want, self.winners)
         if self.why:

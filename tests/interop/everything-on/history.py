@@ -135,6 +135,8 @@ def mutate(lab, event):
         s.policy = not s.policy
     elif event in ('policy', 'blocked', 'limit'):
         setattr(s, event, not getattr(s, event))
+        if event == 'policy':
+            s.mppolicy = s.policy
         if event == 'limit' and not s.limit:
             s.cap_blocked = False
         lab.path.write_text(config(s))

@@ -9,9 +9,9 @@ import wire
 
 
 def encode_key(f, key, attrs):
-    if f == 'lu4':
+    if f in ('lu4', 'lu6'):
         return f"{attrs['label']}|{key}"
-    if f == 'vpn':
+    if f in ('vpn', 'vpn6'):
         return key.replace('|', f"|{attrs['label']}|")
     if f == 'evpn':
         kind, raw = key.split(':')
@@ -64,7 +64,10 @@ class Peer:
                 continue
             groups.setdefault((f, id(attrs)), (attrs, []))[1].append((encode_key(f, key, attrs), pid))
         for (f, _), (attrs, keys) in groups.items():
-            common = {k: v for k, v in attrs.items() if k != 'label'}
+            # Labels, ESI and gateway ride in the NLRI, not the attributes.
+            common = {k: v for k, v in attrs.items()
+                      if k in ('origin', 'path', 'aset', 'nh', 'med', 'lp', 'comm',
+                               'oid', 'cluster', 'ext', 'large', 'unknown')}
             for offset in range(0, len(keys), 200):
                 batch = keys[offset:offset+200]
                 ann, gone = ([], batch) if withdraw else (batch, [])
