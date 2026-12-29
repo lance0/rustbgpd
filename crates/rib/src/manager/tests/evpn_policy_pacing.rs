@@ -432,6 +432,175 @@ fn paced_reload_matches_the_per_peer_reference_with_route_chunks_between_steps()
     }
 }
 
+#[derive(Default)]
+struct MixedView {
+    evpn: HashMap<EvpnRouteKey, EvpnRibRoute>,
+    vpn: HashMap<crate::route::VpnRibRouteKey, VpnRibRoute>,
+}
+
+fn mixed_tables(fleet: &mut Fleet, sessions: &[u64; 4]) -> [MixedView; 4] {
+    let mut views = std::array::from_fn(|i| {
+        let mut view = MixedView::default();
+        // The fixture consumed the original EVPN dump.
+        if sessions[i] == 7 {
+            for row in (1..=3).map(evpn_row) {
+                view.evpn.insert(row.key(), row);
+            }
+        }
+        view
+    });
+    for _ in 0..32 {
+        // Dropping each read envelope releases its operation for the next
+        // refresh or resync. A tick cannot substitute for a reader.
+        for (view, rx) in views.iter_mut().zip(&mut fleet.outputs) {
+            while let Ok(update) = rx.try_recv() {
+                for key in &update.evpn_withdraw {
+                    view.evpn.remove(key);
+                }
+                for row in update.evpn_announce.iter() {
+                    view.evpn.insert(row.key(), row.clone());
+                }
+                for key in &update.vpn_withdraw {
+                    view.vpn.remove(key);
+                }
+                for row in update.vpn_announce.iter() {
+                    view.vpn.insert(row.key(), row.clone());
+                }
+            }
+        }
+        if !fleet.manager.resync_tick_pending() {
+            assert!(fleet.manager.dirty_peers.is_empty());
+            return views;
+        }
+        fleet.manager.resync_dirty_peers_bounded();
+    }
+    panic!("mixed tables did not settle");
+}
+
+impl MixedView {
+    fn compare(&self, want: &Self, seed: u64, i: usize) {
+        use crate::manager::helpers::vpn_routes_equal;
+
+        let why = format!("seed {seed} client {i}");
+        assert_eq!(self.evpn.len(), want.evpn.len(), "{why}");
+        assert_eq!(self.vpn.len(), want.vpn.len(), "{why}");
+        for (key, row) in &want.evpn {
+            assert!(
+                self.evpn
+                    .get(key)
+                    .is_some_and(|r| evpn_routes_equal(r, row)),
+                "{why} {key:?}"
+            );
+        }
+        for (key, row) in &want.vpn {
+            assert!(
+                self.vpn.get(key).is_some_and(|r| vpn_routes_equal(r, row)),
+                "{why} {key:?}"
+            );
+        }
+    }
+}
+
+/// A receiver shares VPN routes but keeps EVPN routes privately. Change both
+/// between member commands, including relabeling an unchanged VPN key. A
+/// returning member starts with an empty table and the new session's policy.
+#[test]
+fn mixed_evpn_vpn_random_histories_match_a_whole_reload() {
+    use super::orr_and_held_first_table::{Rng, setting};
+
+    let source = Ipv4Addr::new(192, 0, 2, 12);
+    let vpn = |n, label| make_vpn_rib_route(source, n, label, 100);
+    for seed in 0..setting("MIXED_POLICY_HISTORIES", 32) {
+        let mut rng = Rng::new(seed);
+        let [mut paced, mut whole] = std::array::from_fn(|_| {
+            let mut side = evpn_fleet(4, 3, false);
+            register_test_peer(&mut side.manager, peer_v4(source), 0);
+            side.manager.handle_update(RibUpdate::VpnRoutesReceived {
+                peer: peer_v4(source),
+                session_id: 0,
+                announced: (1..=3).map(|n| vpn(n, 100)).collect(),
+                withdrawn: vec![],
+            });
+            side
+        });
+        let deferred = paced.batch();
+        assert_eq!(deferred, paced.members);
+        let replacements = whole.replacements();
+        whole
+            .manager
+            .apply_export_policy_replacements_synchronously(replacements)
+            .unwrap();
+
+        let mut sessions = [7; 4];
+        paced.walk(deferred, Some(ONE_PER_COMMAND), |side, _| {
+            let client = rng.next(4);
+            let n = 1 + u8::try_from(rng.next(5)).unwrap();
+            let label = 100 + u32::try_from(rng.next(8)).unwrap();
+            let (remove, flap, refresh) = (rng.next(3), rng.next(4) == 0, rng.next(2) == 0);
+            let session = sessions[client];
+            for fleet in [side, &mut whole] {
+                let peer = fleet.members[client];
+                if refresh {
+                    let (afi, safi) = if n % 2 == 0 {
+                        EVPN
+                    } else {
+                        (Afi::Ipv4, Safi::MplsVpn)
+                    };
+                    fleet.manager.handle_update(RibUpdate::RouteRefreshRequest {
+                        peer,
+                        session_id: session,
+                        afi,
+                        safi,
+                        queued: Arc::default(),
+                    });
+                }
+                let row = evpn_row(u32::from(n));
+                if remove == 1 {
+                    fleet
+                        .manager
+                        .process_evpn_withdraw_chunk(fleet.source, vec![row.key()]);
+                } else {
+                    fleet
+                        .manager
+                        .process_evpn_announce_chunk(fleet.source, vec![row]);
+                }
+                let row = vpn(n, label);
+                let (announced, withdrawn) = if remove == 2 {
+                    (vec![], vec![row.key()])
+                } else {
+                    (vec![row], vec![])
+                };
+                fleet.manager.handle_update(RibUpdate::VpnRoutesReceived {
+                    peer: peer_v4(source),
+                    session_id: 0,
+                    announced,
+                    withdrawn,
+                });
+                if flap {
+                    fleet.manager.handle_update(RibUpdate::PeerDown {
+                        peer,
+                        session_id: session,
+                    });
+                    drain_source_departure(&mut fleet.manager);
+                    fleet.outputs[client] = peer_up(
+                        &mut fleet.manager,
+                        peer,
+                        session + 1,
+                        evpn_families(),
+                        Some(fleet.next.clone()),
+                    );
+                }
+            }
+            sessions[client] += u64::from(flap);
+        });
+        let actual = mixed_tables(&mut paced, &sessions);
+        let expected = mixed_tables(&mut whole, &sessions);
+        for (i, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            got.compare(want, seed, i);
+        }
+    }
+}
+
 /// A deferred member that leaves mid-walk is `NotFound` (the walk skips it).
 /// A member that reconnects mid-walk registers with its session's chain,
 /// which the cohort hot-applied before the RIB batch: it comes back with the

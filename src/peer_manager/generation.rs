@@ -661,6 +661,28 @@ impl PeerManager {
             }
         }
 
+        // The step 0 install returned no capture if the definitions stay the
+        // same, but the new contents can still change what they decide. Take
+        // one before any route change can read those contents.
+        if applied.conditional_prior.is_none() {
+            match self
+                .capture_conditional_advertisements_reading(&changed_datasets)
+                .await
+            {
+                Ok(prior) => applied.conditional_prior = prior,
+                Err(error) => {
+                    let ambiguous = matches!(error, ConditionalRequestError::Unacknowledged(_));
+                    return self
+                        .fail_reload_generation(
+                            applied,
+                            format!("conditional advertisement capture: {error}"),
+                            ambiguous,
+                        )
+                        .await;
+                }
+            }
+        }
+
         // The policy phase has finished, but its last discard may still be
         // queued. Publish without yielding, then invalidate even if the last
         // dependent has gone: the RIB can still hold a memberless table.
@@ -697,31 +719,22 @@ impl PeerManager {
         // or changed was held rather than evaluated against the prior
         // contents, so it is evaluated now, immediately (ADR-0137 Decision
         // 6). Any failure is ambiguous. An unacknowledged request may have
-        // re-observed against the candidate dataset, and no capture exists
-        // to undo it. Even a request that never left the mailbox does not
-        // prove the trackers unchanged: route churn evaluated while it
-        // waited reads the already-published candidate dataset.
-        // The unwind restores a successful re-observation's capture after
-        // the dataset rollback; an earlier install capture already predates
-        // it.
-        match self
+        // re-observed against the candidate dataset. Even a request that
+        // never left the mailbox does not prove the trackers unchanged:
+        // route churn evaluated while it waited reads the already-published
+        // candidate dataset. The unwind restores the capture from before the
+        // publication after the dataset rollback.
+        if let Err(error) = self
             .reobserve_conditional_advertisement_datasets(&changed_datasets, changed_definitions)
             .await
         {
-            Ok(prior) => {
-                if applied.conditional_prior.is_none() {
-                    applied.conditional_prior = prior;
-                }
-            }
-            Err(error) => {
-                return self
-                    .fail_reload_generation(
-                        applied,
-                        format!("conditional advertisement re-observation: {error}"),
-                        true,
-                    )
-                    .await;
-            }
+            return self
+                .fail_reload_generation(
+                    applied,
+                    format!("conditional advertisement re-observation: {error}"),
+                    true,
+                )
+                .await;
         }
 
         // 3. Hot updates in place: knobs only, policies already match. The

@@ -395,7 +395,12 @@ fn actual_conditional_activation_and_restore_service_matching_and_unmatched_entr
         .push(rustbgpd_policy::sets::PrefixSetEntry::exact(other_v6));
     let definitions = vec![mixed, unmatched, definition("v6", v6, SETTLE)];
     let mut manager = manager(definitions.clone());
-    let (capture, _) = manager.install_conditional_advertisements(definitions);
+    // The restore works through edited definitions only.
+    let mut edited = definitions;
+    for definition in &mut edited {
+        definition.settle_time *= 2;
+    }
+    let (capture, _) = manager.install_conditional_advertisements(edited);
     let activation = readiness_visits(&mut manager, |manager| {
         let _outbound_rx = connect(manager, WAITER, true);
     });

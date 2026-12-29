@@ -2,6 +2,7 @@
 
 use crate::PeerId;
 use crate::test_support::peer_v4;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,8 +19,8 @@ use super::super::conditional_advertisement::{AppliedConditionalState, Condition
 use super::*;
 use crate::attr_set::AttrSet;
 use crate::{
-    ConditionalAdvertiseIf, ConditionalAdvertisement, SelectionDeferralConfig,
-    SelectionDeferralWaiterConfig,
+    ConditionalAdvertiseIf, ConditionalAdvertisement, ConditionalAdvertisementSet,
+    SelectionDeferralConfig, SelectionDeferralWaiterConfig,
 };
 
 const NAME: &str = "backup";
@@ -903,6 +904,106 @@ async fn held_definition_ignores_route_churn_until_the_publish() {
         inject(&mut manager, prefix(1), Some(6));
         assert_eq!(state(&manager).1, AppliedConditionalState::Suppress);
     }
+}
+
+/// A rejected dataset reload restores the capture taken before the
+/// publication. Only a condition that reads the dataset goes back to it. One
+/// that doesn't keeps what it observed, settled and applied meanwhile, or its
+/// neighbors would see the route change undone and then made again.
+#[tokio::test(start_paused = true)]
+async fn restoring_a_dataset_swap_keeps_conditions_that_do_not_read_it() {
+    let (handle, policy) = dataset_guard();
+    let (_unswapped, other_policy) = dataset_guard();
+    let named = |name: &str, octet: u8, policy: Option<PolicyChain>| {
+        let mut definition = definition(ConditionalAdvertiseIf::Absent, policy, SETTLE);
+        definition.name = Arc::from(name);
+        definition.condition_prefixes = vec![PrefixSetEntry::exact(Prefix::V4(prefix(octet)))];
+        definition
+    };
+    let mut manager = manager();
+    let _ = manager.install_conditional_advertisements(vec![
+        named("reader", 1, Some(policy)),
+        named("settled", 2, None),
+        named("settling", 3, None),
+        named("other-dataset", 4, Some(other_policy)),
+    ]);
+    settle(&mut manager, SETTLE).await;
+    inject(&mut manager, prefix(1), None);
+
+    let visits = manager.conditional_advertisement_candidate_visits();
+    let capture = manager.handle_reobserve_conditional_advertisement_datasets(&[], &[]);
+    assert_eq!(
+        manager.conditional_advertisement_candidate_visits(),
+        visits,
+        "a capture reads no route"
+    );
+    handle.refresh(allowed_prefixes(true));
+    inject(&mut manager, prefix(1), Some(1));
+    inject(&mut manager, prefix(2), None);
+    settle(&mut manager, SETTLE).await;
+    inject(&mut manager, prefix(3), None);
+    let settling = Instant::now() + SETTLE;
+    advance(Duration::from_secs(1)).await;
+    let of = |manager: &RibManager, name: &str| manager.conditional_advertisement_state(name);
+    assert_eq!(
+        of(&manager, "reader").unwrap().1,
+        AppliedConditionalState::Suppress
+    );
+    let kept = ["settled", "settling", "other-dataset"];
+    let before = kept.map(|name| of(&manager, name));
+    assert_eq!(before[0].unwrap().1, AppliedConditionalState::Suppress);
+    assert_eq!(before[1].unwrap().2, Some(settling));
+
+    handle.refresh(allowed_prefixes(false));
+    let transitions = manager.restore_conditional_advertisements(capture);
+    assert_eq!(transitions, [Arc::from("reader")]);
+    assert_eq!(
+        of(&manager, "reader").unwrap(),
+        (
+            ConditionObservation::Absent,
+            AppliedConditionalState::Advertise,
+            None
+        )
+    );
+    assert_eq!(kept.map(|name| of(&manager, name)), before);
+}
+
+/// The restore keeps live state only for a definition that stayed installed
+/// throughout. One that was edited and put back was judged afresh each time,
+/// and a retiring copy takes its decision from the install.
+#[tokio::test(start_paused = true)]
+async fn a_restore_reinstates_what_an_install_decided() {
+    let mut copy = absent_if(SETTLE);
+    copy.name = Arc::from("backup (retiring)");
+    copy.retiring = true;
+    let set = |settle| ConditionalAdvertisementSet {
+        definitions: vec![absent_if(settle), copy.clone()],
+        attachments: BTreeMap::new(),
+    };
+    let mut manager = manager();
+    let _ = manager.handle_install_conditional_advertisements(set(SETTLE), &[]);
+    settle(&mut manager, SETTLE).await;
+    inject(&mut manager, prefix(1), None);
+    let names = [NAME, "backup (retiring)"];
+    let seen = |manager: &RibManager| {
+        names.map(|name| manager.conditional_advertisement_state(name).unwrap())
+    };
+    let before = seen(&manager);
+    assert_eq!(before[0].1, AppliedConditionalState::Advertise);
+    assert_eq!(before[0].2, Some(Instant::now() + SETTLE));
+    assert_eq!(before[1].1, AppliedConditionalState::Pending);
+
+    let pairs = BTreeMap::from([(Arc::from(NAME), Arc::from(names[1]))]);
+    let capture = manager.install_paired_conditional_advertisements(set(SETTLE * 2), &[], &pairs);
+    let _ = manager.handle_install_conditional_advertisements(set(SETTLE), &[]);
+    let changed = seen(&manager);
+    assert_eq!(changed[0].1, AppliedConditionalState::Suppress);
+    assert_eq!(changed[1].1, AppliedConditionalState::Advertise);
+
+    manager.handle_restore_conditional_advertisements(capture);
+    let restored = seen(&manager);
+    assert_eq!(restored[0], before[0]);
+    assert_eq!(restored[1].1, before[1].1);
 }
 
 /// The actor's run loop arms and fires the settle timer itself.

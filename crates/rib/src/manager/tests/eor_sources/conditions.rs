@@ -464,7 +464,7 @@ async fn conditional_settle_holds_eor_for_a_returning_restart_helper() {
 #[tokio::test(start_paused = true)]
 async fn random_histories_send_allowed_routes_before_end_of_rib() {
     let (mut early, mut waited) = (0, 0);
-    for seed in 1..=300_u64 {
+    for seed in 1..=crate::manager::tests::orr_and_held_first_table::setting("EOR_HISTORIES", 300) {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut roll = |n: u64| {
             rng ^= rng << 13;

@@ -1645,6 +1645,22 @@ async fn stale_enhanced_refresh_markers_from_superseded_session_are_discarded() 
     })
     .await
     .unwrap();
+    // A timeout already queued by the old session cannot end this window.
+    tx.send(RibUpdate::RouteRefreshTimeout {
+        peer,
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    })
+    .await
+    .unwrap();
+    assert!(
+        query_received_routes(&tx, peer)
+            .await
+            .iter()
+            .any(|r| r.prefix == Prefix::V4(prefix)),
+        "a superseded session's timeout swept the new window"
+    );
     tx.send(RibUpdate::EndRouteRefresh {
         peer,
         session_id: 2,

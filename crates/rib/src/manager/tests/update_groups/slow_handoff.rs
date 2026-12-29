@@ -635,6 +635,63 @@ fn both_transfers_repair_changes_and_reused_slots_behind_the_cursor() {
     }
 }
 
+/// During isolation and rejoin, compare both receivers with the source's
+/// latest routes. A stale copy can look right until the next withdrawal.
+#[test]
+fn random_histories_of_slow_handoff_match_the_source() {
+    use crate::manager::tests::orr_and_held_first_table::{PageSizeGuard, Rng, setting};
+    use std::collections::BTreeMap;
+
+    let _pages = PageSizeGuard::set(3, 12);
+    for seed in 0..setting("SLOW_HANDOFF_HISTORIES", 32) {
+        let (mut m, mut writers) = fleet(2, 24);
+        assert_eq!(drain(&mut writers[0]), 24);
+        let mut expected: BTreeMap<_, _> = (0..24)
+            .map(|n| (Prefix::V4(overlap_prefix(n)), 100))
+            .collect();
+        let mut held = [expected.clone(), expected.clone()];
+        let mut rng = Rng::new(seed);
+        for slow in [true, false] {
+            m.handle_update(signal(slow));
+            m.advance_slow_handoff();
+            assert!(m.slow_handoff_runnable(), "seed {seed}");
+            for turn in 0..10 {
+                let key = overlap_prefix(u32::try_from(rng.next(30)).unwrap());
+                if turn == 9 || rng.next(3) == 0 {
+                    expected.remove(&Prefix::V4(key));
+                    churn_fixture_source(&mut m, vec![], vec![Prefix::V4(key)]);
+                } else {
+                    let pref = 100 + u32::try_from(rng.next(50)).unwrap();
+                    expected.insert(Prefix::V4(key), pref);
+                    let row = make_route_with_lp(key, OVERLAP_SOURCE, pref);
+                    churn_fixture_source(&mut m, vec![row], vec![]);
+                }
+                if turn == 8 {
+                    finish(&mut m);
+                } else if turn < 8 && rng.next(2) == 0 {
+                    m.advance_slow_handoff();
+                }
+            }
+            assert_eq!(
+                m.grouped_member_of(member(1)).is_none(),
+                slow,
+                "seed {seed}"
+            );
+            for (i, (rx, view)) in writers.iter_mut().zip(&mut held).enumerate() {
+                while let Ok(update) = rx.try_recv().map(delivered) {
+                    for (key, _) in update.unicast_withdrawals() {
+                        view.remove(key);
+                    }
+                    for row in update.announce.iter() {
+                        view.insert(row.prefix, row.local_pref());
+                    }
+                }
+                assert_eq!(*view, expected, "seed {seed} slow={slow} client {i}");
+            }
+        }
+    }
+}
+
 // A fallback still owes the original move. It can run the ordinary resync,
 // but must never start a second round of discovery.
 fn settle_fallback(m: &mut RibManager) {

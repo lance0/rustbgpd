@@ -1682,7 +1682,7 @@ fn random_open(roll: &mut impl FnMut(usize) -> usize) -> Open {
 #[tokio::test(start_paused = true)]
 async fn random_histories_send_each_marker_once_and_on_time() {
     let mut survivors = 0;
-    for seed in 1..=150_u64 {
+    for seed in 1..=super::orr_and_held_first_table::setting("EOR_HISTORIES", 150) {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut roll = |n: usize| {
             rng ^= rng << 13;
@@ -2467,7 +2467,7 @@ impl FlowSpecRandomRun {
 
 #[tokio::test(start_paused = true)]
 async fn random_histories_with_rfc9117_hold_flowspec_behind_unicast() {
-    for seed in 1..=150_u64 {
+    for seed in 1..=super::orr_and_held_first_table::setting("EOR_HISTORIES", 150) {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut roll = |n: usize| {
             rng ^= rng << 13;

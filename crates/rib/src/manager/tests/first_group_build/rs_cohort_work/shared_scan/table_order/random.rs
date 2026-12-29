@@ -315,7 +315,8 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
         work("initial_replay_reconciles"),
         work("initial_replay_catch_ups"),
     ];
-    for seed in 0..SEEDS {
+    for seed in 0..crate::manager::tests::orr_and_held_first_table::setting("JOIN_HISTORIES", SEEDS)
+    {
         let mut world = World::start(seed);
         let context = format!("seed={seed} {:?}", world.shape);
         let replace = seed % 5 == 4;

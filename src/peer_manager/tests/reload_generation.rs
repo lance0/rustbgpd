@@ -1,5 +1,6 @@
 use super::*;
 
+mod condition_rollback;
 mod event_dependencies;
 mod import_pairing_dynamic;
 mod import_repair;
@@ -6478,8 +6479,14 @@ fn relay_conditional_sets_to_real_rib(
                     log.lock().unwrap().push("restore".to_string());
                     let _ = real_tx.send(command).await;
                 }
-                RibUpdate::ReobserveConditionalAdvertisements { .. } => {
-                    log.lock().unwrap().push("reobserve".to_string());
+                RibUpdate::ReobserveConditionalAdvertisements { ref datasets, .. } => {
+                    // A request that names no dataset only takes the capture.
+                    let kind = if datasets.is_empty() {
+                        "capture"
+                    } else {
+                        "reobserve"
+                    };
+                    log.lock().unwrap().push(kind.to_string());
                     let _ = real_tx.send(command).await;
                 }
                 RibUpdate::SetExportReloadHolds { .. } | RibUpdate::RoutesReceived { .. } => {
@@ -7909,9 +7916,8 @@ async fn inject_condition_route(harness: &GenerationHarness) {
 }
 
 /// ADR-0137: a forward re-observation the RIB never acknowledges fails the
-/// generation as ambiguous. The RIB may have re-observed against the
-/// candidate dataset, and the content-only swap left no install capture
-/// to undo it with.
+/// generation as ambiguous: the RIB may have re-observed against the
+/// candidate dataset.
 #[tokio::test]
 async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous() {
     let fixture = RsFixture::new();
@@ -7919,14 +7925,16 @@ async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous()
     let prior = fixture.load();
     let mut harness = GenerationHarness::new(&prior);
     let (log, relay) = relay_conditional_to_real_rib(&mut harness);
-    // Drop every re-observation between the manager and the relay.
+    // Drop the re-observation, but not the capture before it, between the
+    // manager and the relay.
     let (tx, mut rx) = mpsc::channel::<RibUpdate>(64);
     let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx);
     let drop_reobserve = tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
             if matches!(
-                command,
-                RibUpdate::ReobserveConditionalAdvertisements { .. }
+                &command,
+                RibUpdate::ReobserveConditionalAdvertisements { datasets, .. }
+                    if !datasets.is_empty()
             ) {
                 continue;
             }
@@ -7953,7 +7961,7 @@ async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous()
     );
     assert_eq!(
         conditional_log(&log),
-        Vec::<String>::new(),
+        ["capture"],
         "the content-only swap installs nothing"
     );
     harness.shutdown().await;
@@ -7963,8 +7971,9 @@ async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous()
 
 /// ADR-0137: a step after a successful re-observation fails, and the unwind
 /// rolls the dataset back. Conditions then match the restored dataset: the
-/// unwind restores the re-observation's capture, since the content-only swap
-/// made the install a no-op with nothing of its own to restore.
+/// unwind restores the capture taken before the publication, since the
+/// content-only swap made the install a no-op with nothing of its own to
+/// restore.
 #[tokio::test]
 async fn late_failure_after_condition_reobservation_restores_condition_state() {
     let fixture = RsFixture::new();
@@ -7995,7 +8004,7 @@ async fn late_failure_after_condition_reobservation_restores_condition_state() {
     };
     assert!(error.contains("prior generation restored"), "{error}");
     assert_eq!(harness.mgr.current_config, prior);
-    assert_eq!(conditional_log(&log), ["reobserve", "restore"]);
+    assert_eq!(conditional_log(&log), ["capture", "reobserve", "restore"]);
     // The restore was acknowledged, so the RIB has already applied it.
     assert_eq!(
         condition_state(&metrics).as_deref(),
@@ -10615,7 +10624,7 @@ async fn dataset_reload_reobserve_waits_over_a_full_rib_queue() {
     let mut harness = GenerationHarness::new(&prior);
     let (log, relay) = relay_conditional_to_real_rib(&mut harness);
     inject_condition_route(&harness).await;
-    // Fill the sole slot before invalidation, then again before allowing
+    // Fill the sole slot before the capture, then again before allowing
     // re-observation to start. Both must wait for room.
     let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
     let fill = |tx: &mpsc::Sender<RibUpdate>| {
@@ -10628,6 +10637,11 @@ async fn dataset_reload_reobserve_waits_over_a_full_rib_queue() {
     let interposer = tokio::spawn(async move {
         tokio::time::sleep(RIB_REPLY_TIMEOUT + Duration::from_secs(1)).await;
         relay_tx.send(rx.recv().await.unwrap()).await.unwrap();
+        let capture = rx.recv().await.unwrap();
+        assert!(
+            matches!(&capture, RibUpdate::ReobserveConditionalAdvertisements { datasets, .. } if datasets.is_empty())
+        );
+        relay_tx.send(capture).await.unwrap();
         let invalidation = rx.recv().await.unwrap();
         assert!(
             matches!(&invalidation, RibUpdate::ReevaluatePeerExportPolicies { peers, .. } if peers.is_empty())

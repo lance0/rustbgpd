@@ -842,7 +842,8 @@ impl Client {
 async fn random_histories_send_valid_rules_before_end_of_rib() {
     const RULES: u32 = 12;
     let (mut waited, mut checked) = (0, 0);
-    for seed in 1..=100_u64 {
+    let histories = crate::manager::tests::orr_and_held_first_table::setting("EOR_HISTORIES", 100);
+    for seed in 1..=histories {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut roll = |n: u32| {
             rng ^= rng << 13;

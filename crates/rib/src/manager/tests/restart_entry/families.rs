@@ -345,10 +345,12 @@ impl Side {
 #[test]
 fn random_histories_of_every_family_match_a_fresh_selection() {
     let mut unchanged = [0_u32; FAMILIES.len()];
+    let histories =
+        crate::manager::tests::orr_and_held_first_table::setting("RESTART_HISTORIES", SEEDS);
     for (index, family) in FAMILIES.into_iter().enumerate() {
         // The other families have no received path IDs.
         let add_path = matches!(family.1, Safi::MplsVpn | Safi::LabeledUnicast);
-        for seed in 0..SEEDS {
+        for seed in 0..histories {
             let mut rng = Rng(seed);
             let mut sides = [true, false].map(|full| Side::new(family, full));
             let mut sessions = [0_u64; 2];

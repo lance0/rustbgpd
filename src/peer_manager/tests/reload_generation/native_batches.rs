@@ -57,7 +57,7 @@ async fn relay_policy_batches(
     }
 }
 
-async fn register_inventory(
+pub(super) async fn register_inventory(
     harness: &mut GenerationHarness,
 ) -> Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>> {
     register_inventory_with_roster(harness).await.0

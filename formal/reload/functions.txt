@@ -1,11 +1,11 @@
-reviewed: 1826f511d18df9d8
+reviewed: e85bf2d9f5d46c22
 src/config/mod.rs plan_reload_peer_actions 5da76eebb213d8a9
 src/config/mod.rs transport_session_change da112f6d8a173c1d
 src/config/mod.rs PreparedDatasetGeneration::rebind 19174dabff867814
 src/config/mod.rs StagedDatasetCommit::commit f3f6e45039e39f55
 src/config/mod.rs DatasetRollback::restore fb2431e3c5955c09
 src/peer_manager/generation.rs PeerManager::dataset_change_needs_new_handles 2dd066fc08988680
-src/peer_manager/generation.rs PeerManager::apply_resolved_generation 4356b69c141d9e70
+src/peer_manager/generation.rs PeerManager::apply_resolved_generation a0bc8c39590c4be9
 src/peer_manager/generation.rs PeerManager::set_export_reload_holds c23784028f7135b5
 src/peer_manager/generation.rs PeerManager::fail_reload_generation 8eac7147772d738e
 src/peer_manager/generation.rs PeerManager::unwind_reload_generation db48a4e805c462c2
