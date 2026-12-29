@@ -12,14 +12,15 @@ version section that `release.yml` extracts.
 
 A fragment is `### <Category>` on its first line, then one or more `- ` bullets
 in the changelog's hard-wrapped style; continuation lines are indented by two
-spaces and are kept byte-for-byte, except that a link target written relative
+spaces. Upgrade notes can also have a leading table and subheadings.
+Lines are kept byte-for-byte, except that a link target written relative
 to `changelog.d/` (`](../docs/...)`) outside an inline code span loses its
 leading `../` so it resolves from the root `CHANGELOG.md`. `changelog.d/README.md` documents the format.
 
 The script refuses, naming the file, a fragment whose first line is not a known
-category, an empty fragment, a body line that is neither a bullet, a
-continuation, nor blank, an unresolved merge-conflict marker, a stray file that
-is not a `.md` fragment, and a bullet already present in `[Unreleased]` or in
+category, a fragment without bullets, stray body text, an unresolved
+merge-conflict marker, a stray file that is not a `.md` fragment,
+and a bullet already present in `[Unreleased]` or in
 another fragment. `--check` validates and assembles in memory without writing.
 With no fragments present the script changes nothing.
 
@@ -43,13 +44,13 @@ CHANGELOG = "CHANGELOG.md"
 UNRELEASED = "Unreleased"
 # The subsection order of a release section in CHANGELOG.md.
 CATEGORIES = (
+    "Upgrade notes",
     "Security",
     "Added",
     "Changed",
     "Removed",
     "Fixed",
     "Documentation",
-    "Upgrade notes",
 )
 SECTION = re.compile(r"(?m)^## \[[^\]\n]+\][^\n]*$")
 SUBSECTION = re.compile(r"(?m)^### [^\n]*$")
@@ -85,14 +86,27 @@ def parse_fragment(name: str, text: str) -> Fragment:
     body = "\n".join(lines[1:]).strip("\n")
     if not body.strip():
         raise ValueError(f"{name}: no bullet under `{heading}`")
-    if not body.startswith("- "):
-        raise ValueError(f"{name}: body must start with a `- ` bullet")
+    upgrade = category == "Upgrade notes"
+    has_bullet = False
+    in_bullet = False
     for number, line in enumerate(body.split("\n"), start=2):
-        if line.strip() and not (line.startswith("- ") or line.startswith("  ")):
+        if not line.strip():
+            continue
+        if line.startswith("- "):
+            has_bullet = in_bullet = True
+        elif upgrade and line.startswith(("#### ", "##### ")):
+            in_bullet = False
+        elif upgrade and not has_bullet and line.startswith("|") and line.endswith("|"):
+            continue
+        elif number == 2:
+            raise ValueError(f"{name}: body must start with a `- ` bullet")
+        elif not (in_bullet and line.startswith("  ")):
             raise ValueError(
                 f"{name}:{number}: expected a `- ` bullet or an indented "
                 f"continuation line, got {line!r}"
             )
+    if not has_bullet:
+        raise ValueError(f"{name}: no bullet under `{heading}`")
     return Fragment(name, category, root_relative_links(body) + "\n")
 
 
@@ -122,7 +136,7 @@ def bullets(body: str) -> list[str]:
     for line in body.split("\n"):
         if line.startswith("- "):
             found.append([line])
-        elif found and line.strip():
+        elif found and line.strip() and not line.startswith(("#### ", "##### ")):
             found[-1].append(line)
     return [" ".join(" ".join(item).split()) for item in found]
 

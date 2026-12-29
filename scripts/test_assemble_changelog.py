@@ -75,6 +75,10 @@ class AssembleChangelogTests(unittest.TestCase):
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- Fragment upgrade note.
+
 ### Security
 
 - Fragment security note.
@@ -92,10 +96,6 @@ class AssembleChangelogTests(unittest.TestCase):
 - Fragment fix A.
 - Fragment fix B.
 
-### Upgrade notes
-
-- Fragment upgrade note.
-
 ## [1.0.0] — 2026-01-01
 
 ### Added
@@ -105,6 +105,32 @@ class AssembleChangelogTests(unittest.TestCase):
         )
         self.assertEqual(sorted(p.name for p in (root / "changelog.d").iterdir()), ["README.md"])
         self.assertIn("assembled 5 changelog fragments", first)
+
+    def test_upgrade_table_precedes_changes_and_links_to_grouped_notes(self):
+        fragment = """### Upgrade notes
+
+| If you use | Before |
+|---|---|
+| [Peers](#peers) | [Check](../docs/check.md) |
+
+#### Before
+
+##### Peers
+
+- Check peers.
+
+#### After
+
+- Check routes.
+"""
+        root = self.tree(**{"upgrade.md": fragment})
+        assemble.run(root, check=False)
+        text = (root / "CHANGELOG.md").read_text()
+        expected = fragment.replace("../docs/", "docs/")
+        self.assertTrue(text.startswith(f"# Changelog\n\n## [Unreleased]\n\n{expected}\n### Added\n"))
+        duplicate = self.tree(**{"upgrade.md": fragment, "fix.md": "### Fixed\n\n- Check peers.\n"})
+        with self.assertRaisesRegex(ValueError, "bullet already present"):
+            assemble.run(duplicate, check=True)
 
     def test_multiline_bullet_and_links_survive_byte_for_byte(self):
         root = self.tree(**{"fixed-multi.md": MULTILINE})
@@ -211,6 +237,10 @@ class AssembleChangelogTests(unittest.TestCase):
             "blank.md": ("", "blank.md: first line"),
             "prose.md": ("### Fixed\n\nNot a bullet.\n", "prose.md: body must start"),
             "star.md": ("### Fixed\n\n* Star bullet.\n", "star.md: body must start"),
+            "table.md": ("### Fixed\n\n| Peers |\n- Check.\n", "table.md: body must start"),
+            "heading.md": ("### Upgrade notes\n\n#### Before\n", "heading.md: no bullet"),
+            "group.md": ("### Upgrade notes\n\n#### Before\nLoose text.\n- Check.\n", "group.md:"),
+            "orphan.md": ("### Upgrade notes\n\n- One.\n#### After\n  Stray.\n", "orphan.md:"),
             "prose-after.md": (
                 "### Fixed\n\n- Bullet.\nLoose line.\n",
                 "prose-after.md:3: expected a `- ` bullet",
