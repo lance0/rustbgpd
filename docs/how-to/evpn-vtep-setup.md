@@ -168,7 +168,10 @@ ip link set dev "${VXLAN}" up
 
 Check `bridge -d link show dev "${VXLAN}"` for `learning off`. A VNI can
 be Ready with `nolearning` while its bridge port still learns remote MACs
-from incoming frames. Keep learning enabled on local access ports.
+from incoming frames. On a dual-homed segment, bridge-port `learning on`
+lets a leaf learn the CE's MAC on the VXLAN port from its peer leaf's
+encapsulated frames and drop incoming VXLAN traffic by bridge split-horizon.
+Keep learning enabled on local access ports.
 [FRR's EVPN guide](https://docs.frrouting.org/en/latest/evpn.html) describes
 the two Linux settings.
 

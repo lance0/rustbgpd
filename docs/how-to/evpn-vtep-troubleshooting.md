@@ -628,7 +628,12 @@ nexthop **group**, not a single-dst `dst <ip>` row.
      single-dst).
    - CVE-2025-39851 guard: rustbgpd refuses to install FDB-NHG
      rows on a VXLAN device with `learning on`. `ip -d link
-     show vxlanNNN | grep learning` — must say `nolearning`.
+     show vxlanNNN | grep learning` — must say `nolearning`. Also
+     verify `bridge -d link show dev vxlanNNN` says `learning off`:
+     on a dual-homed segment, bridge-port `learning on` lets the peer
+     leaf's encapsulated CE frames overwrite the local FDB onto
+     `vxlanNNN` and silently drop incoming VXLAN traffic by
+     split-horizon.
    - `apply_aliasing_ecmp = false` on the `[[evpn_instances]]`
      entry for the VNI. Slice 3.5 added a per-L2VNI off-switch
      that routes multi-homed entries through the single-dst path.

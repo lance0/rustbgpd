@@ -58,6 +58,7 @@ ip link add "${VXLAN}" type vxlan \
     local "${LOCAL_IP}" \
     nolearning 2>/dev/null || true
 ip link set dev "${VXLAN}" master "${BRIDGE}"
+bridge link set dev "${VXLAN}" learning off
 ip link set dev "${VXLAN}" up
 
 # --- Multi-homing extension: bond access interface attached to bridge ---
