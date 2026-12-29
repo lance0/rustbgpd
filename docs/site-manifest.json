@@ -34,6 +34,7 @@
   "cookbook/monitoring-feed.md": "docs/cookbook/monitoring-feed.md",
   "cookbook/evpn-fabric-rr.md": "docs/cookbook/evpn-fabric-rr.md",
   "cookbook/policy-quickstart.md": "docs/cookbook/policy-quickstart.md",
+  "cookbook/policy-side-by-side.md": "docs/cookbook/policy-side-by-side.md",
   "cookbook/conditional-advertisement-backup.md": "docs/cookbook/conditional-advertisement-backup.md",
   "cookbook/sonic-sidecar.md": "docs/cookbook/sonic-sidecar.md",
   "cookbook/peer-flap-triage.md": "docs/cookbook/peer-flap-triage.md",
