@@ -34,8 +34,10 @@ impl OpenMessage {
     ///
     /// # Errors
     ///
-    /// Returns a [`DecodeError`] if the body is too short, the version is
-    /// unsupported, or optional parameters are malformed.
+    /// Returns [`DecodeError::Incomplete`] without consuming the buffer if
+    /// fewer than `body_len` bytes remain. Returns a [`DecodeError`] if the
+    /// body is shorter than 10 bytes, the version is unsupported, the optional
+    /// parameters are malformed, or an optional parameter type is unrecognized.
     pub fn decode(buf: &mut impl Buf, body_len: usize) -> Result<Self, DecodeError> {
         // OPEN body: version(1) + AS(2) + hold(2) + id(4) + opt_len(1) = 10 minimum
         if body_len < 10 {
@@ -108,6 +110,11 @@ impl OpenMessage {
     }
 
     /// Encode a complete OPEN message (header + body) into a buffer.
+    /// Uses RFC 9072 extended optional-parameter framing when the classic
+    /// format would exceed 255 optional-parameter octets.
+    ///
+    /// Does not validate field values (for example `version` or `hold_time`);
+    /// all fields are encoded as stored.
     ///
     /// # Errors
     ///
@@ -183,7 +190,8 @@ impl OpenMessage {
     }
 
     /// Extract the 4-byte ASN from capabilities, if advertised.
-    /// Falls back to `my_as` (2-byte) if no `FourOctetAs` capability.
+    /// Returns the first `FourOctetAs` capability's ASN, or `my_as` widened
+    /// to `u32` if no `FourOctetAs` capability is present.
     #[must_use]
     pub fn four_byte_as(&self) -> u32 {
         for cap in &self.capabilities {

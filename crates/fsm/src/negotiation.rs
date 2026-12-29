@@ -1,4 +1,4 @@
-//! OPEN message validation and capability negotiation (RFC 4271 section 6.2).
+//! OPEN message validation and capability negotiation (RFC 4271 §4.2, §6.2).
 
 use std::collections::HashMap;
 
@@ -25,10 +25,11 @@ use crate::config::{PeerConfig, graceful_restart_preserves_family};
 ///
 /// Returns a [`NotificationMessage`] when the OPEN fails validation:
 /// unsupported version, unacceptable hold time, bad BGP identifier,
-/// peer ASN mismatch, malformed per-family capability (subcode 0),
-/// or role mismatch (subcode 11). Missing required families or no common
-/// family produce Unsupported Capability (subcode 7), with the missing
-/// or locally offered multiprotocol capabilities in the data field.
+/// bad peer AS (including AS 0), malformed capability value (subcode 0), or
+/// role mismatch (subcode 11). Missing required families or no common family
+/// produce Unsupported Capability (subcode 7), with the missing required
+/// families or the locally offered families encoded as multiprotocol
+/// capabilities in the data field.
 #[expect(
     clippy::too_many_lines,
     reason = "OPEN validation keeps negotiation logic together for protocol correctness"

@@ -1,7 +1,8 @@
-//! ASPA path verification per draft-ietf-sidrops-aspa-verification.
+//! ASPA path verification per `draft-ietf-sidrops-aspa-verification-34`.
 //!
-//! Implements upstream and downstream verification, with the verification
-//! direction selected from the locally configured BGP Role when available.
+//! Implements the upstream (§5.5) and downstream (§5.6) procedures. Downstream
+//! verification is selected only when the locally configured BGP Role is
+//! `Customer`; an unconfigured role uses upstream verification.
 
 use rustbgpd_wire::{AsPath, AsPathSegment, AspaValidation, AspaValidationContext, BgpRole};
 use smallvec::SmallVec;
@@ -44,8 +45,9 @@ pub struct AspaInvalidHop {
 pub struct AspaVerificationResult {
     /// Overall path verdict, including structural and session preconditions.
     pub state: AspaValidation,
-    /// First proven non-provider pair, only when that pair caused `Invalid`.
-    /// An `Invalid` verdict from a structural or session precondition has no hop.
+    /// First proven non-provider pair encountered walking from the origin
+    /// toward the neighbor, only when that pair caused `Invalid`. An `Invalid`
+    /// verdict from a structural or session precondition has no hop.
     pub invalid_hop: Option<AspaInvalidHop>,
 }
 
@@ -116,17 +118,22 @@ fn leftmost_as_matches_neighbor(hops: &[u32], neighbor_asn: Option<u32>) -> bool
 /// Verify an `AS_PATH` using the role-aware ASPA procedures from
 /// `draft-ietf-sidrops-aspa-verification-34` §5.5 and §5.6.
 ///
-/// With no configured role, rustbgpd uses upstream verification; the session
-/// boundary independently enforces the current draft's first-AS precondition.
-/// When the local role is [`BgpRole::Customer`], routes are treated as received
-/// from a provider and downstream verification is applied.
+/// With no configured role, or any role other than [`BgpRole::Customer`],
+/// upstream verification is used. With [`BgpRole::Customer`], routes are
+/// treated as received from a provider and downstream verification is applied.
+/// The leftmost-AS precondition is enforced against `context.neighbor_asn`
+/// when it is `Some`, except for upstream paths with
+/// `context.first_as_check_exempt` set; downstream verification always
+/// enforces it.
 #[must_use]
 pub fn verify(path: &AsPath, table: &AspaTable, context: AspaValidationContext) -> AspaValidation {
     verify_detailed(path, table, context).state
 }
 
-/// Verify an `AS_PATH`, retaining the first `NotProviderPlus` hop. Invalid
-/// structural/precondition outcomes deliberately carry no pair.
+/// Verify an `AS_PATH` with the role-directed procedure of [`verify`],
+/// retaining the first `NotProviderPlus` hop encountered walking from the
+/// origin toward the neighbor. Invalid structural/precondition outcomes
+/// deliberately carry no pair.
 #[must_use]
 pub fn verify_detailed(
     path: &AsPath,
@@ -145,14 +152,19 @@ pub fn verify_detailed(
 /// `draft-ietf-sidrops-aspa-verification-34` §5.5.
 ///
 /// The compressed path is indexed as `hop[0]` = neighbor AS (closest),
-/// `hop[N-1]` = origin AS (farthest). The algorithm walks from origin
-/// upward checking that each hop is an authorized provider of the
-/// previous hop.
+/// `hop[N-1]` = origin AS (farthest). For each consecutive pair
+/// `(customer, provider)` walking from the origin toward the neighbor,
+/// `customer`'s ASPA must authorize `provider` as a provider. This entry point
+/// uses the default context (no neighbor ASN), so it does not check the
+/// leftmost AS.
 ///
 /// Returns:
-/// - `Valid` — all hops have authorized provider relationships
-/// - `Invalid` — at least one hop has a proven non-provider relationship
-/// - `Unknown` — verification incomplete due to missing ASPA records
+/// - `Valid` — every hop has an authorized provider relationship (a single-AS
+///   path is `Valid`)
+/// - `Invalid` — the path is empty, contains an `AS_SET`, or at least one hop
+///   has a proven non-provider relationship; takes precedence over `Unknown`
+/// - `Unknown` — no hop is proven invalid, but at least one lacks an ASPA
+///   record
 ///
 /// # Equivalence to the ramp procedure of §5.4 and §5.5
 ///
@@ -160,24 +172,10 @@ pub fn verify_detailed(
 /// at the origin, whose pair with the next AS is `NotProviderPlus`, and
 /// `min_up_ramp` as the first whose pair is `NotProviderPlus` or
 /// `NoAttestation`. Without such a pair, the ramp is the path length N. For
-/// an upstream path, §5.5 sets both down-ramps to 0, so its steps 4 to 6
-/// become the pairwise walk here:
-///
-/// - `max_up_ramp` is less than N, "Invalid" ⇔ some pair is
-///   `NotProviderPlus`.
-/// - otherwise `min_up_ramp` is less than N, "Unknown" ⇔ no pair is
-///   `NotProviderPlus` and some pair is `NoAttestation`.
-/// - otherwise "Valid" ⇔ every pair is `ProviderPlus`.
-///
-/// This equivalence is empirically verified by the
-/// `spike_bounds_equivalence_on_synthetic_corpus` test in this
-/// module, which exhaustively cross-products distinct-ASN paths of
-/// length 2..=5
-/// drawn from a 6-ASN pool with every per-pair attestation state
-/// combination (≈ 69k cases). The bounds-checker reference impl
-/// `verify_upstream_bounds_v25` lives in the test module as a
-/// regression oracle: any future divergence (e.g. a spec revision
-/// that introduces a non-zero `max_down_ramp`) fires the corpus test.
+/// an upstream path, §5.5 sets both down-ramps to 0, so the pairwise walk
+/// here is equivalent: any `NotProviderPlus` pair makes the path `Invalid`,
+/// otherwise any `NoAttestation` pair makes it `Unknown`, and otherwise the
+/// path is `Valid`.
 #[must_use]
 pub fn verify_upstream(path: &AsPath, table: &AspaTable) -> AspaValidation {
     verify_upstream_with_context_detailed(path, table, AspaValidationContext::default()).state

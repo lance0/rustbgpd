@@ -28,7 +28,8 @@ pub struct NlriEntry {
 
 /// An IPv4 prefix (network address + prefix length).
 ///
-/// Stored in canonical form: host bits are always zero.
+/// [`Ipv4Prefix::new`] clears host bits; the fields are public, so struct
+/// literals must maintain the canonical form themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv4Prefix {
     /// Network address (host bits zeroed).
@@ -70,12 +71,13 @@ impl fmt::Display for Ipv4Prefix {
 /// Decode a sequence of NLRI prefixes from wire format (RFC 4271 §4.3).
 ///
 /// Each prefix is encoded as a length byte (0–32) followed by the minimum
-/// number of address bytes (`ceil(len / 8)`).
+/// number of address bytes (`ceil(len / 8)`). Trailing host bits in the final
+/// octet are cleared; an empty input yields an empty list.
 ///
 /// # Errors
 ///
-/// Returns `DecodeError` if a prefix length exceeds 32 or the buffer is
-/// truncated mid-prefix.
+/// Returns [`DecodeError::InvalidNetworkField`] if a prefix length exceeds 32
+/// or the buffer is truncated mid-prefix.
 pub fn decode_nlri(buf: &[u8]) -> Result<Vec<Ipv4Prefix>, DecodeError> {
     decode_nlri_mapped(buf, |prefix| prefix)
 }
@@ -125,6 +127,9 @@ fn decode_nlri_mapped<T>(
 }
 
 /// Encode a sequence of NLRI prefixes into wire format.
+///
+/// The bytes of `prefix.addr` are written as-is; use [`Ipv4Prefix::new`] to
+/// clear host bits first.
 ///
 /// # Panics
 ///
@@ -219,7 +224,8 @@ pub(crate) fn try_encode_mp_nlri_entries(
 
 /// An IPv6 prefix (network address + prefix length).
 ///
-/// Stored in canonical form: host bits are always zero.
+/// [`Ipv6Prefix::new`] clears host bits; the fields are public, so struct
+/// literals must maintain the canonical form themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ipv6Prefix {
     /// Network address (host bits zeroed).
@@ -317,12 +323,13 @@ impl fmt::Display for Prefix {
 /// Decode a sequence of IPv6 NLRI prefixes from wire format.
 ///
 /// Same encoding as IPv4 NLRI: length byte (0–128) followed by the minimum
-/// number of address bytes (`ceil(len / 8)`) up to 16.
+/// number of address bytes (`ceil(len / 8)`) up to 16. Trailing host bits in
+/// the final octet are cleared; an empty input yields an empty list.
 ///
 /// # Errors
 ///
-/// Returns `DecodeError` if a prefix length exceeds 128 or the buffer is
-/// truncated mid-prefix.
+/// Returns [`DecodeError::InvalidNetworkField`] if a prefix length exceeds 128
+/// or the buffer is truncated mid-prefix.
 pub fn decode_ipv6_nlri(mut buf: &[u8]) -> Result<Vec<Ipv6Prefix>, DecodeError> {
     let mut prefixes = Vec::new();
 
@@ -363,6 +370,9 @@ pub fn decode_ipv6_nlri(mut buf: &[u8]) -> Result<Vec<Ipv6Prefix>, DecodeError> 
 
 /// Encode a sequence of IPv6 NLRI prefixes into wire format.
 ///
+/// The bytes of `prefix.addr` are written as-is; use [`Ipv6Prefix::new`] to
+/// clear host bits first.
+///
 /// # Panics
 ///
 /// Panics if any prefix has `len > 128`. Callers constructing prefixes from
@@ -380,10 +390,12 @@ pub fn encode_ipv6_nlri(prefixes: &[Ipv6Prefix], buf: &mut Vec<u8>) {
 /// Decode a sequence of Add-Path IPv4 NLRI entries (RFC 7911 §3).
 ///
 /// Wire format: `[4-byte path_id BE][prefix_len][prefix_bytes...]` per entry.
+/// Trailing host bits in the final prefix octet are cleared.
 ///
 /// # Errors
 ///
-/// Returns `DecodeError` if the buffer is truncated or a prefix length exceeds 32.
+/// Returns [`DecodeError::InvalidNetworkField`] if the buffer is truncated or a
+/// prefix length exceeds 32.
 pub fn decode_nlri_addpath(mut buf: &[u8]) -> Result<Vec<Ipv4NlriEntry>, DecodeError> {
     let mut entries = Vec::new();
 
@@ -458,10 +470,12 @@ pub fn encode_nlri_addpath(entries: &[Ipv4NlriEntry], buf: &mut Vec<u8>) {
 /// Decode a sequence of Add-Path IPv6 NLRI entries (RFC 7911 §3).
 ///
 /// Wire format: `[4-byte path_id BE][prefix_len][prefix_bytes...]` per entry.
+/// Trailing host bits in the final prefix octet are cleared.
 ///
 /// # Errors
 ///
-/// Returns `DecodeError` if the buffer is truncated or a prefix length exceeds 128.
+/// Returns [`DecodeError::InvalidNetworkField`] if the buffer is truncated or a
+/// prefix length exceeds 128.
 pub fn decode_ipv6_nlri_addpath(mut buf: &[u8]) -> Result<Vec<NlriEntry>, DecodeError> {
     let mut entries = Vec::new();
 
@@ -516,7 +530,9 @@ pub fn decode_ipv6_nlri_addpath(mut buf: &[u8]) -> Result<Vec<NlriEntry>, Decode
     Ok(entries)
 }
 
-/// Encode a sequence of Add-Path IPv6 NLRI entries into wire format.
+/// Encode a sequence of Add-Path NLRI entries into wire format.
+///
+/// Accepts both IPv4 and IPv6 prefixes in [`NlriEntry::prefix`].
 ///
 /// # Panics
 ///

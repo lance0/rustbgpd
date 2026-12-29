@@ -6,6 +6,7 @@ use crate::header::{BgpHeader, MessageType};
 
 /// Validate that a KEEPALIVE message has the correct length.
 /// KEEPALIVE is header-only — exactly 19 bytes, no body.
+/// Checks only the length field; does not verify `header.message_type`.
 ///
 /// # Errors
 ///

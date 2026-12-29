@@ -60,9 +60,12 @@ pub enum BgpCodecError {
 /// our advertised Extended Message capability controls inbound acceptance,
 /// while the peer's advertised capability controls outbound encoding.
 ///
-/// The decoded item is [`Message`]. Applications that also require the exact
-/// original PDU bytes should continue to frame with [`peek_message_length`]
-/// and retain the split frame before calling [`decode_message`].
+/// The decoded item is [`Message`]. `decode` returns `Ok(None)` until a full
+/// frame is buffered; a malformed header is reported without consuming the
+/// buffer, while a well-framed message whose body fails to decode consumes
+/// only its own frame. Applications that also require the exact original PDU
+/// bytes should continue to frame with [`peek_message_length`] and retain the
+/// split frame before calling [`decode_message`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BgpCodec {
     inbound_max_message_len: u16,

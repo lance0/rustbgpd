@@ -36,6 +36,10 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   Before, a release build could write these values to the wire. Use `None` or
   a link-local address for the second next hop. Use `try_build` for unchecked
   input: `UpdateMessage::build` panics in both cases, in release builds too.
+- **Breaking (encode behavior):** `encode_optional_parameters` rejects
+  capabilities that total 254 or 255 bytes. With the 2-byte parameter header
+  they do not fit the one-octet OPEN length. `OpenMessage::encode` already used
+  RFC 9072 extended lengths for them and did not change.
 - `DecodeError::MalformedOptionalParameter::offset` is now always the start of
   the enclosing parameter within the OPEN optional parameters. A malformed
   capability inside a parameter reported 0 before, and a parameter with a wrong

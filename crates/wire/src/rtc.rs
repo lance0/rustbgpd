@@ -8,7 +8,7 @@ use std::fmt;
 use crate::attribute::ExtendedCommunity;
 use crate::error::{DecodeError, EncodeError};
 
-/// SAFI for RT-Constrain NLRI (RFC 4684 §7).
+/// SAFI for RT-Constrain NLRI (RFC 4684 §4).
 pub const RTC_SAFI: u8 = 132;
 /// Maximum RT-Constrain prefix length in bits: origin AS (32) + RT (64).
 pub const RTC_MAX_PREFIX_BITS: u8 = 96;

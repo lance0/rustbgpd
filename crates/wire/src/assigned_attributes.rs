@@ -89,6 +89,7 @@ impl kani::Arbitrary for Srv6SidInformation {
 /// section 7. SID Information and Structure entries retain their wire order.
 /// Unknown types, reserved bytes and ignored duplicates remain in the caller's
 /// raw value; this view neither rewrites it nor reconstructs transposed SIDs.
+/// Returns an empty list when neither Service TLV is present.
 ///
 /// The complete value is validated before any result is returned, using the
 /// same framing checks as UPDATE decoding. The framing check does not

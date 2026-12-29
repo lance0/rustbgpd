@@ -74,7 +74,8 @@ impl Session {
         self.negotiated.clone()
     }
 
-    /// Current connect-retry counter (for diagnostics).
+    /// Current connect-retry counter (for diagnostics). It saturates rather
+    /// than wrapping and resets to zero on `ManualStart` from `Idle`.
     #[must_use]
     pub fn connect_retry_counter(&self) -> u32 {
         self.connect_retry_counter
@@ -82,9 +83,9 @@ impl Session {
 
     /// Process an event and return the resulting actions.
     ///
-    /// This method never fails — every `(State, Event)` pair produces a
-    /// well-defined list of actions.  Invalid combinations result in a
-    /// transition to Idle with an appropriate NOTIFICATION.
+    /// This method never fails. Ignored events return no actions, stale timer
+    /// ticks return [`Action::StaleTimerIgnored`], and an unexpected event
+    /// outside `Idle` returns the session to `Idle`.
     pub fn handle_event(&mut self, event: Event) -> Vec<Action> {
         match self.state {
             SessionState::Idle => self.handle_idle(event),

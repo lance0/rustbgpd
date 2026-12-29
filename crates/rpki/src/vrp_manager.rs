@@ -66,7 +66,8 @@ pub struct CacheList {
     pub omitted: u64,
 }
 
-/// Inventory request delivered to the manager actor.
+/// Opaque inventory request delivered to the manager actor by
+/// [`CacheQueryHandle::list`].
 pub struct CacheQuery {
     reply: oneshot::Sender<CacheList>,
 }
@@ -83,8 +84,8 @@ impl CacheQueryHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`CacheQueryError`] when the manager actor has stopped before
-    /// accepting or answering the request.
+    /// Returns [`CacheQueryError`] when the manager actor has stopped or
+    /// could not answer the request.
     pub async fn list(&self) -> Result<CacheList, CacheQueryError> {
         let (reply, rx) = oneshot::channel();
         self.0
@@ -95,7 +96,7 @@ impl CacheQueryHandle {
     }
 }
 
-/// The manager actor stopped before accepting or answering an inventory query.
+/// The manager actor stopped or failed to answer an inventory query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("RPKI cache inventory actor is unavailable")]
 pub struct CacheQueryError;
@@ -469,8 +470,9 @@ impl VrpManager {
         }
     }
 
-    /// Observe per-cache readiness after its retained contribution and both
-    /// merged validation tables have been updated.
+    /// Observe per-cache readiness: `true` after its accepted data is applied
+    /// and both merged validation tables have been updated, `false` when its
+    /// data is flushed or expires.
     #[must_use]
     pub fn with_readiness_observer(
         mut self,
@@ -511,10 +513,11 @@ impl VrpManager {
         self
     }
 
-    /// Observe the retained inventory row and whether its record total is
-    /// still over 2% below the pre-drop count. Called after each accepted
-    /// full table or delta, even if another cache masks the change in the
-    /// union. Flush and expiry report `None, false`; disconnect retains data.
+    /// Observe the retained inventory row and whether its VRP plus ASPA
+    /// customer count is still more than 2% below the pre-drop count. Called
+    /// after each accepted full table or delta, even if another cache masks
+    /// the change in the union. Flush and expiry report `None, false`;
+    /// disconnect retains data.
     #[must_use]
     pub fn with_record_observer(
         mut self,
@@ -1381,7 +1384,7 @@ impl VrpManager {
         })
     }
 
-    /// Number of connected cache servers with data.
+    /// Number of caches with retained VRP data, whether or not connected.
     #[must_use]
     pub fn connected_servers(&self) -> usize {
         self.server_tables.len()

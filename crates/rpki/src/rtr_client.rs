@@ -40,7 +40,7 @@ use crate::vrp_manager::{CacheUpdateHandle, EnhancedVrpUpdate};
 /// Maximum read buffer size (256 KiB).
 const MAX_READ_BUF: usize = 256 * 1024;
 
-/// Protocol ceiling for one PDU — 8210bis §5: the Length field "MUST
+/// Protocol ceiling for one PDU — 8210bis §5.1: the Length field "MUST
 /// NOT exceed 65,535 octets". The read buffer above is a transport
 /// buffer and stays larger; this is the per-frame acceptance limit. An
 /// over-limit length field is corrupt framing (Error Code 0).
@@ -101,7 +101,7 @@ const REFRESH_RETRY_MIN_SECS: u64 = 1;
 const REFRESH_MAX_SECS: u64 = 86_400;
 const RETRY_MAX_SECS: u64 = 7_200;
 const EXPIRE_MIN_SECS: u64 = 600;
-/// §6 maximum Expire Interval (two days): the longest a router may
+/// RFC 8210 §6 maximum Expire Interval (two days): the longest a router may
 /// retain a cache's data without a fresh End of Data. Also the upper
 /// bound for an operator `max_expire_interval`.
 pub const EXPIRE_MAX_SECS: u64 = 172_800;
@@ -161,7 +161,7 @@ impl RecordBudget {
         self.limit
     }
 
-    /// Records currently charged by attached clients.
+    /// Records currently charged against this budget.
     #[must_use]
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)
@@ -260,7 +260,7 @@ const V2_REPROBE_INTERVAL: Duration = Duration::from_hours(1);
 const MAX_TRANSACTION_RESTARTS: u8 = 2;
 
 /// Cap on the erroneous-PDU copy embedded in an outgoing Error Report
-/// (8210bis §5.11 permits truncation; at least the first four octets
+/// (8210bis §5.8 permits truncation; at least the first four octets
 /// must be kept).
 const ERROR_PDU_TRUNCATE: usize = 512;
 
@@ -315,7 +315,7 @@ const CONFLICTING_RESPONSE: &str = "conflicting session ID in unexpected RTR res
 const WITHDRAWAL_IN_FULL_TABLE: &str = "withdrawal in the answer to a Reset Query";
 
 /// Disposition of the cache's held data when a session ends
-/// (8210bis §12).
+/// (8210bis §13).
 ///
 /// Every session-ending event classifies as exactly one of these. The
 /// epoch and the data are decided separately, because a cache can
@@ -324,22 +324,22 @@ const WITHDRAWAL_IN_FULL_TABLE: &str = "withdrawal in the answer to a Reset Quer
 ///
 /// * `RetainAndRetry` — the held data and its epoch both survive:
 ///   ordinary transport loss, Transport Failure (Error Report code 10),
-///   Cache Restart (code 12, §8.5), and the unsupported-version fallback
-///   (code 4, §12: "data previously learned need not be flushed"). The next
+///   Cache Restart (code 12, §9.1), and the unsupported-version fallback
+///   (code 4, §13: "data previously learned need not be flushed"). The next
 ///   query may still be incremental, unless the client refused an
 ///   incremental update ([`CacheEpoch::full_table_due`]). Data is kept
 ///   until the expire interval passes without a fresh End of Data.
 /// * `ResyncAndRetain` — the data stays but its serial is void. The
 ///   cache's serial numbers are no longer commensurate with the held
 ///   ones, so the next query must be a full Reset Query (§8.1); the
-///   validated set it replaces stays live meanwhile (§10: "it SHOULD
+///   validated set it replaces stays live meanwhile (§11: "it SHOULD
 ///   retain the data from the previous cache until it has a full set of
-///   data"). Cache Reset (§5.9) is the protocol's own name for this
+///   data"). Cache Reset (§5.6) is the protocol's own name for this
 ///   event; a session-ID mismatch (§5.1) is the same event reported as
 ///   an error rather than as a Cache Reset.
 /// * `FlushAndDrop` — the held data itself is gone: the expire interval
 ///   elapsed (§6) or the cache sent a fatal Error Report, Cache
-///   Shutdown (code 13, §8.6 — the operator wants clients to flush) in
+///   Shutdown (code 13, §9.2 — the operator wants clients to flush) in
 ///   particular. This cache's VRPs/ASPAs are removed from the merged
 ///   tables immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,9 +379,9 @@ pub enum VrpUpdate {
         /// Withdrawn ASPA records (RTR v2 only).
         aspa_withdrawn: Vec<AspaRecord>,
     },
-    /// Server connection lost — its entries should be expired.
+    /// Remove this cache's entries from the merged tables on flush or expiry.
     ServerDown {
-        /// The cache server that went down.
+        /// The cache server whose data should be removed.
         server: SocketAddr,
     },
 }
@@ -392,7 +392,8 @@ pub struct RtrClientConfig {
     /// TCP address of the RTR cache server.
     pub server_addr: SocketAddr,
     /// Seconds between Serial Query polls. Values below the RFC 8210 §6
-    /// minimum of 1 second are raised to 1 second with a warning.
+    /// minimum of 1 second are raised to 1 second with a warning; no upper
+    /// bound is applied to the configured value.
     pub refresh_interval: u64,
     /// Seconds before retrying after a failed connection. Bounded to the
     /// RFC 8210 §6 range of 1 to 7200 seconds with a warning: zero is
@@ -415,26 +416,26 @@ pub struct RtrClientConfig {
     /// regardless of what the cache says. `None`: only the §6 two-day
     /// maximum applies. `Some` is bounded like `expire_interval`: zero
     /// is raised to 600 seconds and a value above 172800 seconds is
-    /// clamped down to it, with a warning; a ceiling not above
-    /// `refresh_interval` or `retry_interval` lowers them below it at
-    /// End of Data.
+    /// clamped down to it, with a warning; a ceiling or cache expire not
+    /// above `refresh_interval` or `retry_interval` lowers them below the
+    /// effective expire at End of Data.
     pub max_expire_interval: Option<u64>,
 }
 
 /// Which configured RPKI record limit refused an RTR transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordLimitKind {
-    /// The cache's `max_records_per_cache` cap.
+    /// The per-cache record cap set by [`RtrClient::with_record_limits`].
     PerCache,
-    /// The shared `max_records_total` budget.
+    /// The shared [`RecordBudget`] total.
     Total,
 }
 
 /// Per-cache-server RTR client.
 ///
-/// Runs as a single tokio task: connects, exchanges RTR PDUs, sends VRP
-/// updates to the manager through its [`CacheUpdateHandle`], and reconnects
-/// on failure.
+/// Runs as a single tokio task: connects, exchanges RTR PDUs, sends VRP and
+/// ASPA updates to the manager through its [`CacheUpdateHandle`], and
+/// reconnects on failure.
 pub struct RtrClient {
     config: RtrClientConfig,
     /// The cache epoch backing the currently held data, if any.
@@ -799,8 +800,8 @@ impl RtrClient {
     ///
     /// A panic while connecting or running a session is handled as a lost
     /// session: the cache's validated data is retained until its expire
-    /// interval, and the client reconnects after the retry interval and
-    /// resynchronizes with a Reset Query.
+    /// interval, and the client reconnects after the retry interval (or when
+    /// the held data expires sooner) and resynchronizes with a Reset Query.
     pub async fn run(mut self) {
         self.observe_expire();
         loop {
@@ -992,7 +993,7 @@ impl RtrClient {
         // unsupported versions instead of sending error code 4. A PDU that
         // carries the probed version but fails to decode is not a refusal:
         // the cache speaks that version, and the error takes its own
-        // handling (a corrupt Prefix PDU flushes, §12), whether or not a
+        // handling (a corrupt Prefix PDU flushes, §13), whether or not a
         // Cache Response came first. Once the cache has answered at v2,
         // negotiation is over and no failure is a refusal.
         !self.negotiation_complete
@@ -1100,7 +1101,7 @@ impl RtrClient {
     /// the expire interval passes without a fresh End of Data — detected
     /// here while retrying — or when the session ended with a
     /// [`SessionEndDisposition::FlushAndDrop`] event (`flush_now`): data
-    /// expiry (§6) or a received fatal Error Report (8210bis §12). A mere
+    /// expiry (§6) or a received fatal Error Report (8210bis §13). A mere
     /// disconnect must not flap route validation, and neither must a
     /// cache rotating its session ID.
     ///
@@ -1179,7 +1180,7 @@ impl RtrClient {
                 return Ok(None);
             };
             let pdu_len = pdu_len as usize;
-            // §5: the Length field "MUST NOT exceed 65,535 octets". An
+            // §5.1: the Length field "MUST NOT exceed 65,535 octets". An
             // over-limit length is corrupt framing — fail now instead
             // of buffering toward a frame that can never be legal.
             if pdu_len > MAX_PDU_LEN {
@@ -1491,7 +1492,7 @@ impl RtrClient {
         };
 
         // An Error Report, where the draft calls for one, is sent
-        // BEFORE the session is dropped (8210bis §5.8, §12) — and
+        // BEFORE the session is dropped (8210bis §5.8, §13) — and
         // never in response to a received Error Report.
         if let Some((code, pdu, text)) = teardown_report(
             &result,
@@ -1515,7 +1516,7 @@ impl RtrClient {
         erroneous_pdu: &[u8],
         text: &str,
     ) {
-        // §5.11: a too-large erroneous PDU MUST be truncated (keeping
+        // §5.8: a too-large erroneous PDU MUST be truncated (keeping
         // at least the first four octets).
         let pdu = erroneous_pdu[..erroneous_pdu.len().min(ERROR_PDU_TRUNCATE)].to_vec();
         let report = RtrPdu::ErrorReport {
@@ -2195,7 +2196,7 @@ impl RtrClient {
 /// Returns `None` for received Error Reports — 8210bis §5.8: "An Error Report
 /// PDU MUST NOT be sent as a response to an Error Report PDU" — and for
 /// events with no code defined for `version` (transport loss, local budgets,
-/// or code 10 below RTR version 2 per 8210bis §12).
+/// or code 10 below RTR version 2 per 8210bis §13).
 fn teardown_report(
     error: &RtrError,
     parse_buf: &[u8],
@@ -2217,8 +2218,8 @@ fn teardown_report(
         }
         // §5.12: invalid ASPA provider list → Error Code 9.
         RtrError::AspaProviderList { pdu } => Some((9, pdu.clone(), "ASPA provider list error")),
-        // 8210bis §9 / §12 code 10 ("Transport Failure") is only defined from
-        // RTR version 2 onward; §12 forbids sending error codes undefined
+        // 8210bis §10 / §13 code 10 ("Transport Failure") is only defined from
+        // RTR version 2 onward; §13 forbids sending error codes undefined
         // for the session's protocol version.
         RtrError::TransactionTimeout => (version >= crate::rtr_codec::RTR_VERSION_2).then_some((
             10,
@@ -2254,18 +2255,18 @@ fn teardown_report(
                 return None;
             }
             match decode_error {
-                // §12 code 5: PDU Type not known by the receiver.
+                // §13 code 5: PDU Type not known by the receiver.
                 RtrDecodeError::InvalidType(_) => {
                     Some((5, offending_pdu_bytes(parse_buf), "unsupported PDU type"))
                 }
-                // §12 code 4: Protocol Version not known by the receiver.
+                // §13 code 4: Protocol Version not known by the receiver.
                 RtrDecodeError::InvalidVersion(_) => Some((
                     4,
                     offending_pdu_bytes(parse_buf),
                     "unsupported protocol version",
                 )),
                 RtrDecodeError::Incomplete => None,
-                // §12 code 0: corrupt in a manner not specified by
+                // §13 code 0: corrupt in a manner not specified by
                 // another error code.
                 _ => Some((0, offending_pdu_bytes(parse_buf), "corrupt PDU")),
             }
@@ -2335,28 +2336,28 @@ pub enum RtrError {
     /// The remote end closed the connection.
     #[error("connection closed")]
     ConnectionClosed,
-    /// Inbound data exceeded the read buffer limit.
+    /// Inbound data exceeded the 256 KiB read buffer limit.
     #[error("read buffer overflow")]
     BufferOverflow,
-    /// A PDU arrived with a version byte different from the negotiated
-    /// session version.
+    /// A PDU arrived with a version byte different from the session's
+    /// protocol version (the attempted version before negotiation completes).
     #[error("RTR version mismatch: negotiated {expected}, received {got}")]
     VersionMismatch {
-        /// Version negotiated for this session.
+        /// Protocol version expected for this session.
         expected: u8,
         /// Version byte carried by the offending PDU.
         got: u8,
     },
-    /// An RTR transaction exceeded its wall-clock deadline.
+    /// An RTR transaction exceeded its five-minute wall-clock deadline.
     #[error("RTR transaction deadline exceeded")]
     TransactionTimeout,
     /// An RTR transaction exceeded a record or byte budget.
     #[error("RTR transaction limit: {0}")]
     TransactionLimit(&'static str),
     /// Accepting the transaction would exceed the per-cache or total RPKI
-    /// record cap (see [`RtrClient::with_record_limits`]). The epoch is
-    /// void and the previously accepted data is kept until a full table
-    /// that fits replaces it or the data expires.
+    /// record cap (see [`RtrClient::with_record_limits`]). The next query
+    /// is a Reset Query; the previously accepted data is kept until a full
+    /// table that fits replaces it or the data expires.
     #[error("RPKI record limit: {0}")]
     RecordLimit(&'static str),
     /// The cache violated RTR framing or transaction sequence rules.
@@ -2367,8 +2368,8 @@ pub enum RtrError {
     Expired,
     /// The cache used a session ID different from the one this session
     /// is bound to (8210bis §5.1) — reported with Error Code 0
-    /// ("Corrupt Data"); the epoch is void and the client
-    /// resynchronizes, retaining the held data meanwhile.
+    /// ("Corrupt Data"); the next query is a Reset Query, and the held data
+    /// stays in use meanwhile.
     #[error("RTR session ID mismatch: expected {expected:?}, got {got}")]
     SessionIdMismatch {
         /// Session ID the response was required to carry, if any.
@@ -2423,7 +2424,7 @@ impl RtrError {
     fn disposition(&self) -> SessionEndDisposition {
         match self {
             // §6 expiry, conflicting unsolicited or duplicate PDUs (§5.1)
-            // and corrupt Prefix PDUs (§12) invalidate the cache's data.
+            // and corrupt Prefix PDUs (§13) invalidate the cache's data.
             RtrError::Expired
             | RtrError::ProtocolViolation(CONFLICTING_RESPONSE)
             | RtrError::Decode(RtrDecodeError::InvalidPrefix) => {
@@ -2445,20 +2446,20 @@ impl RtrError {
                 SessionEndDisposition::ResyncAndRetain
             }
             // A record cap is a local resource limit, not evidence that the
-            // held data is wrong (§10: retain the previous data until a
+            // held data is wrong (§11: retain the previous data until a
             // full set arrives). Only a full table has an exact size, so
             // the next query is a Reset Query; one that still does not fit
             // fails the same way until the held data expires (§6).
             RtrError::RecordLimit(_) => SessionEndDisposition::ResyncAndRetain,
-            // Remaining Error Reports follow the §12 code table: codes
+            // Remaining Error Reports follow the §13 code table: codes
             // 2 (No Data Available), 4 (Unsupported Protocol Version —
             // "data previously learned need not be flushed"), 10
             // (Transport Failure, non-fatal since 8210bis-32; RFC 8210
-            // does not define it) and 12 (Cache Restart, §8.5 — retain,
+            // does not define it) and 12 (Cache Restart, §9.1 — retain,
             // retry, and flush only if the Expire Interval passes) are
             // non-fatal; every other code — including 13 (Cache Shutdown,
-            // §8.6: the operator wants clients to flush) and codes unknown
-            // to this implementation (§12: an invalid Error Report drops
+            // §9.2: the operator wants clients to flush) and codes unknown
+            // to this implementation (§13: an invalid Error Report drops
             // the session and flushes) — is fatal.
             RtrError::ServerError { code, .. } => match code {
                 2 | 4 | 10 | 12 => SessionEndDisposition::RetainAndRetry,

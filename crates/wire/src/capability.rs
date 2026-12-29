@@ -20,6 +20,7 @@ pub enum Afi {
 
 impl Afi {
     /// Create from a raw 16-bit AFI value.
+    /// Returns `None` for AFI values this crate does not model.
     #[must_use]
     pub fn from_u16(value: u16) -> Option<Self> {
         match value {
@@ -63,6 +64,7 @@ pub enum Safi {
 
 impl Safi {
     /// Create from a raw 8-bit SAFI value.
+    /// Returns `None` for SAFI values this crate does not model.
     #[must_use]
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -104,6 +106,7 @@ pub const CONFIGURED_FAMILIES: &[(&str, Afi, Safi)] = &[
 ];
 
 /// Parse a canonical configuration or control-plane family label.
+/// Returns `None` for unknown labels.
 #[must_use]
 pub fn parse_family(label: &str) -> Option<(Afi, Safi)> {
     for &(candidate, afi, safi) in CONFIGURED_FAMILIES {
@@ -115,7 +118,7 @@ pub fn parse_family(label: &str) -> Option<(Afi, Safi)> {
 }
 
 /// Return the canonical configuration and control-plane label for an AFI/SAFI
-/// pair supported by rustbgpd.
+/// pair supported by rustbgpd. Returns `None` for unconfigured pairs.
 #[must_use]
 pub fn family_label(afi: Afi, safi: Safi) -> Option<&'static str> {
     for &(label, candidate_afi, candidate_safi) in CONFIGURED_FAMILIES {
@@ -141,11 +144,11 @@ pub struct GracefulRestartFamily {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AddPathMode {
-    /// Peer can receive multiple paths.
+    /// The capability sender can receive multiple paths from its peer.
     Receive = 1,
-    /// Peer can send multiple paths.
+    /// The capability sender can send multiple paths to its peer.
     Send = 2,
-    /// Peer can both send and receive multiple paths.
+    /// The capability sender can both send and receive multiple paths.
     Both = 3,
 }
 
@@ -182,6 +185,7 @@ pub struct PathsLimitFamily {
     /// Sub-address family.
     pub safi: Safi,
     /// Maximum number of paths the sender would like to receive.
+    /// Decode ignores zero limits and keeps the first tuple per family.
     pub receive_limit: u16,
 }
 
@@ -206,9 +210,11 @@ pub struct LlgrFamily {
     pub afi: Afi,
     /// Sub-address family.
     pub safi: Safi,
-    /// Whether the peer preserved forwarding state for this family during LLGR.
+    /// Whether the peer preserved forwarding state for this family (F bit,
+    /// RFC 9494 §3.1).
     pub forwarding_preserved: bool,
-    /// Long-lived stale time in seconds (24-bit, max `16_777_215` ≈ 194 days).
+    /// Long-lived stale time in seconds (24-bit, max `16_777_215` ≈ 194 days),
+    /// which starts after the Graceful Restart restart time.
     pub stale_time: u32,
 }
 
@@ -275,7 +281,7 @@ pub enum Capability {
         /// may have been preserved.
         restart_state: bool,
         /// N-bit (RFC 8538): the sender supports Notification GR — NOTIFICATIONs
-        /// trigger GR unless Cease/Hard Reset (subcode 9) is used.
+        /// trigger GR unless the notification is a Cease Hard Reset (subcode 9).
         notification: bool,
         /// Time in seconds the sender will retain stale routes (12-bit, max 4095).
         restart_time: u16,
@@ -319,6 +325,10 @@ pub enum Capability {
 
 impl Capability {
     /// Decode a single capability TLV from a buffer.
+    ///
+    /// A known capability with an invalid value, or with no value this crate
+    /// models, is returned as [`Capability::Unknown`] so it round-trips.
+    /// Otherwise unrecognized family tuples are skipped.
     ///
     /// # Errors
     ///
@@ -644,8 +654,10 @@ impl Capability {
     ///
     /// # Errors
     ///
-    /// Returns [`EncodeError::ValueOutOfRange`] if the capability value
-    /// exceeds the 255-byte limit of the single-octet length field.
+    /// Returns [`EncodeError::ValueOutOfRange`] if the encoded value exceeds
+    /// the 255-byte single-octet length limit, if a Graceful Restart restart
+    /// time exceeds 4095, if an LLGR stale time exceeds 24 bits, or if an
+    /// Outbound Route Filtering capability has no blocks.
     #[expect(
         clippy::too_many_lines,
         reason = "Capability encode keeps all TLV variants in one exhaustive wire encoder"
@@ -908,12 +920,13 @@ impl Capability {
 }
 
 /// Decode all optional parameters from an OPEN message body.
-/// Returns capabilities found in parameter type 2 TLVs.
+/// Returns capabilities found in parameter type 2 TLVs; `opt_params_len`
+/// bounds the bytes read and trailing buffer bytes are left untouched.
 ///
 /// # Errors
 ///
 /// Returns [`DecodeError::MalformedOptionalParameter`] if any parameter TLV
-/// is truncated or contains an invalid capability, or
+/// is truncated or contains a malformed capability TLV, or
 /// [`DecodeError::UnsupportedOptionalParameter`] for an unrecognized
 /// Optional Parameter type.
 pub fn decode_optional_parameters(
@@ -992,12 +1005,15 @@ fn decode_optional_parameters_inner(
     Ok(capabilities)
 }
 
-/// Encode capabilities as OPEN optional parameters (parameter type 2).
+/// Encode capabilities as OPEN optional parameters (parameter type 2) using
+/// the classic RFC 4271 one-octet length fields. `OpenMessage::encode`
+/// selects RFC 9072 extended framing above 255 optional-parameter octets.
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError::ValueOutOfRange`] if the total capabilities size
-/// exceeds 255 bytes or any individual capability is too large.
+/// Returns [`EncodeError::ValueOutOfRange`] if the capabilities exceed 253
+/// bytes, so that they fit with the 2-byte parameter header in the one-octet
+/// OPEN length, or if any individual capability is too large.
 ///
 /// # Note
 ///
@@ -1015,7 +1031,8 @@ pub fn encode_optional_parameters(
     // Calculate total capability TLV size
     let cap_total: usize = capabilities.iter().map(Capability::encoded_len).sum();
 
-    if cap_total > 255 {
+    // The OPEN length octet also covers this parameter's 2-byte header.
+    if cap_total + 2 > 255 {
         return Err(EncodeError::ValueOutOfRange {
             field: "capabilities_parameter_length",
             value: cap_total.to_string(),
@@ -1456,6 +1473,21 @@ mod tests {
         // 50 caps * 7 bytes each = 350 > 255
         let mut buf = bytes::BytesMut::new();
         assert!(encode_optional_parameters(&caps, &mut buf).is_err());
+    }
+
+    #[test]
+    fn encode_optional_params_counts_the_parameter_header() {
+        // The OPEN length octet also covers the 2-byte parameter header.
+        for (value_len, accepted) in [(251, true), (252, false), (253, false)] {
+            let caps = [Capability::Unknown {
+                code: 99,
+                data: Bytes::from(vec![0u8; value_len]),
+            }];
+            let mut buf = bytes::BytesMut::new();
+            let result = encode_optional_parameters(&caps, &mut buf);
+            assert_eq!(result.is_ok(), accepted, "value length {value_len}");
+            assert_eq!(buf.len(), if accepted { 255 } else { 0 });
+        }
     }
 
     #[test]

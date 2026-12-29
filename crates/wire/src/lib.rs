@@ -315,17 +315,17 @@ pub const COMMUNITY_NO_ADVERTISE: u32 = 0xFFFF_FF02;
 /// must not be advertised to external BGP peers, including confederation
 /// external peers.
 pub const COMMUNITY_NO_EXPORT_SUBCONFED: u32 = 0xFFFF_FF03;
-/// `BLACKHOLE` community (RFC 7999 §5): advisory signal that traffic destined
+/// `BLACKHOLE` community (RFC 7999 §2): advisory signal that traffic destined
 /// toward the tagged prefix should be discarded by receivers that explicitly
 /// opted in to honoring the request.
 pub const COMMUNITY_BLACKHOLE: u32 = 0xFFFF_029A;
-/// `GRACEFUL_SHUTDOWN` community (RFC 8326 §3): tags routes on a session
+/// `GRACEFUL_SHUTDOWN` community (RFC 8326 §4): tags routes on a session
 /// being brought down for maintenance so receivers de-prefer them by
-/// setting `LOCAL_PREF` to a low value (canonical: 0).
+/// setting `LOCAL_PREF` to a low value (recommended: 0).
 pub const COMMUNITY_GRACEFUL_SHUTDOWN: u32 = 0xFFFF_0000;
-/// `LLGR_STALE` community (RFC 9494 §4.6): marks a route as long-lived stale.
+/// `LLGR_STALE` community (RFC 9494 §3.2): marks a route as long-lived stale.
 pub const COMMUNITY_LLGR_STALE: u32 = 0xFFFF_0006;
-/// `NO_LLGR` community (RFC 9494 §4.7): this route must not enter LLGR stale phase.
+/// `NO_LLGR` community (RFC 9494 §3.3): this route must not enter LLGR stale phase.
 pub const COMMUNITY_NO_LLGR: u32 = 0xFFFF_0007;
 
 // Re-export RPKI types

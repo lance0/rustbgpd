@@ -1,6 +1,6 @@
 //! P-Multicast Service Interface (PMSI) Tunnel attribute — RFC 6514 §5.
 //!
-//! This is BGP path attribute type 22 (RFC 6514 §11.1, IANA-managed).
+//! This is BGP path attribute type 22 (RFC 6514 §18, IANA-managed).
 //! It tells receivers how to forward BUM (broadcast / unknown unicast /
 //! multicast) traffic for the EVI a Type 3 IMET route advertises.
 //!
@@ -23,7 +23,7 @@
 //! - **Tunnel Type** — IANA registry, RFC 7385. Assigned and experimental
 //!   values are accepted, while unassigned values and invalid composite
 //!   encodings are rejected. Assigned values without a dedicated typed
-//!   variant round-trip through `PmsiTunnelType::Other`.
+//!   variant, plus reserved `0xFF`, round-trip through `PmsiTunnelType::Other`.
 //! - **MPLS Label** — 3 octets. For pure-MPLS deployments the
 //!   high-order 20 bits carry the MPLS label value (RFC 6514 §5).
 //!   For EVPN-VXLAN deployments **the full 24-bit field is the VNI**,
@@ -47,24 +47,17 @@
 //! assigned types without a dedicated variant, experimental values, and
 //! valid composite encodings; unassigned values are rejected until the
 //! registry assigns them.
-//!
-//! # Gate 7b+1 scope
-//!
-//! Only `PmsiTunnelType::IngressReplication` is exercised by rustbgpd
-//! origination today. Decode handles all valid variants; encode round-trips
-//! all variants. Phase F (Type 3 IMET) emits Ingress Replication with
-//! the raw 24-bit VNI in the label field (RFC 8365 §5.1.3) and the
-//! local VTEP IP as the tunnel identifier.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::error::DecodeError;
 
-/// PMSI tunnel type (RFC 6514 §11.1, IANA registry RFC 7385).
+/// PMSI tunnel type (RFC 6514 §5, IANA registry RFC 7385 §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PmsiTunnelType {
-    /// 0 — no tunnel info present (PE listens on a local set).
+    /// 0 — no tunnel information present (no Tunnel Identifier; used for
+    /// explicit tracking).
     NoTunnelInfo,
     /// 1 — RSVP-TE P2MP LSP.
     RsvpTeP2mp,
@@ -77,11 +70,11 @@ pub enum PmsiTunnelType {
     /// 5 — BIDIR-PIM tree.
     BidirPim,
     /// 6 — Ingress Replication. Tunnel ID is the unicast endpoint IP.
-    /// EVPN BUM uses this exclusively over VXLAN.
+    /// EVPN BUM commonly uses this, including over VXLAN.
     IngressReplication,
     /// 7 — mLDP MP2MP LSP.
     MldpMp2mp,
-    /// Assigned unsupported, experimental, or valid composite value.
+    /// Assigned unsupported, experimental, reserved, or valid composite value.
     Other(u8),
 }
 
@@ -116,7 +109,10 @@ impl PmsiTunnelType {
         }
     }
 
-    /// Decode from a wire octet.
+    /// Decode from a wire octet without validation.
+    ///
+    /// Any value maps to a variant (unknown values become `Other`);
+    /// [`PmsiTunnel::decode`] performs the registry validation.
     #[must_use]
     pub fn from_u8(v: u8) -> Self {
         match v {
@@ -171,7 +167,9 @@ pub enum PmsiTunnelIdentifier {
     Ipv4(Ipv4Addr),
     /// 16-octet IPv6 unicast endpoint.
     Ipv6(Ipv6Addr),
-    /// Anything else — preserved for round-trip without interpretation.
+    /// Anything else — preserved opaquely. Decode normalizes an empty
+    /// identifier to `Empty`, and type-6 4/16-octet identifiers to
+    /// `Ipv4`/`Ipv6`.
     Raw(Vec<u8>),
 }
 
@@ -224,7 +222,8 @@ impl PmsiTunnel {
         }
     }
 
-    /// Encode into a wire-format byte buffer.
+    /// Encode into a wire-format byte buffer. Only the low 24 bits of
+    /// `mpls_label` are written.
     pub fn encode(&self, buf: &mut Vec<u8>) {
         buf.push(self.flags);
         buf.push(self.tunnel_type.as_u8());
@@ -243,8 +242,8 @@ impl PmsiTunnel {
 
     /// Decode from a wire-format byte slice.
     ///
-    /// The slice is the attribute *value* — caller has already stripped
-    /// flags, type code, and length.
+    /// The slice is the attribute *value* — the caller has already stripped
+    /// the BGP attribute header (flags, type code, and length).
     ///
     /// Tunnel Identifier interpretation:
     /// - Tunnel Type 0 requires an empty identifier.

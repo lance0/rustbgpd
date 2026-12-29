@@ -32,7 +32,8 @@ pub enum RouteRefreshSubtype {
 }
 
 impl RouteRefreshSubtype {
-    /// Create from a raw subtype byte.
+    /// Create from a raw subtype byte; values other than 0, 1, and 2 become
+    /// [`Self::Unknown`].
     #[must_use]
     pub fn from_u8(value: u8) -> Self {
         match value {
@@ -65,7 +66,8 @@ impl RouteRefreshSubtype {
 ///
 /// When the message body extends beyond the 4-byte AFI/Reserved/SAFI header,
 /// the trailing bytes are an RFC 5291 ORF section, decoded into [`orf`]. A
-/// plain or Enhanced Route Refresh has [`orf`] set to `None`.
+/// 4-byte body (plain RFC 2918 or Enhanced RFC 7313 refresh) has [`orf`] set
+/// to `None`.
 ///
 /// [`orf`]: RouteRefreshMessage::orf
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +79,8 @@ pub struct RouteRefreshMessage {
     /// Raw SAFI value from the wire.
     pub safi_raw: u8,
     /// RFC 5291 ORF section, present when the body extends past the 4-byte
-    /// header. `None` for a plain (RFC 2918) or Enhanced (RFC 7313) refresh.
+    /// header. `None` when the body is exactly 4 bytes (plain RFC 2918 or
+    /// Enhanced RFC 7313 refresh).
     pub orf: Option<OrfPayload>,
 }
 
@@ -131,17 +134,23 @@ impl RouteRefreshMessage {
 
     /// Decode a ROUTE-REFRESH message body from a buffer.
     ///
-    /// A 4-byte body is a plain/Enhanced refresh (`orf: None`). A longer body
-    /// carries an RFC 5291 ORF section, decoded into `orf`. A malformed ORF
-    /// *entry* does not fail the decode — it is surfaced via
-    /// [`crate::orf::OrfEntries::Malformed`] so the caller can apply the RFC
-    /// 5291 §6 reset semantics instead of tearing the session down.
+    /// `body_len` is the message body length (total message length minus the
+    /// 19-byte header). The buffer must contain at least `body_len` bytes, and
+    /// exactly `body_len` bytes are consumed.
+    ///
+    /// A 4-byte body is a plain/Enhanced refresh (`orf: None`). Any longer body
+    /// carries an RFC 5291 ORF section, decoded into `orf`, regardless of the
+    /// subtype. A malformed ORF *entry* does not fail the decode — it is
+    /// surfaced via [`crate::orf::OrfEntries::Malformed`] so the caller can
+    /// remove the affected ORF (RFC 5291 §6) instead of tearing the session
+    /// down.
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] if the body length is below 4 or the buffer is
-    /// truncated relative to the declared body length. Unknown AFI/SAFI values
-    /// and unknown subtypes are preserved.
+    /// Returns [`DecodeError`] if the body is shorter than 4 bytes, the buffer
+    /// has fewer than `body_len` bytes, or the ORF section is truncated (an
+    /// incomplete group header or a group whose declared length exceeds the
+    /// body). Unknown AFI/SAFI values and unknown subtypes are preserved.
     pub fn decode(buf: &mut impl Buf, body_len: usize) -> Result<Self, DecodeError> {
         if body_len < BODY_LEN {
             return Err(DecodeError::InvalidTypeLength {
@@ -190,7 +199,7 @@ impl RouteRefreshMessage {
         self.encode_with_limit(buf, MAX_MESSAGE_LEN)
     }
 
-    /// Encode with a custom maximum message length. RFC 8654 §3: Extended
+    /// Encode with a custom maximum message length. RFC 8654 §4: Extended
     /// Messages apply to every message type except OPEN and KEEPALIVE, so a
     /// ROUTE-REFRESH (e.g. with a large ORF section) may use the extended
     /// 65535-byte limit when negotiated — and MUST stay within 4096 bytes

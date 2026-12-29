@@ -12,9 +12,10 @@ use rustbgpd_wire::{
 /// Whether the RIB currently has GR/LLGR stale-retention handling for a family.
 ///
 /// Every typed Adj-RIB-In with a wired stale lifecycle is listed: unicast,
-/// `FlowSpec` (including IPv4/IPv6 VPN `FlowSpec`, SAFI 134), EVPN, VPNv4/VPNv6 (SAFI 128), labeled-unicast (SAFI 4),
-/// BGP-LS/BGP-LS-VPN (AFI 16388),
-/// and RT-Constrain (SAFI 132). A family absent here is excluded from the
+/// `FlowSpec` (including IPv4/IPv6 VPN `FlowSpec`, SAFI 134), EVPN,
+/// VPNv4/VPNv6 (SAFI 128), labeled-unicast (SAFI 4),
+/// BGP-LS/BGP-LS-VPN (AFI 16388, SAFIs 71/72),
+/// and IPv4 RT-Constrain (SAFI 132). A family absent here is excluded from the
 /// GR/LLGR capability sets and therefore withdrawn (not retained stale) on
 /// session drop.
 #[must_use]
@@ -34,7 +35,7 @@ pub fn graceful_restart_preserves_family((afi, safi): (Afi, Safi)) -> bool {
     )
 }
 
-/// Default proposed hold time in seconds (RFC 4271 §4.2 suggested value).
+/// Default proposed hold time in seconds (RFC 4271 §10 suggested value).
 /// Single source of truth for the daemon default — other crates (e.g. the
 /// gRPC neighbor service's send-hold-time validation) reuse this rather
 /// than re-hardcoding 90.
@@ -84,8 +85,9 @@ pub struct PeerConfig {
     /// RFC 4271 §4.2). The embedding application must enforce this range:
     /// the FSM sends the configured value in OPEN without validating it.
     pub hold_time: u16,
-    /// Minimum hold time accepted from the peer. When configured, a peer
-    /// proposal of zero is also rejected.
+    /// Minimum hold time accepted from the peer. An OPEN proposing a value
+    /// below this minimum is rejected with Unacceptable Hold Time; a non-zero
+    /// minimum therefore rejects zero as well.
     pub min_hold_time: Option<u16>,
     /// Send hold time in seconds (RFC 9687): tear the session down when
     /// outbound BGP data cannot be handed to the peer's TCP stream for
@@ -99,7 +101,8 @@ pub struct PeerConfig {
     /// at 300 seconds. Zero produces zero-second timer actions rather than
     /// disabling retries. The FSM does not validate this field.
     pub connect_retry_secs: u32,
-    /// Address families to advertise in OPEN capabilities.
+    /// Address families to advertise in OPEN capabilities. IPv4 unicast is
+    /// suppressed when [`Self::disable_ipv4_unicast`] is set.
     pub families: Vec<(Afi, Safi)>,
     /// Configured families whose negotiation is mandatory. An empty list
     /// preserves RFC 4760 partial-intersection behavior.
@@ -120,16 +123,21 @@ pub struct PeerConfig {
     pub add_path_receive: bool,
     /// Advertise multiple paths per prefix to this peer (RFC 7911).
     pub add_path_send: bool,
-    /// Maximum paths per prefix to advertise (0 = unlimited).
+    /// Maximum paths per prefix to advertise (0 = unlimited); the peer's
+    /// Paths-Limit may lower the effective cap.
     pub add_path_send_max: u32,
-    /// Preferred maximum paths to receive per Add-Path family (0 = do not advertise).
+    /// Preferred maximum paths to receive per Add-Path family (0 = do not
+    /// advertise). Advertised only when Add-Path receive is enabled.
     pub paths_limit_receive_max: u16,
-    /// Local BGP Role advertised to this eBGP peer (RFC 9234).
+    /// Local BGP Role advertised in OPEN via capability 9 (RFC 9234).
+    /// Intended for eBGP sessions; the FSM advertises it whenever set.
     pub local_role: Option<BgpRole>,
-    /// Require the peer to advertise a compatible BGP Role.
+    /// Require the peer to advertise a compatible BGP Role. Only enforced
+    /// when [`Self::local_role`] is set.
     pub strict_role: bool,
     /// Advertise willingness to receive Address-Prefix ORF entries from this
-    /// peer and apply them to our outbound advertisements (RFC 5291/5292).
+    /// peer on each configured unicast family and apply them to our outbound
+    /// advertisements (RFC 5291/5292).
     pub prefix_orf_receive: bool,
     /// Never treat IPv4 unicast as available on this session (IPv6-only
     /// peering). When set, IPv4 unicast is excluded from our advertised
@@ -176,7 +184,7 @@ impl Default for PeerConfig {
 }
 
 impl PeerConfig {
-    /// Construct a `PeerConfig` for an IPv4-unicast eBGP peer with default
+    /// Construct a `PeerConfig` with IPv4 unicast configured and default
     /// optional settings.
     ///
     /// Sets `families` to `[(Afi::Ipv4, Safi::Unicast)]`. Because `PeerConfig`
@@ -196,9 +204,8 @@ impl PeerConfig {
     }
 
     /// The configured families minus IPv4 unicast when
-    /// `disable_ipv4_unicast` is set — the family set every advertised
-    /// capability and the negotiation intersection derive from. With the
-    /// flag clear this is exactly `families`.
+    /// `disable_ipv4_unicast` is set. The OPEN advertises these families and
+    /// negotiation intersects them with the peer's.
     #[must_use]
     pub fn effective_families(&self) -> Vec<(Afi, Safi)> {
         self.families

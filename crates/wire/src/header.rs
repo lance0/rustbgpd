@@ -66,18 +66,20 @@ pub struct BgpHeader {
 }
 
 impl BgpHeader {
-    /// Decode a BGP header from a buffer. Validates marker, length, and type.
-    /// Advances the buffer by 19 bytes on success.
+    /// Decode a BGP header from a buffer. Validates marker, length, message
+    /// type, and per-type length bounds. Advances the buffer by 19 bytes on
+    /// success; on error the buffer may be partially consumed.
     ///
     /// `max_message_len` is the negotiated maximum message length: 4096
     /// normally, or 65535 when Extended Messages (RFC 8654) has been
-    /// negotiated. OPEN and KEEPALIVE are excluded by RFC 8654 and remain
-    /// capped at 4096 regardless of the supplied session limit.
+    /// negotiated. OPEN stays capped at 4096 and KEEPALIVE must be exactly 19
+    /// bytes regardless of the supplied session limit.
     ///
     /// # Errors
     ///
     /// Returns a [`DecodeError`] if the buffer is too short, the marker is
-    /// invalid, the length is out of range, or the message type is unknown.
+    /// invalid, the length is out of range, the message type is unknown, or
+    /// the length violates the message type's bounds.
     pub fn decode(buf: &mut impl Buf, max_message_len: u16) -> Result<Self, DecodeError> {
         if buf.remaining() < HEADER_LEN {
             return Err(DecodeError::Incomplete {
@@ -110,6 +112,7 @@ impl BgpHeader {
     }
 
     /// Encode a BGP header into a buffer.
+    /// Writes the fields as stored without validation.
     pub fn encode(&self, buf: &mut impl BufMut) {
         buf.put_slice(&MARKER);
         buf.put_u16(self.length);
@@ -124,9 +127,10 @@ impl BgpHeader {
 /// available. Returns `Err` if the header is malformed.
 ///
 /// `max_message_len` is the negotiated maximum message length: 4096
-/// normally, or 65535 when Extended Messages (RFC 8654) has been negotiated.
-/// OPEN and KEEPALIVE remain capped at 4096 and are rejected here before a
-/// framing caller buffers the declared body.
+/// normally, or 65535 when Extended Messages (RFC 8654) has been
+/// negotiated. OPEN stays capped at 4096 and KEEPALIVE must be exactly 19
+/// bytes; both are rejected here before a framing caller buffers the
+/// declared body.
 ///
 /// Does not advance the buffer. After `Ok(Some(length))`, wait until
 /// `buf.len() >= usize::from(length)` before splitting off the frame.
@@ -134,7 +138,8 @@ impl BgpHeader {
 /// # Errors
 ///
 /// Returns a [`DecodeError`] if the marker is invalid, the length is out
-/// of range, or the message type is unknown.
+/// of range, the message type is unknown, or the length violates the
+/// message type's bounds.
 pub fn peek_message_length(buf: &[u8], max_message_len: u16) -> Result<Option<u16>, DecodeError> {
     if buf.len() < HEADER_LEN {
         return Ok(None);

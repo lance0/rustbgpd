@@ -126,7 +126,9 @@ pub struct CoveringVrp {
     pub max_len: u8,
     /// Authorized origin AS number. AS0 rows remain visible for diagnostics.
     pub origin_asn: u32,
-    /// Whether this row authorizes the queried prefix and nonzero origin ASN.
+    /// Whether this row matches the queried origin ASN and route length:
+    /// true when the row's origin equals the queried nonzero ASN and the route
+    /// length is at most `max_len`.
     pub authorizes: bool,
 }
 
@@ -139,19 +141,24 @@ pub struct CoveringVrps {
     pub omitted: u64,
 }
 
-/// Hard bound used by the public covering-VRP diagnostic surface.
+/// Maximum number of rows [`VrpTable::covering_vrps`] returns; larger
+/// `limit` values are clamped to this bound.
 pub const MAX_COVERING_VRPS: usize = 256;
 
 /// A single Validated ROA Payload entry from an RPKI cache.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VrpEntry {
-    /// Network address (IPv4 or IPv6).
+    /// Network address (IPv4 or IPv6). Host bits are cleared when the entry is
+    /// added to a [`VrpTable`].
     pub prefix: IpAddr,
-    /// Prefix length of the ROA.
+    /// Prefix length of the ROA in bits. [`VrpTable::new`] skips IPv4 entries
+    /// above 32 and IPv6 entries above 128.
     pub prefix_len: u8,
-    /// Maximum prefix length authorized by the ROA.
+    /// Maximum prefix length authorized by the ROA in bits. [`VrpTable::new`]
+    /// does not check it; a value above the family width acts like that width.
     pub max_len: u8,
-    /// Authorized origin AS number.
+    /// Authorized origin AS number. A VRP with AS 0 never matches a route
+    /// (RFC 6811 §2), but remains visible in covering-VRP rows.
     pub origin_asn: u32,
 }
 
@@ -161,6 +168,8 @@ impl PartialOrd for VrpEntry {
     }
 }
 
+/// Orders by address family (IPv4 before IPv6), address bytes, `prefix_len`,
+/// `max_len`, then `origin_asn`.
 impl Ord for VrpEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Sort by address family, then address bytes, then prefix_len, max_len, origin_asn
@@ -228,9 +237,10 @@ fn mask_v6(addr: Ipv6Addr, len: u8) -> u128 {
 /// Built once from a set of entries, then shared via `Arc`. Storage is a
 /// family-split, prefix-length-bucketed index (see the module docs); `v4` has 33
 /// buckets (lengths `0..=32`), `v6` has 129 (`0..=128`), each sorted by network.
-/// `v4_count`/`v6_count` are the exact-deduped *input* counts (the source for the
-/// `rpki_vrp_count` metric); they are tracked separately from the index, which
-/// compresses duplicate authorizations.
+/// `v4_count`/`v6_count` are the exact-deduped counts of valid *input* entries
+/// (the source for the `rpki_vrp_count` metric), taken before host-bit masking
+/// and duplicate-origin compression; they are tracked separately from the
+/// index, which compresses duplicate authorizations.
 #[derive(PartialEq, Eq)]
 pub struct VrpTable {
     v4_count: usize,
@@ -348,10 +358,12 @@ fn build_lengths<N>(buckets: &[Vec<VrpGroup<N>>]) -> Vec<u8> {
 impl VrpTable {
     /// Build a new VRP table from a set of entries.
     ///
-    /// Entries are exact-deduplicated for the count metrics; malformed entries
-    /// (`prefix_len > 32` for IPv4 / `> 128` for IPv6) are skipped so bucket
-    /// indexing cannot panic. The index then compresses duplicate origin ASNs
-    /// per network to the largest `max_len`.
+    /// Valid entries are sorted and exact-deduplicated for the count metrics;
+    /// malformed entries (`prefix_len > 32` for IPv4 / `> 128` for IPv6) are
+    /// skipped and not counted so bucket indexing cannot panic. Host bits in
+    /// `prefix` are masked off before indexing. The index then compresses
+    /// duplicate origin ASNs per network to the largest `max_len`; `max_len`
+    /// itself is not range-checked.
     #[must_use]
     pub fn new(mut entries: Vec<VrpEntry>) -> Self {
         entries.sort();
@@ -425,6 +437,9 @@ impl VrpTable {
 
     /// Validate a route prefix with an optional RFC 6811 §2 origin ASN.
     ///
+    /// Returns `NotFound` if no VRP covers the prefix, `Valid` if a covering
+    /// VRP matches a nonzero origin ASN and `max_len`, and `Invalid` otherwise.
+    ///
     /// When `origin_asn` is `None` (RFC 6811 §2 origin `NONE`, e.g., a path
     /// whose final segment is an `AS_SET`) or `Some(0)` (RFC 6811 §2: no
     /// route can be matched by a VRP whose ASN is zero), no VRP can authorize
@@ -488,10 +503,9 @@ impl VrpTable {
     ///
     /// Authorizing rows are retained first in descending prefix-length order.
     /// Remaining rows follow in descending prefix-length and ascending-ASN
-    /// order. The implementation visits only the route's ancestor buckets and
-    /// never builds or sorts an unbounded intermediate collection. `limit` is
-    /// capped at [`MAX_COVERING_VRPS`]. AS0 rows remain visible but never
-    /// authorize a route.
+    /// order. `limit` is capped at [`MAX_COVERING_VRPS`], so at most that many
+    /// rows are returned and `omitted` counts the rest. AS0 rows remain visible
+    /// but never authorize a route; with `origin_asn` zero no row authorizes.
     #[must_use]
     pub fn covering_vrps(&self, prefix: &Prefix, origin_asn: u32, limit: usize) -> CoveringVrps {
         let limit = limit.min(MAX_COVERING_VRPS);
@@ -603,25 +617,26 @@ impl VrpTable {
         }
     }
 
-    /// Total number of VRP entries (exact-deduped input count).
+    /// Total number of exact-deduped valid input entries (malformed entries
+    /// are not counted and duplicate origin ASNs are not compressed).
     #[must_use]
     pub fn len(&self) -> usize {
         self.v4_count + self.v6_count
     }
 
-    /// Whether the table has no entries.
+    /// Whether the table has no valid VRP entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.v4_count == 0 && self.v6_count == 0
     }
 
-    /// Number of IPv4 VRP entries.
+    /// Number of exact-deduped valid IPv4 input entries.
     #[must_use]
     pub fn v4_count(&self) -> usize {
         self.v4_count
     }
 
-    /// Number of IPv6 VRP entries.
+    /// Number of exact-deduped valid IPv6 input entries.
     #[must_use]
     pub fn v6_count(&self) -> usize {
         self.v6_count

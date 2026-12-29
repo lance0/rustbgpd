@@ -41,11 +41,12 @@ impl ErrorDisposition {
 /// cannot be reliably located). `ATOMIC_AGGREGATE` and `AGGREGATOR` use
 /// attribute-discard for their RFC 7606 §7.6/§7.7 length errors; the BGP-LS
 /// Attribute uses attribute-discard for contained TLV-framing errors
-/// (RFC 9552 §8.2.2). Optional/Transitive class conflicts are upgraded
-/// separately to treat-as-withdraw per RFC 7606 §3(c); Partial-only
-/// `ORIGINATOR_ID` / `CLUSTER_LIST` errors retain the neighbor-specific
-/// disposition above. Everything else — including `AS_PATH` (§7.2) — is
-/// treat-as-withdraw.
+/// (RFC 9552 §8.2.2). `AS4_PATH` and `AS4_AGGREGATOR` are attribute-discard
+/// (RFC 6793 §6), as are `BFD_DISCRIMINATOR`, `NHC`, `PREFIX_SID`, and
+/// `BIER`. Optional/Transitive class conflicts are upgraded separately to
+/// treat-as-withdraw per RFC 7606 §3(c); Partial-only `ORIGINATOR_ID` /
+/// `CLUSTER_LIST` errors retain the neighbor-specific disposition above.
+/// Everything else — including `AS_PATH` (§7.2) — is treat-as-withdraw.
 #[must_use]
 pub fn malformed_attr_disposition(type_code: u8, is_ibgp: bool) -> ErrorDisposition {
     match type_code {
@@ -97,7 +98,8 @@ pub struct UpdateValidationError {
 #[non_exhaustive]
 pub struct UpdateValidationOptions {
     /// Permit an IPv6 link-local primary next-hop only for IPv4 unicast
-    /// `MP_REACH_NLRI`. This is intentionally opt-in: ordinary IPv6 next-hop
+    /// `MP_REACH_NLRI` whose companion link-local next hop carries the same
+    /// address. This is intentionally opt-in: ordinary IPv6 next-hop
     /// validation remains strict, and callers must have already established the
     /// session scope/interface needed to resolve the link-local address.
     pub allow_ipv4_link_local_mp_reach_next_hop: bool,
@@ -124,9 +126,15 @@ const MANDATORY_ATTRS: &[u8] = &[attr_type::ORIGIN, attr_type::AS_PATH];
 /// `has_body_nlri` — true if the UPDATE carries IPv4 NLRI in the body fields.
 /// `is_ebgp` — true if the session is external BGP.
 ///
+/// Checks duplicate attribute types, unrecognized well-known attributes,
+/// mandatory attributes when NLRI is present, `NEXT_HOP` and `MP_REACH_NLRI`
+/// next hops, and empty `AS_PATH` segments. `FlowSpec` next hops (SAFI 133 and
+/// 134) are not checked, because RFC 8955 §4 tells receivers to ignore them.
+///
 /// # Errors
 ///
-/// Returns an `UpdateError` with the appropriate subcode and data.
+/// Returns an `UpdateError` with the subcode, NOTIFICATION data, and RFC 7606
+/// disposition for the first error found.
 pub fn validate_update_attributes(
     attrs: &[PathAttribute],
     has_nlri: bool,

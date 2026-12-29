@@ -5,7 +5,9 @@ use std::collections::HashMap;
 pub struct AspaRecord {
     /// Customer ASN whose provider set this record describes.
     pub customer_asn: u32,
-    /// Authorized provider ASNs, sorted ascending and deduplicated.
+    /// Authorized provider ASNs. [`AspaTable::new`] sorts and deduplicates
+    /// them. AS 0 alone means the customer has no provider; next to other
+    /// ASNs it is dropped.
     pub provider_asns: Vec<u32>,
 }
 
@@ -55,13 +57,16 @@ impl AspaTable {
     /// Return the sorted, deduplicated merged provider set for a customer.
     ///
     /// `None` means no attestation; `Some(&[])` is a present empty set.
-    /// AS 0 appears only as the sole provider.
+    /// AS 0 appears only as the sole provider (an AS0 ASPA).
     #[must_use]
     pub fn providers(&self, customer: u32) -> Option<&[u32]> {
         self.records.get(&customer).map(Vec::as_slice)
     }
 
     /// Check whether `provider` is an authorized provider of `customer`.
+    ///
+    /// AS 0 in an AS0 ASPA is a listed value, so asking about provider 0
+    /// returns `ProviderPlus`. AS 0 is not valid in an `AS_PATH` (RFC 7607).
     #[must_use]
     pub fn authorized(&self, customer: u32, provider: u32) -> ProviderAuth {
         match self.records.get(&customer) {
@@ -76,7 +81,8 @@ impl AspaTable {
         }
     }
 
-    /// Number of customer ASNs with ASPA records.
+    /// Number of customer ASNs with ASPA records, including records with an
+    /// empty provider set.
     #[must_use]
     pub fn len(&self) -> usize {
         self.records.len()

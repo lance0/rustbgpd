@@ -1,7 +1,8 @@
 //! RTR protocol (RFC 8210 / draft-ietf-sidrops-8210bis) PDU codec.
 //!
 //! Encode/decode for the RPKI-to-Router protocol, versions 1 and 2.
-//! Version 2 adds ASPA PDU (type 11) support.
+//! Version 2 adds ASPA PDU (type 11) support and rejects nonzero host bits in
+//! Prefix PDUs on decode.
 //! Used by [`super::rtr_client`] to communicate with RPKI cache validators.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -67,11 +68,13 @@ pub enum RtrPdu {
     },
     /// Server → Client: IPv4 VRP entry (type 4).
     Ipv4Prefix {
-        /// 1 = announce, 0 = withdraw.
+        /// Flags byte; lowest-order bit: 1 = announce, 0 = withdraw.
+        /// Other bits are reserved and ignored on decode.
         flags: u8,
-        /// Prefix length in bits.
+        /// Prefix length in bits (0..=32).
         prefix_len: u8,
-        /// Maximum prefix length for this ROA.
+        /// Maximum prefix length for this ROA (at least `prefix_len` and at
+        /// most 32).
         max_len: u8,
         /// IPv4 prefix address.
         prefix: Ipv4Addr,
@@ -80,11 +83,13 @@ pub enum RtrPdu {
     },
     /// Server → Client: IPv6 VRP entry (type 6).
     Ipv6Prefix {
-        /// 1 = announce, 0 = withdraw.
+        /// Flags byte; lowest-order bit: 1 = announce, 0 = withdraw.
+        /// Other bits are reserved and ignored on decode.
         flags: u8,
-        /// Prefix length in bits.
+        /// Prefix length in bits (0..=128).
         prefix_len: u8,
-        /// Maximum prefix length for this ROA.
+        /// Maximum prefix length for this ROA (at least `prefix_len` and at
+        /// most 128).
         max_len: u8,
         /// IPv6 prefix address.
         prefix: Ipv6Addr,
@@ -104,7 +109,8 @@ pub enum RtrPdu {
         /// Cache expiration interval (seconds).
         expire: u32,
     },
-    /// Server → Client: cache unavailable, do full reset (type 8).
+    /// Server → Client: cache cannot supply the requested incremental update;
+    /// the client should reset or switch caches (type 8).
     CacheReset,
     /// Both directions: error report (type 10).
     ErrorReport {
@@ -115,27 +121,32 @@ pub enum RtrPdu {
         /// Human-readable error text.
         text: String,
     },
-    /// Server → Client: ASPA record (type 11, RTR v2 only).
+    /// Server → Client: ASPA PDU (type 11, RTR v2 only).
     Aspa {
-        /// 1 = announce, 0 = withdraw.
+        /// Flags byte; lowest-order bit: 1 = announce, 0 = withdraw.
+        /// Other bits are reserved and ignored on decode.
         flags: u8,
         /// Customer ASN.
         customer_asn: u32,
-        /// Authorized provider ASNs (sorted ascending).
+        /// Authorized provider ASNs in wire order. The protocol requires
+        /// increasing order for announcements; the codec does not validate or
+        /// sort the list.
         provider_asns: Vec<u32>,
     },
-    /// Server → Client: `BGPsec` router key (type 9, RFC 8210 §5.10 and
-    /// 8210bis), defined in protocol versions 1 and 2. The client decodes it
-    /// so its framing is checked like any other PDU, then ignores it: this
-    /// router does not validate `BGPsec` paths.
+    /// Server → Client: `BGPsec` router key (type 9, RFC 8210 §5.10;
+    /// 8210bis §5.11), defined in protocol versions 1 and 2. The client
+    /// decodes it so its framing is checked like any other PDU, then ignores
+    /// it: this router does not validate `BGPsec` paths.
     RouterKey {
-        /// 1 = announce, 0 = withdraw.
+        /// Flags byte; lowest-order bit: 1 = announce, 0 = withdraw.
+        /// Other bits are reserved and ignored on decode.
         flags: u8,
         /// Subject Key Identifier of the router key (20 octets).
         ski: [u8; 20],
         /// AS number the router key belongs to.
         asn: u32,
-        /// DER-encoded `SubjectPublicKeyInfo`, including its tag and length.
+        /// DER-encoded `SubjectPublicKeyInfo`, including its tag and length;
+        /// decode requires a definite-length SEQUENCE that fills the PDU.
         spki: Vec<u8>,
     },
 }
@@ -179,7 +190,8 @@ pub enum RtrDecodeError {
     /// Invalid PDU or nested field length, including Router Key framing.
     #[error("invalid PDU length")]
     InvalidLength,
-    /// Prefix length or max-length out of range, or nonzero host bits on v2.
+    /// Prefix or max length out of range for the family, max length below
+    /// prefix length, or nonzero host bits on v2.
     #[error("invalid prefix")]
     InvalidPrefix,
     /// Error report text is not valid UTF-8.
@@ -288,7 +300,9 @@ fn prefix_host_bits_are_zero(octets: &[u8], prefix_len: u8) -> bool {
 impl RtrPdu {
     /// Peek at a buffer to determine the total PDU length.
     ///
-    /// Returns `None` if fewer than 8 bytes (minimum header) are available.
+    /// Returns the raw 32-bit big-endian Length field without validating the
+    /// version, type, or minimum length. Returns `None` if fewer than 8 bytes
+    /// (minimum header) are available.
     #[must_use]
     pub fn peek_length(buf: &[u8]) -> Option<u32> {
         if buf.len() < 8 {
@@ -299,7 +313,9 @@ impl RtrPdu {
 
     /// Decode a single RTR PDU from a byte buffer.
     ///
-    /// Returns the parsed PDU and number of bytes consumed.
+    /// Returns the parsed PDU and number of bytes consumed; bytes after the
+    /// frame are left unconsumed. Does not enforce the protocol's 65,535-octet
+    /// PDU length ceiling.
     ///
     /// # Errors
     ///
@@ -536,6 +552,9 @@ impl RtrPdu {
     /// Encode this PDU into a byte buffer using the default version for each
     /// PDU type (v1 for standard PDUs, v2 for ASPA).
     ///
+    /// Writes field values verbatim: it does not validate prefix lengths,
+    /// reserved flag bits, or the protocol's 65,535-octet PDU ceiling.
+    ///
     /// # Errors
     /// Returns [`RtrEncodeError::LengthOverflow`] if a variable-length
     /// PDU would exceed RTR's 32-bit length fields.
@@ -549,6 +568,10 @@ impl RtrPdu {
     }
 
     /// Encode this PDU with an explicit protocol version byte.
+    ///
+    /// Writes `version` verbatim without checking that it is supported or that
+    /// it defines this PDU type, and does not validate field values or the
+    /// protocol's 65,535-octet PDU ceiling.
     ///
     /// # Errors
     /// Returns [`RtrEncodeError::LengthOverflow`] if a variable-length
