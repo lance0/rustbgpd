@@ -388,8 +388,15 @@ Check one shared prefix with `show bgp ipv4 unicast 100.64.0.1/32` on FRR
 or `show route table igp4 for 100.64.0.1 all` on BIRD (use your table).
 For **each** reflector, look for two different, resolvable next hops
 (`10.239.0.11` and `10.239.0.12` here). Two path IDs can still point to
-one exit. The client can switch locally once its IGP loses the preferred
-next hop. Add-Path itself does not detect failure.
+one exit. If the backup exit runs a lower `LOCAL_PREF` and learns the
+primary exit's route from the reflector, the backup exit suppresses its
+own route unless you enable best-external or Add-Path transmit on the
+backup exit (with `receive = true` on the reflector). Without that,
+clients learn the backup only after the backup exit's own IGP drops the
+failed primary and it re-advertises; Add-Path on the reflector still
+forwards that route at once rather than waiting for the primary's hold
+and GR timers. The client can switch locally once its IGP loses the
+preferred next hop. Add-Path itself does not detect failure.
 
 **Detect a silent exit faster.** [BFD is alpha](../reference/stability.md#narrow-stable-daemon-surface).
 Define this profile once on each reflector. A new profile requires a restart.

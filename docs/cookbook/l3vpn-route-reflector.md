@@ -185,8 +185,28 @@ track table growth as VPNs are provisioned.
 
 **Both reflectors send the same unreachable PE.** Follow
 [Prepare for the failure of an exit](route-reflector.md#prepare-for-the-failure-of-an-exit).
-Check Add-Path for the VPN family itself. For the same RD and prefix,
-verify both PE next hops and their labels, then test traffic in the VRF.
+A dual-homed VRF with a distinct RD per PE already reflects both exits
+as separate NLRIs, so clients fail over as soon as the IGP removes the
+dead PE loopback. When both PEs share one RD, check Add-Path for the
+VPN family itself; otherwise both reflectors advertise only the higher
+`LOCAL_PREF` PE until its BGP session expires, or indefinitely if the
+session stays up over another path. For the same RD and prefix, verify
+both PE next hops and their labels, then test traffic in the VRF.
+
+**Sharing one reflector pair between unicast and labeled unicast.**
+Some clients (including FRR 10.7.1) refuse to activate `ipv4 unicast`
+and `ipv4 labeled-unicast` on the same BGP session. Separating labeled
+unicast onto a second IPv4 loopback on the reflector requires omitting
+`listen_addresses`, which accepts at most one IPv4 address, and setting
+the outgoing source address in the host routing table. The other way is
+to carry labeled unicast over an IPv6 session.
+
+**Draining an iBGP exit with `GRACEFUL_SHUTDOWN` (`65535:0`).**
+`honor_graceful_shutdown` applies only to eBGP imports (RFC 8326 §4.1).
+When draining a border router or PE for planned maintenance, lower
+`LOCAL_PREF` (for example to `0`) on the router itself alongside or
+instead of tagging `65535:0`, or add an explicit iBGP import policy on
+the reflector matching `65535:0`.
 
 **The trial RR gets fewer routes than the incumbent.** Check membership
 in both directions. A deny-all export policy on the trial RR also blocks
