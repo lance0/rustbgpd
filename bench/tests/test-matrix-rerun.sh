@@ -36,7 +36,8 @@ outcome $'DID NOT FINISH: the leg was interrupted\tno session milestone' '' ''
 # One CPU is too few for either mode; the refusal says what is needed.
 mkdir "$tmp/bin"
 printf '#!/bin/sh\necho 1\n' >"$tmp/bin/nproc"
-chmod +x "$tmp/bin/nproc"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/docker"
+chmod +x "$tmp/bin/nproc" "$tmp/bin/docker"
 for mode in '' --smoke; do
     need=32
     [ -z "$mode" ] || need=4
@@ -151,7 +152,12 @@ cat >"$tmp/stubs/docker" <<'EOF'
 case $1 in
     build | pull) log-lock build ;;
     image) echo "${STUB_IMAGE:-sha256:one}" ;;
-    rm) shift 2; for name; do echo "rm $name" >>"$STUB_LOG"; done ;;
+    rm)
+        if [ -n "${STUB_MARKER:-}" ]; then
+            touch "$STUB_MARKER.cleanup"
+            while [ ! -e "$STUB_MARKER.continue" ]; do sleep 0.05; done
+        fi
+        shift 2; for name; do echo "rm $name" >>"$STUB_LOG"; done ;;
 esac
 EOF
 printf '#!/bin/sh\necho rustc 1.100.0\n' >"$tmp/stubs/rustc"
@@ -316,6 +322,10 @@ pid=$!
 for _ in $(seq 1 100); do [ -e "$tmp/started" ] && break; sleep 0.05; done
 [ -e "$tmp/started" ]
 kill -INT -- "-$pid"
+for _ in $(seq 1 100); do [ -e "$tmp/started.cleanup" ] && break; sleep 0.05; done
+[ -e "$tmp/started.cleanup" ]
+kill -INT -- "-$pid"
+touch "$tmp/started.continue"
 rc=0
 wait "$pid" || rc=$?
 [ "$rc" = 130 ]
@@ -365,7 +375,7 @@ scale=$fake/bench/scale
 mkdir -p "$scale/reloadstall"
 cp "$root"/bench/scale/{host-quiet,provenance,cgroup-memory}.sh "$scale/"
 cp "$root"/bench/scale/matrix/{run-matrix.sh,verify-provenance.py} "$scale/matrix/"
-touch "$scale"/reloadstall/gen-{,bird-}scenario.py
+touch "$scale"/reloadstall/gen-{,bird-,obgpd-,gobgp-}scenario.py
 for stub in "$fake/target/release/rustbgpd" "$fake/target/scale/reloadstall" "$scale/matrix/rss-sampler.sh"; do
     cat >"$stub" <<'EOF'
 #!/bin/sh
@@ -381,7 +391,16 @@ cat >"$tmp/stubs/docker" <<'EOF'
 #!/bin/sh
 case $1 in
     image) printf 'sha256:%064d\n' 0 ;;
-    run) touch "$ARTIFACTS_DIR/$4.running" ;;
+    run)
+        [ "$5 $6 $7" = "--network=host --ulimit nofile=65536:65536" ] || exit 1
+        case $4 in
+            *-bird) [ "${10} ${11} ${12}" = "sha256:$(printf '%064d' 0) bird -f" ] || exit 1 ;;
+        esac
+        touch "$ARTIFACTS_DIR/$4.running"
+        if [ -n "${FAIL_RUN:-}" ]; then
+            touch "$ARTIFACTS_DIR/lost-reply"
+            exit 1
+        fi ;;
     inspect) echo "$CONTAINER_PID" ;;
     rm) rm -f "$ARTIFACTS_DIR/$3.running" ;;
     *) exit 1 ;;
@@ -397,14 +416,16 @@ import sys
 import time
 
 tmp, driver = map(Path, sys.argv[1:])
-for cell, sig in (("rustbgpd", signal.SIGINT), ("bird", signal.SIGTERM)):
+for cell, sig in (("rustbgpd", signal.SIGINT), ("bird", signal.SIGTERM),
+                  ("openbgpd", signal.SIGINT), ("gobgp", signal.SIGINT)):
     out = tmp / cell
     prefix = f"mx-{os.getpid()}"
-    state = out / f"{prefix}-bird.running"
+    name = "obgpd" if cell == "openbgpd" else cell
+    state = out / f"{prefix}-{name}.running"
     with subprocess.Popen(["sleep", "90"]) as external:
         env = dict(os.environ, MATRIX_SMOKE="1", MATRIX_NAME_PREFIX=prefix,
                    ARTIFACTS_DIR=str(out), RUSTBGPD_TOOLCHAIN_MEMENTO=str(tmp / "memento"),
-                   CONTAINER_PID=str(external.pid))
+                   CONTAINER_PID=str(external.pid), COMPETITOR_GENERATION="rerun")
         runner = subprocess.Popen(["env", "--default-signal=INT", "bash", driver, cell],
                                   env=env, start_new_session=True)
         try:
@@ -415,7 +436,7 @@ for cell, sig in (("rustbgpd", signal.SIGINT), ("bird", signal.SIGTERM)):
             while not all(p.exists() and p.stat().st_size for p in children):
                 assert runner.poll() is None and time.monotonic() < deadline, cell
                 time.sleep(.05)
-            if cell == "bird":
+            if cell != "rustbgpd":
                 assert state.exists()
             if sig == signal.SIGINT:
                 os.killpg(runner.pid, sig)  # Ctrl-C reaches the foreground group.
@@ -435,5 +456,16 @@ for cell, sig in (("rustbgpd", signal.SIGINT), ("bird", signal.SIGTERM)):
             external.wait(timeout=5)
             runner.wait(timeout=5)
             shutil.rmtree(f"/tmp/{prefix}-{cell}", ignore_errors=True)
+
+# A detached run can start the container and lose the reply.
+out = tmp / "failed-start"
+try:
+    subprocess.run(["bash", driver, "bird"], check=True, timeout=10,
+                   env=dict(env, ARTIFACTS_DIR=str(out), FAIL_RUN="1"))
+    assert (out / "lost-reply").exists()
+    assert (out / "bird/status").read_text().startswith("fail rc=1 ")
+    assert not (out / f"{prefix}-bird.running").exists()
+finally:
+    shutil.rmtree(f"/tmp/{prefix}-bird", ignore_errors=True)
 PY
 echo 'matrix rerun kit: ok'

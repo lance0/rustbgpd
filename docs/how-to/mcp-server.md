@@ -167,7 +167,7 @@ supply it, for example `deadline_exceeded` when the response times out.
 | Tool | Question it answers |
 |------|---------------------|
 | `rbgp_list_peers` | Which neighbors are down, near a limit or holding stale routes? |
-| `rbgp_get_health` | Does the daemon answer? |
+| `rbgp_get_health` | Does the daemon answer? Which version is running? `daemon_version` matches the `version` label on `bgp_build_info` when the daemon exports it. |
 | `rbgp_explain_export` | Which export gates does the selected path pass for this peer? |
 | `rbgp_explain_import` | Why was this prefix from this peer accepted or rejected? |
 | `rbgp_explain_best_path` | Which path won for this prefix, and why? |

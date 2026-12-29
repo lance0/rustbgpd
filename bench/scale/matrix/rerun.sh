@@ -149,13 +149,16 @@ preflight() {
         bad "$mem GiB of memory available, need $MIN_MEM_GIB" 'free memory or use a larger host'
 
     if command -v docker >/dev/null; then
-        if ! docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null); then
+        if ! docker_root=$(timeout -k 5 30 docker info --format '{{.DockerRootDir}}' 2>/dev/null); then
             docker_root=''
             bad 'the Docker daemon is not reachable' 'start Docker and add your user to the docker group'
         else
-            docker buildx version >/dev/null 2>&1 ||
+            timeout -k 5 30 docker buildx version >/dev/null 2>&1 ||
                 bad 'docker buildx is missing' 'install the Docker buildx plugin'
-            for name in $(docker ps -a --filter 'name=^/rbgp-rerun-' --format '{{.Names}}'); do
+            local names
+            names=$(timeout -k 5 30 docker ps -a --filter 'name=^/rbgp-rerun-' --format '{{.Names}}') ||
+                bad 'cannot list matrix containers' 'check the Docker daemon'
+            for name in $names; do
                 bad "the container $name exists" "wait for the run that owns it, or docker rm -f $name if a killed run left it"
             done
         fi
@@ -256,7 +259,7 @@ builds() {
     local image id
     (cd "$REPO" && sha256sum target/release/rustbgpd target/release/rbgp target/scale/reloadstall) || return 1
     for image in "${IMAGES[@]}"; do
-        id=$(docker image inspect --format '{{.Id}}' "$image") || return 1
+        id=$(timeout -k 5 30 docker image inspect --format '{{.Id}}' "$image") || return 1
         echo "$id  $image"
     done
 }
@@ -343,7 +346,7 @@ exec {RUSTBGPD_HOST_LOCK_FD}>&-
     uname -srm
     lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket|NUMA node\(s\))' || true
     grep -E '^(MemTotal|SwapTotal)' /proc/meminfo
-    docker version --format 'Docker {{.Server.Version}}'
+    timeout -k 5 30 docker version --format 'Docker {{.Server.Version}}'
     head -n1 "$OUT/toolchain.txt"
     for key in net/core/somaxconn net/ipv4/tcp_rmem net/ipv4/tcp_wmem net/ipv4/tcp_mem; do
         echo "${key//\//.} = $(cat "/proc/sys/$key")"
@@ -351,8 +354,16 @@ exec {RUSTBGPD_HOST_LOCK_FD}>&-
     cat "$OUT/builds.txt"
 } >"$OUT/environment.txt"
 
-trap 'docker rm -f "$PREFIX-bird" "$PREFIX-obgpd" "$PREFIX-gobgp" >/dev/null 2>&1 || true
-rm -rf "/tmp/$PREFIX-"{rustbgpd,bird,openbgpd,gobgp}' EXIT
+cleanup() {
+    trap '' INT TERM
+    timeout -k 5 30 docker rm -f "$PREFIX-bird" "$PREFIX-obgpd" "$PREFIX-gobgp" >/dev/null 2>&1 || {
+        case $? in
+            124|137) echo "Docker cleanup timed out; check for remaining containers with prefix $PREFIX." >&2 ;;
+        esac
+    }
+    rm -rf "/tmp/$PREFIX-"{rustbgpd,bird,openbgpd,gobgp}
+}
+trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 export N_PEERS=$PEERS TOTAL_PREFIXES=$PREFIXES RELOADS CONTROL_SECS=$CONTROL PORT BIRD_THREADS

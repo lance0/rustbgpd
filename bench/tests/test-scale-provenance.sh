@@ -263,17 +263,7 @@ for cell, main_config, server_pattern, neighbor_pattern, marker in (
     assert marker in (out / "gen-a.conf").read_text(), cell
 PY
 
-# shellcheck disable=SC2016 # searching for literal shell source
-grep -Fq 'docker run -d --name "$container" --network=host' \
-  "$root/bench/scale/matrix/run-matrix.sh"
-# shellcheck disable=SC2016 # searching for literal shell source
-grep -Fq '"$image_id" bird -f' "$root/bench/scale/matrix/run-matrix.sh"
-# shellcheck disable=SC2016 # searching for literal shell source
-bird_recipe=$(sed -n '/^    bird)$/,/^    openbgpd)$/p' "$root/bench/scale/matrix/run-matrix.sh")
-[[ $bird_recipe == *"--ulimit nofile=65536:65536"* ]]
-# shellcheck disable=SC2016 # searching for literal shell source
-openbgpd_recipe=$(sed -n '/^    openbgpd)$/,/^    \*)$/p' "$root/bench/scale/matrix/run-matrix.sh")
-[[ $openbgpd_recipe == *"--ulimit nofile=65536:65536"* ]]
+# The direct-driver fixture in test-matrix-rerun.sh checks Docker's arguments.
 
 matrix="$root/bench/scale/matrix/run-matrix.sh"
 # The runner consumes the pinned memento; it never captures rustc output itself.

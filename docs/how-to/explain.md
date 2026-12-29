@@ -79,7 +79,8 @@ comparison, `stale_preference` means this speaker holds the loser LLGR-stale.
 if the route is also GR-stale. With `[rpki] rank_by_validation`,
 `rpki_preference` and `aspa_preference` name the validation steps, where only
 Invalid ranks below the other states. Without `LLGR_STALE`, ordinary GR-stale
-routes keep their normal rank and report no stale reason:
+routes keep their normal rank and report no stale reason. This example
+has no RTR cache:
 
 ```console
 $ rbgp rib --prefix 203.0.113.0/24 --explain
@@ -381,8 +382,8 @@ token:
 rbgp rib received 198.51.100.2 --rejected
 ```
 
-The route-server starter rejects this documentation prefix even without
-a covering ROA:
+The route-server starter rejects this documentation prefix even before
+the first RTR transfer:
 
 ```text
 Prefix                 PathId   Reason             Detail                       Next Hop           RPKI       ASPA       AS Path

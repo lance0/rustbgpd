@@ -166,6 +166,7 @@ outside the stable inventory does not add it to the contract.
 | 7.13 | Scoped RR-only EVPN table gauges (`bgp_rib_prefixes`, `bgp_rib_loc_prefixes`, `bgp_rib_adj_out_prefixes` with `family="l2vpn_evpn"`) count the whole EVPN table, including any Type 6 SMET routes. | `rustbgpd-rib:lib evpn_table_gauges_count_whole_table_including_type6_smet` |
 | 7.14 | `bgp_gr_stale_routes` sums across families including EVPN and falls as re-advertised, withdrawn, or swept. | `rustbgpd-rib:lib gr_stale_gauge_sums_evpn_and_unicast_through_receipts_and_sweeps`<br>`rustbgpd-rib:lib gr_stale_gauge_drops_routes_purged_at_llgr_promotion`<br>`rustbgpd-rib:lib typed_family_readvertisement_moves_the_stale_gauge_bare_or_metered` |
 | 7.15 | `bgp_route_refresh_stale_entries{family="l2vpn_evpn"}` tracks EVPN Enhanced Route Refresh stale rows. | `rustbgpd-rib:lib evpn_route_refresh_updates_stale_entries_metric`<br>`rustbgpd-rib:lib peer_down_mid_refresh_zeroes_refresh_gauges`<br>`rustbgpd-rib:lib evpn_route_refresh_stale_entries_track_each_row_and_clear_on_peer_down` |
+| 7.16 | `bgp_build_info{version}` reports one sample with value 1 and the running version from the first scrape. | `rustbgpd-telemetry:lib build_info_reports_only_the_running_version_on_first_scrape` |
 
 ## 8. Operator API
 

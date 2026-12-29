@@ -721,6 +721,45 @@ class ReleaseInstallContractTest(unittest.TestCase):
             contract.check_systemd_core_isolation(errors, unit, packaged=channel == "package")
             self.assertEqual(errors, [])
 
+    def test_restart_notice_checks_each_running_units_state_and_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            script = (ROOT / "packaging/postinstall.sh").read_text()
+            script = script.replace("/run/systemd/system", root).replace("/etc/systemd/system", root)
+            systemctl = base / "systemctl"
+            systemctl.write_text("""#!/bin/sh
+case $1 in
+    daemon-reload) ;;
+    list-units) printf '%s\\n' 'rustbgpd.service loaded active running' 'rustbgpd@rs1.service loaded active running' ;;
+    show)
+        if [ "$3" = User ]; then echo rustbgpd; exit; fi
+        state=/var/lib/rustbgpd
+        config=/etc/rustbgpd/config.toml
+        if [ "$4" = rustbgpd@rs1.service ]; then
+            state=$state/rs1
+            config=$state/activation/current/config.toml
+        fi
+        echo "{ path=/usr/bin/rustbgpd ; argv[]=/usr/bin/rustbgpd --runtime-state-dir $state $config ; ignore_errors=no ; }" ;;
+esac
+""")
+            systemctl.chmod(0o755)
+            notice = subprocess.run(
+                ["sh", "-c", script, "postinstall", "2"],
+                env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"},
+                text=True, capture_output=True, check=True,
+            ).stdout
+            for unit, state, config in (
+                ("rustbgpd.service", "/var/lib/rustbgpd", "/etc/rustbgpd/config.toml"),
+                ("rustbgpd@rs1.service", "/var/lib/rustbgpd/rs1", "/var/lib/rustbgpd/rs1/activation/current/config.toml"),
+            ):
+                self.assertIn(
+                    f"    sudo -u rustbgpd /usr/bin/rustbgpd --check --strict --runtime-state-dir {state} {config}\n"
+                    f"    systemctl restart {unit}\n"
+                    f"    sudo -u rustbgpd /usr/bin/rbgp --addr unix://{state}/grpc.sock health\n",
+                    notice,
+                )
+            self.assertIn("/usr/bin/rustbgpd --version", notice)
+
     def test_postinstall_warns_only_for_tarball_units(self) -> None:
         script = (ROOT / "packaging/postinstall.sh").read_text()
         root = tempfile.TemporaryDirectory()

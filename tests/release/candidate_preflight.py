@@ -170,11 +170,14 @@ def problems(selected, images):
     if selected & UV_ROWS and not ({"uv", "python3.12"} & missing):
         packages = sorted({package for name in selected & UV_ROWS
                            for package in UV_ROW_PACKAGES[name]})
-        with tempfile.TemporaryDirectory() as target:
-            rc, text = _run(["uv", "pip", "install", "--offline", "--dry-run", "--no-python-downloads",
-                             "--python", "3.12", "--target", target, *packages])
-        if rc:
-            issues.append(f"uv offline cache is incomplete for Python 3.12: {text.splitlines()[0] if text else 'unknown error'}")
+        try:
+            with tempfile.TemporaryDirectory() as target:
+                rc, text = _run(["uv", "pip", "install", "--offline", "--dry-run", "--no-python-downloads",
+                                 "--python", "3.12", "--target", target, *packages])
+            if rc:
+                issues.append(f"uv offline cache is incomplete for Python 3.12: {text.splitlines()[0] if text else 'unknown error'}")
+        except OSError as exc:
+            issues.append(f"cannot check uv offline cache: {exc}")
     for check, args in ((model_problems, (selected,)), (docker_problems, (selected, images))):
         try:
             issues.extend(check(*args))

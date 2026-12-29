@@ -1108,7 +1108,11 @@ elif cmd=='start':
 elif cmd=='inspect':
     if os.environ.get('TEST_INSPECT_UNAVAILABLE'):
         print('Cannot connect to the Docker daemon',file=sys.stderr); sys.exit(1)
-    if os.environ.get('TEST_INSPECT_TIMEOUT'): time.sleep(30)
+    if os.environ.get('TEST_INSPECT_TIMEOUT'):
+        if args[-1].endswith('-daemon'):
+            import signal
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(30)
     path,data=read(args[-1])
     print(data['Id'] if '--format' in args else json.dumps([data]))
 elif cmd=='wait':
@@ -1301,7 +1305,8 @@ provenance_sha256_file() { echo fake-binary-hash; }
             capture_output=True, timeout=25)
         self.assertNotEqual(result.returncode, 0)
         self.assertLess(time.monotonic() - started, 24)
-        self.assertEqual((self.cdir / "daemon.lookup.exit").read_text().strip(), "124")
+        self.assertEqual((self.cdir / "receiver.lookup.exit").read_text().strip(), "124")
+        self.assertEqual((self.cdir / "daemon.lookup.exit").read_text().strip(), "137")
         self.assertEqual((self.cdir / "cleanup.exit").read_text().strip(), "1")
         self.assertFalse(any(args[0] == "rm" for args in self.commands()))
 
