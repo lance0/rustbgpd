@@ -62,8 +62,8 @@ In particular:
 - Global IPv4/IPv6 FlowSpec controller origination, local-intent reconciliation,
   and selected / committed advertised views use the
   [scoped controller boundary](v1-stable-contract.md#flowspec-controller-boundary),
-  including the typed traffic-rate-bytes, traffic-rate-packets and redirect
-  actions. That pins the API shape only, with no forwarding or enforcement
+  including the typed traffic-rate-bytes, traffic-rate-packets, traffic-action,
+  traffic-marking and redirect actions. That pins the API shape only, with no forwarding or enforcement
   guarantee. `Config.flowspec`, receive-side validation and its shared diagnostic fields,
   remote received-candidate mode, FlowSpec CLI surfaces, GR/LLGR guarantees,
   and dataplane enforcement remain outside that promise.
@@ -79,8 +79,9 @@ In particular:
   bounded reason codes are additive
   ([export read-back](api.md#export-read-back)).
 - Injection leases (ADR-0141) are inventoried as a whole lifecycle: the five
-  lease RPCs, including the per-owner key listing, the owner-aware delete
-  fields and the ownership and generation read-back. Remote withdrawal timing
+  lease-specific RPCs (including the per-owner key listing), `owner` and
+  `override_owner` on `DeletePath` and `DeleteFlowSpec`, and the ownership
+  and generation read-back. Remote withdrawal timing
   and dataplane enforcement after expiry stay outside the promise
   ([lease lifecycle](v1-stable-contract.md#injection-lease-lifecycle)).
 - Guarded FlowSpec mutations (ADR-0144) are inventoried: the four guarded

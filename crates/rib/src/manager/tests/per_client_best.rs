@@ -79,6 +79,23 @@ fn ebgp_route(prefix: Ipv4Prefix, peer: Ipv4Addr, asns: Vec<u32>, communities: V
     }
 }
 
+fn ebgp_route_v6(
+    prefix: Ipv6Prefix,
+    peer: Ipv4Addr,
+    asns: Vec<u32>,
+    communities: Vec<u32>,
+) -> Route {
+    let mut route = ebgp_route(
+        Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0),
+        peer,
+        asns,
+        communities,
+    );
+    route.prefix = Prefix::V6(prefix);
+    route.next_hop = IpAddr::V6("2001:db8::2".parse().unwrap());
+    route
+}
+
 /// Bring up an eBGP client peer (no Add-Path) with the given export
 /// chain and per-client-best flag. Does NOT drain the initial dump.
 async fn client_peer_up(
@@ -86,6 +103,16 @@ async fn client_peer_up(
     peer: PeerId,
     export_policy: Option<PolicyChain>,
     per_client_best: bool,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    client_peer_up_for(tx, peer, export_policy, per_client_best, Afi::Ipv4).await
+}
+
+async fn client_peer_up_for(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    export_policy: Option<PolicyChain>,
+    per_client_best: bool,
+    afi: Afi,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (out_tx, out_rx) = mpsc::channel(64);
     tx.send(RibUpdate::PeerUp {
@@ -96,7 +123,7 @@ async fn client_peer_up(
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         outbound_tx: out_tx,
         export_policy,
-        sendable_families: ipv4_sendable(),
+        sendable_families: vec![(afi, Safi::Unicast)],
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
@@ -215,6 +242,64 @@ async fn best_denied_single_best_hides_per_client_best_sends_runner_up() {
     assert!(
         collect_advertised_routes(&tx, hidden).await.is_empty(),
         "path hiding pinned"
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// The same runner-up substitution for an IPv6 prefix: the
+/// single-best client stays hidden while the per-client-best client receives
+/// the IPv6 runner-up at `path_id 0`.
+#[tokio::test]
+async fn ipv6_per_client_best_sends_runner_up_when_global_best_denied() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    tx.send(registering_peer_up(peer_v4(SOURCE_A), 0))
+        .await
+        .unwrap();
+    tx.send(registering_peer_up(peer_v4(SOURCE_B), 0))
+        .await
+        .unwrap();
+    let prefix = Ipv6Prefix::new("2001:db8:113::".parse().unwrap(), 48);
+    announce_from(
+        &tx,
+        SOURCE_A,
+        vec![ebgp_route_v6(
+            prefix,
+            SOURCE_A,
+            vec![65001],
+            vec![DENIED_COMMUNITY],
+        )],
+    )
+    .await;
+    announce_from(
+        &tx,
+        SOURCE_B,
+        vec![ebgp_route_v6(prefix, SOURCE_B, vec![65002, 65002], vec![])],
+    )
+    .await;
+    sync(&tx).await;
+
+    let hidden = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let mut hidden_rx =
+        client_peer_up_for(&tx, hidden, Some(deny_tagged_chain()), false, Afi::Ipv6).await;
+    drain_eor(&mut hidden_rx).await;
+
+    let mitigated = peer_v4(Ipv4Addr::new(10, 0, 0, 4));
+    let mut mitigated_rx =
+        client_peer_up_for(&tx, mitigated, Some(deny_tagged_chain()), true, Afi::Ipv6).await;
+    let dump = next_outbound(&mut mitigated_rx).await;
+    assert_eq!(dump.announce.len(), 1, "exactly the filtered IPv6 best");
+    assert_eq!(dump.announce[0].peer, peer_v4(SOURCE_B));
+    assert_eq!(dump.announce[0].prefix, Prefix::V6(prefix));
+    assert_eq!(dump.announce[0].path_id, 0, "single-best shape");
+    assert_eq!(dump.unicast_withdrawals().count(), 0);
+    drain_eor(&mut mitigated_rx).await;
+    assert!(
+        collect_advertised_routes(&tx, hidden).await.is_empty(),
+        "single-best path hiding applies to IPv6"
     );
 
     drop(tx);

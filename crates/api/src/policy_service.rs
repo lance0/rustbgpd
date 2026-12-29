@@ -4743,6 +4743,110 @@ mod tests {
         assert_eq!(gone.evictions_since_reset, None);
     }
 
+    /// IPv6 requests reach the session with the V6 prefix, and the RPC maps
+    /// the session's statement trace without dropping it at the boundary.
+    #[tokio::test]
+    async fn explain_import_policy_ipv6_forwards_request_and_maps_statement_trace() {
+        use rustbgpd_policy::{PolicyAction, StatementAttribution};
+        use rustbgpd_transport::{CachedDecision, CachedOutcome};
+        use rustbgpd_wire::{AspaValidation, RpkiValidation};
+        use std::time::SystemTime;
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(8);
+        let svc = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        let expected_prefix = Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48));
+        let actor = tokio::spawn(async move {
+            let Some(PeerManagerCommand::ExplainImportPolicy {
+                peer,
+                afi,
+                safi,
+                prefix,
+                path_id,
+                reply,
+            }) = peer_rx.recv().await
+            else {
+                panic!("expected ExplainImportPolicy");
+            };
+            assert_eq!(peer, PeerKey::new("10.0.0.2".parse().unwrap(), None));
+            assert_eq!((afi, safi), (Afi::Ipv6, Safi::Unicast));
+            assert_eq!(prefix, expected_prefix);
+            assert_eq!(path_id, Some(7));
+            let _ = reply.send(Some(SessionQueryOutcome::Reply(Ok(ImportExplainReply {
+                established: true,
+                current_generation: 5,
+                cache_enabled: true,
+                cache_size: 4096,
+                evictions_since_reset: 2,
+                matches: vec![ResolvedMatch {
+                    trace_superseded_by_dataset: false,
+                    path_id: 7,
+                    result: LookupResult::Hit(CachedDecision {
+                        outcome: CachedOutcome::Permit,
+                        matched_policy: Some("edge-import".into()),
+                        rpki: RpkiValidation::NotFound,
+                        aspa: AspaValidation::Unknown,
+                        policy_context: Arc::default(),
+                        next_hop: None,
+                        modifications: Arc::default(),
+                        evaluated_at: SystemTime::UNIX_EPOCH,
+                        policy_generation: 5,
+                    }),
+                    statements: vec![StatementAttribution {
+                        policy_index: 0,
+                        policy_name: Some("edge-import".into()),
+                        statement_index: Some(2),
+                        action: PolicyAction::Permit,
+                        matched_conditions: vec!["community 65001:100".into()],
+                        unmatched_statements: Vec::new(),
+                        unmatched_statements_omitted: 0,
+                        modifications: vec!["local_pref 100 -> 200".into()],
+                        term_name: Some("customer-routes".into()),
+                        term_traces: vec!["term customer-routes: accept [matched]".into()],
+                        term_traces_omitted: 0,
+                    }],
+                }],
+            }))));
+        });
+
+        let resp = PolicyServiceRpc::explain_import_policy(
+            &svc,
+            Request::new(proto::ExplainImportPolicyRequest {
+                peer_address: "10.0.0.2".to_string(),
+                afi_safi: proto::AddressFamily::Ipv6Unicast as i32,
+                prefix: "2001:db8:1::".to_string(),
+                prefix_length: 48,
+                path_id: Some(7),
+            }),
+        )
+        .await
+        .expect("IPv6 explain succeeds")
+        .into_inner();
+        actor.await.unwrap();
+        assert_eq!(resp.prefix, "2001:db8:1::");
+        assert_eq!(resp.prefix_length, 48);
+        assert_eq!(resp.afi_safi, proto::AddressFamily::Ipv6Unicast as i32);
+        assert_eq!(resp.current_policy_generation, 5);
+        assert_eq!(resp.cache_size, Some(4096));
+        assert_eq!(resp.evictions_since_reset, Some(2));
+        let m = &resp.matches[0];
+        assert_eq!(m.prefix, "2001:db8:1::");
+        assert_eq!(m.prefix_length, 48);
+        assert_eq!(m.afi_safi, proto::AddressFamily::Ipv6Unicast as i32);
+        assert_eq!(m.path_id, 7);
+        assert_eq!(m.outcome, proto::ImportExplainOutcome::Permit as i32);
+        assert_eq!(m.matched_policy, "edge-import");
+        assert_eq!(m.statements.len(), 1);
+        assert_eq!(m.statements[0].policy_name, "edge-import");
+        assert_eq!(m.statements[0].term, "customer-routes");
+        assert_eq!(m.statements[0].statement_index, 2);
+        assert_eq!(m.statements[0].action, "permit");
+        assert_eq!(m.statements[0].matched_conditions, ["community 65001:100"]);
+        assert_eq!(
+            m.statements[0].term_traces,
+            ["term customer-routes: accept [matched]"]
+        );
+    }
+
     #[tokio::test]
     async fn set_policy_emits_config_event_after_runtime_success() {
         let (peer_tx, mut peer_rx) = mpsc::channel(8);
@@ -5790,6 +5894,86 @@ policy customer-in(peer_lp: u32) {
         assert_eq!(resp.diffs[0].prefix, "10.10.1.0");
         assert_eq!(resp.diffs[0].prefix_length, 24);
         assert_eq!(resp.diffs[0].changes, vec!["local_pref unset -> 200"]);
+    }
+
+    /// Lowered `.rpol` term names reach the public term-hit and policy-stats
+    /// projections unchanged, including inlined call rows and statement
+    /// suffixes.
+    #[tokio::test]
+    async fn lowered_term_names_project_through_test_policy_and_policy_stats() {
+        use rustbgpd_policy::rpol::RpolFile;
+        use rustbgpd_policy::sets::SetStore;
+        use rustbgpd_policy::{NamedPolicy, PolicyChain};
+
+        const SOURCE: &str = "policy lib {
+            term bad { if route.med >= 100 { reject } }
+            term good { if route.med >= 50 { set local-pref 300; accept } }
+            term tag { add community 65000:1 }
+        }
+        policy strict { default-action reject term ok { if route.med <= 10 { accept } } }
+        policy caller { term t { apply lib; apply strict; accept } }";
+        const NAMES: [&str; 10] = [
+            "t.1.1/lib:#enter",
+            "t.1.2/lib:bad",
+            "t.1.3/lib:good",
+            "t.1.4/lib:good:#return",
+            "t.1.5/lib:tag",
+            "t.2.1/strict:#enter",
+            "t.2.2/strict:ok",
+            "t.2.3/strict:ok:#return",
+            "t.2.4/strict:#default",
+            "t",
+        ];
+
+        let svc = test_policy_service(vec![test_route("192.0.2.0", 24)]);
+        let tested = PolicyServiceRpc::test_policy(
+            &svc,
+            Request::new(proto::TestPolicyRequest {
+                rpol_source: SOURCE.to_string(),
+                policy: "caller".to_string(),
+                direction: "import".to_string(),
+                ..test_policy_request()
+            }),
+        )
+        .await
+        .expect("dry run succeeds")
+        .into_inner();
+        assert!(tested.compiled, "{}", tested.diagnostics);
+        let hits: Vec<_> = tested
+            .term_hits
+            .iter()
+            .map(|row| row.term.as_str())
+            .collect();
+        assert_eq!(hits, NAMES);
+
+        let file = RpolFile::parse(SOURCE).expect("clean source");
+        let compiled = file
+            .compile_policy("caller", &[], &mut SetStore::new())
+            .expect("caller compiles");
+        let chain = PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+            "caller".to_string(),
+            Arc::new(compiled),
+        )]);
+        let (roster, _publication) = stats_roster();
+        let export = stats_export_roster(&chain);
+        let (peer_tx, _) = mpsc::channel::<PeerManagerCommand>(1);
+        let stats = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None)
+            .with_import_roster(roster.reader())
+            .with_export_roster(export.reader());
+        let response = PolicyServiceRpc::get_policy_stats(
+            &stats,
+            Request::new(policy_stats_rpc_request("10.0.0.2", "export")),
+        )
+        .await
+        .expect("stats query succeeds")
+        .into_inner();
+        assert_eq!(response.chains.len(), 1);
+        let terms: Vec<_> = response.chains[0]
+            .terms
+            .iter()
+            .map(|row| row.term.as_str())
+            .collect();
+        assert_eq!(terms, NAMES);
     }
 
     fn test_route_with_attributes(
@@ -8154,6 +8338,60 @@ policy client-x {
         assert_eq!(dataset.records, 2);
         assert_eq!(dataset.last_error, "line 3: bad");
         assert_eq!(dataset.path, "/var/lib/rustbgpd/datasets/customers.list");
+    }
+
+    /// Export stats read the published chain's live counter instance on every
+    /// request: later evaluations are visible, and replacing the chain reports
+    /// the new nonzero instance id with its reset counters.
+    #[tokio::test]
+    async fn get_policy_stats_reads_live_counters_and_new_generation_after_export_reinstall() {
+        let chain = stats_export_chain();
+        let mut export = stats_export_roster(&chain);
+        let (roster, _publication) = stats_roster();
+        let (peer_tx, _) = mpsc::channel::<PeerManagerCommand>(1);
+        let svc = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None)
+            .with_import_roster(roster.reader())
+            .with_export_roster(export.reader());
+        let first_id = chain.hit_counters().id();
+        assert_ne!(first_id, 0);
+        let read = async || {
+            PolicyServiceRpc::get_policy_stats(
+                &svc,
+                Request::new(policy_stats_rpc_request("10.0.0.2", "export")),
+            )
+            .await
+            .expect("stats query succeeds")
+            .into_inner()
+        };
+        let first = read().await;
+        assert_eq!(first.chains[0].policy_generation, first_id);
+        assert_eq!(first.chains[0].routes_evaluated, 7);
+        assert_eq!(first.chains[0].terms[0].hits, 7);
+
+        let context = roster_support::route_context();
+        for _ in 0..2 {
+            let _ = chain.evaluate(&context);
+        }
+        let live = read().await;
+        assert_eq!(live.chains[0].policy_generation, first_id);
+        assert_eq!(live.chains[0].routes_evaluated, 9);
+        assert_eq!(live.chains[0].terms[0].hits, 9);
+
+        let replacement = stats_export_chain();
+        let replacement_id = replacement.hit_counters().id();
+        assert_ne!(replacement_id, 0);
+        assert_ne!(replacement_id, first_id);
+        export.publish(
+            vec![(
+                PeerId::from_addr("10.0.0.2".parse().unwrap()),
+                Some(Arc::clone(replacement.hit_counters())),
+            )],
+            None,
+        );
+        let replaced = read().await;
+        assert_eq!(replaced.chains[0].policy_generation, replacement_id);
+        assert_eq!(replaced.chains[0].routes_evaluated, 7);
+        assert_eq!(replaced.chains[0].terms[0].hits, 7);
     }
 
     /// Export rows of neighbors that share a link-local address name each

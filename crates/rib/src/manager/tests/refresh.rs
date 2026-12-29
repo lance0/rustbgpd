@@ -1379,6 +1379,101 @@ fn evpn_route_refresh_updates_stale_entries_metric() {
     assert_refresh_metrics(&metrics, "10.0.0.1", "l2vpn_evpn", 0.0, 0.0);
 }
 
+/// The EVPN stale-entry gauge counts each row awaiting replacement, falls as
+/// rows are re-advertised or withdrawn, and clears when the peer goes down
+/// mid-refresh.
+#[test]
+fn evpn_route_refresh_stale_entries_track_each_row_and_clear_on_peer_down() {
+    let (_tx, rx) = mpsc::channel(8);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(192, 0, 2, 254)),
+        metrics.clone(),
+    );
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 3,
+        peer,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 1),
+        outbound_tx,
+        export_policy: None,
+        sendable_families: evpn_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    });
+    let routes: Vec<_> = [100, 200, 300]
+        .into_iter()
+        .map(|tag| make_evpn_imet(Ipv4Addr::new(10, 0, 0, 1), tag))
+        .collect();
+    let keys: Vec<_> = routes.iter().map(crate::route::EvpnRibRoute::key).collect();
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 3,
+        peer,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: routes.clone(),
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        session_id: 3,
+        peer,
+        afi: Afi::L2Vpn,
+        safi: Safi::Evpn,
+    });
+    assert_refresh_metrics(&metrics, "10.0.0.1", "l2vpn_evpn", 1.0, 3.0);
+
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 3,
+        peer,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![routes[0].clone()],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    assert_refresh_metrics(&metrics, "10.0.0.1", "l2vpn_evpn", 1.0, 2.0);
+
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 3,
+        peer,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![keys[1]],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    assert_refresh_metrics(&metrics, "10.0.0.1", "l2vpn_evpn", 1.0, 1.0);
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 3,
+    });
+    assert_refresh_metrics(&metrics, "10.0.0.1", "l2vpn_evpn", 0.0, 0.0);
+}
+
 /// The RIB releases a request's coalescing flag when it dequeues it, before
 /// the replay, so the session queues a fresh request for any refresh that
 /// arrives afterwards. Stale-session requests release it too; otherwise a

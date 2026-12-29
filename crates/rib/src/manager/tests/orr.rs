@@ -709,6 +709,153 @@ async fn announce_divergent_bests(tx: &mpsc::Sender<RibUpdate>) {
     let _ = query_best_routes(tx).await;
 }
 
+fn v6_orr_addr(local: u8, remote: u8) -> std::net::Ipv6Addr {
+    std::net::Ipv6Addr::new(
+        0x2001,
+        0xdb8,
+        0,
+        0,
+        0,
+        0,
+        u16::from(local),
+        u16::from(remote),
+    )
+}
+
+fn v6_square_topology(peer: Ipv4Addr) -> Vec<BgpLsRibRoute> {
+    use crate::orr::fixtures::{A, B, X, Y, link_route, v6_interface, v6_neighbor};
+    [(A, X, 1), (A, Y, 10), (B, X, 10), (B, Y, 1)]
+        .into_iter()
+        .map(|(local, remote, cost)| {
+            link_route(
+                peer,
+                local,
+                remote,
+                Some(cost),
+                &[
+                    v6_interface(v6_orr_addr(local, remote)),
+                    v6_neighbor(v6_orr_addr(remote, local)),
+                ],
+            )
+        })
+        .collect()
+}
+
+fn orr_vantage_v6_a() -> IpAddr {
+    use crate::orr::fixtures::{A, X};
+    IpAddr::V6(v6_orr_addr(A, X))
+}
+
+fn orr_vantage_v6_b() -> IpAddr {
+    use crate::orr::fixtures::{B, X};
+    IpAddr::V6(v6_orr_addr(B, X))
+}
+
+fn orr_nh_v6_x() -> IpAddr {
+    use crate::orr::fixtures::{A, X};
+    IpAddr::V6(v6_orr_addr(X, A))
+}
+
+fn orr_nh_v6_y() -> IpAddr {
+    use crate::orr::fixtures::{A, Y};
+    IpAddr::V6(v6_orr_addr(Y, A))
+}
+
+fn orr_v6_prefix() -> rustbgpd_wire::Ipv6Prefix {
+    rustbgpd_wire::Ipv6Prefix::new("2001:db8:100::".parse().unwrap(), 48)
+}
+
+fn orr_v6_prefix_key() -> (Prefix, u32) {
+    (Prefix::V6(orr_v6_prefix()), 0)
+}
+
+fn ibgp_v6_route(prefix: rustbgpd_wire::Ipv6Prefix, peer: Ipv4Addr, next_hop: IpAddr) -> Route {
+    let IpAddr::V6(next_hop) = next_hop else {
+        panic!("v6 route requires a v6 next hop");
+    };
+    let mut route = crate::test_support::make_v6_route(prefix, next_hop);
+    crate::test_support::set_peer(&mut route, peer_v4(peer));
+    route.origin_type = crate::route::RouteOrigin::Ibgp;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::LocalPref(100),
+    ]);
+    route
+}
+
+async fn orr_rr_v6_manager() -> (mpsc::Sender<RibUpdate>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    );
+    let handle = tokio::spawn(manager.run());
+    for source in [ORR_SRC_X, ORR_SRC_Y] {
+        register_orr_source(&tx, source).await;
+    }
+    tx.send(registering_peer_up(peer_v4(ORR_FEED), 0))
+        .await
+        .unwrap();
+    tx.send(RibUpdate::BgpLsRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(ORR_FEED),
+        announced: v6_square_topology(ORR_FEED),
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    (tx, handle)
+}
+
+async fn orr_v6_client_peer_up(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    vantage: Option<IpAddr>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: vec![(Afi::Ipv6, Safi::Unicast)],
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: vantage,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    })
+    .await
+    .unwrap();
+    drain_eor(&mut out_rx).await;
+    out_rx
+}
+
+async fn announce_divergent_v6_bests(tx: &mpsc::Sender<RibUpdate>) {
+    announce_unicast(
+        tx,
+        ORR_SRC_X,
+        vec![ibgp_v6_route(orr_v6_prefix(), ORR_SRC_X, orr_nh_v6_x())],
+    )
+    .await;
+    announce_unicast(
+        tx,
+        ORR_SRC_Y,
+        vec![ibgp_v6_route(orr_v6_prefix(), ORR_SRC_Y, orr_nh_v6_y())],
+    )
+    .await;
+    let _ = query_best_routes(tx).await;
+}
+
 /// Drain every queued outbound update and fold to the final advertised
 /// unicast state: `(prefix, path_id)` → the last announced route.
 fn drain_final_unicast(
@@ -1481,6 +1628,108 @@ async fn bgpls_withdrawal_of_all_links_reverts_orr_peers_to_standard_best() {
     assert!(
         out_a.try_recv().is_err(),
         "client at A already held the standard best — zero messages"
+    );
+}
+
+#[tokio::test]
+async fn two_v6_unicast_clients_different_vantages_receive_divergent_bests() {
+    let (tx, handle) = orr_rr_v6_manager().await;
+    let client_a = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let client_b = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let mut out_a = orr_v6_client_peer_up(&tx, client_a, Some(orr_vantage_v6_a())).await;
+    let mut out_b = orr_v6_client_peer_up(&tx, client_b, Some(orr_vantage_v6_b())).await;
+
+    announce_divergent_v6_bests(&tx).await;
+    drop(tx);
+    handle.await.unwrap();
+
+    let final_a = drain_final_unicast(&mut out_a);
+    let final_b = drain_final_unicast(&mut out_b);
+    assert_eq!(
+        final_a.get(&orr_v6_prefix_key()).map(|r| r.next_hop),
+        Some(orr_nh_v6_x()),
+        "client at A exits via X (cost 1 < 10)"
+    );
+    assert_eq!(
+        final_b.get(&orr_v6_prefix_key()).map(|r| r.next_hop),
+        Some(orr_nh_v6_y()),
+        "client at B exits via Y (cost 1 < 10)"
+    );
+}
+
+#[tokio::test]
+async fn unresolved_vantage_falls_back_to_loc_rib_best_for_v6_unicast() {
+    let (tx, handle) = orr_rr_v6_manager().await;
+    let orr_client = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let plain_client = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let outside = IpAddr::V6("2001:db8:dead::1".parse().unwrap());
+    let mut out_orr = orr_v6_client_peer_up(&tx, orr_client, Some(outside)).await;
+    let mut out_plain = orr_v6_client_peer_up(&tx, plain_client, None).await;
+
+    announce_divergent_v6_bests(&tx).await;
+    drop(tx);
+    handle.await.unwrap();
+
+    let final_orr = drain_final_unicast(&mut out_orr);
+    let final_plain = drain_final_unicast(&mut out_plain);
+    let unresolved = final_orr
+        .get(&orr_v6_prefix_key())
+        .expect("unresolved-vantage client is advertised the v6 prefix");
+    let plain = final_plain
+        .get(&orr_v6_prefix_key())
+        .expect("vantage-less client is advertised the v6 prefix");
+    assert_eq!(unresolved.next_hop, orr_nh_v6_x(), "the Loc-RIB best");
+    assert_eq!(unresolved.next_hop, plain.next_hop);
+    assert_eq!(unresolved.attributes, plain.attributes);
+    assert_eq!(unresolved.peer, plain.peer);
+    assert_eq!(unresolved.path_id, plain.path_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn v6_unicast_metric_flip_moves_only_affected_vantage_client() {
+    use crate::orr::fixtures::{A, X, link_route, v6_interface, v6_neighbor};
+
+    let (tx, handle) = orr_rr_v6_manager().await;
+    let client_a = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let client_b = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let mut out_a = orr_v6_client_peer_up(&tx, client_a, Some(orr_vantage_v6_a())).await;
+    let mut out_b = orr_v6_client_peer_up(&tx, client_b, Some(orr_vantage_v6_b())).await;
+
+    announce_divergent_v6_bests(&tx).await;
+    let _ = drain_final_unicast(&mut out_a);
+    let _ = drain_final_unicast(&mut out_b);
+
+    tx.send(RibUpdate::BgpLsRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(ORR_FEED),
+        announced: vec![link_route(
+            ORR_FEED,
+            A,
+            X,
+            Some(100),
+            &[
+                v6_interface(v6_orr_addr(A, X)),
+                v6_neighbor(v6_orr_addr(X, A)),
+            ],
+        )],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    let _ = query_best_routes(&tx).await;
+    advance_orr_resync_ticks(&tx, 1).await;
+    drop(tx);
+    handle.await.unwrap();
+
+    let final_a = drain_final_unicast(&mut out_a);
+    assert_eq!(
+        final_a.get(&orr_v6_prefix_key()).map(|r| r.next_hop),
+        Some(orr_nh_v6_y()),
+        "affected client flips to Y (cost 10 < 100)"
+    );
+    assert!(
+        out_b.try_recv().is_err(),
+        "unaffected vantage's client must see zero messages"
     );
 }
 

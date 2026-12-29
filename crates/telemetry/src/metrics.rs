@@ -10464,6 +10464,40 @@ mod tests {
     }
 
     #[test]
+    fn rpki_cache_records_map_kinds_and_remove_series_without_retained_data() {
+        const CACHE: &str = "192.0.2.10:3323";
+        let m = BgpMetrics::new();
+        let text = gather_text(&m);
+        assert!(!text.contains("bgp_rpki_cache_records{"));
+        assert!(!text.contains("bgp_rpki_cache_record_drop{"));
+
+        m.set_rpki_cache_records(CACHE, Some([4, 5, 3]), true);
+        let text = gather_text(&m);
+        assert!(text.contains(&format!(
+            "bgp_rpki_cache_records{{cache=\"{CACHE}\",kind=\"ipv4\"}} 4"
+        )));
+        assert!(text.contains(&format!(
+            "bgp_rpki_cache_records{{cache=\"{CACHE}\",kind=\"ipv6\"}} 5"
+        )));
+        assert!(text.contains(&format!(
+            "bgp_rpki_cache_records{{cache=\"{CACHE}\",kind=\"aspa\"}} 3"
+        )));
+        assert!(text.contains(&format!(
+            "bgp_rpki_cache_record_drop{{cache=\"{CACHE}\"}} 1"
+        )));
+
+        m.set_rpki_cache_records(CACHE, Some([4, 5, 3]), false);
+        assert!(gather_text(&m).contains(&format!(
+            "bgp_rpki_cache_record_drop{{cache=\"{CACHE}\"}} 0"
+        )));
+
+        m.set_rpki_cache_records(CACHE, None, false);
+        let text = gather_text(&m);
+        assert!(!text.contains(&format!("bgp_rpki_cache_records{{cache=\"{CACHE}\"")));
+        assert!(!text.contains(&format!("bgp_rpki_cache_record_drop{{cache=\"{CACHE}\"")));
+    }
+
+    #[test]
     fn rpki_task_restarts_are_seeded_at_zero_and_resync_pending_is_per_cache() {
         let m = BgpMetrics::new();
         let seeded = gather_text(&m);

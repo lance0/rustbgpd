@@ -5264,6 +5264,36 @@ mod tests {
     }
 
     #[test]
+    fn health_total_counts_selected_keys_in_each_family() {
+        let mut loc = LocRib::new();
+        let unicast = registration_route(1);
+        loc.recompute(unicast.prefix, std::iter::once(&unicast));
+        assert_eq!(loc.total_best_routes(), 1);
+
+        let rule = make_flowspec_route(1, 1, vec![], RouteOrigin::Ibgp);
+        loc.recompute_flowspec(rule.selection_key(), std::iter::once(&rule));
+        assert_eq!(loc.total_best_routes(), 2);
+
+        let evpn = make_evpn_type2(1, vec![]);
+        loc.recompute_evpn(evpn.key(), std::iter::once(&evpn));
+        assert_eq!(loc.total_best_routes(), 3);
+        loc.insert_bgpls(make_bgpls_route(BgpLsFamily::LinkState, bgpls_nlri(12), 1));
+        assert_eq!(loc.total_best_routes(), 4);
+        loc.insert_vpn(make_vpn_route(vpn_nlri([10, 0, 2, 0], 24, 100), 1, 100));
+        assert_eq!(loc.total_best_routes(), 5);
+        loc.insert_labeled(make_labeled_route(
+            labeled_nlri([10, 0, 2, 0], 24, 100),
+            1,
+            100,
+        ));
+        assert_eq!(loc.total_best_routes(), 6);
+        loc.insert_rtc(make_rtc_route(rtc_test_nlri(100), 1, 100));
+        assert_eq!(loc.total_best_routes(), 7);
+        loc.insert_rtc(make_rtc_route(rtc_test_nlri(100), 2, 200));
+        assert_eq!(loc.total_best_routes(), 7, "a replacement adds no key");
+    }
+
+    #[test]
     fn unicast_best_route_map_grows_one_shard_per_insert() {
         crate::fast_hash::assert_growth_bounded(
             "Loc-RIB unicast",

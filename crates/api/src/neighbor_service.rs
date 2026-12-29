@@ -2818,6 +2818,180 @@ mod tests {
         }
     }
 
+    /// Both reads distinguish a stale unavailable observation from a fresh
+    /// down session even though both report the placeholder Idle state.
+    /// Break-to-red: dropping the stale flag or mapping a stale row to a
+    /// different state collapses the two observations.
+    #[tokio::test]
+    async fn neighbor_reads_keep_stale_idle_distinct_from_fresh_down_idle() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
+        let fresh_addr: IpAddr = "192.0.2.1".parse().unwrap();
+        let stale_addr: IpAddr = "192.0.2.2".parse().unwrap();
+        let mut fresh = peer_info(fresh_addr);
+        fresh.state = rustbgpd_fsm::SessionState::Idle;
+        fresh.stale = false;
+        let mut stale = peer_info(stale_addr);
+        stale.state = rustbgpd_fsm::SessionState::Idle;
+        stale.stale = true;
+        let actor = tokio::spawn(async move {
+            while let Some(command) = peer_rx.recv().await {
+                match command {
+                    PeerManagerCommand::ListPeers { reply } => {
+                        reply.send(vec![fresh.clone(), stale.clone()]).unwrap();
+                    }
+                    PeerManagerCommand::GetPeerState { peer, reply } => {
+                        let row = if peer.address == fresh_addr {
+                            Some(fresh.clone())
+                        } else if peer.address == stale_addr {
+                            Some(stale.clone())
+                        } else {
+                            None
+                        };
+                        reply.send(row).unwrap();
+                    }
+                    _ => panic!("unexpected peer manager command"),
+                }
+            }
+        });
+        let rib = tokio::spawn(async move {
+            while let Some(RibUpdate::QueryNeighborRibSnapshots { peers, reply, .. }) =
+                rib_rx.recv().await
+            {
+                let snapshots = peers
+                    .into_iter()
+                    .map(crate::test_support::neighbor_rib_snapshot)
+                    .collect();
+                reply
+                    .send(NeighborRibSnapshotResponse {
+                        snapshots,
+                        retained: Vec::new(),
+                        comparison: None,
+                    })
+                    .unwrap();
+            }
+        });
+
+        let listed = svc
+            .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let [fresh_row, stale_row] = &listed.neighbors[..] else {
+            panic!("expected both addressed peers");
+        };
+        assert_eq!(fresh_row.state(), proto::SessionState::Idle);
+        assert!(!fresh_row.stale);
+        assert_eq!(stale_row.state(), proto::SessionState::Idle);
+        assert!(stale_row.stale);
+
+        for (address, expected_stale) in [(fresh_addr, false), (stale_addr, true)] {
+            let single = svc
+                .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
+                    address: address.to_string(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(single.state(), proto::SessionState::Idle);
+            assert_eq!(single.stale, expected_stale);
+        }
+
+        drop(svc);
+        actor.await.unwrap();
+        rib.await.unwrap();
+    }
+
+    /// A partial page excludes retention-only neighbors from its rows and
+    /// total even after the RIB reported them on a complete earlier page.
+    /// Break-to-red: reusing the first page's total or merging retained rows
+    /// into a timeout page leaves the extra row or count.
+    #[tokio::test(start_paused = true)]
+    async fn neighbor_list_partial_page_excludes_retention_only_neighbors() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
+        let ordinary: IpAddr = "192.0.2.1".parse().unwrap();
+        let ordinary_peer = PeerId::from_addr(ordinary);
+        let retained_only = PeerId::from_addr("192.0.2.50".parse().unwrap());
+        let actor = tokio::spawn(async move {
+            while let Some(PeerManagerCommand::ListPeers { reply }) = peer_rx.recv().await {
+                let mut row = peer_info(ordinary);
+                row.prefix_count = 17;
+                row.stale = false;
+                reply.send(vec![row]).unwrap();
+            }
+        });
+        let rib = tokio::spawn(async move {
+            let Some(RibUpdate::QueryNeighborRibSnapshots {
+                reply,
+                include_retained,
+                ..
+            }) = rib_rx.recv().await
+            else {
+                panic!("expected RIB snapshots");
+            };
+            assert_eq!(include_retained, RetainedRows::All);
+            let mut snapshot = crate::test_support::neighbor_rib_snapshot(ordinary_peer);
+            snapshot.advertised_count = 7;
+            let retained = crate::test_support::neighbor_rib_snapshot(retained_only);
+            reply
+                .send(NeighborRibSnapshotResponse {
+                    snapshots: vec![snapshot],
+                    retained: vec![retained],
+                    comparison: None,
+                })
+                .unwrap();
+            // Hold the continuation's query past the snapshot deadline.
+            let _late = rib_rx.recv().await;
+            std::future::pending::<()>().await;
+        });
+
+        let first = svc
+            .list_neighbors(Request::new(proto::ListNeighborsRequest {
+                page_size: 1,
+                page_token: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.rib_status(), proto::NeighborRibStatus::Available);
+        assert_eq!(first.total_count, 2);
+        assert_eq!(first.neighbors.len(), 1);
+        assert_eq!(
+            first.neighbors[0].config.as_ref().unwrap().address,
+            "192.0.2.1"
+        );
+        assert_ne!(first.next_page_token, "");
+
+        let started = tokio::time::Instant::now();
+        let partial = svc
+            .list_neighbors(Request::new(proto::ListNeighborsRequest {
+                page_size: 1,
+                page_token: first.next_page_token,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(partial.rib_status(), proto::NeighborRibStatus::Timeout);
+        assert_eq!(started.elapsed(), RIB_SNAPSHOT_TIMEOUT);
+        assert!(
+            partial.neighbors.is_empty(),
+            "partial page kept a retention-only row: {:?}",
+            partial.neighbors
+        );
+        assert_eq!(
+            partial.total_count, 1,
+            "partial total must exclude retention-only neighbors"
+        );
+
+        drop(svc);
+        rib.abort();
+        actor.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn neighbor_list_distinguishes_missing_retained_rows_from_an_empty_rib() {
         let (peer_tx, mut peer_rx) = mpsc::channel(1);
@@ -3875,6 +4049,121 @@ mod tests {
         responder.await.unwrap();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert!(error.message().contains("no bound address"), "{error}");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SelectorAction {
+        Enable,
+        Disable,
+        Reset,
+        SoftResetIn,
+        RefreshOutbound,
+        ReplayOutbound,
+        SetGracefulShutdown,
+    }
+
+    async fn invoke_selector_action(
+        svc: &NeighborService,
+        action: SelectorAction,
+    ) -> Result<(), Status> {
+        let interface = "swp1".to_string();
+        match action {
+            SelectorAction::Enable => svc
+                .enable_neighbor(Request::new(proto::EnableNeighborRequest {
+                    address: String::new(),
+                    interface,
+                }))
+                .await
+                .map(|_| ()),
+            SelectorAction::Disable => svc
+                .disable_neighbor(Request::new(proto::DisableNeighborRequest {
+                    address: String::new(),
+                    reason: String::new(),
+                    interface,
+                }))
+                .await
+                .map(|_| ()),
+            SelectorAction::Reset => svc
+                .reset_neighbor(Request::new(proto::ResetNeighborRequest {
+                    address: String::new(),
+                    reason: String::new(),
+                    interface,
+                }))
+                .await
+                .map(|_| ()),
+            SelectorAction::SoftResetIn => svc
+                .soft_reset_in(Request::new(proto::SoftResetInRequest {
+                    address: String::new(),
+                    families: Vec::new(),
+                    interface,
+                }))
+                .await
+                .map(|_| ()),
+            SelectorAction::RefreshOutbound => svc
+                .refresh_outbound(Request::new(proto::RefreshOutboundRequest {
+                    address: String::new(),
+                    interface,
+                }))
+                .await
+                .map(|_| ()),
+            SelectorAction::ReplayOutbound => svc
+                .replay_outbound(Request::new(proto::ReplayOutboundRequest {
+                    address: String::new(),
+                    interface,
+                }))
+                .await
+                .map(|_| ()),
+            SelectorAction::SetGracefulShutdown => svc
+                .set_graceful_shutdown(Request::new(proto::SetGracefulShutdownRequest {
+                    address: String::new(),
+                    enabled: true,
+                    interface,
+                }))
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// Every action RPC selects the interface-only neighbor by its empty
+    /// address plus interface and refuses an unbound one before any action
+    /// reaches the manager.
+    #[tokio::test]
+    async fn every_action_rpc_refuses_an_unbound_interface_only_neighbor() {
+        for action in [
+            SelectorAction::Enable,
+            SelectorAction::Disable,
+            SelectorAction::Reset,
+            SelectorAction::SoftResetIn,
+            SelectorAction::RefreshOutbound,
+            SelectorAction::ReplayOutbound,
+            SelectorAction::SetGracefulShutdown,
+        ] {
+            let (peer_tx, mut peer_rx) = mpsc::channel(4);
+            let (rib_tx, _rib_rx) = mpsc::channel(1);
+            let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
+            let responder = tokio::spawn(async move {
+                let Some(PeerManagerCommand::ListPeers { reply }) = peer_rx.recv().await else {
+                    panic!("expected a peer snapshot");
+                };
+                reply.send(vec![unbound_swp1()]).unwrap();
+                assert!(
+                    peer_rx.recv().await.is_none(),
+                    "no action may reach the manager"
+                );
+            });
+            let error = invoke_selector_action(&svc, action).await.unwrap_err();
+            drop(svc);
+            responder.await.unwrap();
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{action:?}: {error}"
+            );
+            assert!(
+                error.message().contains("no bound address"),
+                "{action:?}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -5851,6 +6140,60 @@ mod tests {
             error.message(),
             "RIB snapshot did not include requested update-group comparison"
         );
+    }
+
+    /// A comparison read whose primary is absent reports `NotFound` and never
+    /// falls back to a retention-only RIB row by address.
+    /// Break-to-red: letting the comparison path reach the retained-row
+    /// fallback returns that row instead of `NotFound`.
+    #[tokio::test]
+    async fn get_neighbor_primary_absent_with_comparison_does_not_fallback_to_retained_row() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
+        let primary_addr: IpAddr = "192.0.2.1".parse().unwrap();
+        let primary = PeerId::from_addr(primary_addr);
+        let peer = tokio::spawn(async move {
+            let PeerManagerCommand::GetPeerState { peer, reply } =
+                peer_rx.recv().await.expect("primary lookup")
+            else {
+                panic!("expected primary lookup");
+            };
+            assert_eq!(peer.address, primary_addr);
+            reply.send(None).unwrap();
+            assert!(matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)));
+        });
+        let rib = tokio::spawn(async move {
+            while let Some(RibUpdate::QueryNeighborRibSnapshots {
+                reply,
+                include_retained,
+                ..
+            }) = rib_rx.recv().await
+            {
+                assert_eq!(include_retained, RetainedRows::At(primary_addr));
+                reply
+                    .send(NeighborRibSnapshotResponse {
+                        snapshots: Vec::new(),
+                        retained: vec![crate::test_support::neighbor_rib_snapshot(primary)],
+                        comparison: None,
+                    })
+                    .unwrap();
+            }
+        });
+
+        let error = svc
+            .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
+                address: primary_addr.to_string(),
+                compare_address: "192.0.2.2".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        assert_eq!(error.message(), format!("peer {primary_addr} not found"));
+        peer.await.unwrap();
+        drop(svc);
+        rib.await.unwrap();
     }
 
     /// Load-bearing: removing `RIB_SNAPSHOT_TIMEOUT` leaves the request

@@ -465,6 +465,74 @@ fn rtc_family_pages_advance_version_on_receive_withdraw_and_stale_sweep() {
         fresh.version
     );
 }
+/// Advertised VPN, advertised RTC and best RTC walks all continue with a
+/// page-one version after a table change: the next page succeeds and reports
+/// the version it was served at, so a client can tell the walk saw the change.
+#[test]
+fn advertised_vpn_rtc_and_rtc_best_pages_continue_live_across_table_changes() {
+    let destination = PeerId::from_addr("192.0.2.3".parse().unwrap());
+
+    let (mut manager, peer) = fixture();
+    let source = peer_v4(peer);
+    let _out = register_destination(&mut manager, destination.addr(), vpn_sendable());
+    let routes: Vec<_> = (1..=2)
+        .map(|octet| make_vpn_rib_route(peer, octet, 100, 100))
+        .collect();
+    manager.handle_vpn_routes_received(source, routes, vec![]);
+    let scope = RouteQueryScope::Advertised { peer: destination };
+    let first = vpn_page(&mut manager, scope, None, None, 1).unwrap();
+    assert_eq!(first.total, 2);
+    let route = &first.routes[0];
+    let after = (route.nlri.key(), PageSource::of(route.peer), route.path_id);
+    manager.handle_vpn_routes_received(source, vec![make_vpn_rib_route(peer, 3, 100, 100)], vec![]);
+    let next = vpn_page(&mut manager, scope, Some(after), Some(first.version), 1)
+        .expect("an advertised VPN walk continues across a table change");
+    assert_ne!(next.version, first.version);
+    assert_eq!(next.total, first.total + 1);
+    assert_eq!(next.routes.len(), 1);
+
+    let (mut manager, peer) = fixture();
+    let source = peer_v4(peer);
+    let _out = register_destination(&mut manager, destination.addr(), rtc_sendable());
+    let routes: Vec<_> = [1, 2]
+        .into_iter()
+        .map(|admin| make_rtc_rib_route(peer, admin, 100))
+        .collect();
+    manager.handle_rtc_routes_received(source, routes, vec![]);
+    let scope = RouteQueryScope::Advertised { peer: destination };
+    let first = rtc_page(&mut manager, scope, None, None, 1).unwrap();
+    // Registering the RTC destination also originates the local default.
+    assert_eq!(first.total, 3);
+    assert!(first.routes[0].nlri.is_default());
+    let route = &first.routes[0];
+    let after = (route.nlri, PageSource::of(route.peer), route.path_id);
+    manager.handle_rtc_routes_received(source, vec![make_rtc_rib_route(peer, 3, 100)], vec![]);
+    let next = rtc_page(&mut manager, scope, Some(after), Some(first.version), 1)
+        .expect("an advertised RTC walk continues across a table change");
+    assert_ne!(next.version, first.version);
+    assert_eq!(next.total, first.total + 1);
+    assert_eq!(next.routes.len(), 1);
+
+    let (mut manager, peer) = fixture();
+    let source = peer_v4(peer);
+    let routes: Vec<_> = [1, 2]
+        .into_iter()
+        .map(|admin| make_rtc_rib_route(peer, admin, 100))
+        .collect();
+    manager.handle_rtc_routes_received(source, routes, vec![]);
+    let scope = RouteQueryScope::Best;
+    let first = rtc_page(&mut manager, scope, None, None, 1).unwrap();
+    assert_eq!(first.total, 2);
+    let route = &first.routes[0];
+    let after = (route.nlri, PageSource::of(route.peer), route.path_id);
+    manager.handle_rtc_routes_received(source, vec![make_rtc_rib_route(peer, 3, 100)], vec![]);
+    let next = rtc_page(&mut manager, scope, Some(after), Some(first.version), 1)
+        .expect("a best RTC walk continues across a table change");
+    assert_ne!(next.version, first.version);
+    assert_eq!(next.total, first.total + 1);
+    assert_eq!(next.routes.len(), 1);
+}
+
 #[test]
 fn vpn_grouped_pages_apply_rtc_split_horizon_and_encoder_rejections() {
     let (mut manager, _) = fixture();

@@ -690,6 +690,65 @@ fn rfc8212_epoch_two_omission_installs_reserved_deny_like_explicit_true() {
     assert!(peer.import_policy.is_none() && peer.export_policy.is_none());
 }
 
+/// Explicit `ebgp_requires_policy` booleans keep their stated meaning in
+/// every epoch for both address families: only omission at epoch 2 activates
+/// the secure default. A resolver that always enforced epoch 2 would
+/// deny these unpoliced eBGP peers, and one that ignored explicit true would
+/// leave them permit-all.
+#[test]
+fn explicit_policy_keeps_its_stated_meaning_in_every_epoch() {
+    for (epoch, address) in [
+        (None, "10.0.0.2"),
+        (Some("1"), "10.0.0.2"),
+        (Some("2"), "10.0.0.2"),
+        (None, "2001:db8::2"),
+        (Some("1"), "2001:db8::2"),
+        (Some("2"), "2001:db8::2"),
+    ] {
+        let disabled =
+            parse(&rfc8212_representation_toml(epoch, Some(false)).replace("10.0.0.2", address))
+                .expect("explicit-false fixture parses");
+        let posture = disabled.rfc8212_posture();
+        assert!(
+            !posture.policy_effective,
+            "epoch {epoch:?} must keep explicit false"
+        );
+        assert_eq!(posture.policy_source, Rfc8212PolicySource::ExplicitFalse);
+        let resolved = disabled.resolved_neighbors().expect("roster resolves");
+        let peer = resolved.first().expect("one neighbor");
+        assert!(peer.rfc8212_external, "{address} is an eBGP peer");
+        assert!(
+            peer.import_policy.is_none(),
+            "epoch {epoch:?} address {address} import must stay permit-all"
+        );
+        assert!(
+            peer.export_policy.is_none(),
+            "epoch {epoch:?} address {address} export must stay permit-all"
+        );
+
+        let enabled =
+            parse(&rfc8212_representation_toml(epoch, Some(true)).replace("10.0.0.2", address))
+                .expect("explicit-true fixture parses");
+        let posture = enabled.rfc8212_posture();
+        assert!(
+            posture.policy_effective,
+            "epoch {epoch:?} must keep explicit true"
+        );
+        assert_eq!(posture.policy_source, Rfc8212PolicySource::ExplicitTrue);
+        let resolved = enabled.resolved_neighbors().expect("roster resolves");
+        let peer = resolved.first().expect("one neighbor");
+        assert!(peer.rfc8212_external, "{address} is an eBGP peer");
+        assert_reserved_deny(
+            peer.import_policy.as_ref(),
+            super::RFC8212_MISSING_IMPORT_POLICY,
+        );
+        assert_reserved_deny(
+            peer.export_policy.as_ref(),
+            super::RFC8212_MISSING_EXPORT_POLICY,
+        );
+    }
+}
+
 /// What `rustbgpd --check` warns on. The query is independent of
 /// `ebgp_requires_policy`: the knob decides whether an unpoliced direction is
 /// permit-all or reserved-deny, not whether it is worth reporting.

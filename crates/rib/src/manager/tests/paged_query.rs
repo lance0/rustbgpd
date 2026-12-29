@@ -2782,9 +2782,10 @@ fn live_page(
 
 /// A live continuation skips only the version comparison: Received, Best and
 /// a grouped Advertised walk finish under another peer's churn after every
-/// page, return each row present for the whole walk once, and still report
-/// the version each page was served at. The same continuation without
-/// `live` stays fenced.
+/// page, return each row present for the whole walk once, serve a row added
+/// after the cursor once and omit one added behind it, and still report the
+/// version each page was served at. The same continuation without `live`
+/// stays fenced.
 #[test]
 fn live_route_walks_finish_under_churn_in_every_scope() {
     let (_tx, rx) = mpsc::channel(1);
@@ -2810,15 +2811,20 @@ fn live_route_walks_finish_under_churn_in_every_scope() {
     // Each churn row sorts before every earlier one, so it lands behind any
     // cursor and a page size of one still makes progress.
     let mut churn = u8::MAX;
-    for scope in [
+    for (scope_index, scope) in [
         RouteQueryScope::Received { peer: None },
         RouteQueryScope::Best,
         RouteQueryScope::Advertised { peer: target },
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut seen = Vec::new();
         let mut after = None;
         let mut version = None;
         let mut versions = std::collections::BTreeSet::new();
+        let mut ahead_prefix = None;
+        let mut behind_prefixes = Vec::new();
         loop {
             let page = live_page(&mut manager, scope, after, version)
                 .unwrap_or_else(|error| panic!("{scope:?}: {error:?}"));
@@ -2829,10 +2835,24 @@ fn live_route_walks_finish_under_churn_in_every_scope() {
             }
             after = page.routes.last().map(route_query_key);
             version = Some(page.version);
+            if ahead_prefix.is_none() {
+                let prefix = Ipv4Prefix::new(
+                    Ipv4Addr::new(10, 2, u8::try_from(scope_index).unwrap(), 0),
+                    24,
+                );
+                ahead_prefix = Some(Prefix::V4(prefix));
+                receive_direct(
+                    &mut manager,
+                    source_b,
+                    vec![make_route(prefix, source_b.to_string().parse().unwrap())],
+                    vec![],
+                );
+            }
             let behind = make_route(
                 Ipv4Prefix::new(Ipv4Addr::new(10, 0, churn, 0), 24),
                 source_b.to_string().parse().unwrap(),
             );
+            behind_prefixes.push(behind.prefix);
             receive_direct(&mut manager, source_b, vec![behind], vec![]);
             churn -= 1;
             assert_eq!(
@@ -2846,6 +2866,19 @@ fn live_route_walks_finish_under_churn_in_every_scope() {
                 seen.iter().filter(|seen| *seen == prefix).count(),
                 1,
                 "{scope:?}: {prefix:?} must appear exactly once"
+            );
+        }
+        let ahead_prefix = ahead_prefix.expect("every scope serves more than one page");
+        assert_eq!(
+            seen.iter().filter(|seen| *seen == &ahead_prefix).count(),
+            1,
+            "{scope:?}: {ahead_prefix:?} added after the cursor must appear once"
+        );
+        for prefix in &behind_prefixes {
+            assert_eq!(
+                seen.iter().filter(|seen| *seen == prefix).count(),
+                0,
+                "{scope:?}: {prefix:?} added behind the cursor must stay absent"
             );
         }
         assert!(

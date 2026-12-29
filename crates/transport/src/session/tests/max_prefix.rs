@@ -2928,6 +2928,88 @@ async fn add_path_receive_max_shutdown_latches_with_path_count() {
     );
 }
 
+/// Ordinary max-prefix shutdowns count once; per-prefix Add-Path receive
+/// caps still do not, including for VPN.
+#[tokio::test]
+async fn ordinary_max_prefix_shutdown_counts_but_path_cap_does_not() {
+    let mut config = mode_config(crate::config::MaxPrefixAction::Shutdown);
+    config.max_prefixes = Some(1);
+    let (mut session, mut rib_rx, _notify_rx, _server) = notifying_session(config).await;
+    install_dual_stack_session(&mut session, false);
+    let exceeded = |session: &PeerSession| {
+        counter_samples(&session.metrics, "bgp_max_prefix_exceeded_total")
+            .into_iter()
+            .find_map(|(labels, value)| {
+                (labels.get("peer").map(String::as_str) == Some(session.peer_label.as_str()))
+                    .then_some(value)
+            })
+            .unwrap_or(0.0)
+    };
+    session
+        .process_update(ipv4_announce(v4_prefix(1), 0, false))
+        .await;
+    assert!(!session.stop_requested);
+    while rib_rx.try_recv().is_ok() {}
+    session
+        .process_update(ipv4_announce(v4_prefix(2), 0, false))
+        .await;
+    assert!(session.stop_requested);
+    assert_eq!(exceeded(&session), 1.0);
+
+    let (mut vpn_session, _rib_rx) =
+        vpn_labeled_add_path_session(crate::config::MaxPrefixAction::Shutdown, 2);
+    vpn_session
+        .process_update(vpn_or_labeled_update(true, 0..3))
+        .await;
+    assert!(vpn_session.stop_requested);
+    assert_eq!(
+        exceeded(&vpn_session),
+        0.0,
+        "a per-prefix Add-Path receive cap is not counted for VPN either"
+    );
+}
+
+/// The aggregate bound counts the same prefix in VPN and labeled-unicast
+/// tables separately.
+#[tokio::test]
+async fn aggregate_max_prefix_counts_vpn_and_labeled_paths_separately() {
+    let (mut session, _rib_rx) =
+        vpn_labeled_add_path_session(crate::config::MaxPrefixAction::Shutdown, 0);
+    session.config.max_prefixes = Some(2);
+    session
+        .process_update(vpn_labeled_update(
+            true,
+            &[(1, 1, 0, 100)],
+            &[],
+            vec![65002],
+        ))
+        .await;
+    assert_eq!(session.known_prefix_count(), 1);
+    session
+        .process_update(vpn_labeled_update(
+            false,
+            &[(0, 1, 0, 200)],
+            &[],
+            vec![65002],
+        ))
+        .await;
+    assert_eq!(
+        session.known_prefix_count(),
+        2,
+        "same prefix in VPN and labeled unicast counts separately for the aggregate"
+    );
+    assert!(!session.stop_requested, "at the aggregate bound");
+    session
+        .process_update(vpn_labeled_update(
+            true,
+            &[(1, 2, 0, 100)],
+            &[],
+            vec![65002],
+        ))
+        .await;
+    assert!(session.stop_requested, "over the aggregate bound");
+}
+
 /// The safety ceiling only overrides `"warning"`. A configured cap at or
 /// above it under `"shutdown"` still shuts the session down, and the counter
 /// labels every excess attempt with the action that was actually taken.

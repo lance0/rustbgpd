@@ -457,6 +457,55 @@ fn non_transitive_extended_communities_preserve_on_exempt_or_opted_in_export() {
 }
 
 #[test]
+fn route_server_client_ipv6_keeps_full_communities_and_strips_rr_attrs() {
+    let standard = 0x0001_0001;
+    let large = rustbgpd_wire::LargeCommunity::new(65001, 1, 2);
+    let transitive = rustbgpd_wire::ExtendedCommunity::new(0x0002_FDE8_0000_0064);
+    let non_transitive = rustbgpd_wire::ExtendedCommunity::ORIGIN_VALIDATION_INVALID;
+    let originator = Ipv4Addr::new(10, 0, 0, 42);
+    let clusters = vec![Ipv4Addr::new(10, 0, 0, 7)];
+    let mut route = make_v6_unicast_route("2001:db8::2".parse().unwrap());
+    route.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+    route.peer_router_id = originator;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::Communities(vec![standard]),
+        PathAttribute::LargeCommunities(vec![large]),
+        PathAttribute::ExtendedCommunities(vec![transitive, non_transitive]),
+        PathAttribute::OriginatorId(originator),
+        PathAttribute::ClusterList(clusters),
+    ]);
+    for (remote_asn, route_server_client, keep_rr) in [(65002, true, false), (65001, false, true)] {
+        let mut session = make_test_session(65001, remote_asn);
+        session.config.route_server_client = route_server_client;
+        let attrs = session.prepare_outbound_attributes(
+            &route,
+            remote_asn != 65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+        );
+        assert!(attrs.contains(&PathAttribute::Communities(vec![standard])));
+        assert!(attrs.contains(&PathAttribute::LargeCommunities(vec![large])));
+        assert!(matches!(
+            attrs.iter().find(|attr| attr.extended_communities().is_some()),
+            Some(PathAttribute::ExtendedCommunities(values))
+                if values == &[transitive, non_transitive]
+        ));
+        assert_eq!(
+            attrs.iter().any(|attr| matches!(
+                attr,
+                PathAttribute::OriginatorId(_) | PathAttribute::ClusterList(_)
+            )),
+            keep_rr,
+            "remote_asn={remote_asn}, route_server_client={route_server_client}"
+        );
+    }
+}
+
+#[test]
 fn ipv6_extended_communities_filter_on_unicast_and_mp_export() {
     let session = make_test_session(65001, 65002);
     let transitive = rustbgpd_wire::Ipv6ExtendedCommunity::from_flowspec_redirect_to_ip(
@@ -668,6 +717,40 @@ fn llgr_peer_keeps_llgr_stale_community() {
                 .collect::<Vec<_>>(),
             local_prefs,
             "remote_asn={remote_asn}, capable={capable}, afi={afi:?}"
+        );
+    }
+}
+
+#[test]
+fn route_server_client_exports_graceful_shutdown_and_llgr_communities() {
+    let marker = rustbgpd_wire::COMMUNITY_GRACEFUL_SHUTDOWN;
+    let llgr = rustbgpd_wire::COMMUNITY_LLGR_STALE;
+    let ordinary = 0x0001_0001;
+    for mut route in [
+        make_route(100),
+        make_v6_unicast_route("2001:db8::2".parse().unwrap()),
+    ] {
+        let mut session = make_test_session(65001, 65002);
+        session.config.route_server_client = true;
+        session.advertise_graceful_shutdown = true;
+        route.is_llgr_stale = true;
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![ordinary]));
+        });
+        let attrs =
+            session.prepare_outbound_attributes(&route, true, Ipv4Addr::new(10, 0, 0, 1), None);
+        let communities = attrs
+            .iter()
+            .find_map(PathAttribute::communities)
+            .expect("communities");
+        assert!(communities.contains(&ordinary));
+        assert!(communities.contains(&marker));
+        assert!(communities.contains(&llgr));
+        assert!(!communities.contains(&rustbgpd_wire::COMMUNITY_NO_EXPORT));
+        assert!(
+            !attrs
+                .iter()
+                .any(|a| matches!(a, PathAttribute::LocalPref(_)))
         );
     }
 }
@@ -1048,6 +1131,43 @@ fn flowspec_route_server_client_does_not_prepend_asn() {
         as_path.segments,
         vec![AsPathSegment::AsSequence(vec![64512])]
     );
+}
+
+#[test]
+fn route_server_client_ipv6_preserves_private_as_and_absent_path() {
+    let mut session = make_test_session(65001, 65002);
+    session.config.route_server_client = true;
+    session.config.remove_private_as = RemovePrivateAs::All;
+    let mut route = make_v6_unicast_route("2001:db8::2".parse().unwrap());
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![64512])],
+        }),
+        PathAttribute::LocalPref(300),
+    ]);
+    let attrs = session.prepare_outbound_attributes(&route, true, Ipv4Addr::new(10, 0, 0, 1), None);
+    let as_path = attrs
+        .iter()
+        .find_map(|a| match a {
+            PathAttribute::AsPath(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        as_path.segments,
+        vec![AsPathSegment::AsSequence(vec![64512])]
+    );
+    assert!(
+        !attrs
+            .iter()
+            .any(|a| matches!(a, PathAttribute::LocalPref(_)))
+    );
+
+    let mut bare = route;
+    bare.attributes = AttrSet::new(vec![PathAttribute::Origin(Origin::Igp)]);
+    let attrs = session.prepare_outbound_attributes(&bare, true, Ipv4Addr::new(10, 0, 0, 1), None);
+    assert!(!attrs.iter().any(|a| matches!(a, PathAttribute::AsPath(_))));
 }
 
 #[test]
@@ -1783,4 +1903,118 @@ fn remove_private_as_covers_the_members_of_an_as_set() {
             "{mode:?}"
         );
     }
+}
+
+/// Every scoped reflected family keeps an inherited `ORIGINATOR_ID` and
+/// prepends the local cluster to an inherited `CLUSTER_LIST` toward iBGP, and
+/// strips both toward eBGP.
+#[test]
+fn scoped_mp_reflection_keeps_inherited_originator_and_cluster_list() {
+    use rustbgpd_wire::{
+        EthernetSegmentIdentifier, EthernetTagId, EvpnMacIp, MacAddress, MplsLabel,
+    };
+
+    let local_cluster = Ipv4Addr::new(10, 0, 0, 9);
+    let upstream_cluster = Ipv4Addr::new(10, 0, 0, 8);
+    let source_id = Ipv4Addr::new(10, 0, 0, 42);
+    let upstream_id = Ipv4Addr::new(10, 0, 0, 43);
+    let mut ibgp_session = make_test_session(65001, 65001);
+    ibgp_session.config.cluster_id = Some(local_cluster);
+    let ibgp = ibgp_session.publish_export_profile();
+    let mut ebgp_session = make_test_session(65001, 65002);
+    ebgp_session.config.cluster_id = Some(local_cluster);
+    let ebgp = ebgp_session.publish_export_profile();
+
+    let inherited_attrs = || {
+        vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(200),
+            PathAttribute::OriginatorId(upstream_id),
+            PathAttribute::ClusterList(vec![upstream_cluster]),
+        ]
+    };
+    let assert_chain = |label: &str, attrs: &[PathAttribute], reflected: bool| {
+        let originator = attrs.iter().find_map(|attr| match attr {
+            PathAttribute::OriginatorId(id) => Some(*id),
+            _ => None,
+        });
+        let clusters = attrs.iter().find_map(|attr| match attr {
+            PathAttribute::ClusterList(ids) => Some(ids.clone()),
+            _ => None,
+        });
+        if reflected {
+            assert_eq!(originator, Some(upstream_id), "{label}");
+            assert_eq!(
+                clusters,
+                Some(vec![local_cluster, upstream_cluster]),
+                "{label}"
+            );
+        } else {
+            assert_eq!(originator, None, "{label}");
+            assert_eq!(clusters, None, "{label}");
+        }
+    };
+
+    for family in [
+        rustbgpd_rib::BgpLsFamily::LinkState,
+        rustbgpd_rib::BgpLsFamily::LinkStateVpn,
+    ] {
+        let mut route = make_bgpls_route(0xaa);
+        route.family = family;
+        if family == rustbgpd_rib::BgpLsFamily::LinkStateVpn {
+            route.nlri.route_distinguisher = Some([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]);
+        }
+        route.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+        route.peer_router_id = source_id;
+        route.attributes = AttrSet::new(inherited_attrs());
+        let label = format!("BGP-LS {family:?}");
+        assert_chain(&label, &ibgp.prepare_bgpls_attributes(&route), true);
+        assert_chain(&label, &ebgp.prepare_bgpls_attributes(&route), false);
+    }
+
+    for prefix in [
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24)),
+        Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 64)),
+    ] {
+        let mut route = make_labeled_rib_route(100);
+        route.nlri.prefix = prefix;
+        route.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+        route.peer_router_id = source_id;
+        route.attributes = AttrSet::new(inherited_attrs());
+        let label = format!("labeled {prefix}");
+        assert_chain(&label, &ibgp.prepare_labeled_attributes(&route), true);
+        assert_chain(&label, &ebgp.prepare_labeled_attributes(&route), false);
+    }
+
+    let mut vpn = make_vpn_rib_route(100);
+    vpn.nlri.prefix = VpnPrefix::v6("2001:db8:2::".parse().unwrap(), 64).unwrap();
+    vpn.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+    vpn.peer_router_id = source_id;
+    vpn.attributes = AttrSet::new(inherited_attrs());
+    assert_chain("VPNv6", &ibgp.prepare_vpn_attributes(&vpn), true);
+    assert_chain("VPNv6", &ebgp.prepare_vpn_attributes(&vpn), false);
+
+    let mut rtc = make_rtc_rib_route(100);
+    rtc.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+    rtc.peer_router_id = source_id;
+    rtc.attributes = AttrSet::new(inherited_attrs());
+    assert_chain("RTC", &ibgp.prepare_rtc_attributes(&rtc), true);
+    assert_chain("RTC", &ebgp.prepare_rtc_attributes(&rtc), false);
+
+    let mut evpn = make_smet_route(0);
+    evpn.route = EvpnRoute::MacIp(EvpnMacIp {
+        rd: "65000:100".parse().unwrap(),
+        esi: EthernetSegmentIdentifier([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        ethernet_tag: EthernetTagId(0),
+        mac: MacAddress([2, 0, 0, 0, 0, 1]),
+        ip: Some("192.0.2.1".parse().unwrap()),
+        label1: MplsLabel::new(100),
+        label2: None,
+    });
+    evpn.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+    evpn.peer_router_id = source_id;
+    evpn.attributes = AttrSet::new(inherited_attrs());
+    assert_chain("EVPN", &ibgp.prepare_evpn_attributes(&evpn), true);
+    assert_chain("EVPN", &ebgp.prepare_evpn_attributes(&evpn), false);
 }

@@ -1995,6 +1995,43 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     }
 
+    /// The interface selector reaches the persisted membership assignment too.
+    #[tokio::test]
+    async fn set_neighbor_peer_group_by_interface_stages_the_interface_only_change() {
+        let (peer_tx, _peer_rx) = mpsc::channel(8);
+        let (config_tx, mut config_rx) = mpsc::channel(4);
+        let svc = PeerGroupService::new(AuthTier::OperatorOnly, peer_tx, Some(config_tx), None);
+        let call = tokio::spawn(async move {
+            PeerGroupServiceRpc::set_neighbor_peer_group(
+                &svc,
+                Request::new(proto::SetNeighborPeerGroupRequest {
+                    address: String::new(),
+                    interface: "swp1".into(),
+                    peer_group: "edge".into(),
+                }),
+            )
+            .await
+        });
+        match config_rx.recv().await {
+            Some(ConfigEvent::SetNeighborPeerGroup {
+                address,
+                interface,
+                peer_group,
+                ack,
+            }) => {
+                assert!(address.is_unspecified(), "{address}");
+                assert_eq!(interface.as_deref(), Some("swp1"));
+                assert_eq!(peer_group, "edge");
+                ack.expect("persisted mutation must carry an ack")
+                    .fail_write("disk full");
+            }
+            Some(_) => panic!("unexpected config event"),
+            None => panic!("missing config event"),
+        }
+        let error = call.await.unwrap().expect_err("the write failed");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    }
+
     async fn staged_delete_call(
         svc: PeerGroupService,
         config_rx: &mut mpsc::Receiver<ConfigEvent>,

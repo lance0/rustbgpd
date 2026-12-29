@@ -13,7 +13,7 @@ use crate::injection_lease::{
     guarded_owner,
 };
 use crate::route::FlowSpecKey;
-use crate::test_support::peer_v4;
+use crate::test_support::{make_v6_route, peer_v4};
 use crate::update::{InjectOutcome, InjectionLimit, RibCommandError, RoutePage};
 
 const TARGET: PeerId = peer_v4(Ipv4Addr::new(192, 0, 2, 70));
@@ -169,6 +169,37 @@ fn local_rule() -> FlowSpecRoute {
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath { segments: vec![] }),
     ]);
+    route
+}
+
+fn v6_host(octet: u8) -> Ipv6Prefix {
+    Ipv6Prefix::new(
+        Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, u16::from(octet)),
+        128,
+    )
+}
+
+fn local_v6_route(octet: u8) -> Route {
+    let mut route = make_v6_route(v6_host(octet), Ipv6Addr::UNSPECIFIED);
+    route.peer = LOCAL_PEER;
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.peer_router_id = Ipv4Addr::UNSPECIFIED;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+    ]);
+    route
+}
+
+fn local_v6_rule(octet: u8) -> FlowSpecRoute {
+    let mut route = local_rule();
+    route.afi = Afi::Ipv6;
+    route.rule.components = vec![FlowSpecComponent::DestinationPrefix(FlowSpecPrefix::V6(
+        rustbgpd_wire::Ipv6PrefixOffset {
+            prefix: v6_host(octet),
+            offset: 0,
+        },
+    ))];
     route
 }
 
@@ -417,6 +448,80 @@ async fn expiry_spares_other_owners_and_unowned_intent() {
     assert_eq!(h.leases.renew("a", g_a, 30), None);
     assert!(h.leases.renew("b", g_b, 30).is_some());
     h.stop().await;
+}
+
+/// Expiry removes the expired owner's IPv6 unicast and global IPv6 `FlowSpec`
+/// local intent, while another owner's and unowned IPv6 entries stay.
+///
+/// Break-to-red: an expiry sweep that matches only IPv4 prefixes or `FlowSpec`
+/// rules leaves the expired IPv6 intent in the RIB.
+#[tokio::test(start_paused = true)]
+async fn expiry_removes_ipv6_unicast_and_flowspec_only_for_expired_owner() {
+    let mut manager = manager_for_keys();
+    let add_rule =
+        |manager: &mut RibManager, route: FlowSpecRoute, owner: &str, lease_seconds: u32| {
+            if owner.is_empty() {
+                let (reply, mut response) = oneshot::channel();
+                manager.handle_update(RibUpdate::InjectFlowSpec { route, reply });
+                assert_eq!(
+                    response.try_recv().unwrap().unwrap(),
+                    InjectOutcome::Created
+                );
+            } else {
+                let (reply, mut response) = oneshot::channel();
+                manager.handle_update(RibUpdate::InjectLeasedFlowSpec {
+                    route,
+                    owner: owner.to_string(),
+                    lease_seconds,
+                    reply,
+                });
+                assert_eq!(
+                    response.try_recv().unwrap().unwrap().0,
+                    InjectOutcome::Created
+                );
+            }
+        };
+
+    let a_prefix = Prefix::V6(v6_host(1));
+    let b_prefix = Prefix::V6(v6_host(2));
+    let unowned_prefix = Prefix::V6(v6_host(3));
+    let (_, g_a) = manager
+        .inject_local_route(local_v6_route(1), Some(("a", 5)))
+        .unwrap();
+    let g_a = g_a.unwrap();
+    let (_, g_b) = manager
+        .inject_local_route(local_v6_route(2), Some(("b", 30)))
+        .unwrap();
+    let g_b = g_b.unwrap();
+    manager.inject_local_route(local_v6_route(3), None).unwrap();
+
+    let a_rule = local_v6_rule(1);
+    let a_key = a_rule.selection_key();
+    add_rule(&mut manager, a_rule, "a", 5);
+    let b_rule = local_v6_rule(2);
+    let b_key = b_rule.selection_key();
+    add_rule(&mut manager, b_rule, "b", 30);
+    let unowned_rule = local_v6_rule(3);
+    let unowned_key = unowned_rule.selection_key();
+    add_rule(&mut manager, unowned_rule, "", 0);
+
+    assert!(manager.loc_rib.get(&a_prefix).is_some());
+    assert!(manager.loc_rib.get_flowspec(&a_key).is_some());
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let (expired, _) = manager.injection_leases().take_expired();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(&*expired[0].owner, "a");
+    manager.handle_expire_injection_leases(&expired);
+
+    assert!(manager.loc_rib.get(&a_prefix).is_none());
+    assert!(manager.loc_rib.get_flowspec(&a_key).is_none());
+    assert!(manager.loc_rib.get(&b_prefix).is_some());
+    assert!(manager.loc_rib.get_flowspec(&b_key).is_some());
+    assert!(manager.loc_rib.get(&unowned_prefix).is_some());
+    assert!(manager.loc_rib.get_flowspec(&unowned_key).is_some());
+    assert_eq!(manager.injection_leases().renew("a", g_a, 5), None);
+    assert!(manager.injection_leases().renew("b", g_b, 5).is_some());
 }
 
 /// A daemon restart invalidates every generation: the new process's lease
@@ -1319,6 +1424,62 @@ async fn scoped_flowspec_siblings_share_the_owner_key_cap() {
     );
     assert_eq!(manager.owner_keys["a"].len(), MAX_KEYS_PER_OWNER);
     assert_eq!(manager.loc_rib.family_lens().flowspec_vpn, [2, 2]);
+}
+
+/// A guarded add past the owner's key cap is refused with `KeysPerOwner`
+/// and changes no rule, key index or lease.
+///
+/// Break-to-red: skipping the per-owner key cap on the guarded admission
+/// path admits the extra rule and extends the owner's lease.
+#[tokio::test(start_paused = true)]
+async fn guarded_add_past_the_key_cap_changes_nothing() {
+    let mut manager = manager_for_keys();
+    let owner = guarded_owner("ctl");
+    for index in 0..MAX_KEYS_PER_OWNER {
+        let mut route = local_route(0);
+        route.prefix = Prefix::V4(Ipv4Prefix::new(
+            Ipv4Addr::from(0x0a00_0000 | u32::try_from(index).unwrap()),
+            32,
+        ));
+        manager
+            .inject_local_route(route, Some((&owner, 30)))
+            .unwrap();
+    }
+    assert_eq!(manager.owner_keys[owner.as_str()].len(), MAX_KEYS_PER_OWNER);
+    let (window, _) = manager.injection_leases().issue_window("ctl", 120).unwrap();
+    let before = (
+        manager.loc_rib.len(),
+        manager.owner_keys.clone(),
+        manager.injected_owners.clone(),
+        manager.injection_leases().list(None),
+    );
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectGuardedFlowSpec {
+        route: guarded_rule(1, 1),
+        owner: "ctl".to_string(),
+        lease_seconds: 60,
+        fence: GuardedFence {
+            window,
+            revision: NonZeroU64::new(1).unwrap(),
+        },
+        reply,
+    });
+    assert!(matches!(
+        response.try_recv().unwrap(),
+        Err(RibCommandError::ResourceExhausted(
+            InjectionLimit::KeysPerOwner,
+            _
+        ))
+    ));
+    assert_eq!(
+        (
+            manager.loc_rib.len(),
+            manager.owner_keys.clone(),
+            manager.injected_owners.clone(),
+            manager.injection_leases().list(None),
+        ),
+        before
+    );
 }
 
 /// Expiry removes only the local intent: a learned route for the same

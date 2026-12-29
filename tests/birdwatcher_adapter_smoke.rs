@@ -1088,6 +1088,49 @@ fn nested_cargo_preserves_build_script_fingerprints() {
     );
 }
 
+// Build before timing listener startup. Run the reported binaries directly
+// so signals and cleanup always reach the adapter, not a build wrapper.
+fn smoke_binaries() -> (PathBuf, PathBuf) {
+    let output = cargo::command()
+        .args([
+            "build",
+            "--locked",
+            "--message-format=json-render-diagnostics",
+            "-p",
+            "rs-config-render",
+            "-p",
+            "birdwatcher-adapter",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut renderer = None;
+    let mut adapter = None;
+    for line in output
+        .stdout
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let message: serde_json::Value = serde_json::from_slice(line).unwrap();
+        let Some(path) = message["executable"].as_str() else {
+            continue;
+        };
+        match message["target"]["name"].as_str() {
+            Some("rs-config-render") => renderer = Some(PathBuf::from(path)),
+            Some("birdwatcher-adapter") => adapter = Some(PathBuf::from(path)),
+            _ => {}
+        }
+    }
+    (
+        renderer.expect("renderer binary"),
+        adapter.expect("adapter binary"),
+    )
+}
+
 #[test]
 fn adapter_serves_birdwatcher_shaped_status_peer_accepted_filtered_and_noexport_subset() {
     let temp = tempfile::tempdir().expect("create temp dir");
@@ -1110,9 +1153,9 @@ fn adapter_serves_birdwatcher_shaped_status_peer_accepted_filtered_and_noexport_
             .replacen("192.0.2.11", "127.0.0.1", 1);
     std::fs::write(&ars_context, context).expect("write smoke renderer context");
     let ars_output = temp.path().join("arouteserver-render");
-    let rendered = cargo::command()
+    let (renderer, adapter_binary) = smoke_binaries();
+    let rendered = Command::new(renderer)
         .current_dir(workspace)
-        .args(["run", "--quiet", "-p", "rs-config-render", "--"])
         .arg("--context")
         .arg(&ars_context)
         .arg("--out-dir")
@@ -1129,13 +1172,10 @@ fn adapter_serves_birdwatcher_shaped_status_peer_accepted_filtered_and_noexport_
         "renderer must emit startup artifact"
     );
 
-    // Spawn the adapter before its Unix socket exists. Built via
-    // `cargo run` (same fallback pattern the rbgp test helper uses) —
-    // the workspace build has usually compiled it already.
+    // Spawn the adapter before its Unix socket exists.
     let adapter_stderr = temp.path().join("adapter.stderr.log");
     let mut adapter = Proc {
-        child: cargo::command()
-            .args(["run", "--quiet", "-p", "birdwatcher-adapter", "--"])
+        child: Command::new(&adapter_binary)
             .arg("--grpc-addr")
             .arg(format!("unix://{}", grpc_socket.display()))
             .arg("--grpc-token-file")
@@ -1219,17 +1259,17 @@ fn adapter_serves_birdwatcher_shaped_status_peer_accepted_filtered_and_noexport_
             "missing api.{key}: {status}"
         );
     }
+    let expected_version = format!("rustbgpd {}", env!("CARGO_PKG_VERSION"));
     assert_eq!(
         status["api"]["Version"], status["api"]["version"],
         "{status}"
     );
+    assert_eq!(status["api"]["version"], expected_version, "{status}");
+    assert_eq!(status["api"]["Version"], expected_version, "{status}");
+    assert_eq!(status["status"]["version"], expected_version, "{status}");
+    assert_eq!(status["api"]["result_from_cache"], false, "{status}");
+    assert_eq!(status["api"]["from_cache"], false, "{status}");
     assert_eq!(status["api"]["max_routes"], 2, "{status}");
-    assert!(
-        status["api"]["version"]
-            .as_str()
-            .is_some_and(|version| version.starts_with("rustbgpd ")),
-        "api.version is product identity, not a Bird's Eye compatibility claim: {status}"
-    );
     for key in ["server_time", "last_reboot", "last_reconfig"] {
         assert!(
             status["status"][key]
@@ -1977,8 +2017,7 @@ fn adapter_serves_birdwatcher_shaped_status_peer_accepted_filtered_and_noexport_
             .path()
             .join(format!("direct-adapter-{maximum}.stderr.log"));
         let mut direct_adapter = Proc {
-            child: cargo::command()
-                .args(["run", "--quiet", "-p", "birdwatcher-adapter", "--"])
+            child: Command::new(&adapter_binary)
                 .arg("--grpc-addr")
                 .arg(format!("unix://{}", grpc_socket.display()))
                 .arg("--grpc-token-file")
@@ -2060,8 +2099,7 @@ fn adapter_serves_birdwatcher_shaped_status_peer_accepted_filtered_and_noexport_
             }
         }
     }
-    let invalid_direct = cargo::command()
-        .args(["run", "--quiet", "-p", "birdwatcher-adapter", "--"])
+    let invalid_direct = Command::new(&adapter_binary)
         .env("NO_COLOR", "1")
         .arg("--grpc-addr")
         .arg(format!("unix://{}", grpc_socket.display()))

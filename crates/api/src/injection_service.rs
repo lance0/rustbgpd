@@ -6374,6 +6374,15 @@ mod tests {
         let local = list_local_flowspec(&rib).await;
         assert!(local.received_view);
         assert_eq!(local.received_routes.len(), 0);
+        let after = rib
+            .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            after.routes, selected.routes,
+            "the received winner survives"
+        );
 
         drop((svc, rib, rib_tx));
         manager_task.await.unwrap();
@@ -7143,7 +7152,7 @@ mod tests {
     }
 
     /// `TrafficAction` (`sample`, `terminal`) round-trips in both directions and
-    /// global 8-octet `extended_communities` preserve unknown values, reserved
+    /// both raw community lists preserve unknown values, reserved
     /// bits, order, and duplicates through `AddFlowSpec` -> `ListFlowSpecRoutes`.
     #[tokio::test]
     async fn flowspec_traffic_action_and_global_raw_ecs_round_trip() {
@@ -7168,46 +7177,59 @@ mod tests {
         // order, unknown values, reserved bits, and duplicates survive.
         let unknown_ec: u64 = 0x030c_0000_1234_5678;
         let reserved_marking_ec: u64 = 0x8009_0000_0000_00c0 | 0x2e;
-        let raw_extras = vec![unknown_ec, reserved_marking_ec, unknown_ec];
+        let raw_extras = vec![unknown_ec, unknown_ec, reserved_marking_ec];
+        let raw_ipv6 = vec![vec![0xff; 20], vec![0x7f; 20], vec![0x7f; 20]];
 
-        for (sample, terminal) in [(true, false), (false, true)] {
-            let actions = vec![proto::FlowSpecAction {
-                action: Some(proto::flow_spec_action::Action::TrafficAction(
-                    proto::FlowSpecTrafficAction { sample, terminal },
-                )),
-            }];
-            svc.add_flow_spec(Request::new(proto::AddFlowSpecRequest {
-                rd: String::new(),
-                route_targets: Vec::new(),
-                afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
-                components: flowspec_rule_components(),
-                actions: actions.clone(),
-                communities: vec![],
-                extended_communities: raw_extras.clone(),
-                ipv6_extended_communities: vec![],
-            }))
-            .await
-            .expect("add accepted");
-
-            let local = list_local_flowspec(&rib).await;
-            assert_eq!(local.received_routes.len(), 1, "{local:?}");
-            let route = local.received_routes[0].route.as_ref().unwrap();
-            let expected_actions = vec![
-                proto::FlowSpecAction {
-                    action: Some(proto::flow_spec_action::Action::TrafficMarking(
-                        proto::FlowSpecTrafficMarking { dscp: 46 },
+        for (family, prefix) in [
+            (proto::AddressFamily::Ipv4Flowspec, "203.0.113.0/24"),
+            (proto::AddressFamily::Ipv6Flowspec, "2001:db8::/64"),
+        ] {
+            for (sample, terminal) in [(true, false), (false, true), (true, true), (false, false)] {
+                let mut components = flowspec_rule_components();
+                components[0].prefix = prefix.into();
+                let actions = vec![proto::FlowSpecAction {
+                    action: Some(proto::flow_spec_action::Action::TrafficAction(
+                        proto::FlowSpecTrafficAction { sample, terminal },
                     )),
-                },
-                actions[0].clone(),
-            ];
-            assert_eq!(route.actions, expected_actions);
-            let mut expected_raw = raw_extras.clone();
-            expected_raw.extend(
-                actions
+                }];
+                svc.add_flow_spec(Request::new(proto::AddFlowSpecRequest {
+                    rd: String::new(),
+                    route_targets: Vec::new(),
+                    afi_safi: family as i32,
+                    components,
+                    actions: actions.clone(),
+                    communities: vec![],
+                    extended_communities: raw_extras.clone(),
+                    ipv6_extended_communities: raw_ipv6.clone(),
+                }))
+                .await
+                .expect("add accepted");
+
+                let local = list_local_flowspec(&rib).await;
+                let route = local
+                    .received_routes
                     .iter()
-                    .map(|action| flowspec_action_to_ec(action, 0).unwrap().as_u64()),
-            );
-            assert_eq!(route.extended_communities, expected_raw);
+                    .filter_map(|row| row.route.as_ref())
+                    .find(|route| route.afi_safi == family as i32)
+                    .unwrap();
+                assert_eq!(route.ipv6_extended_communities, raw_ipv6);
+                let expected_actions = vec![
+                    proto::FlowSpecAction {
+                        action: Some(proto::flow_spec_action::Action::TrafficMarking(
+                            proto::FlowSpecTrafficMarking { dscp: 46 },
+                        )),
+                    },
+                    actions[0].clone(),
+                ];
+                assert_eq!(route.actions, expected_actions);
+                let mut expected_raw = raw_extras.clone();
+                expected_raw.extend(
+                    actions
+                        .iter()
+                        .map(|action| flowspec_action_to_ec(action, 0).unwrap().as_u64()),
+                );
+                assert_eq!(route.extended_communities, expected_raw);
+            }
         }
 
         drop((svc, rib, rib_tx));
@@ -7492,6 +7514,51 @@ mod tests {
         manager_task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn deleting_one_local_path_preserves_its_sibling_in_both_families() {
+        let rig = GuardedRig::start();
+        for (prefix, prefix_length, next_hop) in [
+            ("203.0.113.0", 24, "192.0.2.1"),
+            ("2001:db8::", 64, "2001:db8::1"),
+        ] {
+            for path_id in [0, 7] {
+                let added = rig
+                    .svc
+                    .add_path(Request::new(proto::AddPathRequest {
+                        prefix: prefix.into(),
+                        prefix_length,
+                        next_hop: next_hop.into(),
+                        path_id,
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(added.outcome(), proto::PathInjectOutcome::Created);
+            }
+            for (path_id, expected) in [(7, true), (7, false), (0, true)] {
+                let deleted = rig
+                    .svc
+                    .delete_path(Request::new(proto::DeletePathRequest {
+                        prefix: prefix.into(),
+                        prefix_length,
+                        path_id,
+                        ..Default::default()
+                    }))
+                    .await;
+                if expected {
+                    assert_eq!(
+                        deleted.unwrap().into_inner().outcome(),
+                        proto::PathDeleteOutcome::Deleted
+                    );
+                } else {
+                    assert_eq!(deleted.unwrap_err().code(), tonic::Code::NotFound);
+                }
+            }
+        }
+        rig.stop().await;
+    }
+
     /// `ListLeasedKeys` maps an owner's unicast and `FlowSpec` keys to the
     /// keys `DeletePath` and `DeleteFlowSpec` take, with the generation the
     /// leased adds returned; its token resumes after the last key; a bad
@@ -7581,6 +7648,8 @@ mod tests {
         assert_eq!(rule.afi_safi, proto::AddressFamily::Ipv4Flowspec as i32);
         assert_eq!(second.keys[0].generation, generation);
         assert_eq!(second.next_page_token, "");
+        assert_eq!(first.keys[0].admission_revision, None);
+        assert_eq!(second.keys[0].admission_revision, None);
 
         // The listed keys are exactly what the deletes take.
         let Some(proto::leased_key::Key::Path(path)) = first.keys[0].key.clone() else {
@@ -7749,29 +7818,8 @@ mod tests {
     /// A page token from a previous daemon process is never accepted: the
     /// restarted daemon answers `ABORTED`, never an empty page that would
     /// read as "this owner holds nothing more".
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_leased_key_token_from_a_previous_process_is_aborted() {
-        fn daemon() -> (
-            InjectionService,
-            mpsc::Sender<RibUpdate>,
-            tokio::task::JoinHandle<()>,
-        ) {
-            let (rib_tx, rib_rx) = mpsc::channel(64);
-            let manager = rustbgpd_rib::RibManager::new(
-                rib_rx,
-                mpsc::channel(1).1,
-                None,
-                None,
-                rustbgpd_telemetry::BgpMetrics::new(),
-            );
-            let leases = manager.injection_leases();
-            let task = tokio::spawn(manager.run());
-            (
-                InjectionService::new(rib_tx.clone(), AuthTier::OperatorOnly, Arc::clone(&leases)),
-                rib_tx,
-                task,
-            )
-        }
         fn request(page_token: String) -> Request<proto::ListLeasedKeysRequest> {
             Request::new(proto::ListLeasedKeysRequest {
                 owner: "ctl".into(),
@@ -7780,33 +7828,86 @@ mod tests {
             })
         }
 
-        let (before, before_tx, before_task) = daemon();
+        let before = GuardedRig::start();
         for octet in [7, 8] {
-            let mut request = leased_path("ctl", 30);
-            request.path.as_mut().unwrap().prefix = format!("198.51.100.{octet}");
-            before.add_leased_path(Request::new(request)).await.unwrap();
+            let mut add = leased_path("ctl", 30);
+            add.path.as_mut().unwrap().prefix = format!("198.51.100.{octet}");
+            before.svc.add_leased_path(Request::new(add)).await.unwrap();
         }
         let first = before
+            .svc
             .list_leased_keys(request(String::new()))
             .await
             .unwrap()
             .into_inner();
-        assert!(first.next_page_token.starts_with("t1:"));
-        drop((before, before_tx));
-        before_task.await.unwrap();
+        assert_eq!(first.keys.len(), 1);
+        assert!(first.generation.is_some());
+        assert_ne!(first.next_page_token, "");
 
-        let (after, after_tx, after_task) = daemon();
-        let error = after
-            .list_leased_keys(request(first.next_page_token))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Aborted);
+        let resume = || request(first.next_page_token.clone());
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        let expired = before.svc.list_leased_keys(resume()).await.unwrap_err();
         assert_eq!(
-            error_info_reason(&error, tonic::Code::Aborted),
-            WALK_INVALIDATED
+            error_info_reason(&expired, tonic::Code::Aborted),
+            "WALK_INVALIDATED"
         );
-        drop((after, after_tx));
-        after_task.await.unwrap();
+        before.stop().await;
+
+        let after = GuardedRig::start();
+        let restarted = after.svc.list_leased_keys(resume()).await.unwrap_err();
+        assert_eq!(
+            error_info_reason(&restarted, tonic::Code::Aborted),
+            "WALK_INVALIDATED"
+        );
+        after.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_route_walk_reports_live_remaining_time_across_renewal() {
+        use proto::rib_service_server::RibService as _;
+
+        let rig = GuardedRig::start();
+        for octet in 1..=3 {
+            let mut add = leased_path("ctl", 30);
+            add.path.as_mut().unwrap().prefix = format!("198.51.100.{octet}");
+            rig.svc.add_leased_path(Request::new(add)).await.unwrap();
+        }
+        let mut token = String::new();
+        let mut generation = None;
+        for (octet, remaining) in [(1, 30_000), (2, 29_000), (3, 59_000)] {
+            let page = rig
+                .rib
+                .list_received_routes(Request::new(proto::ListRoutesRequest {
+                    neighbor_address: "0.0.0.0".into(),
+                    page_size: 1,
+                    page_token: token,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let [row] = page.routes.as_slice() else {
+                panic!("expected one local route")
+            };
+            assert_eq!(row.prefix, format!("198.51.100.{octet}"));
+            assert_eq!(row.lease_remaining_ms, Some(remaining));
+            let first = *generation.get_or_insert_with(|| row.lease_generation.unwrap());
+            assert_eq!(row.lease_generation, Some(first));
+            token = page.next_page_token;
+            assert_eq!(token.is_empty(), octet == 3);
+            if octet == 2 {
+                rig.svc
+                    .renew_lease(Request::new(proto::RenewLeaseRequest {
+                        owner: "ctl".into(),
+                        generation,
+                        lease_seconds: 60,
+                    }))
+                    .await
+                    .unwrap();
+            }
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        }
+        rig.stop().await;
     }
 
     fn leased_path(owner: &str, lease_seconds: u32) -> proto::AddLeasedPathRequest {
@@ -7835,11 +7936,9 @@ mod tests {
     /// owned-intent match.
     #[tokio::test]
     async fn leased_adds_never_fall_back_to_permanent_injection() {
-        use tower::ServiceExt as _;
-
         let (tx, mut rx) = mpsc::channel(4);
         let svc = Arc::new(InjectionService::new(
-            tx.clone(),
+            tx,
             AuthTier::OperatorOnly,
             Arc::new(InjectionLeases::new()),
         ));
@@ -7894,24 +7993,26 @@ mod tests {
             tonic::Code::Internal
         );
 
-        let server = proto::injection_service_server::InjectionServiceServer::new(
-            InjectionService::new(tx, AuthTier::OperatorOnly, Arc::new(InjectionLeases::new())),
-        );
-        let request = tonic::codegen::http::Request::builder()
-            .method("POST")
-            .uri("/rustbgpd.v1.InjectionService/AddLeasedRoute")
-            .header("content-type", "application/grpc")
-            .body(tonic::body::Body::empty())
-            .unwrap();
-        let response = server.oneshot(request).await.unwrap();
-        assert_eq!(
-            response
-                .headers()
-                .get("grpc-status")
-                .map(tonic::codegen::http::HeaderValue::as_bytes),
-            Some(&b"12"[..]),
-            "an unserved method is UNIMPLEMENTED"
-        );
+        let mut client = older_client(
+            Arc::into_inner(svc).unwrap(),
+            &[
+                "/rustbgpd.v1.InjectionService/AddLeasedPath",
+                "/rustbgpd.v1.InjectionService/AddLeasedFlowSpec",
+            ],
+        )
+        .await;
+        let path = leased_path("ctl", 30);
+        let rule = proto::AddLeasedFlowSpecRequest {
+            rule: Some(guarded_rule("=80", 0.0)),
+            lease: path.lease.clone(),
+        };
+        tokio::select! {
+            () = async {
+                assert_eq!(client.add_leased_path(path).await.unwrap_err().code(), tonic::Code::Unimplemented);
+                assert_eq!(client.add_leased_flow_spec(rule).await.unwrap_err().code(), tonic::Code::Unimplemented);
+            } => {}
+            _ = rx.recv() => panic!("an unserved leased add reached the RIB"),
+        }
         assert!(rx.try_recv().is_err(), "nothing reached the RIB");
     }
 
@@ -8900,12 +9001,15 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let before = rig.local_rules().await;
         let window = rig.window("late").await;
         let error = rig
             .add("=443", 0.0, "late", Some(window), 1)
             .await
             .unwrap_err();
         assert_limit(&error, "LEASE_OWNER_LIMIT", "64");
+        assert_eq!(rig.local_rules().await, before);
+        assert_eq!(rig.leases.list(Some("guarded:late")).len(), 0);
         rig.stop().await;
     }
 
@@ -9409,13 +9513,16 @@ mod tests {
             .into_inner();
         assert_eq!(selected.routes.len(), 2);
         for route in &selected.routes {
-            assert_eq!(
-                (route.injection_owner.as_str(), route.admission_revision),
-                ("", None),
-                "the selected view carries no lease read-back"
-            );
+            assert_no_lease(route);
         }
         rig.stop().await;
+    }
+
+    fn assert_no_lease(route: &proto::FlowSpecRouteEntry) {
+        assert_eq!(route.injection_owner, "");
+        assert_eq!(route.lease_generation, None);
+        assert_eq!(route.lease_remaining_ms, None);
+        assert_eq!(route.admission_revision, None);
     }
 
     /// The legacy leased add, `RenewLease` and owner-scoped `DeleteFlowSpec`
@@ -9482,6 +9589,19 @@ mod tests {
         let rules = rig.local_rules().await;
         assert_eq!(rules.len(), 1);
         assert_eq!((rules[0].1.as_str(), rules[0].2), ("guarded:ctl", Some(1)));
+        let removed = rig
+            .svc
+            .delete_flow_spec(Request::new(proto::DeleteFlowSpecRequest {
+                afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+                components: guarded_rule("=80", 0.0).components,
+                override_owner: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(removed.outcome(), proto::FlowSpecDeleteOutcome::Deleted);
+        assert_eq!(rig.local_rules().await.len(), 0);
         rig.stop().await;
     }
 
@@ -9739,6 +9859,22 @@ mod tests {
         );
         assert_eq!(keys[0].admission_revision, Some(1));
 
+        {
+            use proto::rib_service_server::RibService as _;
+            let advertised = rig
+                .rib
+                .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest {
+                    advertised_peer_address: "10.0.0.1".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(advertised.advertised_view);
+            assert_eq!(advertised.routes.len(), 1);
+            assert_no_lease(&advertised.routes[0]);
+        }
+
         // Export policy reads the community of a rule without a destination
         // prefix: committed to the peer that permits it, withheld from the
         // other.
@@ -9817,45 +9953,25 @@ mod tests {
         rig.stop().await;
     }
 
-    /// A daemon built before the guarded methods refuses each of them
-    /// without changing anything. Its generated router has no entry for
-    /// them, so it dispatches each as an unknown method. This in-process
-    /// server emulates that router by renaming the four paths to ones this
-    /// build lacks, in front of the real service, RIB and lease table; a
-    /// real older binary is qualified separately. The client, built from the
-    /// current schema, gets `UNIMPLEMENTED` on every path, and no rule,
-    /// lease or window exists afterwards.
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one older-daemon session: server, client, four refused paths and the state checks"
-    )]
-    async fn an_older_daemon_refuses_every_guarded_method_and_changes_nothing() {
+    // Emulate the older generated router by sending only the specified
+    // client paths to its unknown-method fallback.
+    async fn older_client(
+        svc: InjectionService,
+        missing: &'static [&'static str],
+    ) -> proto::injection_service_client::InjectionServiceClient<tonic::transport::Channel> {
         use hyper_util::rt::TokioIo;
-        use proto::injection_service_client::InjectionServiceClient;
         use proto::injection_service_server::InjectionServiceServer;
         use tonic::codegen::http;
         use tonic::transport::{Endpoint, Server, Uri};
 
-        const GUARDED: [&str; 4] = [
-            "/rustbgpd.v1.InjectionService/IssueMutationWindow",
-            "/rustbgpd.v1.InjectionService/AddGuardedFlowSpec",
-            "/rustbgpd.v1.InjectionService/DeleteGuardedFlowSpec",
-            "/rustbgpd.v1.InjectionService/RenewGuardedLease",
-        ];
-        let rig = GuardedRig::start();
-        let older_router =
-            tower::util::MapRequestLayer::new(|mut request: http::Request<tonic::body::Body>| {
-                if GUARDED.contains(&request.uri().path()) {
+        let older_router = tower::util::MapRequestLayer::new(
+            move |mut request: http::Request<tonic::body::Body>| {
+                if missing.contains(&request.uri().path()) {
                     let removed = format!("{}Removed", request.uri().path());
                     *request.uri_mut() = removed.parse().unwrap();
                 }
                 request
-            });
-        let svc = InjectionService::new(
-            rig.rib_tx.clone(),
-            AuthTier::OperatorOnly,
-            Arc::clone(&rig.leases),
+            },
         );
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         tokio::spawn(
@@ -9875,7 +9991,27 @@ mod tests {
             }))
             .await
             .unwrap();
-        let mut client = InjectionServiceClient::new(channel);
+        proto::injection_service_client::InjectionServiceClient::new(channel)
+    }
+
+    #[tokio::test]
+    async fn an_older_daemon_refuses_every_guarded_method_and_changes_nothing() {
+        let rig = GuardedRig::start();
+        let svc = InjectionService::new(
+            rig.rib_tx.clone(),
+            AuthTier::OperatorOnly,
+            Arc::clone(&rig.leases),
+        );
+        let mut client = older_client(
+            svc,
+            &[
+                "/rustbgpd.v1.InjectionService/IssueMutationWindow",
+                "/rustbgpd.v1.InjectionService/AddGuardedFlowSpec",
+                "/rustbgpd.v1.InjectionService/DeleteGuardedFlowSpec",
+                "/rustbgpd.v1.InjectionService/RenewGuardedLease",
+            ],
+        )
+        .await;
         let window = proto::MutationWindow {
             incarnation: rig.leases.incarnation(),
             sequence: 1,

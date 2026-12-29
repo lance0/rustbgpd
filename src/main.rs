@@ -13292,7 +13292,20 @@ mod tests {
                     marker.checkpoint_generation.as_deref(),
                     Some("0a75aa2867384f0891a21a3bba339918")
                 );
-                assert!(marker.clock_domain.is_some());
+                let domain = marker.clock_domain.as_ref().unwrap();
+                let sample = GrRestartClockSample {
+                    boot_id: domain.boot_id.clone(),
+                    time_namespace_dev: domain.time_namespace_dev,
+                    time_namespace_ino: domain.time_namespace_ino,
+                    boottime_offset_secs: domain.boottime_offset_secs,
+                    boottime_offset_nanos: domain.boottime_offset_nanos,
+                    boottime_ms: domain.expires_at_boottime_ms - 90_000,
+                };
+                let wall_now = marker.expires_at - Duration::from_secs(90);
+                let resolution =
+                    resolve_gr_restart_marker(&marker, wall_now, Ok(sample), Some(20)).unwrap();
+                assert_eq!(resolution.remaining, Duration::from_secs(20));
+                assert_eq!(resolution.authority, GrRestartExpiryAuthority::Boottime);
             } else {
                 assert!(read.unwrap_err().contains("unsupported marker version 4"));
             }
@@ -14154,6 +14167,35 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
             assert_eq!(read_back.checkpoint_generation.as_deref(), generation);
             assert_eq!(read_back.clock_domain, None);
             assert_eq!(read_back.expires_at, wall_now + Duration::from_mins(2));
+        }
+
+        // Literal legacy shapes, independent of the current writer's output.
+        for (version, contents, generation, expires_at) in [
+            (
+                GR_RESTART_MARKER_V1,
+                "version = 1\nexpires_at_unix = 36000\n",
+                None,
+                UNIX_EPOCH + Duration::from_secs(36_000),
+            ),
+            (
+                GR_RESTART_MARKER_V2,
+                "version = 2\nexpires_at_unix = 39000\ncheckpoint_generation = \"legacy-generation\"\n",
+                Some("legacy-generation"),
+                UNIX_EPOCH + Duration::from_mins(650),
+            ),
+        ] {
+            std::fs::write(store.display_path(), contents).unwrap();
+            std::fs::set_permissions(store.display_path(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            let read_back = store.read().unwrap().unwrap();
+            assert_eq!(read_back.version, version);
+            assert_eq!(read_back.checkpoint_generation.as_deref(), generation);
+            assert_eq!(read_back.clock_domain, None);
+            assert_eq!(read_back.expires_at, expires_at);
+            assert_eq!(
+                std::fs::read_to_string(store.display_path()).unwrap(),
+                contents
+            );
         }
         store.remove().unwrap();
     }

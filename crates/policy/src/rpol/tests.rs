@@ -882,6 +882,15 @@ fn term_names_cannot_contain_a_dot() {
     assert!(!diags.is_empty(), "{rendered}");
 }
 
+/// A source term name cannot contain `/` either, so it cannot collide with a
+/// generated call row such as `t.1/lib:x` or a flag term such as `t/empty:#enter`.
+#[test]
+fn term_names_cannot_contain_a_slash() {
+    let (diags, rendered) =
+        diagnostics_of("policy p { term tag/x { accept } term tag { reject } }");
+    assert!(!diags.is_empty(), "{rendered}");
+}
+
 #[test]
 fn else_lowers_to_negated_guard() {
     let chain = compile_ok(

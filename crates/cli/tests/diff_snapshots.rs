@@ -1,14 +1,22 @@
 //! Offline wire-view comparison keeps the existing 0/1/2 contract.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::UNIX_EPOCH;
 
+use rustbgpd_api::proto;
 use rustbgpd_bmp::codec::{encode_initiation, encode_peer_up, encode_route_monitoring};
 use rustbgpd_bmp::{BmpPeerInfo, BmpPeerType, BmpVersion};
 use rustbgpd_wire::{Capability, OpenMessage};
 use serde_json::{Value, json};
+
+#[path = "../src/test_support.rs"]
+#[allow(
+    dead_code,
+    reason = "shared CLI mock includes services unused by this contract"
+)]
+mod test_support;
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rbgp"))
@@ -268,4 +276,229 @@ fn snapshots_refuse_incomplete_malformed_overlimit_or_mixed_generation_inputs() 
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("End-of-RIB"));
+}
+
+const LIVE_PEER: &str = "192.0.2.1";
+const LIVE_PEER_ASN: u32 = 64501;
+
+fn live_neighbor() -> proto::NeighborState {
+    proto::NeighborState {
+        config: Some(proto::NeighborConfig {
+            address: LIVE_PEER.to_string(),
+            remote_asn: LIVE_PEER_ASN,
+            families: vec!["ipv4_unicast".into(), "ipv6_unicast".into()],
+            ..Default::default()
+        }),
+        state: proto::SessionState::Established as i32,
+        negotiation_available: Some(true),
+        negotiated_session: Some(proto::NegotiatedSessionState {
+            families: vec!["ipv4_unicast".into(), "ipv6_unicast".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn live_page(routes: Vec<proto::Route>) -> proto::ListRoutesResponse {
+    proto::ListRoutesResponse {
+        total_count: routes.len() as u64,
+        routes,
+        page_version: Some(proto::RoutePageVersion {
+            epoch: 11,
+            generation: 13,
+        }),
+        ..Default::default()
+    }
+}
+
+fn advertised_live_route(med: Option<u32>) -> proto::Route {
+    proto::Route {
+        prefix: "10.0.0.0".into(),
+        prefix_length: 24,
+        origin: 0,
+        med_attr: med,
+        ..Default::default()
+    }
+}
+
+fn snapshot_file(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
+    let path = dir.join(name);
+    let mut bytes = lines.join("\n").into_bytes();
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+async fn run_against_daemon(server: &test_support::MockServerHandle, args: &[&str]) -> Output {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_rbgp"))
+        .args(["--addr", &server.addr, "--no-color"])
+        .args(args)
+        .env_remove("RUSTBGPD_TOKEN_FILE")
+        .output()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn advertised_diff_process_exits_zero_one_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let header =
+        r#"{"record":"header","schema":"rbgp-ribsnap/2","source":"incumbent","generation":7}"#
+            .to_string();
+    let route = |med: Option<u32>| {
+        let mut value = json!({
+            "record": "route",
+            "peer": LIVE_PEER,
+            "peer_asn": LIVE_PEER_ASN,
+            "prefix": "10.0.0.0/24",
+            "origin": 0,
+        });
+        if let Some(med) = med {
+            value["med"] = json!(med);
+        }
+        value.to_string()
+    };
+    let trailer = r#"{"record":"trailer","routes":1}"#.to_string();
+
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.list_neighbors_response.lock().await = vec![live_neighbor()];
+    *server.state.list_route_pages.lock().await =
+        vec![live_page(vec![advertised_live_route(None)])];
+
+    let in_sync = snapshot_file(
+        dir.path(),
+        "in-sync.ndjson",
+        &[header.clone(), route(None), trailer.clone()],
+    );
+    let output = run_against_daemon(
+        &server,
+        &["diff", "advertised", "--against", in_sync.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("verdict: in_sync"));
+
+    let divergent = snapshot_file(
+        dir.path(),
+        "divergent.ndjson",
+        &[header.clone(), route(Some(10)), trailer],
+    );
+    *server.state.list_route_pages.lock().await =
+        vec![live_page(vec![advertised_live_route(Some(20))])];
+    let output = run_against_daemon(
+        &server,
+        &[
+            "diff",
+            "advertised",
+            "--against",
+            divergent.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("verdict: divergent"), "{stdout}");
+    assert!(stdout.contains("med: 10 -> 20"), "{stdout}");
+
+    let malformed = snapshot_file(
+        dir.path(),
+        "malformed.ndjson",
+        &[
+            header,
+            r#"{"record":"route","peer":"192.0.2.1""#.to_string(),
+        ],
+    );
+    let output = run_against_daemon(
+        &server,
+        &[
+            "diff",
+            "advertised",
+            "--against",
+            malformed.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid JSON"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_snapshot_header_and_trailer_process_exit_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let header =
+        r#"{"record":"header","schema":"rbgp-ribsnap/2","source":"incumbent","generation":7}"#
+            .to_string();
+    let server = test_support::spawn_mock_server(None).await;
+
+    let unknown_header = snapshot_file(
+        dir.path(),
+        "unknown-header.ndjson",
+        &[
+            r#"{"record":"header","schema":"rbgp-ribsnap/2","source":"incumbent","generation":7,"unknown":true}"#.to_string(),
+            r#"{"record":"trailer","routes":0}"#.to_string(),
+        ],
+    );
+    let output = run_against_daemon(
+        &server,
+        &[
+            "diff",
+            "advertised",
+            "--against",
+            unknown_header.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid header record"),
+        "{output:?}"
+    );
+
+    let unknown_trailer = snapshot_file(
+        dir.path(),
+        "unknown-trailer.ndjson",
+        &[
+            header.clone(),
+            r#"{"record":"trailer","routes":0,"unknown":true}"#.to_string(),
+        ],
+    );
+    let output = run_against_daemon(
+        &server,
+        &[
+            "diff",
+            "advertised",
+            "--against",
+            unknown_trailer.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid trailer record"),
+        "{output:?}"
+    );
+
+    let missing_trailer = snapshot_file(dir.path(), "missing-trailer.ndjson", &[header]);
+    let output = run_against_daemon(
+        &server,
+        &[
+            "diff",
+            "advertised",
+            "--against",
+            missing_trailer.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("missing completion trailer"),
+        "{output:?}"
+    );
 }

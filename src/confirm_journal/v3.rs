@@ -3199,6 +3199,50 @@ log_format = "json"
         );
     }
 
+    #[test]
+    fn future_version_metadata_refuses_boot_leaving_artifacts_untouched() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fixture = fixture();
+        fixture
+            .launch
+            .publish(&fixture.state, "future-metadata", 9, &fixture.prior)
+            .unwrap();
+        fs::write(&fixture.config, b"unconfirmed candidate").unwrap();
+        let original = fs::read(&fixture.metadata).unwrap();
+        let future = String::from_utf8(original.clone()).unwrap().replacen(
+            "{\"version\":3,",
+            "{\"version\":4,",
+            1,
+        );
+        assert_ne!(future.as_bytes(), original.as_slice());
+        fs::write(&fixture.metadata, future.as_bytes()).unwrap();
+        fs::set_permissions(&fixture.metadata, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let paths = [
+            &fixture.config,
+            &fixture.launch.locator_path(),
+            &fixture.raw,
+            &fixture.metadata,
+        ];
+        let state = || {
+            paths.map(|path| {
+                let metadata = fs::metadata(path).unwrap();
+                (metadata.dev(), metadata.ino(), fs::read(path).unwrap())
+            })
+        };
+        let before = state();
+
+        let Err(error) = fixture.launch.boot_revert_check() else {
+            panic!("future v4 metadata must refuse boot");
+        };
+
+        assert!(error.contains("metadata is not canonical v3"), "{error}");
+        assert_eq!(state(), before);
+        assert_eq!(fs::read(&fixture.config).unwrap(), b"unconfirmed candidate");
+        assert_eq!(unconfirmed_backups(&fixture.config).len(), 0);
+    }
+
     /// One confirmed change can be pending. A second one, or leftovers with
     /// unsafe permissions, must not replace the journal the first relies on.
     #[test]

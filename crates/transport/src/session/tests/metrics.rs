@@ -138,6 +138,24 @@ async fn active_primary_publishes_all_six_states_as_exact_one_hot() {
 }
 
 #[tokio::test]
+async fn active_primary_established_gauge_is_one_only_in_established() {
+    let metrics = BgpMetrics::new();
+    let (mut session, _rib_rx) =
+        make_test_session_with_metrics_and_identity(metrics.clone(), SessionIdentity::primary(1));
+
+    let mut old = SessionState::Idle;
+    for new in STATES {
+        transition(&mut session, old, new).await;
+        assert_eq!(
+            peer_truth_gauge(&metrics, "bgp_peer_session_established", "10.0.0.2", ""),
+            Some(f64::from(new == SessionState::Established)),
+            "wrong established gauge while current state is {new}"
+        );
+        old = new;
+    }
+}
+
+#[tokio::test]
 async fn never_established_reset_does_not_count_a_down() {
     let metrics = BgpMetrics::new();
     let (mut session, _rib_rx) =
