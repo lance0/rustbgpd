@@ -326,6 +326,10 @@ the API shape only. The following semantics are part of the promise:
 | Every refusal is definitive and changes nothing: `INVALID_ARGUMENT`; `FAILED_PRECONDITION` with reason `WINDOW_NOT_LIVE`, `REVISION_MISMATCH`, `OWNER_MISMATCH`, `KEY_UNOWNED` or `GENERATION_NOT_LIVE`; and `RESOURCE_EXHAUSTED` with reason `OWNER_WINDOW_LIMIT` once an owner holds 64 live windows or `GLOBAL_WINDOW_LIMIT` once the daemon holds 4,096. | `guarded_rpcs_map_every_definitive_refusal`, `mutation_windows_report_the_global_limit`, `window_caps_refuse_and_change_nothing`, `the_window_cap_is_resource_exhausted_and_changes_nothing` |
 | A server without the guarded methods answers `UNIMPLEMENTED` and changes nothing. | `an_older_daemon_refuses_every_guarded_method_and_changes_nothing` |
 
+The [injection lease limits](#injection-lease-lifecycle) also apply to guarded
+adds: `LEASE_OWNER_LIMIT` and `LEASE_KEY_LIMIT` are definitive refusals
+that change nothing.
+
 Any other outcome, such as `DEADLINE_EXCEEDED`, `UNAVAILABLE` or a dropped
 connection, is unknown: the controller reads the `admission_revision` back or
 retries with the same one under a live window, never through the legacy

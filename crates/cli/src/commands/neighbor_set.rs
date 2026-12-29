@@ -54,8 +54,7 @@ fn json_neighbor_set_detail(
 }
 
 pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
     let resp = read_rpc(
         "ListNeighborSets",
         client.list_neighbor_sets(ListNeighborSetsRequest {}),
@@ -94,8 +93,7 @@ pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
 }
 
 pub async fn get(connection: Connection, name: &str, json: bool) -> Result<(), CliError> {
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
     let resp = read_rpc(
         "GetNeighborSet",
         client.get_neighbor_set(GetNeighborSetRequest {

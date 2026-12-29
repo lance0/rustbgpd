@@ -135,6 +135,11 @@ claude mcp add rustbgpd -- /usr/local/bin/rustbgpd-mcp \
 `RUSTBGPD_GRPC_TLS_CERT_FILE`, `RUSTBGPD_GRPC_TLS_KEY_FILE`, and
 `RUSTBGPD_GRPC_TLS_SERVER_NAME`.
 
+Every tool accepts replies up to gRPC's default 4 MiB. When an answer is
+larger, the tool error says so in one sentence and names the arguments that
+narrow it, such as `neighbor_address`, `prefix`, or `limit` where the tool has
+them.
+
 Each RPC has 30 seconds for connection and the complete response.
 `rbgp_list_peers` makes one RPC per page, so the whole listing can take
 longer. The MCP server does not retry failed calls. An error says in its text

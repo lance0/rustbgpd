@@ -400,6 +400,41 @@ fn tool_error(
 const CHANGE_THE_REQUEST: (&str, bool, &str) =
     ("invalid_input", false, "change the arguments of the call");
 
+/// Whether tonic refused a reply because it exceeded the 4 MiB client limit.
+fn reply_too_large(status: &Status) -> bool {
+    status.code() == tonic::Code::OutOfRange
+        && status
+            .message()
+            .contains("decoded message length too large")
+}
+
+/// One sentence for an answer above 4 MiB, naming the arguments that narrow it.
+fn too_large_error(narrowing: &str) -> ErrorData {
+    let message = if narrowing.is_empty() {
+        "the daemon reply exceeds the 4 MiB limit and this tool has no argument to narrow it"
+            .to_string()
+    } else {
+        format!("the daemon reply exceeds the 4 MiB limit; narrow it with {narrowing}")
+    };
+    ErrorData::internal_error(
+        message,
+        Some(serde_json::json!({
+            "grpc_code": "out_of_range",
+            "retryable": false,
+            "category": "permanent",
+        })),
+    )
+}
+
+/// Map a status for one tool, naming its narrowing arguments on a large reply.
+fn map_status_with_narrowing(status: &Status, narrowing: &str) -> ErrorData {
+    if reply_too_large(status) {
+        too_large_error(narrowing)
+    } else {
+        map_status(status)
+    }
+}
+
 /// Map a `tonic::Status` onto an MCP error.
 ///
 /// Every tool only reads, so repeating a call is always safe. `retryable` says
@@ -410,6 +445,9 @@ const CHANGE_THE_REQUEST: (&str, bool, &str) =
 #[must_use]
 pub fn map_status(status: &Status) -> ErrorData {
     let code = status.code();
+    if reply_too_large(status) {
+        return too_large_error("");
+    }
     if let Some(gate) = DaemonNotReady::from_status(status) {
         let class = (
             "daemon_gate",
@@ -511,7 +549,10 @@ fn daemon_error_class(code: tonic::Code) -> (&'static str, bool, &'static str) {
 /// `ExplainAdvertisedRoute` from this tool's unicast request reports
 /// `FAILED_PRECONDITION` only while the peer's outbound state is
 /// resynchronizing; a retry answers once the baseline is admitted.
-fn map_explain_export_status(status: &Status) -> ErrorData {
+fn map_explain_export_status(status: &Status, narrowing: &str) -> ErrorData {
+    if reply_too_large(status) {
+        return too_large_error(narrowing);
+    }
     if status.code() == tonic::Code::FailedPrecondition {
         return tool_error(
             status.code(),
@@ -528,7 +569,10 @@ fn map_explain_export_status(status: &Status) -> ErrorData {
 
 /// `ExplainImportPolicy` reports `RESOURCE_EXHAUSTED` only for a prefix with
 /// too many paths, and a retry finds the same paths.
-fn map_explain_import_status(status: &Status) -> ErrorData {
+fn map_explain_import_status(status: &Status, narrowing: &str) -> ErrorData {
+    if reply_too_large(status) {
+        return too_large_error(narrowing);
+    }
     if status.code() == tonic::Code::ResourceExhausted {
         return tool_error(
             status.code(),
@@ -1812,11 +1856,12 @@ impl RustbgpdMcp {
     // body and protobuf decoding all complete inside this deadline.
     async fn read<T>(
         &self,
+        narrowing: &str,
         response: impl Future<Output = Result<tonic::Response<T>, Status>>,
     ) -> Result<T, ErrorData> {
         self.read_status(response)
             .await
-            .map_err(|status| map_status(&status))
+            .map_err(|status| map_status_with_narrowing(&status, narrowing))
     }
 
     async fn read_status<T>(
@@ -1858,7 +1903,7 @@ impl RustbgpdMcp {
                 }),
             )
             .await
-            .map_err(|status| map_explain_export_status(&status))?;
+            .map_err(|status| map_explain_export_status(&status, "`peer_address` or `prefix`"))?;
 
         Ok(Json(explain_export_result(response)))
     }
@@ -1890,7 +1935,9 @@ impl RustbgpdMcp {
                 }),
             )
             .await
-            .map_err(|status| map_explain_import_status(&status))?;
+            .map_err(|status| {
+                map_explain_import_status(&status, "`peer_address`, `prefix`, or `path_id`")
+            })?;
 
         Ok(Json(explain_import_result(response)))
     }
@@ -1910,11 +1957,14 @@ impl RustbgpdMcp {
     ) -> Result<Json<ExplainBestPathResult>, ErrorData> {
         let mut client = proto::rib_service_client::RibServiceClient::new(self.upstream.clone());
         let response = self
-            .read(client.explain_best_path(proto::ExplainBestPathRequest {
-                prefix: params.prefix,
-                prefix_length: params.prefix_length,
-                peer_address: params.peer_address,
-            }))
+            .read(
+                "`prefix` or `peer_address`",
+                client.explain_best_path(proto::ExplainBestPathRequest {
+                    prefix: params.prefix,
+                    prefix_length: params.prefix_length,
+                    peer_address: params.peer_address,
+                }),
+            )
             .await?;
 
         Ok(Json(explain_best_path_result(response)))
@@ -1939,6 +1989,7 @@ impl RustbgpdMcp {
         // maximum. Its count and its rows come from the same moment.
         let response = self
             .read(
+                "`peer_address` or `limit`",
                 client.list_rejected_routes(proto::ListRejectedRoutesRequest {
                     peer_address: params.peer_address,
                     page_size: limit,
@@ -1990,7 +2041,7 @@ impl RustbgpdMcp {
                         status.message(),
                     ));
                 }
-                Err(status) => return Err(map_status(&status)),
+                Err(status) => return Err(map_status_with_narrowing(&status, "")),
             };
             let next = page.next_page_token.clone();
             if !next.is_empty() && !seen_tokens.insert(next.clone()) {
@@ -2027,7 +2078,7 @@ impl RustbgpdMcp {
         let mut client =
             proto::control_service_client::ControlServiceClient::new(self.upstream.clone());
         let response = self
-            .read(client.get_health(proto::HealthRequest {}))
+            .read("", client.get_health(proto::HealthRequest {}))
             .await?;
 
         Ok(Json(HealthResult {
@@ -2055,11 +2106,14 @@ impl RustbgpdMcp {
         let mut client =
             proto::event_service_client::EventServiceClient::new(self.upstream.clone());
         let response = self
-            .read(client.list_session_events(proto::ListSessionEventsRequest {
-                neighbor_address: params.neighbor_address,
-                event_types: Vec::new(),
-                limit,
-            }))
+            .read(
+                "`neighbor_address` or `limit`",
+                client.list_session_events(proto::ListSessionEventsRequest {
+                    neighbor_address: params.neighbor_address,
+                    event_types: Vec::new(),
+                    limit,
+                }),
+            )
             .await?;
         Ok(Json(session_events_result(&response)))
     }
@@ -2080,13 +2134,16 @@ impl RustbgpdMcp {
         let prefix_length = route_event_prefix_length(&params)?;
         let mut client = proto::rib_service_client::RibServiceClient::new(self.upstream.clone());
         let response = self
-            .read(client.list_route_events(proto::ListRouteEventsRequest {
-                neighbor_address: params.neighbor_address,
-                afi_safi: params.family.as_proto(),
-                limit,
-                prefix: params.prefix,
-                prefix_length,
-            }))
+            .read(
+                "`neighbor_address`, `prefix`, or `limit`",
+                client.list_route_events(proto::ListRouteEventsRequest {
+                    neighbor_address: params.neighbor_address,
+                    afi_safi: params.family.as_proto(),
+                    limit,
+                    prefix: params.prefix,
+                    prefix_length,
+                }),
+            )
             .await?;
         Ok(Json(route_events_result(response)))
     }
@@ -2106,11 +2163,14 @@ impl RustbgpdMcp {
         let mut client =
             proto::policy_service_client::PolicyServiceClient::new(self.upstream.clone());
         let response = self
-            .read(client.get_policy_stats(proto::GetPolicyStatsRequest {
-                allow_partial: false,
-                peer_address: params.peer_address,
-                direction: params.direction,
-            }))
+            .read(
+                "`peer_address` or `direction`",
+                client.get_policy_stats(proto::GetPolicyStatsRequest {
+                    allow_partial: false,
+                    peer_address: params.peer_address,
+                    direction: params.direction,
+                }),
+            )
             .await?;
         Ok(Json(policy_stats_result(response)))
     }
@@ -2136,6 +2196,7 @@ impl RustbgpdMcp {
             proto::policy_service_client::PolicyServiceClient::new(self.upstream.clone());
         let response = self
             .read(
+                "`peer` or `limit`",
                 client.test_policy(proto::TestPolicyRequest {
                     rpol_source: params.rpol_source,
                     policy: params.policy,
@@ -2181,12 +2242,15 @@ impl RustbgpdMcp {
         let mut client = proto::rib_service_client::RibServiceClient::new(self.upstream.clone());
         let received_from = params.received_from.unwrap_or_default();
         let response = self
-            .read(client.explain_evpn_route(proto::ExplainEvpnRouteRequest {
-                key: Some(params.key.into_selector(params.rd)),
-                received_from: received_from.clone(),
-                advertised_to: params.advertised_to.unwrap_or_default(),
-                srv6_argument_companion: None,
-            }))
+            .read(
+                "",
+                client.explain_evpn_route(proto::ExplainEvpnRouteRequest {
+                    key: Some(params.key.into_selector(params.rd)),
+                    received_from: received_from.clone(),
+                    advertised_to: params.advertised_to.unwrap_or_default(),
+                    srv6_argument_companion: None,
+                }),
+            )
             .await?;
         Ok(Json(explain_evpn_route_result(response)))
     }
@@ -2205,7 +2269,7 @@ impl RustbgpdMcp {
     ) -> Result<Json<ListRpkiCachesResult>, ErrorData> {
         let mut client = proto::rpki_service_client::RpkiServiceClient::new(self.upstream.clone());
         let response = self
-            .read(client.list_caches(proto::ListRpkiCachesRequest {}))
+            .read("", client.list_caches(proto::ListRpkiCachesRequest {}))
             .await?;
         Ok(Json(rpki_caches_result(response)))
     }
@@ -3493,7 +3557,7 @@ mod tests {
         let resync = Status::failed_precondition(
             "advertised state is resynchronizing; no admitted baseline is available",
         );
-        let error = map_explain_export_status(&resync);
+        let error = map_explain_export_status(&resync, "`peer_address` or `prefix`");
         let data = error.data.as_ref().unwrap();
         assert_eq!(data["grpc_code"], "failed_precondition");
         assert_eq!(data["category"], "transient");
@@ -3514,9 +3578,12 @@ mod tests {
         assert_eq!(data["category"], "permanent");
         assert_eq!(data["retryable"], false);
         assert_eq!(
-            map_explain_export_status(&Status::not_found("no such peer"))
-                .data
-                .unwrap()["category"],
+            map_explain_export_status(
+                &Status::not_found("no such peer"),
+                "`peer_address` or `prefix`"
+            )
+            .data
+            .unwrap()["category"],
             "invalid_input"
         );
     }

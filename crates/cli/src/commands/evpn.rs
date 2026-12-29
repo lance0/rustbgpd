@@ -1117,8 +1117,7 @@ pub async fn list_ethernet_segments(
     esi: Option<String>,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client =
-        EvpnServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.evpn_listing_client();
     let filter = esi.unwrap_or_default();
     let resp = read_rpc(
         "ListEthernetSegments",
@@ -1183,8 +1182,7 @@ pub async fn runtime(connection: Connection, json: bool) -> Result<(), CliError>
 /// already normalized through RD/RT parsing and uniqueness checks,
 /// joined with the latest L2 dataplane readiness report when present.
 pub async fn list_instances(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        EvpnServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.evpn_listing_client();
     let resp = read_rpc(
         "ListEvpnInstances",
         client.list_evpn_instances(ListEvpnInstancesRequest {}),
@@ -1325,8 +1323,7 @@ fn evpn_instance_to_json(instance: &EvpnInstanceState) -> serde_json::Value {
 /// joined with the latest Linux link snapshot, plus rustbgpd-stamped
 /// orphan rows observed by the dataplane actor.
 pub async fn list_managed_netdevs(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        EvpnServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.evpn_listing_client();
     let resp = read_rpc(
         "ListManagedNetdevs",
         client.list_managed_netdevs(ListManagedNetdevsRequest {}),
@@ -1499,8 +1496,7 @@ fn managed_netdev_to_json(row: &ManagedNetdevState) -> serde_json::Value {
 /// cleanup counters. Empty in RR-only deployments and on VTEPs with no
 /// multi-homed Type 2 state currently installed.
 pub async fn list_nexthops(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        EvpnServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.evpn_listing_client();
     let resp = read_rpc(
         "ListEvpnNexthops",
         client.list_evpn_nexthops(ListEvpnNexthopsRequest {}),
@@ -1731,8 +1727,7 @@ fn runtime_mutation_label(state: i32) -> &'static str {
 /// configured but no reconcile actor running (RR-only mode) see each
 /// row with `readiness=unknown` and the config fields populated.
 pub async fn list_ip_vrfs(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        EvpnServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.evpn_listing_client();
     let resp = read_rpc("ListIpVrfs", client.list_ip_vrfs(ListIpVrfsRequest {}))
         .await?
         .into_inner();
@@ -1753,8 +1748,7 @@ pub async fn list_ip_vrfs(connection: Connection, json: bool) -> Result<(), CliE
 /// Fetch one IP-VRF by name (Gate 9, ADR-0058). Returns `NotFound`
 /// if the operator-facing handle isn't in the resolved table.
 pub async fn get_ip_vrf(connection: Connection, name: String, json: bool) -> Result<(), CliError> {
-    let mut client =
-        EvpnServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.evpn_listing_client();
     let vrf = read_rpc("GetIpVrf", client.get_ip_vrf(GetIpVrfRequest { name }))
         .await?
         .into_inner();
@@ -1877,8 +1871,7 @@ fn diagnose_json(
 
 /// Read-only EVPN alpha health summary.
 pub async fn diagnose(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut evpn_client =
-        EvpnServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut evpn_client = connection.evpn_listing_client();
     let instance_response = read_rpc(
         "ListEvpnInstances",
         evpn_client.list_evpn_instances(ListEvpnInstancesRequest {}),
@@ -1906,7 +1899,7 @@ pub async fn diagnose(connection: Connection, json: bool) -> Result<(), CliError
     }
     let [type2_route_count, type3_route_count] = type_counts;
 
-    let mut control_client = connection.metrics_client();
+    let mut control_client = connection.control_listing_client();
     let metrics = read_rpc("GetMetrics", control_client.get_metrics(MetricsRequest {}))
         .await?
         .into_inner()

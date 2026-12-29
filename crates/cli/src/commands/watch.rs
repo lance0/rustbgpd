@@ -1136,8 +1136,7 @@ pub async fn events_watch(
         prefix_length,
     } = events_watch_filter(&categories, &event_types, family, prefix, backfill)?;
 
-    let mut client =
-        EventServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.event_listing_client();
     let mut stream = client
         .watch_events(WatchEventsRequest {
             categories,
@@ -1270,8 +1269,7 @@ pub async fn session_history(
         .map(String::as_str)
         .map(parse_session_bgp_event_type)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut client =
-        EventServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.event_listing_client();
     let response = read_rpc(
         "ListSessionEvents",
         client.list_session_events(ListSessionEventsRequest {
@@ -1310,8 +1308,7 @@ pub async fn policy_history(
         .map(String::as_str)
         .map(parse_policy_bgp_event_type)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut client =
-        EventServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.event_listing_client();
     let response = read_rpc(
         "ListPolicyEvents",
         client.list_policy_events(ListPolicyEventsRequest {
@@ -1348,8 +1345,7 @@ pub async fn evpn_history(
         .map(String::as_str)
         .map(parse_evpn_bgp_event_type)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut client =
-        EventServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.event_listing_client();
     let mut request = ListEvpnEventsRequest {
         neighbor_address: neighbor.unwrap_or_default(),
         event_types,

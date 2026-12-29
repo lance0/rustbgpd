@@ -503,8 +503,10 @@ rbgp config apply /tmp/new-config.toml \
 
 `rbgp config effective` downloads this byte-exact full document with a finite
 384 MiB TOML ceiling (plus the protobuf envelope). The same method-specific
-allowance covers the effective-config copy collected by `rbgp doctor`; other
-config RPCs retain the ordinary 4 MiB client decode limit.
+allowance covers the effective-config copy collected by `rbgp doctor`. The CLI
+accepts up to 64 MiB per diff, rollback preview, plan, apply, abort, rollback,
+or status reply; `ConfirmConfigTransaction`, `GetLastSighupReload` and
+`ListConfigHistory` retain the ordinary 4 MiB client decode limit.
 
 `rbgp config diff` sends a unary request. The whole encoded request, including
 the protobuf fields, must fit in 4 MiB. For a larger candidate use

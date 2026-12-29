@@ -242,8 +242,7 @@ async fn read_neighbor_list(
     json: bool,
     warn: impl FnOnce(&str),
 ) -> Result<NeighborListView, CliError> {
-    let mut client =
-        NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.neighbor_listing_client();
     let mut neighbors = Vec::new();
     let mut seen_tokens = std::collections::HashSet::new();
     let mut page_token = String::new();
@@ -442,8 +441,7 @@ async fn query_neighbor(
     address: &str,
     compare: Option<&str>,
 ) -> Result<NeighborShow, CliError> {
-    let mut client =
-        NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.neighbor_listing_client();
     let (address_only, interface) = split_scoped_address(address);
     let (compare_address, compare_interface) =
         compare.map(split_scoped_address).unwrap_or_default();

@@ -22,8 +22,14 @@ use tonic::{Request, Status};
 use tower::service_fn;
 
 use crate::error::CliError;
+use crate::proto::bfd_service_client::BfdServiceClient;
 use crate::proto::config_service_client::ConfigServiceClient;
 use crate::proto::control_service_client::ControlServiceClient;
+use crate::proto::event_service_client::EventServiceClient;
+use crate::proto::evpn_service_client::EvpnServiceClient;
+use crate::proto::injection_service_client::InjectionServiceClient;
+use crate::proto::neighbor_service_client::NeighborServiceClient;
+use crate::proto::peer_group_service_client::PeerGroupServiceClient;
 use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
 
@@ -160,6 +166,9 @@ async fn unknown_outcome_rpc<T>(
 pub(crate) const CONNECTION_LOST: &str =
     "connection to the daemon lost before the reply was complete";
 
+/// Leading cause when a daemon reply exceeded the client decode ceiling.
+pub(crate) const REPLY_TOO_LARGE: &str = "the daemon reply exceeds the 64 MiB limit";
+
 /// Whether the transport failed after the RPC may have reached the daemon: a
 /// closed or reset connection, or a keepalive PING without an answer. tonic
 /// sets a source only on errors it builds locally, never on a status the
@@ -176,11 +185,21 @@ pub(crate) fn connection_lost(status: &Status) -> bool {
 pub(crate) fn no_outcome(status: &Status) -> Option<(tonic::Code, &str)> {
     if status.code() == tonic::Code::DeadlineExceeded {
         Some((status.code(), status.message()))
+    } else if reply_too_large(status) {
+        Some((status.code(), REPLY_TOO_LARGE))
     } else if connection_lost(status) {
         Some((tonic::Code::Unavailable, CONNECTION_LOST))
     } else {
         None
     }
+}
+
+/// Whether tonic refused a reply because it exceeded the client decode ceiling.
+pub(crate) fn reply_too_large(status: &Status) -> bool {
+    status.code() == tonic::Code::OutOfRange
+        && status
+            .message()
+            .contains("decoded message length too large")
 }
 
 /// Bound a unary RPC by a method-specific budget.
@@ -197,17 +216,12 @@ pub(crate) async fn rpc_with_timeout<T>(
     })?
 }
 
-/// Decode ceiling per listing response (including each page) or metrics snapshot,
-/// replacing tonic's 4 MiB default on [`Connection::rib_listing_client`],
-/// [`Connection::policy_listing_client`] and [`Connection::metrics_client`].
+/// Decode ceiling per bulk response, page or streamed event. Small RPCs
+/// keep tonic's 4 MiB default; effective config has its own document limit.
 ///
-/// Budget rationale: representative encoded listing rows are roughly
-/// 52-101 bytes (the widest current fixture, a VPN route entry, encodes
-/// to ~101 bytes), so 64 MiB holds at least 500,000 of the largest rows
-/// (~50.5 MB) — roughly 0.7-1.3 million rows across the listing shapes —
-/// with headroom for attribute variation. Deliberately finite, never
-/// `usize::MAX`: a response above the ceiling still fails closed with
-/// `out of range` instead of buffering without bound.
+/// 64 MiB holds 500,000 compact 101-byte route entries with room for
+/// framing. Wide attributes or repeated definitions can cost much more:
+/// this bounds one message, not the number of rows or an entire walk.
 pub(crate) const LISTING_MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decode ceiling for the normalized TOML returned by
@@ -216,8 +230,7 @@ pub(crate) const LISTING_MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 /// The document is deliberately a byte-exact full export rather than a
 /// paged surface. Keep the allowance finite and method-specific: 384 MiB of
 /// TOML plus the protobuf string field's one-byte tag and five-byte length
-/// varint at that size. Other `ConfigService` RPCs retain tonic's 4 MiB
-/// client default.
+/// varint at that size. No other `ConfigService` RPC gets this allowance.
 pub(crate) const EFFECTIVE_CONFIG_MAX_TOML_BYTES: usize = 384 * 1024 * 1024;
 const EFFECTIVE_CONFIG_PROTOBUF_ENVELOPE_BYTES: usize =
     1 + prost::encoding::encoded_len_varint(EFFECTIVE_CONFIG_MAX_TOML_BYTES as u64);
@@ -406,27 +419,75 @@ impl Connection {
         self.rib_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
     }
 
-    /// Use the same per-response ceiling as [`Self::rib_listing_client`] for
-    /// conditional advertisements, rejected routes and pre-policy pages.
+    /// Policy catalogs include definitions even when only summaries are printed.
     pub(crate) fn policy_listing_client(
         &self,
     ) -> PolicyServiceClient<InterceptedService<Channel, AuthInterceptor>> {
         self.policy_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
     }
 
+    /// Neighbor and group pages always admit the first row, even if its
+    /// description or policy alone exceeds the server's page byte target.
+    pub(crate) fn neighbor_listing_client(
+        &self,
+    ) -> NeighborServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+        NeighborServiceClient::with_interceptor(self.channel(), self.interceptor())
+            .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
+    }
+
+    pub(crate) fn peer_group_listing_client(
+        &self,
+    ) -> PeerGroupServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+        PeerGroupServiceClient::with_interceptor(self.channel(), self.interceptor())
+            .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
+    }
+
+    pub(crate) fn evpn_listing_client(
+        &self,
+    ) -> EvpnServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+        EvpnServiceClient::with_interceptor(self.channel(), self.interceptor())
+            .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
+    }
+
+    /// FlowSpec export dispositions carry policy and term detail per peer.
+    pub(crate) fn injection_listing_client(
+        &self,
+    ) -> InjectionServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+        InjectionServiceClient::with_interceptor(self.channel(), self.interceptor())
+            .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
+    }
+
+    /// Policy events include the target name in the payload and summary.
+    pub(crate) fn event_listing_client(
+        &self,
+    ) -> EventServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+        EventServiceClient::with_interceptor(self.channel(), self.interceptor())
+            .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
+    }
+
+    pub(crate) fn config_listing_client(
+        &self,
+    ) -> ConfigServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+        self.config_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
+    }
+
     /// A `ConfigService` client only for `GetEffectiveConfig`, with room for
-    /// one full bounded normalized-config document. Other config operations
-    /// continue to use the generated client's default decode ceiling.
+    /// one full bounded normalized-config document.
     pub(crate) fn effective_config_client(
         &self,
     ) -> ConfigServiceClient<InterceptedService<Channel, AuthInterceptor>> {
         self.config_client_with_decode_limit(EFFECTIVE_CONFIG_MAX_DECODE_BYTES)
     }
 
-    /// Full Prometheus snapshots can exceed 4 MiB at 1000 peers. Reuse the
-    /// finite bulk-response ceiling for `GetMetrics`; other control RPCs
-    /// keep the generated client's default limit.
-    pub(crate) fn metrics_client(
+    pub(crate) fn bfd_listing_client(
+        &self,
+    ) -> BfdServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+        BfdServiceClient::with_interceptor(self.channel(), self.interceptor())
+            .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
+    }
+
+    /// Metrics snapshots and prepared restart reports both grow with peer count.
+    pub(crate) fn control_listing_client(
         &self,
     ) -> ControlServiceClient<InterceptedService<Channel, AuthInterceptor>> {
         self.metrics_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
@@ -1347,7 +1408,7 @@ mod tests {
         eprintln!("default-client control: {error}");
 
         let got = connection
-            .metrics_client()
+            .control_listing_client()
             .get_metrics(crate::proto::MetricsRequest {})
             .await
             .expect("bounded metrics client must decode the full snapshot")
@@ -1366,7 +1427,7 @@ mod tests {
             .await
             .unwrap();
         connection
-            .metrics_client()
+            .control_listing_client()
             .get_metrics(crate::proto::MetricsRequest {})
             .await
             .unwrap();
@@ -1380,7 +1441,7 @@ mod tests {
         let error = connect(&handle.addr, None)
             .await
             .unwrap()
-            .metrics_client()
+            .control_listing_client()
             .get_metrics(crate::proto::MetricsRequest {})
             .await
             .expect_err("metrics client must retain the auth interceptor");
@@ -1750,6 +1811,12 @@ mod tests {
     #[test]
     fn listing_surface_inventory_uses_bounded_client() {
         const LISTING_RPCS: &[&str] = &[
+            ".list_best_routes(",
+            ".list_received_routes(",
+            ".list_advertised_routes(",
+            ".explain_best_path(",
+            ".lookup_best_path(",
+            ".explain_advertised_route(",
             ".list_vpn_rib_routes(",
             ".list_labeled_rib_routes(",
             ".list_rtc_rib_routes(",
@@ -1770,7 +1837,7 @@ mod tests {
         ];
         // (file, source, bounded constructor sites, listing RPC invocations)
         let surfaces = [
-            ("commands/rib.rs", include_str!("commands/rib.rs"), 11, 12),
+            ("commands/rib.rs", include_str!("commands/rib.rs"), 19, 25),
             ("commands/evpn.rs", include_str!("commands/evpn.rs"), 5, 6),
             (
                 "commands/flowspec.rs",
@@ -1791,7 +1858,7 @@ mod tests {
                 1,
                 1,
             ),
-            ("tui/data.rs", include_str!("tui/data.rs"), 1, 0),
+            ("tui/data.rs", include_str!("tui/data.rs"), 2, 0),
         ];
 
         let mut total_ctors = 0;
@@ -1818,8 +1885,8 @@ mod tests {
             total_ctors += ctors;
             total_rpcs += rpcs;
         }
-        assert_eq!(total_ctors, 22, "inventoried constructor sites");
-        assert_eq!(total_rpcs, 23, "inventoried listing RPC invocations");
+        assert_eq!(total_ctors, 31, "inventoried constructor sites");
+        assert_eq!(total_rpcs, 36, "inventoried listing RPC invocations");
     }
 
     // `deny(deprecated)` at the crate roots refuses to compile a call to a
@@ -2119,5 +2186,40 @@ IQDrU3jS37gW8ktkola5jhwRfFAklY1PMWsj4mJlTTRTXA==\n\
             assert_eq!(got_detail, detail);
             assert!(got_hint.contains(hint_part), "{got_hint}");
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_reply_is_an_unknown_outcome_for_changing_calls() {
+        let status = || {
+            Status::out_of_range(
+                "Error, decoded message length too large: found 67108865 bytes, the limit is: \
+                 67108864 bytes",
+            )
+        };
+        let failed = async { Err::<(), _>(status()) };
+        let error = mutation_rpc(
+            "ResetNeighbor",
+            MUTATION_RPC_TIMEOUT,
+            "`rbgp neighbor`",
+            failed,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            CliError::from(error).to_string(),
+            "the daemon reply exceeds the 64 MiB limit; outcome unknown: the daemon may still \
+             apply this change; verify with `rbgp neighbor`"
+        );
+
+        let failed = async { Err::<(), _>(status()) };
+        let error =
+            config_transaction_rpc("ApplyConfigTransaction", "`rbgp config history`", failed)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            CliError::from(error).to_string(),
+            "the daemon reply exceeds the 64 MiB limit; outcome unknown: the transaction may \
+             still commit or roll back; verify with `rbgp config history`"
+        );
     }
 }

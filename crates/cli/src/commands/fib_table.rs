@@ -11,7 +11,6 @@ use serde::Serialize;
 use crate::connection::{Connection, SETTLED_MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
 use crate::output::{self, outln};
-use crate::proto::rib_service_client::RibServiceClient;
 use crate::proto::{
     DeleteFibTableRequest, FibTableConfig, ListFibTablesRequest, ListFibTablesResponse,
     SetFibTableRequest,
@@ -106,8 +105,7 @@ fn json_fib_tables(resp: &crate::proto::ListFibTablesResponse) -> JsonFibTableLi
 }
 
 pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let resp = read_rpc(
         "ListFibTables",
         client.list_fib_tables(ListFibTablesRequest {}),
@@ -135,8 +133,7 @@ pub async fn set(
     maximum_paths_ibgp: Option<u32>,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let resp = mutation_rpc(
         "SetFibTable",
         SETTLED_MUTATION_RPC_TIMEOUT,
@@ -170,8 +167,7 @@ pub async fn set(
 }
 
 pub async fn delete(connection: Connection, name: &str, json: bool) -> Result<(), CliError> {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let resp = mutation_rpc(
         "DeleteFibTable",
         SETTLED_MUTATION_RPC_TIMEOUT,

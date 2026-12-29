@@ -7,7 +7,6 @@ use crate::output::{
 };
 use crate::pager;
 use crate::proto::injection_service_client::InjectionServiceClient;
-use crate::proto::neighbor_service_client::NeighborServiceClient;
 use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
 use crate::proto::{
@@ -496,8 +495,7 @@ pub(crate) async fn json_lines(
     family: Option<i32>,
     filters: &RouteFilterOpts,
 ) -> Result<(), CliError> {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let request = make_route_request(peer, family, filters)?;
     write_route_json_lines(
         &mut std::io::stdout().lock(),
@@ -558,8 +556,7 @@ async fn count_routes(
     filters: &RouteFilterOpts,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let total_count = fetch_route_count(
         &mut client,
         &rpc,
@@ -2467,8 +2464,7 @@ pub async fn explain_best_path(
     json: bool,
 ) -> Result<(), CliError> {
     let (addr, len) = output::parse_prefix(prefix).map_err(CliError::Argument)?;
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let resp = read_rpc(
         "ExplainBestPath",
         client.explain_best_path(ExplainBestPathRequest {
@@ -2493,8 +2489,7 @@ pub async fn lookup_best_path(
     json: bool,
 ) -> Result<(), CliError> {
     let (addr, len) = output::parse_prefix(target).map_err(CliError::Argument)?;
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let resp = read_rpc(
         "LookupBestPath",
         client.lookup_best_path(LookupBestPathRequest {
@@ -2515,8 +2510,7 @@ pub async fn best(
     json: bool,
     pager_mode: pager::PagerMode,
 ) -> Result<(), CliError> {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let listing = fetch_route_listing(
         &mut client,
         &RouteListRpc::Best,
@@ -2901,8 +2895,7 @@ pub async fn received(
     json: bool,
     pager_mode: pager::PagerMode,
 ) -> Result<(), CliError> {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let listing = fetch_route_listing(
         &mut client,
         &RouteListRpc::Received,
@@ -2925,8 +2918,7 @@ pub async fn received(
 /// count, so this reads no table; a failed read says nothing.
 async fn rejected_note(connection: Connection, address: &str) -> Option<String> {
     let (address, interface) = crate::commands::neighbor::split_scoped_address(address);
-    let mut client =
-        NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.neighbor_listing_client();
     let state = read_rpc(
         "GetNeighborState",
         client.get_neighbor_state(GetNeighborStateRequest {
@@ -3365,8 +3357,7 @@ pub async fn advertised(
     json: bool,
     pager_mode: pager::PagerMode,
 ) -> Result<(), CliError> {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let listing = fetch_route_listing(
         &mut client,
         &RouteListRpc::Advertised,
@@ -3410,8 +3401,7 @@ pub async fn explain_advertised(
     json: bool,
 ) -> Result<(), CliError> {
     let (addr, len) = output::parse_prefix(prefix).map_err(CliError::Argument)?;
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let mut resp = read_rpc(
         "ExplainAdvertisedRoute",
         client.explain_advertised_route(ExplainAdvertisedRouteRequest {

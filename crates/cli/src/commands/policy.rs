@@ -1372,8 +1372,7 @@ pub async fn test(
             "TestPolicy request exceeds the size limit".into(),
         ));
     }
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
     let mut resp = rpc_with_timeout(
         "TestPolicy",
         POLICY_DRY_RUN_RPC_TIMEOUT,
@@ -1619,8 +1618,7 @@ pub async fn compare(
             "ComparePolicy request exceeds the size limit".into(),
         ));
     }
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
     let resp = rpc_with_timeout(
         "ComparePolicy",
         POLICY_DRY_RUN_RPC_TIMEOUT,
@@ -1852,8 +1850,7 @@ pub async fn stats(
     allow_partial: bool,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
     let mut resp = read_rpc(
         "GetPolicyStats",
         client.get_policy_stats(GetPolicyStatsRequest {
@@ -1975,8 +1972,7 @@ fn policies_to_json(resp: &proto::ListPoliciesResponse) -> Vec<JsonPolicySummary
 }
 
 pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
     let resp = read_rpc("ListPolicies", client.list_policies(ListPoliciesRequest {}))
         .await?
         .into_inner();
@@ -2008,8 +2004,7 @@ fn policy_to_json(resp: proto::GetPolicyResponse) -> JsonPolicyDetail {
 }
 
 pub async fn get(connection: Connection, name: &str, json: bool) -> Result<(), CliError> {
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
     let resp = read_rpc(
         "GetPolicy",
         client.get_policy(GetPolicyRequest {
@@ -2262,8 +2257,7 @@ pub async fn explain_import(
     json: bool,
 ) -> Result<(), CliError> {
     let (addr, prefix_length, afi_safi) = parse_cidr(prefix)?;
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
     let resp = read_rpc(
         "ExplainImportPolicy",
         client.explain_import_policy(ExplainImportPolicyRequest {
@@ -2574,8 +2568,7 @@ pub async fn chain_show(
     neighbor: Option<&str>,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.policy_listing_client();
 
     let out = match neighbor {
         Some(addr) => {

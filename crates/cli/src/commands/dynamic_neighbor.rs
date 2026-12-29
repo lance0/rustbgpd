@@ -34,8 +34,7 @@ fn json_dynamic_range(r: &DynamicNeighborRange) -> JsonDynamicRange {
 }
 
 pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.neighbor_listing_client();
     let mut ranges = Vec::new();
     let mut seen_tokens = std::collections::HashSet::new();
     let mut page_token = String::new();
