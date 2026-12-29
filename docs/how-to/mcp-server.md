@@ -143,6 +143,9 @@ and in `error.data` whether the agent should:
 | `false` | `invalid_input` | The arguments are wrong, or the neighbor does not exist or has no session. |
 | `false` | `permanent` | The daemon reported a fault, or the call cannot succeed with its present configuration. |
 
+An `http://` address that names a TLS port is reported as `transient`, because
+the daemon only closes the connection.
+
 `error.data` also has `grpc_code`, the daemon's status code.
 
 ## What the agent can ask

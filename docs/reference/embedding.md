@@ -36,7 +36,7 @@ This document is the contract for embedders: which crate to depend on, what the
 | `rustbgpd-evpn-load` | Disabled | `rustbgpd-wire` | EVPN route-reflector benchmark load generator. |
 | `rustbgpd-gobgp-bridge` | Disabled | `rustbgpd-wire` | GoBGP v3 `AddPath` bridge to the injection API for RTBH detectors. |
 | `rustbgpd-fsm` | Enabled | `rustbgpd-wire` | Pure RFC 4271 FSM; no I/O. |
-| `rustbgpd-mcp` | Disabled | `rustbgpd-api`, `rustbgpd-policy` | Read-only Model Context Protocol server over the explain surfaces. |
+| `rustbgpd-mcp` | Disabled | `rustbgpd-api`, `rustbgpd-policy`, `rustbgpd-tls` | Read-only Model Context Protocol server over the explain surfaces. |
 | `rustbgpd-mrt` | Disabled | `rustbgpd-rib`, `rustbgpd-telemetry`, `rustbgpd-wire` | RFC 6396 MRT dump export. |
 | `rustbgpd-policy` | Disabled | `rustbgpd-wire` | Import/export policy engine. |
 | `rustbgpd-rib` | Disabled | `rustbgpd-bmp`, `rustbgpd-policy`, `rustbgpd-rpki`, `rustbgpd-telemetry`, `rustbgpd-wire` | Adj-RIB and Loc-RIB best-path data structures. |

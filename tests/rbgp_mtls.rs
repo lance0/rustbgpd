@@ -60,6 +60,98 @@ fn assert_failure(output: &Output, expected: &str) {
     assert!(!error.contains("is the daemon running"), "{error}");
 }
 
+/// Client certificates that the daemon must refuse in the handshake: `foreign`
+/// comes from an unknown CA, `expired` from the daemon's own.
+fn refused_certificates(certs: &Path) {
+    let script = r#"
+set -eu
+printf 'subjectAltName=URI:rustbgpd://operator/ci\nextendedKeyUsage=clientAuth\n' > ext
+printf '%s\n' '[ca]' 'default_ca=x' '[x]' 'database=index' 'serial=serial' \
+    'new_certs_dir=.' 'default_md=sha256' 'policy=p' '[p]' 'commonName=supplied' > ca.cnf
+touch index
+echo 77 > serial
+for who in foreign expired; do
+    openssl req -newkey rsa:2048 -nodes -keyout "$who.key" -subj "/CN=$who" -out "$who.csr"
+done
+openssl req -x509 -newkey rsa:2048 -nodes -keyout other-ca.key -subj /CN=other-ca \
+    -days 3 -out other-ca.pem
+openssl x509 -req -in foreign.csr -CA other-ca.pem -CAkey other-ca.key -CAcreateserial \
+    -days 3 -extfile ext -out foreign.pem
+openssl ca -batch -config ca.cnf -cert ca.pem -keyfile ca.key -in expired.csr -extfile ext \
+    -startdate 20200101000000Z -enddate 20200102000000Z -notext -out expired.pem
+"#;
+    let generated = Command::new("bash")
+        .args(["-c", script])
+        .current_dir(certs)
+        .output()
+        .unwrap();
+    assert_success(&generated);
+}
+
+/// Accept one connection at a time and answer like a listener without TLS.
+async fn plaintext_listener() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            // An empty HTTP/2 SETTINGS frame.
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"\0\0\0\x04\0\0\0\0\0").await;
+            let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+        }
+    });
+    format!("https://{addr}")
+}
+
+/// Every TLS fault is its own final error for a probe, a read, a change and a
+/// stream. None is a lost connection, which scripts retry, and no change is
+/// reported as possibly applied.
+async fn assert_tls_faults(addr: &str, certs: &Path) {
+    refused_certificates(certs);
+    let plaintext = plaintext_listener().await;
+    let rejected = "server rejected the client certificate";
+    for (addr, identity, option, expected) in [
+        (addr, "foreign", None, rejected),
+        (addr, "expired", None, rejected),
+        (
+            addr,
+            "operator",
+            Some(("--tls-server-name", "wrong.example".into())),
+            "server certificate name does not match",
+        ),
+        (
+            addr,
+            "operator",
+            Some(("--tls-ca", certs.join("other-ca.pem"))),
+            "server certificate is not trusted",
+        ),
+        (
+            &plaintext,
+            "operator",
+            None,
+            "TLS handshake or protocol failure",
+        ),
+    ] {
+        for args in [
+            &["health"][..],
+            &["neighbor"],
+            &["neighbor", "127.0.0.2", "disable"],
+            &["watch"],
+        ] {
+            let mut command = cli(addr, certs, Some(identity));
+            if let Some((name, value)) = &option {
+                command.arg(name).arg(value);
+            }
+            command.args(args);
+            let output = output(command).await;
+            assert_failure(&output, expected);
+            assert_eq!(output.status.code(), Some(1), "{identity} {args:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!error.contains("lost"), "{identity} {args:?}: {error}");
+            assert!(!error.contains("unknown"), "{identity} {args:?}: {error}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn native_mtls_supports_cli_reads_mutation_and_distinct_rejections() {
     let temp = support::RetainOnPanic::new(tempfile::tempdir().unwrap());
@@ -194,21 +286,11 @@ remote_asn = 65002
     command.env("RUSTBGPD_TOKEN_FILE", &token).arg("health");
     assert_success(&output(command).await);
 
-    let mut command = cli(&addr, &certs, Some("operator"));
-    command.args(["--tls-server-name", "wrong.example", "health"]);
-    assert_failure(&output(command).await, "name does not match");
+    assert_tls_faults(&addr, &certs).await;
 
     let mut command = cli(&addr, &certs, Some("operator"));
     command.env_remove("RUSTBGPD_TLS_CA").arg("health");
     assert_failure(&output(command).await, "HTTPS requires --tls-ca");
-
-    let mut command = cli(&addr, &certs, Some("operator"));
-    // A leaf from the same fixture is not the server's issuing CA.
-    command
-        .arg("--tls-ca")
-        .arg(certs.join("intruder.pem"))
-        .arg("health");
-    assert_failure(&output(command).await, "server certificate is not trusted");
 
     let mut command = cli(&addr, &certs, Some("operator"));
     command.env_remove("RUSTBGPD_TLS_KEY").arg("health");

@@ -11,11 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::UnixStream;
 use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::pki_types::ServerName;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
@@ -305,38 +303,23 @@ impl TlsOptions {
                 hint: "check the CA bundle, client certificate/key pair and server name; files must contain valid PEM material",
             }
         }
-        let mut roots = RootCertStore::empty();
-        if let Some(ca) = &self.tls_ca {
-            let certs = CertificateDer::pem_slice_iter(&read_tls_file(ca, "CA bundle")?)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| invalid(format_args!("CA bundle: {e}")))?;
-            roots.add_parsable_certificates(certs);
-        }
-        if roots.is_empty() {
+        let Some(ca) = &self.tls_ca else {
             return Err(invalid("CA bundle contains no usable certificates"));
-        }
-        let builder = ClientConfig::builder_with_provider(rustbgpd_tls::provider())
-            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
-            .map_err(invalid)?
-            .with_root_certificates(roots);
-        let mut config = if let (Some(cert), Some(key)) = (&self.tls_cert, &self.tls_key) {
-            let certs = CertificateDer::pem_slice_iter(&read_tls_file(cert, "client certificate")?)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| invalid(format_args!("client certificate: {e}")))?;
-            let key = PrivateKeyDer::from_pem_slice(&read_tls_file(key, "client private key")?)
-                .map_err(|e| invalid(format_args!("client private key: {e}")))?;
-            builder.with_client_auth_cert(certs, key).map_err(invalid)?
-        } else {
-            builder.with_no_client_auth()
         };
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let name = self
-            .tls_server_name
-            .as_deref()
-            .or_else(|| rustbgpd_tls::scoped_ipv6_identity(host))
-            .unwrap_or(host);
-        let name = ServerName::try_from(name.to_string())
-            .map_err(|e| invalid(format_args!("server name {name:?}: {e}")))?;
+        let ca = read_tls_file(ca, "CA bundle")?;
+        let identity = match (&self.tls_cert, &self.tls_key) {
+            (Some(cert), Some(key)) => Some((
+                read_tls_file(cert, "client certificate")?,
+                read_tls_file(key, "client private key")?,
+            )),
+            _ => None,
+        };
+        let identity = identity
+            .as_ref()
+            .map(|(cert, key)| (cert.as_slice(), key.as_slice()));
+        let config = rustbgpd_tls::client_config(&ca, identity).map_err(invalid)?;
+        let name =
+            rustbgpd_tls::server_name(self.tls_server_name.as_deref(), host).map_err(invalid)?;
         Ok((TlsConnector::from(Arc::new(config)), name))
     }
 }
@@ -602,7 +585,8 @@ pub(crate) fn tls_failure_class(
                     | AlertDescription::CertificateExpired
                     | AlertDescription::CertificateRevoked
                     | AlertDescription::CertificateUnknown
-                    | AlertDescription::UnsupportedCertificate,
+                    | AlertDescription::UnsupportedCertificate
+                    | AlertDescription::DecryptError,
                 ) => (
                     "server rejected the client certificate",
                     "check the client certificate chain, validity and the daemon's tls_client_ca_file",
@@ -734,15 +718,9 @@ async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<
             let server_name = server_name.clone();
             let host = host.clone();
             async move {
-                let stream = TcpStream::connect((host.as_str(), port)).await?;
-                stream.set_nodelay(true)?;
-                let stream = connector.connect(server_name, stream).await?;
-                if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-                    return Err(std::io::Error::other(
-                        "server did not negotiate HTTP/2 over ALPN",
-                    ));
-                }
-                Ok(TokioIo::new(stream))
+                rustbgpd_tls::connect(&connector, server_name, &host, port)
+                    .await
+                    .map(TokioIo::new)
             }
         }))
         .await
@@ -1031,6 +1009,11 @@ mod tests {
             ),
             (
                 Error::AlertReceived(AlertDescription::UnknownCA),
+                "rejected the client certificate",
+            ),
+            (
+                // An unknown CA with the name of the trusted one.
+                Error::AlertReceived(AlertDescription::DecryptError),
                 "rejected the client certificate",
             ),
         ] {
