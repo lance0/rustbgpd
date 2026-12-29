@@ -136,6 +136,30 @@ fn join_initial_replay_proof_walk() {
     assert_eq!(walked() - before, ROWS as usize);
 }
 
+/// The join proof walk keys every prefix at path ID zero, not a sibling key.
+#[test]
+fn join_proof_walk_keys_each_prefix_at_path_zero() {
+    let _guard = PageSizeGuard::set(1, 1);
+    let (mut manager, _tx) = one_row_manager();
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let member = Ipv4Addr::new(192, 0, 2, 2);
+    let _source = connect(&mut manager, source, vec![], vec![], false, None);
+    announce(&mut manager, source);
+    let _member_rx = connect(&mut manager, member, vec![V4], vec![], true, None);
+    let peer = peer_v4(member);
+    let mut saw_proof = false;
+    for _ in 0..512 {
+        manager.advance_pending_initial_registration();
+        if let Some(proof) = manager.initial_group_admitted(peer)
+            && (1..=ROWS).all(|n| proof.unicast_position(Prefix::V4(prefix(n))).is_some())
+        {
+            saw_proof = true;
+            break;
+        }
+    }
+    assert!(saw_proof, "join proof lacks path-0 keys");
+}
+
 #[test]
 fn release_selection_walk() {
     let _guard = PageSizeGuard::set(1, 1);

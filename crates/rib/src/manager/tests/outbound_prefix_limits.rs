@@ -428,6 +428,31 @@ fn export_explain_denies_withheld_prefix_at_outbound_limit() {
     }
 }
 
+/// An ORF-pending peer still reports the prefix limit separately; the ORF
+/// branch returns before the commit overlay runs.
+#[test]
+fn orf_pending_reports_prefix_admission_at_outbound_limit() {
+    use crate::update::{ExplainDecision, OUTBOUND_PREFIX_LIMIT_REACHED};
+
+    let (mut manager, peer, advertised, _receivers) = export_explain_limit_fixture(false, false);
+    let withheld = [v4(1), v4(2), v4(3)]
+        .into_iter()
+        .find(|prefix| !advertised.contains(prefix))
+        .unwrap();
+    manager
+        .peer_orf_pending
+        .insert(peer, HashSet::from([(Afi::Ipv4, Safi::Unicast)]));
+    let explanation = explain_export(&mut manager, peer, withheld);
+    assert_eq!(explanation.decision, ExplainDecision::Deny);
+    let last = explanation.gates.last().unwrap();
+    assert_eq!((last.gate, last.code), ("orf_gate", "orf_pending"));
+    let admission = explanation
+        .prefix_admission
+        .as_ref()
+        .expect("limit still blocks a new prefix after ORF clears");
+    assert_eq!(admission.code, OUTBOUND_PREFIX_LIMIT_REACHED);
+}
+
 /// A denied best path still reports the full outbound prefix limit as its own
 /// prefix-admission stop, so the CLI knows a permitted sibling cannot pass.
 #[test]

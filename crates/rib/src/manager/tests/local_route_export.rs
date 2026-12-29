@@ -3,6 +3,8 @@
 //! withheld with a bounded reason, or pending, one row per registered peer.
 
 use super::*;
+use rustbgpd_rpki::{VrpEntry, VrpTable};
+
 use crate::PeerId;
 use crate::test_support::peer_v4;
 use crate::update::{
@@ -270,6 +272,63 @@ fn another_source_for_the_same_prefix_is_not_committed() {
     let export = row(&page, target);
     assert_eq!(export.disposition, RouteExportDisposition::Withheld);
     assert_eq!(export.reason, "not_selected");
+}
+
+/// The selected sibling's validation deny belongs to that path, not to the
+/// `not_selected` row that reports this local route.
+#[test]
+fn not_selected_row_does_not_copy_the_selected_path_validation_deny() {
+    let (mut manager, _tx) = manager();
+    let target = PeerId::from_addr(v4(2));
+    let source = Ipv4Addr::new(10, 0, 0, 9);
+    let prefix = v4_prefix();
+    let _target_rx = peer_up(
+        &mut manager,
+        target,
+        ipv4_sendable(),
+        Some(deny_prefixes_if_rpki(&[prefix], RpkiValidation::Invalid)),
+        0,
+        64,
+    );
+    let _source_rx = peer_up(&mut manager, peer_v4(source), ipv4_sendable(), None, 0, 64);
+    inject(&mut manager, local_route(prefix, 0));
+    let Prefix::V4(v4_prefix) = prefix else {
+        unreachable!()
+    };
+    let mut better = make_route_with_lp(v4_prefix, source, 200);
+    better.origin_type = crate::route::RouteOrigin::Ibgp;
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(source),
+        session_id: 0,
+        announced: vec![better],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    manager.handle_update(RibUpdate::ValidationTables {
+        update: rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: v4_prefix.addr.into(),
+                prefix_len: v4_prefix.len,
+                max_len: v4_prefix.len,
+                origin_asn: 65_002,
+            }])),
+            None,
+        )
+        .into(),
+        admission: None,
+    });
+    assert_eq!(manager.loc_rib.get(&prefix).unwrap().peer, peer_v4(source));
+    let page = query(&mut manager, prefix, 0, None, 10).unwrap();
+    let export = row(&page, target);
+    assert_eq!(export.disposition, RouteExportDisposition::Withheld);
+    assert_eq!(export.reason, "not_selected");
+    assert_eq!(export.explain_code, "policy_denied");
+    assert_eq!(export.deny_validation, Vec::<String>::new());
 }
 
 /// Two local paths for one prefix with identical content: the peer's

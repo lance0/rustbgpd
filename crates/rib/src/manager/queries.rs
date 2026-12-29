@@ -3239,19 +3239,16 @@ impl RibManager {
         );
         if other_source {
             let code = ladder_stop.map_or("", |step| step.code);
-            PeerRouteExport {
-                deny_validation: explanation.deny_validation,
-                ..row(
-                    Withheld,
-                    "not_selected",
-                    code,
-                    format!(
-                        "this peer's selected path is from {} with path ID {}",
-                        explanation.route_peer.unwrap_or(LOCAL_PEER),
-                        explanation.route_path_id.unwrap_or_default()
-                    ),
-                )
-            }
+            row(
+                Withheld,
+                "not_selected",
+                code,
+                format!(
+                    "this peer's selected path is from {} with path ID {}",
+                    explanation.route_peer.unwrap_or(LOCAL_PEER),
+                    explanation.route_path_id.unwrap_or_default()
+                ),
+            )
         } else if explanation.decision == crate::update::ExplainDecision::Advertise {
             if explanation.already_advertised {
                 PeerRouteExport {
