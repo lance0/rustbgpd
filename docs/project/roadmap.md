@@ -1758,9 +1758,8 @@ an ADR "Deferred" section that points back here. Tightened, not dropped.
 ## Engineering velocity / tech debt
 
 Cross-cutting cleanups that don't move user-facing capability on their own but
-lower the cost of every future PR. None block a v0.x release; ADR-0122's
-accepted v0.65 batch is an explicit v1.0 tag gate. Grab another item when your
-branch is between features.
+lower the cost of every future PR. None block a release. Grab another item when
+your branch is between features.
 
 - [ ] **Long-function reduction (`clippy::too_many_lines`).** Readings are
   point-in-time, not targets. 2026-08-23: 356 `expect` / 0 `allow` across
