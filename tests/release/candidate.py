@@ -4,14 +4,15 @@
 Use a fresh output directory outside the checkout. CANDIDATE_PREFIX prefixes
 check commands (each Java invocation for TLC-only recipes). CANDIDATE_CARGO_PREFIX
 replaces it for Cargo, including inside formal recipes. Preload the images
-shown by --list. The exit status is 0 only if every check has passed for this
-commit in this output directory; --only repeats a part of them.
+shown by --list. Exit 0 means all selected checks passed, 1 a failure,
+2 invalid input and 3 incomplete. Only a full verdict qualifies a commit.
 """
 
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -143,11 +144,15 @@ def build(root, tests, binaries):
     return "rustbgpd, rbgp and test executables"
 
 
-def contract(root, tests, count, binaries):
-    errors = []
+def contract_review():
     text = "docs/reference/v1-stable-contract.md"
     if output("git", "hash-object", text) not in (HERE / "promises.md").read_text():
-        errors.append(f"{text} changed: review promises.md, then record the new hash there")
+        return [f"{text} changed: review promises.md, then record the new hash there"]
+    return []
+
+
+def contract(root, tests, count, binaries):
+    errors = contract_review()
     for target, names in tests.items():
         log = root / (target.replace(":", "-") + ".log")
         try:
@@ -371,6 +376,10 @@ LAB_IMAGES = {
     "reflector-features": BIRD_LAB,
     "exchange-filters": BIRD_LAB,
     "exchange-features": BIRD_LAB,
+    "host-and-network-trouble": (
+        "debian:trixie-slim@sha256:"
+        "8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+    ),
 }
 
 
@@ -548,14 +557,83 @@ def model(root, name, *, java_only=False):
     return "completed"
 
 
+def load(out, commit, names):
+    report = json.loads((out / "summary.json").read_text())
+    if report["commit"] != commit:
+        raise ValueError(f"{out} belongs to another commit: {report['commit']}")
+    if set(report["checks"]) != set(names):
+        raise ValueError(f"{out}: wrong check inventory")
+    # Check both directions: neither a missing attempt directory nor a
+    # summary copied over a later failure may erase that attempt.
+    expected = {}
+    for name, row in report["checks"].items():
+        for attempt in [*row.get("previous", []), row]:
+            if attempt["result"] not in ("PASS", "FAIL", "NOT RUN"):
+                raise ValueError(f"{out}: invalid result for {name}")
+            if attempt["result"] == "NOT RUN" and "logs" not in attempt:
+                continue
+            expected[attempt["logs"], name] = {k: v for k, v in attempt.items() if k != "previous"}
+    for path in out.glob("checks-*/summary.json"):
+        snapshot = json.loads(path.read_text())
+        if snapshot["commit"] != commit:
+            raise ValueError(f"{path}: different commit")
+        for name, row in snapshot["checks"].items():
+            if row.get("logs") == path.parent.name:
+                row.pop("previous", None)
+                if expected.pop((path.parent.name, name), None) != row:
+                    raise ValueError(f"{path}: inconsistent attempt for {name}")
+    if expected:
+        raise ValueError(f"{out}: missing evidence for {next(iter(expected))}")
+    return report
+
+
+def verdict(commit, names, reports):
+    # Folders are independent, not ordered retries. A pass in one cannot
+    # override a failure or interrupted repeat in another.
+    totals = defaultdict(int)
+    for name in names:
+        results = set()
+        number = 0
+        for out, rows in reports.items():
+            row = rows[name]
+            if "logs" not in row:
+                continue
+            for attempt in [*row.get("previous", []), row]:
+                number += 1
+                print(f"{name} {commit} attempt {number}: {attempt['result']} "
+                      f"({attempt['reason']}, {attempt['seconds']}s) {out / attempt['logs']}")
+            results.add(row["result"])
+        if not results:
+            print(f"{name} {commit} attempt 0: NOT RUN (no evidence)")
+        status = "FAIL" if "FAIL" in results else "PASS" if results == {"PASS"} else "NOT RUN"
+        totals[status] += 1
+    print(f"{totals['PASS']} of {len(names)} checks passed for {commit}; "
+          f"{totals['FAIL']} failed, {totals['NOT RUN']} incomplete")
+    return 1 if totals["FAIL"] else 3 if totals["NOT RUN"] else 0
+
+
 def main():
+    with ExitStack() as stack:
+        return dispatch(stack)
+
+
+def dispatch(stack):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--only", help="one check, failed, models, labs, upgrades, tables, sessions or manual")
-    parser.add_argument("--list", action="store_true", help="show commands and outstanding receipts; do not run")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--only", nargs="+", action="extend",
+                        help="checks or groups: failed, models, labs, upgrades, tables, sessions, manual, soaks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true", help="show commands and outstanding receipts; do not run")
+    mode.add_argument("--preflight", action="store_true", help="check local prerequisites without downloads")
+    mode.add_argument("--resume", action="store_true", help="skip passed checks in this output directory")
+    mode.add_argument("--verdict", type=Path, nargs="+", help="combine complete output directories, read only")
     args = parser.parse_args()
-    out = args.out.resolve()
+    if args.verdict and (args.only or args.out):
+        parser.error("--verdict covers all checks; omit --only and --out")
+    if not args.out and not args.verdict and not args.preflight:
+        parser.error("specify --out")
+    out = (args.out or Path(".")).resolve()
     # Cargo can take another checkout's artifacts in a shared directory as fresh.
     os.environ.pop("CARGO_TARGET_DIR", None)
     try:
@@ -578,67 +656,112 @@ def main():
     groups["labs"] = ["histories", *groups["upgrades"], *comparisons, *LABS]
     labs = ["contract", *groups["labs"]]
     names = ["build", *labs, *groups["models"], *manual]
+    groups["soaks"] = list(SOAKS)
     summary = out / "summary.json"
     rows = {name: dict(result="NOT RUN", reason="not selected", seconds=0) for name in names}
-    binaries, images = {}, {}
-    if summary.is_file():
-        prior = json.loads(summary.read_text())
-        if prior["commit"] != args.commit:
-            parser.error("output belongs to another commit")
-        if args.only or args.list:
-            rows, images = rows | prior["checks"], prior["images"]
-    if args.only == "failed":
-        groups["failed"] = [key for key in names
-                            if rows[key]["result"] == "FAIL" or rows[key]["reason"] == "build failed"]
-        if not groups["failed"]:
-            parser.error("no failed checks to repeat")
-    selected = groups.get(args.only, [args.only]) if args.only else names
-    if not set(selected) <= set(names):
-        parser.error("unknown check; use --list")
-    if not args.list and set(selected).intersection(labs) and (not __debug__ or os.getenv("PYTHONOPTIMIZE")):
-        parser.error("lab assertions require normal Python execution; unset PYTHONOPTIMIZE and remove -O")
-    if set(selected).intersection(labs) and "build" not in selected:
-        selected = ["build", *selected]
-    if args.list:
-        if set(selected).intersection(comparisons):
-            print("Comparison images:", *(ref for ref, _ in comparison_images().values()), "python:3.12-slim")
-        if set(selected).intersection(upgrades) or "upgrade-history" in selected:
-            print("Release images:", *(f"ghcr.io/lance0/rustbgpd:{v}" for v in OLD))
-        for ref in sorted({ref for name in selected for ref in LAB_IMAGES.get(name, ())}):
-            print("Lab image:", ref)
-        incomplete = False
+    images = {}
+    try:
+        if args.verdict:
+            reports = {path: load(path, args.commit, names)["checks"]
+                       for path in dict.fromkeys(p.resolve() for p in args.verdict)}
+            for path, checks in reports.items():
+                for name in SOAKS:
+                    if checks[name]["result"] == "PASS":
+                        status, reason = manual_result(name, args.commit, path)
+                        if status != "PASS":
+                            raise ValueError(f"{path}/{name}: {reason}")
+            return verdict(args.commit, names, reports)
+        if not args.list and not args.preflight:
+            if out.is_relative_to(Path.cwd()) and subprocess.run(
+                    ["git", "check-ignore", "-q", str(summary)]).returncode:
+                parser.error("use an output directory outside the checkout or under target/")
+            out.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Hold the directory lock across read, execution and publication.
+            lock = stack.enter_context((out / ".lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not args.preflight and summary.exists():
+            prior = load(out, args.commit, names)
+            rows, images = prior["checks"], prior["images"]
+        elif not args.preflight and any(out.glob("checks-*/summary.json")):
+            parser.error("missing summary.json beside existing attempts")
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+        parser.error(str(exc))
+    groups["failed"] = [key for key in names
+                        if rows[key]["result"] == "FAIL" or rows[key]["reason"] == "build failed"]
+    requested = {name for item in args.only or names for name in groups.get(item, [item])}
+    if not requested or not requested <= set(names):
+        parser.error("empty selection or unknown check; use --list")
+    selected = [name for name in names if name in requested]
+    if args.resume:
+        # Re-read soak receipts; a copied or edited folder must not keep a pass.
+        selected = [name for name in selected
+                    if rows[name]["result"] != "PASS" or name in SOAKS]
+    refresh_build = False
+    if set(selected).intersection(labs):
+        if not args.list and not args.preflight and (not __debug__ or os.getenv("PYTHONOPTIMIZE")):
+            parser.error("lab assertions require normal Python execution; unset PYTHONOPTIMIZE and remove -O")
+        # Cargo reports the executable paths for this checkout, even on resume.
+        if args.resume and rows["build"]["result"] == "PASS":
+            refresh_build = True
+        elif "build" not in selected:
+            selected.insert(0, "build")
+        requested.add("build")
+    scope = [name for name in names if name in requested]
+    if args.list or args.preflight:
+        refs = {ref for name in selected for ref in LAB_IMAGES.get(name, ())}
+        roles = {comparisons[name][0] for name in selected if name in comparisons}
+        if roles:
+            refs.update(ref for peer, (ref, _) in comparison_images().items()
+                        if roles != {"vpn"} or not peer.startswith("bird"))
+            refs.add("python:3.12-slim")
+        versions = {upgrades[name] for name in selected if name in upgrades}
+        if "upgrade-history" in selected:
+            versions.update((OLD[0], OLD[-1]))
+        refs.update(f"ghcr.io/lance0/rustbgpd:{v}" for v in versions)
+        if args.preflight:
+            from candidate_preflight import problems
+            issues = problems(set(selected), refs)
+            if "contract" in selected:
+                issues.extend(contract_review())
+            for issue in issues:
+                print(f"Missing or unavailable: {issue}")
+            print(f"Preflight: {len(issues)} problems for {len(selected)} checks")
+            return 3 if issues else 0
+        for ref in sorted(refs):
+            print("Image:", ref)
+        # A live receipt lookup is an attempt: only do it when recording.
         for name in selected:
-            if name in manual:
-                status, reason = manual_result(name, args.commit, out)
-                print(f"{name}: {status} ({reason})")
-                if status != "PASS":
-                    print("  " + manual[name])
-            else:
-                status = rows[name]["result"]
-                print(f"{name}: {status}")
-            incomplete |= status != "PASS"
-        return int(incomplete)
+            if name in manual and rows[name]["result"] != "PASS":
+                print(f"{name}: {manual[name]}")
+        return verdict(args.commit, scope, {out: rows})
 
-    if out.is_relative_to(Path.cwd()) and subprocess.run(
-            ["git", "check-ignore", "-q", str(out / "summary.json")]).returncode:
-        parser.error("use an output directory outside the checkout or under target/")
-    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not selected:
+        return verdict(args.commit, scope, {out: rows})
+    binaries = {}
     root = Path(tempfile.mkdtemp(prefix="checks-", dir=out))
     for name in selected:
-        rows[name] = dict(result="NOT RUN", reason="pending", seconds=0)
+        old = rows[name]
+        history = old.pop("previous", [])
+        if "logs" in old:
+            history.append(old)
+        rows[name] = dict(result="NOT RUN", reason="pending", seconds=0, logs=root.name, previous=history)
 
     saving = threading.Lock()
 
-    def save():
-        # Model jobs also save, while the main thread adds images.
+    def save(name=None, **changes):
         with saving:
+            if name:
+                rows[name].update(changes)
             report = dict(commit=args.commit, model_checks=len(recipes), images=dict(images), checks=rows)
-            for path in (root / "summary.json", summary):
-                (root / "summary.tmp").write_text(json.dumps(report, indent=2) + "\n")
-                (root / "summary.tmp").replace(path)
+            (root / "summary.tmp").write_text(json.dumps(report, indent=2) + "\n")
+            (root / "summary.tmp").replace(root / "summary.json")
 
-    # An interrupted run must not leave the results of the run before it.
+    # Publish once, before starting work. A stop between two independent
+    # summary writes could otherwise lose a failure or prevent resume.
     save()
+    link = root / "latest"
+    link.symlink_to(Path(root.name) / "summary.json")
+    link.replace(summary)
 
     def record(name, fn, *params):
         start = time.monotonic()
@@ -651,8 +774,7 @@ def main():
         row = dict(result=status, reason=reason, seconds=elapsed, logs=root.name)
         if name in manual:
             row["command"] = manual[name]
-        rows[name] = row
-        save()
+        save(name, **row)
         print(f"{name}: {status} ({reason}, {elapsed}s)", flush=True)
 
     def functions():
@@ -668,13 +790,22 @@ def main():
             return model(root, name, java_only=True)
 
         jobs = [workers.submit(record, key, tlc, key) for key in java]
-        if "build" in selected:
+        if refresh_build:
+            # Discover artifacts again without counting a warm Cargo lookup
+            # as a second qualification of the already passed build.
+            try:
+                build(root, tests, binaries)
+            except Exception as exc:
+                old = rows["build"].copy()
+                history = old.pop("previous", [])
+                save("build", result="FAIL", reason=str(exc), seconds=0,
+                     logs=root.name, previous=[*history, old])
+        elif "build" in selected:
             record("build", build, root, tests, binaries)
         for name in selected:
             if name in labs:
                 if rows["build"]["result"] != "PASS":
-                    rows[name]["reason"] = "build failed"
-                    save()
+                    save(name, reason="build failed")
                     continue
                 binary = binaries["rustbgpd"][0]
                 if name == "contract":
@@ -704,19 +835,7 @@ def main():
         for name in selected:
             rows[name].update(result="FAIL", reason=f"checkout changed during the run: {exc}")
     save()
-    print(f"\n{'Check':36} {'Result':8} {'Seconds':>8}  Logs / next step")
-    for name, row in rows.items():
-        detail = row.get("logs", "")
-        if row["result"] != "PASS":
-            detail += "  " + row["reason"]
-        print(f"{name:36} {row['result']:8} {row['seconds']:8.2f}  {detail}")
-    if any(row["result"] == "FAIL" for row in rows.values()):
-        print("Inspect the failed logs, then repeat with --only failed using the same --out.")
-    if any(row["result"] == "NOT RUN" for row in rows.values()):
-        print("Use --list for outstanding commands; recheck external receipts with --only manual.")
-    passed = sum(row["result"] == "PASS" for row in rows.values())
-    print(f"{passed} of {len(rows)} checks passed for {args.commit}: {summary}")
-    return int(passed != len(rows))
+    return verdict(args.commit, scope, {out: rows})
 
 
 if __name__ == "__main__":
