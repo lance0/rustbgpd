@@ -1788,6 +1788,22 @@ async fn unchanged_next_hop_forwards_link_local_companion_only_on_its_link() {
             false,
         ),
         (
+            "route-server client same interface",
+            65002,
+            true,
+            true,
+            Some(7),
+            true,
+        ),
+        (
+            "route-server client other interface",
+            65002,
+            true,
+            true,
+            Some(8),
+            false,
+        ),
+        (
             "ibgp over global transport",
             65001,
             false,
@@ -2771,6 +2787,76 @@ async fn ebgp_ipv6_without_next_hop_is_suppressed_visibly_once_per_session() {
     assert!(families.contains(&(Afi::Ipv6, Safi::Unicast)));
     assert_eq!(warns.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(v6_suppressed_count(&control.metrics), 0.0);
+}
+
+/// A usable local IPv6 socket address or a scoped link-local next hop
+/// negotiated with capability 77 satisfies the IPv6 next-hop check, so the
+/// family is not withheld. The same IPv6 loopback socket (`::1`) and a scoped
+/// link-local address without capability 77 are not usable and remain
+/// suppressed.
+#[tokio::test]
+async fn usable_local_ipv6_socket_or_scoped_link_local_is_not_suppressed() {
+    let warns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _subscriber = tracing::subscriber::set_default(SuppressionWarnCapture(
+        Arc::clone(&warns),
+        V6_SUPPRESSION_WARN,
+    ));
+    {
+        let (mut warm, mut warm_rx) = make_test_session_with_rib(65001, 65002);
+        establish_v6_over_v4(&mut warm, &mut warm_rx).await;
+    }
+    tracing::callsite::rebuild_interest_cache();
+    warns.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    // An IPv4-mapped IPv6 loopback stream has a usable local IPv6 socket
+    // address, so IPv6 unicast stays sendable without a configured next hop.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mapped = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        addr.port(),
+    );
+    let (client, accepted) = tokio::join!(TcpStream::connect(mapped), listener.accept());
+    let client = client.unwrap();
+    assert!(matches!(client.local_addr().unwrap().ip(), IpAddr::V6(_)));
+    let _server = accepted.unwrap().0;
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.test_install_stream(client);
+    let families = establish_v6_over_v4(&mut session, &mut rib_rx).await;
+    assert!(families.contains(&(Afi::Ipv6, Safi::Unicast)));
+    assert_eq!(warns.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(v6_suppressed_count(&session.metrics), 0.0);
+
+    // Control: the IPv6 loopback socket address itself is not usable.
+    let (client, _server) = connected_ipv6_stream_pair().await;
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.test_install_stream(client);
+    let families = establish_v6_over_v4(&mut session, &mut rib_rx).await;
+    assert!(!families.contains(&(Afi::Ipv6, Safi::Unicast)));
+    assert_eq!(warns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(v6_suppressed_count(&session.metrics), 1.0);
+
+    // A scoped link-local address is usable only when capability 77 was
+    // negotiated.
+    for (link_local_next_hop, sendable) in [(true, true), (false, false)] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        configure_scoped_link_local_peer(&mut session);
+        session.config.local_ipv6_nexthop = Some("fe80::1".parse().unwrap());
+        let mut neg = negotiated_session(65002, true);
+        neg.link_local_next_hop = link_local_next_hop;
+        neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        let families = establish_with(&mut session, &mut rib_rx, neg).await;
+        assert_eq!(
+            families.contains(&(Afi::Ipv6, Safi::Unicast)),
+            sendable,
+            "link_local_next_hop={link_local_next_hop}"
+        );
+        assert_eq!(
+            v6_suppressed_count(&session.metrics),
+            if sendable { 0.0 } else { 1.0 }
+        );
+    }
+    assert_eq!(warns.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 /// eBGP IPv4 unicast over IPv6 transport without Extended Next Hop refuses
@@ -6640,4 +6726,42 @@ async fn export_next_hop_self_without_local_ipv6_refuses_a_learned_ipv6_route() 
             Err(ExportProbeError::MissingIpv6NextHop)
         ]
     );
+}
+
+/// Export `next-hop self` on an IPv6 route uses the local IPv6 address on every
+/// eBGP session, route-server clients included, and clears any link-local
+/// companion from the learned route.
+#[tokio::test]
+async fn route_server_client_ipv6_next_hop_self_uses_local_address() {
+    let local: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    for route_server_client in [false, true] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+        session.config.route_server_client = route_server_client;
+        session.config.local_ipv6_nexthop = Some(local);
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
+        session.negotiated = Some(Arc::new(negotiated));
+        let mut route = make_v6_unicast_route("2001:db8::2".parse().unwrap());
+        route.link_local_next_hop = Some("fe80::2".parse().unwrap());
+        let export::PreparedUnicastCandidate::Mp {
+            next_hop,
+            link_local_next_hop,
+            ..
+        } = session
+            .publish_export_profile()
+            .prepare_unicast_candidate(&route, Some(&rustbgpd_policy::NextHopAction::Self_))
+            .unwrap()
+        else {
+            panic!("IPv6 route must prepare as MP_REACH");
+        };
+        assert_eq!(
+            next_hop,
+            IpAddr::V6(local),
+            "route_server_client={route_server_client}"
+        );
+        assert_eq!(
+            link_local_next_hop, None,
+            "route_server_client={route_server_client}"
+        );
+    }
 }

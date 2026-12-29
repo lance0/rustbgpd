@@ -182,6 +182,67 @@ async fn peer_evpn_output_and_rpc_errors() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_evpn_route_types_forward_filters_and_render_page() {
+    let server = test_support::spawn_mock_server(None).await;
+    for view in ["received", "advertised"] {
+        for route_type in 1..=5 {
+            *server.state.list_peer_evpn_response.lock().await =
+                proto::ListPeerEvpnRoutesResponse {
+                    routes: vec![proto::EvpnRouteEntry {
+                        route_type,
+                        rd: "65000:100".into(),
+                        next_hop: "192.0.2.1".into(),
+                        peer_address: "192.0.2.1".into(),
+                        ..Default::default()
+                    }],
+                    total_count: 1,
+                    page_version: Some(proto::RoutePageVersion {
+                        epoch: u64::MAX,
+                        generation: 3,
+                    }),
+                    ..Default::default()
+                };
+            let route_type_arg = route_type.to_string();
+            let output = run(
+                &server.addr,
+                &[
+                    "--json",
+                    "evpn",
+                    view,
+                    "192.0.2.2",
+                    "--route-type",
+                    &route_type_arg,
+                ],
+            );
+            assert!(output.status.success(), "{view} {route_type}: {output:?}");
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["view"], view);
+            assert_eq!(value["neighbor"], "192.0.2.2");
+            assert_eq!(value["total_count"], 1);
+            assert_eq!(value["next_page_token"], "");
+            assert_eq!(
+                value["page_version"],
+                serde_json::json!({"epoch": "18446744073709551615", "generation": 3})
+            );
+            assert_eq!(value["routes"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                value["routes"][0]["route_type"],
+                serde_json::json!(route_type)
+            );
+            assert_ne!(value["routes"][0]["route_type_name"], "unknown");
+            let request = if view == "received" {
+                server.state.last_list_received_evpn.lock().await.clone()
+            } else {
+                server.state.last_list_advertised_evpn.lock().await.clone()
+            }
+            .unwrap();
+            assert_eq!(request.neighbor_address, "192.0.2.2");
+            assert_eq!(request.route_type_filter, route_type);
+        }
+    }
+}
+
 #[test]
 fn invalid_peer_view_arguments_fail_before_connecting() {
     for args in [

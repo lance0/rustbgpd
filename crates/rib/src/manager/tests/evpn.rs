@@ -691,6 +691,68 @@ async fn evpn_is_not_reflected_back_to_source_peer() {
     handle.await.unwrap();
 }
 
+/// RFC 4456 and RFC 7432: a Type 1 EAD-per-ES route learned from a non-client
+/// is reflected to an RR client and withdrawn there, while another non-client
+/// and the source itself receive nothing.
+#[tokio::test]
+async fn evpn_rr_reflects_ead_per_es_to_clients_and_suppresses_non_clients() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let source_addr = Ipv4Addr::new(10, 0, 0, 1);
+    let client_addr = Ipv4Addr::new(10, 0, 0, 2);
+    let non_client_addr = Ipv4Addr::new(10, 0, 0, 3);
+    let mut client_rx = evpn_rr_client_up(&tx, client_addr).await;
+    let mut non_client_rx =
+        evpn_export_peer_up(&tx, peer_v4(non_client_addr), false, true, None).await;
+    let mut source_rx = evpn_export_peer_up(&tx, peer_v4(source_addr), false, true, None).await;
+
+    let mut route = make_evpn_imet(source_addr, 100);
+    route.route = EvpnRoute::EadPerEs(rustbgpd_wire::EvpnEadPerEs {
+        rd: RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]),
+        esi: EthernetSegmentIdentifier([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+        ethernet_tag: EthernetTagId::MAX_ET,
+        label: MplsLabel::new(100),
+    });
+    let key = route.key();
+    evpn_routes_received(&tx, source_addr, route.clone()).await;
+
+    let reflected = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+        .await
+        .expect("client should receive the EAD-per-ES reflection within 2s")
+        .expect("outbound channel open");
+    assert_eq!(reflected.evpn_announce.len(), 1);
+    assert_eq!(reflected.evpn_announce[0].key(), key);
+    assert_eq!(reflected.evpn_announce[0].route, route.route);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), non_client_rx.recv())
+            .await
+            .is_err(),
+        "non-client source route must not be reflected to another non-client"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), source_rx.recv())
+            .await
+            .is_err(),
+        "EVPN route must not be reflected back to the source peer"
+    );
+
+    tx.send(evpn_update(source_addr, vec![], vec![key]))
+        .await
+        .unwrap();
+    let withdrawn = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+        .await
+        .expect("client should receive the EAD-per-ES withdrawal within 2s")
+        .expect("outbound channel open");
+    assert!(withdrawn.evpn_announce.is_empty());
+    assert_eq!(withdrawn.evpn_withdraw, vec![key]);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 /// A send that fails because the target's session closed during the pass is
 /// not backpressure: it must not log "outbound channel full" or leave the
 /// peer dirty. A full channel on a live session still warns and goes dirty.

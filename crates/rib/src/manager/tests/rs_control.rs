@@ -72,6 +72,17 @@ async fn rs_peer_up_with_policy(
     rs_control_asn: Option<u32>,
     export_policy: Option<rustbgpd_policy::PolicyChain>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    rs_peer_up_with_policy_for(tx, peer, peer_asn, rs_control_asn, export_policy, Afi::Ipv4).await
+}
+
+async fn rs_peer_up_with_policy_for(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    peer_asn: u32,
+    rs_control_asn: Option<u32>,
+    export_policy: Option<rustbgpd_policy::PolicyChain>,
+    afi: Afi,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     tx.send(RibUpdate::SetPeerRsControl {
         peer,
         session_id: 0,
@@ -88,7 +99,7 @@ async fn rs_peer_up_with_policy(
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         outbound_tx: out_tx,
         export_policy,
-        sendable_families: ipv4_sendable(),
+        sendable_families: vec![(afi, Safi::Unicast)],
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
@@ -240,6 +251,62 @@ async fn control_communities_steer_per_target_announcement_and_scrub() {
     let advertised = &update.announce[0];
     assert_eq!(advertised.communities(), [unrelated]);
     assert_eq!(advertised.large_communities(), [large(0, 65001)]);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// Control communities apply to IPv6 unicast prefixes: a target-specific
+/// deny suppresses the route toward that client, while the other client
+/// receives the prepended path with the control communities scrubbed.
+#[tokio::test]
+async fn control_communities_steer_ipv6_routes_by_target() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let client_a = PeerId::from_addr("192.0.2.251".parse().unwrap());
+    let client_b = PeerId::from_addr("192.0.2.252".parse().unwrap());
+    let mut a_rx =
+        rs_peer_up_with_policy_for(&tx, client_a, 65001, Some(RS_AS), None, Afi::Ipv6).await;
+    let mut b_rx =
+        rs_peer_up_with_policy_for(&tx, client_b, 65002, Some(RS_AS), None, Afi::Ipv6).await;
+
+    let prefix = Ipv6Prefix::new("2001:db8:150::".parse().unwrap(), 48);
+    let source = peer_v4(Ipv4Addr::new(198, 51, 100, 60));
+    let mut route = make_route_with_as_path(
+        Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0),
+        Ipv4Addr::new(198, 51, 100, 60),
+        vec![65010],
+    );
+    route.prefix = Prefix::V6(prefix);
+    route.next_hop = IpAddr::V6("2001:db8::2".parse().unwrap());
+    let unrelated = std_c(64999, 42);
+    let route = tagged(
+        route,
+        vec![unrelated],
+        vec![large(0, 65001), large(102, 65002)],
+    );
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+    announce_unicast(&tx, source, vec![route]).await;
+    let _ = query_best_routes(&tx).await;
+
+    assert!(
+        a_rx.try_recv().is_err(),
+        "target-specific deny must suppress the IPv6 route toward its target"
+    );
+    let update = tokio::time::timeout(Duration::from_secs(5), b_rx.recv())
+        .await
+        .expect("outbound update timed out")
+        .expect("unsteered client receives the IPv6 route");
+    assert_eq!(update.announce.len(), 1);
+    let advertised = &update.announce[0];
+    assert_eq!(advertised.prefix, Prefix::V6(prefix));
+    assert_eq!(sequence_asns(advertised), vec![65010, 65010, 65010]);
+    assert_eq!(advertised.communities(), [unrelated]);
+    assert!(
+        advertised.large_communities().is_empty(),
+        "control large communities must be scrubbed from the IPv6 announcement"
+    );
 
     drop(tx);
     handle.await.unwrap();

@@ -627,10 +627,17 @@ async fn disabled_source_is_waited_for_until_the_limit() {
 async fn missing_source_is_waited_for_until_the_limit() {
     let mut manager = planned(vec![source(X, &[V4]), source(OTHER, &[V4])]);
     let start = Instant::now();
-    assert_eq!(manager.next_eor_hold_deadline(), Some(start + LIMIT));
+    assert_eq!(
+        manager.next_eor_hold_deadline(),
+        Some(start + Duration::from_secs(30)),
+        "the contract bound is 30 seconds, not whatever the constant says"
+    );
     after(&mut manager, Duration::from_secs(20)).await;
     let mut helper = up(&mut manager, HELPER, 1, helper_only());
-    assert_eq!(manager.next_eor_hold_deadline(), Some(start + LIMIT));
+    assert_eq!(
+        manager.next_eor_hold_deadline(),
+        Some(start + Duration::from_secs(30))
+    );
     let _other = up(&mut manager, OTHER, 1, open(&[V4]));
     after(&mut manager, Duration::from_secs(10)).await;
     assert_eq!(eors(&mut manager, &mut helper), [], "`OTHER` is back");

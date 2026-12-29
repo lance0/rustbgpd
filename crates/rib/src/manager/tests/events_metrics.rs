@@ -1730,6 +1730,111 @@ async fn adj_rib_out_gauge_tracks_advertised() {
     handle.await.unwrap();
 }
 
+/// Unicast Receive, Selected and Advertised gauges count every route in both
+/// families and fall on withdrawal, not only on the first announcement.
+#[tokio::test]
+async fn unicast_rib_gauges_follow_both_families_and_withdrawals() {
+    let metrics = BgpMetrics::new();
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+    let handle = tokio::spawn(manager.run());
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer: target,
+        peer_asn: 65001,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+        is_ebgp: false,
+        route_reflector_client: false,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    })
+    .await
+    .unwrap();
+
+    let v4_a = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 1, 0), 24);
+    let v4_b = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 2, 0), 24);
+    let v6_prefix = rustbgpd_wire::Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48);
+    let mut v6 = crate::test_support::make_v6_route(v6_prefix, "2001:db8::2".parse().unwrap());
+    crate::test_support::set_peer(&mut v6, source);
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![
+            make_route(v4_a, Ipv4Addr::new(10, 0, 0, 1)),
+            make_route(v4_b, Ipv4Addr::new(10, 0, 0, 1)),
+            v6,
+        ],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+
+    let _ = query_best_routes(&tx).await;
+
+    let source_label = source.to_string();
+    let target_label = target.to_string();
+    let assert_gauges = |phase: &str, v4: f64, v6: f64| {
+        for (family, expected) in [("ipv4_unicast", v4), ("ipv6_unicast", v6)] {
+            let labels = [("family", family)];
+            let received = [("peer", source_label.as_str()), ("family", family)];
+            let advertised = [("peer", target_label.as_str()), ("family", family)];
+            assert_eq!(
+                gauge_metric_value(&metrics, "bgp_rib_prefixes", &received),
+                expected,
+                "{phase}: received {family}"
+            );
+            assert_eq!(
+                gauge_metric_value(&metrics, "bgp_rib_loc_prefixes", &labels),
+                expected,
+                "{phase}: selected {family}"
+            );
+            assert_eq!(
+                gauge_metric_value(&metrics, "bgp_rib_adj_out_prefixes", &advertised),
+                expected,
+                "{phase}: advertised {family}"
+            );
+        }
+    };
+    assert_gauges("announced", 2.0, 1.0);
+
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![],
+        withdrawn: vec![(Prefix::V4(v4_a), 0), (Prefix::V6(v6_prefix), 0)],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let _ = query_best_routes(&tx).await;
+    assert_gauges("withdrawn", 1.0, 0.0);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 // --- Query count tests ---
 
 #[tokio::test]

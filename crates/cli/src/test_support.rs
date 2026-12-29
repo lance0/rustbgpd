@@ -252,6 +252,7 @@ pub(crate) struct MockState {
     pub(crate) last_add_neighbor: Mutex<Option<server_proto::AddNeighborRequest>>,
     pub(crate) add_neighbor_error: Mutex<Option<(Code, String)>>,
     pub(crate) last_get_neighbor_state: Mutex<Option<server_proto::GetNeighborStateRequest>>,
+    pub(crate) neighbor_rib_status: Mutex<Option<server_proto::NeighborRibStatus>>,
     pub(crate) neighbor_comparison: Mutex<Option<server_proto::UpdateGroupComparison>>,
     pub(crate) neighbor_effective_posture: Mutex<Option<server_proto::EffectiveNeighborPosture>>,
     pub(crate) neighbor_is_dynamic: AtomicBool,
@@ -1457,7 +1458,13 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
             prefixes_received: 1,
             rejected_routes_retained: None,
             prefixes_sent: Some(1),
-            rib_status: server_proto::NeighborRibStatus::Available.into(),
+            rib_status: self
+                .state
+                .neighbor_rib_status
+                .lock()
+                .await
+                .unwrap_or(server_proto::NeighborRibStatus::Available)
+                .into(),
             prefixes_sent_pending: Some(false),
             prefixes_sent_by_family: Vec::new(),
             outbound_resync_pending: Some(false),

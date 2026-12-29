@@ -184,6 +184,43 @@ async fn query_topology_reflects_adj_rib_in_across_multiple_peers() {
     handle.await.unwrap();
 }
 
+/// BGP-LS VPN link NLRIs feed the same Adj-RIB-In ORR topology union as
+/// base BGP-LS.
+#[tokio::test]
+async fn query_topology_includes_bgpls_vpn_adj_rib_in() {
+    use crate::orr::fixtures::link_route;
+
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let peer = Ipv4Addr::new(10, 0, 0, 1);
+    tx.send(registering_peer_up(peer_v4(peer), 0))
+        .await
+        .unwrap();
+    let mut vpn = link_route(peer, 5, 6, Some(1), &[]);
+    vpn.family = BgpLsFamily::LinkStateVpn;
+    vpn.nlri.route_distinguisher = Some([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]);
+    tx.send(RibUpdate::BgpLsRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(peer),
+        announced: vec![vpn],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+
+    let (nodes, links) = query_orr_topology_counts(&tx).await;
+    assert_eq!(
+        (nodes, links),
+        (2, 1),
+        "BGP-LS VPN link routes must feed ORR topology input"
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn bgpls_routes_received_reflects_and_withdraws_to_eligible_peer() {
     let (tx, rx) = mpsc::channel(64);

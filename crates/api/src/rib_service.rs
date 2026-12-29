@@ -5878,73 +5878,202 @@ mod tests {
         .unwrap();
     }
 
-    /// `BEST` family queries with an unknown `source_peer_filter` return an
-    /// empty `OK` page rather than `NOT_FOUND`, even when known-peer checks
-    /// are wired.
+    /// `BEST` family queries with a known `source_peer_filter` return the
+    /// winner rows from that source, while an unknown source returns an empty
+    /// `OK` page rather than `NOT_FOUND`, even when known-peer checks are
+    /// wired.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one populated actor applies the source filter for all five bounded BEST queries"
+    )]
     async fn best_family_views_return_empty_ok_for_unknown_source_peer_filter() {
         let managed: IpAddr = "192.0.2.1".parse().unwrap();
         let retained: IpAddr = "192.0.2.2".parse().unwrap();
-        let svc = RibService::new(empty_peer_scoped_rib()).with_known_peer_queries(
+        let (evpn, mut bgpls_routes, vpn, labeled, rtc) = non_unicast_routes(managed);
+        let bgpls_route = bgpls_routes.remove(0);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let actor = tokio::spawn(async move {
+            let version = RoutePageVersion {
+                epoch: 1,
+                generation: 2,
+            };
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::QueryVpnRoutesPage { filter, reply, .. } => {
+                        let routes = if filter.as_ref().is_none_or(|matches| matches(&vpn)) {
+                            vec![vpn.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        let total = routes.len() as u64;
+                        let _ = reply.send(Ok(rustbgpd_rib::RibRowsPage {
+                            routes,
+                            total,
+                            has_more: false,
+                            version,
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        }));
+                    }
+                    RibUpdate::QueryLabeledRoutesPage { filter, reply, .. } => {
+                        let routes = if filter.as_ref().is_none_or(|matches| matches(&labeled)) {
+                            vec![labeled.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        let total = routes.len() as u64;
+                        let _ = reply.send(Ok(rustbgpd_rib::RibRowsPage {
+                            routes,
+                            total,
+                            has_more: false,
+                            version,
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        }));
+                    }
+                    RibUpdate::QueryRtcRoutesPage { filter, reply, .. } => {
+                        let routes = if filter.as_ref().is_none_or(|matches| matches(&rtc)) {
+                            vec![rtc.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        let total = routes.len() as u64;
+                        let _ = reply.send(Ok(rustbgpd_rib::RibRowsPage {
+                            routes,
+                            total,
+                            has_more: false,
+                            version,
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        }));
+                    }
+                    RibUpdate::QueryBgpLsRoutesPage { filter, reply, .. } => {
+                        let routes = if filter.as_ref().is_none_or(|matches| matches(&bgpls_route))
+                        {
+                            vec![bgpls_route.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        let total = routes.len() as u64;
+                        let _ = reply.send(Ok(rustbgpd_rib::RibRowsPage {
+                            routes,
+                            total,
+                            has_more: false,
+                            version,
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        }));
+                    }
+                    RibUpdate::QueryEvpnRoutesPage { filter, reply, .. } => {
+                        let routes = if filter.as_ref().is_none_or(|matches| matches(&evpn)) {
+                            vec![evpn.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        let total = routes.len() as u64;
+                        let _ = reply.send(Ok(rustbgpd_rib::EvpnRoutePage {
+                            routes,
+                            total,
+                            has_more: false,
+                            version,
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        }));
+                    }
+                    _ => panic!("unexpected bounded BEST query"),
+                }
+            }
+        });
+        let svc = RibService::new(rib_tx).with_known_peer_queries(
             crate::actor_read::mock_known_peer_queries(managed, retained),
         );
         let best = proto::FamilyRouteView::Best as i32;
+        let known = managed.to_string();
         let unknown = "192.0.2.99".to_string();
 
-        let vpn = svc
-            .list_vpn_rib_routes(Request::new(proto::ListVpnRibRoutesRequest {
-                view: best,
-                source_peer_filter: unknown.clone(),
-                ..Default::default()
-            }))
-            .await
-            .expect("VPN BEST unknown source must be empty OK")
-            .into_inner();
-        assert!(vpn.routes.is_empty() && vpn.total_count == 0);
+        for source in [&known, &unknown] {
+            let vpn = svc
+                .list_vpn_rib_routes(Request::new(proto::ListVpnRibRoutesRequest {
+                    view: best,
+                    source_peer_filter: source.clone(),
+                    ..Default::default()
+                }))
+                .await
+                .expect("VPN BEST must answer OK")
+                .into_inner();
+            let expected = u64::from(source == &known);
+            assert_eq!(
+                (vpn.routes.len() as u64, vpn.total_count),
+                (expected, expected)
+            );
+        }
 
-        let labeled = svc
-            .list_labeled_rib_routes(Request::new(proto::ListLabeledRibRoutesRequest {
-                view: best,
-                source_peer_filter: unknown.clone(),
-                ..Default::default()
-            }))
-            .await
-            .expect("labeled BEST unknown source must be empty OK")
-            .into_inner();
-        assert!(labeled.routes.is_empty() && labeled.total_count == 0);
+        for source in [&known, &unknown] {
+            let labeled = svc
+                .list_labeled_rib_routes(Request::new(proto::ListLabeledRibRoutesRequest {
+                    view: best,
+                    source_peer_filter: source.clone(),
+                    ..Default::default()
+                }))
+                .await
+                .expect("labeled BEST must answer OK")
+                .into_inner();
+            let expected = u64::from(source == &known);
+            assert_eq!(
+                (labeled.routes.len() as u64, labeled.total_count),
+                (expected, expected)
+            );
+        }
 
-        let rtc = svc
-            .list_rtc_rib_routes(Request::new(proto::ListRtcRibRoutesRequest {
-                view: best,
-                source_peer_filter: unknown.clone(),
-                ..Default::default()
-            }))
-            .await
-            .expect("RTC BEST unknown source must be empty OK")
-            .into_inner();
-        assert!(rtc.routes.is_empty() && rtc.total_count == 0);
+        for source in [&known, &unknown] {
+            let rtc = svc
+                .list_rtc_rib_routes(Request::new(proto::ListRtcRibRoutesRequest {
+                    view: best,
+                    source_peer_filter: source.clone(),
+                    ..Default::default()
+                }))
+                .await
+                .expect("RTC BEST must answer OK")
+                .into_inner();
+            let expected = u64::from(source == &known);
+            assert_eq!(
+                (rtc.routes.len() as u64, rtc.total_count),
+                (expected, expected)
+            );
+        }
 
-        let bgpls = svc
-            .list_bgp_ls_rib_routes(Request::new(proto::ListBgpLsRibRoutesRequest {
-                view: best,
-                source_peer_filter: unknown.clone(),
-                ..Default::default()
-            }))
-            .await
-            .expect("BGP-LS BEST unknown source must be empty OK")
-            .into_inner();
-        assert!(bgpls.routes.is_empty() && bgpls.total_count == 0);
+        for source in [&known, &unknown] {
+            let bgpls = svc
+                .list_bgp_ls_rib_routes(Request::new(proto::ListBgpLsRibRoutesRequest {
+                    view: best,
+                    source_peer_filter: source.clone(),
+                    ..Default::default()
+                }))
+                .await
+                .expect("BGP-LS BEST must answer OK")
+                .into_inner();
+            let expected = u64::from(source == &known);
+            assert_eq!(
+                (bgpls.routes.len() as u64, bgpls.total_count),
+                (expected, expected)
+            );
+        }
 
-        let evpn = svc
-            .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest {
-                route_type_filter: 2,
-                source_peer_filter: unknown,
-                ..Default::default()
-            }))
-            .await
-            .expect("EVPN BEST unknown source must be empty OK")
-            .into_inner();
-        assert!(evpn.routes.is_empty() && evpn.total_count == 0);
+        for source in [&known, &unknown] {
+            let evpn = svc
+                .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest {
+                    route_type_filter: 3,
+                    source_peer_filter: source.clone(),
+                    ..Default::default()
+                }))
+                .await
+                .expect("EVPN BEST must answer OK")
+                .into_inner();
+            let expected = u64::from(source == &known);
+            assert_eq!(
+                (evpn.routes.len() as u64, evpn.total_count),
+                (expected, expected)
+            );
+        }
+
+        drop(svc);
+        actor.await.unwrap();
     }
 
     /// A view with rows answers without consulting the known-peer lanes, so
@@ -8349,7 +8478,10 @@ mod tests {
                             }],
                             total: 1,
                             has_more: false,
-                            version: rustbgpd_rib::RoutePageVersion::default(),
+                            version: rustbgpd_rib::RoutePageVersion {
+                                epoch: 3,
+                                generation: 7,
+                            },
                             peer_scope: rustbgpd_rib::PeerScope::default(),
                         }));
                     }
@@ -8370,7 +8502,10 @@ mod tests {
                             }],
                             total: 1,
                             has_more: false,
-                            version: rustbgpd_rib::RoutePageVersion::default(),
+                            version: rustbgpd_rib::RoutePageVersion {
+                                epoch: 3,
+                                generation: 7,
+                            },
                             peer_scope: rustbgpd_rib::PeerScope::default(),
                         }));
                     }
@@ -8379,12 +8514,19 @@ mod tests {
             }
         });
 
-        let nodes = svc
+        let nodes_response = svc
             .list_orr_topology_nodes(Request::new(proto::ListOrrTopologyNodesRequest::default()))
             .await
             .expect("nodes query succeeds")
-            .into_inner()
-            .nodes;
+            .into_inner();
+        assert_eq!(
+            nodes_response.page_version,
+            Some(proto::RoutePageVersion {
+                epoch: 3,
+                generation: 7,
+            })
+        );
+        let nodes = nodes_response.nodes;
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].key, "02aabb");
         assert_eq!(nodes[0].asn, 64512);
@@ -8392,12 +8534,19 @@ mod tests {
         assert_eq!(nodes[0].router_id, "000000000001");
         assert_eq!(nodes[0].link_count, 2);
 
-        let links = svc
+        let links_response = svc
             .list_orr_topology_links(Request::new(proto::ListOrrTopologyLinksRequest::default()))
             .await
             .expect("links query succeeds")
-            .into_inner()
-            .links;
+            .into_inner();
+        assert_eq!(
+            links_response.page_version,
+            Some(proto::RoutePageVersion {
+                epoch: 3,
+                generation: 7,
+            })
+        );
+        let links = links_response.links;
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].local_key, "02aabb");
         assert_eq!(links[0].remote_key, "02ccdd");
@@ -8777,6 +8926,61 @@ mod tests {
         );
         assert_eq!(cand.vs_best_ordering, "worse");
         assert_eq!(cand.multipath, "none");
+    }
+
+    #[tokio::test]
+    async fn explain_best_path_returns_ipv6_prefix() {
+        let prefix = Prefix::V6(Ipv6Prefix::new("2001:db8:1234::".parse().unwrap(), 48));
+        let mut best = test_route(prefix, vec![PathAttribute::LocalPref(200)]);
+        best.next_hop = "2001:db8::1".parse().unwrap();
+        let explanation = rustbgpd_rib::ExplainBestPath {
+            best_aspa_invalid_hop: None,
+            peer_scope: rustbgpd_rib::PeerScope::default(),
+            prefix,
+            best: Some(best),
+            candidates: vec![],
+            peer: None,
+            orr_vantage: None,
+            add_path_send_max: 0,
+            best_reason: None,
+            best_reason_detail: String::new(),
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let update = rx.recv().await.expect("explain command");
+            let RibUpdate::ExplainBestPath {
+                prefix,
+                peer,
+                reply,
+            } = update
+            else {
+                panic!("ExplainBestPath RPC must use the ExplainBestPath command");
+            };
+            assert_eq!(
+                prefix,
+                Prefix::V6(Ipv6Prefix::new("2001:db8:1234::".parse().unwrap(), 48))
+            );
+            assert_eq!(peer, None);
+            let _ = reply.send(Some(explanation));
+        });
+
+        let resp = RibService::new(tx)
+            .explain_best_path(Request::new(proto::ExplainBestPathRequest {
+                prefix: "2001:db8:1234::".to_string(),
+                prefix_length: 48,
+                peer_address: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(resp.prefix, "2001:db8:1234::");
+        assert_eq!(resp.prefix_length, 48);
+        let best = resp.best_route.expect("best route");
+        assert_eq!(best.prefix, "2001:db8:1234::");
+        assert_eq!(best.prefix_length, 48);
+        assert_eq!(best.next_hop, "2001:db8::1");
+        assert_eq!(resp.best_reason, "only_path");
     }
 
     #[tokio::test]
@@ -12630,6 +12834,160 @@ mod tests {
             Some(captured.generation.sequence)
         );
         assert_eq!(rows[0].lease_remaining_ms, Some(0));
+    }
+
+    /// A leased unicast route reads its lease back on `ListBestRoutes`; the
+    /// advertised route page and both explain views leave all three lease
+    /// fields unset.
+    ///
+    /// Break-to-red: applying a captured tag to advertised or explain rows,
+    /// or failing to pass the lease table to `ListBestRoutes`, names a wrong
+    /// owner or drops the generation on the best row.
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one leased route read through best, advertised, explain and lookup views"
+    )]
+    async fn lease_read_back_covers_best_and_skips_advertised_and_explain_views() {
+        let (tx, rx) = mpsc::channel(64);
+        let manager = rustbgpd_rib::RibManager::new(
+            rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let leases = manager.injection_leases();
+        let actor = tokio::spawn(manager.run());
+        let svc = RibService::new(tx.clone()).with_injection_leases(Arc::clone(&leases));
+        let peer = PeerId::from_addr("192.0.2.2".parse().unwrap());
+        let (outbound_tx, _outbound_rx) = mpsc::channel(16);
+        tx.send(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id: 0,
+            encoder: Arc::new(AcceptAllExportEncoder),
+        })
+        .await
+        .unwrap();
+        tx.send(RibUpdate::PeerUp {
+            supersedes: None,
+            peer,
+            session_id: 0,
+            peer_asn: 65001,
+            peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
+            outbound_tx,
+            export_policy: None,
+            sendable_families: vec![(Afi::Ipv4, rustbgpd_wire::Safi::Unicast)],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        })
+        .await
+        .unwrap();
+
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 7), 32));
+        let mut route = test_route(
+            prefix,
+            vec![
+                PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+                PathAttribute::AsPath(AsPath { segments: vec![] }),
+                PathAttribute::NextHop(Ipv4Addr::UNSPECIFIED),
+            ],
+        );
+        route.peer = PeerId::LOCAL;
+        route.next_hop = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        route.origin_type = rustbgpd_rib::RouteOrigin::Local;
+        route.peer_router_id = Ipv4Addr::UNSPECIFIED;
+        let (reply, injected) = tokio::sync::oneshot::channel();
+        tx.send(RibUpdate::InjectLeasedRoute {
+            route,
+            owner: "ctl".to_string(),
+            lease_seconds: 30,
+            reply,
+        })
+        .await
+        .unwrap();
+        let (outcome, generation) = injected.await.unwrap().unwrap();
+        assert_eq!(outcome, rustbgpd_rib::update::InjectOutcome::Created);
+
+        let assert_no_lease = |route: &proto::Route| {
+            assert_eq!(route.injection_owner, "");
+            assert_eq!(route.lease_generation, None);
+            assert_eq!(route.lease_remaining_ms, None);
+        };
+        let filter = || proto::ListRoutesRequest {
+            prefix_filter: "198.51.100.7".to_string(),
+            prefix_filter_length: 32,
+            ..list_routes_request()
+        };
+
+        let best = svc
+            .list_best_routes(Request::new(filter()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(best.routes.len(), 1);
+        let row = &best.routes[0];
+        assert_eq!(row.injection_owner, "ctl");
+        assert_eq!(
+            row.lease_generation,
+            Some(proto::LeaseGeneration {
+                incarnation: generation.incarnation,
+                sequence: generation.sequence,
+            })
+        );
+        assert!(
+            row.lease_remaining_ms
+                .is_some_and(|ms| ms > 0 && ms <= 30_000)
+        );
+
+        let advertised = svc
+            .list_advertised_routes(Request::new(proto::ListRoutesRequest {
+                neighbor_address: "192.0.2.2".to_string(),
+                ..filter()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(advertised.routes.len(), 1);
+        assert_no_lease(&advertised.routes[0]);
+
+        let explained = svc
+            .explain_best_path(Request::new(proto::ExplainBestPathRequest {
+                prefix: "198.51.100.7".to_string(),
+                prefix_length: 32,
+                peer_address: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_no_lease(explained.best_route.as_ref().expect("best route"));
+        for candidate in explained
+            .candidates
+            .iter()
+            .filter_map(|candidate| candidate.route.as_ref())
+        {
+            assert_no_lease(candidate);
+        }
+
+        let looked_up = svc
+            .lookup_best_path(Request::new(proto::LookupBestPathRequest {
+                prefix: "198.51.100.7".to_string(),
+                prefix_length: 32,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_no_lease(looked_up.best_route.as_ref().expect("best route"));
+
+        drop(svc);
+        drop(tx);
+        actor.await.unwrap();
     }
 
     /// `route_page_to_response` makes this empty terminal-page assertion red.

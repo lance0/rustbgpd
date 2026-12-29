@@ -22,6 +22,36 @@ fn aspa_validation_context_exempts_only_local_route_server_client_role() {
     assert!(client_context.first_as_check_exempt);
 }
 
+#[test]
+fn aspa_first_as_check_exempts_only_local_route_server_client_across_roles() {
+    let attrs = [PathAttribute::AsPath(AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![65003])],
+    })];
+    for role in [
+        BgpRole::Provider,
+        BgpRole::Customer,
+        BgpRole::Peer,
+        BgpRole::RouteServer,
+        BgpRole::RouteServerClient,
+    ] {
+        let mut session = make_test_session(65001, 65002);
+        session.config.peer.local_role = Some(role);
+        session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+        let context = session.aspa_validation_context();
+        assert_eq!(
+            context.first_as_check_exempt,
+            role == BgpRole::RouteServerClient,
+            "{role:?}"
+        );
+        let mismatch = session.aspa_first_as_mismatch(true, true, &attrs, None);
+        if role == BgpRole::RouteServerClient {
+            assert_eq!(mismatch, None, "{role:?}");
+        } else {
+            assert_eq!(mismatch, Some((Some(65003), 65002)), "{role:?}");
+        }
+    }
+}
+
 /// Load-bearing context proof: restoring the configured-role condition makes
 /// the roleless neighbor ASN `None`, failing the exact negotiated-ASN assertion.
 #[test]
@@ -357,6 +387,156 @@ async fn import_policy_filters_rpki_invalid_with_snapshot() {
         );
         assert_eq!(entry.reason, ImportRejectReason::PolicyReject);
         assert_eq!(entry.rpki, Some(rustbgpd_wire::RpkiValidation::Invalid));
+    }
+}
+
+/// Import policy sees Valid, Invalid and `NotFound` verdicts for IPv4 body and
+/// IPv6 `MP_REACH_NLRI` routes: an uncovered prefix stays `NotFound`, not
+/// Invalid, and an invalid IPv6 prefix is denied while its valid and
+/// uncovered siblings pass.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression test keeps VRP table setup and all route verdict assertions together"
+)]
+async fn import_policy_filters_rpki_invalid_for_uncovered_and_ipv6_routes() {
+    use rustbgpd_rpki::{ValidationSnapshot, VrpEntry, VrpTable};
+    use rustbgpd_wire::RpkiValidation;
+    use tokio::sync::watch;
+    let mut peer_config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.connect_retry_secs = 30;
+    peer_config.families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    peer_config.gr_restart_time = 120;
+    let config = TransportConfig::new(peer_config, "10.0.0.2:179".parse().unwrap());
+    let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let vrp_table = VrpTable::new(vec![
+        VrpEntry {
+            prefix: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)),
+            prefix_len: 24,
+            max_len: 24,
+            origin_asn: 65002,
+        },
+        VrpEntry {
+            prefix: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)),
+            prefix_len: 24,
+            max_len: 24,
+            origin_asn: 65099,
+        },
+        VrpEntry {
+            prefix: IpAddr::V6("2001:db8:1::".parse().unwrap()),
+            prefix_len: 48,
+            max_len: 48,
+            origin_asn: 65002,
+        },
+        VrpEntry {
+            prefix: IpAddr::V6("2001:db8:2::".parse().unwrap()),
+            prefix_len: 48,
+            max_len: 48,
+            origin_asn: 65099,
+        },
+    ]);
+    let snapshot = ValidationSnapshot {
+        vrp_table: Some(Arc::new(vrp_table)),
+        aspa_table: None,
+    };
+    let (_watch_tx, watch_rx) = watch::channel(snapshot);
+    let mut deny_statement = retention_statement(None, PolicyAction::Deny);
+    deny_statement.match_rpki_validation = Some(rustbgpd_wire::RpkiValidation::Invalid);
+    let deny_invalid = PolicyChain::new(vec![Policy {
+        entries: vec![deny_statement],
+        default_action: PolicyAction::Permit,
+    }]);
+    let mut session = PeerSession::new(
+        config,
+        BgpMetrics::new(),
+        cmd_rx,
+        rib_tx,
+        Some(deny_invalid),
+        None,
+        None,
+        None,
+        Some(watch_rx),
+        false,
+    );
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    session.negotiated = Some(Arc::new(negotiated));
+
+    let valid_v4 = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let invalid_v4 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let uncovered_v4 = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let valid_v6 = Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48);
+    let invalid_v6 = Ipv6Prefix::new("2001:db8:2::".parse().unwrap(), 48);
+    let uncovered_v6 = Ipv6Prefix::new("2001:db8:3::".parse().unwrap(), 64);
+    let attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri {
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+            next_hop: IpAddr::V6("2001:db8::1".parse().unwrap()),
+            link_local_next_hop: None,
+            announced: [valid_v6, invalid_v6, uncovered_v6]
+                .into_iter()
+                .map(|prefix| rustbgpd_wire::NlriEntry {
+                    path_id: 0,
+                    prefix: Prefix::V6(prefix),
+                })
+                .collect(),
+            flowspec_announced: vec![],
+            evpn_announced: vec![],
+            bgpls_announced: vec![],
+            labeled_announced: vec![],
+            vpn_announced: vec![],
+            rtc_announced: vec![],
+            vpn_flowspec_announced: vec![],
+        })),
+    ];
+    let update = UpdateMessage::build(
+        &[valid_v4, invalid_v4, uncovered_v4].map(|prefix| Ipv4NlriEntry { path_id: 0, prefix }),
+        &[],
+        &attrs,
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    session.process_update(update).await;
+
+    let RibUpdate::RoutesReceived { announced, .. } =
+        rib_rx.try_recv().expect("permitted routes reach the RIB")
+    else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(announced.len(), 4);
+    for (prefix, expected) in [
+        (Prefix::V4(valid_v4), RpkiValidation::Valid),
+        (Prefix::V4(uncovered_v4), RpkiValidation::NotFound),
+        (Prefix::V6(valid_v6), RpkiValidation::Valid),
+        (Prefix::V6(uncovered_v6), RpkiValidation::NotFound),
+    ] {
+        let route = announced
+            .iter()
+            .find(|route| route.prefix == prefix)
+            .unwrap();
+        assert_eq!(route.validation_state, expected, "{prefix}");
+    }
+
+    let rejected = session.rejected_routes.snapshot();
+    assert_eq!(rejected.len(), 2);
+    for rejected_prefix in [Prefix::V4(invalid_v4), Prefix::V6(invalid_v6)] {
+        let (_, entry) = rejected
+            .iter()
+            .find(|(key, _)| key.prefix == rejected_prefix)
+            .unwrap_or_else(|| panic!("missing retained rejection for {rejected_prefix}"));
+        assert_eq!(
+            entry.rpki,
+            Some(rustbgpd_wire::RpkiValidation::Invalid),
+            "{rejected_prefix}"
+        );
     }
 }
 

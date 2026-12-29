@@ -1061,6 +1061,27 @@ mod tests {
     }
 
     #[test]
+    fn role_capability_missing_remote_follows_strict_for_every_local_role() {
+        for local in ALL_ROLES {
+            for strict in [false, true] {
+                let mut cfg = test_config();
+                cfg.local_role = Some(local);
+                cfg.strict_role = strict;
+                let open = peer_open();
+                let case = format!("local {local:?}, strict {strict}");
+                let result = validate_open(&open, &cfg);
+                if strict {
+                    assert_role_mismatch(result, &case);
+                } else {
+                    let neg = result.expect(&case);
+                    assert_eq!(neg.remote_role, None, "{case}");
+                    assert!(!neg.role_negotiated, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn role_capability_unassigned_value_is_a_role_mismatch() {
         // Mutation-red: ignoring `Unknown { code: 9 }` treats these OPENs as
         // carrying no Role, so the non-strict cases establish.

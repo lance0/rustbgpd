@@ -1905,8 +1905,13 @@ fn topology_link_route(peer: IpAddr, local: u8, remote: u8, link_id: Option<u8>)
 
 /// Real actor walks return every ORR node and link once in identity
 /// order through continuation tokens, including two parallel links that
-/// differ only in their Link NLRI.
+/// differ only in their Link NLRI, and follow BGP-LS changes between pages
+/// while advancing the reported page version.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the topology mutation between the two real page reads"
+)]
 async fn orr_topology_pages_walk_every_element_once_through_the_real_rib() {
     let peer = PeerId::from_addr("192.0.2.1".parse().unwrap());
     let mut routes: Vec<_> = (1..=5)
@@ -1936,6 +1941,8 @@ async fn orr_topology_pages_walk_every_element_once_through_the_real_rib() {
     let service = RibService::new(tx.clone());
 
     let mut nodes = Vec::new();
+    let mut node_versions = Vec::new();
+    let mut node_mutated = false;
     let mut request = proto::ListOrrTopologyNodesRequest {
         page_size: 2,
         ..Default::default()
@@ -1946,21 +1953,37 @@ async fn orr_topology_pages_walk_every_element_once_through_the_real_rib() {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(page.total_count, 5);
+        node_versions.push(page.page_version.expect("nodes report page_version"));
+        assert_eq!(page.total_count, if node_mutated { 6 } else { 5 });
         assert!(page.nodes.len() <= 2);
         nodes.extend(page.nodes.into_iter().map(|node| node.key));
         if page.next_page_token.is_empty() {
             break;
         }
+        if !node_mutated {
+            tx.send(RibUpdate::BgpLsRoutesReceived {
+                peer,
+                session_id: 0,
+                announced: vec![topology_link_route(peer.addr(), 3, 6, None)],
+                withdrawn: vec![],
+            })
+            .await
+            .unwrap();
+            node_mutated = true;
+        }
         request.page_token = page.next_page_token;
     }
+    assert!(node_versions.len() >= 2);
+    assert_ne!(node_versions[0], *node_versions.last().unwrap());
     let mut sorted = nodes.clone();
     sorted.sort();
     sorted.dedup();
     assert_eq!(nodes, sorted);
-    assert_eq!(nodes.len(), 5);
+    assert_eq!(nodes.len(), 6);
 
     let mut links = Vec::new();
+    let mut link_versions = Vec::new();
+    let mut link_mutated = false;
     let mut request = proto::ListOrrTopologyLinksRequest {
         page_size: 1,
         ..Default::default()
@@ -1971,7 +1994,8 @@ async fn orr_topology_pages_walk_every_element_once_through_the_real_rib() {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(page.total_count, 7);
+        link_versions.push(page.page_version.expect("links report page_version"));
+        assert_eq!(page.total_count, if link_mutated { 9 } else { 8 });
         links.extend(
             page.links
                 .into_iter()
@@ -1980,9 +2004,22 @@ async fn orr_topology_pages_walk_every_element_once_through_the_real_rib() {
         if page.next_page_token.is_empty() {
             break;
         }
+        if !link_mutated {
+            tx.send(RibUpdate::BgpLsRoutesReceived {
+                peer,
+                session_id: 0,
+                announced: vec![topology_link_route(peer.addr(), 2, 4, None)],
+                withdrawn: vec![],
+            })
+            .await
+            .unwrap();
+            link_mutated = true;
+        }
         request.page_token = page.next_page_token;
     }
-    assert_eq!(links.len(), 7, "parallel links are not skipped");
+    assert!(link_versions.len() >= 2);
+    assert_ne!(link_versions[0], *link_versions.last().unwrap());
+    assert_eq!(links.len(), 9, "parallel links are not skipped");
     assert!(links.windows(2).all(|pair| pair[0] <= pair[1]));
     let parallel = links
         .iter()
@@ -2271,6 +2308,431 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
         5,
         "refused continuations never read routes"
     );
+}
+
+/// A continuation token is bound to each family's own filter fields:
+/// changing any filter field of the same RPC, or presenting the token to
+/// another bounded family RPC, is refused before the actor sees the request.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one mocked actor mints a real token for each bounded family and checks every filter field stays bound"
+)]
+async fn family_page_continuations_bind_each_family_filters() {
+    let peer: IpAddr = "192.0.2.1".parse().unwrap();
+    let (evpn, mut bgpls_routes, vpn, labeled, rtc) = non_unicast_routes(peer);
+    let bgpls_route = bgpls_routes.remove(0);
+    let version = RoutePageVersion {
+        epoch: 1,
+        generation: 2,
+    };
+    let (tx, mut rx) = mpsc::channel(4);
+    let actor = tokio::spawn(async move {
+        let Some(RibUpdate::QueryVpnRoutesPage { reply, .. }) = rx.recv().await else {
+            panic!("expected VPN page");
+        };
+        reply
+            .send(Ok(rustbgpd_rib::RibRowsPage {
+                routes: vec![vpn],
+                total: 2,
+                has_more: true,
+                version,
+                peer_scope: rustbgpd_rib::PeerScope::default(),
+            }))
+            .unwrap();
+        let Some(RibUpdate::QueryLabeledRoutesPage { reply, .. }) = rx.recv().await else {
+            panic!("expected labeled page");
+        };
+        reply
+            .send(Ok(rustbgpd_rib::RibRowsPage {
+                routes: vec![labeled],
+                total: 2,
+                has_more: true,
+                version,
+                peer_scope: rustbgpd_rib::PeerScope::default(),
+            }))
+            .unwrap();
+        let Some(RibUpdate::QueryRtcRoutesPage { reply, .. }) = rx.recv().await else {
+            panic!("expected RTC page");
+        };
+        reply
+            .send(Ok(rustbgpd_rib::RibRowsPage {
+                routes: vec![rtc],
+                total: 2,
+                has_more: true,
+                version,
+                peer_scope: rustbgpd_rib::PeerScope::default(),
+            }))
+            .unwrap();
+        let Some(RibUpdate::QueryBgpLsRoutesPage { reply, .. }) = rx.recv().await else {
+            panic!("expected BGP-LS page");
+        };
+        reply
+            .send(Ok(rustbgpd_rib::RibRowsPage {
+                routes: vec![bgpls_route],
+                total: 2,
+                has_more: true,
+                version,
+                peer_scope: rustbgpd_rib::PeerScope::default(),
+            }))
+            .unwrap();
+        let Some(RibUpdate::QueryEvpnRoutesPage { reply, .. }) = rx.recv().await else {
+            panic!("expected EVPN page");
+        };
+        reply
+            .send(Ok(rustbgpd_rib::EvpnRoutePage {
+                routes: vec![evpn],
+                total: 2,
+                has_more: true,
+                version,
+                peer_scope: rustbgpd_rib::PeerScope::default(),
+            }))
+            .unwrap();
+    });
+    let service = RibService::new(tx);
+    let best = proto::FamilyRouteView::Best as i32;
+
+    let vpn_request = proto::ListVpnRibRoutesRequest {
+        view: best,
+        page_size: 1,
+        ..Default::default()
+    };
+    let vpn_page = service
+        .list_vpn_rib_routes(Request::new(vpn_request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(vpn_page.next_page_token, "");
+    for changed in [
+        proto::ListVpnRibRoutesRequest {
+            rd_filter: "65000:100".into(),
+            ..vpn_request.clone()
+        },
+        proto::ListVpnRibRoutesRequest {
+            afi_safi: proto::AddressFamily::L3vpnIpv4Unicast as i32,
+            ..vpn_request.clone()
+        },
+        proto::ListVpnRibRoutesRequest {
+            prefix_filter: "2001:db8:100::".into(),
+            prefix_filter_length: 64,
+            ..vpn_request.clone()
+        },
+        proto::ListVpnRibRoutesRequest {
+            prefix_filter: "2001:db8:100::".into(),
+            prefix_filter_length: 64,
+            longer_prefixes: true,
+            ..vpn_request.clone()
+        },
+        proto::ListVpnRibRoutesRequest {
+            source_peer_filter: "192.0.2.2".into(),
+            ..vpn_request.clone()
+        },
+    ] {
+        let request = proto::ListVpnRibRoutesRequest {
+            page_token: vpn_page.next_page_token.clone(),
+            ..changed
+        };
+        assert_eq!(
+            service
+                .list_vpn_rib_routes(Request::new(request))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    let labeled_request = proto::ListLabeledRibRoutesRequest {
+        view: best,
+        page_size: 1,
+        ..Default::default()
+    };
+    let labeled_page = service
+        .list_labeled_rib_routes(Request::new(labeled_request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(labeled_page.next_page_token, "");
+    for changed in [
+        proto::ListLabeledRibRoutesRequest {
+            afi_safi: proto::AddressFamily::Ipv4LabeledUnicast as i32,
+            ..labeled_request.clone()
+        },
+        proto::ListLabeledRibRoutesRequest {
+            prefix_filter: "10.0.0.0".into(),
+            prefix_filter_length: 24,
+            ..labeled_request.clone()
+        },
+        proto::ListLabeledRibRoutesRequest {
+            prefix_filter: "10.0.0.0".into(),
+            prefix_filter_length: 24,
+            longer_prefixes: true,
+            ..labeled_request.clone()
+        },
+        proto::ListLabeledRibRoutesRequest {
+            source_peer_filter: "192.0.2.2".into(),
+            ..labeled_request.clone()
+        },
+    ] {
+        let request = proto::ListLabeledRibRoutesRequest {
+            page_token: labeled_page.next_page_token.clone(),
+            ..changed
+        };
+        assert_eq!(
+            service
+                .list_labeled_rib_routes(Request::new(request))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    let rtc_request = proto::ListRtcRibRoutesRequest {
+        view: best,
+        page_size: 1,
+        ..Default::default()
+    };
+    let rtc_page = service
+        .list_rtc_rib_routes(Request::new(rtc_request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(rtc_page.next_page_token, "");
+    for changed in [
+        proto::ListRtcRibRoutesRequest {
+            route_target_filter: "65000:100".into(),
+            ..rtc_request.clone()
+        },
+        proto::ListRtcRibRoutesRequest {
+            origin_as_filter: Some(65000),
+            ..rtc_request.clone()
+        },
+        proto::ListRtcRibRoutesRequest {
+            source_peer_filter: "192.0.2.2".into(),
+            ..rtc_request.clone()
+        },
+    ] {
+        let request = proto::ListRtcRibRoutesRequest {
+            page_token: rtc_page.next_page_token.clone(),
+            ..changed
+        };
+        assert_eq!(
+            service
+                .list_rtc_rib_routes(Request::new(request))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    let bgpls_request = proto::ListBgpLsRibRoutesRequest {
+        view: best,
+        page_size: 1,
+        ..Default::default()
+    };
+    let bgpls_page = service
+        .list_bgp_ls_rib_routes(Request::new(bgpls_request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(bgpls_page.next_page_token, "");
+    for changed in [
+        proto::ListBgpLsRibRoutesRequest {
+            nlri_type_filter: 1,
+            ..bgpls_request.clone()
+        },
+        proto::ListBgpLsRibRoutesRequest {
+            afi_safi: proto::AddressFamily::BgpLsVpn as i32,
+            ..bgpls_request.clone()
+        },
+        proto::ListBgpLsRibRoutesRequest {
+            source_peer_filter: "192.0.2.2".into(),
+            ..bgpls_request.clone()
+        },
+    ] {
+        let request = proto::ListBgpLsRibRoutesRequest {
+            page_token: bgpls_page.next_page_token.clone(),
+            ..changed
+        };
+        assert_eq!(
+            service
+                .list_bgp_ls_rib_routes(Request::new(request))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    let evpn_request = proto::ListBestEvpnRoutesRequest {
+        page_size: 1,
+        ..Default::default()
+    };
+    let evpn_page = service
+        .list_best_evpn_routes(Request::new(evpn_request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(evpn_page.next_page_token, "");
+    for changed in [
+        proto::ListBestEvpnRoutesRequest {
+            route_type_filter: 2,
+            ..evpn_request.clone()
+        },
+        proto::ListBestEvpnRoutesRequest {
+            rd_filter: "65000:100".into(),
+            ..evpn_request.clone()
+        },
+        proto::ListBestEvpnRoutesRequest {
+            source_peer_filter: "192.0.2.2".into(),
+            ..evpn_request.clone()
+        },
+        proto::ListBestEvpnRoutesRequest {
+            vni_filter: Some(100),
+            ..evpn_request.clone()
+        },
+    ] {
+        let request = proto::ListBestEvpnRoutesRequest {
+            page_token: evpn_page.next_page_token.clone(),
+            ..changed
+        };
+        assert_eq!(
+            service
+                .list_best_evpn_routes(Request::new(request))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    assert_eq!(
+        service
+            .list_labeled_rib_routes(Request::new(proto::ListLabeledRibRoutesRequest {
+                view: best,
+                page_token: vpn_page.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        service
+            .list_rtc_rib_routes(Request::new(proto::ListRtcRibRoutesRequest {
+                view: best,
+                page_token: vpn_page.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        service
+            .list_bgp_ls_rib_routes(Request::new(proto::ListBgpLsRibRoutesRequest {
+                view: best,
+                page_token: vpn_page.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        service
+            .list_vpn_rib_routes(Request::new(proto::ListVpnRibRoutesRequest {
+                view: best,
+                page_token: bgpls_page.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        service
+            .list_rtc_rib_routes(Request::new(proto::ListRtcRibRoutesRequest {
+                view: best,
+                page_token: labeled_page.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        service
+            .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest {
+                page_token: vpn_page.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        service
+            .list_vpn_rib_routes(Request::new(proto::ListVpnRibRoutesRequest {
+                view: best,
+                page_token: evpn_page.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    actor.await.unwrap();
+}
+
+/// An advertised BGP-LS page carries each row's source peer, not the
+/// destination named in the request.
+#[tokio::test]
+async fn bgpls_advertised_page_preserves_source_peer_address() {
+    let source: IpAddr = "192.0.2.1".parse().unwrap();
+    let destination = PeerId::from_addr("192.0.2.2".parse().unwrap());
+    let route = bgpls_test_routes(source).remove(0);
+    let (tx, mut rx) = mpsc::channel(1);
+    let service = RibService::new(tx);
+    let actor = tokio::spawn(async move {
+        let Some(RibUpdate::QueryBgpLsRoutesPage { scope, reply, .. }) = rx.recv().await else {
+            panic!("expected BGP-LS advertised page");
+        };
+        assert_eq!(scope, RouteQueryScope::Advertised { peer: destination });
+        reply
+            .send(Ok(rustbgpd_rib::RibRowsPage {
+                routes: vec![route],
+                total: 1,
+                has_more: false,
+                version: RoutePageVersion {
+                    epoch: 1,
+                    generation: 2,
+                },
+                peer_scope: rustbgpd_rib::PeerScope::default(),
+            }))
+            .unwrap();
+    });
+    let response = service
+        .list_bgp_ls_rib_routes(Request::new(proto::ListBgpLsRibRoutesRequest {
+            view: proto::FamilyRouteView::Advertised as i32,
+            neighbor_address: destination.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.total_count, 1);
+    assert_eq!(response.routes[0].peer_address, source.to_string());
+    actor.await.unwrap();
 }
 
 fn stable_evpn_nlris() -> [EvpnRoute; 6] {

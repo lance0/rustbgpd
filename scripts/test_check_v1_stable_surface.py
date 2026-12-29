@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -11,6 +12,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent / "check-v1-stable-surface.py"
 SPEC = importlib.util.spec_from_file_location("check_v1_stable_surface", SCRIPT)
@@ -53,6 +55,39 @@ class OperatorNameTests(unittest.TestCase):
         checker.check_operator_names(
             *args, text + " NewRead STREAM_LIMIT new_field new_total new_setting new_key neighbor <addr> delete"
         )
+
+
+class PolicyFloorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.inventory = checker.load_json(checker.INVENTORY_PATH)
+
+    def rejected(self, inventory, expected):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            checker.check_policy(inventory)
+        self.assertIn(expected, stderr.getvalue())
+
+    def test_deprecation_window_floor_is_enforced(self):
+        for window in (
+            {"minimum_minor_releases": 1, "minimum_days": 90},
+            {"minimum_minor_releases": 2, "minimum_days": 89},
+            {"minimum_minor_releases": 0, "minimum_days": 0},
+        ):
+            with self.subTest(window=window):
+                inventory = copy.deepcopy(self.inventory)
+                inventory["compatibility"]["deprecation_window"] = window
+                self.rejected(
+                    inventory,
+                    "v1 deprecation window cannot be shortened below two minors and 90 days",
+                )
+
+    def test_compatibility_policy_keys_are_required(self):
+        for key in ("protobuf", "config", "rpol", "metrics", "events", "migration_support"):
+            with self.subTest(key=key):
+                inventory = copy.deepcopy(self.inventory)
+                del inventory["compatibility"][key]
+                self.rejected(inventory, f"compatibility policy {key!r} is missing")
 
 
 class CapabilitySectionTests(unittest.TestCase):
@@ -242,6 +277,41 @@ class EvpnReflectorRoleTests(unittest.TestCase):
 
     def test_live_method_sets_pass(self):
         checker.check_method_sets(self.inventory, self.services, self.definitions)
+
+    def test_changed_stable_method_type_or_streaming_fails(self):
+        for index, value in (
+            (1, "EnableNeighborRequest"),
+            (2, "EnableNeighborResponse"),
+            (3, True),
+            (4, True),
+        ):
+            with self.subTest(index=index, value=value):
+                services = copy.deepcopy(self.services)
+                rows = services["NeighborService"]
+                position = next(i for i, row in enumerate(rows) if row[0] == "DeleteNeighbor")
+                row = rows[position]
+                rows[position] = row[:index] + (value,) + row[index + 1 :]
+                self.rejected(
+                    lambda services=services: checker.check_method_sets(
+                        self.inventory, services, self.definitions
+                    ),
+                    "stable gRPC signature changed for NeighborService",
+                )
+
+    def test_missing_authorization_method_fails(self):
+        inventory = checker.load_json(checker.GRPC_INVENTORY_PATH)
+        path = "/rustbgpd.v1.NeighborService/DeleteNeighbor"
+        inventory["methods"] = [
+            entry for entry in inventory["methods"] if entry["path"] != path
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            missing = Path(temp) / "grpc-method-inventory.json"
+            missing.write_text(json.dumps(inventory))
+            with mock.patch.object(checker, "GRPC_INVENTORY_PATH", missing):
+                self.rejected(
+                    lambda: checker.check_grpc(self.inventory),
+                    "stable gRPC methods disappeared from authorization inventory",
+                )
 
     def rejected(self, action, expected):
         stderr = io.StringIO()
@@ -967,6 +1037,62 @@ class EvpnReflectorFixtureTests(unittest.TestCase):
         self.rejected(f"{self.TAG}/rr-evpn-fabric/config.toml does not match")
 
 
+class UpgradeExerciseTests(unittest.TestCase):
+    def test_registered_fixture_must_match_its_release_tag(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            fixture = root / "tests/fixtures/v1-stable/v0.50.0/route-server/config.toml"
+            fixture.parent.mkdir(parents=True)
+            contents = b"[global]\nasn = 65001\n"
+            fixture.write_bytes(contents)
+            inventory = {
+                "baseline_release": "v0.51.0",
+                "upgrade_exercises": [
+                    {
+                        "from_release": "v0.50.0",
+                        "to_release": "v0.51.0",
+                        "fixture_directory": "tests/fixtures/v1-stable/v0.50.0/route-server",
+                        "source_directory": "examples/route-server",
+                        "files": [
+                            {
+                                "path": "config.toml",
+                                "sha256": hashlib.sha256(contents).hexdigest(),
+                            }
+                        ],
+                        "semantic_toml_sha256": checker.semantic_toml_sha256(fixture),
+                        "validation_source": "src/validation.rs",
+                        "validation_test": "tests::parse",
+                        "result": "accepted_without_config_migration",
+                    }
+                ],
+            }
+            tag_path = ("v0.50.0", "examples/route-server/config.toml")
+            matching = lambda tag, path: contents if (tag, path) == tag_path else None
+            with (
+                mock.patch.object(checker, "ROOT", root),
+                mock.patch.object(
+                    checker, "workspace_release", return_value=("v0.51.0", (0, 51, 0))
+                ),
+                mock.patch.object(checker, "require_git_tag", lambda _tag: None),
+                mock.patch.object(checker, "tagged_file", matching),
+                mock.patch.object(
+                    checker, "check_fixture_validation_test", lambda *_args: None
+                ),
+            ):
+                checker.check_upgrade_exercises(inventory)
+                drifted = lambda tag, path: (
+                    b"drifted\n" if (tag, path) == tag_path else None
+                )
+                with mock.patch.object(checker, "tagged_file", drifted):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        checker.check_upgrade_exercises(inventory)
+                    self.assertIn(
+                        "does not match v0.50.0:examples/route-server/config.toml",
+                        stderr.getvalue(),
+                    )
+
+
 class FlowspecControllerFixtureTests(unittest.TestCase):
     """The first release carrying the flowspec-controller example owes its fixture.
 
@@ -1001,11 +1127,46 @@ class FlowspecControllerFixtureTests(unittest.TestCase):
     def test_example_carries_only_flowspec_neighbor_families(self):
         config = tomllib.loads(self.example.decode())
         self.assertTrue(config["neighbors"])
-        for neighbor in config["neighbors"]:
-            families = neighbor["families"]
-            self.assertIsInstance(families, list)
-            self.assertTrue(families)
-            self.assertLessEqual(set(families), {"ipv4_flowspec", "ipv6_flowspec"})
+        allowed = {"ipv4_flowspec", "ipv6_flowspec"}
+        seen_families = set()
+
+        def check_family_lists(owner, label):
+            for key in ("families", "required_families"):
+                if key not in owner:
+                    continue
+                values = owner[key]
+                self.assertIsInstance(values, list, f"{label}.{key}")
+                self.assertLessEqual(set(values), allowed, f"{label}.{key}")
+                if key == "families":
+                    self.assertTrue(values, f"{label}.families must not be empty")
+                    seen_families.update(values)
+
+        peer_groups = config.get("peer_groups", {})
+        self.assertIsInstance(peer_groups, dict)
+        group_families = {}
+        for name, group in peer_groups.items():
+            check_family_lists(group, f"peer_groups.{name}")
+            if "families" in group:
+                group_families[name] = set(group["families"])
+        for index, neighbor in enumerate(config["neighbors"]):
+            check_family_lists(neighbor, f"neighbors[{index}]")
+            if "families" in neighbor:
+                effective = set(neighbor["families"])
+            else:
+                effective = group_families.get(neighbor.get("peer_group"))
+                self.assertIsNotNone(
+                    effective,
+                    f"neighbors[{index}] must carry its own or inherited families",
+                )
+            self.assertLessEqual(effective, allowed, f"neighbors[{index}]")
+        for index, dynamic in enumerate(config.get("dynamic_neighbors", [])):
+            check_family_lists(dynamic, f"dynamic_neighbors[{index}]")
+            self.assertIn(
+                dynamic.get("peer_group"),
+                group_families,
+                f"dynamic_neighbors[{index}] must select a flowspec peer group",
+            )
+        self.assertEqual(seen_families, allowed, "example must exercise both FlowSpec families")
 
         inventory = checker.load_json(checker.INVENTORY_PATH)
         fields = {row["definition"]: row["fields"] for row in inventory["config"]["stable_fields"]}
@@ -1292,6 +1453,56 @@ class PreFreezeNamingTests(unittest.TestCase):
                     checker.check_config(inventory, schema)
                 self.assertIn("needs a valid classification", stderr.getvalue())
 
+    def test_unstable_config_roots_integrity_checks_every_entry(self):
+        schema = checker.load_json(checker.SCHEMA_PATH)
+
+        def rejected(inventory, expected):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                checker.check_config(inventory, schema)
+            self.assertIn(expected, stderr.getvalue())
+
+        # Every entry, not only the first, needs a valid classification.
+        inventory = copy.deepcopy(self.inventory)
+        inventory["config"]["explicitly_unstable_roots"][-1]["classification"] = "stable"
+        rejected(inventory, "needs a valid classification")
+
+        # A path cannot be both stable and explicitly unstable.
+        inventory = copy.deepcopy(self.inventory)
+        stable = next(
+            entry
+            for entry in inventory["config"]["stable_fields"]
+            if entry["definition"] == "AddPathConfig"
+        )
+        overlap = f"{stable['definition']}.{stable['fields'][-1]}"
+        inventory["config"]["explicitly_unstable_roots"][0]["path"] = overlap
+        rejected(inventory, "is both stable and unstable")
+
+        # Entries must exist, stay sorted, and remain unique.
+        inventory = copy.deepcopy(self.inventory)
+        roots = inventory["config"]["explicitly_unstable_roots"]
+        roots[-1]["path"] = roots[0]["path"]
+        rejected(inventory, "contains duplicates")
+
+        inventory = copy.deepcopy(self.inventory)
+        roots = inventory["config"]["explicitly_unstable_roots"]
+        roots[-1]["path"] = "PeerGroupConfig.nonexistent_path"
+        rejected(inventory, "does not exist")
+
+        inventory = copy.deepcopy(self.inventory)
+        roots = inventory["config"]["explicitly_unstable_roots"]
+        roots[0], roots[1] = roots[1], roots[0]
+        rejected(inventory, "must be sorted")
+
+        # Every top-level config root needs a classification.
+        inventory = copy.deepcopy(self.inventory)
+        inventory["config"]["stable_fields"] = [
+            entry
+            for entry in inventory["config"]["stable_fields"]
+            if entry["definition"] != "Config"
+        ]
+        rejected(inventory, "top-level config roots are unclassified")
+
     def test_neighbor_interface_read_is_stable_and_configuring_it_stays_alpha(self):
         unstable = self.inventory["grpc"]["explicitly_unstable_message_fields"]
         self.assertNotIn("NeighborConfig.interface", unstable)
@@ -1302,6 +1513,42 @@ class PreFreezeNamingTests(unittest.TestCase):
             "string interface = 13;", "string interface_name = 13;"
         )
         self.rejected(definitions, "NeighborService")
+
+    def test_neighbor_naming_requests_keep_the_interface_selector(self):
+        requests = {
+            "NeighborService": (
+                "DeleteNeighborRequest",
+                "GetNeighborStateRequest",
+                "EnableNeighborRequest",
+                "DisableNeighborRequest",
+                "ResetNeighborRequest",
+                "SoftResetInRequest",
+                "RefreshOutboundRequest",
+                "ReplayOutboundRequest",
+                "SetGracefulShutdownRequest",
+            ),
+            "PeerGroupService": (
+                "SetNeighborPeerGroupRequest",
+                "ClearNeighborPeerGroupRequest",
+            ),
+        }
+        for service, messages in requests.items():
+            for message in messages:
+                with self.subTest(service=service, message=message):
+                    self.assertRegex(
+                        self.definitions[message],
+                        r"\bstring interface\s*=\s*\d+;",
+                    )
+                    if message == "ReplayOutboundRequest":
+                        continue
+                    definitions = dict(self.definitions)
+                    definitions[message] = re.sub(
+                        r"\bstring interface(\s*=\s*\d+;)",
+                        r"string interface_name\1",
+                        definitions[message],
+                        count=1,
+                    )
+                    self.rejected(definitions, service)
 
 if __name__ == "__main__":
     unittest.main()

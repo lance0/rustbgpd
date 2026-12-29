@@ -564,3 +564,179 @@ async fn remaining_config_documents_preserve_plain_and_versioned_payloads() {
         );
     }
 }
+
+#[tokio::test]
+async fn candidate_errors_and_local_arguments_exit_one() {
+    let (_dir, path) = candidate();
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing.toml");
+    let missing = missing.to_str().unwrap();
+    let server = test_support::spawn_mock_server(None).await;
+    for args in [
+        vec!["config", "plan", missing],
+        vec![
+            "config",
+            "apply",
+            missing,
+            "--expected-runtime-snapshot-token",
+            "kv1:planned:1",
+        ],
+        vec![
+            "config",
+            "apply",
+            &path,
+            "--expected-runtime-snapshot-token",
+            "kv1:planned:1",
+            "--confirm-id",
+            "window",
+            "--confirm-timeout",
+            "86401",
+        ],
+        vec![
+            "config",
+            "apply",
+            &path,
+            "--expected-runtime-snapshot-token",
+            "kv1:planned:1",
+            "--plan-token",
+            " ",
+        ],
+    ] {
+        let output = run(&server.addr, &args).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Error: "),
+            "{args:?}: {output:?}"
+        );
+    }
+    // Missing the required companion option is a parser error, not a
+    // transaction validation failure like an excessive timeout above.
+    let usage = run(
+        &server.addr,
+        &[
+            "config",
+            "apply",
+            &path,
+            "--expected-runtime-snapshot-token",
+            "kv1:planned:1",
+            "--confirm-timeout",
+            "120",
+        ],
+    )
+    .await;
+    assert_eq!(usage.status.code(), Some(64), "{usage:?}");
+    assert!(String::from_utf8_lossy(&usage.stderr).contains("--confirm-id"));
+    assert_eq!(server.state.config_plan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.config_apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        server.state.config_stream_plan_calls.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .config_stream_apply_calls
+            .load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn daemon_candidate_refusal_exits_one_for_plan_and_apply() {
+    let (_dir, path) = candidate();
+    let plan_server = test_support::spawn_mock_server(None).await;
+    *plan_server.state.config_stream_plan_error.lock().await = Some((
+        tonic::Code::InvalidArgument,
+        "candidate config invalid".into(),
+        Vec::new(),
+    ));
+    let output = run(&plan_server.addr, &["config", "plan", &path]).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("candidate config invalid"),
+        "{output:?}"
+    );
+
+    let apply_server = server(Status::Committable, Status::Committable).await;
+    *apply_server.state.config_stream_apply_error.lock().await = Some((
+        tonic::Code::InvalidArgument,
+        "candidate config invalid".into(),
+        Vec::new(),
+    ));
+    let output = run(
+        &apply_server.addr,
+        &[
+            "--json",
+            "config",
+            "apply",
+            &path,
+            "--expected-runtime-snapshot-token",
+            "kv1:planned:1",
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("candidate config invalid"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn confirm_refusal_and_invalid_id_exit_one() {
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.config_confirm_error.lock().await = Some((
+        tonic::Code::FailedPrecondition,
+        "no pending confirmation with id deploy-1".into(),
+    ));
+    for args in [
+        vec!["config", "confirm", "deploy-1"],
+        vec!["--json", "config", "confirm", "deploy-1"],
+    ] {
+        let output = run(&server.addr, &args).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("precondition failed"), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no pending confirmation with id deploy-1"),
+            "{args:?}: {stderr}"
+        );
+    }
+    let long_id = "x".repeat(129);
+    let output = run(&server.addr, &["config", "confirm", long_id.as_str()]).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("confirm_id must be at most 128 characters"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn abort_refusal_exits_one() {
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.config_abort_error.lock().await = Some((
+        tonic::Code::FailedPrecondition,
+        "no transaction awaiting abort with id deploy-1".into(),
+    ));
+    for args in [
+        vec!["config", "abort", "deploy-1"],
+        vec!["--json", "config", "abort", "deploy-1"],
+    ] {
+        let output = run(&server.addr, &args).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("precondition failed"), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no transaction awaiting abort with id deploy-1"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(server.state.config_abort_calls.load(Ordering::SeqCst), 2);
+}

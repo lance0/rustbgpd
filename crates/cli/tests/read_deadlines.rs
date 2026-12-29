@@ -656,6 +656,173 @@ async fn versioned_json_wraps_existing_documents() {
     }
 }
 
+struct InventoryFiles {
+    candidate: String,
+    neighbor_set: String,
+    peer_group: String,
+    policy: String,
+}
+
+fn inventory_v1_invocation<'a>(path: &str, files: &'a InventoryFiles) -> Vec<&'a str> {
+    match path {
+        "config abort" => vec!["config", "abort", "confirm-1"],
+        "config apply" => vec![
+            "config",
+            "apply",
+            files.candidate.as_str(),
+            "--expected-runtime-snapshot-token",
+            "kv1:token:1",
+        ],
+        "config confirm" => vec!["config", "confirm", "confirm-1"],
+        "config effective" => vec!["config", "effective"],
+        "config plan" => vec!["config", "plan", files.candidate.as_str()],
+        "config status" => vec!["config", "status"],
+        "dynamic-neighbor add" => vec![
+            "dynamic-neighbor",
+            "add",
+            "192.0.2.0/24",
+            "--peer-group",
+            "customers",
+            "--remote-asn",
+            "65002",
+        ],
+        "dynamic-neighbor delete" => vec!["dynamic-neighbor", "delete", "192.0.2.0/24"],
+        "dynamic-neighbor list" => vec!["dynamic-neighbor", "list"],
+        "global" => vec!["global"],
+        "gshut" => vec!["gshut", "--neighbor", "192.0.2.1"],
+        "health" => vec!["health"],
+        "neighbor-set delete" => vec!["neighbor-set", "delete", "customers"],
+        "neighbor-set get" => vec!["neighbor-set", "get", "customers"],
+        "neighbor-set list" => vec!["neighbor-set", "list"],
+        "neighbor-set set" => vec![
+            "neighbor-set",
+            "set",
+            "customers",
+            "--from-file",
+            files.neighbor_set.as_str(),
+        ],
+        "peer-group attach" => vec!["peer-group", "attach", "192.0.2.1", "--group", "customers"],
+        "peer-group delete" => vec!["peer-group", "delete", "customers"],
+        "peer-group detach" => vec!["peer-group", "detach", "192.0.2.1"],
+        "peer-group get" => vec!["peer-group", "get", "customers"],
+        "peer-group list" => vec!["peer-group", "list"],
+        "peer-group set" => vec![
+            "peer-group",
+            "set",
+            "customers",
+            "--from-file",
+            files.peer_group.as_str(),
+        ],
+        "policy chain clear-export" => vec!["policy", "chain", "clear-export", "--global", "-y"],
+        "policy chain clear-import" => vec!["policy", "chain", "clear-import", "--global", "-y"],
+        "policy chain set-export" => vec!["policy", "chain", "set-export", "--global", "-y", "p1"],
+        "policy chain set-import" => vec!["policy", "chain", "set-import", "--global", "-y", "p1"],
+        "policy chain show" => vec!["policy", "chain", "show"],
+        "policy explain" => vec![
+            "policy",
+            "explain",
+            "--neighbor",
+            "192.0.2.1",
+            "--prefix",
+            "192.0.2.0/24",
+            "--direction",
+            "import",
+        ],
+        "policy list" => vec!["policy", "list"],
+        "policy stats" => vec!["policy", "stats", "--direction", "export"],
+        "policy test" => vec![
+            "policy",
+            "test",
+            files.policy.as_str(),
+            "--policy",
+            "p1",
+            "--direction",
+            "import",
+        ],
+        "rib" => vec!["rib"],
+        "rib advertised" => vec!["rib", "advertised", "192.0.2.1"],
+        "rib received" => vec!["rib", "received", "192.0.2.1"],
+        "shutdown" => vec!["shutdown", "--yes"],
+        other => panic!("no CLI invocation for stable inventory path {other:?}"),
+    }
+}
+
+/// Every `rbgp-json/1.9` inventory path accepts `--json-version 1` and routes
+/// its JSON document through the shared wrapper.
+#[tokio::test]
+async fn versioned_json_wraps_every_inventory_stable_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let write = |name: &str, contents: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let files = InventoryFiles {
+        candidate: write(
+            "candidate.toml",
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\n",
+        ),
+        neighbor_set: write("neighbor-set.json", r#"{"addresses":["192.0.2.2"]}"#),
+        peer_group: write("peer-group.json", "{}"),
+        policy: write("policy.rpol", "policy p1 {}\n"),
+    };
+    let inventory: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../docs/reference/v1-stable-surface.json"
+    ))
+    .unwrap();
+    let paths: Vec<&str> = inventory["cli"]["versioned_json_contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|contract| contract["id"] == "rbgp-json/1.9")
+        .unwrap()["command_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    assert_eq!(paths.len(), 35, "stable v1 path inventory changed");
+
+    let server = test_support::spawn_mock_server(None).await;
+    for path in paths {
+        let command = inventory_v1_invocation(path, &files);
+        let expected_code = if path == "config plan" { 2 } else { 0 };
+
+        let mut legacy_args = vec!["--json"];
+        legacy_args.extend(command.iter().copied());
+        let legacy = finish(start(&server.addr, &legacy_args)).await;
+        assert_eq!(
+            legacy.status.code(),
+            Some(expected_code),
+            "{path}: {legacy:?}"
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&legacy.stdout)
+            .unwrap_or_else(|error| panic!("{path}: plain JSON payload: {error}: {legacy:?}"));
+
+        let mut versioned_args = vec!["--json", "--json-version", "1"];
+        versioned_args.extend(command.iter().copied());
+        let versioned = finish(start(&server.addr, &versioned_args)).await;
+        assert_eq!(
+            versioned.status.code(),
+            Some(expected_code),
+            "{path}: {versioned:?}"
+        );
+        let document: serde_json::Value =
+            serde_json::from_slice(&versioned.stdout).unwrap_or_else(|error| {
+                panic!("{path}: versioned JSON document: {error}: {versioned:?}")
+            });
+        assert_eq!(
+            document,
+            serde_json::json!({
+                "format": "rbgp-json",
+                "format_version": "1.9",
+                "data": payload,
+            }),
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn versioned_json_rejects_other_formats_before_dispatch() {
     for command in [
@@ -672,6 +839,25 @@ async fn versioned_json_rejects_other_formats_before_dispatch() {
         &["config", "diff", "absent.toml"],
         &["config", "import", "absent.conf"],
         &["diff", "advertised", "--against", "absent.ndjson"],
+        &[
+            "diff",
+            "snapshots",
+            "absent-incumbent.ndjson",
+            "absent-rustbgpd.ndjson",
+        ],
+        &[
+            "diff",
+            "snapshot",
+            "from-mrt",
+            "absent.mrt",
+            "--view",
+            "adj-rib-out-capture",
+            "--neighbor",
+            "192.0.2.1",
+            "--neighbor-asn",
+            "65002",
+        ],
+        &["diff", "snapshot", "from-bmp", "absent.bmp"],
     ] {
         let mut args = vec!["--json", "--json-version", "1"];
         args.extend_from_slice(command);
@@ -838,6 +1024,44 @@ async fn json_lines_rejects_unsupported_offline_and_route_commands_before_connec
                 error.contains("--pager always cannot be combined with --json or --json-lines"),
                 "{error}"
             );
+        }
+    }
+}
+
+/// A real `neighbor ADDR --compare OTHER` process must report an error when
+/// the daemon did not read the RIB, not print a comparison with unknown
+/// memberships.
+#[tokio::test]
+async fn neighbor_comparison_refuses_timeout_and_unavailable_rib_status() {
+    for (status, label) in [
+        (proto::NeighborRibStatus::Timeout, "timeout"),
+        (proto::NeighborRibStatus::Unavailable, "unavailable"),
+    ] {
+        for extra in [Vec::<&str>::new(), vec!["--json-version", "2"]] {
+            let server = test_support::spawn_mock_server(None).await;
+            *server.state.neighbor_rib_status.lock().await = Some(status);
+            let mut args = vec!["--json"];
+            args.extend(extra);
+            args.extend(["neighbor", "192.0.2.1", "--compare", "192.0.2.2"]);
+            let output = finish(start(&server.addr, &args)).await;
+            assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+            assert!(output.stdout.is_empty(), "{label}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains(&format!(
+                    "update-group comparison unavailable (RIB: {label})"
+                )),
+                "{label}: {error}"
+            );
+            let request = server
+                .state
+                .last_get_neighbor_state
+                .lock()
+                .await
+                .take()
+                .expect("GetNeighborState was called");
+            assert_eq!(request.address, "192.0.2.1");
+            assert_eq!(request.compare_address, "192.0.2.2");
         }
     }
 }

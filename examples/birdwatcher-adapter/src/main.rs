@@ -5364,8 +5364,12 @@ mod tests {
         ] {
             assert!(api.get(key).is_some(), "missing {key}: {api}");
         }
-        assert_eq!(api["Version"], api["version"]);
-        assert!(api["version"].as_str().unwrap().starts_with("rustbgpd "));
+        let expected_version = format!("rustbgpd {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(api["Version"], expected_version);
+        assert_eq!(api["version"], expected_version);
+        assert_eq!(api["result_from_cache"], false);
+        assert_eq!(api["from_cache"], false);
+        assert_eq!(api["max_routes"], 1000);
 
         let defaults = Args::try_parse_from([
             "birdwatcher-adapter",

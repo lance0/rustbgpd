@@ -398,9 +398,10 @@ behavior.
 As a one-time pre-freeze exception, `page_version.epoch` changed in place
 from a number to a decimal string in both plain `-j` and `--json-version 1`
 for these peer views. Like the extended-communities correction, this keeps
-all 64 bits exact in readers that use floating-point numbers. The pages of
-`rbgp rib vpn`, `rbgp rib labeled`, `rbgp rib rtc` and `rbgp evpn best` later
-made the same change. Standard communities also took the one form of the route
+all 64 bits exact in readers that use floating-point numbers. The paged
+`received`, `advertised` and `best` views of `rbgp rib vpn`, `rbgp rib labeled`
+and `rbgp rib rtc`, and `rbgp evpn best`, later made the same change.
+Standard communities also took the one form of the route
 views, a well-known name or `ASN:value`, in `rbgp rib received PEER --rejected`,
 the VPN, labeled-unicast and RTC rows, and the `rbgp-ribdiff/1` report, where
 large communities became `global:data1:data2` strings.
@@ -521,9 +522,11 @@ covers only its command path and command name. Flags, positional arguments,
 defaults, exit behavior, and human-readable output remain outside v1 unless a
 separate inventory entry explicitly pins them. The exit-code entry pins the exit codes of
 `config diff`, `config plan`, `config apply`, `config confirm`, `config abort`,
-`diff advertised` and `doctor`, and reserves 64 for parser and usage errors on
-every command, so a usage error never reads as "changes present" or "red
-checks". `config diff CANDIDATE` and `diff advertised` follow `diff`(1):
+`diff advertised` and `doctor`. Every command reserves 64 for parser and
+usage errors, such as an unknown flag or a missing argument. Validation
+after parsing, such as checking a combination of `rib` filters, uses the
+[command's error code](../../crates/cli/README.md#exit-codes) instead.
+`config diff CANDIDATE` and `diff advertised` follow `diff`(1):
 0 no differences, 1 differences, 2 an error. `config diff --history N`
 returns 0 for no change, 1 for a committable rollback, 2 for an error and
 3 for a rejected plan. Its `PreviewConfigRollback` RPC is outside v1.

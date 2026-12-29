@@ -350,3 +350,128 @@ async fn prefixd_read_of_local_intent_finishes_under_another_peers_churn() {
     .expect_err("a change to local intent aborts the read");
     assert_eq!(error.code(), tonic::Code::Aborted);
 }
+
+/// Advertised route pages forward the request's paging mode, abort a fenced
+/// continuation when the RIB reports invalidation, and keep a live walk live.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compare fenced and live requests against the same actor and continuation"
+)]
+async fn advertised_route_pages_forward_live_mode_and_map_invalidated() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let svc = RibService::new(tx);
+    let target = PeerId::from_addr("192.0.2.2".parse().unwrap());
+    let version = RoutePageVersion {
+        epoch: 7,
+        generation: 9,
+    };
+    let route = test_route(
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24)),
+        vec![],
+    );
+    let actor = tokio::spawn(async move {
+        let Some(RibUpdate::QueryRoutesPage {
+            scope,
+            live,
+            after,
+            expected_version,
+            reply,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected the first advertised page");
+        };
+        assert_eq!(scope, RouteQueryScope::Advertised { peer: target });
+        assert!(!live, "first page must forward live_paging=false");
+        assert!(expected_version.is_none());
+        assert!(after.is_none());
+        reply
+            .send(Ok(RoutePage {
+                releasing: [false; 2],
+                peer_scope: rustbgpd_rib::PeerScope::default(),
+                routes: vec![route.clone()],
+                total: 2,
+                has_more: true,
+                version,
+                injection: Vec::new(),
+            }))
+            .unwrap();
+
+        let Some(RibUpdate::QueryRoutesPage {
+            scope,
+            live,
+            after,
+            expected_version,
+            reply,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected the fenced continuation");
+        };
+        assert_eq!(scope, RouteQueryScope::Advertised { peer: target });
+        assert!(!live);
+        assert!(after.is_some());
+        assert_eq!(expected_version, Some(version));
+        reply.send(Err(RoutePageError::Invalidated)).unwrap();
+
+        let Some(RibUpdate::QueryRoutesPage {
+            scope,
+            live,
+            after,
+            expected_version,
+            reply,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected the live walk");
+        };
+        assert_eq!(scope, RouteQueryScope::Advertised { peer: target });
+        assert!(live, "live_paging must reach the actor");
+        assert!(expected_version.is_none());
+        assert!(after.is_none());
+        reply
+            .send(Ok(RoutePage {
+                releasing: [false; 2],
+                peer_scope: rustbgpd_rib::PeerScope::default(),
+                routes: vec![route],
+                total: 1,
+                has_more: false,
+                version,
+                injection: Vec::new(),
+            }))
+            .unwrap();
+    });
+
+    let request = proto::ListRoutesRequest {
+        neighbor_address: target.to_string(),
+        afi_safi: proto::AddressFamily::Ipv4Unicast as i32,
+        page_size: 1,
+        ..Default::default()
+    };
+    let first = svc
+        .list_advertised_routes(Request::new(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.total_count, 2);
+    assert_ne!(first.next_page_token, "");
+    let error = svc
+        .list_advertised_routes(Request::new(proto::ListRoutesRequest {
+            page_token: first.next_page_token,
+            ..request.clone()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    let live = svc
+        .list_advertised_routes(Request::new(proto::ListRoutesRequest {
+            live_paging: true,
+            ..request
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(live.total_count, 1);
+    actor.await.unwrap();
+}

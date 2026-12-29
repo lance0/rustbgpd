@@ -74,6 +74,56 @@ async fn a_route_with_otc_is_not_sent_to_a_provider() {
     assert_eq!(session.config.neighbor_counters.otc_routes_blocked(), 1);
 }
 
+#[tokio::test]
+async fn otc_egress_actually_blocks_tagged_unicast_for_every_upstream_role_and_family() {
+    for role in [BgpRole::Customer, BgpRole::Peer, BgpRole::RouteServerClient] {
+        for family in [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)] {
+            let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+            let (client, mut server) = connected_stream_pair().await;
+            session.test_install_stream(client);
+            let mut negotiated = negotiated_session(65002, false);
+            negotiated.negotiated_families =
+                vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+            session.negotiated = Some(Arc::new(negotiated));
+            session.config.peer.local_role = Some(role);
+            let route = if family.0 == Afi::Ipv4 {
+                make_route(100)
+            } else {
+                make_v6_unicast_route("2001:db8::2".parse().unwrap())
+            };
+            let mut attrs = route.attributes.to_vec();
+            attrs.push(otc(64512));
+            let route = replace_route_attrs(&route, attrs);
+            let mut update = empty_outbound_update();
+            update.exact_export_snapshot = Some(session.publish_export_profile());
+            update.announce = vec![route].into();
+            update.next_hop_override = vec![None].into();
+            update.end_of_rib = vec![family];
+            session.send_route_update(update);
+            let Message::Update(first) = read_single_bgp_message(&mut server).await else {
+                panic!("role {role:?} {family:?}: expected only End-of-RIB");
+            };
+            let parsed = first.parse(true, false, &[]).unwrap();
+            assert!(
+                parsed.announced.is_empty(),
+                "role {role:?} {family:?}: tagged route announced"
+            );
+            assert!(
+                !parsed
+                    .attributes
+                    .iter()
+                    .any(|attr| matches!(attr, PathAttribute::MpReachNlri(_))),
+                "role {role:?} {family:?}: tagged IPv6 route announced"
+            );
+            assert_eq!(
+                session.config.neighbor_counters.otc_routes_blocked(),
+                1,
+                "role {role:?} {family:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn otc_egress_preserves_existing_otc() {
     let mut session = make_test_session(65001, 65002);

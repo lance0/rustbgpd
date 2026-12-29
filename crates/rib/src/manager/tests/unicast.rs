@@ -4152,6 +4152,457 @@ async fn rr_local_route_to_all_ibgp() {
     handle.await.unwrap();
 }
 
+/// Register an iBGP/eBGP test peer with its own outbound receiver and drain
+/// its initial End-of-RIB marker.
+async fn matrix_peer_up(
+    tx: &mpsc::Sender<RibUpdate>,
+    addr: IpAddr,
+    is_ebgp: bool,
+    route_reflector_client: bool,
+    sendable_families: Vec<(Afi, Safi)>,
+    add_path_send_families: Vec<((Afi, Safi), u32)>,
+) -> (PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+    let peer = PeerId::from_addr(addr);
+    let (out_tx, mut out_rx) = mpsc::channel(16);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families,
+        is_ebgp,
+        route_reflector_client,
+        orr_vantage: None,
+        add_path_send_families,
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    })
+    .await
+    .unwrap();
+    drain_eor(&mut out_rx).await;
+    (peer, out_rx)
+}
+
+fn assert_one_reflected_announce(update: &OutboundRouteUpdate, expected: &Route, context: &str) {
+    assert_eq!(update.announce.len(), 1, "{context}");
+    let route = &update.announce[0];
+    assert_eq!(route.prefix, expected.prefix, "{context}");
+    assert_eq!(route.next_hop, expected.next_hop, "{context}");
+    assert_eq!(route.attributes, expected.attributes, "{context}");
+    assert_eq!(route.peer, expected.peer, "{context}");
+    assert_eq!(route.origin_type, expected.origin_type, "{context}");
+    assert_eq!(route.peer_router_id, expected.peer_router_id, "{context}");
+    assert_eq!(route.path_id, 0, "{context}");
+}
+
+fn assert_no_reflected_copy(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, context: &str) {
+    while let Ok(update) = rx.try_recv() {
+        let update = delivered(update);
+        assert!(
+            update
+                .announce
+                .iter()
+                .enumerate()
+                .all(|(index, _)| !update.announces(index)),
+            "{context}: source received a reflected copy of its own route"
+        );
+        assert_eq!(
+            update.unicast_withdrawals().count(),
+            0,
+            "{context}: source received a withdrawal"
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one dual-stack route-reflector matrix across source classes and both target roles"
+)]
+async fn run_reflection_matrix(rr: bool) {
+    let families = [
+        (
+            "ipv4",
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+        ),
+        (
+            "ipv6",
+            Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48)),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6("2001:db8::10".parse().unwrap()),
+            IpAddr::V6("2001:db8::11".parse().unwrap()),
+            IpAddr::V6("2001:db8::12".parse().unwrap()),
+        ),
+    ];
+    // (label, is_ebgp, is_rr_client, origin, RR client target, RR non-client target)
+    let sources = [
+        (
+            "client",
+            false,
+            true,
+            crate::route::RouteOrigin::Ibgp,
+            true,
+            true,
+        ),
+        (
+            "non-client",
+            false,
+            false,
+            crate::route::RouteOrigin::Ibgp,
+            true,
+            false,
+        ),
+        (
+            "ebgp",
+            true,
+            false,
+            crate::route::RouteOrigin::Ebgp,
+            true,
+            true,
+        ),
+        (
+            "local",
+            false,
+            false,
+            crate::route::RouteOrigin::Local,
+            true,
+            true,
+        ),
+    ];
+    let attrs = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65000])],
+        }),
+        PathAttribute::LocalPref(250),
+        PathAttribute::Communities(vec![0xFDE8_002A]),
+    ]);
+
+    for (family, prefix, next_hop, source_addr, client_addr, nonclient_addr) in families {
+        for (source_label, is_ebgp, is_client, origin, rr_client_ok, rr_nonclient_ok) in sources {
+            let context = format!("{family}/{source_label}/rr={rr}");
+            let (tx, rx) = mpsc::channel(64);
+            let manager = RibManager::new(
+                rx,
+                dummy_query_rx(),
+                None,
+                rr.then_some(Ipv4Addr::new(10, 255, 0, 1)),
+                BgpMetrics::new(),
+            );
+            let handle = tokio::spawn(manager.run());
+
+            let mut route = match prefix {
+                Prefix::V4(p) => make_route(p, Ipv4Addr::UNSPECIFIED),
+                Prefix::V6(p) => make_v6_route(p, Ipv6Addr::UNSPECIFIED),
+            };
+            route.attributes = attrs.clone();
+            route.origin_type = origin;
+            let is_local = origin == crate::route::RouteOrigin::Local;
+            route.next_hop = if is_local {
+                match prefix {
+                    Prefix::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    Prefix::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                }
+            } else {
+                next_hop
+            };
+            route.peer = if is_local {
+                LOCAL_PEER
+            } else {
+                PeerId::from_addr(source_addr)
+            };
+            route.peer_router_id = if is_local {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                session_router_id(source_addr)
+            };
+
+            let mut source_rx = None;
+            if !is_local {
+                let (source_peer, rx) = matrix_peer_up(
+                    &tx,
+                    source_addr,
+                    is_ebgp,
+                    is_client,
+                    dual_stack_sendable(),
+                    Vec::new(),
+                )
+                .await;
+                assert_eq!(source_peer, route.peer, "{context}");
+                source_rx = Some(rx);
+            }
+            let (_, mut client_rx) = matrix_peer_up(
+                &tx,
+                client_addr,
+                false,
+                true,
+                dual_stack_sendable(),
+                Vec::new(),
+            )
+            .await;
+            let (_, mut nonclient_rx) = matrix_peer_up(
+                &tx,
+                nonclient_addr,
+                false,
+                false,
+                dual_stack_sendable(),
+                Vec::new(),
+            )
+            .await;
+
+            let expected = route.clone();
+            if is_local {
+                assert_eq!(
+                    inject_route(&tx, route).await,
+                    crate::update::InjectOutcome::Created,
+                    "{context}"
+                );
+            } else {
+                tx.send(RibUpdate::RoutesReceived {
+                    session_id: 0,
+                    peer: expected.peer,
+                    announced: vec![route],
+                    withdrawn: vec![],
+                    flowspec_announced: vec![],
+                    flowspec_withdrawn: vec![],
+                    evpn_announced: vec![],
+                    evpn_withdrawn: vec![],
+                    validated_with: None,
+                })
+                .await
+                .unwrap();
+            }
+            let _ = query_best_routes(&tx).await;
+
+            let (client_ok, nonclient_ok) = if rr {
+                (rr_client_ok, rr_nonclient_ok)
+            } else if origin == crate::route::RouteOrigin::Ibgp {
+                (false, false)
+            } else {
+                (true, true)
+            };
+            if client_ok {
+                let update = fixture_update(client_rx.recv()).await;
+                assert_one_reflected_announce(&update, &expected, &format!("{context}/client"));
+            } else {
+                assert!(
+                    client_rx.try_recv().map(delivered).is_err(),
+                    "{context}: client target must not receive the route"
+                );
+            }
+            if nonclient_ok {
+                let update = fixture_update(nonclient_rx.recv()).await;
+                assert_one_reflected_announce(&update, &expected, &format!("{context}/non-client"));
+            } else {
+                assert!(
+                    nonclient_rx.try_recv().map(delivered).is_err(),
+                    "{context}: non-client target must not receive the route"
+                );
+            }
+            if let Some(mut rx) = source_rx {
+                assert_no_reflected_copy(&mut rx, &format!("{context}/source"));
+            }
+
+            drop(tx);
+            handle.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn rr_reflection_matrix_covers_both_families_all_source_classes_and_targets() {
+    run_reflection_matrix(true).await;
+}
+
+#[tokio::test]
+async fn non_rr_split_horizon_covers_both_families_all_source_classes_and_targets() {
+    run_reflection_matrix(false).await;
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one IPv6 Add-Path reflection scenario with withdrawal and single-path negatives"
+)]
+#[tokio::test]
+async fn rr_add_path_reflects_ipv6_paths_limits_and_withdrawal() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    );
+    let handle = tokio::spawn(manager.run());
+    let v6 = Ipv6Prefix::new("2001:db8:4::".parse().unwrap(), 48);
+    let nh_x: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+    let nh_y: Ipv6Addr = "2001:db8:2::1".parse().unwrap();
+    let source_x = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let source_y = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    for source in [source_x, source_y] {
+        let mut up = registering_peer_up(source, 0);
+        if let RibUpdate::PeerUp {
+            is_ebgp, peer_asn, ..
+        } = &mut up
+        {
+            *is_ebgp = false;
+            *peer_asn = 65000;
+        }
+        tx.send(up).await.unwrap();
+    }
+    let v6_only = || vec![(Afi::Ipv6, Safi::Unicast)];
+    let (_, mut add_path_rx) = matrix_peer_up(
+        &tx,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+        false,
+        true,
+        v6_only(),
+        add_path_limits([(Afi::Ipv6, Safi::Unicast)], 2),
+    )
+    .await;
+    let (_, mut single_rx) = matrix_peer_up(
+        &tx,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)),
+        false,
+        true,
+        v6_only(),
+        Vec::new(),
+    )
+    .await;
+    let (_, mut wrong_family_rx) = matrix_peer_up(
+        &tx,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        false,
+        true,
+        v6_only(),
+        add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
+    )
+    .await;
+    let (_, mut limit_one_rx) = matrix_peer_up(
+        &tx,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6)),
+        false,
+        true,
+        v6_only(),
+        add_path_limits([(Afi::Ipv6, Safi::Unicast)], 1),
+    )
+    .await;
+
+    let route = |source: PeerId, next_hop: Ipv6Addr| {
+        let mut route = make_v6_route(v6, next_hop);
+        route.peer = source;
+        route.peer_router_id = session_router_id(source.addr());
+        route.origin_type = crate::route::RouteOrigin::Ibgp;
+        route.attributes = AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::LocalPref(100),
+        ]);
+        route
+    };
+    for (peer, route) in [
+        (source_x, route(source_x, nh_x)),
+        (source_y, route(source_y, nh_y)),
+    ] {
+        tx.send(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer,
+            announced: vec![route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+    }
+    let _ = query_best_routes(&tx).await;
+
+    let mut add_path = HashMap::new();
+    apply_unicast_updates(&mut add_path_rx, &mut add_path);
+    assert_eq!(add_path.len(), 2);
+    assert!(add_path.keys().all(|(prefix, _)| *prefix == Prefix::V6(v6)));
+    let mut path_ids = add_path
+        .keys()
+        .map(|(_, path_id)| *path_id)
+        .collect::<Vec<_>>();
+    path_ids.sort_unstable();
+    path_ids.dedup();
+    assert_eq!(path_ids.len(), 2);
+    for hop in [nh_x, nh_y] {
+        assert!(
+            add_path
+                .values()
+                .any(|route| route.next_hop == IpAddr::V6(hop))
+        );
+    }
+
+    let mut single = HashMap::new();
+    apply_unicast_updates(&mut single_rx, &mut single);
+    assert_eq!(single.len(), 1);
+    let ((prefix, path_id), route) = single.iter().next().unwrap();
+    assert_eq!(*prefix, Prefix::V6(v6));
+    assert_eq!(*path_id, 0);
+    assert_eq!(route.next_hop, IpAddr::V6(nh_x));
+
+    for (label, rx, expects_add_path) in [
+        ("IPv4-only Add-Path", &mut wrong_family_rx, false),
+        ("send limit 1", &mut limit_one_rx, true),
+    ] {
+        let mut state = HashMap::new();
+        apply_unicast_updates(rx, &mut state);
+        assert_eq!(state.len(), 1, "{label}");
+        let ((prefix, path_id), route) = state.iter().next().unwrap();
+        assert_eq!(*prefix, Prefix::V6(v6), "{label}");
+        if expects_add_path {
+            assert_ne!(*path_id, 0, "{label}");
+        } else {
+            assert_eq!(*path_id, 0, "{label}");
+        }
+        assert_eq!(route.next_hop, IpAddr::V6(nh_x), "{label}");
+    }
+
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source_y,
+        announced: vec![],
+        withdrawn: vec![(Prefix::V6(v6), 0)],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let _ = query_best_routes(&tx).await;
+    apply_unicast_updates(&mut add_path_rx, &mut add_path);
+    assert_eq!(add_path.len(), 1);
+    let ((prefix, path_id), route) = add_path.iter().next().unwrap();
+    assert_eq!(*prefix, Prefix::V6(v6));
+    assert_ne!(*path_id, 0);
+    assert_eq!(route.peer, source_x);
+    assert_eq!(route.next_hop, IpAddr::V6(nh_x));
+    apply_unicast_updates(&mut single_rx, &mut single);
+    assert_eq!(single.len(), 1);
+    assert_eq!(
+        single.values().next().map(|route| route.next_hop),
+        Some(IpAddr::V6(nh_x))
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 // --- RPKI integration tests ---
 
 #[tokio::test]

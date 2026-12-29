@@ -3304,11 +3304,29 @@ mod tests {
             None,
         )
         .unwrap();
-        let event = route_event(
-            Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128)),
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        let peer = "2001:db8::1".parse().unwrap();
+        let other = route_event(Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128)), peer);
+        assert!(!filter.matches_route_event(&other));
+        let v4 = route_event(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 32)), peer);
+        assert!(!filter.matches_route_event(&v4));
+
+        let mut withdrawal = route_event(
+            Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 64)),
+            peer,
         );
-        assert!(!filter.matches_route_event(&event));
+        withdrawal.event_type = RouteEventType::Withdrawn;
+        assert!(filter.matches_route_event(&withdrawal));
+        let event = route_event_to_bgp_event(withdrawal);
+        assert_eq!(event.event_type, proto::BgpEventType::RouteWithdrawn as i32);
+        assert_eq!(event.afi_safi, proto::AddressFamily::Ipv6Unicast as i32);
+        let json: serde_json::Value =
+            serde_json::from_str(&crate::json_format::bgp_event_to_json_line(&event)).unwrap();
+        assert_eq!(json["event_type"], "BGP_EVENT_TYPE_ROUTE_WITHDRAWN");
+        assert_eq!(json["afi_safi"], "ipv6_unicast");
+        assert_eq!(json["peer"], "2001:db8::1");
+        assert_eq!(json["payload"]["prefix"], "2001:db8::");
+        assert_eq!(json["payload"]["prefix_length"], 64);
+        assert_eq!(json["payload"]["path_id"], 7);
     }
 
     #[tokio::test(start_paused = true)]
