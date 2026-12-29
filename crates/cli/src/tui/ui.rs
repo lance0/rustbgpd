@@ -2,13 +2,13 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 
 use crate::commands::neighbor::{
     absent_posture_label, negotiated_families_label, negotiation_status_label,
     next_hop_ownership_label, optional_seconds_label, rfc8212_policy_status_label,
 };
-use crate::output::{format_duration, neighbor_source_label, neighbor_state_label};
+use crate::output::{format_as_path, format_duration, neighbor_source_label, neighbor_state_label};
 use crate::proto::NeighborState;
 use crate::tui::app::{
     App, EditorMode, ExplainState, PrefixEditor, RibPageState, SortColumn, View, neighbor_key,
@@ -17,6 +17,49 @@ use crate::tui::data::{
     Freshness, RibFamily, RouteEventEntry, RouteEventKind, rib_status_incomplete,
 };
 use crate::tui::theme::Theme;
+
+/// Text that continues on the next line instead of being cut.
+fn wrapped<'a>(text: impl Into<ratatui::text::Text<'a>>) -> Paragraph<'a> {
+    Paragraph::new(text).wrap(Wrap { trim: false })
+}
+
+/// The widest of `items`, and at least `min`.
+fn widest<T>(items: &[T], min: usize, width: impl Fn(&T) -> usize) -> u16 {
+    let width = items.iter().map(width).fold(min, usize::max);
+    u16::try_from(width).unwrap_or(u16::MAX)
+}
+
+/// The columns of a table that fit into `width`. A shortened number reads as
+/// another number, so a narrow table leaves out whole columns, in the order
+/// of `drop`.
+fn fitting_columns<const N: usize>(
+    columns: &[Constraint; N],
+    drop: &[usize],
+    width: u16,
+) -> [bool; N] {
+    let mut shown = [true; N];
+    for &column in drop {
+        // One space between columns and two for the "> " marker.
+        let used: usize = visible(*columns, &shown)
+            .map(|column| match column {
+                Constraint::Min(width) | Constraint::Length(width) => usize::from(width) + 1,
+                _ => 0,
+            })
+            .sum();
+        if used < usize::from(width) {
+            break;
+        }
+        shown[column] = false;
+    }
+    shown
+}
+
+fn visible<T, const N: usize>(items: [T; N], shown: &[bool; N]) -> impl Iterator<Item = T> {
+    items
+        .into_iter()
+        .zip(shown)
+        .filter_map(|(item, shown)| shown.then_some(item))
+}
 
 pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     match app.view.clone() {
@@ -80,14 +123,29 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let routes = format!("routes {}", format_number(app.total_routes() as u64));
     let vrp = app
         .rpki_vrp_count
-        .map(|c| format!("VRPs {}", format_number(c)))
-        .unwrap_or_default();
+        .map(|c| format!("VRPs {}", format_number(c)));
 
-    let mut parts = vec![asn, rid, uptime, peers, routes];
-    if !vrp.is_empty() {
-        parts.push(vrp);
+    let name = if area.width < 60 { "" } else { "rustbgpd  " };
+    // Leave out the least useful part until the rest fits between the corners.
+    let mut parts = [
+        Some(asn),
+        Some(rid),
+        Some(uptime),
+        Some(peers),
+        Some(routes),
+        vrp,
+    ];
+    let mut title = String::new();
+    for drop in [None, Some(1), Some(2), Some(5), Some(0)] {
+        if let Some(part) = drop {
+            parts[part] = None;
+        }
+        let shown: Vec<_> = parts.iter().flatten().map(String::as_str).collect();
+        title = format!(" {name}{} ", shown.join(" | "));
+        if title.len() + 2 <= usize::from(area.width) {
+            break;
+        }
     }
-    let title = format!(" rustbgpd  {} ", parts.join(" | "));
 
     let block = Block::default()
         .title(title)
@@ -156,7 +214,7 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         let block = Block::default()
             .borders(Borders::LEFT | Borders::RIGHT)
             .border_style(Style::default().fg(theme.border));
-        let empty = Paragraph::new(empty_peer_message(app))
+        let empty = wrapped(empty_peer_message(app))
             .alignment(Alignment::Center)
             .block(block);
         f.render_widget(empty, area);
@@ -167,40 +225,79 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let sort_asc = app.sort_ascending;
 
     let header_cells = [
-        SortColumn::Address,
-        SortColumn::Asn,
-        SortColumn::State,
-        SortColumn::Uptime,
-        SortColumn::RxPfx,
-        SortColumn::TxPfx,
-        SortColumn::UpdateRate,
-        SortColumn::Flaps,
+        Some(SortColumn::Address),
+        Some(SortColumn::Asn),
+        Some(SortColumn::State),
+        Some(SortColumn::Uptime),
+        Some(SortColumn::RxPfx),
+        Some(SortColumn::TxPfx),
+        Some(SortColumn::UpdateRate),
+        Some(SortColumn::Flaps),
+        None,
     ]
-    .iter()
-    .map(|&col| {
-        let label = if col == sort_col {
-            let arrow = if sort_asc { "^" } else { "v" };
-            format!("{} {arrow}", col.label())
-        } else {
-            col.label().to_string()
+    .map(|col| {
+        let label = match col {
+            Some(col) if col == sort_col => {
+                let arrow = if sort_asc { "^" } else { "v" };
+                format!("{} {arrow}", col.label())
+            }
+            Some(col) => col.label().to_string(),
+            None => "Description".to_string(),
         };
         Cell::from(label).style(
             Style::default()
                 .fg(theme.header_fg)
                 .add_modifier(Modifier::BOLD),
         )
-    })
-    .chain(std::iter::once(
-        Cell::from("Description").style(
-            Style::default()
-                .fg(theme.header_fg)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ));
+    });
 
-    let header = Row::new(header_cells).height(1);
+    let peers = &app.neighbors;
+    let identity = widest(peers, 15, |n| {
+        n.config
+            .as_ref()
+            .map_or(0, |c| c.address.len() + c.interface.len() + 1)
+    });
+    let asn = widest(peers, 7, |n| {
+        n.config.as_ref().map_or(0, |c| match c.remote_asn {
+            0 => 8, // "external" or "internal"
+            asn => asn.ilog10() as usize + 1,
+        })
+    });
+    let received = peers.iter().map(|n| n.prefixes_received).max();
+    let sent = peers
+        .iter()
+        .filter_map(|n| n.observed_prefixes_sent())
+        .max();
+    let count_width = |count: &Option<u64>| count.map_or(0, |count| format_number(count).len());
+    let columns = [
+        // At 40 columns a long IPv6 address must leave room for the state.
+        Constraint::Min(identity.min(area.width.saturating_sub(17))),
+        Constraint::Length(asn),
+        Constraint::Length(12), // State: "Idle (Admin)"
+        Constraint::Length(10), // Uptime
+        Constraint::Length(widest(&[received], 8, count_width)),
+        Constraint::Length(widest(&[sent], 8, |sent| "~".len() + count_width(sent))),
+        Constraint::Length(7), // Upd/s
+        Constraint::Length(5), // Flaps
+        Constraint::Min(10),   // Description
+    ];
+    // Flaps go first, then Upd/s, Description, Uptime, Tx Pfx, Rx Pfx and AS.
+    let shown = fitting_columns(
+        &columns,
+        &[7, 6, 8, 3, 5, 4, 1],
+        area.width.saturating_sub(2), // side borders
+    );
 
-    let rows = app.neighbors.iter().map(|n| {
+    // The selected row is always on the screen, so a row further away than the
+    // height of the table is off it and needs no text.
+    let near = app
+        .peer_table_state
+        .selected()
+        .unwrap_or(app.peer_table_state.offset());
+    let rows = peers.iter().enumerate().map(|(index, n)| {
+        if index.abs_diff(near) > usize::from(area.height) {
+            return Row::new(Vec::<Cell>::new());
+        }
         let cfg = n.config.as_ref();
         let identity = neighbor_key(n).unwrap_or_default();
         let asn = cfg.map(crate::output::remote_asn_label).unwrap_or_default();
@@ -225,7 +322,7 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         let flaps = n.flap_count.to_string();
         let desc = cfg.map(|c| c.description.as_str()).unwrap_or("");
 
-        Row::new(vec![
+        let cells = [
             Cell::from(identity),
             Cell::from(asn),
             state_label.style(Style::default().fg(state_color)),
@@ -235,27 +332,16 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             Cell::from(rate_str),
             Cell::from(flaps),
             Cell::from(desc.to_string()),
-        ])
+        ];
+        Row::new(visible(cells, &shown).collect::<Vec<_>>())
     });
-
-    let widths = [
-        Constraint::Min(16),    // Neighbor
-        Constraint::Length(7),  // AS
-        Constraint::Length(12), // State: "Idle (Admin)"
-        Constraint::Length(10), // Uptime
-        Constraint::Length(8),  // Rx Pfx
-        Constraint::Length(8),  // Tx Pfx
-        Constraint::Length(7),  // Upd/s
-        Constraint::Length(5),  // Flaps
-        Constraint::Min(10),    // Description
-    ];
 
     let block = Block::default()
         .borders(Borders::LEFT | Borders::RIGHT)
         .border_style(Style::default().fg(theme.border));
 
-    let table = Table::new(rows, widths)
-        .header(header)
+    let table = Table::new(rows, visible(columns, &shown))
+        .header(Row::new(visible(header_cells, &shown)))
         .block(block)
         .row_highlight_style(
             Style::default()
@@ -705,10 +791,10 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
         }
     }
 
-    app.set_detail_layout(all_lines.len(), usize::from(inner.height));
+    let paragraph = wrapped(all_lines);
+    app.set_detail_layout(paragraph.line_count(inner.width), usize::from(inner.height));
     let scroll = u16::try_from(app.detail_scroll).unwrap_or(u16::MAX);
-    let paragraph = Paragraph::new(all_lines).scroll((scroll, 0));
-    f.render_widget(paragraph, inner);
+    f.render_widget(paragraph.scroll((scroll, 0)), inner);
 }
 
 fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) {
@@ -731,16 +817,6 @@ fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) 
         .border_style(Style::default().fg(theme.border));
     let inner = block.inner(f.area());
     f.render_widget(block, f.area());
-    let chunks = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .split(inner);
-    let (body, status_area, keys_area) = (chunks[0], chunks[1], chunks[2]);
-    // One header row; the rest are data rows Space/PgDn move across.
-    app.set_rib_layout(usize::from(body.height.saturating_sub(1)));
-
     let dim = Style::default().fg(theme.text_dim);
     let header_style = Style::default()
         .fg(theme.header_fg)
@@ -754,25 +830,55 @@ fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) 
     let row = app.rib_table_state.selected().map_or(0, |i| i + 1);
     let view_lower = app.rib_view.label().to_ascii_lowercase();
 
+    let status = match app.rib_page.as_ref() {
+        Some(RibPageState::Ready(page)) => format!(
+            "row {row}/{} | server page {} | table now {} | version {}{notice}",
+            page.routes.len(),
+            app.rib_previous_tokens.len() + 1,
+            page.total_count,
+            page.page_version.as_ref().map_or_else(
+                || "unreported".to_string(),
+                |version| format!("{}.{}", version.epoch, version.generation)
+            ),
+        ),
+        Some(RibPageState::Rejected { page, retained }) => format!(
+            "row {row}/{} | page 1 of 1 | matched {} of {retained} retained (cap {}) | evictions {}{notice}",
+            page.routes.len(),
+            page.routes.len(),
+            page.capacity,
+            page.evictions_since_reset
+                .map_or_else(|| "unknown".to_string(), |count| count.to_string()),
+        ),
+        _ => String::new(),
+    };
+    let explain_hint = if app.rib_view.explains_rows() {
+        "Enter Explain"
+    } else {
+        "Enter n/a (row explain from Best; use e)"
+    };
+    let keys = format!(
+        "v View | f Family | / Filter | e Explain prefix | Space/PgDn screen | n/p server page | {explain_hint} | r Refresh | Esc Back"
+    );
+    let status = wrapped(status).style(dim);
+    let keys = wrapped(keys).style(dim);
+    let height = |text: &Paragraph| {
+        let lines = u16::try_from(text.line_count(inner.width)).unwrap_or(u16::MAX);
+        Constraint::Length(lines.clamp(1, (inner.height / 4).max(1)))
+    };
+    let [body, status_area, keys_area] =
+        Layout::vertical([Constraint::Min(1), height(&status), height(&keys)]).areas(inner);
+    // One header row; the rest are data rows Space/PgDn move across.
+    app.set_rib_layout(usize::from(body.height.saturating_sub(1)));
+
     match app.rib_page.as_ref() {
         Some(RibPageState::Loading) | None => {
             f.render_widget(Paragraph::new("Loading routes..."), body)
         }
         Some(RibPageState::Error(message)) => f.render_widget(
-            Paragraph::new(message.as_str()).style(Style::default().fg(theme.error)),
+            wrapped(message.as_str()).style(Style::default().fg(theme.error)),
             body,
         ),
         Some(RibPageState::Ready(page)) => {
-            let status = format!(
-                "row {row}/{} | server page {} | table now {} | version {}{notice}",
-                page.routes.len(),
-                app.rib_previous_tokens.len() + 1,
-                page.total_count,
-                page.page_version.as_ref().map_or_else(
-                    || "unreported".to_string(),
-                    |version| format!("{}.{}", version.epoch, version.generation)
-                ),
-            );
             if page.routes.is_empty() {
                 let message = match (page.total_count, app.rib_filter) {
                     (0, Some(filter)) => {
@@ -781,21 +887,33 @@ fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) 
                     (0, None) => format!("No {view_lower} routes"),
                     _ => "Empty page".to_string(),
                 };
-                f.render_widget(Paragraph::new(message), body);
+                f.render_widget(wrapped(message), body);
             } else {
-                let rows = page.routes.iter().map(|route| {
-                    Row::new(vec![
+                let routes = &page.routes;
+                let columns = [
+                    Constraint::Min(widest(routes, 16, |r| r.prefix.len() + "/128".len())),
+                    Constraint::Min(widest(routes, 13, |r| r.next_hop.len())),
+                    Constraint::Min(widest(routes, 13, |r| r.peer_address.len())),
+                    Constraint::Min(
+                        widest(routes, 12, |r| format_as_path(&r.as_path).len()).min(24),
+                    ),
+                    Constraint::Length(10),
+                    Constraint::Length(widest(routes, 9, |r| {
+                        optional_u32(r.local_pref_attr).len()
+                    })),
+                    Constraint::Length(widest(routes, 7, |r| optional_u32(r.med_attr).len())),
+                    Constraint::Length(9),
+                    Constraint::Length(8),
+                ];
+                // PathID goes first, then MED, LocalPref, ASPA, RPKI, AS Path,
+                // Source Peer and Next Hop.
+                let shown = fitting_columns(&columns, &[4, 6, 5, 8, 7, 3, 2, 1], body.width);
+                let rows = routes.iter().map(|route| {
+                    let cells = [
                         Cell::from(format!("{}/{}", route.prefix, route.prefix_length)),
                         Cell::from(route.next_hop.clone()),
                         Cell::from(route.peer_address.clone()),
-                        Cell::from(
-                            route
-                                .as_path
-                                .iter()
-                                .map(u32::to_string)
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        ),
+                        Cell::from(format_as_path(&route.as_path)),
                         Cell::from(if route.path_id == 0 {
                             String::new()
                         } else {
@@ -805,55 +923,31 @@ fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) 
                         Cell::from(optional_u32(route.med_attr)),
                         Cell::from(route.validation_state.clone()),
                         Cell::from(route.aspa_state.clone()),
-                    ])
+                    ];
+                    Row::new(visible(cells, &shown))
                 });
-                let table = Table::new(
-                    rows,
-                    [
-                        Constraint::Min(16),
-                        Constraint::Min(13),
-                        Constraint::Min(13),
-                        Constraint::Min(12),
-                        Constraint::Length(10),
-                        Constraint::Length(9),
-                        Constraint::Length(7),
-                        Constraint::Length(9),
-                        Constraint::Length(8),
-                    ],
-                )
-                .header(
-                    Row::new([
-                        "Prefix",
-                        "Next Hop",
-                        "Source Peer",
-                        "AS Path",
-                        "PathID",
-                        "LocalPref",
-                        "MED",
-                        "RPKI",
-                        "ASPA",
-                    ])
-                    .style(header_style),
-                )
-                .row_highlight_style(highlight)
-                .highlight_symbol("> ");
+                let headers = [
+                    "Prefix",
+                    "Next Hop",
+                    "Source Peer",
+                    "AS Path",
+                    "PathID",
+                    "LocalPref",
+                    "MED",
+                    "RPKI",
+                    "ASPA",
+                ];
+                let table = Table::new(rows, visible(columns, &shown))
+                    .header(Row::new(visible(headers, &shown)).style(header_style))
+                    .row_highlight_style(highlight)
+                    .highlight_symbol("> ");
                 f.render_stateful_widget(table, body, &mut app.rib_table_state);
             }
-            f.render_widget(Paragraph::new(status).style(dim), status_area);
         }
         Some(RibPageState::Rejected { page, retained }) => {
-            let evictions = page
-                .evictions_since_reset
-                .map_or_else(|| "unknown".to_string(), |count| count.to_string());
-            let status = format!(
-                "row {row}/{} | page 1 of 1 | matched {} of {retained} retained (cap {}) | evictions {evictions}{notice}",
-                page.routes.len(),
-                page.routes.len(),
-                page.capacity,
-            );
             if !page.retention_enabled {
                 f.render_widget(
-                    Paragraph::new(
+                    wrapped(
                         "Rejected-route retention is disabled for this peer ([policy.reject_retention])",
                     ),
                     body,
@@ -869,10 +963,24 @@ fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) 
                             .map_or(String::new(), |filter| format!(" {}", filter.label()))
                     )
                 };
-                f.render_widget(Paragraph::new(message), body);
+                f.render_widget(wrapped(message), body);
             } else {
-                let rows = page.routes.iter().map(|route| {
-                    Row::new(vec![
+                let routes = &page.routes;
+                let columns = [
+                    Constraint::Min(widest(routes, 16, |r| r.prefix.len() + "/128".len())),
+                    Constraint::Length(10),
+                    Constraint::Min(widest(routes, 14, |r| r.reason.len())),
+                    Constraint::Min(widest(routes, 14, |r| r.reason_detail.len()).min(24)),
+                    Constraint::Min(widest(routes, 13, |r| r.next_hop.len())),
+                    Constraint::Length(9),
+                    Constraint::Length(10),
+                    Constraint::Min(widest(routes, 12, |r| r.as_path.len()).min(24)),
+                ];
+                // PathID goes first, then ASPA, RPKI, AS Path, Next Hop and
+                // Detail.
+                let shown = fitting_columns(&columns, &[1, 6, 5, 7, 4, 3], body.width);
+                let rows = routes.iter().map(|route| {
+                    let cells = [
                         Cell::from(format!("{}/{}", route.prefix, route.prefix_length)),
                         Cell::from(route.path_id.to_string()),
                         Cell::from(route.reason.clone()),
@@ -881,45 +989,23 @@ fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) 
                         Cell::from(rejected_cell(&route.rpki_validation)),
                         Cell::from(rejected_cell(&route.aspa_validation)),
                         Cell::from(route.as_path.clone()),
-                    ])
+                    ];
+                    Row::new(visible(cells, &shown))
                 });
-                let table = Table::new(
-                    rows,
-                    [
-                        Constraint::Min(16),
-                        Constraint::Length(10),
-                        Constraint::Min(14),
-                        Constraint::Min(14),
-                        Constraint::Min(13),
-                        Constraint::Length(9),
-                        Constraint::Length(10),
-                        Constraint::Min(12),
-                    ],
-                )
-                .header(
-                    Row::new([
-                        "Prefix", "PathID", "Reason", "Detail", "Next Hop", "RPKI", "ASPA",
-                        "AS Path",
-                    ])
-                    .style(header_style),
-                )
-                .row_highlight_style(highlight)
-                .highlight_symbol("> ");
+                let headers = [
+                    "Prefix", "PathID", "Reason", "Detail", "Next Hop", "RPKI", "ASPA", "AS Path",
+                ];
+                let table = Table::new(rows, visible(columns, &shown))
+                    .header(Row::new(visible(headers, &shown)).style(header_style))
+                    .row_highlight_style(highlight)
+                    .highlight_symbol("> ");
                 f.render_stateful_widget(table, body, &mut app.rib_table_state);
             }
-            f.render_widget(Paragraph::new(status).style(dim), status_area);
         }
     }
 
-    let explain_hint = if app.rib_view.explains_rows() {
-        "Enter Explain"
-    } else {
-        "Enter n/a (row explain from Best; use e)"
-    };
-    let keys = format!(
-        "v View | f Family | / Filter | e Explain prefix | Space/PgDn screen | n/p server page | {explain_hint} | r Refresh | Esc Back"
-    );
-    f.render_widget(Paragraph::new(keys).style(dim), keys_area);
+    f.render_widget(status, status_area);
+    f.render_widget(keys, keys_area);
 
     if let Some(editor) = app.rib_editor.as_ref() {
         draw_prefix_editor(f, editor, app.rib_family, peer, theme);
@@ -941,30 +1027,6 @@ fn draw_prefix_editor(
     peer: &str,
     theme: &Theme,
 ) {
-    let area = f.area();
-    let width = 64.min(area.width.saturating_sub(2));
-    let height = 7;
-    if width < 24 || area.height < height {
-        return;
-    }
-    let modal = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
-    f.render_widget(Clear, modal);
-    let title = match editor.mode {
-        EditorMode::Filter => " Prefix filter ".to_string(),
-        EditorMode::Explain => format!(" Explain prefix to {peer} "),
-    };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent));
-    let inner = block.inner(modal);
-    f.render_widget(block, modal);
-
     let dim = Style::default().fg(theme.text_dim);
     let text = Style::default().fg(theme.text);
     let (before, after) = editor.input.split_at(editor.cursor);
@@ -1002,16 +1064,33 @@ fn draw_prefix_editor(
         EditorMode::Filter => "Enter apply (empty clears) | Esc cancel",
         EditorMode::Explain => "Enter explain | Esc cancel",
     };
-    f.render_widget(
-        Paragraph::new(vec![
-            input_line,
-            options,
-            status,
-            Line::from(""),
-            Line::styled(hint, dim),
-        ]),
-        inner,
-    );
+    let content = wrapped(vec![
+        input_line,
+        options,
+        status,
+        Line::from(""),
+        Line::styled(hint, dim),
+    ]);
+
+    let area = f.area();
+    let width = 64.min(area.width.saturating_sub(2));
+    if width < 24 || area.height < 7 {
+        return;
+    }
+    let height = u16::try_from(content.line_count(width - 2) + 2).unwrap_or(u16::MAX);
+    let modal = area.centered(Constraint::Length(width), Constraint::Length(height));
+    f.render_widget(Clear, modal);
+    let title = match editor.mode {
+        EditorMode::Filter => " Prefix filter ".to_string(),
+        EditorMode::Explain => format!(" Explain prefix to {peer} "),
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent));
+    let inner = block.inner(modal);
+    f.render_widget(block, modal);
+    f.render_widget(content, inner);
 }
 
 fn draw_advertised_explain(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) {
@@ -1034,9 +1113,10 @@ fn draw_advertised_explain(f: &mut Frame, app: &mut App, peer: &str, theme: &The
         "j/k/Pg/Home/End Scroll | Esc Back",
         Style::default().fg(theme.text_dim),
     ));
-    app.set_explain_layout(lines.len(), usize::from(inner.height));
+    let paragraph = wrapped(lines);
+    app.set_explain_layout(paragraph.line_count(inner.width), usize::from(inner.height));
     f.render_widget(
-        Paragraph::new(lines).scroll((u16::try_from(app.explain_scroll).unwrap_or(u16::MAX), 0)),
+        paragraph.scroll((u16::try_from(app.explain_scroll).unwrap_or(u16::MAX), 0)),
         inner,
     );
 }
@@ -1215,7 +1295,12 @@ fn explain_lines(
 }
 
 fn draw_help_overlay(f: &mut Frame, theme: &Theme) {
-    let area = centered_rect(60, 75, f.area());
+    // 60% by 75% of the screen, or what the longest line and all lines need.
+    let screen = f.area();
+    let area = screen.centered(
+        Constraint::Length((screen.width * 3 / 5).max(78)),
+        Constraint::Length((screen.height * 3 / 4).max(21)),
+    );
     f.render_widget(Clear, area);
 
     let block = Block::default()
@@ -1325,22 +1410,6 @@ fn draw_help_overlay(f: &mut Frame, theme: &Theme) {
 
     let paragraph = Paragraph::new(lines);
     f.render_widget(paragraph, inner);
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let popup_layout = Layout::vertical([
-        Constraint::Percentage((100 - percent_y) / 2),
-        Constraint::Percentage(percent_y),
-        Constraint::Percentage((100 - percent_y) / 2),
-    ])
-    .split(area);
-
-    Layout::horizontal([
-        Constraint::Percentage((100 - percent_x) / 2),
-        Constraint::Percentage(percent_x),
-        Constraint::Percentage((100 - percent_x) / 2),
-    ])
-    .split(popup_layout[1])[1]
 }
 
 fn format_number(n: u64) -> String {
@@ -1999,13 +2068,13 @@ mod tests {
     }
 
     /// Mutation receipt: forcing the production paragraph scroll offset to zero
-    /// makes the blocking-row assertion red. Re-enabling row wrapping also
-    /// makes it red because the long description consumes unreported visual
-    /// rows before the final safety row.
+    /// makes the blocking-row assertion red. Counting a wrapped description as
+    /// one row also makes it red, because the scroll then ends too early.
     #[test]
-    fn peer_detail_130x8_reaches_final_blocking_row_without_wrapping() {
+    fn peer_detail_130x8_wraps_and_reaches_final_blocking_row() {
         let mut neighbor = safety_neighbor();
-        neighbor.config.as_mut().unwrap().description = "long-description-".repeat(20);
+        neighbor.config.as_mut().unwrap().description =
+            format!("{}description-end", "long-description-".repeat(20));
         let final_row = "Outbound ipv6_unicast: usage=50 limit=50 headroom=0 blocking=true";
         let mut app = App::new();
         app.on_data(snapshot(vec![neighbor], Freshness::Fresh));
@@ -2022,6 +2091,7 @@ mod tests {
         ));
         let moved = rendered_detail(&mut app, 130, 8);
         assert!(moved.contains(final_row), "{moved}");
+        assert!(rendered_detail(&mut app, 130, 70).contains("description-end"));
     }
 
     /// Red proof: removing the ninth header loses its rendered label.
@@ -2490,5 +2560,125 @@ mod tests {
         )));
         assert!(rendered_app(&mut app, 40, 4).contains("Decision: Advertise"));
         let _ = rendered_app(&mut app, 1, 1);
+    }
+
+    fn plain_neighbor(address: &str, remote_asn: u32) -> NeighborState {
+        NeighborState {
+            config: Some(NeighborConfig {
+                address: address.into(),
+                remote_asn,
+                ..Default::default()
+            }),
+            state: crate::proto::SessionState::Established as i32,
+            uptime_seconds: 3723,
+            prefixes_received: 1_050_000,
+            prefixes_sent: Some(1_050_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tables_leave_out_columns_instead_of_cutting_numbers() {
+        let mut data = snapshot(
+            vec![plain_neighbor("192.0.2.10", 4_200_000_010)],
+            Freshness::Fresh,
+        );
+        data.health.as_mut().unwrap().total_routes = 1_050_000;
+        data.rpki_vrp_count = Some(612_345);
+        let mut app = App::new();
+        app.on_data(data);
+        let wide = ["AS 65001", "01:02:03", "1,050,000 1,050,000", "4200000010"];
+        for (width, texts) in [
+            (200, &["VRPs 612,345", "rid 10.0.0.1", "Description"][..]),
+            (80, &["VRPs 612,345", "Established"]),
+        ] {
+            let rendered = rendered_detail(&mut app, width, 10);
+            for text in wide.iter().chain(texts) {
+                assert!(rendered.contains(text), "missing {text}\n{rendered}");
+            }
+        }
+        let narrow = rendered_detail(&mut app, 40, 10);
+        for text in ["routes 1,050,000 ", "192.0.2.10 ", " Established"] {
+            assert!(narrow.contains(text), "missing {text}\n{narrow}");
+        }
+        assert!(!narrow.contains("420"), "{narrow}");
+
+        app.view = View::RouteExplorer("192.0.2.10".into());
+        app.rib_page = Some(RibPageState::Ready(crate::proto::ListRoutesResponse {
+            routes: vec![crate::proto::Route {
+                prefix: "2001:db8:1234:5678::".into(),
+                prefix_length: 64,
+                next_hop: "2001:db8:ffff::10".into(),
+                as_path: vec![64512, 64496, 65000],
+                med_attr: Some(4_000_000_000),
+                ..Default::default()
+            }],
+            total_count: 1,
+            ..Default::default()
+        }));
+        for (width, texts) in [
+            (200, &["4000000000", "| Esc Back"][..]),
+            (80, &["Esc Back"]),
+        ] {
+            let rendered = rendered_detail(&mut app, width, 24);
+            for text in [
+                "2001:db8:1234:5678::/64",
+                "2001:db8:ffff::10",
+                "64512 64496 65000",
+            ]
+            .iter()
+            .chain(texts)
+            {
+                assert!(rendered.contains(text), "missing {text}\n{rendered}");
+            }
+        }
+        assert!(!rendered_detail(&mut app, 80, 24).contains("400000"));
+    }
+
+    /// Rows off the screen are drawn without text; none of them may be visible
+    /// after the selection jumps.
+    #[test]
+    fn long_peer_table_draws_every_visible_row() {
+        let mut app = App::new();
+        app.on_data(snapshot(
+            (0..500)
+                .map(|n| plain_neighbor(&format!("10.0.{}.{}", n / 250, n % 250), 65000))
+                .collect(),
+            Freshness::Fresh,
+        ));
+        for selected in [0, 499, 480, 250, 251, 20, 499, 0] {
+            app.peer_table_state.select(Some(selected));
+            let rendered = rendered_detail(&mut app, 80, 24);
+            // 24 rows - 3 header - table header - footer.
+            assert_eq!(rendered.matches("Established").count(), 19, "{rendered}");
+        }
+    }
+
+    #[test]
+    fn help_and_explain_are_whole_at_80_columns() {
+        let mut app = App::new();
+        app.show_help = true;
+        let help = rendered_detail(&mut app, 80, 24);
+        for text in ["typed prefix (route explorer)", "Press any key to close"] {
+            assert!(help.contains(text), "missing {text}\n{help}");
+        }
+        app.show_help = false;
+        app.view = View::AdvertisedExplain("198.51.100.1".into());
+        app.explain = Some(ExplainState::Ready(Box::new(
+            crate::proto::ExplainAdvertisedRouteResponse {
+                gates: vec![crate::proto::ExportGateStep {
+                    detail: format!("{}detail-end", "long detail ".repeat(20)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )));
+        assert!(rendered_detail(&mut app, 80, 24).contains("detail-end"));
+        assert!(!rendered_detail(&mut app, 80, 6).contains("Esc Back"));
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::End,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(rendered_detail(&mut app, 80, 6).contains("Esc Back"));
     }
 }

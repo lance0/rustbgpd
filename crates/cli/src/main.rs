@@ -3524,7 +3524,8 @@ async fn async_main() {
     let binary_name = invoked_binary_name();
     let mut cli = parse_cli(binary_name);
 
-    cli.no_color |= std::env::var_os("NO_COLOR").is_some();
+    cli.no_color |= std::env::var_os("NO_COLOR").is_some()
+        || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
     if cli.no_color || cli.json || cli.json_lines {
         owo_colors::set_override(false);
     }
@@ -4324,6 +4325,74 @@ fn patch_equals_options(
     Ok(completion.into_bytes())
 }
 
+/// clap_complete's fish output stops at two command levels: `rib vpn received`
+/// gets no options of its own and shows those of `rib received`. Generate each
+/// group such as `rib vpn` as if it were a top-level command, then put its
+/// parent back into the conditions.
+fn add_fish_third_level(
+    command: &clap::Command,
+    binary_name: &'static str,
+    raw: Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
+    let using = format!("__fish_{binary_name}_using_subcommand");
+    let mut script = String::from_utf8(raw).map_err(std::io::Error::other)?;
+    let not_help = |command: &&clap::Command| command.get_name() != "help";
+    for parent in command.get_subcommands().filter(not_help) {
+        let groups: Vec<_> = parent
+            .get_subcommands()
+            .filter(not_help)
+            .filter(|group| group.has_subcommands())
+            .collect();
+        for child in parent.get_subcommands() {
+            let name = child.get_name();
+            let plain = format!(
+                "{using} {}; and __fish_seen_subcommand_from {name}",
+                parent.get_name()
+            );
+            // `received` is also the last word of `rib vpn received`.
+            let mut path = plain.clone();
+            for group in &groups {
+                if group.find_subcommand(name).is_some() {
+                    path += "; and not __fish_seen_subcommand_from ";
+                    path += group.get_name();
+                }
+            }
+            if !(child.has_subcommands() && not_help(&child)) {
+                script = script.replace(&format!("{plain}\""), &format!("{path}\""));
+                continue;
+            }
+            script = fish_entries(&script, |entry| !entry.contains(&format!("{plain}\"")));
+            let mut nested = Vec::new();
+            Shell::Fish.try_generate(
+                &clap::Command::new(binary_name)
+                    .bin_name(binary_name)
+                    .subcommand(child.clone()),
+                &mut nested,
+            )?;
+            let nested = String::from_utf8(nested).map_err(std::io::Error::other)?;
+            let top_level = format!("{using} {name}");
+            script += &fish_entries(&nested, |entry| entry.contains(&top_level))
+                .replace(&top_level, &path);
+        }
+    }
+    Ok(script.into_bytes())
+}
+
+/// The lines of a fish script without the `complete` entries that `keep`
+/// refuses. A list of values continues an entry over several lines.
+fn fish_entries(script: &str, keep: impl Fn(&str) -> bool) -> String {
+    let mut kept = keep("");
+    script
+        .split_inclusive('\n')
+        .filter(|line| {
+            if line.starts_with("complete ") {
+                kept = keep(line);
+            }
+            kept
+        })
+        .collect()
+}
+
 fn generate_completions(
     shell: Shell,
     binary_name: &'static str,
@@ -4338,6 +4407,9 @@ fn generate_completions(
     } else if matches!(shell, Shell::Zsh | Shell::Fish) {
         let mut raw = Vec::new();
         shell.try_generate(&command, &mut raw)?;
+        if shell == Shell::Fish {
+            raw = add_fish_third_level(&command, binary_name, raw)?;
+        }
         output.write_all(&patch_equals_options(shell, &command, raw)?)?;
     } else {
         shell.try_generate(&command, output)?;
@@ -8237,6 +8309,50 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains("' -r "), "{}", lines[0]);
         assert!(lines[0].contains("' -f -a \"unused-set"), "{}", lines[0]);
+    }
+
+    /// Every three-level command completes its own options and nothing from
+    /// a two-level command of the same name (`rib received --age`).
+    #[test]
+    fn fish_completes_three_level_commands() {
+        let mut generated = Vec::new();
+        generate_completions(Shell::Fish, BINARY_NAME, &mut generated).unwrap();
+        let fish = String::from_utf8(generated).unwrap();
+        let mut command = completion_command(BINARY_NAME);
+        command.build();
+        let not_help = |command: &&clap::Command| command.get_name() != "help";
+        let mut paths = 0;
+        for parent in command.get_subcommands().filter(not_help) {
+            for group in parent.get_subcommands().filter(not_help) {
+                for leaf in group.get_subcommands().filter(not_help) {
+                    assert!(!leaf.has_subcommands(), "four levels: {}", leaf.get_name());
+                    paths += 1;
+                    let group = format!(
+                        "using_subcommand {}; and __fish_seen_subcommand_from {}",
+                        parent.get_name(),
+                        group.get_name(),
+                    );
+                    let leaf_condition =
+                        format!("; and __fish_seen_subcommand_from {}\"", leaf.get_name());
+                    for long in leaf.get_opts().filter_map(clap::Arg::get_long) {
+                        assert!(
+                            fish.lines().any(|line| line.contains(&group)
+                                && line.contains(&leaf_condition)
+                                && line.contains(&format!(" -l {long} "))),
+                            "{group}{leaf_condition} --{long}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(paths > 0);
+        let age: Vec<_> = fish
+            .lines()
+            .filter(|line| line.contains("rib; and __fish_seen_subcommand_from received"))
+            .filter(|line| line.contains(" -l age "))
+            .collect();
+        assert_eq!(age.len(), 1);
+        assert!(age[0].contains("; and not __fish_seen_subcommand_from vpn;"));
     }
 
     #[test]

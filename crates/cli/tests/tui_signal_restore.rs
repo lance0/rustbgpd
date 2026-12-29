@@ -73,20 +73,21 @@ fn sgr_codes(output: &[u8]) -> Vec<u16> {
 
 #[test]
 fn sigterm_restores_the_terminal_and_color_policy_preserves_emphasis() {
-    for (flag, no_color, colored) in [
+    for (flag, env, colored) in [
         ("", None, true),
         ("--no-color", None, false),
-        ("", Some("1"), false),
-        ("", Some(""), false),
+        ("", Some(("NO_COLOR", "1")), false),
+        ("", Some(("NO_COLOR", "")), false),
+        ("", Some(("TERM", "dumb")), false),
     ] {
-        let output = run_tui(flag, no_color);
+        let output = run_tui(flag, env);
         let has_color = sgr_codes(&output)
             .into_iter()
             .any(|code| matches!(code, 30..=38 | 40..=48 | 58 | 90..=97 | 100..=107));
         assert_eq!(
             has_color,
             colored,
-            "flag={flag:?} NO_COLOR={no_color:?}: {:?}",
+            "flag={flag:?} env={env:?}: {:?}",
             String::from_utf8_lossy(&output)
         );
         let heading = find(&output, b"Dashboard").expect("help heading rendered");
@@ -102,7 +103,7 @@ fn sigterm_restores_the_terminal_and_color_policy_preserves_emphasis() {
     }
 }
 
-fn run_tui(flag: &str, no_color: Option<&str>) -> Vec<u8> {
+fn run_tui(flag: &str, env: Option<(&str, &str)>) -> Vec<u8> {
     // A bare listener completes the TCP handshake, which is all the CLI's
     // connect step needs. The TUI's RPCs then stay in flight, which keeps it
     // on screen with a visible error and no daemon to run.
@@ -116,8 +117,8 @@ fn run_tui(flag: &str, no_color: Option<&str>) -> Vec<u8> {
     );
     let mut command = Command::new("script");
     command.env_remove("NO_COLOR").env("TERM", "xterm-256color");
-    if let Some(value) = no_color {
-        command.env("NO_COLOR", value);
+    if let Some((name, value)) = env {
+        command.env(name, value);
     }
     let child = command
         .args(["-qec", &command_line, "/dev/null"])

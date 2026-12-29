@@ -48,7 +48,8 @@ owo-colors.workspace = true
 # `rbgp top` terminal hangup detection (poll); `rbgp reload` (SIGHUP and
 # the monotonic clock the daemon stamps reload starts with).
 nix = { workspace = true, features = ["fs", "poll", "signal", "time", "user"] }
-ratatui = "0.30"
+# `Paragraph::line_count` gives the height of wrapped text.
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 rustbgpd-policy.workspace = true
 rustbgpd-wire.workspace = true
