@@ -1,0 +1,54 @@
+# Calico v3.33.1 BGP resources for an external rustbgpd ToR router.
+# First create the password and let calico-node read it. Use the namespace
+# where calico-node runs:
+#   kubectl -n kube-system create secret generic calico-bgp-md5 \
+#     --from-literal=password=change-me
+#   kubectl -n kube-system create role calico-bgp-md5 --verb=get,list,watch \
+#     --resource=secrets --resource-name=calico-bgp-md5
+#   kubectl -n kube-system create rolebinding calico-bgp-md5 \
+#     --role=calico-bgp-md5 --serviceaccount=kube-system:calico-node
+# Apply with calicoctl apply -f calico-tor.yaml. For a second router, add two
+# more BGPPeer objects with its addresses.
+apiVersion: projectcalico.org/v3
+kind: BGPConfiguration
+metadata:
+  name: default
+spec:
+  logSeverityScreen: Info
+  nodeToNodeMeshEnabled: false
+  asNumber: 65010
+  serviceExternalIPs:
+  - cidr: 198.51.100.0/24
+  - cidr: 2001:db8:100::/64
+---
+apiVersion: projectcalico.org/v3
+kind: BGPPeer
+metadata:
+  name: tor-v4
+spec:
+  peerIP: 172.31.250.10
+  asNumber: 65000
+  nodeSelector: all()
+  sourceAddress: UseNodeIP
+  password:
+    secretKeyRef:
+      name: calico-bgp-md5
+      key: password
+  maxRestartTime: 120s
+  keepaliveTime: 10s
+---
+apiVersion: projectcalico.org/v3
+kind: BGPPeer
+metadata:
+  name: tor-v6
+spec:
+  peerIP: fd00:250::10
+  asNumber: 65000
+  nodeSelector: all()
+  sourceAddress: UseNodeIP
+  password:
+    secretKeyRef:
+      name: calico-bgp-md5
+      key: password
+  maxRestartTime: 120s
+  keepaliveTime: 10s

@@ -1,0 +1,67 @@
+# MetalLB v0.16.2 BGP resources for an external rustbgpd router.
+# First install MetalLB with its manifest metallb-frr-k8s.yaml, then run:
+#   kubectl -n metallb-system create secret generic tor-md5 \
+#     --type=kubernetes.io/basic-auth --from-literal=password=change-me
+# Apply with kubectl apply -f metallb.yaml. For one router, remove the peer tor-b.
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: services
+  namespace: metallb-system
+spec:
+  addresses:
+  - 198.51.100.0/24
+  - 2001:db8:100::/64
+---
+apiVersion: metallb.io/v1beta1
+kind: BGPAdvertisement
+metadata:
+  name: services
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+  - services
+  aggregationLength: 32
+  aggregationLengthV6: 128
+---
+apiVersion: metallb.io/v1beta1
+kind: BFDProfile
+metadata:
+  name: tor-bfd
+  namespace: metallb-system
+spec:
+  receiveInterval: 300
+  transmitInterval: 300
+  detectMultiplier: 3
+---
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: tor-a
+  namespace: metallb-system
+spec:
+  myASN: 65010
+  peerASN: 65000
+  peerAddress: 172.31.250.10
+  dualStackAddressFamily: true
+  enableGracefulRestart: true
+  passwordSecret:
+    name: tor-md5
+    namespace: metallb-system
+  bfdProfile: tor-bfd
+---
+apiVersion: metallb.io/v1beta2
+kind: BGPPeer
+metadata:
+  name: tor-b
+  namespace: metallb-system
+spec:
+  myASN: 65010
+  peerASN: 65000
+  peerAddress: 172.31.250.11
+  dualStackAddressFamily: true
+  enableGracefulRestart: true
+  passwordSecret:
+    name: tor-md5
+    namespace: metallb-system
+  bfdProfile: tor-bfd

@@ -75,6 +75,7 @@ two instances of any mode are [paired route servers](paired-route-servers.md).
 | [Policy quickstart (`.rpol`)](policy-quickstart.md) | First typed policy: tests, dry-run, hot swap, explain. [Eight filters to adapt](policy-quickstart.md#eight-filters-to-adapt) | M80, M34; [offline filter tests](../../examples/policy-filters.rpol) |
 | [Backup route with conditional advertisement](conditional-advertisement-backup.md) | Announce a prefix to a backup upstream only while the primary upstream's route is absent: config, metrics, explain, alerting | [M115](../interop.md) |
 | [Route injection beside FRR on a SONiC switch](sonic-sidecar.md) | Run the container on a SONiC switch as an RTBH and injection speaker; FRR keeps the FIB | [`sonic` lab](../tutorials/operator-labs.md#sonic-an-rtbh-route-that-needs-a-discard-route), one virtual-switch build, no hardware |
+| [Kubernetes cluster neighbors](kubernetes-clusters.md) | Connect a cluster that runs MetalLB, Cilium, Calico or kube-router to rustbgpd as ToR router or route reflector | [Tested versions](kubernetes-clusters.md#cluster-configuration), three-node clusters |
 
 Operator runbooks — short, ordered checklists for a live daemon:
 

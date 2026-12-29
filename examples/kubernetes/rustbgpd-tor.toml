@@ -1,0 +1,158 @@
+# Top-of-rack BGP router for Kubernetes node speakers.
+# Guide: docs/cookbook/kubernetes-clusters.md
+# Change the addresses, the ASNs, the prefixes and every "change-me" password.
+# A second router needs its own router_id and local_ipv6_nexthop.
+
+config_epoch = 2
+
+[global]
+asn = 65000
+router_id = "172.31.250.10"
+listen_port = 179
+runtime_state_dir = "/var/lib/rustbgpd"
+dynamic_neighbor_limit = 100
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "text"
+
+# Accept only service and pod prefixes from Kubernetes nodes.
+[policy.definitions.k8s-import]
+default_action = "deny"
+
+[[policy.definitions.k8s-import.statements]]
+prefix = "198.51.100.0/24"
+le = 32
+action = "permit"
+
+[[policy.definitions.k8s-import.statements]]
+prefix = "2001:db8:100::/64"
+le = 128
+action = "permit"
+
+[[policy.definitions.k8s-import.statements]]
+prefix = "10.244.0.0/16"
+le = 32
+action = "permit"
+
+[[policy.definitions.k8s-import.statements]]
+prefix = "fd00:10:244::/56"
+le = 128
+action = "permit"
+
+# Advertise only the default route to Kubernetes nodes.
+[policy.definitions.k8s-export]
+default_action = "deny"
+
+[[policy.definitions.k8s-export.statements]]
+prefix = "0.0.0.0/0"
+action = "permit"
+
+[[policy.definitions.k8s-export.statements]]
+prefix = "::/0"
+action = "permit"
+
+# Accept only the default route from the rest of the network.
+[policy.definitions.upstream-import]
+default_action = "deny"
+
+[[policy.definitions.upstream-import.statements]]
+prefix = "0.0.0.0/0"
+action = "permit"
+
+[[policy.definitions.upstream-import.statements]]
+prefix = "::/0"
+action = "permit"
+
+# Advertise only service and pod prefixes to the rest of the network.
+[policy.definitions.upstream-export]
+default_action = "deny"
+
+[[policy.definitions.upstream-export.statements]]
+prefix = "198.51.100.0/24"
+le = 32
+action = "permit"
+
+[[policy.definitions.upstream-export.statements]]
+prefix = "2001:db8:100::/64"
+le = 128
+action = "permit"
+
+[[policy.definitions.upstream-export.statements]]
+prefix = "10.244.0.0/16"
+le = 32
+action = "permit"
+
+[[policy.definitions.upstream-export.statements]]
+prefix = "fd00:10:244::/56"
+le = 128
+action = "permit"
+
+# Node sessions over IPv4. They can carry both address families.
+[peer_groups.k8s-nodes]
+md5_password = "change-me"
+local_ipv6_nexthop = "fd00:250::10"
+families = ["ipv4_unicast", "ipv6_unicast"]
+import_policy_chain = ["k8s-import"]
+export_policy_chain = ["k8s-export"]
+max_prefixes_ipv4_unicast = 1000
+max_prefixes_ipv6_unicast = 1000
+max_prefix_action = "shutdown"
+max_prefix_restart_seconds = 60
+
+# Node sessions over IPv6. They carry IPv6 routes only.
+[peer_groups.k8s-nodes-v6]
+md5_password = "change-me"
+local_ipv6_nexthop = "fd00:250::10"
+families = ["ipv6_unicast"]
+disable_ipv4_unicast = true
+import_policy_chain = ["k8s-import"]
+export_policy_chain = ["k8s-export"]
+max_prefixes_ipv6_unicast = 1000
+max_prefix_action = "shutdown"
+max_prefix_restart_seconds = 60
+
+# Rest of the network (eBGP). This address is inside the node range below,
+# which has a password, so this session needs one too.
+[[neighbors]]
+address = "172.31.250.12"
+remote_asn = 65100
+description = "rest-of-network"
+md5_password = "change-me"
+families = ["ipv4_unicast", "ipv6_unicast"]
+local_ipv6_nexthop = "fd00:250::10"
+import_policy_chain = ["upstream-import"]
+export_policy_chain = ["upstream-export"]
+
+# BFD for MetalLB or kube-router: uncomment this profile and both bfd lines.
+# [[bfd_profiles]]
+# name = "fast"
+# min_tx_interval = 300
+# min_rx_interval = 300
+# multiplier = 3
+
+# Nodes are accepted from these two ranges without per-node neighbor entries.
+[[dynamic_neighbors]]
+prefix = "172.31.250.0/24"
+peer_group = "k8s-nodes"
+remote_asn = 65010
+description = "kubernetes node ipv4"
+# bfd = { profile = "fast" }
+
+[[dynamic_neighbors]]
+prefix = "fd00:250::/64"
+peer_group = "k8s-nodes-v6"
+remote_asn = 65010
+description = "kubernetes node ipv6"
+# bfd = { profile = "fast" }
+
+# Install the node routes in Linux table 1000, with up to 4 next hops each.
+# The host needs `ip rule add pref 100 lookup 1000` for both address families.
+[[fib_tables]]
+name = "k8s"
+table_id = 1000
+metric = 100
+families = ["ipv4_unicast", "ipv6_unicast"]
+allowed_peer_groups = ["k8s-nodes", "k8s-nodes-v6"]
+max_routes = 10000
+maximum_paths = 4
