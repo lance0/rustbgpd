@@ -1577,3 +1577,104 @@ fn a_client_that_waits_to_register_is_not_late() {
     ];
     run(&setup, &events).unwrap();
 }
+
+/// A session can end before the RIB hands it a message, while its end is still
+/// queued. The record of what the client was sent then rightly differs from
+/// its group's table, and a hold can start in between. The RIB does not say
+/// what such a client has, and the next session gets the right routes: a
+/// blackhole deleted meanwhile leaves the client, one that is still there
+/// reaches it.
+#[tokio::test(start_paused = true)]
+async fn a_hold_starts_beside_a_session_that_ended_unseen() {
+    let opts = Opts {
+        capacity: 4096,
+        families: 5,
+        helper: true,
+        restarting: false,
+        enhanced: false,
+        gr: 0,
+        llgr: false,
+        add_path: false,
+        client_best: false,
+        policy: 0,
+    };
+    // The returning source starts a hold for VPNv4, or for IPv4 unicast too.
+    // `second`: the ended session is a second one, which was sent nothing.
+    for (held, loc, second, removed) in [
+        (4, Loc::Plain(3), true, false),
+        (4, Loc::Net(1), true, false),
+        (4, Loc::Net(1), true, true),
+        (4, Loc::Net(1), false, true),
+        (5, Loc::Net(1), true, false),
+        (5, Loc::Net(1), true, true),
+        (5, Loc::Net(1), false, true),
+    ] {
+        let case = format!("{held} {loc:?} {second} {removed}");
+        let mut world = World::new(&Setup {
+            ibgp: false,
+            proof_limit: None,
+            page: 1024,
+            paced: None,
+            roster: [0, 0, 0, 0, held, 0],
+            grace: [0; CLIENTS],
+            times: (1000, 1000),
+        });
+        world.apply(&Event::Add(loc)).await.unwrap();
+        world.apply(&Event::ClientUp(0, opts)).await.unwrap();
+        world.apply(&Event::Quiet).await.unwrap();
+        let sent = world.clients[0].held.contains_key(&loc.key());
+        assert!(sent, "{case}: the first session gets it");
+        // From here to the first question the RIB does not run.
+        if second {
+            world.apply(&Event::ClientUp(0, opts)).await.unwrap();
+        }
+        world.clients[0].session.as_mut().unwrap().1.close();
+        if removed {
+            world.apply(&Event::Remove(loc)).await.unwrap();
+        }
+        let source = Event::SourceUp {
+            source: 0,
+            restarting: false,
+            enhanced: false,
+            gr: held,
+            llgr: false,
+            resend: 0,
+            replace: false,
+        };
+        world.apply(&source).await.unwrap();
+        let listing = world.ask(|reply| RibUpdate::QueryRoutesPage {
+            accept_releasing: false,
+            live: false,
+            scope: crate::update::RouteQueryScope::Advertised { peer: id(0) },
+            filter: None,
+            after: None,
+            expected_version: None,
+            page_size: 16,
+            reply,
+        });
+        let refused = crate::update::RoutePageError::ResyncInProgress;
+        assert_eq!(listing.await.unwrap_err(), refused, "{case}");
+        let explain = world.ask(|reply| RibUpdate::ExplainAdvertisedRoute {
+            peer: id(0),
+            prefix: loc.row().2.unwrap(),
+            rd: None,
+            labeled: false,
+            source: None,
+            reply,
+        });
+        let explain = explain.await.unwrap_err();
+        assert!(
+            matches!(
+                explain,
+                crate::update::ExplainAdvertisedRouteError::FailedPrecondition(_)
+            ),
+            "{case}: {explain:?}"
+        );
+        // The end arrives, then a session that lasts. The hold is still on.
+        world.apply(&Event::ClientUp(0, opts)).await.unwrap();
+        world.apply(&Event::Quiet).await.unwrap();
+        let row = world.clients[0].held.get(&loc.key());
+        assert_eq!(row.map(|row| row.1), (!removed).then_some(false), "{case}");
+        world.finish().await.unwrap();
+    }
+}
