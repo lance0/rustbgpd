@@ -33,11 +33,12 @@ def reject_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
 
-def analyze_daemon_log(run_dir, planned_error=None):
+def analyze_daemon_log(run_dir, planned_error=None, require_banner=False):
     """Fail closed; retain counts and bounded diagnostics, not multi-GB logs.
 
     `planned_error(message, unix_time)` says whether the scenario itself caused
     an ERROR record; such a record is counted apart. Without it none is accepted.
+    `require_banner` requires one complete flagship startup banner.
     """
     warnings = Counter()
     planned = Counter()
@@ -119,6 +120,8 @@ def analyze_daemon_log(run_dir, planned_error=None):
         defect(f"cannot read rustbgpd.log: {exc}")
     if banner:
         defect("incomplete startup banner at end of file")
+    if require_banner and not banner_seen:
+        defect("missing startup banner")
     if not records:
         defect("no daemon JSON records")
     return {

@@ -6,8 +6,8 @@ loopback BGP sessions. The operations come in rounds from a seed. After every
 round the load stops, a fresh daemon starts from the saved config file, and
 every client must hold the same routes and attributes from both daemons.
 
-The driver only records what happened, in events.jsonl, probe.jsonl and
-samples.csv. analyze-soak-hot-reload.py applies the gates.
+The driver records events, probe results and samples. It exits nonzero on
+findings. analyze-soak-hot-reload.py applies the full set of gates.
 """
 
 import argparse
@@ -396,6 +396,14 @@ def flips(old, new):
     return out
 
 
+def announced_loss(loss, operations):
+    """A close can arrive during the next edit or when a slow reader resumes."""
+    return any(
+        loss["peer"] in op["announced"] and op["start"] <= loss["t"] and loss["since"] <= op["end"] + 5
+        for op in operations
+    )
+
+
 def restarted(old, new):
     """The neighbors whose session a change may reset: the edits come with nothing else that needs it."""
     a, b = old["neighbors"], new["neighbors"]
@@ -514,6 +522,8 @@ class Soak(ch.History):
                 path.mkdir(parents=True)
         self.events, self.write_lock = (self.dir / "events.jsonl").open("a", buffering=1), threading.Lock()
         self.count, self.trace, self.findings = ch.collections.Counter(), [], []
+        self.found = False
+        self.losses, self.reset_windows = [], []
         self.rpol_version, self.known = 0, set(range(ORIGINS - 10))
         self.write_external()
         self.model, self.rows, self.newest = base_model(), {}, None
@@ -529,9 +539,17 @@ class Soak(ch.History):
     # records
 
     def event(self, what, /, **rest):
-        line = json.dumps({"t": round(time.time(), 3), "event": what, **rest}, default=str)
+        record = {"t": time.time(), "event": what, **rest}
+        line = json.dumps(record, default=str)
         with self.write_lock:
             self.events.write(line + "\n")
+            if what == "loss":
+                self.losses.append(record)
+            elif what == "op" and rest["announced"]:
+                self.reset_windows.append({key: rest[key] for key in ("start", "end", "announced")})
+            elif what == "finding":
+                # Peer threads also report findings directly, without find().
+                self.found = True
         if what in ("finding", "round", "quiet", "abort", "loss", "end") or self.args.verbose:
             print(line[:1500], flush=True)
 
@@ -554,8 +572,15 @@ class Soak(ch.History):
             self.write(root / "data/origins.list", "".join(f"{64600 + i}\n" for i in sorted(self.known)))
 
     def check_no_reset(self, before, what, allowed=()):
-        """The analyzer compares each loss with what the operations announced."""
-        self.announced |= {*allowed}
+        # The enclosing operation narrows this set to actual changes. A
+        # per-command snapshot misses losses between operations and can
+        # blame a delayed, planned close on the wrong command.
+        self.announced.update(allowed)
+
+    def report_losses(self):
+        for loss in self.losses:
+            if not announced_loss(loss, self.reset_windows):
+                self.find("sessions", f"unannounced loss of {loss['peer']} at {loss['t']} ({loss['notification']})")
 
     def remember_row(self):
         entries = self.daemon.json("config", "history").get("entries") or []
@@ -1002,11 +1027,15 @@ class Soak(ch.History):
                 if self.probe.poll() is not None:
                     raise ch.Finding(f"driver: the probe exited with {self.probe.returncode}")
             self.probe.terminate()
-            self.probe.wait(30)
+            if self.probe.wait(30):
+                self.find("driver", "the unrelated probe lost a session or failed")
             for p in self.peers:
                 p.stop = True
-            self.event("end", seconds=round(time.time() - began, 1), exit_code=self.daemon.stop())
-            code = 0
+            self.report_findings("config")
+            exit_code = self.daemon.stop()
+            self.report_losses()
+            self.event("end", seconds=round(time.time() - began, 1), exit_code=exit_code)
+            code = 1 if self.found else 0
         except ch.Finding as e:
             gate, _, _ = str(e).partition(":")
             gates = {"file": "config", "running": "config", "operation": "config", "sessions": "sessions", "daemon": "daemon"}
@@ -1036,8 +1065,13 @@ def probe(args):
     out, lock, stop = (Path(args.run_dir) / "probe.jsonl").open("a", buffering=1), threading.Lock(), threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
+    failed = False
+
     def report(what, /, **rest):
+        nonlocal failed
         with lock:
+            if what in ("loss", "finding"):
+                failed = True
             out.write(json.dumps({"t": round(time.time(), 3), "event": what, **rest}) + "\n")
 
     def readyz():
@@ -1078,6 +1112,7 @@ def probe(args):
             report("wait", start=round(start, 3), seconds=round(seconds, 4), seen=client.seen.is_set())
     source.stop = client.stop = True
     time.sleep(0.3)
+    return int(failed)
 
 
 def main():

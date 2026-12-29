@@ -93,6 +93,23 @@ class Gate8bRecoveryContract(unittest.TestCase):
                 self.assertIsNone(report)
                 self.assertIn(field, result.stderr)
 
+    def test_reordered_or_invalid_elapsed_is_an_input_error(self):
+        reordered = healthy_rows()
+        reordered.reverse()
+        duplicate = healthy_rows()
+        duplicate[2]["elapsed_sec"] = duplicate[1]["elapsed_sec"]
+        malformed = healthy_rows()
+        malformed[1]["elapsed_sec"] = "bad"
+        negative = healthy_rows()
+        negative[0]["elapsed_sec"] = "-1"
+        for name, rows in (("reordered", reordered), ("duplicate", duplicate),
+                           ("malformed", malformed), ("negative", negative)):
+            with self.subTest(name=name):
+                result, report = run_analyzer(FIELDS, rows)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIsNone(report)
+                self.assertIn("elapsed_sec", result.stderr)
+
     def test_shared_helper_orders_recovery_before_one_evidence_row(self):
         helper = HERE / "gate8b-terminal-recovery.sh"
         body = r'''

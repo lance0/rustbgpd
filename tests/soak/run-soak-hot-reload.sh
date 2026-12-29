@@ -91,7 +91,8 @@ run_analyzer() {
 }
 
 main() {
-    if [[ -e $RUN_DIR/events.jsonl || -e $RUN_DIR/verdict.json ]]; then
+    if [[ -e $RUN_DIR/events.jsonl || -e $RUN_DIR/probe.jsonl ||
+        -e $RUN_DIR/samples.csv || -e $RUN_DIR/run.json || -e $RUN_DIR/verdict.json ]]; then
         echo "error: $RUN_DIR holds an older run" >&2
         exit 2
     fi

@@ -66,6 +66,7 @@ VRF_NAME="${VRF_NAME:-vrf1}"
 L3VNI="${L3VNI:-100}"
 ROUTER_MAC="${ROUTER_MAC:-02:00:00:00:01:01}"
 CLEANUP="${CLEANUP:-0}"                           # 1 = destroy topology on EXIT
+MIN_CYCLES="${MIN_CYCLES:-1}"                     # analyzer churn cycle floor
 
 START_TS="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="${RUN_DIR_OVERRIDE:-$SOAK_SCRIPT_DIR/runs/gate9-slice6-$START_TS}"
@@ -112,22 +113,24 @@ prom_scrape() {
     local ip
     ip=$(docker inspect --format \
         '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \
-        "$container" 2>/dev/null | awk '{print $1}')
-    [ -z "$ip" ] && return 0
-    curl -sfm 5 "http://${ip}:9179/metrics" 2>/dev/null || true
+        "$container" 2>/dev/null | awk '{print $1}') || return 1
+    [ -n "$ip" ] || return 1
+    curl -sfm 5 "http://${ip}:9179/metrics" 2>/dev/null
 }
 
 prom_extract() {
-    local text="$1" metric="$2" label="${3:-}"
+    local text="$1" metric="$2" label="${3:-}" value=""
     if [ -n "$label" ]; then
-        awk -v m="$metric" -v l="$label" '
+        value=$(awk -v m="$metric" -v l="$label" '
             $0 ~ "^"m"\\{" && index($0, l) { print $NF; exit }
-        ' <<<"$text"
+        ' <<<"$text")
     else
-        awk -v m="$metric" '
+        value=$(awk -v m="$metric" '
             $0 ~ "^"m"( |\\{)" { print $NF; exit }
-        ' <<<"$text"
+        ' <<<"$text")
     fi
+    [ -n "$value" ] || return 1
+    printf '%s\n' "$value"
 }
 
 container_rss_mb() {
@@ -167,8 +170,11 @@ container_rss_mb() {
 # Prometheus scrape already covers PE1's perspective. A simple
 # binary "is the peer up from PE2's view" reads cleanly in the CSV.
 bgp_session_up() {
-    if docker exec "$PE2_NAME" vtysh -c 'show bgp neighbors 10.0.0.1 json' 2>/dev/null \
-        | grep '"bgpState":"Established"' >/dev/null; then
+    local out
+    if ! out="$(docker exec "$PE2_NAME" vtysh -c 'show bgp neighbors 10.0.0.1 json' 2>/dev/null)"; then
+        churn_log "SAMPLE: bgp_session_up probe failed"
+        echo NaN
+    elif grep -Eq '"bgpState"[[:space:]]*:[[:space:]]*"Established"' <<<"$out"; then
         echo 1
     else
         echo 0
@@ -177,10 +183,14 @@ bgp_session_up() {
 
 # Is PE1's tenant address currently UP? Mirrors the churn state
 # the loop drives so the CSV's RSS column can be correlated with
-# the actual add/del cycle phase.
+# the actual add/del cycle phase. A failed probe is recorded as NaN,
+# never as an absent address.
 tenant_present() {
-    if docker exec "$PE1_NAME" ip addr show "$TENANT_DEV" 2>/dev/null \
-        | grep -q "inet ${TENANT_CIDR%/*}"; then
+    local out
+    if ! out="$(docker exec "$PE1_NAME" ip -o -4 addr show dev "$TENANT_DEV" 2>/dev/null)"; then
+        churn_log "SAMPLE: tenant_present probe failed"
+        echo NaN
+    elif awk -v cidr="$TENANT_CIDR" '$3 == "inet" && $4 == cidr { present=1 } END { exit !present }' <<<"$out"; then
         echo 1
     else
         echo 0
@@ -194,6 +204,7 @@ tenant_present() {
 require_tool docker
 require_tool containerlab
 require_tool curl
+require_tool python3
 
 container_is_running() {
     [ "$(docker inspect --format='{{.State.Running}}' "$1" 2>/dev/null || echo false)" = "true" ]
@@ -290,6 +301,7 @@ NEXT_CHURN_UNIX="$((START_UNIX + CHURN_INTERVAL_SEC))"
 # the first churn transition is `del`.
 TENANT_UP=1
 CHURN_CYCLES=0
+CHURN_FAILURES=0
 
 if [ -n "$SOAK_SECONDS" ]; then
     DURATION_LABEL="${SOAK_SECONDS}s"
@@ -308,12 +320,17 @@ while [ "$(date +%s)" -lt "$END_UNIX" ]; do
     NOW="$(date +%s)"
     ELAPSED="$((NOW - START_UNIX))"
 
-    # Sample.
-    PE1_PROM="$(prom_scrape "$PE1_NAME")"
+    # Sample. A failed scrape or extraction leaves NaN evidence in the CSV;
+    # the post-loop verdict treats any NaN as a failed run.
+    PE1_PROM=""
+    if ! PE1_PROM="$(prom_scrape "$PE1_NAME")"; then
+        churn_log "SAMPLE: prom_scrape failed for $PE1_NAME"
+        PE1_PROM=""
+    fi
     PE1_RSS="$(container_rss_mb "$PE1_NAME" || echo "")"
     PE2_RSS="$(container_rss_mb "$PE2_NAME" || echo "")"
-    PE1_INSTALLED="$(prom_extract "$PE1_PROM" evpn_ip_vrf_installed_routes "vrf=\"$VRF_NAME\"")"
-    PE1_OBSERVED="$(prom_extract "$PE1_PROM" evpn_ip_vrf_observed_routes "vrf=\"$VRF_NAME\"")"
+    PE1_INSTALLED="$(prom_extract "$PE1_PROM" evpn_ip_vrf_installed_routes "vrf=\"$VRF_NAME\"" 2>/dev/null || true)"
+    PE1_OBSERVED="$(prom_extract "$PE1_PROM" evpn_ip_vrf_observed_routes "vrf=\"$VRF_NAME\"" 2>/dev/null || true)"
     BGP_UP="$(bgp_session_up)"
     TENANT="$(tenant_present)"
 
@@ -328,14 +345,24 @@ while [ "$(date +%s)" -lt "$END_UNIX" ]; do
         if [ "$TENANT_UP" = "1" ]; then
             churn_log "ip addr del $TENANT_CIDR on $TENANT_DEV"
             log "churn: removing tenant $TENANT_CIDR"
-            docker exec "$PE1_NAME" ip addr del "$TENANT_CIDR" dev "$TENANT_DEV" 2>/dev/null || true
-            TENANT_UP=0
+            if docker exec "$PE1_NAME" ip addr del "$TENANT_CIDR" dev "$TENANT_DEV" 2>/dev/null; then
+                TENANT_UP=0
+            else
+                CHURN_FAILURES=$((CHURN_FAILURES + 1))
+                churn_log "FAILED: ip addr del $TENANT_CIDR on $TENANT_DEV"
+                log "ERROR: churn ip addr del failed (failures=$CHURN_FAILURES)"
+            fi
         else
             churn_log "ip addr add $TENANT_CIDR on $TENANT_DEV"
             log "churn: re-adding tenant $TENANT_CIDR"
-            docker exec "$PE1_NAME" ip addr add "$TENANT_CIDR" dev "$TENANT_DEV" 2>/dev/null || true
-            TENANT_UP=1
-            CHURN_CYCLES=$((CHURN_CYCLES + 1))
+            if docker exec "$PE1_NAME" ip addr add "$TENANT_CIDR" dev "$TENANT_DEV" 2>/dev/null; then
+                TENANT_UP=1
+                CHURN_CYCLES=$((CHURN_CYCLES + 1))
+            else
+                CHURN_FAILURES=$((CHURN_FAILURES + 1))
+                churn_log "FAILED: ip addr add $TENANT_CIDR on $TENANT_DEV"
+                log "ERROR: churn ip addr add failed (failures=$CHURN_FAILURES)"
+            fi
         fi
         NEXT_CHURN_UNIX="$((NOW + CHURN_INTERVAL_SEC))"
     fi
@@ -344,4 +371,18 @@ while [ "$(date +%s)" -lt "$END_UNIX" ]; do
 done
 
 log "soak loop completed; final samples in $SAMPLES_CSV"
-log "total churn cycles: $CHURN_CYCLES"
+log "total churn cycles: $CHURN_CYCLES (harness failures: $CHURN_FAILURES)"
+
+REPORT_JSON="$RUN_DIR/report.json"
+log "running Gate 9 slice 6 verdict analyzer"
+if python3 "$SOAK_SCRIPT_DIR/analyze-gate9-slice6-soak.py" \
+    "$SAMPLES_CSV" \
+    --output "$REPORT_JSON" \
+    --warmup-sec "$WARMUP_SEC" \
+    --min-cycles "$MIN_CYCLES" \
+    --harness-failures "$CHURN_FAILURES"; then
+    log "verdict: pass (report: $REPORT_JSON)"
+else
+    log "ERROR: verdict: fail (report: $REPORT_JSON)"
+    exit 1
+fi

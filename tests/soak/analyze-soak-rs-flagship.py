@@ -83,7 +83,7 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Optional
 
-from flagship_daemon_log import analyze_daemon_log
+from flagship_daemon_log import analyze_daemon_log, reject_constant, unique_members
 from flagship_live import session_gates
 from management_plane_load import doctor_failed_checks
 
@@ -326,8 +326,9 @@ def analyze_management_load(
             schema_errors.append(f"line {line_number}: record exceeds bound")
             continue
         try:
-            record = json.loads(encoded)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            record = json.loads(encoded, object_pairs_hook=unique_members,
+                                parse_constant=reject_constant)
+        except (UnicodeDecodeError, ValueError):
             schema_errors.append(f"line {line_number}: malformed JSON")
             continue
         if not isinstance(record, dict):
@@ -1044,11 +1045,22 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
     late = [(e, r, i2) for e, r, i2 in zip(elapsed, rss, intern)
             if e >= late_start]
     late_span = late[-1][0] - late[0][0] if len(late) >= 2 else 0.0
-    slope_evaluated = late_span >= min_slope_seconds
+    slope_window = len(late) >= 2 and late_span >= min_slope_seconds
     rss_slope = linreg([e / 3600 for e, _, _ in late],
-                       [r for _, r, _ in late]) if slope_evaluated else None
+                       [r for _, r, _ in late]) if slope_window else None
     intern_slope = linreg([e / 3600 for e, _, _ in late],
-                          [i2 for _, _, i2 in late]) if slope_evaluated else None
+                          [i2 for _, _, i2 in late]) if slope_window else None
+    slope_evaluated = (
+        slope_window
+        and rss_slope is not None and math.isfinite(rss_slope)
+        and intern_slope is not None and math.isfinite(intern_slope)
+    )
+    slope_note = (
+        f"late window {late_span:.0f}s < {min_slope_seconds:.0f}s: "
+        "not evaluated (precommitted for >= 24 h windows)"
+        if not slope_window
+        else "late-window slope is not finite: not evaluated"
+    )
 
     expected_samples = 0.9 * meta["soak_seconds"] / meta["sample_interval_sec"]
 
@@ -1109,24 +1121,14 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
         "rss_late_slope_per_hour": {
             "value": rss_slope,
             "limit": RSS_LATE_SLOPE_LIMIT,
-            "pass": True if not slope_evaluated
-            else (rss_slope is not None and not math.isnan(rss_slope)
-                  and rss_slope < RSS_LATE_SLOPE_LIMIT),
-            "note": None if slope_evaluated else (
-                f"late window {late_span:.0f}s < {min_slope_seconds:.0f}s: "
-                "not evaluated (precommitted for >= 24 h windows)"
-            ),
+            "pass": slope_evaluated and rss_slope < RSS_LATE_SLOPE_LIMIT,
+            "note": None if slope_evaluated else slope_note,
         },
         "intern_late_slope_per_hour": {
             "value": intern_slope,
             "limit": INTERN_LATE_SLOPE_LIMIT,
-            "pass": True if not slope_evaluated
-            else (intern_slope is not None and not math.isnan(intern_slope)
-                  and intern_slope < INTERN_LATE_SLOPE_LIMIT),
-            "note": None if slope_evaluated else (
-                f"late window {late_span:.0f}s < {min_slope_seconds:.0f}s: "
-                "not evaluated (precommitted for >= 24 h windows)"
-            ),
+            "pass": slope_evaluated and intern_slope < INTERN_LATE_SLOPE_LIMIT,
+            "note": None if slope_evaluated else slope_note,
         },
         "no_abort": {
             "value": cycles["aborts"],
@@ -1187,11 +1189,17 @@ def main() -> int:
 
     try:
         with open(f"{args.run_dir}/run.json", encoding="utf-8") as f:
-            meta = json.load(f)
+            meta = json.load(f, object_pairs_hook=unique_members,
+                             parse_constant=reject_constant)
+        if not isinstance(meta, dict):
+            raise ValueError("run.json is not an object")
         with open(f"{args.run_dir}/samples.csv", newline="",
                   encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            missing = REQUIRED - set(reader.fieldnames or [])
+            columns = reader.fieldnames or []
+            if len(columns) != len(set(columns)):
+                raise ValueError("duplicate samples.csv column")
+            missing = REQUIRED - set(columns)
             if missing:
                 print("error: missing required columns: "
                       + ", ".join(sorted(missing)), file=sys.stderr)
@@ -1199,14 +1207,14 @@ def main() -> int:
             rows = list(reader)
         with open(f"{args.run_dir}/cycles.log", encoding="utf-8") as f:
             cycle_lines = f.readlines()
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"error reading run dir: {e}", file=sys.stderr)
         return 2
 
     for key in ("peers", "routes_per_peer", "planned_reloads", "planned_trips",
                 "warmup_sec", "sample_interval_sec", "soak_seconds",
                 "trip_restart_seconds", "max_prefixes"):
-        if not isinstance(meta.get(key), int):
+        if isinstance(meta.get(key), bool) or not isinstance(meta.get(key), int):
             print(f"error: run.json missing integer {key}", file=sys.stderr)
             return 2
 
@@ -1255,7 +1263,7 @@ def main() -> int:
         return 2
 
     cycles = parse_cycles(cycle_lines)
-    daemon_log = analyze_daemon_log(args.run_dir)
+    daemon_log = analyze_daemon_log(args.run_dir, require_banner=True)
     cycles["sighup_settled"] = daemon_log["value"]["sighup_settlements_unix"]
     result = analyze(rows, cycles, meta, args.min_slope_seconds)
     result["gates"]["daemon_log"] = daemon_log

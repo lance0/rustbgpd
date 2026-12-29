@@ -217,13 +217,20 @@ def daemon_record(message, elapsed, **fields):
 
 
 DEFERRED = "outbound channel full \u2014 EVPN update deferred"
-CLEAN_DAEMON = daemon_record("daemon ready", 70) + daemon_record(
+DAEMON_BANNER = (
+    b"\n  rustbgpd 0.69.0 | AS 65000 | router-id 10.0.0.1\n"
+    b"  |- 12 peers (12 eBGP)\n"
+    b"  |- 2 named policies\n"
+    b"  |- grpc: unix:///tmp/flagship/grpc.sock\n"
+    b"  |- metrics: http://127.0.0.1:9179/metrics\n\n"
+)
+CLEAN_DAEMON = DAEMON_BANNER + daemon_record("daemon ready", 70) + daemon_record(
     "BGP NOTIFICATION", 200000, direction="received", code=6, subcode=2)
 
 
 def run_analyzer(rows=None, cycles=None, meta=None, management=None,
                  snapshots_blob=CLEAN_SNAPSHOTS, daemon=CLEAN_DAEMON, fields=FIELDS,
-                 probe=None):
+                 probe=None, min_slope_seconds=0, meta_bytes=None):
     meta = smoke_meta() if meta is None else meta
     with tempfile.TemporaryDirectory() as tmp:
         run_dir = Path(tmp)
@@ -233,7 +240,10 @@ def run_analyzer(rows=None, cycles=None, meta=None, management=None,
             writer.writerows(smoke_rows() if rows is None else rows)
         (run_dir / "cycles.log").write_text(
             "\n".join(smoke_cycles() if cycles is None else cycles) + "\n")
-        (run_dir / "run.json").write_text(json.dumps(meta))
+        if meta_bytes is not None:
+            (run_dir / "run.json").write_bytes(meta_bytes)
+        else:
+            (run_dir / "run.json").write_text(json.dumps(meta))
         (run_dir / "management-plane-load.jsonl").write_bytes(
             management_jsonl(meta) if management is None else management)
         if snapshots_blob is not None:
@@ -241,9 +251,11 @@ def run_analyzer(rows=None, cycles=None, meta=None, management=None,
         (run_dir / "rustbgpd.log").write_bytes(daemon)
         if probe is not None:
             (run_dir / "probe.jsonl").write_bytes(probe)
+        command = ["python3", str(ANALYZER), str(run_dir)]
+        if min_slope_seconds is not None:
+            command += ["--min-slope-seconds", str(min_slope_seconds)]
         result = subprocess.run(
-            ["python3", str(ANALYZER), str(run_dir)],
-            text=True, capture_output=True, check=False,
+            command, text=True, capture_output=True, check=False,
         )
     payload = json.loads(result.stdout) if result.stdout else None
     return result, payload
@@ -258,6 +270,7 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
         return payload["gates"][gate]
 
     def test_clean_smoke_run_passes_every_gate(self):
+        # The short smoke evaluates slopes with the minimum window overridden.
         result, payload = run_analyzer()
         self.assertEqual(result.returncode, 0, payload)
         self.assertEqual(set(payload["gates"]), {
@@ -311,6 +324,41 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
         for row in rows[4:]:
             row["flaps_total"] += 1
         self.assert_only_failure("flap_budget", rows=rows)
+
+    def test_short_default_run_fails_closed_on_unevaluated_slope_gates(self):
+        result, payload = run_analyzer(min_slope_seconds=None)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse(payload["slope_window_evaluated"])
+        for name in ("allocated_late_slope_per_hour", "intern_late_slope_per_hour"):
+            self.assertFalse(payload["gates"][name]["pass"])
+            self.assertIn("not evaluated", payload["gates"][name]["note"])
+
+    def test_missing_banner_fails_closed(self):
+        raw = daemon_record("daemon ready", 70) + daemon_record(
+            "BGP NOTIFICATION", 200000, direction="received", code=6, subcode=2)
+        result, payload = run_analyzer(daemon=raw)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse(payload["gates"]["daemon_log"]["pass"])
+        self.assertIn("missing startup banner",
+                      payload["gates"]["daemon_log"]["value"]["examples"])
+        self.assertEqual(payload["verdict"], "fail")
+
+    def test_nonfinite_and_single_point_allocated_slope_windows_fail(self):
+        spec = importlib.util.spec_from_file_location("evpn_rr_analyzer", ANALYZER)
+        analyzer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(analyzer)
+        flat = [{"elapsed_sec": t, "allocated_mb": 90.0}
+                for t in range(240, 14641, 120)]
+        gate = analyzer.allocated_slope_gate(flat, 3600)
+        self.assertTrue(gate["pass"])
+        self.assertEqual(gate["value"], 0.0)
+        same_time = [{"elapsed_sec": 100, "allocated_mb": 90.0} for _ in range(3)]
+        gate = analyzer.allocated_slope_gate(same_time, 0)
+        self.assertFalse(gate["pass"])
+        self.assertIn("not finite", gate["note"])
+        gate = analyzer.allocated_slope_gate(same_time[:1], 0)
+        self.assertFalse(gate["pass"])
+        self.assertIn("not evaluated", gate["note"])
 
     def test_leak_in_allocated_memory_fails(self):
         result, payload = run_analyzer(rows=slope_rows(allocated=lambda late: 90.0 + 20.0 * late))
@@ -401,8 +449,9 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
         records = b"".join(
             daemon_record(DEFERRED, e, peer=f"127.1.0.{i + 2}")
             for i, e in enumerate(elapsed))
-        return daemon_record("daemon ready", 1) + records + daemon_record(
-            "BGP NOTIFICATION", 200000, direction="received", code=6, subcode=2)
+        return (DAEMON_BANNER + daemon_record("daemon ready", 1) + records
+                + daemon_record("BGP NOTIFICATION", 200000,
+                                direction="received", code=6, subcode=2))
 
     def test_deferrals_followed_by_exact_epochs_pass_and_are_reported(self):
         result, payload = run_analyzer(daemon=self.deferrals(15, 15, 95))
@@ -509,6 +558,25 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
     def test_nonfinite_sent_counter_cannot_hide_a_reset(self):
         blob = snapshots([{"127.1.0.1": 10}, {"127.1.0.1": "NaN"}, {"127.1.0.1": 2}])
         self.assert_only_failure("sent_counters_monotone", snapshots_blob=blob)
+
+    def test_duplicate_sent_counter_fails_closed(self):
+        blob = gzip.compress(
+            b"# snapshot 0\n"
+            b'bgp_messages_sent_total{peer="127.1.0.1"} 10\n'
+            b'bgp_messages_sent_total{peer="127.1.0.1"} 20\n'
+            b"bgp_session_flaps_total 0\n"
+        ) + gzip.compress(
+            b"# snapshot 1\n"
+            b'bgp_messages_sent_total{peer="127.1.0.1"} 30\n'
+            b"bgp_session_flaps_total 0\n"
+        )
+        gate = self.assert_only_failure("sent_counters_monotone",
+                                        snapshots_blob=blob)
+        self.assertIn("duplicate sent counter", gate["value"]["error"])
+
+    def test_duplicate_run_json_member_is_input_error(self):
+        result, _ = run_analyzer(meta_bytes=b'{"peers": 12, "peers": 12}')
+        self.assertEqual(result.returncode, 2, result.stderr)
 
     def test_vanished_sent_series_fails(self):
         blob = snapshots([{"127.1.0.1": 10, "127.1.0.2": 10}, {"127.1.0.1": 20}])

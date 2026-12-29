@@ -3,6 +3,7 @@
 
 import csv
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -65,6 +66,10 @@ class AnalyzerContracts(unittest.TestCase):
             if name == "inject-churn":
                 # Its slope fit needs two samples at or after warmup_sec.
                 rows.insert(1, {**first, "elapsed_sec": "20"})
+            else:
+                # A middle sample makes the backwards-elapsed case truly
+                # backwards rather than equal to the first sample.
+                rows.insert(1, {**first, "elapsed_sec": "50"})
             yield f"analyze-soak-{name}.py", rows, {**metadata, interval: 10}, cycle, floor
 
     def test_window_cycle_floors_are_enforced(self):
@@ -128,6 +133,11 @@ class AnalyzerContracts(unittest.TestCase):
             {**BASE, "elapsed_sec": "7200", "gr_active_peers": "0",
              "gr_stale_routes": "0", "restart_cycles": "1"},
         ]
+        result = run_analyzer("analyze-soak-gr-restart.py", fields, rows)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # A restart samples the GR-positive phase and its clear with the
+        # same elapsed_sec; equal elapsed must not be an input error.
+        rows[2]["elapsed_sec"] = rows[1]["elapsed_sec"]
         result = run_analyzer("analyze-soak-gr-restart.py", fields, rows)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows[1]["gr_active_peers"] = rows[1]["gr_stale_routes"] = "0"
@@ -240,6 +250,39 @@ class AnalyzerContracts(unittest.TestCase):
                 for invalid in ("-1", "1.5"):
                     row[required] = invalid
                     self.assertEqual(run_analyzer(analyzer, fields, [row]).returncode, 2)
+
+    def test_reordered_or_negative_samples_are_input_errors(self):
+        for analyzer, rows, metadata, _, _ in self.window_cases():
+            for case, key, value in (
+                ("backwards elapsed", "elapsed_sec", rows[0]["elapsed_sec"]),
+                ("negative elapsed", "elapsed_sec", "-1"),
+                ("bad elapsed", "elapsed_sec", "not-a-number"),
+                ("negative rss", "rss_mb", "-1"),
+            ):
+                with self.subTest(analyzer=analyzer, case=case):
+                    broken = [dict(row) for row in rows]
+                    broken[-1][key] = value
+                    result = run_analyzer(analyzer, rows[0], broken, metadata)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_runners_refuse_reused_run_directories(self):
+        cases = (
+            ("run-soak-gr-restart-intern-gc.sh", "run.json"),
+            ("run-soak-inject-churn.sh", "verdict.json"),
+            ("run-soak-evpn-rr.sh", "samples.csv"),
+            ("run-soak-hot-reload.sh", "events.jsonl"),
+        )
+        for script, artifact in cases:
+            with self.subTest(script=script, artifact=artifact), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / artifact).write_text("stale\n")
+                result = subprocess.run(
+                    ["bash", str(HERE / script)],
+                    env={**os.environ, "RUN_DIR_OVERRIDE": tmp},
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("older run", result.stdout + result.stderr)
 
     def bash(self, script, body):
         return subprocess.run(
@@ -494,6 +537,20 @@ class LeaseModeContracts(unittest.TestCase):
                          {"expired": {"attempts": 1, "refused": 1},
                           "superseded": {"attempts": 1, "refused": 1}})
 
+    def test_lease_cycle_floor_rounds_up(self):
+        # 281 active seconds over 140 s per cycle is 2.007, so two cycles do
+        # not meet the precommitted floor; rounding down would accept them.
+        readyz = "epoch,code,seconds\n" + "".join(
+            f"{100 + i},200,0.001\n" for i in range(140))
+        result = run_lease_analyzer(
+            metadata={**LEASE_META, "soak_seconds": 281}, readyz=readyz)
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        gates = json.loads(result.stdout)["gates"]
+        self.assertEqual(gates["lease_flap_expiry"]["value"]["minimum"], 3)
+        self.assertFalse(gates["lease_flap_expiry"]["pass"])
+        self.assertEqual([k for k, g in gates.items() if not g["pass"]],
+                         ["lease_flap_expiry"])
+
     def test_lease_gates_are_skipped_without_lease_mode(self):
         result = run_lease_analyzer(events=None, samples=None, readyz=None,
                                     metadata={**LEASE_META, "lease_mode": 0})
@@ -567,6 +624,7 @@ class LeaseModeContracts(unittest.TestCase):
             "no_readyz": {"readyz": None},
             "unknown_owner": {"events": LEASE_EVENTS + "1.0 someone renew renewed\n"},
             "bad_timestamp": {"events": LEASE_EVENTS + "x soak-lease-1 renew renewed\n"},
+            "truncated_event": {"events": LEASE_EVENTS + "1.0 soak-lease-1 renew\n"},
             "short_counts": {"samples": json.dumps(
                 {"elapsed_sec": 0, "frr_counts": [4], "leases": []}) + "\n"},
             "bad_json": {"samples": "{\n"},

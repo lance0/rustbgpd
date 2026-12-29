@@ -2,14 +2,18 @@
 """Load-bearing gate contracts for the route-reflector flagship soak analyzer."""
 
 import csv
+import importlib.util
+import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
 ANALYZER = HERE / "analyze-soak-rr-flagship.py"
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -126,30 +130,39 @@ def daemon_record(level="INFO", message="daemon ready", **fields):
     }) + "\n").encode()
 
 
-CLEAN_DAEMON = daemon_record()
 DAEMON_BANNER = (
     b"\n  rustbgpd 0.69.0 | AS 65000 | router-id 10.0.0.1\n"
     b"  |- 12 peers (12 iBGP)\n"
     b"  |- grpc: unix:///tmp/flagship/grpc.sock\n"
     b"  |- metrics: http://127.0.0.1:9179/metrics\n\n"
 )
+CLEAN_DAEMON = DAEMON_BANNER + daemon_record()
 
 
-def run_analyzer(rows, cycles, meta, fields=FIELDS, daemon=CLEAN_DAEMON):
+def run_analyzer(rows, cycles, meta, fields=FIELDS, daemon=CLEAN_DAEMON,
+                 min_slope_seconds=0, meta_bytes=None, csv_text=None):
     with tempfile.TemporaryDirectory() as tmp:
         run_dir = Path(tmp)
-        with (run_dir / "samples.csv").open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=fields,
-                                    extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(rows)
+        if csv_text is not None:
+            (run_dir / "samples.csv").write_text(csv_text)
+        else:
+            with (run_dir / "samples.csv").open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fields,
+                                        extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(rows)
         (run_dir / "cycles.log").write_text("\n".join(cycles) + "\n")
-        (run_dir / "run.json").write_text(json.dumps(meta))
+        if meta_bytes is not None:
+            (run_dir / "run.json").write_bytes(meta_bytes)
+        else:
+            (run_dir / "run.json").write_text(json.dumps(meta))
         if daemon is not None:
             (run_dir / "rustbgpd.log").write_bytes(daemon)
+        command = ["python3", str(ANALYZER), str(run_dir)]
+        if min_slope_seconds is not None:
+            command += ["--min-slope-seconds", str(min_slope_seconds)]
         result = subprocess.run(
-            ["python3", str(ANALYZER), str(run_dir)],
-            text=True, capture_output=True, check=False,
+            command, text=True, capture_output=True, check=False,
         )
     payload = json.loads(result.stdout) if result.stdout else None
     return result, payload
@@ -171,6 +184,7 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
             "non_json_nan": daemon_record(value=float("nan")),
             "non_json_infinity": daemon_record(value=float("inf")),
             "missing_fields": b'{"level":"INFO"}\n',
+            "missing_banner": daemon_record(),
             "fake_banner_line": daemon_record() + b"  |- ERROR hidden failure\n",
             "banner_incomplete": DAEMON_BANNER.rstrip(b"\n") + b"\n",
             "repeated_banner": DAEMON_BANNER + daemon_record() + DAEMON_BANNER,
@@ -201,17 +215,18 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
             "max prefix exceeded": 1, "peer lagged, requesting resync": 2,
         })
 
-    def test_clean_smoke_run_passes_with_slope_gates_annotated(self):
+    def test_short_smoke_fails_closed_on_unevaluated_slope_gates(self):
         result, payload = run_analyzer(smoke_rows(), smoke_cycles(),
-                                       smoke_meta())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(payload["verdict"], "pass")
+                                       smoke_meta(), min_slope_seconds=None)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(payload["verdict"], "fail")
         self.assertTrue(payload["gates"]["terminal_delivery_exact"]["pass"])
         # Short windows must not silently green-light the slope gates:
-        # they pass only with the explicit not-evaluated annotation.
+        # they fail and carry the explicit not-evaluated annotation.
         self.assertFalse(payload["slope_window_evaluated"])
-        self.assertIn("not evaluated",
-                      payload["gates"]["rss_late_slope_per_hour"]["note"])
+        for name in ("rss_late_slope_per_hour", "intern_late_slope_per_hour"):
+            self.assertFalse(payload["gates"][name]["pass"])
+            self.assertIn("not evaluated", payload["gates"][name]["note"])
 
     def test_live_windows_flaps_and_nonclient_delivery(self):
         meta = smoke_meta(peers=16, total_prefixes=320, expected_nonself=300, live_rounds=3)
@@ -455,20 +470,72 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("max_prefix_exceeded_total", result.stderr)
 
+    def test_malformed_metadata_and_duplicate_columns_are_input_errors(self):
+        for raw in (b"{broken", b'{"peers": 1, "peers": 2}',
+                    b'{"peers": NaN}'):
+            with self.subTest(raw=raw):
+                result, _ = run_analyzer(smoke_rows(), smoke_cycles(),
+                                         smoke_meta(), meta_bytes=raw)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        result, _ = run_analyzer(smoke_rows(), smoke_cycles(),
+                                 smoke_meta(sample_interval_sec=0))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        rows = smoke_rows()
+        rows[3]["elapsed_sec"] = rows[2]["elapsed_sec"]
+        result, _ = run_analyzer(rows, smoke_cycles(), smoke_meta())
+        self.assertEqual(result.returncode, 2, result.stderr)
+        for column in ("elapsed_sec", "readyz_ms"):
+            rows = smoke_rows()
+            rows[2][column] = "-1"
+            result, _ = run_analyzer(rows, smoke_cycles(), smoke_meta())
+            self.assertEqual(result.returncode, 2, column)
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=[*FIELDS, "rss_mb"],
+                                extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(smoke_rows())
+        result, _ = run_analyzer(smoke_rows(), smoke_cycles(), smoke_meta(),
+                                 csv_text=buffer.getvalue())
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("duplicate samples.csv column", result.stderr)
+
     def test_long_window_evaluates_slopes_and_passes_when_flat(self):
-        result, payload = run_analyzer(long_rows(), long_cycles(), long_meta())
+        result, payload = run_analyzer(long_rows(), long_cycles(), long_meta(),
+                                       min_slope_seconds=None)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(payload["slope_window_evaluated"])
         self.assertTrue(payload["gates"]["rss_late_slope_per_hour"]["pass"])
+        self.assertTrue(payload["gates"]["intern_late_slope_per_hour"]["pass"])
 
     def test_long_window_late_leak_fails_slope_gate(self):
         def leaking(elapsed):
             return 500.0 + max(0, elapsed - 64800) / 3600 * 20.0
 
         result, payload = run_analyzer(long_rows(rss_of=leaking),
-                                       long_cycles(), long_meta())
+                                       long_cycles(), long_meta(),
+                                       min_slope_seconds=None)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(payload["gates"]["rss_late_slope_per_hour"]["pass"])
+
+    def test_nonfinite_and_single_point_slope_windows_fail(self):
+        spec = importlib.util.spec_from_file_location("rr_soak_analyzer", ANALYZER)
+        analyzer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(analyzer)
+        rows = smoke_rows()
+        for row in rows:
+            if float(row["elapsed_sec"]) >= 90:
+                row["elapsed_sec"] = "100"
+        result = analyzer.analyze(rows, analyzer.parse_cycles(smoke_cycles()),
+                                  smoke_meta(), 0)
+        self.assertFalse(result["slope_window_evaluated"])
+        self.assertFalse(result["gates"]["rss_late_slope_per_hour"]["pass"])
+        self.assertFalse(result["gates"]["intern_late_slope_per_hour"]["pass"])
+        self.assertIn("not finite", result["gates"]["rss_late_slope_per_hour"]["note"])
+        single = smoke_rows()[:4]  # late window has only the 90 s point
+        result = analyzer.analyze(single, analyzer.parse_cycles(smoke_cycles()),
+                                  smoke_meta(), 0)
+        self.assertFalse(result["slope_window_evaluated"])
+        self.assertFalse(result["gates"]["rss_late_slope_per_hour"]["pass"])
 
 
 if __name__ == "__main__":

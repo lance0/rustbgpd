@@ -278,7 +278,6 @@ def daemon_record(level="INFO", message="daemon ready", *, elapsed=70, **fields)
 
 FINAL_SHUTDOWN = daemon_record(message="BGP NOTIFICATION", elapsed=200000,
                                direction="received", code=6, subcode=2)
-CLEAN_DAEMON = daemon_record() + FINAL_SHUTDOWN
 DAEMON_BANNER = (
     b"\n  rustbgpd 0.69.0 | AS 65000 | router-id 10.0.0.1\n"
     b"  |- 12 peers (12 eBGP)\n"
@@ -286,21 +285,29 @@ DAEMON_BANNER = (
     b"  |- grpc: unix:///tmp/flagship/grpc.sock\n"
     b"  |- metrics: http://127.0.0.1:9179/metrics\n\n"
 )
+CLEAN_DAEMON = DAEMON_BANNER + daemon_record() + FINAL_SHUTDOWN
 
 
 def run_analyzer(rows, cycles, meta, fields=FIELDS, management=None, daemon=CLEAN_DAEMON,
-                 shutdown_elapsed=None, files=None):
+                 shutdown_elapsed=None, files=None, min_slope_seconds=0,
+                 meta_bytes=None, csv_text=None):
     with tempfile.TemporaryDirectory() as tmp:
         run_dir = Path(tmp)
         for name, content in (files or {}).items():
             (run_dir / name).write_bytes(content)
-        with (run_dir / "samples.csv").open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=fields,
-                                    extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(rows)
+        if csv_text is not None:
+            (run_dir / "samples.csv").write_text(csv_text)
+        else:
+            with (run_dir / "samples.csv").open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fields,
+                                        extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(rows)
         (run_dir / "cycles.log").write_text("\n".join(cycles) + "\n")
-        (run_dir / "run.json").write_text(json.dumps(meta))
+        if meta_bytes is not None:
+            (run_dir / "run.json").write_bytes(meta_bytes)
+        else:
+            (run_dir / "run.json").write_text(json.dumps(meta))
         evidence = management_jsonl(meta) if management is None else management
         (run_dir / "management-plane-load.jsonl").write_bytes(evidence)
         if daemon is not None:
@@ -308,9 +315,11 @@ def run_analyzer(rows, cycles, meta, fields=FIELDS, management=None, daemon=CLEA
                 daemon += daemon_record(message="BGP NOTIFICATION", elapsed=shutdown_elapsed,
                                         direction="received", code=6, subcode=2)
             (run_dir / "rustbgpd.log").write_bytes(daemon)
+        command = ["python3", str(ANALYZER), str(run_dir)]
+        if min_slope_seconds is not None:
+            command += ["--min-slope-seconds", str(min_slope_seconds)]
         result = subprocess.run(
-            ["python3", str(ANALYZER), str(run_dir)],
-            text=True, capture_output=True, check=False,
+            command, text=True, capture_output=True, check=False,
         )
     payload = json.loads(result.stdout) if result.stdout else None
     return result, payload
@@ -332,6 +341,7 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
             "non_json_nan": daemon_record(value=float("nan")),
             "non_json_infinity": daemon_record(value=float("inf")),
             "missing_fields": b'{"level":"INFO"}\n',
+            "missing_banner": daemon_record(),
             "fake_banner_line": daemon_record() + b"  |- ERROR hidden failure\n",
             "banner_incomplete": DAEMON_BANNER.rstrip(b"\n") + b"\n",
             "repeated_banner": DAEMON_BANNER + daemon_record() + DAEMON_BANNER,
@@ -388,19 +398,20 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
                     analyzer.expected_management_route_prefix(routes_per_peer)
                 )
 
-    def test_clean_smoke_run_passes_with_slope_gates_annotated(self):
+    def test_short_smoke_fails_closed_on_unevaluated_slope_gates(self):
         result, payload = run_analyzer(smoke_rows(), smoke_cycles(),
-                                       smoke_meta())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(payload["verdict"], "pass")
+                                       smoke_meta(), min_slope_seconds=None)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(payload["verdict"], "fail")
         # The in-window session dip is the declared trip teardown, not a
         # floor violation.
         self.assertTrue(payload["gates"]["session_floor"]["pass"])
         # Short windows must not silently green-light the slope gates:
-        # they pass only with the explicit not-evaluated annotation.
+        # they fail and carry the explicit not-evaluated annotation.
         self.assertFalse(payload["slope_window_evaluated"])
-        self.assertIn("not evaluated",
-                      payload["gates"]["rss_late_slope_per_hour"]["note"])
+        for name in ("rss_late_slope_per_hour", "intern_late_slope_per_hour"):
+            self.assertFalse(payload["gates"][name]["pass"])
+            self.assertIn("not evaluated", payload["gates"][name]["note"])
 
     def test_live_flaps_add_to_trips_without_relaxing_other_gates(self):
         meta = smoke_meta(peers=16, total_prefixes=800, live_rounds=4, neighbor_churn=True)
@@ -1104,7 +1115,7 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
                 elif missing == "load_wall_time":
                     del records[-1]["completed_unix"]
                 else:
-                    daemon = daemon_record()
+                    daemon = DAEMON_BANNER + daemon_record()
                 result, payload = run_analyzer(
                     smoke_rows(), smoke_cycles(), meta, daemon=daemon,
                     management=b"".join((json.dumps(r) + "\n").encode() for r in records),
@@ -1383,6 +1394,18 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
                 for defect in gates["management_cadence"]["value"]["defects"]
             )
         )
+        duplicate = management_jsonl(meta).replace(
+            b'"record":"operation"',
+            b'"record":"operation","record":"operation"',
+            1,
+        )
+        result, payload = run_analyzer(
+            smoke_rows(), smoke_cycles(), meta, management=duplicate
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(payload["gates"]["management_evidence"]["pass"])
+        self.assertIn("malformed JSON",
+                      " ".join(payload["gates"]["management_evidence"]["value"]["errors"]))
 
     def test_management_operation_failure_dispositions_fail(self):
         # `timeout` is an availability miss; its rules are pinned below.
@@ -1546,7 +1569,7 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         # window to 1122. Other settlement kinds do not.
         for kind, accepted in (("sighup", True), ("grpc", False), (None, False)):
             with self.subTest(kind=kind):
-                daemon = daemon_record()
+                daemon = DAEMON_BANNER + daemon_record()
                 if kind is not None:
                     daemon += daemon_record(
                         message="runtime config settlement settled",
@@ -1674,20 +1697,57 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("max_prefix_exceeded_total", result.stderr)
 
+    def test_malformed_metadata_and_duplicate_columns_are_input_errors(self):
+        for raw in (b"{broken", b'{"peers": 1, "peers": 2}',
+                    b'{"peers": NaN}'):
+            with self.subTest(raw=raw):
+                result, _ = run_analyzer(smoke_rows(), smoke_cycles(),
+                                         smoke_meta(), meta_bytes=raw)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=[*FIELDS, "rss_mb"],
+                                extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(smoke_rows())
+        result, _ = run_analyzer(smoke_rows(), smoke_cycles(), smoke_meta(),
+                                 csv_text=buffer.getvalue())
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("duplicate samples.csv column", result.stderr)
+
     def test_long_window_evaluates_slopes_and_passes_when_flat(self):
-        result, payload = run_analyzer(long_rows(), long_cycles(), long_meta())
+        result, payload = run_analyzer(long_rows(), long_cycles(), long_meta(),
+                                       min_slope_seconds=None)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(payload["slope_window_evaluated"])
         self.assertTrue(payload["gates"]["rss_late_slope_per_hour"]["pass"])
+        self.assertTrue(payload["gates"]["intern_late_slope_per_hour"]["pass"])
 
     def test_long_window_late_leak_fails_slope_gate(self):
         def leaking(elapsed):
             return 1000.0 + max(0, elapsed - 64800) / 3600 * 20.0
 
         result, payload = run_analyzer(long_rows(rss_of=leaking),
-                                       long_cycles(), long_meta())
+                                       long_cycles(), long_meta(),
+                                       min_slope_seconds=None)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(payload["gates"]["rss_late_slope_per_hour"]["pass"])
+
+    def test_nonfinite_and_single_point_slope_windows_fail(self):
+        cycles = analyzer.parse_cycles(smoke_cycles())
+        meta = smoke_meta()
+        rows = smoke_rows()
+        for row in rows:
+            if float(row["elapsed_sec"]) >= 90:
+                row["elapsed_sec"] = "100"
+        result = analyzer.analyze(rows, cycles, meta, 0)
+        self.assertFalse(result["slope_window_evaluated"])
+        self.assertFalse(result["gates"]["rss_late_slope_per_hour"]["pass"])
+        self.assertFalse(result["gates"]["intern_late_slope_per_hour"]["pass"])
+        self.assertIn("not finite", result["gates"]["rss_late_slope_per_hour"]["note"])
+        single = smoke_rows()[:4]  # late window has only the 90 s point
+        result = analyzer.analyze(single, cycles, meta, 0)
+        self.assertFalse(result["slope_window_evaluated"])
+        self.assertFalse(result["gates"]["rss_late_slope_per_hour"]["pass"])
 
 
 if __name__ == "__main__":

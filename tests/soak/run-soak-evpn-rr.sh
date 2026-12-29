@@ -486,7 +486,8 @@ write_run_json() {
 }
 
 main() {
-    if [[ -e $RUN_JSON || -e $RUN_DIR/probe.jsonl || -e $RUN_DIR/verdict.json ]]; then
+    if [[ -e $RUN_JSON || -e $RUN_DIR/probe.jsonl || -e $RUN_DIR/verdict.json ||
+        -e $SAMPLES_CSV || -e $CYCLES_LOG ]]; then
         echo "error: $RUN_DIR holds an older run" >&2
         exit 2
     fi

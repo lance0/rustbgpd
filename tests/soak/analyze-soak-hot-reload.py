@@ -15,6 +15,7 @@ import argparse
 import csv
 import importlib.util
 import json
+import math
 import re
 import sys
 from collections import Counter
@@ -23,7 +24,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from flagship_daemon_log import analyze_daemon_log, unique_members  # noqa: E402
+from hot_reload_soak import announced_loss  # noqa: E402
+from flagship_daemon_log import (  # noqa: E402
+    analyze_daemon_log, reject_constant, unique_members,
+)
 
 spec = importlib.util.spec_from_file_location("evpn_rr", HERE / "analyze-soak-evpn-rr.py")
 evpn_rr = importlib.util.module_from_spec(spec)
@@ -34,7 +38,6 @@ READYZ_LIMIT_SEC = 1.0
 WAIT_LIMIT_SEC = 1.0
 WAIT_P99_LIMIT_SEC = 0.25
 FALLBACK_SHARE_LIMIT = 0.10
-LOSS_MARGIN_SEC = 5.0
 GAP_LIMIT_SEC = 120.0  # a probe that stopped, not a host that was busy
 RETAINED = "peer entered graceful restart"
 REFUSED_RELOAD = "SIGHUP reload rejected without runtime effect"
@@ -53,7 +56,14 @@ def gate(value, passed, **rest) -> dict:
 
 
 def read_lines(path: Path) -> list[dict]:
-    return [json.loads(line, object_pairs_hook=unique_members) for line in path.read_text(encoding="utf-8").splitlines()]
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        row = json.loads(line, object_pairs_hook=unique_members,
+                         parse_constant=reject_constant)
+        if not isinstance(row, dict):
+            raise ValueError(f"{path.name}: record is not an object")
+        rows.append(row)
+    return rows
 
 
 def percentile(values: list[float], share: float) -> float:
@@ -90,13 +100,7 @@ def waits(rows: list[dict], ops: list[dict], ends: list[dict], limit: float, p99
 def session_losses(events: list[dict], probe: list[dict], ops: list[dict]) -> dict:
     """Each loss that the router did not start needs an operation that announced it."""
     losses = [e for e in events + probe if e["event"] == "loss"]
-    unexplained = [
-        loss for loss in losses
-        if not any(
-            loss["peer"] in o["announced"] and o["start"] <= loss["t"] and loss["since"] <= o["end"] + LOSS_MARGIN_SEC
-            for o in ops
-        )
-    ]
+    unexplained = [loss for loss in losses if not announced_loss(loss, ops)]
     return gate(len(unexplained), not unexplained, limit=0, announced=len(losses) - len(unexplained), examples=unexplained[:10])
 
 
@@ -195,7 +199,7 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     gates["unrelated_client"] = waits([p for p in probe if p["event"] == "wait"], ops, end, WAIT_LIMIT_SEC, WAIT_P99_LIMIT_SEC)
     gates["allocated_late_slope_per_hour"] = evpn_rr.allocated_slope_gate(rows, MIN_SLOPE_SECONDS)
     planned = PlannedErrors(ops)
-    log = gates["daemon_log"] = analyze_daemon_log(run, planned)
+    log = gates["daemon_log"] = analyze_daemon_log(run, planned, require_banner=True)
     lost = re.search(r"^bgp_log_lines_dropped_total (\S+)$", metrics, re.M)
     log["value"].update(refused_reloads_without_error=planned.open, dropped_lines=float(lost[1]) if lost else None)
     log["pass"] = log["pass"] and not planned.open and log["value"]["dropped_lines"] == 0
@@ -264,8 +268,10 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     rss = [(float(r["elapsed_sec"]) / 3600, float(r["rss_mb"])) for r in rows]
     late = [p for p in rss if p[0] >= 0.75 * rss[-1][0]] if rss else []
     quarters: list[list[float]] = [[], [], [], []]
+    span = float(rows[-1]["elapsed_sec"])
     for r in rows:
-        quarters[min(3, int(4 * float(r["elapsed_sec"]) / float(rows[-1]["elapsed_sec"])))].append(float(r["allocated_mb"]))
+        quarter = min(3, int(4 * float(r["elapsed_sec"]) / span)) if span else 0
+        quarters[quarter].append(float(r["allocated_mb"]))
     return {
         "verdict": "pass" if all(g["pass"] for g in gates.values()) else "fail",
         "rounds": len(rounds),
@@ -286,16 +292,29 @@ def main() -> int:
     args = parser.parse_args()
     run = Path(args.run_dir)
     try:
-        meta = json.loads((run / "run.json").read_text(encoding="utf-8"), object_pairs_hook=unique_members)
+        meta = json.loads((run / "run.json").read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_members,
+                          parse_constant=reject_constant)
+        if not isinstance(meta, dict):
+            raise ValueError("run.json is not an object")
         for key in ("soak_seconds", "sample_interval_sec", "round_limit_sec"):
             if type(meta.get(key)) is not int or meta[key] <= 0:
                 raise ValueError(f"run.json has no positive integer {key}")
         events, probe = read_lines(run / "events.jsonl"), read_lines(run / "probe.jsonl")
         with (run / "samples.csv").open(newline="", encoding="utf-8") as f:
-            rows = list(csv.DictReader(f))
-        if not rows or not all(float(r["allocated_mb"]) > 0 and float(r["rss_mb"]) > 0 for r in rows):
+            reader = csv.DictReader(f)
+            columns = reader.fieldnames or []
+            if len(columns) != len(set(columns)):
+                raise ValueError("duplicate samples.csv column")
+            rows = list(reader)
+        if not rows or not all(
+                math.isfinite(float(r["allocated_mb"])) and float(r["allocated_mb"]) > 0
+                and math.isfinite(float(r["rss_mb"])) and float(r["rss_mb"]) > 0
+                for r in rows):
             raise ValueError("samples.csv has no rows or a row without memory values")
-        if any(float(a["elapsed_sec"]) >= float(b["elapsed_sec"]) for a, b in zip(rows, rows[1:])):
+        elapsed_values = [float(r["elapsed_sec"]) for r in rows]
+        if (not all(math.isfinite(value) and value >= 0 for value in elapsed_values)
+                or any(a >= b for a, b in zip(elapsed_values, elapsed_values[1:]))):
             raise ValueError("sample times must increase")
         result = analyze(run, meta, events, probe, rows, (run / "metrics.prom").read_text(encoding="utf-8"))
     except (OSError, ValueError, KeyError, TypeError) as e:

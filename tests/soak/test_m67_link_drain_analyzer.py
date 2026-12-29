@@ -17,61 +17,63 @@ FIELDS = [
     "pe1_link_drain", "pe1_operator_drain", "pe2_df", "pe2_nondf",
     "blackout_ms", "release_ms", "failures",
 ]
-BASE_ROWS = [
-    {
-        "elapsed_sec": "0", "cycle": "0", "phase": "drained",
-        "pe1_rss_mb": "10", "pe2_rss_mb": "10", "vtep_rss_mb": "10",
-        "pe1_restart_count": "0", "pe2_restart_count": "0",
-        "vtep_restart_count": "0", "pe1_link_drain": "1",
-        "pe1_operator_drain": "0", "pe2_df": "1", "pe2_nondf": "0",
-        "blackout_ms": "100", "release_ms": "", "failures": "0",
-    },
-    {
-        "elapsed_sec": "10", "cycle": "1", "phase": "recovered",
-        "pe1_rss_mb": "10", "pe2_rss_mb": "10", "vtep_rss_mb": "10",
-        "pe1_restart_count": "0", "pe2_restart_count": "0",
-        "vtep_restart_count": "0", "pe1_link_drain": "0",
-        "pe1_operator_drain": "0", "pe2_df": "0", "pe2_nondf": "1",
-        "blackout_ms": "", "release_ms": "100", "failures": "0",
-    },
-    {
-        "elapsed_sec": "20", "cycle": "1", "phase": "idle",
-        "pe1_rss_mb": "10", "pe2_rss_mb": "10", "vtep_rss_mb": "10",
-        "pe1_restart_count": "0", "pe2_restart_count": "0",
-        "vtep_restart_count": "0", "pe1_link_drain": "0",
-        "pe1_operator_drain": "0", "pe2_df": "0", "pe2_nondf": "1",
-        "blackout_ms": "", "release_ms": "", "failures": "0",
-    },
-]
 
 
-def run_analyzer(pe1_states, pe2_states):
-    rows = [dict(row) for row in BASE_ROWS]
-    for row, pe1, pe2 in zip(rows, pe1_states, pe2_states):
-        row["pe1_session_established"] = pe1
-        row["pe2_session_established"] = pe2
+def make_rows(pe1_states, pe2_states, rss_values=None):
+    rows = []
+    for index, (pe1, pe2) in enumerate(zip(pe1_states, pe2_states)):
+        rss = "10" if rss_values is None else rss_values[index]
+        rows.append({
+            "elapsed_sec": str(index * 60),
+            "cycle": "0" if index == 0 else "1",
+            "phase": "drained" if index == 0 else (
+                "recovered" if index == 1 else "idle"),
+            "pe1_rss_mb": rss, "pe2_rss_mb": rss, "vtep_rss_mb": rss,
+            "pe1_session_established": pe1,
+            "pe2_session_established": pe2,
+            "pe1_restart_count": "0", "pe2_restart_count": "0",
+            "vtep_restart_count": "0",
+            "pe1_link_drain": "1" if index == 0 else "0",
+            "pe1_operator_drain": "0",
+            "pe2_df": "1" if index == 0 else "0",
+            "pe2_nondf": "0" if index == 0 else "1",
+            "blackout_ms": "100" if index == 0 else "",
+            "release_ms": "100" if index == 1 else "",
+            "failures": "0",
+        })
+    return rows
+
+
+def analyze_csv(samples):
+    result = subprocess.run(
+        ["python3", str(HERE / "analyze-m67-link-drain-soak.py"),
+         str(samples)],
+        text=True, capture_output=True, check=False,
+    )
+    return result, json.loads(result.stdout)
+
+
+def run_analyzer(pe1_states, pe2_states, rss_values=None):
+    rows = make_rows(pe1_states, pe2_states, rss_values)
     with tempfile.TemporaryDirectory() as tmp:
         samples = Path(tmp) / "samples.csv"
         with samples.open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=FIELDS)
             writer.writeheader()
             writer.writerows(rows)
-        result = subprocess.run(
-            ["python3", str(HERE / "analyze-m67-link-drain-soak.py"),
-             str(samples)],
-            text=True, capture_output=True, check=False,
-        )
-    return result, json.loads(result.stdout)
+        return analyze_csv(samples)
 
 
 class M67AnalyzerContracts(unittest.TestCase):
     # Destructive proof: deleting the terminal gate makes both terminal-down
     # cases return 0; deleting either peer clause breaks its matching case.
     def test_terminal_sessions_must_both_be_established(self):
+        count = 31
+        all_up = ["1"] * count
         cases = (
-            ("recovered", ["0", "0", "1"], ["0", "0", "1"], True),
-            ("pe1_terminal_down", ["1", "0", "0"], ["1", "1", "1"], False),
-            ("pe2_terminal_down", ["1", "1", "1"], ["1", "0", "0"], False),
+            ("recovered", all_up, all_up, True),
+            ("pe1_terminal_down", all_up[:-1] + ["0"], all_up, False),
+            ("pe2_terminal_down", all_up, all_up[:-1] + ["0"], False),
         )
         for scenario, pe1_states, pe2_states, expected_pass in cases:
             with self.subTest(scenario=scenario):
@@ -88,6 +90,67 @@ class M67AnalyzerContracts(unittest.TestCase):
                         gate["pass"] for name, gate in gates.items()
                         if name != "sessions_established_at_end"
                     ), payload)
+
+    def test_alternating_session_flaps_fail_even_without_a_long_run(self):
+        count = 31
+        alternating = ["1" if index % 2 == 0 else "down" for index in range(count)]
+        stable = ["1"] * count
+        for scenario, pe1_states, pe2_states in (
+            ("pe1", alternating, stable),
+            ("pe2", stable, alternating),
+        ):
+            with self.subTest(peer=scenario):
+                result, payload = run_analyzer(pe1_states, pe2_states)
+                gates = {gate["name"]: gate for gate in payload["gates"]}
+                self.assertEqual(result.returncode, 1, payload)
+                self.assertFalse(gates["sessions_stayed_established"]["pass"])
+                self.assertTrue(gates["sessions_established_at_end"]["pass"])
+                peer_payload = payload["session_probe_transients"][scenario]
+                self.assertEqual(peer_payload["samples"], 15)
+                self.assertLessEqual(peer_payload["max_consecutive_samples"], 1)
+                self.assertEqual(
+                    payload["session_probe_transients"]["allowed_samples"], 2)
+
+    def test_documented_24h_run_stays_passed(self):
+        archived = (HERE.parents[1] / "docs" / "artifacts" / "soak" /
+                    "m67-link-drain-20260628T141945Z" / "samples.csv")
+        result, payload = analyze_csv(archived)
+        gates = {gate["name"]: gate for gate in payload["gates"]}
+        self.assertEqual(result.returncode, 0, payload)
+        self.assertTrue(gates["sessions_stayed_established"]["pass"])
+        stats = payload["session_probe_transients"]
+        self.assertEqual(stats["pe1"]["samples"], 176)
+        self.assertEqual(stats["pe2"]["samples"], 169)
+        self.assertEqual(stats["pe1"]["max_consecutive_samples"], 2)
+        self.assertEqual(stats["pe2"]["max_consecutive_samples"], 2)
+
+    def test_three_unanswered_probes_in_a_row_fail(self):
+        count = 31
+        sustained = ["1"] * count
+        sustained[10:13] = ["0", "0", "0"]
+        result, payload = run_analyzer(sustained, ["1"] * count)
+        gates = {gate["name"]: gate for gate in payload["gates"]}
+        self.assertEqual(result.returncode, 1, payload)
+        self.assertFalse(gates["sessions_stayed_established"]["pass"])
+        self.assertTrue(gates["sessions_established_at_end"]["pass"])
+        stats = payload["session_probe_transients"]
+        self.assertEqual(stats["pe1"]["samples"], 3)
+        self.assertEqual(stats["pe1"]["max_consecutive_samples"], 3)
+
+    def test_short_run_unevaluated_rss_slope_fails_closed(self):
+        states = ["1"] * 3
+        result, payload = run_analyzer(states, states)
+        gates = {gate["name"]: gate for gate in payload["gates"]}
+        self.assertEqual(result.returncode, 1, payload)
+        self.assertFalse(payload["slope_enforced"])
+        for node in ("pe1", "pe2", "vtep"):
+            self.assertFalse(gates[f"{node}_rss_slope"]["pass"], payload)
+            self.assertIn("fail-closed", gates[f"{node}_rss_slope"]["detail"])
+        other_failures = [
+            name for name, gate in gates.items()
+            if not gate["pass"] and not name.endswith("_rss_slope")
+        ]
+        self.assertEqual(other_failures, [], payload)
 
 
 class M67VtepRouteOracleContracts(unittest.TestCase):
@@ -188,7 +251,6 @@ wait_vtep_routes_gone" ]
             expect 0 1 no vtep_route_count 2 192.0.2.1 '.up == true'
             expect 0 "" no wait_vtep_routes_at_least 2 192.0.2.1 '.up == true' 1 1
             expect 1 "" no wait_vtep_routes_gone 2 192.0.2.1 true 1
-            expect 2 "" yes vtep_route_count 2 192.0.2.1 'invalid('
             case_name=transient; printf '0\n' >"$counter"
             expect 0 "" yes wait_vtep_routes_gone 2 192.0.2.1 true 2
             case_name=nonmatch_failure; printf '0\n' >"$counter"

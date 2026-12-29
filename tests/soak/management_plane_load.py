@@ -249,6 +249,9 @@ def doctor_failed_checks(value: object) -> Optional[list[str]]:
             return None
     if not isinstance(value.get("ok"), bool):
         return None
+    any_failure = any(check["status"] == "fail" for check in checks)
+    if value["ok"] != (not any_failure):
+        return None
     return [
         check["name"]
         for check in checks

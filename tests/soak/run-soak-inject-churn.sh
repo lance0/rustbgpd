@@ -644,6 +644,10 @@ run_churn_cycle() {
 }
 
 main() {
+    if [[ -e "$RUN_DIR/run.json" || -e "$RUN_DIR/samples.csv" || -e "$RUN_DIR/verdict.json" ]]; then
+        log "ERROR: $RUN_DIR holds an older run"
+        exit 2
+    fi
     mkdir -p "$RUN_DIR"
     exec > >(tee -a "$SOAK_LOG") 2>&1
     acquire_rustbgpd_host_lock

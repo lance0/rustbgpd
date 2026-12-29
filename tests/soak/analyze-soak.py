@@ -78,20 +78,20 @@ def safe_float(s: Optional[str]) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
-def first_nonnone_int(rows: list[dict], col: str) -> int:
+def first_nonnone_int(rows: list[dict], col: str) -> Optional[int]:
     for r in rows:
         v = safe_int(r.get(col))
         if v is not None:
             return v
-    return 0
+    return None
 
 
-def last_nonnone_int(rows: list[dict], col: str) -> int:
+def last_nonnone_int(rows: list[dict], col: str) -> Optional[int]:
     for r in reversed(rows):
         v = safe_int(r.get(col))
         if v is not None:
             return v
-    return 0
+    return None
 
 
 def detect_restart(rows: list[dict]) -> bool:
@@ -112,7 +112,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("csv", help="path to samples.csv")
     ap.add_argument(
-        "--monitor-json", help="optional path to monitor.json (informational)"
+        "--monitor-json",
+        help="path to monitor.json (required gate evidence)",
     )
     ap.add_argument(
         "--warmup-sec",
@@ -213,22 +214,51 @@ def main() -> int:
     mem_first = all_mem[0] if all_mem else float("nan")
     mem_last = all_mem[-1] if all_mem else float("nan")
 
+    # Counter evidence must be complete; a missing or non-numeric cell is a
+    # missing observation, not a zero delta.
+    counter_columns = (
+        "session_flaps_total",
+        "outbound_drops_total",
+        "msgs_sent_total",
+        "msgs_recv_total",
+    )
+    counter_invalid = {}
+    for col in counter_columns:
+        bad = 0
+        for r in rows:
+            value = safe_int(r.get(col))
+            if value is None or value < 0:
+                bad += 1
+        if bad:
+            counter_invalid[col] = bad
+
+    missing_mem = sum(1 for r in rows if safe_float(r.get("mem_mb")) is None)
+
     # Counter deltas — first to last non-NaN sample.
     flap_first = first_nonnone_int(rows, "session_flaps_total")
     flap_last = last_nonnone_int(rows, "session_flaps_total")
-    flap_delta = flap_last - flap_first
+    flap_delta = (
+        None
+        if flap_first is None or flap_last is None
+        else flap_last - flap_first
+    )
 
     drop_first = first_nonnone_int(rows, "outbound_drops_total")
     drop_last = last_nonnone_int(rows, "outbound_drops_total")
-    drop_delta = drop_last - drop_first
+    drop_delta = (
+        None
+        if drop_first is None or drop_last is None
+        else drop_last - drop_first
+    )
 
     msgs_sent_first = first_nonnone_int(rows, "msgs_sent_total")
     msgs_sent_last = last_nonnone_int(rows, "msgs_sent_total")
     msgs_recv_first = first_nonnone_int(rows, "msgs_recv_total")
     msgs_recv_last = last_nonnone_int(rows, "msgs_recv_total")
 
-    # gRPC health rollup.
-    grpc_failures = sum(1 for r in rows if r.get("grpc_ok") == "0")
+    # gRPC health rollup: anything other than an explicit healthy "1" is a
+    # failure, including missing or malformed cells.
+    grpc_failures = sum(1 for r in rows if r.get("grpc_ok") != "1")
 
     terminal_sessions = rows[-1].get("bgp_sessions_established")
     terminal_sessions_healthy = terminal_sessions == "1"
@@ -241,16 +271,84 @@ def main() -> int:
             f"terminal BGP session evidence unavailable or invalid: {terminal_sessions!r}"
         )
 
-    # Daemon unhealthy at end: last 3 samples with grpc_ok==0 OR mem_mb==NaN.
+    # Daemon unhealthy at end: last 3 samples with grpc_ok!="1" OR mem_mb==NaN.
     tail = rows[-3:]
     daemon_unhealthy_at_end = len(tail) >= 1 and all(
-        r.get("grpc_ok") == "0" or safe_float(r.get("mem_mb")) is None for r in tail
+        r.get("grpc_ok") != "1" or safe_float(r.get("mem_mb")) is None for r in tail
     )
 
     restart_detected = detect_restart(rows)
 
+    # Monitor evidence is required and must prove convergence.
+    monitor_summary = None
+    monitor_failures: list[str] = []
+    if not args.monitor_json:
+        monitor_failures.append("monitor.json evidence missing (no --monitor-json)")
+    else:
+        try:
+            with open(args.monitor_json) as fh:
+                monitor_raw = fh.read()
+        except OSError as e:
+            monitor_failures.append(f"monitor.json unreadable: {e}")
+        else:
+            if not monitor_raw.strip():
+                monitor_failures.append("monitor.json is empty")
+            else:
+                try:
+                    m = json.loads(monitor_raw)
+                except json.JSONDecodeError as e:
+                    monitor_failures.append(f"monitor.json is invalid JSON: {e}")
+                else:
+                    if not isinstance(m, dict):
+                        monitor_failures.append("monitor.json is not a JSON object")
+                    else:
+                        monitor_summary = {
+                            "converged": m.get("converged"),
+                            "initial_convergence_sec": m.get(
+                                "initial_convergence_sec"
+                            ),
+                            "final_count": m.get("final_count"),
+                            "total_announcements": m.get("total_announcements"),
+                            "total_withdrawals": m.get("total_withdrawals"),
+                            "updates_received": m.get("updates_received"),
+                        }
+                        expected = m.get("expected")
+                        final_count = m.get("final_count")
+                        if m.get("converged") is not True or m.get("timed_out") is not False:
+                            monitor_failures.append("monitor did not converge")
+                        if (
+                            isinstance(expected, bool)
+                            or not isinstance(expected, int)
+                            or expected <= 0
+                        ):
+                            monitor_failures.append(
+                                f"monitor expected count invalid: {expected!r}"
+                            )
+                        if (
+                            isinstance(final_count, bool)
+                            or not isinstance(final_count, int)
+                            or final_count <= 0
+                        ):
+                            monitor_failures.append(
+                                "monitor final_count invalid or <= 0: "
+                                f"{final_count!r}"
+                            )
+                        elif final_count != expected:
+                            monitor_failures.append(
+                                f"monitor final_count {final_count} differs from expected {expected}"
+                            )
+
     # Gate evaluation.
     fails: list[str] = []
+    fails.extend(monitor_failures)
+    for col, bad in counter_invalid.items():
+        fails.append(
+            f"{col} missing or non-numeric on {bad}/{total_samples} sample(s)"
+        )
+    if missing_mem:
+        fails.append(
+            f"mem_mb missing or non-numeric on {missing_mem}/{total_samples} sample(s)"
+        )
     if math.isnan(slope_mb_per_hour):
         fails.append("insufficient steady-state samples for memory regression")
     elif slope_mb_per_hour >= args.slope_fail_mb_per_hour:
@@ -262,12 +360,18 @@ def main() -> int:
         fails.append(
             f"peak memory {mem_max:.1f} MB >= {args.mem_max_fail_mb} MB fail threshold"
         )
-    if flap_delta > 0:
+    if flap_delta is None:
+        fails.append("session flap counter evidence unavailable")
+    elif flap_delta > 0:
         fails.append(f"{flap_delta} session flap(s) accumulated during soak")
-    if drop_delta > 0:
+    if drop_delta is None:
+        fails.append("outbound drop counter evidence unavailable")
+    elif drop_delta > 0:
         fails.append(f"{drop_delta} outbound route drop(s) during soak")
     if grpc_failures > 0:
-        fails.append(f"gRPC health failed on {grpc_failures}/{total_samples} samples")
+        fails.append(
+            f"gRPC health failed or invalid on {grpc_failures}/{total_samples} samples"
+        )
     if not terminal_sessions_healthy:
         fails.append(terminal_sessions_reason)
     if daemon_unhealthy_at_end:
@@ -294,23 +398,6 @@ def main() -> int:
     else:
         verdict = "pass"
 
-    # Optional informational summary from monitor.json.
-    monitor_summary = None
-    if args.monitor_json:
-        try:
-            with open(args.monitor_json) as fh:
-                m = json.load(fh)
-            monitor_summary = {
-                "converged": m.get("converged"),
-                "initial_convergence_sec": m.get("initial_convergence_sec"),
-                "final_count": m.get("final_count"),
-                "total_announcements": m.get("total_announcements"),
-                "total_withdrawals": m.get("total_withdrawals"),
-                "updates_received": m.get("updates_received"),
-            }
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            monitor_summary = None
-
     report = {
         "verdict": verdict,
         "failures": fails,
@@ -334,10 +421,14 @@ def main() -> int:
         "messages": {
             "sent_first": msgs_sent_first,
             "sent_last": msgs_sent_last,
-            "sent_delta": msgs_sent_last - msgs_sent_first,
+            "sent_delta": None
+            if msgs_sent_first is None or msgs_sent_last is None
+            else msgs_sent_last - msgs_sent_first,
             "recv_first": msgs_recv_first,
             "recv_last": msgs_recv_last,
-            "recv_delta": msgs_recv_last - msgs_recv_first,
+            "recv_delta": None
+            if msgs_recv_first is None or msgs_recv_last is None
+            else msgs_recv_last - msgs_recv_first,
         },
         "grpc_health_failures": grpc_failures,
         "terminal_session_health": {
