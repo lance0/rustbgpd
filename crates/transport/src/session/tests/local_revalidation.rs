@@ -2,7 +2,6 @@
 //! over retained input instead of asking the peer for Route Refresh.
 
 use super::*;
-use crate::session::inbound::is_origin_validation_state;
 use crate::{ImportRevalidation, ValidationDelta};
 use rustbgpd_rpki::{AspaRecord, AspaTable, ValidationSnapshot, VrpEntry, VrpTable};
 use tokio::sync::watch;
@@ -343,9 +342,24 @@ async fn retained_attributes_hold_no_spare_capacity() {
 
 #[tokio::test]
 async fn external_ebgp_drops_origin_validation_state_with_validation_retention() {
+    origin_validation_states_with_validation_retention(false, None).await;
+}
+
+#[tokio::test]
+async fn accepted_origin_validation_states_are_normalized_with_validation_retention() {
+    let greatest = rustbgpd_wire::ExtendedCommunity::ORIGIN_VALIDATION_INVALID;
+    origin_validation_states_with_validation_retention(true, Some(greatest)).await;
+}
+
+async fn origin_validation_states_with_validation_retention(
+    accept: bool,
+    kept: Option<rustbgpd_wire::ExtendedCommunity>,
+) {
     let mut f = fixture(vrps(vec![vrp(VALID, 65002)]), deny_invalid(true)).await;
-    assert!(f.session.validation_retention.is_some());
+    f.session.config.accept_origin_validation_state = accept;
     let rt = rustbgpd_wire::ExtendedCommunity::new(0x0002_FDE8_0000_0064);
+    let expected: Vec<_> = kept.into_iter().chain([rt]).collect();
+    assert!(f.session.validation_retention.is_some());
     let update = UpdateMessage::build(
         &[Ipv4NlriEntry {
             path_id: 0,
@@ -359,6 +373,7 @@ async fn external_ebgp_drops_origin_validation_state_with_validation_retention()
             }),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
             PathAttribute::ExtendedCommunities(vec![
+                rustbgpd_wire::ExtendedCommunity::ORIGIN_VALIDATION_VALID,
                 rustbgpd_wire::ExtendedCommunity::ORIGIN_VALIDATION_INVALID,
                 rt,
             ]),
@@ -373,21 +388,13 @@ async fn external_ebgp_drops_origin_validation_state_with_validation_retention()
     else {
         panic!("expected RoutesReceived");
     };
-    let route = &announced[0];
-    assert!(
-        !route.attributes.iter().any(|attr| {
-            attr.extended_communities().is_some_and(|values| {
-                values
-                    .iter()
-                    .any(|value| is_origin_validation_state(*value))
-            })
-        }),
-        "OV community reached the RIB while validation retention was active"
+    assert_eq!(
+        announced[0]
+            .attributes
+            .iter()
+            .find_map(PathAttribute::extended_communities),
+        Some(expected.as_slice())
     );
-    assert!(route.attributes.iter().any(|attr| {
-        attr.extended_communities()
-            .is_some_and(|values| values.contains(&rt))
-    }));
     assert_eq!(f.retained(VALID), Some(true));
 }
 

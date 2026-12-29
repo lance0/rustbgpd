@@ -1,6 +1,143 @@
 use super::*;
 use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
 
+/// 8210bis §7: once a version is negotiated, a PDU with any other version
+/// draws code 8, on either protocol version. Only an Error Report gets no
+/// reply.
+#[tokio::test]
+async fn rfc_rule_other_version_after_negotiation_is_unexpected() {
+    for (negotiated, got) in [
+        (RTR_VERSION_2, 3),
+        (RTR_VERSION_2, 255),
+        (RTR_VERSION_2, 0),
+        (RTR_VERSION, 2),
+        (RTR_VERSION, 3),
+    ] {
+        for pdu_type in [
+            crate::rtr_codec::PDU_SERIAL_NOTIFY,
+            crate::rtr_codec::PDU_ERROR_REPORT,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (tx, mut rx) = updates(8);
+            let task = tokio::spawn(zero_retry_client(listener.local_addr().unwrap(), tx).run());
+            let mut stream = if negotiated == RTR_VERSION {
+                establish_v1_epoch(&listener, &mut rx, 3600).await
+            } else {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                establish_epoch_with_timers(&mut stream, &mut rx, 5, 3600).await;
+                stream
+            };
+
+            let mut frame = vec![got, pdu_type, 0, 7, 0, 0, 0, 12, 0, 0, 0, 101];
+            if pdu_type == crate::rtr_codec::PDU_ERROR_REPORT {
+                frame = vec![got, pdu_type, 0, 8, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0];
+            }
+            stream.write_all(&frame).await.unwrap();
+            let mut reply = Vec::new();
+            timeout(Duration::from_secs(10), stream.read_to_end(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut expected = Vec::new();
+            if pdu_type == crate::rtr_codec::PDU_SERIAL_NOTIFY {
+                RtrPdu::ErrorReport {
+                    code: 8,
+                    pdu: frame,
+                    text: "unexpected protocol version".to_owned(),
+                }
+                .encode_with_version(&mut expected, negotiated)
+                .unwrap();
+            }
+            assert_eq!(reply, expected, "v{negotiated} session, v{got} PDU");
+            assert!(rx.try_recv().is_err(), "the held data must stay");
+            task.abort();
+        }
+    }
+}
+
+/// Deliberate difference from RFC 8210 and 8210bis §5.1, which require code
+/// 0 and a flush: a Serial Notify with a new session ID on an idle session
+/// brings a Reset Query on the same connection. The held data stays until
+/// the full table of the new session replaces it.
+#[tokio::test]
+async fn changed_session_notify_resynchronizes_without_a_flush() {
+    for version in [RTR_VERSION, RTR_VERSION_2] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut rx) = updates(8);
+        let task = tokio::spawn(zero_retry_client(listener.local_addr().unwrap(), tx).run());
+        let mut stream = if version == RTR_VERSION {
+            establish_v1_epoch(&listener, &mut rx, 3600).await
+        } else {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            establish_epoch_with_timers(&mut stream, &mut rx, 5, 3600).await;
+            stream
+        };
+
+        let notify = RtrPdu::SerialNotify {
+            session_id: 8,
+            serial: 1,
+        };
+        write_pdu_version(&mut stream, notify, version).await;
+        let reply = timeout(Duration::from_secs(10), read_pdu_with_version(&mut stream)).await;
+        assert_eq!(reply.unwrap(), (version, RtrPdu::ResetQuery));
+        assert!(rx.try_recv().is_err(), "the held data must stay");
+
+        write_pdus_version(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 8 },
+                RtrPdu::EndOfData {
+                    session_id: 8,
+                    serial: 1,
+                    refresh: 60,
+                    retry: 5,
+                    expire: 3600,
+                },
+            ],
+            version,
+        )
+        .await;
+        assert!(matches!(
+            timeout(Duration::from_secs(10), rx.recv()).await.unwrap(),
+            Some(VrpUpdate::FullTable { .. })
+        ));
+        task.abort();
+    }
+}
+
+/// Deliberate difference from 8210bis §9.2 (SHOULD retry at the default
+/// interval): after a Cache Shutdown the data is flushed at once, and the
+/// retry interval that the cache last supplied stays in use.
+#[tokio::test(start_paused = true)]
+async fn cache_shutdown_flushes_and_keeps_the_supplied_retry_interval() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let (tx, mut rx) = updates(8);
+    let client = RtrClient::new(test_config(server, 60, 600, 3600), tx);
+    let task = tokio::spawn(client.run());
+    let (mut stream, _) = listener.accept().await.unwrap();
+    establish_epoch_with_timers(&mut stream, &mut rx, 5, 3600).await;
+    write_pdu(
+        &mut stream,
+        RtrPdu::ErrorReport {
+            code: 13,
+            pdu: vec![],
+            text: String::new(),
+        },
+    )
+    .await;
+    assert_eq!(rx.recv().await, Some(VrpUpdate::ServerDown { server }));
+    let flushed = TokioInstant::now();
+    let (mut retry, _) = listener.accept().await.unwrap();
+    assert_eq!(read_pdu(&mut retry).await, RtrPdu::ResetQuery);
+    task.abort();
+    let waited = flushed.elapsed();
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(10)).contains(&waited),
+        "retried after {waited:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn rfc_fix_unexpected_identity_conflicts_report_close_and_flush() {
     for (during_fetch, offending) in [
@@ -328,6 +465,56 @@ fn response(body: &[RtrPdu], serial: u32) -> Vec<u8> {
         pdu.encode_with_version(&mut buf, RTR_VERSION_2).unwrap();
     }
     buf
+}
+
+/// Only bit zero selects announcement or withdrawal (8210bis §5.1, §5.12).
+#[tokio::test]
+async fn aspa_ignores_reserved_flags_in_full_and_incremental_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let (tx, mut updates) = updates(8);
+    let task = tokio::spawn(zero_retry_client(server, tx).run());
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let aspa = |flags, provider_asns| RtrPdu::Aspa {
+        flags,
+        customer_asn: 65001,
+        provider_asns,
+    };
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        let full = response(&[aspa(0xff, vec![65002])], 100);
+        stream.write_all(&full).await.unwrap();
+        assert_eq!(
+            updates.recv().await,
+            Some(VrpUpdate::FullTable {
+                server,
+                entries: vec![],
+                aspa_records: vec![AspaRecord {
+                    customer_asn: 65001,
+                    provider_asns: vec![65002],
+                }],
+            })
+        );
+        notify_and_expect_serial_query(&mut stream, 101, 100).await;
+        let delta = response(&[aspa(0xfe, vec![])], 101);
+        stream.write_all(&delta).await.unwrap();
+        assert_eq!(
+            updates.recv().await,
+            Some(VrpUpdate::IncrementalUpdate {
+                server,
+                announced: vec![],
+                withdrawn: vec![],
+                aspa_announced: vec![],
+                aspa_withdrawn: vec![AspaRecord {
+                    customer_asn: 65001,
+                    provider_asns: vec![],
+                }],
+            })
+        );
+    })
+    .await
+    .expect("ASPA update did not reach the manager");
+    task.abort();
 }
 
 /// The client reports a PDU of `bad` with `code`, if any, and closes.

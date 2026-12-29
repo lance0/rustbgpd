@@ -2226,10 +2226,10 @@ fn teardown_report(
             Vec::new(),
             "transaction stalled",
         )),
-        // §7: a PDU with a Protocol Version different from the
-        // negotiated one → code 8 ("Unexpected Protocol Version") for a
-        // known-but-wrong version, code 4 ("Unsupported Protocol
-        // Version") for a version this implementation does not know.
+        // §7: after negotiation, any other Protocol Version → code 8
+        // ("Unexpected Protocol Version"). Before it, a version this
+        // implementation does not know → code 4 ("Unsupported Protocol
+        // Version").
         RtrError::VersionMismatch { expected, got } => {
             if offending_is_error_report {
                 return None;
@@ -2243,7 +2243,7 @@ fn teardown_report(
             if !negotiated && got < expected {
                 return None;
             }
-            let (code, text) = if matches!(got, 0..=2) {
+            let (code, text) = if negotiated || matches!(got, 0..=2) {
                 (8, "unexpected protocol version")
             } else {
                 (4, "unsupported protocol version")
@@ -7082,7 +7082,8 @@ mod tests {
 
         for (got_version, expected_code, expected_text) in [
             (RTR_VERSION, 8, "unexpected protocol version"),
-            (3, 4, "unsupported protocol version"),
+            (3, 8, "unexpected protocol version"),
+            (255, 8, "unexpected protocol version"),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();

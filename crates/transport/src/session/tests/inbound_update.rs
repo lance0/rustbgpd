@@ -1352,6 +1352,105 @@ async fn rfc_rule_rov_neither_adopts_ibgp_tags_nor_synthesizes_them() {
     }
 }
 
+/// RFC 8097 §2: keep only the greatest defined state and discard undefined
+/// ones, whatever their order and Reserved octets. Other communities keep
+/// their order, and an emptied attribute is omitted.
+#[tokio::test]
+async fn rfc_rule_accepted_origin_validation_states_are_normalized() {
+    let ov = |value: u64| ExtendedCommunity::new(0x4300_0000_0000_0000 | value);
+    let rt = ExtendedCommunity::new(0x0002_fde8_0000_0064);
+    // Same type octet with another subtype, and the transitive variant.
+    let near = [
+        ExtendedCommunity::new(0x4301_0000_0000_0003),
+        ExtendedCommunity::new(0x0300_0000_0000_0003),
+    ];
+    for (received, kept) in [
+        (vec![ov(3), rt], vec![rt]),
+        (vec![ov(3)], vec![]),
+        (vec![ov(255), ov(1), ov(3), rt], vec![ov(1), rt]),
+        (vec![ov(0), ov(2), ov(1)], vec![ov(2)]),
+        (vec![ov(2), rt, ov(2)], vec![ov(2), rt]),
+        (vec![rt, ov(0x0100), ov(1)], vec![rt, ov(1)]),
+        (vec![ov(0x0102), ov(1)], vec![ov(0x0102)]),
+        (vec![ov(0)], vec![ov(0)]),
+        (
+            vec![near[0], rt, near[1], rt],
+            vec![near[0], rt, near[1], rt],
+        ),
+    ] {
+        for (peer_asn, accept) in [(65001, false), (65002, true)] {
+            for partial in [false, true] {
+                let (mut session, mut rx) = make_test_session_with_rib(65001, peer_asn);
+                session.config.accept_origin_validation_state = accept;
+                let attr = if partial {
+                    PathAttribute::ExtendedCommunitiesPartial(received.clone())
+                } else {
+                    PathAttribute::ExtendedCommunities(received.clone())
+                };
+                let route =
+                    receive_with_rr_attributes(&mut session, &mut rx, peer_asn, vec![attr]).await;
+                let actual = route
+                    .attributes
+                    .iter()
+                    .find_map(PathAttribute::extended_communities);
+                assert_eq!(
+                    actual,
+                    (!kept.is_empty()).then_some(kept.as_slice()),
+                    "received {received:?} from AS {peer_asn}, partial={partial}"
+                );
+            }
+        }
+    }
+}
+
+/// RFC 7947 §2.2.4: a route server does not modify its clients' communities.
+#[tokio::test]
+async fn route_server_client_origin_validation_states_are_unmodified() {
+    let received = vec![
+        ExtendedCommunity::ORIGIN_VALIDATION_VALID,
+        ExtendedCommunity::new(0x4300_0000_0000_0003),
+        ExtendedCommunity::ORIGIN_VALIDATION_INVALID,
+    ];
+    let (mut session, mut rx) = make_test_session_with_rib(65001, 65002);
+    session.config.route_server_client = true;
+    let attr = PathAttribute::ExtendedCommunities(received.clone());
+    let route = receive_with_rr_attributes(&mut session, &mut rx, 65002, vec![attr]).await;
+    assert_eq!(
+        route
+            .attributes
+            .iter()
+            .find_map(PathAttribute::extended_communities),
+        Some(received.as_slice())
+    );
+}
+
+#[tokio::test]
+async fn origin_validation_states_are_normalized_for_mp_families() {
+    let (mut session, mut rx) = make_test_session_with_rib(65001, 65002);
+    session.config.accept_origin_validation_state = true;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::MplsVpn)];
+    install_test_negotiated_session(&mut session, negotiated);
+    let mut update = super::otc::otc_test_vpn_update(None);
+    let mut attributes = update.path_attributes.to_vec();
+    attributes.extend([0xc0, 16, 24]);
+    for state in [0, 2, 3] {
+        attributes.extend([0x43, 0, 0, 0, 0, 0, 0, state]);
+    }
+    update.path_attributes = Bytes::from(attributes);
+    session.process_update(update).await;
+    let RibUpdate::VpnRoutesReceived { announced, .. } = rx.try_recv().unwrap() else {
+        panic!("expected VpnRoutesReceived");
+    };
+    assert_eq!(
+        announced[0]
+            .attributes
+            .iter()
+            .find_map(PathAttribute::extended_communities),
+        Some([ExtendedCommunity::ORIGIN_VALIDATION_INVALID].as_slice())
+    );
+}
+
 #[tokio::test]
 async fn origin_validation_state_controls_keep_the_community() {
     for partial in [false, true] {

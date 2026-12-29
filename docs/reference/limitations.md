@@ -48,7 +48,11 @@ out of alpha.
   Both pin the API shape only, with no forwarding guarantee. RFC 9117
   feasibility validation of received rules remains alpha and is opt-in
   (`[flowspec] validation = "rfc9117"`; the default is `"off"`); see
-  [ADR-0135](../adr/0135-flowspec-feasibility.md). IPv4/IPv6 VPN FlowSpec
+  [ADR-0135](../adr/0135-flowspec-feasibility.md). Even when enabled, the
+  check covers the rule's destination, not the origin AS of a `redirect_ip`
+  target. A feasible rule can carry a redirect to a prefix originated by a
+  different AS. See [FlowSpec validation](rfc-notes.md#rfc-89558956--flowspec).
+  IPv4/IPv6 VPN FlowSpec
   (SAFI 134) supports opt-in controller origination with explicit RD/RT
   scope, outside v1; see the [VPN API contract](api.md#vpn-flowspec-controller-api).
   Received VPN rules are decoded and discarded, with no default-unicast
@@ -120,7 +124,13 @@ The reflector implements scoped
 [SRv6 service framing](path-attribute-registry.md#srv6-service-framing-within-prefix-sid)
 and [eligibility](path-attribute-registry.md#srv6-service-eligibility) checks,
 with unchanged-next-hop reflection of eligible raw attributes. SRv6 PE import,
-service origination, next-hop rewriting, and forwarding remain unimplemented.
+service origination and forwarding remain unimplemented. Ordinary global
+unicast next-hop changes do not update the Service SID or remove unknown
+nested extensions as described in RFC 9252 §2. Keep the next hop unchanged
+when relaying these routes.
+There is no export match specific to SRv6 Service TLVs. Use separate
+families or route targets to keep these routes away from peers that
+would interpret a transposed SID as an MPLS label (RFC 9252 §3.2.1).
 Inspection views show an optional
 [`reconstructed_sid`](api.md#prefix-sid-inspection-on-vpn-and-evpn-routes)
 when a single route supplies an unambiguous Function transposition;

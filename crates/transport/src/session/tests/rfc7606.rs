@@ -1386,7 +1386,12 @@ async fn assigned_opaque_attributes_reach_rib_while_edge_metadata_is_absent() {
     rfc7606_drain(&mut rib_rx);
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 42), 32);
     let values = [
-        (34_u8, vec![0, 2, 0x5a, 0xa5, 0, 6]),
+        // RFC 9012 §3.1: preserve the endpoint's four reserved octets.
+        (
+            23_u8,
+            vec![0, 2, 0, 12, 6, 10, 1, 2, 3, 4, 0, 1, 192, 0, 2, 1],
+        ),
+        (34, vec![0, 2, 0x5a, 0xa5, 0, 6]),
         (36_u8, vec![1, 0, 0, 0, 0, 0, 0, 0]),
         (37, vec![2, 0, 4, 1, 99, 0, 0]),
         (38, vec![1, 0, 0, 0, 1, 1, 4, 192, 0, 2, 1]),
@@ -1398,6 +1403,10 @@ async fn assigned_opaque_attributes_reach_rib_while_edge_metadata_is_absent() {
         extra.extend([0xc0, *code, u8::try_from(value.len()).unwrap()]);
         extra.extend(value);
     }
+    // RFC 9012 §4.3: a relay must not clear received Color flags.
+    let color = 0x030b_a55a_0000_002a_u64;
+    extra.extend([0xc0, 16, 8]);
+    extra.extend(color.to_be_bytes());
     extra.extend([0x80, 24, 1, 0xbb]);
     extra.extend([0x80, 42, 1, 0xaa]);
     session
@@ -1440,6 +1449,13 @@ async fn assigned_opaque_attributes_reach_rib_while_edge_metadata_is_absent() {
         panic!("expected outbound UPDATE");
     };
     let parsed = egress.parse(true, false, &[]).unwrap();
+    assert_eq!(
+        parsed
+            .attributes
+            .iter()
+            .find_map(PathAttribute::extended_communities),
+        Some([rustbgpd_wire::ExtendedCommunity::new(color)].as_slice())
+    );
     for (code, value) in &values {
         let Some(PathAttribute::Unknown(raw)) = parsed
             .attributes

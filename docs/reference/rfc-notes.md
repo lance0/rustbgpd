@@ -62,7 +62,8 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   a different path or reject it as a loop. Limit prepends to eBGP export
   and set preference on import from external peers, before path selection.
 - **Origin validation (RFC 6811 §3, RFC 9324 §4, RFC 8893 §§1, 4).**
-  Policy can match the validation state but cannot assign it. Put exceptions
+  RFC 6811 §3 requires both matching and setting validation state.
+  Policy can match the state but cannot assign it. Put exceptions
   in the decision rules and run origin checks before unrelated rules that
   can end evaluation. Export matches the stored verdict, even if later edits
   change the origin AS. To filter on the advertised origin, preserve the
@@ -74,6 +75,11 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   IPv6 unicast routes (SAFI 4) are not checked against RPKI data. Import and
   export policy always sees `not found` for them, so a rule that rejects
   `invalid` never matches. Filter these routes by prefix and origin AS.
+- **Other families (RFC 8481 §4).** Do not assume every family carries
+  a stored origin verdict. VPN and EVPN routes do not. For FlowSpec,
+  import policy can check the destination prefix, but the rule does not
+  retain that result. Export policy sees `not found`. RTC membership
+  and BGP-LS topology objects are not unicast origin claims.
 - **Expired RPKI data (RFC 8210 §6).** Routes keep their previous validation
   state until the RIB has applied an expiry. If the RIB is still busy with
   an earlier table change, a later expiry waits for it, so expired data can
@@ -1290,6 +1296,10 @@ does not make retained routes' stale next hops reachable.
 
 ## RFC 4684 — RT-Constrain membership matching
 
+Filter incoming membership routes as well as outgoing VPN routes (§8).
+A peer that advertises a default membership requests every Route Target.
+Membership is not authorization to receive the matching routes.
+
 - A membership NLRI is a 4-octet origin AS followed by up to 64 bits of
   Route Target prefix. Matching compares only the Route Target bits after
   the origin AS (§4, §6): the origin AS identifies the source of the
@@ -1520,8 +1530,9 @@ with IPv4 announcements and withdrawals or put the MP attributes last.
 ## RFC 8277 — Label stacks on labeled-unicast and VPN routes
 
 rustbgpd does not support the Multiple Labels Capability (code 8, §2.1).
-It does not advertise the capability, and a peer's copy is ignored, so no
-session negotiates it for any AFI/SAFI. Without the capability, only single-label NLRI may be
+It does not advertise the capability and treats a peer's copy as unknown,
+without checking that the value length is a multiple of four. No session
+negotiates it for any AFI/SAFI. Without the capability, only single-label NLRI may be
 exchanged (§2.2), and a route whose NLRI binds more than one label MUST NOT
 be propagated (§3.2.1).
 
@@ -1542,6 +1553,11 @@ be propagated (§3.2.1).
   under [RFC 7606 §3(j)](https://www.rfc-editor.org/rfc/rfc7606.html#section-3).
   Byte fixtures pin both interpretations, real stacks, and MP announce/withdraw
   errors with and without Add-Path for IPv4/IPv6 SAFI 4/128.
+- Withdrawals: §2.4 requires ignoring the entire three-octet Compatibility
+  field. rustbgpd recognizes `0x800000` and `0x000000` (ignoring the three
+  reserved bits), but otherwise reads through the bottom-of-stack bit to
+  accept peers that echo the announced stack. With another value and S
+  clear, this can consume prefix or RD bytes or reject the withdrawal.
 - Pinned source comparison, rather than a live malformed-peer receipt:
   [FRR 10.7.1 labeled-unicast](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_label.c#L425-L475)
   walks to BOS, while its
@@ -2480,13 +2496,15 @@ or finite.
 
 ## RFC 6811 — RPKI Origin Validation + RFC 8210 — RTR
 
-- VRP table with sorted-Vec binary search for prefix containment. Per
+- VRPs are grouped by address family and prefix length. A lookup checks
+  covering networks, not just the longest match. Per
   RFC 6811 §2, an AS0 VRP covers matching prefixes (and stays visible in
   `covering_vrps` diagnostics) but never authorizes any route, including one
   whose origin ASN is `0` (covered AS 0 routes validate `Invalid`, matching
   `covering_vrps`).
 - `Arc<VrpTable>` snapshot pattern for lock-free reads.
-- RTR codec: RFC 8210 v1 plus the 8210bis v2 ASPA PDU. Serial/Reset
+- RTR supports RFC 8210 v1 and 8210bis v2, including ASPA. A cache
+  that supports only RFC 6810 v0 cannot supply data. Serial/Reset
   queries, Serial Notify, expire enforcement. Router Key PDUs (type 9,
   §5.10) are decoded with their framing checked and then ignored, because
   BGPsec path validation is not implemented; caches such as StayRTR send them
@@ -2497,6 +2515,19 @@ or finite.
   per `[[rpki.cache_servers]]`, mutually exclusive, installed before connect
   and preflighted against the kernel at startup so a refused key is a startup
   error rather than a reconnect loop. RTR over TLS or SSH is not implemented.
+  Prefer TCP-AO over TCP MD5 where both ends support it (8210bis-32 §10).
+  Use plain TCP only on a trusted network or inside a protected tunnel.
+- All configured caches run concurrently at equal preference. The router
+  combines their data rather than waiting for a preferred cache (§11).
+- RFC 8210 and 8210bis §5.1 require a session ID mismatch on an established
+  session to end it with code 0 and flush that cache's data. A new ID in
+  the response to a Reset Query is allowed. Deviation: for a Serial Notify
+  with a different ID while idle, rustbgpd instead sends a Reset Query on the
+  same connection. It retains the last complete table during that resync,
+  because a flush would remove validation for longer than the resync takes.
+  See [the reasons](aspa-conformance.md#deliberate-differences).
+- After version negotiation, a PDU with any other version ends the session
+  with code 8 and keeps the held data (§7). An Error Report gets no reply.
 - Cache state is one per-cache epoch `(version, session ID, serial)`,
   advanced only at a validated End of Data. Identity mismatches (session
   ID, RFC 1982 serial regression) force a Reset Query resync — never a
@@ -2521,29 +2552,30 @@ or finite.
   resets, expiry and the merge of several caches.
 - ASPA over RTR v2 uses 8210bis replacement semantics: announce replaces
   the customer's provider set; withdraw removes the customer ASN.
-- Strict acceptance limits (8210bis-31): per-PDU length is capped at
+- Strict acceptance limits (8210bis-32): per-PDU length is capped at
   65,535 octets (§5 — an over-limit length field is corrupt framing,
   Error Report code 0); outgoing Error Reports embed at least `min(8,
   buffered)` octets of the offending frame so the 8210bis §5.8 four-octet
   minimum holds even when a corrupt length field is below 4; Error Code 10
   (Transport Failure, on transaction timeout) is emitted only on RTR v2 sessions
-  per 8210bis §12; negotiated-v2 IPv4 and IPv6 Prefix PDUs must carry
+  per 8210bis §13; negotiated-v2 IPv4 and IPv6 Prefix PDUs must carry
   canonical network addresses (nonzero host bits draw code 0 with the
   offending frame, close the session, flush that cache's held data, and publish
   none of the incomplete transaction; v1 still accepts nonzero host bits, while
   a wrong PDU Length (the fixed 20- or 32-octet Prefix sizes), or an invalid
   prefix-length or max-length, draws code 0 and the same fatal flush on either
-  version); End of
-  Data timers are bounded to the §6 legal
-  ranges (zeros mean "not provided"; above-maximum values clamp down
-  with a warning; an expire below the 600 s minimum is honored as-is,
-  since expiring early is safe; a refresh/retry not below the expire is
-  lowered under it per the §6 relationship rule); ASPA PDUs must be
-  well-shaped per §5.12 (announce: at least one provider, strictly
-  increasing, no AS 0 among multiple, no customer in its own list per
-  8210bis-32 §5.12; withdraw: no provider list, PDU
-  length exactly 12) — violations get Error Report code 9. On RTR v2 a
-  withdrawal in the answer to a Reset Query draws code 0 (8210bis-32 §5.5).
+  version).
+- End of Data timers: zeros mean "not provided". Values above the §6
+  maxima are lowered with a warning. An Expire below the 600 s minimum
+  is honored as-is. If Refresh or Retry is not below Expire, rustbgpd
+  accepts the table and shortens the timers instead of sending code 0
+  as §6 requires. See [the revision 32 decisions](aspa-conformance.md#changes-in-8210bis-32).
+- An ASPA PDU needs 12 octets plus four per provider. Bad framing draws
+  code 0. An announcement needs at least one provider in strictly increasing
+  order, with AS 0 only by itself and the customer absent from the list.
+  A provider-list violation draws code 9 (§5.12), as does a withdrawal with
+  providers in an incremental update. In a v2 response to a Reset Query,
+  any withdrawal draws code 0 first (§5.5).
 - Deviation: Duplicate Announcement Received (Error Code 7) and
   Withdrawal of Unknown Record (Error Code 6) are not detected. The RTR
   client does not hold the per-cache active record set during a
@@ -2551,28 +2583,32 @@ or finite.
   announce/withdraw merges — so detecting either would require a
   parallel active-record index in the client. Duplicate announcements
   and withdrawals of unknown records are normalized silently instead of
-  failing the session. 8210bis-31 §12 says a receiver SHOULD report these
+  failing the session. 8210bis-32 §13 says a receiver SHOULD report these
   errors but may instead ignore the PDU.
 - Deviation: when the router itself detects a fatal error in a cache's PDUs,
   it drops the session but keeps that cache's last accepted data until a full
   table replaces it or the §6 expire interval passes. This covers the Error
   Codes 5 (Unsupported PDU Type), 8 (Unexpected Protocol Version) and 9 (ASPA
   Provider List Error) that it sends, and a corrupt PDU other than a Prefix
-  PDU. 8210bis §12 says a fatal error MUST drop the session and the router
+  PDU. 8210bis-32 §13 says a fatal error MUST drop the session and the router
   MUST flush all data learned from that cache. The offending transaction is
   never applied, so the kept data is the last set the cache delivered intact.
   Flushing on one malformed PDU would instead remove origin validation for
   every route that cache alone covers, and for all routes when it is the only
   cache, until the cache sends a clean table. Fatal evidence about the data
   itself still flushes: an invalid Prefix PDU (code 0), a conflicting
-  session ID in an unsolicited Cache Response or End of Data or a duplicate
+  session ID in an unsolicited Cache Response or End of Data or in a duplicate
   Cache Response, and a fatal Error
-  Report the cache sends, Cache Shutdown (code 13) included. Transport
+  Report the cache sends, Cache Shutdown (code 13) included. After a Cache
+  Shutdown, rustbgpd retries at the interval the cache last supplied, not at
+  the default as 8210bis §9.2 recommends. Transport
   Failure (code 10) is not fatal since 8210bis-32. A received code
   0 is handled as a Cache Reset, because StayRTR reports a restarted session
   that way.
 - Best-path step 0.5: Valid > NotFound > Invalid (between the least-preferred
-  stale tier and LOCAL_PREF).
+  stale tier and LOCAL_PREF). This preference applies without an explicit
+  policy rule, unlike the default in RFC 8481 §5. An Invalid route can
+  still win if it is the only candidate.
 - `match_rpki_validation` in policy.
 - draft-ietf-sidrops-avoid-rpki-state-in-bgp-12 (BCP, RFC Editor queue):
   the daemon does not automatically encode RPKI- or ASPA-derived validation
@@ -2603,8 +2639,13 @@ or finite.
   treatment, and an attribute emptied by the filter is omitted.
   `accept_origin_validation_state = true` on the neighbor or peer-group keeps
   the community when the external peer is an adjacent AS under common
-  administration. iBGP peers keep it regardless of the knob, and route-server
-  clients preserve it transparently for their members (RFC 7947 §2.2.4).
+  administration. iBGP peers keep it regardless of the knob. From iBGP and
+  accepted eBGP peers rustbgpd keeps one such community, with the greatest
+  state from 0 to 2. It discards a state above 2 and logs a warning at the
+  1st, 2nd, 4th, 8th and so on such UPDATE of a connection. This happens
+  before import policy and for every address family. Route-server clients'
+  communities pass unmodified to their members (RFC 7947 §2.2.4). Keeping the
+  community does not set the local validation state.
 - See ADR-0034.
 
 ---
@@ -2694,6 +2735,14 @@ or finite.
   resumable revalidation, including losing Add-Path changes; infeasible rules
   remain available in the received-peer diagnostic view. Local injection stays
   trusted origination. This adds no FlowSpec forwarding dataplane.
+- [RFC 10085 §2.1](https://www.rfc-editor.org/rfc/rfc10085#section-2.1)
+  calls for validation by default on received redirect-to-IP rules.
+  The global setting above defaults to off. Even in `rfc9117` mode,
+  rustbgpd does not compare the redirect target's best-match origin AS
+  with the rule's origin AS. It can relay an action that fails that check.
+  There is no per-eBGP-session switch for the additional check. The
+  [typed action and raw communities](api.md#list-flowspec-routes)
+  describe encoding and observation, not target authorization.
 - See [ADR-0035](../adr/0035-flowspec.md) and
   [ADR-0135](../adr/0135-flowspec-feasibility.md), which supersedes only its
   deferred feasibility-validation decision.
@@ -3006,7 +3055,8 @@ or finite.
 
 - AFI 25 (L2VPN) / SAFI 70 (EVPN). Enum variants added to `Afi` and
   `Safi`; capability negotiation works automatically.
-- Wire codec for all 5 RFC 7432 route types:
+- The wire codec handles the four route types in RFC 7432 §7, Type 5
+  from RFC 9136 and [Type 6 from RFC 9251](#type-6-smet-reflection):
   - **Type 1 EAD** (per-ES when `ethernet_tag == MAX_ET (0xFFFFFFFF)`,
     per-EVI otherwise). Distinct `EvpnRouteKey` variants prevent
     semantic collapse. An all-zero ESI is accepted: a single-homed VPWS
@@ -3210,10 +3260,11 @@ or finite.
   Ready/NotReady — IMET expresses BGP-level VNI membership, not
   data-plane programmability. Carries the **PMSI Tunnel attribute**
   (RFC 6514 §5, path attribute type 22) for ingress replication.
-- **PMSI Tunnel codec (RFC 6514 §5):** new `crates/wire/src/pmsi.rs`
-  defines `PathAttribute::PmsiTunnel(PmsiTunnel)` with typed
-  `PmsiTunnelType` (preserves unknown values for forward-compat per
-  RFC 7385) and `PmsiTunnelIdentifier` (Empty / Ipv4 / Ipv6 / Raw).
+- **PMSI Tunnel codec (RFC 6514 §5):** unassigned types are rejected.
+  Assigned types without a dedicated variant and experimental types
+  survive as `PmsiTunnelType::Other`. Type 0 requires an empty identifier
+  and type 6 requires an IPv4 or IPv6 address. RSVP-TE, mLDP and PIM
+  identifiers pass through as opaque bytes, even if incomplete.
   Wire layout: flags(1) | type(1) | label(3) | tunnel id(variable).
   The `for_evpn_ingress_replication(vni, ip)` constructor encodes
   the label field as the **raw 24-bit VNI per RFC 8365 §5.1.3** —
@@ -3472,6 +3523,10 @@ is superseded: [RFC 9785 §4.1](https://www.rfc-editor.org/rfc/rfc9785.html#sect
 requires DP as an equal-preference tie-break. Section 4.3 preserves a remote
 reference by changing the recovering PE's advertised preference and DP, so
 restart recovery uses received routes rather than persistent incumbent memory.
+
+RFC 9572 inter-region segmentation is not implemented. The reflector
+discards EVPN route types 9–11 rather than forwarding them as opaque
+routes. See [EVPN limitations](limitations.md).
 
 ### Type 6 SMET reflection
 

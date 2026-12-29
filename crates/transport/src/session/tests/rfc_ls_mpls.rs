@@ -186,6 +186,7 @@ fn ls_object(kind: u8) -> Vec<u8> {
             1, 1, 0, 10, 2, 3, 0, 6, 0, 0, 0, 0, 0, 2, 0xfd, 0xe8, 0, 2, 0xab, 0xcd,
         ]),
         3 => nlri.extend([1, 9, 0, 4, 24, 192, 0, 2]),
+        4 => nlri.extend([1, 9, 0, 5, 32, 0x20, 1, 0x0d, 0xb8]),
         _ => {}
     }
     nlri[3] = u8::try_from(nlri.len() - 4).unwrap();
@@ -202,6 +203,24 @@ async fn rfc_rule_bgpls_opaque_reflection_and_global_ipv6_hop() {
         (1, &[]),
         (1, &[4, 0x83, 0, 4, 0, 0, 0, 5]), // Prefix Metric on a Node
         (1, &[4, 0, 0, 1, 1]),
+        // RFC 9514 §3.1: SRv6 Capabilities with nonzero reserved octets.
+        (1, &[4, 0x0e, 0, 4, 0, 0, 0xa5, 0x5a]),
+        // RFC 9514 §§4.1, 4.2, 5.1: End.X, IS-IS LAN End.X and Locator.
+        (
+            2,
+            &[
+                4, 0x52, 0, 22, 0, 5, 0, 0, 1, 0xa5, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 1,
+            ],
+        ),
+        (
+            2,
+            &[
+                4, 0x53, 0, 28, 0, 5, 0, 0, 1, 0xa5, 0, 0, 0, 0, 0, 2, 0x20, 1, 0xd, 0xb8, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ],
+        ),
+        (4, &[4, 0x8a, 0, 8, 0, 0, 0xa5, 0x5a, 0, 0, 0, 7]),
         (2, &[4, 0x46, 0, 1, 0x3f]),
         (3, &[4, 0x80, 0, 1, 0x0f]),
     ] {
@@ -250,6 +269,10 @@ async fn rfc_rule_vpnv6_mapped_hop_and_ula_reflection() {
             .push(rustbgpd_wire::VpnNlriEntry { path_id: 0, nlri });
     }
     let mut attrs = nonunicast_accepted_attrs();
+    let targets = [0x0002_fde8_0000_0001_u64, 0x0002_fde8_0000_0002];
+    attrs.push(PathAttribute::ExtendedCommunities(
+        targets.map(rustbgpd_wire::ExtendedCommunity::new).to_vec(),
+    ));
     attrs.push(PathAttribute::LocalPref(100));
     attrs.push(PathAttribute::MpReachNlri(Box::new(reach)));
     source
@@ -279,6 +302,15 @@ async fn rfc_rule_vpnv6_mapped_hop_and_ula_reflection() {
             attrs.contains(&(9, &[10, 0, 1, 2][..])),
             "missing ORIGINATOR_ID"
         );
+        let communities = attrs.iter().find(|(code, _)| *code == 16).unwrap().1;
+        for target in targets {
+            assert!(
+                communities
+                    .as_chunks::<8>()
+                    .0
+                    .contains(&target.to_be_bytes())
+            );
+        }
         assert_eq!(&mp[..4], &[0, 2, 128, 24]);
         assert_eq!(&mp[4..12], &[0; 8]);
         assert_eq!(&mp[12..28], &mapped.octets());

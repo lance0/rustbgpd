@@ -43,6 +43,7 @@ pub(super) enum InboundWarningClass {
     UnverifiedLinkLocalCompanion,
     UnscopedLinkLocal,
     OtcPolicy,
+    OriginValidationState,
     RefreshUnknownFamily,
     RefreshUnnegotiatedFamily,
     BorrNotNegotiated,
@@ -787,6 +788,33 @@ fn strip_origin_validation_state(attr: PathAttribute) -> Option<PathAttribute> {
         }
         attr => Some(attr),
     }
+}
+
+/// RFC 8097 §2: of the Origin Validation State communities keep one, with
+/// the greatest defined state, and discard undefined states (above 2). An
+/// attribute emptied by this is removed. Returns the greatest undefined
+/// state discarded. Works in place and allocates nothing.
+fn normalize_origin_validation_state(attributes: &mut Vec<PathAttribute>) -> Option<u8> {
+    // §2: the Reserved octets are ignored.
+    let state = |community: &rustbgpd_wire::ExtendedCommunity| {
+        is_origin_validation_state(*community).then(|| community.as_u64().to_be_bytes()[7])
+    };
+    let mut undefined = None;
+    attributes.retain_mut(|attr| {
+        let Some(values) = attr.extended_communities_mut() else {
+            return true;
+        };
+        let Some(greatest) = values.iter().filter_map(state).max() else {
+            return true;
+        };
+        undefined = undefined.max((greatest > 2).then_some(greatest));
+        let mut keep = values.iter().filter_map(state).filter(|s| *s <= 2).max();
+        values.retain(|community| {
+            state(community).is_none_or(|state| keep.take_if(|keep| *keep == state).is_some())
+        });
+        !values.is_empty()
+    });
+    undefined
 }
 #[cfg(test)]
 thread_local! {
@@ -3818,6 +3846,23 @@ impl PeerSession {
         let drop_origin_validation_state = is_ebgp
             && !self.config.route_server_client
             && !self.config.accept_origin_validation_state;
+        // A route server passes its clients' communities on unmodified
+        // (RFC 7947 §2.2.4).
+        if !self.config.route_server_client
+            && !drop_origin_validation_state
+            && let Some(state) = normalize_origin_validation_state(&mut parsed.attributes)
+        {
+            let (warn, warning_updates) =
+                self.inbound_warning_due(InboundWarningClass::OriginValidationState);
+            if warn {
+                warn!(
+                    peer = %self.peer_label,
+                    state,
+                    warning_updates,
+                    "discarded undefined RFC 8097 origin validation state; routes kept"
+                );
+            }
+        }
         let mut discarded_type_codes = std::collections::BTreeMap::<u8, u64>::new();
         let mut route_attrs = Vec::with_capacity(parsed.attributes.len());
         let mut mp_attrs = Vec::new();
