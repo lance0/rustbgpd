@@ -299,7 +299,9 @@ fn rfc8212_omission_with_another_meaning_stays_restart_required() {
 
 /// The raw RFC 8212 fields must remain optional in input without advertising
 /// JSON `null` as a valid TOML value. Reverting `schemars(with = ...)` exposes
-/// nullable `Option` schemas; dropping either explicit default makes this red.
+/// nullable `Option` schemas; dropping the epoch default makes this red. The
+/// policy field has no schema default: omission means `false` under epoch 1 and
+/// `true` under epoch 2, so either constant would be wrong for one of them.
 #[test]
 fn rfc8212_schema_preserves_optional_non_null_defaults() {
     let schema: serde_json::Value = serde_json::from_str(&config_json_schema()).unwrap();
@@ -318,7 +320,7 @@ fn rfc8212_schema_preserves_optional_non_null_defaults() {
     );
     assert_eq!(epoch["default"], 1);
     assert_eq!(policy["type"], "boolean");
-    assert_eq!(policy["default"], false);
+    assert!(policy.get("default").is_none(), "{policy}");
     assert!(!epoch.to_string().contains("null"), "{epoch}");
     assert!(!policy.to_string().contains("null"), "{policy}");
     assert_eq!(

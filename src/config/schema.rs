@@ -155,10 +155,10 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evpn_core_isolation: Option<EvpnCoreIsolationConfig>,
     /// Local IP-VRFs / L3VNIs this VTEP serves (Gate 9 symmetric
-    /// Interface-less IRB, RFC 9136 §4.4.2). Empty by default —
+    /// Interface-less IRB, RFC 9136 §4.4.1). Empty by default —
     /// L2-only VTEPs and route reflectors leave it empty. See
-    /// ADR-0058 for the IP-VRF lifecycle + Router MAC + observe-only
-    /// device contract.
+    /// ADR-0058 for the IP-VRF lifecycle, Router MAC, and the devices each
+    /// entry needs.
     #[serde(default)]
     pub evpn_ip_vrfs: Vec<EvpnIpVrfConfig>,
     /// General-purpose Linux unicast FIB export tables (ADR-0061).
@@ -396,7 +396,7 @@ pub struct InboundAdmissionConfig {
     #[serde(default = "default_inbound_admission_v6_aggregation_len")]
     #[schemars(range(min = 16, max = 128))]
     pub v6_aggregation_len: u8,
-    /// Maximum tracked source aggregates (64–65536). The tracking
+    /// Maximum tracked source aggregates (64–65536 when enabled). The tracking
     /// table evicts least-recently-used entries at capacity, bounding
     /// limiter memory regardless of offered load.
     #[serde(default = "default_inbound_admission_table_capacity")]
@@ -498,7 +498,7 @@ pub struct DynamicNeighborConfig {
     /// Single-hop BFD (RFC 5881) run by every session accepted through this
     /// range, to the session's source address, with the referenced
     /// `[[bfd_profiles]]` timers. Ranges never inherit `bfd` from their peer
-    /// group; `strict` and `multihop` are rejected here. Each session
+    /// group; an enabled `strict` or `multihop` is rejected here. Each session
     /// registers its BFD session when it is accepted and removes it when it
     /// ends. Applies on SIGHUP to running sessions; runtime range CRUD and
     /// config transactions cannot change it.
@@ -520,6 +520,7 @@ pub struct RpkiConfig {
     /// per-session bound falls back to Route Refresh. Default `false`;
     /// restart-required like the rest of `[rpki]`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
     pub local_revalidation: bool,
     /// Most RPKI records one cache may hold, counting each VRP and each
     /// ASPA provider ASN. A cache transfer that would exceed it is refused
@@ -527,14 +528,14 @@ pub struct RpkiConfig {
     /// resynchronizes with a full table. Unset: 4000000. Must be >= 1 and
     /// <= `max_records_total`. Restart-required like the rest of `[rpki]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1), extend("default" = rustbgpd_rpki::DEFAULT_MAX_CACHE_RECORDS))]
     pub max_records_per_cache: Option<u64>,
     /// Most RPKI records held across all caches, counted as for
     /// `max_records_per_cache`. A full resynchronization counts the cache's
     /// old and new data together until it completes. Unset: 10000000. Must
     /// be >= 1. Restart-required like the rest of `[rpki]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1), extend("default" = rustbgpd_rpki::DEFAULT_MAX_TOTAL_RECORDS))]
     pub max_records_total: Option<u64>,
 }
 
@@ -617,7 +618,8 @@ pub struct BmpConfig {
     /// `sysName` information TLV sent in the BMP INITIATION message.
     #[serde(default = "default_bmp_sys_name")]
     pub sys_name: String,
-    /// `sysDescr` information TLV sent in the BMP INITIATION message.
+    /// `sysDescr` information TLV sent in the BMP INITIATION message. Empty
+    /// (the default) sends `rustbgpd <version>`.
     #[serde(default)]
     pub sys_descr: String,
     /// BMP collectors to stream route-monitoring data to.
@@ -709,8 +711,8 @@ pub struct GnmiDialoutTarget {
     /// `"on_change"` (event-driven; v1 supports the `session-state` leaf).
     #[serde(default)]
     pub mode: GnmiDialoutModeConfig,
-    /// SAMPLE resample interval in seconds. Default 10; values from 1
-    /// through 3600 are retained, while zero and values above 3600 are rejected.
+    /// SAMPLE resample interval in seconds, 1–3600. Default 10. `on_change`
+    /// ignores the value, but 0 is rejected in both modes.
     #[serde(default = "default_gnmi_dialout_sample_interval")]
     #[schemars(range(min = 1))]
     pub sample_interval: u64,
@@ -881,7 +883,8 @@ pub struct Global {
     /// `install_blackhole_discard` opt-in.
     ///
     /// SIGHUP hot-applies through the peer manager, matching
-    /// `honor_graceful_shutdown`.
+    /// `honor_graceful_shutdown`, unless the running or the new config sets
+    /// `install_blackhole_discard = true`; then a change is restart-required.
     #[serde(default)]
     pub honor_blackhole: bool,
     /// ADR-0066 multipath-relax (FRR's `bgp bestpath as-path multipath-relax`).
@@ -940,8 +943,9 @@ pub struct Global {
     #[schemars(range(min = 1))]
     pub blackhole_discard_install_burst: Option<u32>,
     /// Require explicit operator import/export policy on EBGP sessions
-    /// (RFC 8212). Raw omission is retained alongside `config_epoch`; an
-    /// explicit value always keeps its stated meaning. Epoch-less and
+    /// (RFC 8212). Default: `false`, or `true` with `config_epoch = 2`. Raw
+    /// omission is retained alongside `config_epoch`; an explicit value
+    /// always keeps its stated meaning. Epoch-less and
     /// epoch-1 omission remain effective false forever, preserving the
     /// historical treatment of an EBGP session with no resolved policy
     /// chain as permit-all. Under `config_epoch = 2`, omission resolves to
@@ -978,7 +982,7 @@ pub struct Global {
     /// operator deny. `rbgp doctor` raises `peer.<address>.rfc8212_policy`,
     /// naming the direction that is missing a policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "bool", extend("default" = false))]
+    #[schemars(with = "bool")]
     pub ebgp_requires_policy: Option<bool>,
     /// Publish one durable, daemon-private MRT warm-cache checkpoint during
     /// coordinated shutdown. Off by default. This tranche only publishes the
@@ -1006,6 +1010,7 @@ pub struct Global {
     /// of `[A-Za-z0-9._-]`. Empty (the default) keeps the timer-only window.
     /// **Restart-required:** read once at startup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("default" = []))]
     pub gr_eor_replay_owners: Vec<String>,
     /// Directory for daemon-owned runtime state files.
     #[serde(default = "default_runtime_state_dir")]
@@ -1068,6 +1073,7 @@ pub struct GrpcTcpListenerConfig {
     /// ADR-0064 per-method listener ceiling. When omitted, the listener
     /// serves every tier (`operator_only`). A ceiling below `mutating`
     /// makes the listener read-only.
+    #[schemars(extend("default" = "operator_only"))]
     pub max_tier: Option<GrpcMaxTierConfig>,
     /// Path to a bearer-token file for client authentication.
     pub token_file: Option<String>,
@@ -1111,6 +1117,7 @@ pub struct GrpcUdsListenerConfig {
     /// ADR-0064 per-method listener ceiling. When omitted, the listener
     /// serves every tier (`operator_only`). A ceiling below `mutating`
     /// makes the listener read-only.
+    #[schemars(extend("default" = "operator_only"))]
     pub max_tier: Option<GrpcMaxTierConfig>,
     /// Path to a bearer-token file for client authentication.
     pub token_file: Option<String>,
@@ -1729,10 +1736,10 @@ define_neighbor_and_peer_group_configs! {
             neighbor {
                 /// TCP maximum segment size clamp in bytes (`TCP_MAXSEG`,
                 /// 88..=32767); omit to leave it unset. Installed on the
-                /// active-open socket before connect. The smallest effective
-                /// value across resolved static neighbors is installed on
-                /// every bound passive listener socket before listen, and
-                /// every accepted child inherits it. Restart-required.
+                /// active-open socket before connect. Each passive listener socket
+                /// gets the smallest effective value across resolved static
+                /// neighbors of its address family before listen, and every
+                /// accepted child inherits it. Restart-required.
                 #[schemars(range(min = 88, max = 32767))]
             }
             peer_group {
@@ -1825,25 +1832,25 @@ define_neighbor_and_peer_group_configs! {
             neighbor {
                 /// Local upper bound on the peer-advertised GR Restart Time used while
                 /// retaining stale routes after a disconnect (seconds, 1..=4095).
-                /// Requires `graceful_restart`. Default: 4095 (the full RFC 4724 wire range).
+                /// Ignored when `graceful_restart` is off. Default: 4095 (the full RFC
+                /// 4724 wire range).
                 #[schemars(range(min = 1, max = 4095))]
             }
             peer_group {
                 /// Maximum peer-advertised GR Restart Time used for disconnected stale
-                /// retention. Requires `graceful_restart`. See the neighbor-level
-                /// `gr_peer_restart_time_max`.
+                /// retention. See the neighbor-level `gr_peer_restart_time_max`.
                 #[schemars(range(min = 1, max = 4095))]
             }
         }
         gr_stale_routes_time: Option<u64> {
             neighbor {
                 /// Time to retain stale routes after peer restart (seconds).
-                /// Requires `graceful_restart`. Default: 360.
+                /// Ignored when `graceful_restart` is off. Default: 360.
                 #[schemars(range(min = 1, max = 3600))]
             }
             peer_group {
-                /// GR stale-routes time (seconds). Requires `graceful_restart`. See
-                /// the neighbor-level `gr_stale_routes_time`.
+                /// GR stale-routes time (seconds). See the neighbor-level
+                /// `gr_stale_routes_time`.
                 #[schemars(range(min = 1, max = 3600))]
             }
         }
@@ -1856,8 +1863,9 @@ define_neighbor_and_peer_group_configs! {
                 /// withdrawals keep flowing. Applies only when the neighbor's
                 /// session advertises Graceful Restart (a helper) without
                 /// Restart State. Must not exceed the effective
-                /// `gr_restart_time`; keep it well below the upstream's own
-                /// stale-route limit, which is not advertised.
+                /// `gr_restart_time`, and a positive value needs `graceful_restart`
+                /// on; keep it well below the upstream's own stale-route limit, which
+                /// is not advertised.
                 #[schemars(range(max = 4095))]
             }
             peer_group {
@@ -1870,14 +1878,14 @@ define_neighbor_and_peer_group_configs! {
         llgr_stale_time: Option<u32> {
             neighbor {
                 /// Long-lived stale routes time (RFC 9494, seconds). Default: 0 (disabled).
-                /// Requires `graceful_restart`. When > 0, LLGR capability is advertised
+                /// Ignored when `graceful_restart` is off. When > 0, LLGR capability is advertised
                 /// and routes enter a long-lived stale phase instead of being purged when
                 /// the GR timer expires. Max: `16_777_215` (24-bit, ≈ 194 days).
                 #[schemars(range(max = 16_777_215))]
             }
             peer_group {
-                /// LLGR stale time (RFC 9494, seconds). Requires `graceful_restart`.
-                /// See the neighbor-level `llgr_stale_time`.
+                /// LLGR stale time (RFC 9494, seconds). See the neighbor-level
+                /// `llgr_stale_time`.
                 #[schemars(range(max = 16_777_215))]
             }
         }
@@ -2019,12 +2027,12 @@ define_neighbor_and_peer_group_configs! {
         }
         rs_control_communities: Option<bool> {
             neighbor {
-                /// Interpret RFC 7947 §2.3.2 route-server control communities set by
-                /// this neighbor: per-target announce suppression (`0:PEER`,
-                /// `RS:0:PEER`), announce-only (`RS:PEER` / `RS:1:PEER` overriding
-                /// `0:RS` / `RS:0:0`), and prepend toward a target
-                /// (`RS:101|102|103:PEER`, RFC 8195 large-community forms). Matched
-                /// control communities are scrubbed from this session's outbound
+                /// Obey RFC 7947 §2.3.2 route-server control communities on routes
+                /// sent to this neighbor, where `PEER` is this neighbor's ASN:
+                /// announce suppression (`0:PEER`, `RS:0:PEER`), announce-only
+                /// (`RS:PEER` / `RS:1:PEER` overriding `0:RS` / `RS:0:0`), and
+                /// prepend (`RS:101|102|103:PEER`, RFC 8195 large-community forms).
+                /// Matched control communities are scrubbed from this session's outbound
                 /// announcements. Default: `true` when `route_server_client` is set,
                 /// `false` otherwise. Enabled sessions stay in shared update-groups:
                 /// only routes actually carrying a control-form community pay
@@ -2200,12 +2208,14 @@ define_neighbor_and_peer_group_configs! {
                 /// Static neighbors only; dynamic neighbors do not carry
                 /// attachments.
                 #[serde(default, skip_serializing_if = "Vec::is_empty")]
+                #[schemars(extend("default" = []))]
             }
             peer_group {
                 /// Conditional advertisements inherited by static neighbors in
                 /// this group that set none of their own (ADR-0137). Dynamic
                 /// neighbors using the group do not inherit them.
                 #[serde(default, skip_serializing_if = "Vec::is_empty")]
+                #[schemars(extend("default" = []))]
             }
         }
     }
@@ -2758,9 +2768,9 @@ pub struct AddPathConfig {
     /// Maximum number of paths to advertise per prefix (0 or absent = unlimited).
     pub send_max: Option<u32>,
     /// Experimental Paths-Limit preference per received Add-Path family,
-    /// also enforced locally per IPv4/IPv6-unicast prefix. Zero or absent
-    /// disables Paths-Limit advertisement and applies the default local cap
-    /// of 1024 paths per prefix, withholding the excess.
+    /// also enforced locally per prefix for unicast, VPN and labeled unicast.
+    /// Zero or absent disables Paths-Limit advertisement and applies the
+    /// default local cap of 1024 paths per prefix, withholding the excess.
     pub receive_max: Option<u16>,
 }
 
@@ -2858,6 +2868,7 @@ pub struct PolicyConfig {
         skip_serializing_if = "HashMap::is_empty",
         serialize_with = "serialize_sorted_hash_map"
     )]
+    #[schemars(extend("default" = {}))]
     pub conditional_advertisements: HashMap<String, ConditionalAdvertisementConfig>,
     /// Alpha dampening parameter schema. Effective enablement is rejected:
     /// the pure penalty engine is not yet connected to received routes.
@@ -3461,8 +3472,8 @@ pub struct PolicyStatementConfig {
     pub match_route_type: Option<String>,
     /// EVPN route type to match (RFC 7432 §7 / RFC 9136). Numeric: 1
     /// (EAD per-ES/per-EVI), 2 (MAC/IP), 3 (IMET), 4 (Ethernet Segment),
-    /// 5 (IP Prefix). `None` means no constraint; non-EVPN routes never
-    /// match a set value.
+    /// 5 (IP Prefix), 6 (Selective Multicast Ethernet Tag). `None` means no
+    /// constraint; non-EVPN routes never match a set value.
     #[schemars(range(min = 1, max = 6))]
     pub match_evpn_route_type: Option<u8>,
     /// Minimum `AS_PATH` length (inclusive) to match.
@@ -3583,6 +3594,7 @@ pub struct EvpnInstanceConfig {
         default,
         skip_serializing_if = "EvpnServiceInterfaceConfig::is_vlan_based"
     )]
+    #[schemars(extend("default" = "vlan_based"))]
     pub service_interface: EvpnServiceInterfaceConfig,
     /// EVPN Ethernet Tag of a `vlan_aware_bundle` member (`1..=16_777_215`).
     /// Required for, and only valid with, `service_interface =
@@ -3603,8 +3615,8 @@ pub struct EvpnInstanceConfig {
     /// L2VNI into Gate 9 symmetric Interface-less IRB. When set, the
     /// daemon validates the referenced IP-VRF, originates local Type 5
     /// routes from that VRF's kernel table, and imports remote Type 5
-    /// routes into the corresponding L3 FIB. Empty / unset means this
-    /// L2VNI remains bridging-only. See ADR-0058.
+    /// routes into the corresponding L3 FIB. Omit it to keep this L2VNI
+    /// bridging-only; an empty string is rejected. See ADR-0058.
     #[serde(default)]
     pub ip_vrf: Option<String>,
     /// Program ADR-0059 FDB nexthop groups for multi-homed Type 2 routes
@@ -3614,13 +3626,10 @@ pub struct EvpnInstanceConfig {
     /// Single-homed entries are unaffected — they always take the
     /// single-dst path regardless of this flag.
     ///
-    /// **Runtime-drivable via `EvpnService.ApplyEvpnRuntime` L2VNI redefine;
-    /// SIGHUP remains restart-required.** A config-file reload still reverts
-    /// edits to the instance table, but a runtime L2VNI redefine that flips
-    /// this knob converges cleanly through the dataplane diff's standard
-    /// `FdbNhg → SingleDst` transition (#210). When toggled across a daemon
-    /// restart instead, stale tagged FDB rows from a prior run stay in place
-    /// until the next periodic drift cycle (≤ 60 s, slice 3.5 PR 2).
+    /// A change applies through the EVPN runtime coordinator on SIGHUP or
+    /// `EvpnService.ApplyEvpnRuntime`, as an L2VNI redefine. When toggled
+    /// across a daemon restart instead, stale tagged FDB rows from a prior run
+    /// stay in place until a later periodic drift pass (about once a minute).
     #[serde(default = "default_enabled")]
     pub apply_aliasing_ecmp: bool,
     /// RFC 7432 §15.1 duplicate-MAC detection and optional local
@@ -3636,7 +3645,7 @@ pub struct EvpnInstanceConfig {
 }
 
 /// One IP-VRF / L3VNI tenant served by this VTEP (Gate 9 symmetric
-/// Interface-less IRB, RFC 9136 §4.4.2).
+/// Interface-less IRB, RFC 9136 §4.4.1).
 ///
 /// Each entry binds:
 ///
@@ -3645,9 +3654,9 @@ pub struct EvpnInstanceConfig {
 ///   daemon watches for local-route → Type 5 origination.
 /// - A Linux **L3 VXLAN device** (`l3vxlan_device`) the daemon
 ///   programs FIB entries through.
-/// - A **Router MAC** advertised on every outbound Type 5 via the
-///   RFC 9135 §4.2 / RFC 9136 Router MAC extended community. The
-///   value is operator-supplied (not auto-derived) — see ADR-0058
+/// - A **Router MAC** advertised on interface-less outbound Type 5
+///   routes via the RFC 9135 §4.2 / RFC 9136 Router MAC extended
+///   community. The value is operator-supplied (not auto-derived) — see ADR-0058
 ///   §4 for why.
 ///
 /// **Operator prerequisite**: the VRF device and L3 VXLAN device must
@@ -3678,14 +3687,13 @@ pub struct EvpnInstanceConfig {
 ///   `NEXT_HOP`. Typically equals the per-`[[evpn_instances]]`
 ///   `local_vtep_ip`; explicitly carried so an operator with split
 ///   VTEP IPs per VRF can express that.
-/// - `router_mac` — Router MAC value advertised on every outbound
-///   Type 5 and asserted against the kernel-side L3 VXLAN device's
+/// - `router_mac` — Router MAC value advertised on interface-less
+///   outbound Type 5 routes and asserted against the kernel-side L3 VXLAN device's
 ///   MAC. `aa:bb:cc:dd:ee:ff` form.
-/// - `vrf_device` — Linux VRF device name. Observe-only.
-/// - `l3vxlan_device` — Linux L3 VXLAN device name. Observe-only.
+/// - `vrf_device` — Linux VRF device name.
+/// - `l3vxlan_device` — Linux L3 VXLAN device name.
 /// - `table_id` — VRF route table id. Cross-checked against
 ///   `vrf_device`'s `IFLA_VRF_TABLE` by the Linux readiness probe.
-///   Observe-only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvpnIpVrfConfig {
@@ -3708,16 +3716,18 @@ pub struct EvpnIpVrfConfig {
     /// Router MAC value (RFC 9135 §4.2 / RFC 9136 Router MAC ext-community).
     /// `aa:bb:cc:dd:ee:ff` form, hex (case-insensitive).
     pub router_mac: String,
-    /// Linux VRF device name (operator-managed, observe-only).
+    /// Linux VRF device name: provisioned by the operator, or declared in
+    /// `[[managed_netdevs.vrfs]]`.
     pub vrf_device: String,
-    /// Linux L3 VXLAN device name (operator-managed, observe-only).
+    /// Linux L3 VXLAN device name: provisioned by the operator, or declared
+    /// in `[[managed_netdevs.l3vxlans]]`.
     pub l3vxlan_device: String,
     /// VRF route table id, cross-checked against `vrf_device`'s
     /// `IFLA_VRF_TABLE`.
     #[schemars(range(min = 1))]
     pub table_id: u32,
     /// Outbound Type 5 overlay-index mode (ADR-0087). `"interface_less"`
-    /// (default) keeps the RFC 9136 §4.4.2 shape — Gateway Address zero,
+    /// (default) keeps the RFC 9136 §4.4.1 shape — Gateway Address zero,
     /// Router's MAC extended community. `"gateway_ip"` opts into RFC 9136
     /// §4.1/§4.2 GW-IP overlay index: a kernel route whose via lands on a
     /// connected subnet of this VRF originates with that via in the
@@ -3905,7 +3915,7 @@ const fn default_vxlan_dstport() -> u16 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayIndexModeConfig {
-    /// RFC 9136 §4.4.2 Interface-less — the default, byte-for-byte the
+    /// RFC 9136 §4.4.1 Interface-less — the default, byte-for-byte the
     /// pre-ADR-0087 behavior.
     #[default]
     InterfaceLess,
@@ -3940,12 +3950,14 @@ pub struct FibTableConfig {
     /// present.
     #[serde(default = "default_fib_families")]
     pub families: Vec<String>,
-    /// Optional peer-group allow-list. When non-empty, routes learned from
-    /// peers outside these groups are rejected before kernel apply.
+    /// Optional peer-group allow-list. When this list or `allowed_neighbors`
+    /// is non-empty, only routes from peers that match at least one of the two
+    /// lists are installed.
     #[serde(default)]
     pub allowed_peer_groups: Vec<String>,
-    /// Optional neighbor address allow-list. When non-empty, routes learned
-    /// from peers outside this list are rejected before kernel apply.
+    /// Optional neighbor address allow-list. When this list or
+    /// `allowed_peer_groups` is non-empty, only routes from peers that match at
+    /// least one of the two lists are installed.
     #[serde(default)]
     pub allowed_neighbors: Vec<String>,
     /// Optional hard cap for the table. If the eligible route count exceeds
@@ -4099,6 +4111,7 @@ pub struct EvpnCoreIsolationConfig {
     /// Underlay uplink names. When set and every one lacks carrier, the
     /// PE is core-isolated even with EVPN sessions up. Optional.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("default" = []))]
     pub uplinks: Vec<String>,
     /// Seconds EVPN must stay synced before a hold releases. Default 10,
     /// range `0..=3600`.
