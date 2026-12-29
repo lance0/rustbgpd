@@ -366,7 +366,7 @@ fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
     }
     let mut lines = vec![
         format!(
-            "Restart prepared for {}. Restart the daemon in that time.",
+            "Restart prepared. Stop the daemon with SIGTERM or SIGINT within {}. This is not the time neighbors keep routes.",
             output::format_duration(prepared.valid_seconds.into())
         ),
         String::new(),
@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(
             prepared_restart_lines(&prepared),
             [
-                "Restart prepared for 00:05:00. Restart the daemon in that time.",
+                "Restart prepared. Stop the daemon with SIGTERM or SIGINT within 00:05:00. This is not the time neighbors keep routes.",
                 "",
                 "Neighbor                                 Keeps routes  Reason",
                 "--------------------------------------------------------------------------------",

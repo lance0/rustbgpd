@@ -782,13 +782,25 @@ storage.
 
 ### The transactional quartet: check, compare, commit confirmed, rollback
 
+Run `rbgp config history` to undo a committed change. **Do not assume
+row 1 is the previous running config.** Row 0 is the newest retained row,
+not necessarily what is running. History can miss writes or contain duplicates.
+
+1. Find the intended pre-change snapshot by time, principal and hash.
+   Choose a `recorded` row with index `N` above zero (`rollback_eligible`
+   in JSON). If none matches, use your saved deployment copy instead.
+2. Run `rbgp config diff --history N`. Check that the preview reverses
+   only the intended changes. If another write intervenes, list and preview again.
+3. Run `rbgp config rollback N` only if the preview is committable.
+   A rollback restores a whole config, not just the last policy edit.
+
 For operators coming from Junos, the four verbs map directly:
 
 | Junos | rustbgpd |
 |-------|----------|
 | `commit check` | `rbgp config plan` (or `rustbgpd --check` offline) |
 | `show \| compare` | `rbgp config diff` (with reload-impact annotations) |
-| `commit confirmed` | `rbgp config apply --confirm-id ... --confirm-timeout ...` |
+| `commit confirmed` | [Plan, then apply with the snapshot token and a confirmation timer](../../crates/cli/README.md#config-transactions) |
 | `rollback N` | `rbgp config rollback N` |
 
 The daemon retains a bounded, best-effort history of up to 20 recognized rows
@@ -799,23 +811,12 @@ and its original attribution. Unreadable and duplicate rows count; retired
 TOML is ignored and retained. Transactions and gRPC CRUD record after writes. Boot and
 successful SIGHUP reload also record the canonical validated snapshot on a
 best-effort basis; SIGHUP does not rewrite the operator's file. History
-survives restarts:
+survives restarts.
 
-```bash
-# What is retained? Newest first; index 0 is the newest config-history row.
-rbgp config history
-rbgp -j config history
-
-# Preview an eligible row selected from the listing, then restore it
-HISTORY_INDEX=3
-rbgp config diff --history "$HISTORY_INDEX"
-rbgp --json config diff --history "$HISTORY_INDEX"
-rbgp config rollback "$HISTORY_INDEX"
-
-# A cautious rollback: auto-reverts the rollback itself unless confirmed
-rbgp config rollback "$HISTORY_INDEX" --confirm-id undo-1 --confirm-timeout 120
-rbgp config confirm undo-1
-```
+For a rollback that itself reverts unless confirmed, **instead of** the
+plain rollback in step 3 run
+`rbgp config rollback N --confirm-id undo-1 --confirm-timeout 120`.
+Verify the result, then keep it with `rbgp config confirm undo-1`.
 
 `principal` names the authenticated caller of an apply (including streamed
 apply and gNMI Set), manual rollback or abort. Everyone with `sensitive_read`
@@ -7148,6 +7149,11 @@ drained route-server pair.
 ```bash
 rbgp prepare-restart && systemctl restart rustbgpd
 ```
+
+The five minutes are **time to signal the stop**, not time to get back
+online. Read `Keeps routes` for each neighbor. Restore sessions within
+the shortest applicable interval; a neighbor can drop routes sooner.
+`rbgp shutdown` does not use the preparation.
 
 A neighbor with plain graceful restart (RFC 4724) keeps rustbgpd's routes only
 if the connection ends without a NOTIFICATION. `rbgp prepare-restart` prepares

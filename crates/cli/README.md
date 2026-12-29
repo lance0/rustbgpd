@@ -7,6 +7,11 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 
 ## Exit codes
 
+`rbgp summary` exits `1` if it cannot reach the daemon. **`rbgp config diff`
+and `rbgp diff` use `2` for errors**, including connection failures, because
+`1` means the comparison succeeded and found differences. `rbgp doctor`
+exits `2` if it writes a bundle with a red daemon check.
+
 | Command | Exit codes |
 |---|---|
 | Any command | `64` usage error: unknown flag or subcommand, missing or malformed argument, conflicting flags; reported before connecting |
@@ -230,30 +235,39 @@ continuously poll the RIB.
 ### Config Transactions
 
 ```bash
-rbgp config diff config.toml   # exits 0 no changes / 1 changes / 2 error, like diff(1)
-# The runtime snapshot token printed by plan is opaque — capture it and pass
-# it back verbatim:
-RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan config.toml \
-  | jq -r .runtime_snapshot_token)"
-rbgp config apply config.toml \
-  --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN"
-# plan exits 0 noop / 2 committable / 3 rejected; apply and rollback exit
-# 0 committed or noop / 3 rejected. Errors exit 1.
+rbgp config plan config.toml
+```
 
-# Confirmed apply: rolls back unless confirmed before the timeout.
-rbgp config apply config.toml \
-  --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN" \
-  --confirm-id deploy-123 \
-  --confirm-timeout 120
+To roll back automatically if you lose access, **do not run a plain apply
+first**. Review the plan. If it exits `2` (committable), append
+`--confirm-id deploy-123 --confirm-timeout 120` to the printed `next:`
+command. Keep its required runtime snapshot token and any plan token.
+For example, if using the JSON plan, capture its token with `jq`:
+
+```bash
+RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan config.toml | jq -er .runtime_snapshot_token)"
+rbgp config apply config.toml --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN" \
+  --confirm-id deploy-123 --confirm-timeout 120
 rbgp config status
-rbgp config confirm deploy-123
-rbgp config abort deploy-123
+```
+
+After commit, verify the change. Choose **one** before the deadline:
+
+- **Keep** the change and cancel automatic rollback: `rbgp config confirm deploy-123`.
+- **Undo** the change now: `rbgp config abort deploy-123`.
+
+If you do neither, the daemon attempts rollback after 120 seconds, even
+if you disconnect. The human prompt repeats your connection options.
+A pending status with zero timeout and deadline means apply is still running.
+
+To [undo an earlier commit](../../docs/reference/operations.md#the-transactional-quartet-check-compare-commit-confirmed-rollback),
+start with `rbgp config history`. **Row 1 is not a guaranteed undo.**
+
+```bash
+rbgp config diff config.toml   # exits 0 no changes / 1 changes / 2 error, like diff(1)
 rbgp config effective                       # dump running post-defaults config (redacted TOML; -j for JSON; bounded to 384 MiB)
-rbgp config history                         # list retained config-history rows, newest first
-rbgp config diff --history 1                # preview rollback without applying it; exit 3 if the plan is rejected
 rbgp config last-reload                     # latest SIGHUP outcome, effect receipt and convergence (applied/converging/converged)
 rbgp reload [--timeout 600]                 # SIGHUP the local daemon, wait for that reload; exit 0 complete / 2 known_partial / 3 rejected or failed
-rbgp config rollback <n>                    # restore history row n >= 1 (1 = the row before the newest; 0 is refused); metadata-only rows are ineligible
 
 # Translate a BIRD 2/3 / FRR / GoBGP config (local, no daemon; policy is
 # never translated — skipped constructs are reported with line numbers
@@ -1077,7 +1091,7 @@ rbgp orr                # RFC 9107 ORR per-vantage status
 rbgp gshut (--all | --neighbor <addr>) [--clear] [--yes]   # RFC 8326 graceful-shutdown toggle
 rbgp mrt-dump
 rbgp shutdown [--reason <text>] [--yes]
-rbgp prepare-restart [--cancel]   # check which neighbors can keep routes during a planned restart
+rbgp prepare-restart [--cancel]   # arm (or cancel) the next signal stop; check each neighbor's retention time
 rbgp completions bash
 rbgp man                # man page (roff) on stdout: rbgp man | man -l -
 ```

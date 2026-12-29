@@ -154,7 +154,10 @@ async fn history_preview_prints_redacted_plan_and_exits_zero_one_or_three() {
         let stdout = String::from_utf8(output.stdout).unwrap();
         let diff = "~ [[neighbors]] 192.0.2.1: hold_time 90 -> 30\n";
         if label == "committable" {
-            assert_eq!(stdout, format!("{diff}next: rbgp config rollback 2\n"));
+            assert_eq!(
+                stdout,
+                format!("{diff}next: rbgp -s {} config rollback 2\n", server.addr)
+            );
             // The daemon refuses a rollback while a confirmed change is open,
             // also after that change failed to roll back.
             for state in [
@@ -166,22 +169,41 @@ async fn history_preview_prints_redacted_plan_and_exits_zero_one_or_three() {
                     Some(proto::ConfigTransactionConfirmation {
                         status: state as i32,
                         confirm_id: "deploy-1".into(),
+                        deadline_unix_seconds: 1800,
                         ..Default::default()
                     });
                 let output = run(&server.addr, &["config", "diff", "--history", "2"]).await;
                 assert_eq!(output.status.code(), Some(1), "{output:?}");
                 let stdout = String::from_utf8(output.stdout).unwrap();
                 assert!(!stdout.contains("config rollback"), "{stdout}");
-                assert!(stdout.contains("rbgp config confirm deploy-1"), "{stdout}");
-                assert!(stdout.contains("rbgp config abort deploy-1"), "{stdout}");
+                for verb in ["confirm", "abort"] {
+                    assert!(
+                        stdout.contains(&format!("rbgp -s {} config {verb} deploy-1", server.addr)),
+                        "{stdout}"
+                    );
+                }
             }
+            // Pending without a deadline is still applying. Neither action is valid yet.
+            *server.state.config_status_confirmation.lock().await =
+                Some(proto::ConfigTransactionConfirmation {
+                    status: proto::ConfigTransactionConfirmationStatus::Pending as i32,
+                    confirm_id: "deploy-1".into(),
+                    ..Default::default()
+                });
+            let output = run(&server.addr, &["config", "diff", "--history", "2"]).await;
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains(&format!("rbgp -s {} config status", server.addr)));
+            assert!(!stdout.contains("config confirm") && !stdout.contains("config abort"));
             // The preview does not depend on that status.
             *server.state.config_status_error.lock().await =
                 Some((tonic::Code::Unimplemented, "older daemon".into()));
             let output = run(&server.addr, &["config", "diff", "--history", "2"]).await;
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             let stdout = String::from_utf8(output.stdout).unwrap();
-            assert_eq!(stdout, format!("{diff}next: rbgp config rollback 2\n"));
+            assert_eq!(
+                stdout,
+                format!("{diff}next: rbgp -s {} config rollback 2\n", server.addr)
+            );
         } else {
             assert!(
                 stdout.starts_with(&format!("{diff}{human_text}")),
@@ -492,13 +514,28 @@ async fn status_names_confirm_and_abort_once_the_window_is_open() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert_eq!(
-            stderr.contains("rbgp config confirm deploy-1")
-                && stderr.contains("rbgp config abort deploy-1"),
+            stderr.contains(&format!(
+                "keep before 1970-01-01T00:30:00Z: rbgp -s {} config confirm deploy-1",
+                server.addr
+            )) && stderr.contains(&format!(
+                "undo now: rbgp -s {} config abort deploy-1",
+                server.addr
+            )),
             hint,
             "{stderr}"
         );
         assert_eq!(stderr.is_empty(), !hint, "{stderr}");
     }
+}
+
+#[tokio::test]
+async fn history_distinguishes_newest_from_running_and_prompts_for_preview() {
+    let server = test_support::spawn_mock_server(None).await;
+    let output = run(&server.addr, &["config", "history"]).await;
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("newest, not necessarily running"));
+    assert!(text.contains("Row 1 is not necessarily"));
+    assert!(text.contains("rbgp config diff --history N"));
 }
 
 #[tokio::test]

@@ -926,7 +926,8 @@ enum ConfigAction {
     /// Each line shows the index (0 = newest config-history row), timestamp,
     /// content hash, provenance, principal and summary. The principal is `unknown` if not
     /// recorded and `none (local or automatic)` for boot, reload or automatic
-    /// rollback. Restore a verified payload with `config rollback N`.
+    /// rollback. History does not identify the running config. Preview the
+    /// intended recorded row with `config diff --history N` before `config rollback N`.
     History,
 
     /// Roll back to an eligible config snapshot (Junos `rollback N`)
@@ -5097,11 +5098,26 @@ async fn run_config(
     first_rewrite: Option<commands::config::FirstRewrite>,
 ) -> Result<(), CliError> {
     let json = cli.json;
+    let connection_options = || {
+        if json {
+            return String::new();
+        }
+        // An explicit default can stand against `RUSTBGPD_ADDR`.
+        let addr = (cli.addr != DEFAULT_ADDR || std::env::var_os("RUSTBGPD_ADDR").is_some())
+            .then_some(cli.addr.as_str());
+        commands::config::connection_options(addr, cli.token_file.as_deref(), &cli.tls)
+    };
     match cli.command {
         Command::Config { action } => match action {
             ConfigAction::Diff { candidate, history } => {
                 let code = if let Some(index) = history {
-                    commands::config::preview_rollback(connection, index, json).await?
+                    commands::config::preview_rollback(
+                        connection,
+                        index,
+                        json,
+                        &connection_options(),
+                    )
+                    .await?
                 } else {
                     let candidate = candidate.ok_or_else(|| {
                         CliError::Argument("config diff requires a candidate or --history".into())
@@ -5115,15 +5131,9 @@ async fn run_config(
                 candidate,
                 expected_runtime_snapshot_token,
             } => {
-                // An explicit default can stand against `RUSTBGPD_ADDR`.
-                let addr = (cli.addr != DEFAULT_ADDR
-                    || std::env::var_os("RUSTBGPD_ADDR").is_some())
-                .then_some(cli.addr.as_str());
-                let connection_options =
-                    commands::config::connection_options(addr, cli.token_file.as_deref(), &cli.tls);
                 let result = commands::config::plan(
                     connection,
-                    &connection_options,
+                    &connection_options(),
                     &candidate,
                     expected_runtime_snapshot_token.as_deref(),
                     json,
@@ -5142,6 +5152,7 @@ async fn run_config(
             } => {
                 let result = commands::config::apply(
                     connection,
+                    &connection_options(),
                     commands::config::ApplyOptions {
                         from_file: &candidate,
                         expected_runtime_snapshot_token: &expected_runtime_snapshot_token,
@@ -5165,7 +5176,9 @@ async fn run_config(
             ConfigAction::Abort { confirm_id } => {
                 commands::config::abort(connection, &confirm_id, json).await
             }
-            ConfigAction::Status => commands::config::status(connection, json).await,
+            ConfigAction::Status => {
+                commands::config::status(connection, json, &connection_options()).await
+            }
             ConfigAction::LastReload => commands::config::last_reload(connection, json).await,
             ConfigAction::History => commands::config::history(connection, json).await,
             ConfigAction::Rollback {
@@ -5178,6 +5191,7 @@ async fn run_config(
             } => {
                 let result = commands::config::rollback(
                     connection,
+                    &connection_options(),
                     commands::config::RollbackOptions {
                         index,
                         expected_runtime_snapshot_token: expected_runtime_snapshot_token.as_deref(),
