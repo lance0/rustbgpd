@@ -1120,6 +1120,11 @@ pub(crate) fn write_neighbor_table<W: Write + ?Sized>(
     write_bytes(writer, rendered.as_bytes())
 }
 
+/// Terminal columns `text` takes; a CJK character takes two.
+fn display_width(text: &str) -> usize {
+    ratatui::text::Span::raw(text).width()
+}
+
 fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> String {
     use std::fmt::Write as _;
 
@@ -1238,7 +1243,12 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
 
     // Wide: default columns in order, then the extras, with the
     // overloaded State/PfxRcd last for maximal muscle-memory.
-    let w_desc = rows.iter().map(|r| r.desc.len()).max().unwrap_or(0).max(11); // "Description"
+    let w_desc = rows
+        .iter()
+        .map(|r| display_width(&r.desc))
+        .max()
+        .unwrap_or(0)
+        .max(11); // "Description"
     let w_mr = rows
         .iter()
         .map(|r| r.msg_rcvd.len())
@@ -1281,10 +1291,12 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
     for row in &rows {
         let overhead = ansi_overhead(&row.state_colored, row.state_plain.len());
         let padded_state = w_state + overhead;
+        // `{:<width$}` pads by characters, not by terminal columns.
+        let padded_desc = w_desc + row.desc.chars().count() - display_width(&row.desc);
         let _ = writeln!(
             out,
             "{:<w_addr$} {:<w_asn$} {:<padded_state$} {:<w_uptime$} {:>w_rx$} {:>w_tx$} \
-             {:<w_desc$} {:<w_source$} {:>w_mr$} {:>w_ms$} {:>w_fl$} {:<3} {:<4} {}",
+             {:<padded_desc$} {:<w_source$} {:>w_mr$} {:>w_ms$} {:>w_fl$} {:<3} {:<4} {}",
             row.addr,
             row.asn,
             row.state_colored,
@@ -2869,6 +2881,30 @@ Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source      
         let mut bytes = Vec::new();
         write_neighbor_table(&mut bytes, &table_fixture(), true).unwrap();
         assert_eq!(bytes, expected.as_bytes());
+    }
+
+    #[test]
+    fn neighbor_table_wide_aligns_wide_characters() {
+        let mut peers = table_fixture();
+        peers[0].config.as_mut().unwrap().description = "日本語の説明文".into();
+        peers[1].config.as_mut().unwrap().description = "Köln".into();
+        for peer in &mut peers {
+            peer.is_dynamic = false;
+        }
+        let rendered = render_neighbor_table(&peers, true);
+        let columns: Vec<_> = rendered
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let before = &line[..line.find("static").unwrap()];
+                let double = before.chars().filter(|c| *c > '\u{2e7f}').count();
+                before.chars().count() + double
+            })
+            .collect();
+        assert!(
+            columns.iter().all(|column| *column == columns[0]),
+            "{rendered}"
+        );
     }
 
     #[test]

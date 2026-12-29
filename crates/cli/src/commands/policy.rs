@@ -1905,6 +1905,10 @@ pub async fn stats(
                 },
             )?;
         }
+        if chain.terms.is_empty() {
+            outln!("  No policy terms recorded")?;
+            continue;
+        }
         outln!("  {:<32} {:<24} HITS", "POLICY", "TERM")?;
         for t in &chain.terms {
             let policy = if t.policy.is_empty() {

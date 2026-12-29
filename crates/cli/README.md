@@ -1229,8 +1229,8 @@ local conversion tools retain their separate contracts.
 Most data-oriented commands support `--json` for machine-parseable output.
 Commands with fixed formats, such as `metrics`, `completions`, `policy fmt` and
 `top`, keep their command-specific output and warn on stderr that `--json` has no
-effect. `--no-color` (or `NO_COLOR=1`) disables colored text output where color is
-used, and colors auto-disable when output is piped to a non-TTY.
+effect. `--no-color` (or `NO_COLOR=1` or `TERM=dumb`) disables colored text output
+where color is used, and colors auto-disable when output is piped to a non-TTY.
 
 ## Familiar command map
 

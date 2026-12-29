@@ -195,6 +195,13 @@ pub(crate) fn neighbor_key(neighbor: &NeighborState) -> Option<String> {
     })
 }
 
+/// Orders addresses by value, so 192.0.2.9 comes before 192.0.2.10.
+fn address_order(neighbor: &NeighborState) -> Option<(Option<IpAddr>, &str, &str)> {
+    let config = neighbor.config.as_ref()?;
+    let address = config.address.as_str();
+    Some((address.parse().ok(), address, config.interface.as_str()))
+}
+
 pub struct App {
     pub global: Option<GlobalState>,
     pub global_freshness: Option<Freshness>,
@@ -313,6 +320,10 @@ impl App {
             self.show_help = false;
             return;
         }
+        if key.code == KeyCode::Char('h') && self.rib_editor.is_none() {
+            self.show_help = true;
+            return;
+        }
 
         match self.view {
             View::PeerTable => self.handle_table_key(key),
@@ -328,7 +339,6 @@ impl App {
                 self.cancel_rib();
                 self.should_quit = true
             }
-            KeyCode::Char('h') => self.show_help = true,
             KeyCode::Char('e') => self.show_events = !self.show_events,
             KeyCode::Char('s') => self.sort_column = self.sort_column.next(),
             KeyCode::Char('S') => self.sort_ascending = !self.sort_ascending,
@@ -478,7 +488,6 @@ impl App {
                 self.cancel_rib();
                 self.should_quit = true;
             }
-            KeyCode::Char('h') => self.show_help = true,
             KeyCode::Esc | KeyCode::Backspace => {
                 self.cancel_rib();
                 self.view = View::PeerDetail(peer);
@@ -1016,7 +1025,7 @@ impl App {
             let cfg_a = a.config.as_ref();
             let cfg_b = b.config.as_ref();
             let ord = match col {
-                SortColumn::Address => neighbor_key(a).cmp(&neighbor_key(b)),
+                SortColumn::Address => address_order(a).cmp(&address_order(b)),
                 SortColumn::Asn => {
                     let asn_a = cfg_a.map(|c| c.remote_asn).unwrap_or(0);
                     let asn_b = cfg_b.map(|c| c.remote_asn).unwrap_or(0);
@@ -2519,5 +2528,53 @@ mod tests {
         app.sort_neighbors();
         let addresses: Vec<_> = app.neighbors.iter().filter_map(neighbor_key).collect();
         assert_eq!(addresses, ["192.0.2.3", "192.0.2.2", "192.0.2.10"]);
+    }
+
+    #[test]
+    fn address_sort_orders_by_value_then_interface() {
+        let mut app = App::new();
+        app.on_data(snapshot(vec![
+            scoped_neighbor("fe80::1", "eth1", 0),
+            neighbor("2001:db8::10", 0),
+            neighbor("2001:db8::9", 0),
+            neighbor("198.51.100.10", 0),
+            scoped_neighbor("fe80::1", "eth0", 0),
+            neighbor("198.51.100.2", 0),
+        ]));
+        let addresses: Vec<_> = app.neighbors.iter().filter_map(neighbor_key).collect();
+        assert_eq!(
+            addresses,
+            [
+                "198.51.100.2",
+                "198.51.100.10",
+                "2001:db8::9",
+                "2001:db8::10",
+                "fe80::1%eth0",
+                "fe80::1%eth1"
+            ]
+        );
+    }
+
+    #[test]
+    fn help_opens_from_every_view_but_not_while_typing() {
+        let key = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE);
+        let peer = || "198.51.100.1".to_string();
+        for view in [
+            View::PeerTable,
+            View::PeerDetail(peer()),
+            View::RouteExplorer(peer()),
+            View::AdvertisedExplain(peer()),
+        ] {
+            let mut app = App::new();
+            app.view = view;
+            app.on_key(key);
+            assert!(app.show_help);
+        }
+        let mut app = App::new();
+        app.view = View::RouteExplorer(peer());
+        app.rib_editor = Some(PrefixEditor::new(EditorMode::Filter, String::new(), false));
+        app.on_key(key);
+        assert!(!app.show_help);
+        assert_eq!(app.rib_editor.unwrap().input, "h");
     }
 }
