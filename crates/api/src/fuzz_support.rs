@@ -7,10 +7,13 @@ use tonic::Status;
 
 use crate::event_service::filters;
 use crate::proto::flow_spec_action::Action;
-use crate::{injection_service, neighbor_service, policy_service, proto, rib_service};
+use crate::{
+    authz_principal, credential_file, injection_service, list_page, neighbor_service,
+    policy_service, proto, rib_service,
+};
 
 /// Number of request kinds that [`check_request`] knows.
-pub const REQUEST_KINDS: u8 = 14;
+pub const REQUEST_KINDS: u8 = 17;
 
 fn decode<M: Message + Default>(bytes: &[u8]) -> Result<M, Status> {
     M::decode(bytes)
@@ -65,13 +68,106 @@ pub fn check_request(kind: u8, payload: &[u8]) -> Result<(), Status> {
         10 => add_flowspec(&decode(payload)?),
         11 => rib_service::RouteFilters::from_request(&decode(payload)?).map(drop),
         12 => rib_service::FibRouteFilters::from_request(&decode(payload)?, None).map(drop),
-        _ => {
+        13 => {
             let request: proto::AddNeighborRequest = decode(payload)?;
             let intent = request
                 .intent
                 .ok_or_else(|| Status::invalid_argument("intent is required"))?;
             neighbor_service::parse_presence_aware_create(intent).map(drop)
         }
+        14 => list_page_params(payload),
+        15 => bearer_token(payload),
+        _ => principal(payload),
+    }
+}
+
+fn list_page_params(payload: &[u8]) -> Result<(), Status> {
+    let Some((&selector, token)) = payload.split_first() else {
+        return Err(Status::invalid_argument("page parameters are empty"));
+    };
+    let token = std::str::from_utf8(token)
+        .map_err(|error| Status::invalid_argument(format!("invalid page_token text: {error}")))?;
+    let kinds = ["neighbors", "peer_groups"];
+    let kind = kinds[usize::from(selector & 1)];
+    let other_kind = kinds[usize::from(selector & 1 ^ 1)];
+    let scope = "fuzz-list";
+    let page_size = u32::from(selector >> 1);
+    let parsed = list_page::parse_list_page_params(page_size, token, kind, scope, |key| {
+        list_page::decode_string_cursor(key)
+    })?;
+    if let Some((limit, Some(key))) = parsed {
+        assert!(
+            (1..=1000).contains(&limit),
+            "paged limit out of range: {limit}"
+        );
+        // An accepted cursor must re-encode to a token this list accepts and
+        // that yields the same key, while another list kind refuses it.
+        let encoded_key = list_page::encode_string_cursor(&key);
+        let reencoded = list_page::encode_list_page_token(kind, scope, &encoded_key);
+        let again = list_page::parse_list_page_params(5, &reencoded, kind, scope, |value| {
+            list_page::decode_string_cursor(value)
+        })?;
+        assert_eq!(
+            again.and_then(|(_, key)| key),
+            Some(key),
+            "page token key changed on re-encode"
+        );
+        let wrong = list_page::parse_list_page_params(5, &reencoded, other_kind, scope, |value| {
+            list_page::decode_string_cursor(value)
+        });
+        assert!(
+            wrong.is_err(),
+            "a page token was accepted by a different list kind"
+        );
+        let wrong_scope =
+            list_page::parse_list_page_params(5, &reencoded, kind, "other", |value| {
+                list_page::decode_string_cursor(value)
+            });
+        assert!(
+            wrong_scope.is_err(),
+            "a page token was accepted by a different list scope"
+        );
+    }
+    Ok(())
+}
+
+fn bearer_token(payload: &[u8]) -> Result<(), Status> {
+    let token = credential_file::bearer_token_text(payload)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    assert!(!token.is_empty(), "accepted bearer token is empty");
+    assert!(
+        token
+            .bytes()
+            .all(|byte| (0x20..=0x7e).contains(&byte) || byte == b'\t'),
+        "accepted bearer token has a byte an HTTP header cannot carry"
+    );
+    assert_eq!(
+        token,
+        std::str::from_utf8(payload)
+            .expect("accepted token is UTF-8")
+            .trim_end(),
+        "accepted bearer token text changed"
+    );
+    Ok(())
+}
+
+fn principal(payload: &[u8]) -> Result<(), Status> {
+    match authz_principal::principal_from_der(payload) {
+        Ok(value) => {
+            assert!(!value.is_empty(), "accepted principal is empty");
+            assert!(value.len() <= 256, "accepted principal exceeds the limit");
+            assert!(
+                !value.chars().any(char::is_control),
+                "accepted principal has a control character"
+            );
+            assert_eq!(
+                value.trim(),
+                value,
+                "accepted principal has surrounding space"
+            );
+            Ok(())
+        }
+        Err(error) => Err(Status::invalid_argument(error.to_string())),
     }
 }
 
