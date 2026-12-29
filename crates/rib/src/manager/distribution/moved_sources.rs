@@ -240,10 +240,11 @@ impl RibManager {
         self.assert_local_sources_match_group(peer);
     }
 
-    /// A clean client's provenance is that of the rows its group sends it.
+    /// A clean client's provenance is that of the rows its group sends it. A
+    /// client whose session is gone was not sent them, and nothing marks it.
     #[cfg(test)]
     pub(in crate::manager) fn assert_local_sources_match_group(&self, peer: PeerId) {
-        if self.is_initial_member_replay(peer) {
+        if self.is_initial_member_replay(peer) || self.outbound_channel_gone(peer) {
             return;
         }
         let refused = self.peer_unexportable.get(&peer);
