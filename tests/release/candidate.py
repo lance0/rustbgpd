@@ -312,6 +312,8 @@ LABS = {
                     r"rrtransport smoke: sessions=2 groups=1 injected=100 "),
     "clear-f": ([*PY, COMPARE.with_name("check_clear_f.py")],
                 r"^Both observers retained A-D at loss and removed it on reconnect before EOR\.$"),
+    "observer-histories": (["bash", INTEROP / "everything-on/run.sh", "--observers"],
+                           r"^PASS observer histories=4 quiet_points=[1-9]\d* lag=1$"),
     "operators-at-once": ([*PY, INTEROP / "operators-at-once/run.py", "--count", "32", "--jobs", "2"],
                           r"^PASS histories=32 "),
     "flowspec-controller": ([*PY, INTEROP / "flowspec-controller/run.py", "--count", "10"],

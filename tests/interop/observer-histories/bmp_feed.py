@@ -1,0 +1,126 @@
+"""RFC 7854, 8671 and 9069. Keep the primary live across a probe reconnect."""
+import select
+import socket
+from struct import unpack
+
+import wire
+from layout import ip
+from tables import attributes, difference, key
+
+
+class Collector:
+    def __init__(self, s, port):
+        self.peers = {ip(i): i for i in s.peers}
+        self.listener = socket.create_server((s.host, port))
+        self.listener.settimeout(10)
+        self.conn = None
+
+    def accept(self):
+        if self.conn:
+            self.conn.close()
+        self.conn, _ = self.listener.accept()
+        self.conn.settimeout(5)
+        self.adj, self.loc, self.eor = {}, {}, set()
+        self.loc_up = False
+        assert self.message()[0] == 4, 'missing BMP Initiation'
+        while self.eor != {'v4', 'v6', 'vpn', 'vpn6'}:
+            self.apply(*self.message())
+
+    def message(self):
+        version, length, kind = unpack('!BIB', wire.exact(self.conn, 6))
+        assert version == 3 and 6 <= length <= 1 << 20, (version, length)
+        return kind, wire.exact(self.conn, length - 6)
+
+    def apply(self, kind, body):
+        if kind == 1:  # Statistics Report
+            return
+        assert kind in (0, 2, 3) and len(body) >= 42, (kind, len(body))
+        ptype, flags = body[:2]
+        if ptype == 3:
+            assert not flags and body[2:26] == bytes(24)
+            if kind == 3:
+                assert not self.loc_up
+                self.loc_up = True
+                return
+            assert self.loc_up and kind == 0
+            table, add = self.loc, False
+        else:
+            assert ptype == 0
+            i = self.peers[socket.inet_ntoa(body[22:26])]
+            if kind == 2:
+                del self.adj[i]
+                return
+            if kind == 3:
+                assert i not in self.adj, ('missing Peer Down', i)
+                opens = wire._Reader(body[62:])
+                caps = []
+                for _ in range(2):
+                    opens.take(16)
+                    size = opens.num(2)
+                    assert opens.num() == 1
+                    caps.append(wire.parse_open(opens.take(size - 19))[3])
+                self.adj[i] = ({}, {}, 'v4' in caps[0] & caps[1])
+                return
+            before, after, add = self.adj[i]
+            assert flags & 0x50 in (0, 0x50), ('unexpected O/L', flags)
+            table = after if flags & 0x10 else before
+        typ, data = wire.parse_msg(body[42:])
+        assert typ == 2
+        for f, prefix, pid, attrs in wire.parse_update(data, add):
+            if not prefix:
+                if ptype == 3:
+                    assert f not in self.eor
+                    self.eor.add(f)
+            elif attrs is None:
+                table.pop((f, prefix, pid), None)
+            else:
+                table[f, prefix, pid] = attrs
+
+    def drain(self):
+        while select.select([self.conn], [], [], 0)[0]:
+            self.apply(*self.message())
+
+    def close(self):
+        if self.conn:
+            self.conn.close()
+        self.listener.close()
+
+
+class BMP:
+    def __init__(self, s):
+        self.live = Collector(s, s.bmp)
+        self.probe = Collector(s, s.bmp + 1)
+
+    def start(self):
+        self.live.accept()
+        self.probe.accept()
+
+    def check(self, lab, best, received):
+        loc = {(*key(r)[:2], 0): attributes(r) for r in best}
+        for reader in (self.live, self.probe):
+            reader.drain()
+            if reader.adj.keys() != lab.peers.keys():
+                self.why = 'Peer Up/Down', reader.adj.keys(), lab.peers.keys()
+                return False
+            if self.why_diff('loc_rib', loc, reader.loc):
+                return False
+        for i, (before, after, _) in self.live.adj.items():
+            if self.why_diff(('rib_in_pre', i), lab.s.sent[i], before) or \
+                    self.why_diff(('rib_out_post', i), lab.table[i], after):
+                return False
+        return True
+
+    def why_diff(self, name, want, got):
+        self.why = difference(name, want, got)
+        return self.why
+
+    def reconnect(self):
+        self.probe.accept()
+        self.probe.drain()
+        assert self.probe.adj.keys() == self.live.adj.keys(), 'missing Peer Up replay'
+        assert all(not a and not b for a, b, _ in self.probe.adj.values()), 'unexpected Adj replay'
+        assert self.probe.loc == self.live.loc, 'incomplete Loc-RIB at EOR'
+
+    def close(self):
+        self.live.close()
+        self.probe.close()

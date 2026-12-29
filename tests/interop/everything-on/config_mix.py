@@ -69,6 +69,8 @@ def _neighbor(s, i):
     lines = ["[[neighbors]]", f"address = {_quote(layout.ip(i))}",
              f"remote_asn = {layout.asn(i)}", f"description = {_quote(f'peer-{i}')}",
              "hold_time = 90", f"graceful_restart = {json.dumps(layout.gr(i))}"]
+    if s.retain:
+        lines.append("retain_pre_policy = true")
     if i <= 4:
         families = _families(i)
         lines += [f"families = {_array(families)}",
@@ -97,7 +99,13 @@ def _neighbor(s, i):
 def config(s):
     """Return the complete TOML and refresh the referenced policy/set files."""
     rpol, dataset = write_files(s)
-    peers = "\n\n".join(_neighbor(s, i) for i in s.peers)
+    peers = "\n\n".join(_neighbor(s, i) for i in s.peers if i not in s.removed)
+    collectors = "".join(f'''
+[[bmp.collectors]]
+address = "{s.host}:{s.bmp + offset}"
+reconnect_interval = 1
+monitor = {_array(views)}
+''' for offset, views in enumerate(s.monitors))
     rpki = caches.config(s)
     mrt = readers.config(s)
     return f'''config_epoch = 2
@@ -126,11 +134,7 @@ route_reflector_client = true
 
 [bmp]
 sys_name = "everything-on"
-
-[[bmp.collectors]]
-address = "{s.host}:{s.bmp}"
-reconnect_interval = 1
-monitor = ["rib_in_pre"]
+{collectors}
 
 {mrt}
 
