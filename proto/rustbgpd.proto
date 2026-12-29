@@ -2768,6 +2768,9 @@ message TestPolicyResponse {
 service RibService {
   rpc ListReceivedRoutes(ListRoutesRequest) returns (ListRoutesResponse);
   rpc ListBestRoutes(ListRoutesRequest) returns (ListRoutesResponse);
+  // Routes advertised to one peer, with their attributes before UPDATE
+  // encoding: LOCAL_PREF can be present for an eBGP peer, which never receives
+  // it, and the local ASN is not yet prepended.
   rpc ListAdvertisedRoutes(ListRoutesRequest) returns (ListRoutesResponse);
   rpc ExplainAdvertisedRoute(ExplainAdvertisedRouteRequest) returns (ExplainAdvertisedRouteResponse);
   rpc ExplainBestPath(ExplainBestPathRequest) returns (ExplainBestPathResponse);
