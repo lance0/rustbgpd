@@ -45,7 +45,8 @@
   `FAILED_PRECONDITION` with `CONFIG_OPERATOR_REQUIRED`.
 - `ValidateRouteOrigin`, `LookupAspa` and `VerifyAsPath` before the first
   snapshot of a configured cache: was `FAILED_PRECONDITION`, now `UNAVAILABLE`.
-  Without a configured cache the code stays `FAILED_PRECONDITION`.
+  Without a configured cache the code stays `FAILED_PRECONDITION` and the
+  message now says `no RPKI cache is configured`.
 - `ExplainAdvertisedRoute` and `ExplainBestPath` for a neighbor while the
   daemon still registers its configured neighbors: was `NOT_FOUND`, now
   `UNAVAILABLE`.

@@ -3,7 +3,8 @@
 - Check scripts that put options before an `rbgp` subcommand. The CLI now
   rejects options that it used to ignore:
   - `rib add` and `rib delete`: remove route filters such as `--prefix`.
-  - `flowspec add` and `flowspec delete`: put `--family` after them.
+  - `flowspec add` and `flowspec delete`: keep `--family` after the
+    subcommand and remove any copy before it.
   - `evpn` subcommands that do not list routes: remove `--route-type`,
     `--neighbor` and `--rd`. Use the subcommand's own options.
 - Give `--family` only once in FlowSpec received and advertised views and in
@@ -21,7 +22,8 @@
 - In `rbgp neighbor ADDRESS`, `GR When Peer Restarts` replaces
   `Graceful Restart`, and `GR When We Restart` points to
   `rbgp prepare-restart`. After a prefix-limit shutdown, the output shows the
-  current count and the count that ended the session. JSON is unchanged.
+  current count and the count that ended the session. These text changes
+  do not change the corresponding JSON fields.
 - If a neighbor has rejected routes but no accepted ones, `rbgp summary` and
   `rbgp rib received PEER` print the rejected count on stderr and point to
   `rbgp rib received PEER --rejected`. `rbgp summary` names at most five such

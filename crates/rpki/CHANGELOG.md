@@ -22,10 +22,10 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   which sets the RFC 8210 §6 default timers, and assign the fields that you
   want to change, or call `new` on the snapshot or on one of the update types.
   The three cache state types have no constructor.
-- **Breaking:** The crate enables only the `io-util`, `macros`, `net`, `sync`
-  and `time` features of `tokio`, and no feature of `socket2`. Before, it
-  enabled `full` and `all`. Enable what your own code uses, such as `rt` or
-  `rt-multi-thread`, in your own manifest.
+- **Breaking:** The crate now requests `io-util`, `macros`, `net`, `sync`
+  and `time` from `tokio` instead of `full`. Enable what your own code uses,
+  such as `rt` or `rt-multi-thread`, in your own manifest. The crate now
+  also depends directly on `socket2`.
 - **Breaking:** Uses `rustbgpd-wire` 0.31. Upgrade direct wire dependencies to
   0.31, and `rustbgpd-fsm` to 0.18 if you share wire types with it.
 - `RtrClient` enables TCP keepalives on its connections, removes expired data

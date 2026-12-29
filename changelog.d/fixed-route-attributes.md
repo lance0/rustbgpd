@@ -2,9 +2,10 @@
 
 - An IPv4 UPDATE with no routes and only an ignored attribute no longer counts
   as End-of-RIB.
-- With debug logging, the log now also shows the full UPDATE and its prefixes
-  when an undecodable attribute resets the session. Look for `malformed UPDATE
-  captured in full`.
+- With debug logging, `malformed UPDATE captured in full` now also covers
+  decode failures that reset the session, such as a malformed prefix or a
+  duplicate MP_REACH_NLRI. `nlri_involved` lists only prefixes recovered
+  from intact sections and can say `none`.
 - Labeled unicast and VPN routes now ignore the reserved bits next to the label
   and send them as zero.
 - A BGP-LS route is no longer withdrawn when only the Partial bit on its BGP-LS

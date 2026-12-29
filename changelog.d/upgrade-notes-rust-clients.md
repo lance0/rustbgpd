@@ -14,7 +14,8 @@
 - In a program that uses `rustbgpd-wire` 0.31.0 or `rustbgpd-rpki` 0.13.0, add
   `..` to patterns on the result and configuration structs that are now
   `#[non_exhaustive]`, and replace struct literals of them. Drop the `is_ebgp`
-  argument of the `validate_update_attributes` functions. Pass no body prefixes
+  argument of the `validate_update_attributes` functions. They now require
+  NEXT_HOP for IPv4 body announcements on iBGP too. Pass no body prefixes
   with `Ipv4UnicastMode::MpReach`. Enable the `tokio` features that your own
   code uses, because `rustbgpd-rpki` no longer enables all of them. The
   changelogs of the [wire](../crates/wire/CHANGELOG.md) and
@@ -34,7 +35,11 @@
   `EncodeError::ValueOutOfRange`. They now also report unsupported multiprotocol
   address families and second IPv6 next hops outside `fe80::/10`.
   `UpdateMessage::build` panics for both.
-- If you parse `rustbgpd-wire` error text, update the parser. A malformed
+- `encode_optional_parameters` now rejects capabilities totaling 254 or
+  255 bytes. With the two-byte header they exceed the one-byte length.
+  `OpenMessage::encode` already uses extended lengths for these inputs.
+- If you parse `rustbgpd-wire` error text, including in the daemon log,
+  update the parser. A malformed
   capability now reports the offset of its enclosing OPEN parameter in
   `DecodeError::MalformedOptionalParameter::offset`; it reported 0 or the start
   of its value before. A truncated OPEN parameter reports the bytes available.

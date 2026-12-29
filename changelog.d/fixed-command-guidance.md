@@ -3,6 +3,8 @@
 - gRPC and gNMI clients can send the `Bearer` scheme in any capitalization.
   Before, `bearer TOKEN` failed with `invalid bearer token`. The token still
   has to match exactly.
+- When `rbgp policy compare --direction import` needs `retain_pre_policy`,
+  the error now tells you to turn it on first.
 - A plan refused as `mixed transaction families` now lists up to ten affected
   neighbors with their changed fields and says what to do instead.
 - After a graceful restart, a neighbor with `retain_pre_policy` but no Route

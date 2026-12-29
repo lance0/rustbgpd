@@ -935,11 +935,10 @@ message NeighborState {
   // default. The row disappears when retention ends. Absent on ordinary rows
   // and from older daemons.
   optional bool retention_only = 61;
-  // True while this peer missed outbound delivery and waits for the RIB's
-  // full export resync (retried every second), or while the RIB sends an
-  // export-policy change to it in pages, or while a restart hold keeps routes
-  // that it was sent before an export-policy change. Absence means an older
-  // daemon.
+  // True while this peer waits for a full export resync after missed
+  // delivery, receives a policy or dataset change in pages, or keeps
+  // previously sent routes under a restart hold after a policy change.
+  // Absence means an older daemon.
   optional bool outbound_resync_pending = 62;
   // Whole seconds the current outbound resync has been pending. Present only
   // while outbound_resync_pending is true.
@@ -1519,8 +1518,8 @@ service PolicyService {
   // Retention is bounded per peer ([policy.reject_retention]
   // capacity, LRU on rejection recency) and covers unicast only,
   // matching the v1 ExplainImportPolicy scope. Returns NOT_FOUND
-  // when the peer has no live session (the session-local store is
-  // gone, honestly distinct from "nothing rejected").
+  // when the peer has no session task. An idle task can return an
+  // empty list even before the first connection.
   //
   // Side-effect free read. Does not touch RIB, does not increment
   // any policy counter, does not log a new policy decision. A live

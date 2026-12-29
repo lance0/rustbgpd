@@ -467,8 +467,8 @@ disk state may differ until restart.
 
 ### Error answers by service
 
-Each service section has one table of its own error answers. The tables leave
-out what every method can return:
+Service sections list errors specific to their methods. The tables leave out
+what every method can return:
 
 - `UNAUTHENTICATED`, `PERMISSION_DENIED`, and `OUT_OF_RANGE` for a request over
   the message limit.
@@ -2166,7 +2166,7 @@ refresh.
 | `INVALID_ARGUMENT` | chain changes | The chain has too many nodes. |
 | `INVALID_ARGUMENT` | `TestPolicy`, `ComparePolicy` | The candidate parses but does not compile. A parse error is a successful answer with `compiled = false`. |
 | `NOT_FOUND` | changes | The change names a policy, neighbor set, peer group or neighbor that does not exist. |
-| `NOT_FOUND` | `ListRejectedRoutes`, `ListPrePolicyRoutes` | The neighbor has no live session. |
+| `NOT_FOUND` | `ListRejectedRoutes`, `ListPrePolicyRoutes` | The neighbor has no session task to answer the query. |
 | `FAILED_PRECONDITION` | `DeletePolicy`, `DeleteNeighborSet` | The object is in use. The message lists where. |
 | `FAILED_PRECONDITION` | `SetPolicy`, `DeletePolicy` | The name belongs to an `.rpol` file. Edit that file. |
 | `FAILED_PRECONDITION`, message `policy_preflight_rejected` | changes | An Established neighbor did not negotiate Route Refresh, which the change needs. Nothing changed, and a retry does not help. The daemon log names the neighbor. |
@@ -2342,8 +2342,9 @@ Older servers omit this flag.
 
 Answer "show me everything of mine you filtered, and why" without knowing a
 prefix in advance — the looking-glass filtered-route surface. Side-effect-free.
-Returns `NOT_FOUND` when the peer has no live session (the session-local
-retention store is gone, which is honestly distinct from "nothing rejected").
+Returns `NOT_FOUND` when the peer has no session task to read from.
+An idle peer with a session task can return an empty list even before the
+first connection. An empty list does not prove the session is established.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

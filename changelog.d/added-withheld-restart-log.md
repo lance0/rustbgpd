@@ -1,8 +1,9 @@
 ### Added
 
-- The daemon logs why it withdraws a peer's routes at a session loss although
-  Graceful Restart was negotiated. After a change of the import policy, routes
-  are kept only once the peer has sent them again. The `info` line `graceful
-  restart withheld` names the peer and what each family still waits for. Without
-  Enhanced Route Refresh, that wait lasts up to
-  [five minutes](../docs/reference/reload-matrix.md#import-replay-and-graceful-restart).
+- After an import policy change, the `info` line `graceful restart withheld`
+  names the peer and the families still waiting for replay when the session
+  drops. With basic Route Refresh, rustbgpd waits five minutes after sending
+  the request. It then assumes replay finished unless a family still has routes
+  and sent no UPDATE during that window. A silent family can prevent retention
+  for the rest of the session. See
+  [import replay](../docs/reference/reload-matrix.md#import-replay-and-graceful-restart).

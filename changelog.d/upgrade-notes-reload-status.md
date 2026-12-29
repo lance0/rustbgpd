@@ -3,16 +3,18 @@
 - After a reload that changes export policy, wait until
   `rbgp config last-reload` reports `converged` before you rely on the new
   policy. A reload can now return before every client has its changes. This
-  affects clients outside update groups: those with Add-Path send, an
+  affects clients outside update groups, including those with Add-Path send, an
   `orr_vantage`, conditional advertisements, or a policy that reads the
   client's address, ASN, peer group or neighbor set. From 10,000 unicast routes
   in the Loc-RIB, they get the changes in small steps (pages), one client after
-  another. Until its turn, a client can keep routes that the new policy denies,
+  another. Until its pages finish, a client can keep routes the new policy denies,
   and its ROUTE-REFRESH waits. `converged` means that the RIB has no resend
   pending, not that peers received the updates. Check the client's own table.
 - A client still gets its policy change in one step if it has an outbound
-  prefix maximum, waits for its ORF prefix filter, or joins or leaves an update
-  group. A restart hold can have the same effect.
+  prefix maximum, waits for its ORF prefix filter, still needs a resync,
+  joins or leaves an update group, or is outside its group only because it
+  is slow. A restart hold also forces one step unless it covers just one
+  unicast family for which the client has received no routes.
   `bgp_rib_paced_fallback_total{job="reload_build"}` now also counts clients
   outside update groups. See
   [policy changes](../docs/reference/rib-lifecycle.md#policy-or-config-change).
@@ -29,8 +31,8 @@
   `oldest_pending_seconds` count from the start of that reload, not from the
   fallback. A finished resync no longer adds an age to a new pending incident.
 - `rbgp doctor` can warn after 60 seconds although the pages still progress.
-  The warning, and the HELP text of `bgp_rib_outbound_dirty_peers` and
-  `bgp_rib_outbound_dirty_oldest_seconds`, now describe a paged policy or
-  dataset reload and a restart hold, and no longer say resyncs retry every
-  second. For an injected route, the `ListPathExportDispositions` API reports
+  The per-peer warning now explains that a policy or dataset reload in
+  pages or a restart hold can keep the client pending. The two dirty-peer
+  metrics measure pending work, not failed retries. For an injected route,
+  the `ListPathExportDispositions` API reports
   `outbound_resync` while a client gets its policy change in pages.

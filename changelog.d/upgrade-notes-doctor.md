@@ -4,7 +4,9 @@
   check, 0 for warnings only, 1 for a command or output error. These results
   changed:
   - Any panic report found on the daemon's host fails, even one that cannot go
-    in the bundle. A crash directory that cannot be read only warns.
+    in the bundle. An unreadable crash directory or a missing parent
+    directory warns. A missing crash directory under an existing parent
+    still passes.
   - A failed EVPN core isolation action fails even if doctor cannot read the
     daemon's config.
   - A neighbor that is down for an unknown time warns. It used to fail on the
@@ -27,10 +29,13 @@
   malformed-update and FlowSpec checks:
   - `config_dir.writable` (local daemon only) warns if the daemon cannot write
     the directory of its config file, or if `rbgp config apply --confirm-id`
-    would refuse its owner or mode. A read-only mount passes with a note.
+    would refuse its owner or mode. Mounting the directory read-only passes
+    with a note. Mounting only the file read-only does not exempt the directory.
   - `config_history.writable` and `config_history.disk` can fail doctor with
-    exit 2 when the history directory is unusable; `config_history.current`
-    reports the current row.
+    exit 2 when the history directory is unusable. With a usable last-persist
+    marker, `config_history.current` warns if history is empty or the newest
+    row is unreadable. An older row passes with a note. A current or newer
+    row produces no check.
   - `fib.kernel_failures` warns if any kernel FIB operation (write, setup or
     dump) has failed or had an unknown outcome since the daemon started.
 - Some existing doctor check messages now add the command to run, such as
@@ -45,5 +50,7 @@
   directory, it tries the state directory and then the temporary directory.
   `--output` still overwrites the named file. `sections.crashes` and
   `sections.session_events` say whether that evidence is incomplete.
+  Match `collected:`, `detected:` or `unavailable:` in `sections.crashes`
+  instead of the old `collected (...)` text.
 - The daemon now keeps the panic report that it has just written, even after
   the clock moved backward. It could delete it when ten older reports existed.

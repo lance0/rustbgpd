@@ -17,8 +17,9 @@
 - `rustbgpd --check-mrt` now treats an enhanced route refresh marker with a
   changed AS number width as a session boundary, not only an UPDATE. A later
   UPDATE starts the new session.
-- In the `--check-mrt` report, `refused.updates` counts all refused UPDATEs of a
-  neighbor. The AS number, reason and record describe only the first.
+- The `--check-mrt` text report now separates the total refused UPDATEs from
+  the first session refusal. As before, `refused.updates` counts all refused
+  UPDATEs of a neighbor. The AS number, reason and record describe only the first.
 - A neighbor in `unmatched_peers` can still be configured: a recording does not
   name the interface of a link-local neighbor. If nothing matches, the error now
   reads `no UPDATE with an evaluable address match`. JSON keys and exit codes

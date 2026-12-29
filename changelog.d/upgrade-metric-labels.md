@@ -9,6 +9,7 @@
   of `bgp_rib_paced_fallback_total` does not change.
 - `evpn_ip_vrf_remote_prefix_drops`, `evpn_l2_remote_route_drops` and
   `evpn_es_ac_gate` series disappear instead of staying at 0. Write a query
-  that needs the 0 as `sum(...) or vector(0)`. In queries of
-  `evpn_duplicate_mac_*`, `mac="_other"` stands for all MACs beyond the 256
-  with their own value.
+  that needs the 0 as `sum(...) or vector(0)`. Removing an IP-VRF drops its
+  `evpn_ip_vrf_originated_routes` series. Removing or redefining an L2VNI drops
+  its `evpn_duplicate_mac_*` series. At most 256 MACs per daemon have their
+  own label. If none of those labels can be reused, look under `mac="_other"`.

@@ -9,15 +9,17 @@
   `bgp_notifications_sent_total` and the NOTIFICATION part of
   `bgp_messages_sent_total` now cover only messages that were queued on the
   connection. That does not prove delivery.
-- Accept an empty `old_state` in `SESSION_STATE_CHANGED` events. It means that
-  a second connection to the neighbor has replaced the first. `new_state` is
-  its current state. gNMI `ON_CHANGE` ignores a second connection until then.
+- An empty `old_state` in `SESSION_STATE_CHANGED` marks a promotion snapshot,
+  not another transition. `new_state` is the new primary's current state.
+  This can happen on the first inbound connection, not just when replacing
+  an established session. gNMI `ON_CHANGE` ignores a candidate until promotion.
 - `SESSION_LOST` now also appears when an established neighbor is replaced or
   removed, when a disabled dynamic neighbor is released, when a session crashes
   or does not stop in time, and when a failed TCP-AO key change or a route-flap
-  dampening capacity block aborts it. Before, only `bgp_session_flaps_total`
-  increased. The reason says `session task crashed` or `session task aborted
-  before it reported its end`, but not what caused the abort. A delayed
+  dampening capacity block aborts it. Before, `bgp_session_flaps_total` could
+  increase without a loss event. The reason says `session task crashed` or
+  `session task aborted before it reported its end`, but not what caused the
+  abort. A delayed
   `SESSION_ESTABLISHED` can appear just before the loss.
 - Session events for link-local neighbors keep the interface.
 - In BFD and per-route FIB watches, `event bridge lagged` means that the daemon

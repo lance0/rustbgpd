@@ -1,5 +1,8 @@
 ### Upgrade notes
 
+- A labeled-unicast or VPN withdrawal with reserved bits set in the
+  `0x800000` or `0x000000` compatibility field no longer resets the
+  session with NOTIFICATION 3/9. Only the named routes are withdrawn.
 - Check for neighbors that send your own address as the next hop. The daemon
   now withdraws these routes in every address family, before import policy can
   set another next hop. Your own address is the local address of the BGP
@@ -21,7 +24,8 @@
 - If you set `prefix_orf_receive`, check neighbors that remove single filter
   entries. A `REMOVE` with an invalid length range now clears the neighbor's
   whole prefix filter for that address family. Export policy still applies. A
-  `DEFER` request with only ignored filter types no longer resends the table.
+  `DEFER` request with no accepted filter type no longer starts a plain
+  refresh: there is no table replay or End-of-RIB.
 - Check that no ASPA record from your RTR v2 caches lists the customer as its
   own provider. The daemon now refuses the whole transfer, VRPs included, with
   Error Report code 9. It keeps the data it holds until that expires. The log

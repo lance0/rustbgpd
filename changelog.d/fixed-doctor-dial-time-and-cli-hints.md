@@ -7,7 +7,7 @@
   of the RPKI expiry in use, and the UTC deadline of a pending confirmed change.
 - `rbgp neighbor PEER` marks `Prefixes Sent` as unicast only when the neighbor
   has other families, and shows how many received prefixes belong to them.
-- `rbgp config status` prints the confirm and abort commands while a confirmed
-  change waits. A wrong subcommand such as `rbgp policy show` no longer gets the
-  tip meant for `rbgp show`. Withdrawals in `rbgp events` no longer end in an
-  empty `from`.
+- While a confirmed change waits, `rbgp config status` in text mode prints
+  the confirm and abort commands on stderr. A typo such as `rbgp policy show`
+  no longer gets the tip meant for `rbgp show`. Withdrawals in `rbgp events`
+  no longer end in an empty `from`.

@@ -1,5 +1,5 @@
 ### Upgrade notes
 
-- BGP packets now carry DSCP CS6. If a firewall, QoS policy or policing rule
-  between BGP peers matches on DSCP, check that it admits CS6. There is no
-  setting to turn it off. BFD, BMP and RTR packets do not change.
+- rustbgpd now requests DSCP CS6 for both BGP and BFD over IPv4 and IPv6.
+  Check that firewalls, QoS policies and policers admit CS6 on both paths.
+  There is no setting to turn it off. BMP and RTR keep the system default.

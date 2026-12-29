@@ -287,10 +287,10 @@ rbgp rpki verify-path --role peer --neighbor-asn 64496 "64496 64497"
 rbgp rpki caches                             # configured caches + accepted RTR epochs
 ```
 
-In `rpki caches`, `Expire(s)` is the lifetime of the retained data: the cache's
-expire interval within the configured ceiling. The data is flushed when `Age(s)`
-reaches it. JSON has it as `effective_expire_seconds`, `null` from an older
-daemon.
+In `rpki caches`, `Expire(s)` is the lifetime of the retained data, not the
+time left. The cache's End of Data sets the interval, capped at two days and
+by `max_expire_interval` if set. The data expires when `Age(s)` reaches that
+interval. JSON has it as `effective_expire_seconds`, `null` from an older daemon.
 
 When the RIB takes more than two seconds or is unavailable, `neighbor`
 (alias `summary`) and peer detail still show managed sessions. `Tx Pfx` shows
