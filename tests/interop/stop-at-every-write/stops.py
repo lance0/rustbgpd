@@ -7,6 +7,7 @@ import socket
 import sys
 import tomllib
 
+import grpc
 import rustbgpd_pb2 as pb
 from transactions import add_peer
 
@@ -72,13 +73,24 @@ def act(d):
         d.start()
         return
     try:
+        prepared = False
         if not d.stopping:
             d.peer.sendall(wire.update('v4', [('192.0.2.0/24', 0)], [],
                                        {'origin': 0, 'path': [65002], 'nh': '192.0.2.2'}))
         else:
             if d.name != 'ordinary':
-                r = d.service('Control').PrepareRestart(pb.PrepareRestartRequest(), timeout=3)
-                assert r.valid_seconds and r.neighbors[0].without_notification, r
+                try:
+                    r = d.service('Control').PrepareRestart(pb.PrepareRestartRequest(), timeout=3)
+                except grpc.RpcError as error:
+                    if d.mode in ('before', 'after'):
+                        raise
+                    # An injected write failure at the restart-marker check is
+                    # a refused preparation, not a failure to test a stop.
+                    assert d.hit and error.code() == grpc.StatusCode.FAILED_PRECONDITION, error
+                    assert 'the restart marker' in error.details(), error
+                else:
+                    assert r.valid_seconds and r.neighbors[0].without_notification, r
+                    prepared = True
             d.process.terminate()
         while True:
             kind, body = message(d)
@@ -92,7 +104,7 @@ def act(d):
             # A breach itself writes nothing. Persist another peer while latched.
             add_peer(d)
             assert state(d).admin_state == pb.NEIGHBOR_ADMIN_STATE_MAX_PREFIX_LATCHED
-        elif d.name == 'ordinary':
+        elif d.name == 'ordinary' or not prepared:
             assert body[:2] == b'\x06\x02', body
         else:
             downgraded = 'the restart marker was not written' in d.logs()
