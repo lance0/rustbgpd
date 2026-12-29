@@ -245,11 +245,12 @@ candidate). That is not a verdict on every path the peer can receive. With
 Add-Path send negotiated, live export ranks candidates and can still send
 another path after the explained one stops, even when the effective cap is
 one; a `[STOP]` on the best candidate does not by itself mean the prefix is
-withheld. The text output adds one line when that candidate is stopped,
-effective Add-Path send allows more than one path (`add_path_send_max > 1`),
-and the candidate was selected; it says other paths can still be sent and
-names `--source-peer` and `--source-path-id` to explain each candidate. You
-can also list all ranked candidates and their outbound path IDs with
+withheld. When `add_path_send_max` is nonzero and the selected candidate
+stops, the text output points to `--source-peer` and `--source-path-id`
+to explain the other candidates. A denied candidate uses no slot.
+There is no such hint for a missing required export policy or a full outbound
+prefix limit: neither allows another path for that prefix.
+You can also list all ranked candidates and their outbound path IDs with
 `rbgp rib --prefix <cidr> --explain --explain-peer <peer>`.
 
 <a id="orr-why-two-clients-received-different-winners"></a>

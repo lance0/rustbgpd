@@ -85,8 +85,10 @@ cannot be reached, it stops and changes nothing. Then, for one router at a time:
    are back.
 4. It checks that the daemon runs the new config, and confirms the change.
 
-If step 2, 3 or 4 fails, it undoes the change, waits for the sessions again and
-stops. Later routers stay as they are.
+If step 2, 3 or 4 fails, the playbook tries to undo the change and stops
+before the next router. For `apply`, it checks for `aborted` or `auto_reverted`
+with its own confirmation ID before it reports that the change was undone.
+A healthy session alone cannot tell you which config is running.
 
 A neighbor that was already down does not stop the rollout. For a change that
 rejects many routes on purpose, lower the limit for one run:
@@ -117,7 +119,11 @@ The lock, `/run/rustbgpd-ansible`, also stays, and the next run fails at
 
 1. Make sure that no other run is active.
 2. On the router, check `rbgp config status`, `rbgp health` and `rbgp neighbor`.
-   Wait while a change is pending.
+   Wait while a change is `pending`. After `abort_failed` or
+   `auto_revert_failed`, retry `rbgp config abort ID` or confirm the change
+   if you want to keep it. The timer does not retry. If the status is `none`
+   with a confirmation ID, restart the daemon to restore the earlier config.
+   Resolve these states before you run the playbook again.
 3. Remove the lock: `sudo rm -r /run/rustbgpd-ansible`. A reboot removes it too.
 4. Run the playbook again. It compares both the daemon and the config file with
    Git, so it also repairs a half-finished change.

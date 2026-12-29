@@ -14,10 +14,11 @@
   `discard_path_attributes` cannot discard. A dynamic range can still use
   `remote_asn = 0` as a wildcard.
 - Do not give the kernel table of a running `[[fib_tables]]` entry to a new
-  `[[evpn_ip_vrfs]]` entry in one reload. SIGHUP now refuses this. Before, both
-  could write to the same table. Move or remove the FIB entry in one reload,
-  then add the IP-VRF in the next one. If the daemon started without an IP-VRF,
-  the first one needs a restart.
+  `[[evpn_ip_vrfs]]` entry in one live step. SIGHUP refuses that handoff:
+  both could write to the same table. Move or remove the FIB entry in one
+  reload, then add the IP-VRF in the next one. If the daemon started without
+  an IP-VRF, SIGHUP can move the FIB entry and stage the first IP-VRF for
+  restart in the same reload.
 - SIGHUP also refuses an edit that conflicts with a setting that keeps its
   running value until a restart. For example, a FIB entry cannot take the table
   of an IP-VRF whose own change needs a restart, and you cannot discard code 8

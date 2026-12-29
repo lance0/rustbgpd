@@ -75,19 +75,21 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let footer = peer_footer(app, f.area().width, theme);
+    let height = u16::try_from(footer.line_count(f.area().width)).unwrap_or(u16::MAX);
     let chunks = if app.show_events {
         Layout::vertical([
-            Constraint::Length(3), // header
-            Constraint::Min(5),    // peer table
-            Constraint::Length(8), // events
-            Constraint::Length(1), // footer
+            Constraint::Length(3),      // header
+            Constraint::Min(5),         // peer table
+            Constraint::Length(8),      // events
+            Constraint::Length(height), // footer
         ])
         .split(f.area())
     } else {
         Layout::vertical([
-            Constraint::Length(3), // header
-            Constraint::Min(5),    // peer table
-            Constraint::Length(1), // footer
+            Constraint::Length(3),      // header
+            Constraint::Min(5),         // peer table
+            Constraint::Length(height), // footer
         ])
         .split(f.area())
     };
@@ -97,9 +99,9 @@ fn draw_main(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     if app.show_events {
         draw_events(f, app, chunks[2], theme);
-        draw_footer(f, app, chunks[3], theme);
+        f.render_widget(footer, chunks[3]);
     } else {
-        draw_footer(f, app, chunks[2], theme);
+        f.render_widget(footer, chunks[2]);
     }
 }
 
@@ -269,6 +271,11 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         .filter_map(|n| n.observed_prefixes_sent())
         .max();
     let count_width = |count: &Option<u64>| count.map_or(0, |count| format_number(count).len());
+    let max_rate = app
+        .peer_rates
+        .values()
+        .map(|rate| rate.updates_per_sec_rx + rate.updates_per_sec_tx)
+        .fold(0.0, f64::max);
     let columns = [
         // At 40 columns a long IPv6 address must leave room for the state.
         Constraint::Min(identity.min(area.width.saturating_sub(17))),
@@ -277,9 +284,11 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         Constraint::Length(10), // Uptime
         Constraint::Length(widest(&[received], 8, count_width)),
         Constraint::Length(widest(&[sent], 8, |sent| "~".len() + count_width(sent))),
-        Constraint::Length(7), // Upd/s
-        Constraint::Length(5), // Flaps
-        Constraint::Min(10),   // Description
+        Constraint::Length(widest(&[max_rate], 7, |rate| format!("{rate:.1}").len())),
+        Constraint::Length(widest(peers, 5, |n| {
+            n.flap_count.checked_ilog10().unwrap_or(0) as usize + 1
+        })),
+        Constraint::Min(10), // Description
     ];
     // Flaps go first, then Upd/s, Description, Uptime, Tx Pfx, Rx Pfx and AS.
     let shown = fitting_columns(
@@ -465,7 +474,7 @@ fn route_event_context(event: &RouteEventEntry) -> String {
     fields.join(" ")
 }
 
-fn draw_footer(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
+fn peer_footer(app: &App, width: u16, theme: &Theme) -> Paragraph<'static> {
     let elapsed = app.last_poll.elapsed().as_secs();
     let ago = if elapsed == 0 {
         "just now".to_string()
@@ -482,15 +491,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let left = format!(" q Quit | h Help | {events_label} | s Sort | Enter Detail");
     let right = format!("Last poll: {ago} ");
 
-    let available = area.width as usize;
-    let pad = available.saturating_sub(left.len() + right.len());
-    let line = format!("{left}{:pad$}{right}", "");
-
-    let paragraph = Paragraph::new(Line::from(vec![Span::styled(
-        line,
-        Style::default().fg(theme.text_dim),
-    )]));
-    f.render_widget(paragraph, area);
+    let pad = usize::from(width).saturating_sub(left.len() + right.len());
+    let line = if pad == 0 {
+        format!("{left}\n{right}")
+    } else {
+        format!("{left}{:pad$}{right}", "")
+    };
+    wrapped(line).style(Style::default().fg(theme.text_dim))
 }
 
 fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) {
@@ -1295,23 +1302,6 @@ fn explain_lines(
 }
 
 fn draw_help_overlay(f: &mut Frame, theme: &Theme) {
-    // 60% by 75% of the screen, or what the longest line and all lines need.
-    let screen = f.area();
-    let area = screen.centered(
-        Constraint::Length((screen.width * 3 / 5).max(78)),
-        Constraint::Length((screen.height * 3 / 4).max(21)),
-    );
-    f.render_widget(Clear, area);
-
-    let block = Block::default()
-        .title(" Help ")
-        .title_alignment(Alignment::Center)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent));
-
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(
@@ -1408,8 +1398,22 @@ fn draw_help_overlay(f: &mut Frame, theme: &Theme) {
         )),
     ];
 
-    let paragraph = Paragraph::new(lines);
-    f.render_widget(paragraph, inner);
+    let screen = f.area();
+    let width = (screen.width * 3 / 5).max(78).min(screen.width);
+    let paragraph = wrapped(lines);
+    let rows = paragraph.line_count(width.saturating_sub(2));
+    let height = u16::try_from(rows + 2).unwrap_or(u16::MAX);
+    let area = screen.centered(
+        Constraint::Length(width),
+        Constraint::Length((screen.height * 3 / 4).max(height)),
+    );
+    let block = Block::default()
+        .title(" Help ")
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent));
+    f.render_widget(Clear, area);
+    f.render_widget(paragraph.block(block), area);
 }
 
 fn format_number(n: u64) -> String {
@@ -2652,6 +2656,36 @@ mod tests {
             // 24 rows - 3 header - table header - footer.
             assert_eq!(rendered.matches("Established").count(), 19, "{rendered}");
         }
+    }
+
+    #[test]
+    fn narrow_help_and_peer_footer_keep_the_last_words() {
+        let mut app = App::new();
+        let table = rendered_detail(&mut app, 60, 24);
+        assert!(table.contains("Enter Detail"), "{table}");
+        assert!(table.contains("Last poll:"), "{table}");
+        app.show_help = true;
+        let help = rendered_detail(&mut app, 60, 24);
+        for text in ["explorer)", "IPv4/IPv6", "Press any key to close"] {
+            assert!(help.contains(text), "missing {text}\n{help}");
+        }
+    }
+
+    #[test]
+    fn peer_table_keeps_large_rates_and_flap_counts_whole() {
+        let mut peer = plain_neighbor("192.0.2.10", 65001);
+        peer.flap_count = 123_456;
+        let mut app = App::new();
+        app.on_data(snapshot(vec![peer], Freshness::Fresh));
+        app.peer_rates.insert(
+            "192.0.2.10".into(),
+            crate::tui::app::PeerRates {
+                updates_per_sec_rx: 99_999.0,
+                updates_per_sec_tx: 1.0,
+            },
+        );
+        let table = rendered_detail(&mut app, 160, 24);
+        assert!(table.contains("100000.0 123456"), "{table}");
     }
 
     #[test]

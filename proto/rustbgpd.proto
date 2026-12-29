@@ -6162,8 +6162,9 @@ message DeleteEvpnRouteResponse {}
 service ControlService {
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
   // Prepares the running daemon for one planned restart, for 5 minutes. The
-  // next SIGTERM or SIGINT then closes static neighbors that keep our routes
-  // only after a plain connection loss (RFC 4724) without a NOTIFICATION.
+  // next SIGTERM or SIGINT can close plain GR sessions (RFC 4724) without
+  // a NOTIFICATION. This excludes dynamic and interface-only neighbors,
+  // negotiated EVPN and sessions for which the daemon forwards traffic.
   // Shutdown does not use the preparation. Fails FAILED_PRECONDITION while an
   // earlier restart is still recovering, the restart marker cannot be written
   // to the state directory or the daemon is shutting down, and ABORTED when a

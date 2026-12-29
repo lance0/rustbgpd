@@ -160,7 +160,7 @@ supply it, for example `deadline_exceeded` when the response times out.
 |------|---------------------|
 | `rbgp_list_peers` | Which neighbors are down, near a limit or holding stale routes? |
 | `rbgp_get_health` | Does the daemon answer? |
-| `rbgp_explain_export` | Why is this prefix advertised, or not, to this peer? |
+| `rbgp_explain_export` | Which export gates does the selected path pass for this peer? |
 | `rbgp_explain_import` | Why was this prefix from this peer accepted or rejected? |
 | `rbgp_explain_best_path` | Which path won for this prefix, and why? |
 | `rbgp_explain_evpn_route` | What happened to this exact EVPN route? |
@@ -177,8 +177,13 @@ and other route sources. An interface-only neighbor lists its learned scoped
 address while bound, or its interface name until discovery supplies an address;
 explain tools need the learned scoped address.
 
-`rbgp_explain_export` returns the full export-gate ladder in live evaluation
-order. Against a daemon whose export policy blocks the prefix:
+`rbgp_explain_export` checks one selected candidate in live export order.
+A `deny` applies to that path. An Add-Path peer can still receive another
+path even with `add_path_send_max` of 1. This field gives the send limit,
+not the number sent. It is absent without Add-Path send or on older daemons.
+Use `rbgp_explain_best_path` with `peer_address` for eligibility and
+`rbgp rib --prefix 203.0.113.0/24 advertised 192.0.2.2` for the advertised
+routes. Here the export policy blocks the selected candidate:
 
 ```json
 {

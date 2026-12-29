@@ -2456,8 +2456,10 @@ once on VPN, labeled and BGP-LS route listings.
    replaced the package. `prepare-restart` requires both daemon and CLI
    v0.90.1 or later. A newer CLI cannot prepare an older daemon. For
    v0.90.0 or earlier, drain traffic first and use
-   `sudo systemctl stop rustbgpd` alone. Otherwise, prepare the restart
-   and confirm the stop:
+   `sudo systemctl stop rustbgpd` alone. With a running daemon from v0.90.1
+   through v0.90.4, check the [state disk](#full-or-read-only-disk) yourself:
+   even the new CLI cannot make that daemon test the restart marker.
+   On v0.90.1 or later, prepare the restart and confirm the stop:
 
    ```sh
    sudo rbgp prepare-restart &&
