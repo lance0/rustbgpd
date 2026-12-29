@@ -231,10 +231,12 @@ sessions come back when the daemon starts.
 sudo rbgp prepare-restart
 ```
 
-The command prints how soon the daemon must be back. That time comes from
-`gr_restart_time` and `llgr_stale_time`: with the settings above 7 minutes,
-or 2 where the client did not negotiate LLGR. If the work can take longer,
-run `sudo rbgp prepare-restart --cancel` and use the first procedure.
+The command prints how soon the daemon must be back: with the settings above
+7 minutes at most, or 2 for a client without LLGR or with a stale time of 0.
+FRR needs `bgp long-lived-graceful-restart stale-time 300` for the 7 minutes.
+If the work can take longer, run `sudo rbgp prepare-restart --cancel` and use
+the first procedure.
+
 In trials, cJunos Evolved 25.2R1.8-EVO advertised the RFC 8538 N-bit by
 default and retained IPv4, IPv6, and VPNv4 routes for
 `gr_restart_time + llgr_stale_time` when
@@ -244,12 +246,10 @@ and did not advertise LLGR (capability 71) even with
 `extended-route-retention` configured, so retention matched `gr_restart_time`
 only.
 
-Read the per-neighbor list from `rbgp prepare-restart`. A dynamic client
-gets a Cease. With plain GR it drops the routes; with `notification
-graceful restart` (RFC 8538) it can keep them. The client has to initiate
-the new session. In a trial, FRR 10.7.1 kept a stale best path and waited
-for its 60-second restart timer even though its connect retry was two
-seconds and the RR was already back.
+Read the list of neighbors too. A `dynamic neighbor` has to open the new
+session itself, also one that keeps the routes. In a trial, FRR 10.7.1 kept a
+stale best path and waited for its 60-second restart timer even though its
+connect retry was two seconds and the RR was already back.
 
 Check the shortest retention time and allow for reconnection and replay.
 If preparation succeeded and the window is long enough, run

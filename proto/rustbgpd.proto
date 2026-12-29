@@ -6175,12 +6175,21 @@ message PreparedRestartNeighbor {
   string interface = 2;
   // The session is closed without a NOTIFICATION; otherwise with a Cease.
   bool without_notification = 3;
-  // How long the neighbor keeps our routes after the stop, by our configured
-  // restart time plus the long-lived stale time where negotiated. Zero when
-  // it removes them at once.
+  // How long the neighbor keeps our routes after the stop, at most: our
+  // configured restart time plus, where negotiated, the long-lived stale time,
+  // ours or the one in the neighbor's OPEN if that is shorter. The family that
+  // goes first counts. Local limits of the neighbor are not known here. Zero
+  // when it removes the routes at once.
   uint64 keeps_routes_seconds = 4;
   // Why, for people to read; the wording may change.
   string reason = 5;
+  // The neighbor was accepted from a dynamic range: the daemon cannot dial it,
+  // so the session comes back only when the neighbor connects.
+  bool is_dynamic = 6;
+  // The daemon forwards for a family of this session: it installs its routes in
+  // the kernel or ends its EVPN tunnels. That state goes away with the daemon,
+  // so traffic on routes that the neighbor keeps is lost until it is back.
+  bool kernel_routes = 7;
 }
 
 message CheckLivenessRequest {}

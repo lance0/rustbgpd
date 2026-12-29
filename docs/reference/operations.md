@@ -6997,7 +6997,7 @@ What a neighbor does with rustbgpd's routes during the restart depends on what
 it negotiated. With RFC 8538 notification graceful restart, it keeps them as
 stale. They go away if the session is not back within the advertised restart
 time, plus the `llgr_stale_time` if both sides negotiated long-lived graceful
-restart. Once it is back, the neighbor replaces them as rustbgpd sends its routes
+restart. A neighbor's own limits can be shorter. Once it is back, the neighbor replaces them as rustbgpd sends its routes
 again and removes the rest at End-of-RIB, or when its own stale-route timer
 ends. Every other neighbor removes them at once, even if it supports plain
 graceful restart (RFC 4724), and `R=1` on the next start can't bring them
@@ -7035,20 +7035,50 @@ long it can keep the routes, and why:
 | `dynamic neighbor`, `interface-only neighbor` | no | Cease |
 | `not established`, `the session did not answer` | no | Cease if the session is up at the stop |
 
-The time shown is rustbgpd's own `gr_restart_time`, plus `llgr_stale_time` when
-both sides negotiated long-lived graceful restart. It starts when the sessions
-close. If the daemon isn't back by then, the neighbors remove the routes. The
-last line of the output gives the shortest time in the list:
+A neighbor from a dynamic range shows `dynamic neighbor` after another reason
+too, for example `notification graceful restart, dynamic neighbor`, and has
+`"is_dynamic": true` with `--json`. The daemon can't connect to it, so the
+session comes back only when the neighbor connects.
+
+`notification graceful restart, routes installed in the kernel` (with `--json`,
+`"kernel_routes": true`) means that the neighbor keeps the routes, but this
+daemon forwards for them: it installs routes in the kernel or ends EVPN tunnels.
+That state goes away with the daemon, so the neighbor sends traffic here that is
+lost. Move the traffic away first. An EVPN neighbor of a reflector without
+EVPN instances shows only `notification graceful restart`: it keeps the routes,
+and the traffic doesn't pass here. An interface-only neighbor with notification
+graceful restart needs nothing special either, because the daemon asks for its
+address again at the start.
+
+The time shown is the longest to count on. It starts when the sessions close
+and ends when they are up again, so the start of the daemon counts too. It is
+rustbgpd's own `gr_restart_time` plus, when both sides negotiated long-lived
+graceful restart, the shorter of `llgr_stale_time` and the stale time in the
+neighbor's OPEN. FRR applies its own as the limit and sends 0 unless
+`bgp long-lived-graceful-restart stale-time` is set. If the neighbor's
+stale times differ by family, the shortest one counts, and a family that it
+leaves out of its list counts as 0. A neighbor that lists no family, like BIRD
+by default, only helps and names no limit. BIRD can also keep the routes longer
+than the stale time that it lists. If the daemon isn't back in time, the
+neighbors remove the routes. The output gives the shortest time in the list:
 
 ```text
-After the stop, the daemon must be back within 00:00:40, or the first neighbor removes its routes.
+After the stop, the daemon and its sessions must be back within 00:00:40 at most, or the first neighbor removes its routes.
+A neighbor's own limits can be shorter, and it may not keep every address family.
 ```
+
+Such a limit isn't in the OPEN, so rustbgpd can't know it. FRR removes the
+routes after `bgp graceful-restart stalepath-time` (360 seconds by default) if
+that ends before `gr_restart_time`, unless long-lived graceful restart follows.
+SR Linux removes them after `graceful-restart stale-routes-time` (360 seconds by
+default).
+BIRD has `max graceful restart time` and `max long lived stale time`, without a
+limit by default.
 
 With `--json`, it is the smallest `keeps_routes_seconds` above 0. While the
 daemon is stopped, the neighbors forward on routes that nobody updates, so don't
 prepare a stop that isn't a restart: `systemctl stop` is a SIGTERM too. One of the daemon's last log
 lines gives the time left for the neighbor with the shortest time in the list.
-The neighbor's own limits can be shorter.
 
 Allow time for the neighbor to accept a new connection and learn the routes
 again. A neighbor that receives a Cease can delay its next connection attempt
@@ -7059,7 +7089,8 @@ from the first drop. [Long-lived Graceful Restart](rfc-notes.md#rfc-9494-42--con
 has a different rule. Check retention with the neighbors you deploy.
 
 - Check retention for each negotiated family. A neighbor that keeps unicast
-  routes may drop FlowSpec rules. If it retains a rule that you withdraw
+  routes may drop FlowSpec rules at once, as FRR 10.7.1 does, and its OPEN
+  doesn't tell. If it retains a rule that you withdraw
   while the daemon is down, it can keep the old rule until End-of-RIB or
   the end of the restart window.
 - Routes and rules injected over the API are gone after the restart until their

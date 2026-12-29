@@ -1828,8 +1828,8 @@ async fn query_warm_checkpoint_capture(
         .map_err(|_| "peer manager dropped warm checkpoint query".to_string())?
 }
 
-/// The shortest time an established neighbor keeps our routes after the stop,
-/// by our settings. `None` when no neighbor keeps them, or when one session
+/// The shortest time an established neighbor is known to keep our routes after
+/// the stop. `None` when no neighbor keeps them, or when one session
 /// did not answer: a longer time than the real one would mislead.
 async fn shortest_kept_routes(peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>) -> Option<Duration> {
     let (reply, rx) = oneshot::channel();
@@ -8714,7 +8714,7 @@ async fn run<T>(
                 seconds = kept_routes
                     .saturating_sub(sessions_close_from.elapsed())
                     .as_secs(),
-                "prepared restart: start the daemon again now; by our settings the first neighbor removes the kept routes in this many seconds"
+                "prepared restart: start the daemon again now; the first neighbor removes the kept routes in this many seconds at most"
             );
         } else {
             info!(

@@ -102,6 +102,87 @@ fn updates(frames: &[(u8, Vec<u8>)]) -> Vec<u32> {
         .collect()
 }
 
+fn llgr(families: &[((Afi, Safi), u32)]) -> Capability {
+    let listed = families
+        .iter()
+        .map(|&((afi, safi), stale_time)| rustbgpd_wire::LlgrFamily {
+            afi,
+            safi,
+            forwarding_preserved: true,
+            stale_time,
+        });
+    Capability::LongLivedGracefulRestart(listed.collect())
+}
+
+/// A neighbor can hold our routes for less than our own Long-Lived Stale Time:
+/// FRR caps it at the time that it lists for the family itself, 0 by default.
+/// The report counts the family that goes first. How long the neighbor may
+/// hold our routes, which keeps a dynamic neighbor's identity, stays the full
+/// time: BIRD does not cap it.
+#[tokio::test]
+async fn the_reported_time_is_no_longer_than_the_neighbors_own_stale_time() {
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let gr = Capability::GracefulRestart {
+        restart_state: false,
+        notification: false,
+        restart_time: 120,
+        families: Vec::new(),
+    };
+    let cases: [(&str, Vec<Capability>, u64); 10] = [
+        ("no LLGR capability", vec![], 120),
+        ("a helper lists no family", vec![llgr(&[])], 720),
+        ("FRR by default", vec![llgr(&[(V4, 0), (V6, 0)])], 120),
+        ("shorter", vec![llgr(&[(V4, 30), (V6, 30)])], 150),
+        ("longer", vec![llgr(&[(V4, 3600), (V6, 3600)])], 720),
+        (
+            "one family is shorter",
+            vec![llgr(&[(V4, 3600), (V6, 60)])],
+            180,
+        ),
+        ("one family is not listed", vec![llgr(&[(V4, 3600)])], 120),
+        (
+            "listed twice",
+            vec![llgr(&[(V4, 60), (V6, 90), (V4, 20)])],
+            140,
+        ),
+        (
+            "another family is not on this session",
+            vec![llgr(&[(V4, 60), (V6, 60), ((Afi::Ipv4, Safi::MplsVpn), 0)])],
+            180,
+        ),
+        (
+            "the last of two capabilities counts",
+            vec![llgr(&[(V4, 0), (V6, 0)]), llgr(&[(V4, 60), (V6, 60)])],
+            180,
+        ),
+    ];
+    for (name, capabilities, reported) in cases {
+        let (mut session, _rib_rx, _peer) = graceful_restart_session().await;
+        session.config.llgr_stale_time = 600;
+        let exchanged = !capabilities.is_empty();
+        change_negotiated(&mut session, |negotiated| {
+            negotiated.negotiated_families = vec![V4, V6];
+            negotiated.peer_capabilities = vec![gr.clone()];
+            negotiated.peer_capabilities.extend(capabilities);
+        });
+        let negotiated = session.negotiated.clone().unwrap();
+        let report = session.prepared_restart_close(&negotiated);
+        assert_eq!(report.reason, "graceful restart", "{name}");
+        assert_eq!(report.keeps_routes_for.as_secs(), reported, "{name}");
+        assert_eq!(
+            session.helper_keeps_ours_for(&negotiated),
+            Some(Duration::from_secs(if exchanged { 720 } else { 120 })),
+            "{name}"
+        );
+        // The same for a neighbor that keeps the routes through our Cease.
+        change_negotiated(&mut session, |neg| neg.peer_notification_gr = true);
+        let report = session.prepared_restart_close(session.negotiated.as_ref().unwrap());
+        assert_eq!(report.reason, "notification graceful restart", "{name}");
+        assert_eq!(report.keeps_routes_for.as_secs(), reported, "{name}");
+    }
+}
+
 /// The neighbor table: what the close puts on the wire, and what the report
 /// before the stop says about the same session.
 #[tokio::test]
@@ -111,8 +192,8 @@ fn updates(frames: &[(u8, Vec<u8>)]) -> Vec<u32> {
 )]
 async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
     type Setup = fn(&mut PeerSession);
-    let cases: [(&str, Setup, bool, u64); 10] = [
-        ("graceful restart", |_| {}, true, 120),
+    let cases: [(&str, Setup, bool, u64, bool); 13] = [
+        ("graceful restart", |_| {}, true, 120, false),
         (
             "graceful restart",
             |session| {
@@ -125,24 +206,28 @@ async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
             },
             true,
             720,
+            false,
         ),
         (
             "notification graceful restart",
             |session| change_negotiated(session, |neg| neg.peer_notification_gr = true),
             false,
             120,
+            false,
         ),
         (
             "no graceful restart",
             |session| change_negotiated(session, |neg| neg.peer_capabilities.clear()),
             false,
             0,
+            false,
         ),
         (
             "no graceful restart",
             |session| session.config.peer.graceful_restart = false,
             false,
             0,
+            false,
         ),
         (
             "routes installed in the kernel",
@@ -155,6 +240,7 @@ async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
             },
             false,
             0,
+            true,
         ),
         (
             "graceful restart",
@@ -168,6 +254,7 @@ async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
             },
             true,
             120,
+            false,
         ),
         (
             "EVPN neighbor",
@@ -180,12 +267,14 @@ async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
             },
             false,
             0,
+            false,
         ),
         (
             "interface-only neighbor",
             |session| session.config.interface_only = true,
             false,
             0,
+            false,
         ),
         (
             "dynamic neighbor",
@@ -199,9 +288,58 @@ async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
             },
             false,
             0,
+            false,
+        ),
+        // A neighbor that keeps the routes in any case: what else applies to it
+        // still has to be told, and an EVPN neighbor of a reflector that ends
+        // no tunnel loses nothing.
+        (
+            "notification graceful restart",
+            |session| {
+                session.config.local_forwarding_state =
+                    Some(crate::config::ForwardingStateSource::Configured(vec![(
+                        Afi::Ipv4,
+                        Safi::Unicast,
+                    )]));
+                change_negotiated(session, |neg| neg.peer_notification_gr = true);
+            },
+            false,
+            120,
+            true,
+        ),
+        (
+            "notification graceful restart",
+            |session| {
+                change_negotiated(session, |neg| {
+                    neg.peer_notification_gr = true;
+                    neg.negotiated_families.push((Afi::L2Vpn, Safi::Evpn));
+                });
+            },
+            false,
+            120,
+            false,
+        ),
+        (
+            "notification graceful restart",
+            |session| {
+                session.config.local_forwarding_state =
+                    Some(crate::config::ForwardingStateSource::Configured(vec![(
+                        Afi::L2Vpn,
+                        Safi::Evpn,
+                    )]));
+                change_negotiated(session, |neg| {
+                    neg.peer_notification_gr = true;
+                    neg.negotiated_families.push((Afi::L2Vpn, Safi::Evpn));
+                });
+            },
+            false,
+            120,
+            true,
         ),
     ];
-    for (row, (reason, setup, without_notification, keeps)) in cases.into_iter().enumerate() {
+    for (row, (reason, setup, without_notification, keeps, kernel_routes)) in
+        cases.into_iter().enumerate()
+    {
         let (mut session, _rib_rx, peer) = graceful_restart_session().await;
         setup(&mut session);
         let report = session.prepared_restart_close(session.negotiated.as_ref().unwrap());
@@ -211,6 +349,7 @@ async fn a_prepared_restart_closes_each_kind_of_neighbor_in_its_way() {
                 without_notification,
                 keeps_routes_for: Duration::from_secs(keeps),
                 reason,
+                kernel_routes,
             },
             "row {row}"
         );

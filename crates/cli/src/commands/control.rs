@@ -7,7 +7,7 @@ use crate::output::{self, JsonHealth, outln};
 use crate::proto::control_service_client::ControlServiceClient;
 use crate::proto::{
     CheckLivenessRequest, HealthRequest, MetricsRequest, PrepareRestartRequest,
-    PrepareRestartResponse, ShutdownRequest, TriggerMrtDumpRequest,
+    PrepareRestartResponse, PreparedRestartNeighbor, ShutdownRequest, TriggerMrtDumpRequest,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -366,6 +366,8 @@ fn prepared_restart_json(prepared: &PrepareRestartResponse) -> serde_json::Value
                 "without_notification": neighbor.without_notification,
                 "keeps_routes_seconds": neighbor.keeps_routes_seconds,
                 "reason": neighbor.reason,
+                "is_dynamic": neighbor.is_dynamic,
+                "kernel_routes": neighbor.kernel_routes,
             })
         })
         .collect();
@@ -374,6 +376,16 @@ fn prepared_restart_json(prepared: &PrepareRestartResponse) -> serde_json::Value
         "valid_seconds": prepared.valid_seconds,
         "neighbors": neighbors,
     })
+}
+
+/// The daemon's reasons for a neighbor with plain graceful restart that also
+/// matter to one that keeps the routes.
+const DYNAMIC_NEIGHBOR: &str = "dynamic neighbor";
+const KERNEL_ROUTES: &str = "routes installed in the kernel";
+
+/// The neighbor goes on sending traffic here while nothing forwards it.
+fn loses_traffic(neighbor: &PreparedRestartNeighbor) -> bool {
+    neighbor.kernel_routes && neighbor.keeps_routes_seconds > 0
 }
 
 fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
@@ -394,18 +406,39 @@ fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
             0 => "no".to_owned(),
             seconds => output::format_duration(seconds),
         };
-        lines.push(format!(
-            "{:<40} {keeps:<13} {}",
-            neighbor.address, neighbor.reason
-        ));
+        // The daemon gives one reason, and other ones can come first.
+        let mut reason = neighbor.reason.clone();
+        if loses_traffic(neighbor) {
+            reason = format!("{reason}, {KERNEL_ROUTES}");
+        }
+        if neighbor.is_dynamic && neighbor.reason != DYNAMIC_NEIGHBOR {
+            reason = format!("{reason}, {DYNAMIC_NEIGHBOR}");
+        }
+        lines.push(format!("{:<40} {keeps:<13} {reason}", neighbor.address));
     }
     let keeps = prepared.neighbors.iter().map(|n| n.keeps_routes_seconds);
     if let Some(shortest) = keeps.filter(|seconds| *seconds > 0).min() {
         lines.push(String::new());
         lines.push(format!(
-            "After the stop, the daemon must be back within {}, or the first neighbor removes its routes.",
+            "After the stop, the daemon and its sessions must be back within {} at most, or the first neighbor removes its routes.",
             output::format_duration(shortest)
         ));
+        lines.push(
+            "A neighbor's own limits can be shorter, and it may not keep every address family."
+                .to_owned(),
+        );
+    }
+    if prepared.neighbors.iter().any(loses_traffic) {
+        lines.push(
+            "The routes in the kernel go away with the daemon: move the traffic of these neighbors away first, or it is lost until the daemon is back."
+                .to_owned(),
+        );
+    }
+    if prepared.neighbors.iter().any(|n| n.is_dynamic) {
+        lines.push(
+            "The daemon cannot connect to a dynamic neighbor: allow time until it connects again."
+                .to_owned(),
+        );
     }
     lines
 }
@@ -522,13 +555,14 @@ mod tests {
 
     #[test]
     fn prepared_restart_output_names_each_neighbor() {
-        use crate::proto::PreparedRestartNeighbor;
         let neighbor = |address: &str, silent, seconds, reason: &str| PreparedRestartNeighbor {
             address: address.to_owned(),
             interface: String::new(),
             without_notification: silent,
             keeps_routes_seconds: seconds,
             reason: reason.to_owned(),
+            is_dynamic: address.starts_with("198.51.100."),
+            kernel_routes: ["192.0.2.6", "192.0.2.7"].contains(&address),
         };
         let mut prepared = PrepareRestartResponse {
             valid_seconds: 300,
@@ -536,6 +570,10 @@ mod tests {
                 neighbor("192.0.2.1", true, 120, "graceful restart"),
                 neighbor("192.0.2.2", false, 0, "no graceful restart"),
                 neighbor("192.0.2.3", false, 40, "notification graceful restart"),
+                neighbor("198.51.100.4", false, 60, "notification graceful restart"),
+                neighbor("198.51.100.5", false, 0, "dynamic neighbor"),
+                neighbor("192.0.2.6", false, 60, "notification graceful restart"),
+                neighbor("192.0.2.7", false, 0, "routes installed in the kernel"),
             ],
         };
         assert_eq!(
@@ -548,8 +586,15 @@ mod tests {
                 "192.0.2.1                                00:02:00      graceful restart",
                 "192.0.2.2                                no            no graceful restart",
                 "192.0.2.3                                00:00:40      notification graceful restart",
+                "198.51.100.4                             00:01:00      notification graceful restart, dynamic neighbor",
+                "198.51.100.5                             no            dynamic neighbor",
+                "192.0.2.6                                00:01:00      notification graceful restart, routes installed in the kernel",
+                "192.0.2.7                                no            routes installed in the kernel",
                 "",
-                "After the stop, the daemon must be back within 00:00:40, or the first neighbor removes its routes.",
+                "After the stop, the daemon and its sessions must be back within 00:00:40 at most, or the first neighbor removes its routes.",
+                "A neighbor's own limits can be shorter, and it may not keep every address family.",
+                "The routes in the kernel go away with the daemon: move the traffic of these neighbors away first, or it is lost until the daemon is back.",
+                "The daemon cannot connect to a dynamic neighbor: allow time until it connects again.",
             ]
         );
         assert_eq!(
@@ -559,18 +604,33 @@ mod tests {
                 "valid_seconds": 300,
                 "neighbors": [
                     {"address": "192.0.2.1", "without_notification": true,
-                     "keeps_routes_seconds": 120, "reason": "graceful restart"},
+                     "keeps_routes_seconds": 120, "reason": "graceful restart",
+                     "is_dynamic": false, "kernel_routes": false},
                     {"address": "192.0.2.2", "without_notification": false,
-                     "keeps_routes_seconds": 0, "reason": "no graceful restart"},
+                     "keeps_routes_seconds": 0, "reason": "no graceful restart",
+                     "is_dynamic": false, "kernel_routes": false},
                     {"address": "192.0.2.3", "without_notification": false,
-                     "keeps_routes_seconds": 40, "reason": "notification graceful restart"},
+                     "keeps_routes_seconds": 40, "reason": "notification graceful restart",
+                     "is_dynamic": false, "kernel_routes": false},
+                    {"address": "198.51.100.4", "without_notification": false,
+                     "keeps_routes_seconds": 60, "reason": "notification graceful restart",
+                     "is_dynamic": true, "kernel_routes": false},
+                    {"address": "198.51.100.5", "without_notification": false,
+                     "keeps_routes_seconds": 0, "reason": "dynamic neighbor",
+                     "is_dynamic": true, "kernel_routes": false},
+                    {"address": "192.0.2.6", "without_notification": false,
+                     "keeps_routes_seconds": 60, "reason": "notification graceful restart",
+                     "is_dynamic": false, "kernel_routes": true},
+                    {"address": "192.0.2.7", "without_notification": false,
+                     "keeps_routes_seconds": 0, "reason": "routes installed in the kernel",
+                     "is_dynamic": false, "kernel_routes": true},
                 ],
             })
         );
         // No neighbor keeps routes, so there is no time to be back in.
         prepared
             .neighbors
-            .retain(|neighbor| neighbor.keeps_routes_seconds == 0);
+            .retain(|neighbor| neighbor.address == "192.0.2.2");
         assert_eq!(
             prepared_restart_lines(&prepared).last().unwrap(),
             "192.0.2.2                                no            no graceful restart"
