@@ -4,6 +4,7 @@
 use super::super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::super::outbound_owing::CursorFloors;
 use super::super::source_departure::{DEPARTURE_MEMBERS_PER_POLL, RECEIVER_ROWS_PER_POLL};
+use super::super::update_groups::admitted_recovery::SnapshotHandle;
 use super::super::update_groups::{GroupRibOut, GroupStageOutput, ReleaseFallback};
 use super::release_denials::{DENIALS_PER_POLL, MemberVerdicts, ReleaseDenials};
 use super::release_pcb::{CANDIDATES_PER_POLL, PreparedPcb, PreparedPcbs, ReleasePcb};
@@ -20,12 +21,60 @@ const RELEASE_MEMBERS_PER_POLL: usize = 16;
 /// about twice an ordinary group's.
 const PCB_STAGE_WORK: usize = 2_048;
 
+/// A plain group stages at most one path (ID zero) per prefix. When it
+/// announces the entire page, those positions also cover every row the
+/// missing-row pass could find. The stage is immutable across member polls.
+pub(super) struct ReleaseProof {
+    pool: (SnapshotHandle, usize),
+    positions: std::sync::Arc<Vec<u32>>,
+    span: std::ops::Range<usize>,
+}
+
+impl ReleaseProof {
+    fn new(m: &RibManager, pass: &ReleaseDistribution, stage: &GroupStageOutput) -> Option<Self> {
+        let rows = &stage.shared_announce;
+        if pass.departure.is_some() || !pass.plain_group || rows.len() != pass.prefixes.len() {
+            return None;
+        }
+        let peer = *pass.current.first()?;
+        let proof = m.initial_group_admitted(peer)?;
+        let pool = m.pending_group_admitted.record_pool(peer)?;
+        let mut positions = Vec::with_capacity(rows.len());
+        let (mut first, mut end) = (usize::MAX, 0);
+        for row in rows.iter() {
+            m.replacement_checkpoint(false);
+            if row.path_id != 0 {
+                return None;
+            }
+            let at = proof.unicast_position(row.prefix)?;
+            positions.push(at);
+            first = first.min(at as usize);
+            end = end.max(at as usize + 1);
+        }
+        // Never scan the gaps between pages or an older list's sparse keys.
+        let span = first..end;
+        (span.len() == rows.len()).then(|| Self {
+            pool,
+            positions: positions.into(),
+            span,
+        })
+    }
+
+    pub(super) fn for_member(&self, m: &RibManager, peer: PeerId) -> Option<super::FreshUnicast> {
+        (m.pending_group_admitted.record_pool(peer)? == self.pool).then(|| super::FreshUnicast {
+            universe: self.pool.0,
+            positions: self.positions.clone(),
+        })
+    }
+}
+
 pub(super) struct ReleaseMembers<'a> {
     pub(super) afi: Afi,
     /// A source departure, whose stage carries only ordinary group deltas.
     pub(super) departure: bool,
     pub(super) peers: &'a [PeerId],
     pub(super) stage: &'a HashMap<usize, GroupStageOutput>,
+    pub(super) proof: Option<&'a ReleaseProof>,
     pub(super) rs_verdicts: Option<&'a mut HashMap<(usize, u32), bool>>,
     pub(super) denial_receipt: Option<&'a mut MemberVerdicts>,
     /// The number of members the page serves. Set only if the page may stop
@@ -91,6 +140,7 @@ pub(in crate::manager) struct ReleaseDistribution {
     fallback: Option<Box<ReleaseFallback>>,
     pcb_scope: HashSet<Prefix>,
     staged: HashMap<usize, GroupStageOutput>,
+    proof: Option<ReleaseProof>,
     lane_entries: usize,
     floors: CursorFloors,
     // A source departure distinguishes global-best changes from candidate changes.
@@ -190,6 +240,7 @@ impl ReleaseDistribution {
             fallback: None,
             pcb_scope: HashSet::new(),
             staged: HashMap::new(),
+            proof: None,
             lane_entries: 0,
             floors: CursorFloors::default(),
             departure: None,
@@ -552,6 +603,7 @@ impl RibManager {
                     true,
                     pcb,
                 );
+                pass.proof = ReleaseProof::new(self, pass, &stage);
                 pass.staged.insert(gid, stage);
                 pass.phase = if self
                     .group_ribs
@@ -641,6 +693,7 @@ impl RibManager {
                             departure: pass.departure.is_some(),
                             peers,
                             stage: &pass.staged,
+                            proof: pass.proof.as_ref(),
                             rs_verdicts: rs_verdicts.as_mut(),
                             denial_receipt: pass.denials.is_some().then_some(&mut receipt),
                             served: stoppable.then_some(&mut served),
@@ -648,7 +701,12 @@ impl RibManager {
                     );
                     if pass.departure.is_none() {
                         for &peer in peers {
-                            self.admit_missing_release_rows(peer, pass.afi, scope);
+                            self.admit_missing_release_rows(
+                                peer,
+                                pass.afi,
+                                scope,
+                                pass.proof.as_ref(),
+                            );
                         }
                     }
                     if let (Some(keys), Some(verdicts)) = (&mut pass.departure, rs_verdicts) {
@@ -667,6 +725,7 @@ impl RibManager {
                 if end == pass.current.len() {
                     let staged_gid = pass.staged.keys().next().copied();
                     pass.staged.clear();
+                    pass.proof = None;
                     if let Some(keys) = &mut pass.departure {
                         keys.rs_verdicts.clear();
                     }
@@ -750,7 +809,13 @@ impl RibManager {
     /// joined during the hold still lacks it. Its admitted proof, updated
     /// by the ordinary delta above, identifies only the missing rows. If that
     /// delta lost the proof, no later page may come to notice it.
-    fn admit_missing_release_rows(&mut self, peer: PeerId, afi: Afi, prefixes: &HashSet<Prefix>) {
+    fn admit_missing_release_rows(
+        &mut self,
+        peer: PeerId,
+        afi: Afi,
+        prefixes: &HashSet<Prefix>,
+        page: Option<&ReleaseProof>,
+    ) {
         if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
             return;
         }
@@ -764,6 +829,12 @@ impl RibManager {
         let Some(proof) = self.initial_group_admitted(peer) else {
             return;
         };
+        if let Some(page) = page
+            && self.pending_group_admitted.record_pool(peer) == Some(page.pool)
+            && proof.covers_positions(page.span.clone())
+        {
+            return;
+        }
         let Some(group) = self.group_ribs.get(&gid) else {
             return;
         };

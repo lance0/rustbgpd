@@ -892,6 +892,33 @@ fn two_releases_note_each_key_once_for_8_or_32_clients() {
     }
 }
 
+/// Early clients share both lists. Resolving a released page's keys should
+/// cost the same regardless of the number of copies sent to writers.
+#[test]
+fn release_resolves_shared_keys_once_for_8_or_32_clients() {
+    use crate::manager::update_groups::admitted_recovery::KEY_LOOKUPS;
+
+    let lookups = [8, 32].map(|clients| {
+        let mut rig = Rig::held(1_100, clients, &[V4, V6]);
+        rig.m.handle_update(update(V6_WAITER, v6_rows(1_200)));
+        drain_route_chunks(&mut rig.m);
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+        let mut work = 0;
+        while rig.m.unicast_release_runnable() {
+            let before = KEY_LOOKUPS.get();
+            rig.m.advance_unicast_release();
+            work += KEY_LOOKUPS.get() - before;
+            // The oracle itself looks up every row on every client.
+            rig.read();
+        }
+        rig.check("shared page", &[V4, V6]);
+        assert_eq!(rig.repeats(), vec![0; clients.into()]);
+        work
+    });
+    assert_eq!(lookups[0], lookups[1], "{lookups:?}");
+}
+
 /// A page looks up its own prefixes in the lists. It does not step through the
 /// keys of the pages before it, so the last page costs what the first one does.
 #[test]

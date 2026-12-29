@@ -569,7 +569,7 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     pub(in crate::manager) staged_departure_group: Option<usize>,
     pub(in crate::manager) announce_source_exclusion: Option<PeerId>,
     pub(in crate::manager) shared_group_encode: Option<Arc<crate::update::SharedGroupEncode>>,
-    /// The announced rows are a replay page the member holds none of.
+    /// Positions of a replay or release page in this member's proof.
     pub(in crate::manager) fresh_unicast: Option<FreshUnicast>,
     /// Staging's exact-export snapshot ([`UnicastDistributionResult`]); the
     /// commit probes with it rather than a fresh one.
@@ -18870,6 +18870,13 @@ impl RibManager {
                                 peer,
                                 OutboundCommitBatch {
                                     local_sources: unicast.local_sources,
+                                    fresh_unicast: release.as_ref().and_then(|page| {
+                                        let stage = page.stage.get(&shared_unicast_cache_group?)?;
+                                        if !Arc::ptr_eq(&announce, &stage.shared_announce) {
+                                            return None;
+                                        }
+                                        page.proof?.for_member(self, peer)
+                                    }),
                                     clean_sibling_delta,
                                     complete: resync.then_some([true; 2]),
                                     otc_blocked: unicast.pcb_otc_blocked,

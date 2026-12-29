@@ -1,4 +1,4 @@
-reviewed: f7cf928f36823892
+reviewed: 7098526153282e39
 crates/rib/src/manager/update_groups.rs dataset_generations fce48dca358ce403
 crates/rib/src/manager/update_groups.rs RibManager::handle_reevaluate_peer_export_policies cce6d41fd622758c
 crates/rib/src/manager/update_groups.rs RibManager::group_datasets_current 023a877c1bf94886
@@ -41,7 +41,7 @@ crates/rib/src/manager/update_groups/membership.rs RibManager::live_family_besid
 crates/rib/src/manager/update_groups/membership.rs RibManager::live_family_beside_empty_hold 8258e10fffd912de
 crates/rib/src/manager/helpers.rs unicast_deferral_exempt 629da4dd31d54977
 crates/rib/src/manager/update_groups/payload.rs AdvEntry::held_back cb1dd30cbff4018e
-crates/rib/src/manager/distribution/release_fanout.rs RibManager::admit_missing_release_rows 5a43cbd7a5ab80f9
+crates/rib/src/manager/distribution/release_fanout.rs RibManager::admit_missing_release_rows a0d9a6c82b0be3b8
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::lacks_initial_group_proof 126b011d3781097b
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::recover_missing_initial_proof 716de189b4a780af
 crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_needs_old 805852eac18f169c

@@ -41,6 +41,8 @@ Each run included restarts, a policy change, adding and removing 200 static neig
 
 **Measure until the last receiver has its routes.** After a prepared restart of the 0.90.4 reflector with 2,000 dynamic clients, all 2,002 sessions were up in 1.69 seconds. The last table took 34.26 seconds (host load average 21.4). Only the two static senders advertised restart state. Dynamic clients received a Cease. Check `rbgp prepare-restart` for which neighbors can keep routes.
 
+In that run, rustbgpd read the last End-of-RIB more than 32 seconds before it logged the end of [route selection deferral](../reference/configuration.md#graceful-restart-rfc-4724). It spent that time selecting and sending the held routes, not waiting for a dynamic client. Include a restart where the sources return before any configured client can end the wait. A test with the clients back first can miss this work.
+
 Allow for monitoring traffic too. One scrape of the 0.90.4 reflector with 2,000 static clients returned 174,486 samples in 13.34 MB. It took 261 ms locally (host load average 22.8). Count established sessions with `bgp_peer_session_established`, not every distinct `peer` label. For example, locally injected FlowSpec rules use `peer="0.0.0.0"`.
 
 ## Adjust for your routes

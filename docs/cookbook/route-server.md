@@ -246,8 +246,10 @@ rustbgpd does not wait for the RPKI cache. Until the first table arrives, every
 route is `not_found`, so `reject-rpki-invalid` matches nothing and an invalid
 route can reach the other members. When the table arrives, this policy
 rejects invalid routes on [re-evaluation or replay](../reference/configuration.md#policy-integration).
-If the cache does not answer at startup, the next attempt comes after
-`retry_interval`, 600 seconds by default.
+A cache that accepts TCP but never answers the first query can take five
+minutes to time out on RTR v2 and another five on the immediate v1 fallback.
+Only then does the retry interval start (`retry_interval`, 600 seconds by
+default).
 
 To keep that time short:
 

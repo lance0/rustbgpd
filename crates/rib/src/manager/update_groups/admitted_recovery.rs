@@ -338,6 +338,8 @@ impl<'a> SharedKeys<'a> {
     }
 
     fn position(&self, key: &Key) -> Option<usize> {
+        #[cfg(test)]
+        KEY_LOOKUPS.set(KEY_LOOKUPS.get() + 1);
         let list = self.list(key);
         universe_position(list.keys, list.index, key).map(|at| list.base + at)
     }
@@ -393,6 +395,9 @@ fn holds_family(keys: &[Key], afi: Afi) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// Count one search regardless of collisions in the key index.
+    pub(in crate::manager) static KEY_LOOKUPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Ordered comparisons plus bucket probes of proof keys on this thread.
     pub(in crate::manager) static KEY_COMPARISONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
@@ -404,12 +409,13 @@ fn count_comparison() {
     KEY_COMPARISONS.with(|count| count.set(count.get() + 1));
 }
 
-/// Run a test-only cross-check without charging its lookups to
-/// [`KEY_COMPARISONS`].
+/// Exclude test-only cross-checks from both work counters.
 #[cfg(test)]
 pub(in crate::manager) fn uncounted(check: impl FnOnce()) {
+    let lookups = KEY_LOOKUPS.get();
     let before = KEY_COMPARISONS.with(std::cell::Cell::get);
     check();
+    KEY_LOOKUPS.set(lookups);
     KEY_COMPARISONS.with(|count| count.set(before));
 }
 
@@ -556,16 +562,35 @@ impl<'a> AdmittedKeyView<'a> {
         keys
     }
 
+    /// Positions include the linked family's offset. They are valid only
+    /// for records with the same pool handle and mask length.
+    pub(in crate::manager) fn unicast_position(self, prefix: Prefix) -> Option<u32> {
+        self.universe
+            .position(&Key::Unicast(prefix, 0))
+            .and_then(|position| u32::try_from(position).ok())
+    }
+
+    /// Every bit in this page must be set, including both partial words.
+    pub(in crate::manager) fn covers_positions(self, range: std::ops::Range<usize>) -> bool {
+        let mut start = range.start;
+        while start < range.end {
+            let word = start / 64;
+            let end = range.end.min((word + 1) * 64);
+            let mask = (u64::MAX << (start % 64)) & (u64::MAX >> (63 - (end - 1) % 64));
+            if self.words[word] & mask != mask {
+                return false;
+            }
+            start = end;
+        }
+        true
+    }
+
     /// The position of `prefix`, at path ID zero, in this view's universe
     /// (the empty marker where the universe lacks it), and whether the key
     /// is admitted: one lookup serves the admission test and the commit of
     /// the key's row.
     pub(in crate::manager) fn locate_unicast(self, prefix: Prefix) -> (u32, bool) {
-        let position = self
-            .universe
-            .position(&Key::Unicast(prefix, 0))
-            .and_then(|position| u32::try_from(position).ok())
-            .unwrap_or(EMPTY_SLOT);
+        let position = self.unicast_position(prefix).unwrap_or(EMPTY_SLOT);
         let admitted = self.admitted_at(position, prefix);
         // A universe key is admitted by its mask bit alone: an overlay copy
         // of one would make a held key read as not sent.
@@ -4400,6 +4425,23 @@ mod tests {
             ledger.push_capture(peer, key).unwrap();
         }
         ledger.seal_capture(peer).unwrap();
+    }
+
+    #[test]
+    fn release_coverage_requires_every_bit_but_only_in_this_page() {
+        let words = [u64::MAX << 13, u64::MAX, 0b1011];
+        let view = AdmittedKeyView {
+            universe: SharedKeys::default(),
+            words: &words,
+            sparse: &[],
+            masked: 118,
+        };
+        assert!(view.covers_positions(13..130));
+        assert!(view.covers_positions(64..128));
+        assert!(view.covers_positions(131..132));
+        assert!(!view.covers_positions(12..130));
+        assert!(!view.covers_positions(13..131));
+        assert!(!view.covers_positions(128..132));
     }
 
     #[test]
