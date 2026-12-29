@@ -21,6 +21,9 @@ AllFaults == {"lose", "cut", "repeat", "late", "forge"}
 Intervals == {Fast, Slow}
 Off == 99
 Rule(name) == name \notin Dropped
+Idle == "Idle"
+Pending == "Pending"
+PollSent == "Sent"
 \* The recipe reads the printed names to show that every action is reached.
 ASSUME TLCSet(1, {})
 Seen(name) == IF name \in TLCGet(1) THEN TRUE
@@ -35,21 +38,24 @@ Less(t) == IF t \in {0, Off} THEN t ELSE t - 1
 \* `rmin`, `rdes`, `rst` and `radmin` come from the last packet. `cur` is the
 \* transmit interval last armed. After a shutdown, `det` ends the AdminDown
 \* packets instead. `ldes` and `lrmin` are what the last packet sent went by.
+\* `poll` is Idle, Pending (no periodic Poll for this interval has gone out),
+\* or Sent (it has; a Final can end the sequence). `ago` counts ticks since
+\* the last successful send, capped at Slow, and anchors a changed interval.
 Fresh(n) == [
     disc |-> n, st |-> "Down", rdisc |-> 0, rmin |-> 1, rdes |-> 0, rst |-> "Down", radmin |-> FALSE,
-    des |-> Fast, rx |-> Fast, udes |-> Fast, urx |-> Fast, poll |-> FALSE,
-    tx |-> Slow, cur |-> Slow, det |-> Off, ldes |-> 0, lrmin |-> 0]
+    des |-> Fast, rx |-> Fast, udes |-> Fast, urx |-> Fast, poll |-> Idle,
+    tx |-> Slow, cur |-> Slow, det |-> Off, ldes |-> 0, lrmin |-> 0, ago |-> 0]
 
 Floor(s, interval) == IF s.st = "Up" \/ ~Rule("floor") THEN interval ELSE Max(interval, Slow)
 Wanted(s) == IF s.rmin = 0 THEN Off ELSE Max(Floor(s, s.udes), s.rmin)
-\* The transmit timer restarts when the interval changes, and only then. An
-\* end that may change its own timers counts from its last packet instead:
-\* two restarts and a lost packet would otherwise outlast the detection time.
-Sync(e, s) ==
-    LET gone == IF e \in Retimes /\ s.cur # Off THEN s.cur - s.tx ELSE 0
-    IN IF Wanted(s) = s.cur THEN s
-       ELSE [s EXCEPT !.cur = Wanted(s),
-                !.tx = IF Wanted(s) = Off THEN Off ELSE IF gone < Wanted(s) THEN Wanted(s) - gone ELSE 0]
+\* The transmit timer restarts when the interval changes, and only then,
+\* counting from the last successful send. A send on the same input sets
+\* `ago` to zero before Sync, so a Final anchors a changed interval too.
+Sync(s) ==
+    IF Wanted(s) = s.cur THEN s
+    ELSE [s EXCEPT !.cur = Wanted(s),
+             !.tx = IF Wanted(s) = Off THEN Off
+                    ELSE IF s.ago < Wanted(s) THEN Wanted(s) - s.ago ELSE 0]
 DetectTime(s) == Mult * Max(s.urx, s.rdes)
 Demanding(e, s) == e \in Demands /\ s.st = "Up" /\ s.rst = "Up"
 InUse(s) == [s EXCEPT !.udes = s.des, !.urx = s.rx]
@@ -57,7 +63,7 @@ InUse(s) == [s EXCEPT !.udes = s.des, !.urx = s.rx]
 Packet(s, poll, final) == [
     st |-> s.st, my |-> s.disc, yd |-> s.rdisc, des |-> Floor(s, s.des), rx |-> s.rx,
     p |-> poll, f |-> final, old |-> FALSE]
-Sent(s) == [s EXCEPT !.ldes = Floor(s, s.des), !.lrmin = s.rmin]
+Sent(s) == [s EXCEPT !.ldes = Floor(s, s.des), !.lrmin = s.rmin, !.ago = 0]
 Change(was, now) == [was |-> was.st, now |-> now.st, admin |-> now.radmin]
 
 \* Section 6.8.6, up to the state machine. `Valid` is the text of the RFC and
@@ -80,63 +86,81 @@ After(s, got) ==
       [] s.st = "Up" /\ got = "Down" -> "Down"
       [] OTHER -> s.st
 
+\* A state change can replace an outstanding poll even if the negotiated
+\* interval is unchanged. A Final or an extra packet precedes timer sync.
+UpdateTx(e, s, moved, reply) ==
+    LET changed == s.st # moved.st \/ s.rdisc # moved.rdisc
+        rate == Floor(s, s.des) # Floor(moved, moved.des)
+        poll == rate /\ (moved.st = "Up" \/ Rule("poll-slow"))
+        next == IF rate THEN [moved EXCEPT !.poll = IF poll THEN Pending ELSE Idle] ELSE moved
+        extra == changed /\ next.rmin # 0 /\ next.poll = Idle /\ ~(e \in Passive /\ next.rdisc = 0)
+        emit == reply \/ extra
+        done == Sync(IF emit THEN Sent(next) ELSE next)
+    IN [s |-> done, send |-> IF emit THEN <<Packet(done, FALSE, reply)>> ELSE <<>>]
+
 \* Each step returns the end, the events for the peer manager and the packets
 \* to send.
 OnPacket(e, s, p) ==
     LET read == [s EXCEPT !.rdisc = p.my, !.rmin = p.rx, !.rdes = p.des,
                     !.rst = IF e \in Demands THEN p.st ELSE @,
                     !.radmin = p.st = "AdminDown" \/ (@ /\ p.st = "Up" /\ Rule("keep-shutdown"))]
-        polled == IF p.f /\ s.poll THEN [InUse(read) EXCEPT !.poll = FALSE] ELSE read
+        answered == p.f /\ s.poll = PollSent
+        polled == IF answered THEN [InUse(read) EXCEPT !.poll = Idle] ELSE read
         moved == [polled EXCEPT !.st = After(s, p.st)]
-        next == CASE moved.st = s.st -> moved
-                  [] moved.st = "Up" -> [InUse(moved) EXCEPT !.poll = TRUE]
-                  [] s.st = "Up" -> [InUse(moved) EXCEPT !.poll = @ /\ ~Rule("poll-ends-with-up")]
-                  [] OTHER -> moved
+        crossed == s.st # moved.st /\ (s.st = "Up" \/ moved.st = "Up")
+        next == IF crossed THEN InUse(moved) ELSE moved
         armed == [next EXCEPT !.det =
                     IF ~Demanding(e, next) THEN DetectTime(next)
-                    ELSE IF ~Demanding(e, s) \/ (p.f /\ s.poll) THEN Off ELSE @]
-        done == Sync(e, armed)
-        answer == p.p /\ Rule("answer-poll")
-    IN [s |-> IF answer THEN Sent(done) ELSE done,
-        evs |-> IF done.st # s.st \/ (done.radmin # s.radmin /\ Rule("report-cause"))
-                THEN <<Change(s, done)>> ELSE <<>>,
-        send |-> IF answer THEN <<Packet(done, FALSE, TRUE)>> ELSE <<>>]
+                    ELSE IF ~Demanding(e, s) \/ answered THEN Off ELSE @]
+        tx == UpdateTx(e, s, armed, p.p /\ Rule("answer-poll"))
+    IN [s |-> tx.s, send |-> tx.send,
+        evs |-> IF tx.s.st # s.st \/ (tx.s.radmin # s.radmin /\ Rule("report-cause"))
+                THEN <<Change(s, tx.s)>> ELSE <<>>]
 
 OnTransmit(e, s) ==
     LET again == [s EXCEPT !.tx = s.cur]
-        polling == Demanding(e, s) /\ s.poll /\ s.det = Off
+        advanced == IF s.poll = Pending THEN [again EXCEPT !.poll = PollSent] ELSE again
+        polling == Demanding(e, s) /\ s.poll # Idle /\ s.det = Off
+        sent == Sent([advanced EXCEPT !.det = IF polling THEN Mult * s.cur ELSE @])
     IN CASE s.st = "AdminDown" ->
-              [s |-> again, evs |-> <<>>, send |-> <<Packet(s, FALSE, FALSE)>>]
+              [s |-> [again EXCEPT !.ago = 0],
+               evs |-> <<>>, send |-> <<Packet(again, FALSE, FALSE)>>]
          [] e \in Passive /\ s.rdisc = 0 -> [s |-> again, evs |-> <<>>, send |-> <<>>]
          [] OTHER ->
-              [s |-> Sent([again EXCEPT !.det = IF polling THEN Mult * s.cur ELSE @]),
-               evs |-> <<>>, send |-> <<Packet(s, s.poll, FALSE)>>]
+              [s |-> sent, evs |-> <<>>,
+               send |-> <<Packet(advanced, advanced.poll = PollSent, FALSE)>>]
 
 OnTimeout(e, s) ==
-    LET lost == [s EXCEPT !.det = Off, !.rdisc = IF Rule("forget-discriminator") THEN 0 ELSE @,
-                    !.rmin = IF Rule("forget-interval") THEN 1 ELSE @]
-        down == [InUse(lost) EXCEPT !.st = "Down", !.radmin = FALSE, !.poll = FALSE]
+    LET cleared == [s EXCEPT !.det = Off,
+                        !.rdisc = IF Rule("forget-discriminator") THEN 0 ELSE @,
+                        !.rmin = IF Rule("forget-interval") THEN 1 ELSE @]
+        base == IF s.st = "Down" THEN cleared
+                ELSE [InUse(cleared) EXCEPT !.st = "Down", !.radmin = FALSE]
+        tx == UpdateTx(e, s, base, FALSE)
     IN CASE s.st = "AdminDown" ->
-              [s |-> [s EXCEPT !.det = Off, !.tx = Off, !.cur = Off], evs |-> <<>>, send |-> <<>>]
-         [] s.st = "Down" -> [s |-> Sync(e, lost), evs |-> <<>>, send |-> <<>>]
-         [] OTHER -> [s |-> Sync(e, down), evs |-> <<Change(s, down)>>, send |-> <<>>]
+              [s |-> [s EXCEPT !.det = Off, !.tx = Off, !.cur = Off, !.poll = Idle],
+               evs |-> <<>>, send |-> <<>>]
+         [] OTHER ->
+              [s |-> tx.s, send |-> tx.send,
+               evs |-> IF tx.s.st # s.st THEN <<Change(s, tx.s)>> ELSE <<>>]
 
 \* AdminDown repeats for the other end's detection time (section 6.8.16).
 OnShutdown(s) ==
     LET every == Max(s.cur, s.rmin)
         window == Mult * (IF s.ldes = 0 THEN every ELSE Max(s.ldes, Max(s.lrmin, s.rmin)))
         repeats == s.st \in {"Init", "Up"} /\ s.cur # Off /\ Rule("repeat-admin-down")
-        down == [s EXCEPT !.st = "AdminDown", !.radmin = FALSE, !.poll = FALSE, !.rst = "Down",
+        down == [s EXCEPT !.st = "AdminDown", !.radmin = FALSE, !.poll = Idle, !.rst = "Down",
                     !.tx = IF repeats THEN every ELSE Off, !.cur = IF repeats THEN every ELSE Off,
-                    !.det = IF ~repeats THEN Off ELSE IF window <= every THEN 2 * every ELSE window]
+                    !.det = IF ~repeats THEN Off ELSE IF window <= every THEN 2 * every ELSE window,
+                    !.ago = 0]
     IN [s |-> down, evs |-> <<Change(s, down)>>, send |-> <<Packet(down, FALSE, FALSE)>>]
 
 \* A slower transmit interval, and a shorter detection time, wait for the Final.
 Retimed(e, s, des, rx) ==
     LET udes == IF des > s.udes /\ Rule("slow-after-final") THEN s.udes ELSE des
         urx == IF rx < s.urx /\ Rule("detect-after-final") THEN s.urx ELSE rx
-        new == [s EXCEPT !.des = des, !.rx = rx, !.udes = udes, !.urx = urx, !.poll = TRUE]
-    IN Sync(e, [new EXCEPT !.det =
+        new == [s EXCEPT !.des = des, !.rx = rx, !.udes = udes, !.urx = urx, !.poll = Pending]
+    IN Sync([new EXCEPT !.det =
         IF @ = Off \/ DetectTime(new) = DetectTime(s) THEN @
         ELSE IF DetectTime(new) > DetectTime(s) THEN @ + DetectTime(new) - DetectTime(s)
         ELSE IF @ > DetectTime(s) - DetectTime(new) THEN @ - (DetectTime(s) - DetectTime(new)) ELSE 0])
@@ -158,7 +182,7 @@ Tolerated == Mult - 2
 \* poll each way has shown that both still send.
 Settled(ends, ch, gh) == \A e \in Ends :
     /\ ends[e].st = "Up" /\ ends[e].rdisc = ends[Peer(e)].disc
-    /\ gh.lost[e] = 0 /\ ~gh.cut[e] /\ ~ends[e].poll
+    /\ gh.lost[e] = 0 /\ ~gh.cut[e] /\ ends[e].poll = Idle
     /\ \A i \in 1..Len(ch[e]) :
         ch[e][i].st = "Up" /\ ch[e][i].my = ends[Peer(e)].disc /\ ch[e][i].yd = ends[e].disc
 
@@ -219,7 +243,8 @@ Timeout(e) ==
     /\ UNCHANGED <<late, left>>
 Tick ==
     /\ \A e \in Ends : end[e].tx # 0 /\ end[e].det # 0 /\ ~Waiting(e)
-    /\ end' = [e \in Ends |-> [end[e] EXCEPT !.tx = Less(@), !.det = Less(@)]]
+    /\ end' = [e \in Ends |-> [end[e] EXCEPT !.tx = Less(@), !.det = Less(@),
+        !.ago = IF end[e].ldes = 0 THEN @ ELSE IF @ >= Slow THEN Slow ELSE @ + 1]]
     /\ chan' = [e \in Ends |-> [i \in 1..Len(chan[e]) |-> [chan[e][i] EXCEPT !.old = TRUE]]]
     /\ g' = [g EXCEPT !.heard = [e \in Ends |->
         IF end[e].st \in {"Init", "Up"} /\ e \notin Demands THEN @[e] + 1 ELSE @[e]]]
@@ -249,7 +274,7 @@ Enable(e) ==
 
 \* Section 6.8.3: a new poll starts only when no answer to an old one can come.
 NoPoll(e) ==
-    /\ ~end[e].poll
+    /\ end[e].poll = Idle
     /\ \A i \in 1..Len(chan[e]) : ~chan[e][i].f
     /\ \A i \in 1..Len(chan[Peer(e)]) : ~chan[Peer(e)][i].p
 Retime(e) ==
@@ -270,7 +295,7 @@ Release(e) ==
 \* Demand mode: the end checks the path with a poll.
 Verify(e) ==
     /\ Demanding(e, end[e]) /\ NoPoll(e)
-    /\ Alone(e, [end[e] EXCEPT !.poll = TRUE], FALSE, FALSE)
+    /\ Alone(e, [end[e] EXCEPT !.poll = Pending], FALSE, FALSE)
     /\ Event("Verify") /\ UNCHANGED late
 
 Lose(e) ==
@@ -364,18 +389,21 @@ OneEvent == \A e \in Ends : Reported(e) =>
 \* An end never sends more slowly than the other end's detection time allows.
 SlowerWhenAllowed == ~g.broken /\ ~g.shut => \A e \in Ends :
     end[e].cur # Off => end[e].cur <= Max(end[Peer(e)].rdes, end[Peer(e)].urx)
-\* One second between packets, and in what they advertise, unless Up.
+\* The slow floor governs periodic transmission, not immediate replies.
 SlowUnlessUp == \A e \in Ends :
     /\ end[e].st \in {"Down", "Init"} /\ end[e].cur # Off => end[e].cur >= Slow
     /\ \A i \in 1..Len(chan[e]) : chan[e][i].st # "Up" => chan[e][i].des >= Slow
-PollOnlyWhenUp == \A e \in Ends :
-    /\ end[e].poll => end[e].st = "Up"
+\* Each crossing of Up that changes the advertised rate starts a fresh Poll.
+PollOnRateChange == \A e \in Ends :
+    /\ (Reported(e) /\ end[e].st # "AdminDown" /\ end[e].des < Slow
+        /\ ((out[e][1].was = "Up") # (end[e].st = "Up")) => end[e].poll = Pending)
+    /\ (end[e].st = "AdminDown" => end[e].poll = Idle)
     /\ \A i \in 1..Len(chan[e]) : ~(chan[e][i].p /\ chan[e][i].f)
 
 \* Once events stop, two running ends on a working path are up, and stay up
 \* with their configured timers.
 Able == \A e \in Ends : end[e].st # "AdminDown" /\ end[e].rx # 0 /\ ~g.cut[e]
 AllWell == \A e \in Ends :
-    end[e].st = "Up" /\ ~end[e].poll /\ end[e].udes = end[e].des /\ end[e].urx = end[e].rx
+    end[e].st = "Up" /\ end[e].poll = Idle /\ end[e].udes = end[e].des /\ end[e].urx = end[e].rx
 Settles == <>[](Able => AllWell)
 ====

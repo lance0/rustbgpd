@@ -1141,6 +1141,7 @@ mod linux {
         /// RFC 5883 multihop encapsulation: selects the UDP/4784 socket pair
         /// and rejects packets that arrive through the other mode's socket.
         multihop: bool,
+        last_tx: Option<Instant>,
         /// Our local discriminator for this session (RFC 5880 §6.8.1) — held so
         /// it can be released back to the allocator and removed from the
         /// `by_discriminator` demux index when the session is torn down.
@@ -1558,6 +1559,7 @@ mod linux {
                 destination: params.destination,
                 strict: params.strict,
                 multihop: params.multihop,
+                last_tx: None,
                 local_discriminator: discr,
                 last_diagnostic: Diagnostic::None,
                 tx_interval_us: None,
@@ -1951,15 +1953,23 @@ mod linux {
                     }
                     Action::StartTimer { kind, interval_us } => {
                         if let Some(entry) = self.sessions.get_mut(&peer) {
-                            if kind == TimerKind::Tx {
-                                entry.tx_interval_us = Some(interval_us);
+                            // A changed interval counts from the last successful
+                            // send, including a Final just sent in this batch.
+                            // Ordinary re-arms (even after a drop) count from
+                            // now, so a blocked socket cannot spin on an overdue timer.
+                            let now = Instant::now();
+                            let mut base = now;
+                            if kind == TimerKind::Tx
+                                && entry.tx_interval_us.replace(interval_us) != Some(interval_us)
+                            {
+                                base = entry.last_tx.unwrap_or(base);
                             }
                             let epoch = entry.epochs.entry(kind).or_insert(0);
                             *epoch += 1;
                             let epoch = *epoch;
                             let interval = self.timer_interval(kind, interval_us);
                             self.timers.push(Reverse(Deadline {
-                                at: Instant::now() + interval,
+                                at: (base + interval).max(now),
                                 peer,
                                 kind: DeadlineKind::Session(kind),
                                 epoch,
@@ -2093,6 +2103,7 @@ mod linux {
                     .sessions
                     .get_mut(&peer)
                     .expect("sending for a live session");
+                entry.last_tx = Some(Instant::now());
                 entry.last_tx_desired_min_tx_us = Some(pkt.desired_min_tx_interval);
                 entry.last_tx_remote_min_rx_us = Some(entry.session.remote_min_rx_interval_us());
             }
@@ -2414,17 +2425,25 @@ mod linux {
     const BFD_SRC_PORT_MIN: u16 = 49152;
     const BFD_SRC_PORT_MAX: u16 = 65535;
 
+    // DSCP CS6 with both ECN bits clear, as on BGP sockets.
+    const NETWORK_CONTROL: u32 = 0xC0;
+
     pub(super) fn tx_socket(
         v6: bool,
         source: Option<IpAddr>,
     ) -> std::io::Result<std::net::UdpSocket> {
         let domain = if v6 { Domain::IPV6 } else { Domain::IPV4 };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        if v6 {
+        let marking = if v6 {
             socket.set_only_v6(true)?;
             socket.set_unicast_hops_v6(255)?;
+            socket.set_tclass_v6(NETWORK_CONTROL)
         } else {
             socket.set_ttl_v4(255)?;
+            socket.set_tos_v4(NETWORK_CONTROL)
+        };
+        if let Err(error) = marking {
+            debug!(v6, %error, "could not set the BFD network control traffic class (CS6)");
         }
         bind_source_port(&socket, v6, source)?;
         socket.set_nonblocking(true)?;
@@ -2881,8 +2900,13 @@ mod linux {
             .packet;
             poll.poll = true;
             let mut actions = entry.session.handle(Event::PacketReceived(poll));
-            let reply = actions.pop().unwrap();
-            assert!(matches!(&reply, Action::SendPacket(pkt) if pkt.final_bit));
+            let reply = actions
+                .extract_if(
+                    ..,
+                    |a| matches!(a, Action::SendPacket(pkt) if pkt.final_bit),
+                )
+                .next()
+                .unwrap();
             actor.apply(peer, actions, &metrics);
             let up = changes.try_recv().unwrap();
             assert_eq!(up.state, SessionState::Up);
@@ -3283,8 +3307,8 @@ mod linux {
                 actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
             let ours = actor.sessions[&peer].local_discriminator;
 
-            // A Down packet moves us to Init; the slow Tx timer then actually
-            // transmits our Init packet advertising 1000 ms DesiredMinTx.
+            // The immediate Init and the next periodic packet both advertise
+            // 1000 ms DesiredMinTx.
             actor.on_packet(
                 peer_packet(peer, 0, SessionState::Down, 1_000_000, 3),
                 &metrics,
@@ -3294,7 +3318,8 @@ mod linux {
             tokio::time::advance(std::time::Duration::from_millis(1_000)).await;
             actor.fire_due_timers(&metrics, &status_tx);
             let transmitted = recv_packets(&receiver);
-            assert_eq!(transmitted.len(), 1, "one Init packet transmitted");
+            assert_eq!(transmitted.len(), 2);
+            assert_eq!(transmitted[0], transmitted[1]);
             assert_eq!(transmitted[0].state, SessionState::Init);
             assert_eq!(transmitted[0].desired_min_tx_interval, 1_000_000);
 
@@ -3396,6 +3421,7 @@ mod linux {
             let packet = peer_packet(peer, ours, SessionState::Init, 300_000, 2);
             actor.on_packet(packet, &metrics, &status_tx);
             assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            assert_eq!(recv_packets(&receiver)[0].state, SessionState::Up);
 
             actor.reconcile(
                 &BfdRuntimeConfig {
@@ -3465,6 +3491,7 @@ mod linux {
             let packet = peer_packet(peer, ours, SessionState::Init, 300_000, 2);
             actor.on_packet(packet, &metrics, &status_tx);
             assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            assert_eq!(recv_packets(&receiver)[0].state, SessionState::Up);
 
             let (mut remote, _) = Session::new(SessionConfig {
                 local_discriminator: 0xdead,
@@ -3524,6 +3551,73 @@ mod linux {
                 seen < remote_detect,
                 "remote observed AdminDown at {seen:?}, after its {remote_detect:?} window"
             );
+        }
+
+        // RFC 5880 §6.8.3 allows a new Required Min RX in a Final. If the
+        // shorter interval has already elapsed, the next send is due now.
+        #[tokio::test(start_paused = true)]
+        async fn rfc5880_shorter_remote_interval_counts_from_previous_transmission() {
+            use std::time::Duration;
+
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+            let mut init = peer_packet(peer, ours, SessionState::Init, 1_000_000, 3);
+            init.packet.required_min_rx_interval = 1_000_000;
+            actor.on_packet(init, &metrics, &status_tx);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            assert!(recv_packets(&receiver).iter().any(|p| p.poll));
+
+            tokio::time::advance(Duration::from_millis(400)).await;
+            let mut reply = peer_packet(peer, ours, SessionState::Up, 1_000_000, 3);
+            reply.packet.final_bit = true;
+            reply.packet.required_min_rx_interval = 300_000;
+            actor.on_packet(reply, &metrics, &status_tx);
+            actor.fire_due_timers(&metrics, &status_tx);
+            assert!(
+                recv_packets(&receiver)
+                    .iter()
+                    .any(|p| p.state == SessionState::Up),
+                "the new 300 ms interval expired 100 ms ago"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn shortened_interval_counts_a_successful_final_but_not_a_drop() {
+            use super::*;
+            for blocked in [false, true] {
+                let metrics = BgpMetrics::new();
+                let (status, _rx) = watch::channel(Vec::new());
+                let (mut actor, receiver) =
+                    actor_with_receiver("127.0.0.2", &metrics, &status).await;
+                let peer = "127.0.0.2".parse().unwrap();
+                let ours = actor.sessions[&peer].local_discriminator;
+                let mut init = peer_packet(peer, ours, SessionState::Init, 1_000_000, 3);
+                init.packet.required_min_rx_interval = 1_000_000;
+                actor.on_packet(init, &metrics, &status);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                actor.fire_due_timers(&metrics, &status);
+                assert!(recv_packets(&receiver)[0].poll);
+                tokio::time::advance(Duration::from_millis(400)).await;
+                let mut poll = peer_packet(peer, ours, SessionState::Up, 1_000_000, 3);
+                poll.packet.poll = true;
+                let saved = blocked.then(|| actor.tx_v4.take().unwrap());
+                actor.on_packet(poll, &metrics, &status);
+                if blocked {
+                    actor.tx_v4 = saved;
+                }
+                actor.fire_due_timers(&metrics, &status);
+                let packets = recv_packets(&receiver);
+                assert_eq!(packets.len(), 1);
+                assert_eq!((packets[0].final_bit, packets[0].poll), (!blocked, blocked));
+                tokio::time::advance(Duration::from_millis(300)).await;
+                actor.fire_due_timers(&metrics, &status);
+                assert!(matches!(recv_packets(&receiver).as_slice(), [p] if p.poll));
+            }
         }
 
         /// A Down packet sent before the peer is heard caches a 1 us remote
@@ -3760,6 +3854,7 @@ mod linux {
             actor.on_packet(init, &metrics, &status_tx);
             assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
             assert_eq!(actor.sessions[&peer].tx_interval_us, Some(5_000_000));
+            assert_eq!(recv_packets(&receiver)[0].state, SessionState::Up);
 
             actor.reconcile(
                 &BfdRuntimeConfig {
@@ -4994,6 +5089,14 @@ mod linux {
             )
             .expect("read IPV6_RECVPKTINFO");
             assert!(enabled);
+        }
+
+        #[test]
+        fn transmit_sockets_mark_network_control() {
+            let v4 = tx_socket(false, None).unwrap();
+            let v6 = tx_socket(true, None).unwrap();
+            assert_eq!(socket2::SockRef::from(&v4).tos_v4().unwrap(), 0xC0);
+            assert_eq!(socket2::SockRef::from(&v6).tclass_v6().unwrap(), 0xC0);
         }
 
         #[test]

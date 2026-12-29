@@ -2957,9 +2957,25 @@ or finite.
 - Multihop bootstrap selects one session per remote address. It does not
   distinguish sessions to that address by local destination. A nonzero
   Your Discriminator identifies an established session.
-- The first packet after a state change can wait for the periodic timer.
-  A received Poll instead prompts an immediate Final. Leaving Up clears
-  the Poll sequence even if the advertised transmit interval increases.
+- A change of state or learned discriminator prompts an extra Control
+  packet unless the peer has requested silence or a local Poll sequence
+  is pending or active. A received Poll always gets one immediate Final
+  with Poll clear (RFC 5880 §§6.5, 6.8.7).
+- A change in advertised Desired Min TX starts a Poll sequence, including
+  the return to the one-second floor on leaving Up. Only scheduled packets
+  carry Poll. A Final received before the first such packet cannot end
+  the sequence. Local administrative removal sends `AdminDown` and retires
+  the session rather than negotiating another interval.
+- When the peer lowers Required Min RX, the new transmit interval counts
+  from the last successful send, including a Final. If the next packet is
+  already due, rustbgpd sends it promptly (RFC 5880 §6.8.3).
+- Single-hop and multihop BFD request DSCP CS6 (network control) over
+  IPv4 and IPv6. If the system refuses the marking, BFD logs at debug
+  level and continues with the system default.
+- Single-hop sessions in the same address family share one UDP source
+  port in the required range of 49152–65535, which stays fixed for the
+  life of each session. RFC 5881 §4 recommends, but does not require,
+  a unique port per session.
 
 ---
 

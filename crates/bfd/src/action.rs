@@ -20,8 +20,9 @@ pub enum TimerKind {
 pub enum Action {
     /// Transmit this control packet to the peer now.
     SendPacket(ControlPacket),
-    /// Arm (or re-arm) a timer to fire after `interval_us` microseconds. The
-    /// actor applies transmit jitter (RFC 5880 §6.8.7) to the `Tx` timer.
+    /// Arm a timer with the given interval. For a changed `Tx` interval,
+    /// count from the last successful transmission and send promptly if
+    /// overdue (§6.8.3). Apply transmit jitter to the `Tx` timer (§6.8.7).
     StartTimer {
         /// Which timer.
         kind: TimerKind,

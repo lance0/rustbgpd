@@ -35,7 +35,7 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 
 | RFC | Coverage |
 |-----|----------|
-| RFC 5880 | Control-packet format (§4.1) and the async session state machine (§6.8), including the slow-while-not-Up transmit floor (§6.8.3), detection time (§6.8.4), reception/FSM (§6.8.6), and AdminDown teardown (§6.8.16). |
+| RFC 5880 | Control-packet format (§4.1), periodic Poll sequences for changes to the advertised transmit interval (§§6.5, 6.8.3), detection time (§6.8.4), reception and state updates (§§6.8.6–7), and AdminDown teardown (§6.8.16). The actor measures a changed transmit interval from the last successful send. |
 | RFC 5881 / RFC 5883 | Single-hop (UDP/3784) and multihop (UDP/4784) encapsulation context. Both transmit with TTL/Hop-Limit 255; multihop has no receive minimum-TTL knob. The sockets and TTL rules live in the daemon actor. |
 | RFC 5882 | BFD-client/BGP coupling (§3.2, §4.1/§4.2): `Session::remote_admin_down()` distinguishes a peer's administrative disable from a genuine liveness failure. Cause-only flips emit `Action::StateChanged` even when the local state remains `Down`, so callers can permit BGP during remote `AdminDown` without hiding a later remote `Down` or detection timeout. |
 
