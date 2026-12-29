@@ -834,6 +834,8 @@ for that recording attempt to finish under the shared config coordinator.
 The blocking job retains admission ownership even if its async waiter is
 canceled. History failures still warn and release admission; history is
 best-effort, and the config file remains authoritative.
+When the config and history share a slow disk, a single apply can wait
+for several writes and syncs in sequence while health checks still pass.
 
 During this interval, history readers can see the previous retained rows, an
 empty history, or a complete newly renamed row whose final directory sync has
@@ -2039,6 +2041,9 @@ these timers count time while the process is stopped, but not while the
 host is suspended. After a long pause several timers may be due at once.
 Don't rely on their order. Check `rbgp neighbor` and `rbgp config status`
 on resume. A neighbor can time out the session while this host sleeps.
+If rustbgpd detects the loss only on resume, any GR retention starts then;
+a Hold Timer Expired NOTIFICATION requires negotiated Notification GR
+to keep routes.
 The [planned-restart marker](configuration.md#planned-restart-window)
 uses a separate clock that includes suspend when available.
 
@@ -2048,6 +2053,8 @@ one daemon run. Check certificate validity against the corrected clock if
 new TLS connections fail. MRT retention sorts by filename timestamp and
 protects the dump just written. After a backward step, older dumps with
 later timestamps can outlast subsequent dumps.
+In `rbgp config history`, index 0 still identifies the newest recorded
+entry even if its timestamp went backward.
 
 A confirmed change's Unix deadline reflects the clock at commit. After a
 clock step or suspend, `rbgp doctor` can report that deadline as past
@@ -2504,6 +2511,8 @@ later of process start and the last successful dump timestamp. It fires if
 that age exceeds twice `dump_interval` for five minutes. A slow daemon clock
 can trigger the alert while files are arriving; a fast one can hide a stall.
 Check clock sync and whether `mrt_dump_bytes_written_total` is increasing.
+A slow file write or sync can delay `rbgp mrt-dump` without holding up
+BGP sessions or health checks.
 
 If an on-demand request is already canceled when the RIB actor handles it, the
 actor skips route materialization. Cancellation observed while the manager
@@ -2545,6 +2554,13 @@ stopped while the link state is unknown: when
 `bgp_netlink_subscription_overruns_total{actor="fast_external_failover"}`
 increases, sessions are checked again only after a fresh interface dump
 succeeds, and the hold timer or BFD covers the gap.
+
+Changing the default route alone does not trigger fast external failover;
+if the change cuts the path to the peer, BFD or the hold timer can still
+end the session. If BFD times out after fast failover has closed BGP, it
+can still hold off reconnection until BFD reports `Up` or remote `AdminDown`.
+Wildcard BGP and metrics listeners stay bound through link and address
+changes and can accept connections on a new local address.
 
 A session that keeps flapping with the link is reporting a flapping link.
 Dampen carrier where it originates (for example the bond's `downdelay`). To keep
@@ -5541,6 +5557,15 @@ TCP connections and unavailable local identity leave process limits unavailable.
 `daemon.rlimit.nofile.<pid>` fails when the soft limit is below 4,096.
 A pass does not guarantee room for all peer sockets, reconnects and other
 open files. See [deployment](../how-to/deployment.md) for service settings.
+
+If doctor can read the local daemon's file table and finds no free slot
+below the soft limit, `daemon.open_files.<pid>` fails. A Unix socket can
+connect before the daemon accepts it. In this case doctor gives
+`CheckLiveness` two seconds to reply. If the probe times out, doctor skips
+the remaining RPCs and writes a bundle with local evidence. Free some
+connections and run doctor again. Existing sessions can keep running
+while the listeners back off and retry.
+
 When effective config cannot be read, doctor uses the verified local peer's
 config path; an unreachable Unix socket can still use the packaged default file
 as local first-deploy input. TCP does not fall back to a CLI-host config file.
