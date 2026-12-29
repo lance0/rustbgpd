@@ -432,9 +432,9 @@ postmortem under `docs/` only after the long run passes.
 | `CLEANUP` | `0` | Set to `1` to `containerlab destroy` on exit |
 
 The runner calls `tests/soak/analyze-m67-link-drain-soak.py` at the end. Short
-smokes enforce the mechanism gates and peak RSS; RSS slope is reported but only
-enforced once the run reaches `--min-slope-seconds` (30 minutes by default). To
-reanalyze a saved run with tighter bounds:
+smokes report the mechanism gates and peak RSS but cannot pass without an
+evaluated RSS slope (`--min-slope-seconds` defaults to 30 minutes).
+To reanalyze a saved run with tighter bounds:
 
 ```bash
 python3 tests/soak/analyze-m67-link-drain-soak.py \
@@ -451,12 +451,11 @@ python3 tests/soak/analyze-m67-link-drain-soak.py \
 Publish the 24h postmortem only after checking:
 
 - `report.json` verdict is `pass`.
-- vtep sessions to both PEs show no sustained non-Established window. The
-  sampler records the VTEP's `rbgp neighbor -j` state; isolated CLI/query
-  misses are counted in `session_probe_transients`, while a run longer than
-  `--session-transient-samples` fails the gate. Both sessions must also be
-  Established in the final CSV row; the transient allowance cannot mask a
-  terminal outage.
+- Both VTEP sessions must be Established (`1`). A non-Established reply
+  (`down`) fails immediately. Missing CLI replies (`0`) may span at most
+  `--session-transient-samples` consecutive samples. The last row must
+  have two `1`s. Older CSVs recorded both misses and down sessions as `0`;
+  only the consecutive and terminal checks apply to those readings.
 - Docker restart counters for vtep/pe1/pe2 stay flat.
 - Every cycle observes pe1 link drain, pe2 DF promotion, AC-gate handover,
   bounded ping blackout, held recovery, pe1 DF restoration, and the CE MAC Type

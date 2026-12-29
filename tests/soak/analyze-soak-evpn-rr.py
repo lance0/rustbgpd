@@ -61,6 +61,7 @@ from datetime import datetime
 import importlib.util
 from itertools import zip_longest
 import json
+import math
 import re
 import sys
 import zlib
@@ -340,6 +341,8 @@ def sent_series_monotone(path: Path) -> dict:
                     value = rs.safe_float(m.group("value"))
                     if value is None or value < 0:
                         raise ValueError(f"invalid sent counter: {line.rstrip()}")
+                    if m.group("labels") in snapshots[-1]:
+                        raise ValueError(f"duplicate sent counter: {line.rstrip()}")
                     snapshots[-1][m.group("labels")] = value
     except (OSError, EOFError, zlib.error, UnicodeDecodeError, ValueError) as exc:
         error = f"{type(exc).__name__}: {exc}"
@@ -439,15 +442,18 @@ def allocated_slope_gate(rows: list[dict], min_slope_seconds: float) -> dict:
     arenas, so one late burst moves RSS without any growth in live data.
     """
     points = [(float(r["elapsed_sec"]), float(r["allocated_mb"])) for r in rows]
-    late = [p for p in points if p[0] >= 0.75 * points[-1][0]]
-    span = late[-1][0] - late[0][0]
-    evaluated = len(late) >= 2 and span >= min_slope_seconds
-    slope = rs.linreg([t / 3600 for t, _ in late], [mb for _, mb in late]) if evaluated else None
+    late = [p for p in points if p[0] >= 0.75 * points[-1][0]] if points else []
+    span = late[-1][0] - late[0][0] if len(late) >= 2 else 0.0
+    slope_window = len(late) >= 2 and span >= min_slope_seconds
+    slope = (rs.linreg([t / 3600 for t, _ in late], [mb for _, mb in late])
+             if slope_window else None)
+    evaluated = slope_window and slope is not None and math.isfinite(slope)
+    note = (f"late window {span:.0f}s < {min_slope_seconds:.0f}s: not evaluated"
+            if not slope_window else "late-window slope is not finite: not evaluated")
     return {
         "value": slope, "limit": rs.RSS_LATE_SLOPE_LIMIT,
-        "pass": slope is None or slope < rs.RSS_LATE_SLOPE_LIMIT,
-        "note": None if evaluated else
-        f"late window {span:.0f}s < {min_slope_seconds:.0f}s: not evaluated",
+        "pass": evaluated and slope < rs.RSS_LATE_SLOPE_LIMIT,
+        "note": None if evaluated else note,
     }
 
 
@@ -628,7 +634,7 @@ def analyze(run_dir: str, rows: list[dict], cycle_lines: list[str], meta: dict,
     current = "reflector_version" in meta
     evpn = parse_evpn_cycles(cycle_lines, current)
     wire_meta = {**meta, "peers": meta["peers"] + 2} if current else meta
-    daemon_log = analyze_daemon_log(run_dir)
+    daemon_log = analyze_daemon_log(run_dir, require_banner=True)
     cycles["sighup_settled"] = daemon_log["value"]["sighup_settlements_unix"]
     base = rs.analyze(rows, cycles, {**wire_meta, "planned_trips": 0}, min_slope_seconds)
     gates = {name: base["gates"][name] for name in REUSED_GATES}

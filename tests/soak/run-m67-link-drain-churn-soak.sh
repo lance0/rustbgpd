@@ -189,22 +189,25 @@ session_state() {
         | jq -r '.state // empty' 2>/dev/null || true
 }
 
-session_established() {
+session_sample() {
     local peer=${1:?} state
     for _ in 1 2 3; do
         state=$(session_state "$peer")
-        [ "$state" = "Established" ] && return 0
-        [ -n "$state" ] && return 1
-        sleep 0.2
+        case "$state" in
+            Established) echo 1; return ;;
+            '') sleep 0.2 ;;
+            *) echo down; return ;;
+        esac
     done
-    return 1
+    # A missing answer is not evidence of a down session.
+    echo 0
 }
 
 wait_vtep_established() {
     local peer=${1:?} label=${2:?}
     log "Waiting for $label session to reach Established..."
     for i in $(seq 1 60); do
-        if session_established "$peer"; then
+        if [ "$(session_sample "$peer")" = 1 ]; then
             log "$label session established after ${i}s"
             return 0
         fi
@@ -398,8 +401,8 @@ sample() {
     printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"%s",%s,%s,%s,%s,%s,%s\n' \
         "$now" "$elapsed" "$cycle" "$phase" \
         "$(container_rss_mb "$PE1")" "$(container_rss_mb "$PE2")" "$(container_rss_mb "$VTEP")" \
-        "$(session_established "$PE1_IP" && echo 1 || echo 0)" \
-        "$(session_established "$PE2_IP" && echo 1 || echo 0)" \
+        "$(session_sample "$PE1_IP")" \
+        "$(session_sample "$PE2_IP")" \
         "$(df_role "$PE1" df)" "$(df_role "$PE2" df)" \
         "$(df_role "$PE1" nondf)" "$(df_role "$PE2" nondf)" \
         "$(drain_gauge "$PE1" link)" "$(drain_gauge "$PE1" operator)" "$(drain_gauge "$PE2" link)" \

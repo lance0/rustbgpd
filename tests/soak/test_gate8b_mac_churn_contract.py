@@ -54,13 +54,14 @@ class MacChurnProof(unittest.TestCase):
     def path(self, index, pe="pe1"):
         return self.scrapes / f"{1000 + index * 50}-{pe}.prom"
 
-    def analyze(self):
+    def analyze(self, metadata=None):
         path = self.directory / "samples.csv"
         with path.open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(self.rows[0]))
             writer.writeheader()
             writer.writerows(self.rows)
-        (self.directory / "run.json").write_text(json.dumps(self.metadata))
+        (self.directory / "run.json").write_text(
+            json.dumps(self.metadata if metadata is None else metadata))
         result = subprocess.run(["python3", str(HERE / "analyze-gate8b-soak.py"),
                                  str(path), "--mac-churn-proof"],
                                 capture_output=True, text=True, check=False)
@@ -153,6 +154,22 @@ class MacChurnProof(unittest.TestCase):
         (self.directory / "pe1.log").write_text("started\n")
         self.metadata["pe2_image_id"] = "sha256:other"
         self.assertEqual(self.analyze()[0], 1)
+
+    def test_proof_mode_flag_and_image_identity_must_be_well_typed(self):
+        for field, value in (("mac_churn_proof", True), ("mac_churn_proof", "1"),
+                             ("image_id", 123), ("image_id", "other:sha256:x")):
+            with self.subTest(field=field, value=value):
+                self.metadata = {"mac_churn_proof": 1, "image_id": "sha256:test",
+                                 "pe2_image_id": "sha256:test", "sample_interval_sec": 50,
+                                 "bgp_timeout_sec": 100, field: value}
+                code, report = self.analyze()
+                self.assertEqual(code, 1)
+                self.assertEqual(report["verdict"], "fail")
+
+    def test_non_object_metadata_is_a_fail_verdict_not_a_crash(self):
+        code, report = self.analyze(metadata=[])
+        self.assertEqual(code, 1)
+        self.assertEqual(report["verdict"], "fail")
 
     def test_runner_places_clock_after_readiness_and_reaps_churn(self):
         source = (HERE / "run-gate8b-mac-churn-soak.sh").read_text()

@@ -168,15 +168,21 @@ def main() -> int:
     if not rows:
         print("error: samples.csv is empty", file=sys.stderr)
         return 2
+    previous_elapsed = None
     for line, row in enumerate(rows, 2):
         for column in REQUIRED - {"bgp_established"}:
             value = safe_float(row.get(column))
-            if value is None:
+            if value is None or value < 0:
                 print(f"error: row {line}: invalid {column}", file=sys.stderr)
                 return 2
-            if column in COUNTERS and (value < 0 or not value.is_integer()):
+            if column in COUNTERS and not value.is_integer():
                 print(f"error: row {line}: invalid counter {column}", file=sys.stderr)
                 return 2
+        elapsed = safe_float(row.get("elapsed_sec"))
+        if previous_elapsed is not None and elapsed < previous_elapsed:
+            print(f"error: row {line}: elapsed_sec must not go backwards", file=sys.stderr)
+            return 2
+        previous_elapsed = elapsed
         if row["bgp_established"] not in {"0", "1"}:
             print(f"error: row {line}: invalid bgp_established", file=sys.stderr)
             return 2

@@ -3,12 +3,14 @@
 
 import csv
 import importlib.util
+import io
 import json
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -27,6 +29,15 @@ bgp_log_lines_dropped_total 0
 """
 
 
+DAEMON_BANNER = (
+    "\n  rustbgpd 0.69.0 | AS 65000 | router-id 10.0.0.1\n"
+    "  |- 12 peers (12 eBGP)\n"
+    "  |- 2 named policies\n"
+    "  |- grpc: unix:///tmp/flagship/grpc.sock\n"
+    "  |- metrics: http://127.0.0.1:9179/metrics\n\n"
+)
+
+
 def log_line(level, message, t, **fields):
     stamp = f"{soak.time.strftime('%Y-%m-%dT%H:%M:%S', soak.time.gmtime(t))}Z"
     return json.dumps({"timestamp": stamp, "level": level, "target": "rustbgpd", "fields": {"message": message, **fields}}) + "\n"
@@ -39,7 +50,7 @@ class Run:
         rows = dict.fromkeys(KINDS, 1000)
         self.meta = {"soak_seconds": SECONDS, "sample_interval_sec": 60, "round_limit_sec": 900}
         self.events = [{"t": START, "event": "start", "clients": soak.CLIENTS, "slice_rows": rows}]
-        self.log = log_line("INFO", "daemon started", START)
+        self.log = DAEMON_BANNER + log_line("INFO", "daemon started", START)
         self.metrics = METRICS
         for number in range(1, ROUNDS + 1):
             self.round(number, START + (number - 1) * SECONDS / ROUNDS)
@@ -105,6 +116,11 @@ class HotReloadAnalyzer(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertIsNotNone(result["gates"]["allocated_late_slope_per_hour"]["value"])
 
+    def test_only_initial_sample_returns_incomplete_verdict(self):
+        run = Run()
+        run.samples = [dict(run.samples[0], elapsed_sec=0)]
+        self.fails(run, "complete", "allocated_late_slope_per_hour")
+
     def test_wrong_route(self):
         run = Run()
         next(e for e in run.events if e["event"] == "quiet")["equal"] = False
@@ -153,7 +169,7 @@ class HotReloadAnalyzer(unittest.TestCase):
         for going_on in (None, "client", "op"):
             run = Run()
             run.events, end = run.events[:1], run.events[-1]
-            run.log = log_line("INFO", "daemon started", START)
+            run.log = DAEMON_BANNER + log_line("INFO", "daemon started", START)
             for number in range(1, ROUNDS + 1):
                 run.round(number, START + (number - 1) * SECONDS / ROUNDS / 3)
             if going_on:
@@ -261,8 +277,10 @@ class HotReloadAnalyzer(unittest.TestCase):
         half = START + SECONDS / 2
         run.events = [e for e in run.events if e["t"] < half]
         run.samples = run.samples[: len(run.samples) // 2]
-        run.log = "".join(x for x in run.log.splitlines(True) if soak.time.strftime("%Y-%m-%dT%H:%M", soak.time.gmtime(half)) > x[15:31])
-        self.fails(run, "complete", "rounds")
+        run.log = DAEMON_BANNER + "".join(
+            x for x in run.log[len(DAEMON_BANNER):].splitlines(True)
+            if soak.time.strftime("%Y-%m-%dT%H:%M", soak.time.gmtime(half)) > x[15:31])
+        self.fails(run, "complete", "rounds", "allocated_late_slope_per_hour")
 
     def test_records_that_stop_or_pause(self):
         for what, gate in (("wait", "unrelated_client"), ("readyz", "readyz")):
@@ -273,10 +291,11 @@ class HotReloadAnalyzer(unittest.TestCase):
             run = Run()  # a stall of the host
             run.probe = [p for p in run.probe if not 3000 <= p["t"] - START < 3100]
             self.assertEqual(run.verdict()[0], 0)
-        for first, last in ((95, 101), (50, 52)):
+        for first, last, extra in ((95, 101, ("allocated_late_slope_per_hour",)),
+                                   (50, 52, ())):
             run = Run()
             run.samples = [s for s in run.samples if not first <= 100 * s["elapsed_sec"] / SECONDS < last]
-            self.fails(run, "complete")
+            self.fails(run, "complete", *extra)
 
     def test_waits(self):
         for what, gate in (("wait", "unrelated_client"), ("readyz", "readyz")):
@@ -288,6 +307,13 @@ class HotReloadAnalyzer(unittest.TestCase):
         run = Run()
         run.probe = [p for p in run.probe if p["event"] == "wait"]
         self.fails(run, "readyz")
+
+    def test_missing_startup_banner_fails_daemon_log(self):
+        run = Run()
+        run.log = run.log.replace(DAEMON_BANNER, "")
+        result = self.fails(run, "daemon_log")
+        self.assertIn("missing startup banner",
+                      result["gates"]["daemon_log"]["value"]["examples"])
 
     def test_daemon_errors(self):
         run = Run()
@@ -305,7 +331,12 @@ class HotReloadAnalyzer(unittest.TestCase):
             self.fails(run, "daemon_log")
 
     def test_unusable_input(self):
-        for spoil in (lambda r: r.meta.pop("round_limit_sec"), lambda r: r.samples[3].update(allocated_mb=0)):
+        for spoil in (lambda r: r.meta.pop("round_limit_sec"),
+                      lambda r: r.samples[3].update(allocated_mb=0),
+                      lambda r: r.samples[3].update(allocated_mb=float("inf")),
+                      lambda r: r.samples[3].update(elapsed_sec=float("nan")),
+                      lambda r: r.probe[0].update(seconds=float("nan")),
+                      lambda r: r.probe.__setitem__(0, ["not an object"])):
             run = Run()
             spoil(run)
             self.assertEqual(run.verdict()[0], 2)
@@ -413,6 +444,66 @@ class Driver(unittest.TestCase):
         driver.work(lambda: 1 / 0)
         self.assertEqual(found[0][0], "driver")
         self.assertIn("ZeroDivisionError", found[0][1])
+
+    def test_delayed_close_is_matched_to_the_announcing_operation(self):
+        peer = "127.0.0.52"
+        windows = [{"start": 10, "end": 12, "announced": [peer]}, {"start": 13, "end": 16, "announced": []}]
+        for since, when, planned in ((14, 14, True), (17, 17, True), (17.1, 17.1, False),
+                                     (11, 30, True), (9, 9, False)):
+            with self.subTest(since=since, when=when):
+                loss = {"peer": peer, "t": when, "since": since}
+                self.assertEqual(soak.announced_loss(loss, windows), planned)
+                self.assertFalse(soak.announced_loss({**loss, "peer": "127.0.0.53"}, windows))
+
+    def test_run_exits_nonzero_after_a_finding(self):
+        class Probe:
+            def __init__(self):
+                self.done = False
+
+            def poll(self):
+                return 0 if self.done else None
+
+            def terminate(self):
+                self.done = True
+
+            def wait(self, timeout):
+                return 0
+
+            def kill(self):
+                self.done = True
+
+        for kind in ("clean", "planned", "loss", "peer-finding", "driver-finding"):
+            with self.subTest(kind=kind):
+                driver = object.__new__(soak.Soak)
+                driver.args = SimpleNamespace(seconds=-1, verbose=False)
+                driver.found = False
+                driver.findings, driver.trace = [], []
+                driver.stopping = soak.threading.Event()
+                driver.write_lock, driver.events = soak.threading.Lock(), io.StringIO()
+                driver.losses, driver.reset_windows = [], []
+
+                def start(kind=kind, driver=driver):
+                    if kind == "driver-finding":
+                        driver.find("driver", "planted")
+                    elif kind == "peer-finding":
+                        driver.event("finding", gate="driver", text="peer thread failed")
+                    elif kind in ("planned", "loss"):
+                        now = soak.time.time()
+                        driver.event("loss", peer="127.0.0.52", since=now, notification=None)
+                        if kind == "planned":
+                            driver.event("op", start=now - 2, end=now - 1, announced=["127.0.0.52"])
+
+                driver.start = start
+                driver.churn = driver.sampler = lambda: None
+                driver.probe = Probe()
+                driver.peers, driver.others = [SimpleNamespace(stop=False)], []
+                driver.daemon = SimpleNamespace(stop=lambda: 0, proc=None)
+                driver.fresh = None
+                finding = kind not in ("clean", "planned")
+                self.assertEqual(driver.run(), 1 if finding else 0)
+                events = [json.loads(line) for line in driver.events.getvalue().splitlines()]
+                self.assertTrue(any(e["event"] == "end" and e["exit_code"] == 0 for e in events))
+                self.assertEqual(any(e["event"] == "finding" for e in events), finding)
 
     def test_analyzer_knows_the_kinds_and_operations(self):
         spec = importlib.util.spec_from_file_location("hot_reload_analyzer", ANALYZER)

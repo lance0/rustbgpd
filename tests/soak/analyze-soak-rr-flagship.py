@@ -47,7 +47,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Optional
 
-from flagship_daemon_log import analyze_daemon_log
+from flagship_daemon_log import analyze_daemon_log, reject_constant, unique_members
 from flagship_live import session_gates
 
 REQUIRED = {
@@ -276,11 +276,22 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
     late = [(e, r, i2) for e, r, i2 in zip(elapsed, rss, intern)
             if e >= late_start]
     late_span = late[-1][0] - late[0][0] if len(late) >= 2 else 0.0
-    slope_evaluated = late_span >= min_slope_seconds
+    slope_window = len(late) >= 2 and late_span >= min_slope_seconds
     rss_slope = linreg([e / 3600 for e, _, _ in late],
-                       [r for _, r, _ in late]) if slope_evaluated else None
+                       [r for _, r, _ in late]) if slope_window else None
     intern_slope = linreg([e / 3600 for e, _, _ in late],
-                          [i2 for _, _, i2 in late]) if slope_evaluated else None
+                          [i2 for _, _, i2 in late]) if slope_window else None
+    slope_evaluated = (
+        slope_window
+        and rss_slope is not None and math.isfinite(rss_slope)
+        and intern_slope is not None and math.isfinite(intern_slope)
+    )
+    slope_note = (
+        f"late window {late_span:.0f}s < {min_slope_seconds:.0f}s: "
+        "not evaluated (precommitted for >= 24 h windows)"
+        if not slope_window
+        else "late-window slope is not finite: not evaluated"
+    )
 
     expected_samples = 0.9 * meta["soak_seconds"] / meta["sample_interval_sec"]
 
@@ -339,24 +350,14 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
         "rss_late_slope_per_hour": {
             "value": rss_slope,
             "limit": RSS_LATE_SLOPE_LIMIT,
-            "pass": True if not slope_evaluated
-            else (rss_slope is not None and not math.isnan(rss_slope)
-                  and rss_slope < RSS_LATE_SLOPE_LIMIT),
-            "note": None if slope_evaluated else (
-                f"late window {late_span:.0f}s < {min_slope_seconds:.0f}s: "
-                "not evaluated (precommitted for >= 24 h windows)"
-            ),
+            "pass": slope_evaluated and rss_slope < RSS_LATE_SLOPE_LIMIT,
+            "note": None if slope_evaluated else slope_note,
         },
         "intern_late_slope_per_hour": {
             "value": intern_slope,
             "limit": INTERN_LATE_SLOPE_LIMIT,
-            "pass": True if not slope_evaluated
-            else (intern_slope is not None and not math.isnan(intern_slope)
-                  and intern_slope < INTERN_LATE_SLOPE_LIMIT),
-            "note": None if slope_evaluated else (
-                f"late window {late_span:.0f}s < {min_slope_seconds:.0f}s: "
-                "not evaluated (precommitted for >= 24 h windows)"
-            ),
+            "pass": slope_evaluated and intern_slope < INTERN_LATE_SLOPE_LIMIT,
+            "note": None if slope_evaluated else slope_note,
         },
         "no_abort": {
             "value": cycles["aborts"],
@@ -395,11 +396,17 @@ def main() -> int:
 
     try:
         with open(f"{args.run_dir}/run.json", encoding="utf-8") as f:
-            meta = json.load(f)
+            meta = json.load(f, object_pairs_hook=unique_members,
+                             parse_constant=reject_constant)
+        if not isinstance(meta, dict):
+            raise ValueError("run.json is not an object")
         with open(f"{args.run_dir}/samples.csv", newline="",
                   encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            missing = REQUIRED - set(reader.fieldnames or [])
+            columns = reader.fieldnames or []
+            if len(columns) != len(set(columns)):
+                raise ValueError("duplicate samples.csv column")
+            missing = REQUIRED - set(columns)
             if missing:
                 print("error: missing required columns: "
                       + ", ".join(sorted(missing)), file=sys.stderr)
@@ -407,16 +414,20 @@ def main() -> int:
             rows = list(reader)
         with open(f"{args.run_dir}/cycles.log", encoding="utf-8") as f:
             cycle_lines = f.readlines()
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"error reading run dir: {e}", file=sys.stderr)
         return 2
 
     for key in ("peers", "routes_per_peer", "total_prefixes",
                 "expected_nonself", "churn_cycle_floor", "warmup_sec",
                 "sample_interval_sec", "soak_seconds"):
-        if not isinstance(meta.get(key), int):
+        if isinstance(meta.get(key), bool) or not isinstance(meta.get(key), int):
             print(f"error: run.json missing integer {key}", file=sys.stderr)
             return 2
+    if meta["sample_interval_sec"] <= 0 or meta["soak_seconds"] <= 0:
+        print("error: soak_seconds and sample_interval_sec must be positive",
+              file=sys.stderr)
+        return 2
 
     if not rows:
         print("error: samples.csv is empty", file=sys.stderr)
@@ -424,7 +435,8 @@ def main() -> int:
     for line, row in enumerate(rows, 2):
         for column in REQUIRED - {"timestamp"}:
             value = safe_float(row.get(column))
-            if value is None:
+            if (value is None
+                    or (column in {"elapsed_sec", "readyz_ms"} and value < 0)):
                 print(f"error: row {line}: invalid {column}", file=sys.stderr)
                 return 2
             if column in COUNTERS and (value < 0 or not value.is_integer()):
@@ -436,10 +448,14 @@ def main() -> int:
         except ValueError:
             print(f"error: row {line}: invalid timestamp", file=sys.stderr)
             return 2
+    if any(float(a["elapsed_sec"]) >= float(b["elapsed_sec"])
+           for a, b in zip(rows, rows[1:])):
+        print("error: sample elapsed times must strictly increase", file=sys.stderr)
+        return 2
 
     cycles = parse_cycles(cycle_lines)
     result = analyze(rows, cycles, meta, args.min_slope_seconds)
-    result["gates"]["daemon_log"] = analyze_daemon_log(args.run_dir)
+    result["gates"]["daemon_log"] = analyze_daemon_log(args.run_dir, require_banner=True)
     result["verdict"] = (
         "pass" if all(gate["pass"] for gate in result["gates"].values())
         else "fail"

@@ -601,6 +601,22 @@ class ManagementPlaneLoadContracts(unittest.TestCase):
         }).encode()
         self.assertEqual(load.validate_cli_json("doctor", report, 1, "p"), "ok")
 
+    def test_doctor_ok_must_match_its_check_statuses(self):
+        for report in (
+            {"bundle": "/b", "ok": False,
+             "checks": [{"name": "daemon.healthy", "status": "ok", "detail": "d"}]},
+            {"bundle": "/b", "ok": False,
+             "checks": [{"name": "rpki.x", "status": "warn", "detail": "d"}]},
+            {"bundle": "/b", "ok": True,
+             "checks": [{"name": "peer.127.1.0.1.session", "status": "fail",
+                         "detail": "d"}]},
+        ):
+            with self.subTest(report=report):
+                self.assertEqual(
+                    load.validate_cli_json("doctor", json.dumps(report).encode(), 1, "p"),
+                    "schema",
+                )
+
     def test_doctor_report_exit_two_is_validated_not_a_cli_failure(self):
         red = json.dumps({
             "bundle": "/run/bundle.tar.gz", "ok": False,

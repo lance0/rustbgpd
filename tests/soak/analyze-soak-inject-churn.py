@@ -187,7 +187,7 @@ def load_lease_evidence(run_dir: str, meta: dict):
     for number, line in enumerate(
             (root / "lease-events.log").read_text(encoding="utf-8").splitlines(), 1):
         parts = line.split()
-        if len(parts) < 3 or parts[1] not in owners:
+        if len(parts) < 4 or parts[1] not in owners:
             raise ValueError(f"lease-events.log line {number} is malformed")
         stamp = safe_float(parts[0])
         if stamp is None:
@@ -199,6 +199,7 @@ def load_lease_evidence(run_dir: str, meta: dict):
             (root / "lease-samples.jsonl").read_text(encoding="utf-8").splitlines(), 1):
         row = json.loads(line, object_pairs_hook=unique_members)
         if (not isinstance(row, dict) or type(row.get("elapsed_sec")) is not int
+                or row["elapsed_sec"] < 0
                 or not isinstance(row.get("leases"), list)
                 or not isinstance(row.get("frr_counts"), list)
                 or len(row["frr_counts"]) != len(owners)
@@ -212,7 +213,7 @@ def load_lease_evidence(run_dir: str, meta: dict):
         readyz = []
         for number, row in enumerate(reader, 2):
             seconds = safe_float(row["seconds"])
-            if not (row["code"] or "").isdigit() or seconds is None:
+            if not (row["code"] or "").isdigit() or seconds is None or seconds < 0:
                 raise ValueError(f"readyz.csv row {number} is malformed")
             readyz.append((int(row["code"]), seconds))
     return owners, events, samples, readyz
@@ -300,7 +301,8 @@ def analyze_leases(run_dir: str, meta: dict) -> dict:
     if current is not None:
         cycle_violations.append({"cycle": len(cycles) + 1, "error": "incomplete"})
     active = meta["soak_seconds"] - meta["warmup_sec"]
-    minimum_cycles = max(1, active // (2 * (meta["lease_flap_interval_sec"] + lease)))
+    denominator = 2 * (meta["lease_flap_interval_sec"] + lease)
+    minimum_cycles = max(1, (active + denominator - 1) // denominator)
 
     stale = {"expired": [0, 0], "superseded": [0, 0]}
     for _, _, kind, args, fields in events:
@@ -367,15 +369,21 @@ def main() -> int:
     if not rows:
         print("error: samples.csv is empty", file=sys.stderr)
         return 2
+    previous_elapsed = None
     for line, row in enumerate(rows, 2):
         for column in REQUIRED - {"bgp_established"}:
             value = safe_float(row.get(column))
-            if value is None:
+            if value is None or value < 0:
                 print(f"error: row {line}: invalid {column}", file=sys.stderr)
                 return 2
-            if column in COUNTERS and (value < 0 or not value.is_integer()):
+            if column in COUNTERS and not value.is_integer():
                 print(f"error: row {line}: invalid counter {column}", file=sys.stderr)
                 return 2
+        elapsed = safe_float(row.get("elapsed_sec"))
+        if previous_elapsed is not None and elapsed < previous_elapsed:
+            print(f"error: row {line}: elapsed_sec must not go backwards", file=sys.stderr)
+            return 2
+        previous_elapsed = elapsed
         if row["bgp_established"] not in {"0", "1"}:
             print(f"error: row {line}: invalid bgp_established", file=sys.stderr)
             return 2

@@ -190,8 +190,14 @@ container_rss_mb() {
 }
 
 rb_local_fdb_count() {
-    docker exec "$RUSTBGPD" bridge fdb show dev "$VETH_PORT" master 2>/dev/null \
-        | grep -ci '^02:37:' || true
+    # A failed bridge query is not "zero local rows": record nan so a
+    # postmortem cannot read an unreachable daemon as a valid empty sample.
+    local out
+    if ! out=$(docker exec "$RUSTBGPD" bridge fdb show dev "$VETH_PORT" master 2>/dev/null); then
+        echo nan
+        return 0
+    fi
+    printf '%s\n' "$out" | grep -ci '^02:37:' || true
 }
 
 frr_type2_count() {

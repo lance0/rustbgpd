@@ -80,9 +80,11 @@ def mac_churn_proof(samples_csv, rows):
     end = int((directory / "active-end-unix").read_text())
     if end - start < 600:
         raise ValueError("less than 600 active seconds of successful churn")
-    if metadata.get("mac_churn_proof") != 1:
+    if type(metadata.get("mac_churn_proof")) is not int or metadata["mac_churn_proof"] != 1:
         raise ValueError("run was not collected in MAC proof mode")
-    if not metadata.get("image_id", "").startswith("sha256:") or metadata["image_id"] != metadata.get("pe2_image_id"):
+    image_id = metadata.get("image_id")
+    if (not isinstance(image_id, str) or not image_id.startswith("sha256:")
+            or image_id != metadata.get("pe2_image_id")):
         raise ValueError("missing or different PE image identities")
     if (directory / "cleanup.exit").read_text().strip() != "0":
         raise ValueError("owned-resource cleanup did not succeed")
@@ -199,7 +201,8 @@ def main():
     if args.mac_churn_proof:
         try:
             out = mac_churn_proof(args.samples_csv, rows)
-        except (OSError, ValueError, KeyError, IndexError, ImportError, TypeError, StopIteration) as error:
+        except (OSError, ValueError, KeyError, IndexError, ImportError, TypeError,
+                StopIteration, AttributeError) as error:
             out = {"verdict": "fail", "error": str(error)}
         text = json.dumps(out, indent=2)
         print(text)
@@ -211,13 +214,26 @@ def main():
         print("ERROR: too few sample rows for analysis (need >= 5)", file=sys.stderr)
         sys.exit(2)
 
-    elapsed = [int(r["elapsed_sec"]) for r in rows]
+    elapsed = []
+    previous_elapsed = None
+    for line, row in enumerate(rows, 2):
+        try:
+            value = int(row["elapsed_sec"])
+        except (TypeError, ValueError):
+            print(f"ERROR: row {line}: invalid elapsed_sec", file=sys.stderr)
+            sys.exit(2)
+        if value < 0 or (previous_elapsed is not None and value <= previous_elapsed):
+            print(f"ERROR: row {line}: elapsed_sec must be nonnegative and strictly increase",
+                  file=sys.stderr)
+            sys.exit(2)
+        elapsed.append(value)
+        previous_elapsed = value
     runtime_sec = elapsed[-1] - elapsed[0]
     warmup_cutoff = elapsed[0] + int(runtime_sec * args.warmup_frac)
-    steady = [(i, r) for i, r in enumerate(rows) if int(r["elapsed_sec"]) >= warmup_cutoff]
+    steady = [(i, r) for i, r in enumerate(rows) if elapsed[i] >= warmup_cutoff]
 
     def column(rs, key, post=safe_float):
-        return [(int(r["elapsed_sec"]) / 3600, post(r[key])) for _, r in rs]
+        return [(elapsed[i] / 3600, post(r[key])) for i, r in rs]
 
     def slope_mb_per_hour(rs, key):
         pts = [(t, v) for t, v in column(rs, key) if v is not None]

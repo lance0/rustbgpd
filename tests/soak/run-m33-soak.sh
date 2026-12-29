@@ -66,13 +66,9 @@ COUNT_PER_TESTER=${COUNT_PER_TESTER:-25000}
 ADVERTISE_RATE=${ADVERTISE_RATE:-5000}
 CHURN_RATE=${CHURN_RATE:-1000}
 TESTER_LINGER_SEC=${TESTER_LINGER_SEC:-120}
-# Monitor outlives the testers' churn phase by 60s so it doesn't terminate
-# mid-final-sample. Both --observe-sec (post-convergence) and --timeout-sec
-# (pre-convergence) need to be longer than the soak: under continuous churn
-# the monitor's stable_sec=5 gate may never fire, so converged_at stays
-# unset and the timeout path is what eventually exits the binary. Without
-# this the monitor's default --timeout-sec=120 fires at +2min, the RR sees
-# the session close, and flap_delta=1 force-fails every soak.
+# Give the monitor a quiet interval to prove five seconds of stability
+# before continuous withdrawals reset its timer. Its observation clock
+# starts at convergence and must run past the last re-advertisement.
 MONITOR_OBSERVE_SEC=$(( SOAK_SEC + 60 ))
 MONITOR_TIMEOUT_SEC=$(( SOAK_SEC + 60 ))
 # CONVERGE_TIMEOUT is the runner's deadline for Stage 3 (waiting for the
@@ -162,7 +158,8 @@ parse_mem_to_mb() {
 # Prometheus metric extraction — one curl + awk per sample.
 # Returns a single space-delimited line:
 #   rib_loc_evpn  adj_out_evpn_total  flaps_total  drops_total  msgs_sent  msgs_recv  sessions_ok
-# Any field that fails to parse yields "NaN" (gauges) or "0" (counters).
+# Any field that fails to parse yields "NaN"; missing evidence must not look
+# like a healthy zero.
 # ---------------------------------------------------------------------------
 
 sample_metrics() {
@@ -191,10 +188,10 @@ sample_metrics() {
             printf "%s %s %s %s %s %s %s\n",
                 (rib_loc==""?"NaN":rib_loc),
                 (adj_out==""?"NaN":adj_out),
-                (flaps==""?0:flaps),
-                (drops==""?0:drops),
-                (sent==""?0:sent),
-                (recv==""?0:recv), sessions_ok
+                (flaps==""?"NaN":flaps),
+                (drops==""?"NaN":drops),
+                (sent==""?"NaN":sent),
+                (recv==""?"NaN":recv), sessions_ok
         }
     ' <<<"$body"
 }
@@ -243,6 +240,7 @@ docker exec -d "$TESTER_A" sh -c "evpn-tester \
     --rate ${ADVERTISE_RATE} \
     --batch 40 \
     --vni 100 \
+    --churn-delay-sec 15 \
     --churn-duration-sec ${SOAK_SEC} \
     --churn-rate ${CHURN_RATE} \
     --linger-sec ${TESTER_LINGER_SEC} \
@@ -257,6 +255,7 @@ docker exec -d "$TESTER_B" sh -c "evpn-tester \
     --rate ${ADVERTISE_RATE} \
     --batch 40 \
     --vni 100 \
+    --churn-delay-sec 15 \
     --churn-duration-sec ${SOAK_SEC} \
     --churn-rate ${CHURN_RATE} \
     --linger-sec ${TESTER_LINGER_SEC} \
@@ -352,7 +351,7 @@ touch "$SAMPLER_RUN_FLAG"
         printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
             "$ts" "$uptime" "${mem_mb:-NaN}" "${cpu_pct:-NaN}" "$grpc_ok" \
             "${rib_loc:-NaN}" "${adj_out:-NaN}" \
-            "${flaps:-0}" "${drops:-0}" "${sent:-0}" "${recv:-0}" \
+            "${flaps:-NaN}" "${drops:-NaN}" "${sent:-NaN}" "${recv:-NaN}" \
             "${sessions_ok:-NaN}" \
             >> "$CSV"
 
@@ -442,7 +441,7 @@ log "copying monitor.json + monitor.log out of $MONITOR"
 docker cp "${MONITOR}:/tmp/monitor.json" "$MONITOR_JSON" 2>/dev/null || true
 docker cp "${MONITOR}:/tmp/monitor.log" "$RUN_DIR/monitor.log" 2>/dev/null || true
 if [ ! -s "$MONITOR_JSON" ]; then
-    log "WARNING: monitor.json missing or empty — analyzer's monitor summary will be null"
+    log "WARNING: monitor.json missing or empty — analyzer will fail the monitor gate"
 fi
 
 # ---------------------------------------------------------------------------

@@ -5,8 +5,8 @@ Reads the CSV emitted by run-m67-link-drain-churn-soak.sh and produces a JSON
 verdict for the soak-specific gates:
 
   - no recorded harness failures,
-  - vtep sessions to both PEs have no sustained non-Established window and are
-    Established in the final CSV row,
+  - vtep sessions to both PEs have no confirmed loss or sustained probe
+    gap and are Established in the final CSV row,
   - container restart counters stay flat,
   - the run observes both drained and recovered phases,
   - pe1/pe2 DF role and link-drain gauges transition through the expected states,
@@ -131,12 +131,12 @@ def main() -> None:
     parser.add_argument("--warmup-sec", type=int, default=300,
                         help="elapsed seconds discarded before RSS slope")
     parser.add_argument("--min-slope-seconds", type=int, default=1800,
-                        help="minimum runtime before enforcing RSS slope")
+                        help="minimum runtime before enforcing RSS slope; "
+                             "runs below it fail the slope gate")
     parser.add_argument("--blackout-bound-ms", type=int, default=30000)
     parser.add_argument("--release-bound-ms", type=int, default=30000)
     parser.add_argument("--session-transient-samples", type=int, default=2,
-                        help=("maximum consecutive non-Established session "
-                              "samples tolerated as CLI/scrape transients"))
+                        help="maximum consecutive unanswered session probes")
     args = parser.parse_args()
 
     try:
@@ -172,6 +172,12 @@ def main() -> None:
     latest_failures = latest_int(rows, "failures")
     pe1_session_stats = false_run_stats(rows, "pe1_session_established")
     pe2_session_stats = false_run_stats(rows, "pe2_session_established")
+    # Historical zeroes conflated missing probes and session loss. Keep
+    # the consecutive-miss budget for them; new probes mark a real loss.
+    invalid_sessions = sum(
+        row.get(key) not in ("0", "1")
+        for row in rows for key in ("pe1_session_established", "pe2_session_established")
+    )
 
     slopes = {
         "pe1": slope_mb_per_hour(steady_rows, "pe1_rss_mb"),
@@ -195,14 +201,14 @@ def main() -> None:
          f"observed {max_cycle} cycle(s), required {args.min_cycles}")
     gate("sessions_stayed_established",
          pe1_session_stats[2] <= args.session_transient_samples
-         and pe2_session_stats[2] <= args.session_transient_samples,
-         "no sustained vtep neighbor non-Established window "
-         f"(max consecutive samples: pe1={pe1_session_stats[2]}, "
-         f"pe2={pe2_session_stats[2]}, "
-         f"allowed={args.session_transient_samples}; "
-         f"transient samples: pe1={pe1_session_stats[0]} across "
-         f"{pe1_session_stats[1]} run(s), pe2={pe2_session_stats[0]} "
-         f"across {pe2_session_stats[1]} run(s))")
+         and pe2_session_stats[2] <= args.session_transient_samples
+         and invalid_sessions == 0,
+         f"down or invalid session samples={invalid_sessions}; probe gaps "
+         f"(pe1={pe1_session_stats[0]} across {pe1_session_stats[1]} run(s), "
+         f"max consecutive={pe1_session_stats[2]}; "
+         f"pe2={pe2_session_stats[0]} across {pe2_session_stats[1]} run(s), "
+         f"max consecutive={pe2_session_stats[2]}; "
+         f"allowed consecutive per peer={args.session_transient_samples})")
     gate("sessions_established_at_end",
          rows[-1].get("pe1_session_established") == "1"
          and rows[-1].get("pe2_session_established") == "1",
@@ -252,10 +258,10 @@ def main() -> None:
                  f"{slope:.3f} MB/h vs cap {args.mem_slope_fail} ({slope_window})")
         else:
             gate(f"{node}_rss_slope",
-                 True,
-                 f"skipped: runtime {runtime_sec}s < {args.min_slope_seconds}s "
-                 f"or fewer than 5 post-warmup samples ({slope_window}; "
-                 f"observed {slope:.3f} MB/h)")
+                 False,
+                 f"fail-closed: slope unevaluated (runtime {runtime_sec}s < "
+                 f"{args.min_slope_seconds}s or fewer than 5 post-warmup "
+                 f"samples; {slope_window}; observed {slope:.3f} MB/h)")
     for node, value in peaks.items():
         gate(f"{node}_rss_peak",
              not math.isnan(value) and value < args.mem_peak_fail,
@@ -278,7 +284,7 @@ def main() -> None:
             "samples": release_samples,
         },
         "session_probe_transients": {
-            "allowed_consecutive_samples": args.session_transient_samples,
+            "allowed_samples": args.session_transient_samples,
             "pe1": {
                 "samples": pe1_session_stats[0],
                 "runs": pe1_session_stats[1],
