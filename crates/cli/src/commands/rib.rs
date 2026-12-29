@@ -2173,6 +2173,7 @@ impl Serialize for JsonExplainBestPathRef<'_> {
         if !resp.orr_vantage.is_empty() {
             len += 1;
         }
+        len += usize::from(resp.rank_by_validation.is_some());
 
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("prefix", &JsonExplainPrefix(resp))?;
@@ -2182,6 +2183,9 @@ impl Serialize for JsonExplainBestPathRef<'_> {
         }
         if !resp.orr_vantage.is_empty() {
             map.serialize_entry("orr_vantage", &resp.orr_vantage)?;
+        }
+        if let Some(ranks) = resp.rank_by_validation {
+            map.serialize_entry("rank_by_validation", &ranks)?;
         }
         map.serialize_entry(
             "best_route",
@@ -2364,8 +2368,32 @@ fn print_explain_best_path(
     } else {
         outln!("No eligible best route")?;
     }
+    if validation_steps_skipped(resp) {
+        outln!(
+            "Validation: paths differ in RPKI or ASPA state; selection ignores it \
+             ([rpki] rank_by_validation is off)"
+        )?;
+    }
 
     print_explain_candidates(resp)
+}
+
+/// Whether the RPKI and ASPA steps are off and a path that lost has another
+/// state than the best path, so the reader may look for those steps.
+fn validation_steps_skipped(resp: &ExplainBestPathResponse) -> bool {
+    // ASPA Valid and Unknown tie even when the ranking is on.
+    let state = |route: &Route| {
+        (
+            route.validation_state.clone(),
+            route.aspa_state == "invalid",
+        )
+    };
+    resp.rank_by_validation == Some(false)
+        && resp.best_route.as_ref().is_some_and(|best| {
+            (resp.candidates.iter())
+                .filter_map(|candidate| candidate.route.as_ref())
+                .any(|route| state(route) != state(best))
+        })
 }
 
 fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliError> {
@@ -6153,6 +6181,7 @@ mod tests {
         let mut candidate_route = route_for_json(9, "invalid");
         candidate_route.best = false;
         let resp = ExplainBestPathResponse {
+            rank_by_validation: None,
             best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "203.0.113.0".to_string(),
@@ -6255,6 +6284,7 @@ mod tests {
     #[test]
     fn json_absent_best_route_emits_null_not_omitted() {
         let resp = crate::proto::ExplainBestPathResponse {
+            rank_by_validation: None,
             best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "10.0.0.0".to_string(),
@@ -6310,6 +6340,7 @@ mod tests {
     #[test]
     fn json_global_view_omits_addpath_keys() {
         let resp = crate::proto::ExplainBestPathResponse {
+            rank_by_validation: None,
             best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "10.0.0.0".to_string(),
@@ -6356,6 +6387,7 @@ mod tests {
     #[test]
     fn json_peer_scoped_emits_addpath_keys() {
         let resp = crate::proto::ExplainBestPathResponse {
+            rank_by_validation: None,
             best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "10.0.0.0".to_string(),
@@ -6391,6 +6423,7 @@ mod tests {
     #[test]
     fn json_emits_tiebreaker_attribution_keys() {
         let resp = crate::proto::ExplainBestPathResponse {
+            rank_by_validation: None,
             best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "10.0.0.0".to_string(),

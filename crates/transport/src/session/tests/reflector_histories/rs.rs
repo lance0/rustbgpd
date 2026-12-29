@@ -11,6 +11,8 @@ mod validation;
 
 pub(super) const RS: u32 = 65001;
 pub(super) const V6: Family = (Afi::Ipv6, Safi::Unicast);
+/// Origin of the ranking fixture version; no ASPA record covers it.
+pub(super) const UNLISTED_ORIGIN: u32 = 65096;
 
 pub(super) fn asn(id: u8) -> u32 {
     if id == 8 {
@@ -45,6 +47,7 @@ struct Model {
     withheld: Option<(u8, u8)>,
     policy: policy::State,
     validation: validation::State,
+    ranking: ValidationRanking,
 }
 
 impl Model {
@@ -60,9 +63,13 @@ impl Model {
         let mut by_slot = BTreeMap::<u8, Vec<_>>::new();
         for (&(source, slot), &version) in &self.paths {
             if self.policy.accepts(source, slot) {
+                let (rpki, aspa) = self
+                    .validation
+                    .preference(source, slot, version, self.ranking);
                 by_slot.entry(slot).or_default().push((
                     self.long_stale && source == 1,
-                    self.validation.aspa(source) == rustbgpd_wire::AspaValidation::Invalid,
+                    rpki,
+                    aspa,
                     source + u8::from(version == 2),
                     source,
                     version,
@@ -77,14 +84,14 @@ impl Model {
                 candidates.truncate(1);
             }
             let mut remaining = if add { 2 } else { 1 };
-            for (stale, _, _, source, version) in candidates {
+            for (stale, _, _, _, source, version) in candidates {
                 if source == id
                     || self.withheld == Some((id, slot))
                     || (stale && matches!(id, 5 | 6))
                     || (source == 7 && slot < 10 && id != 9)
                     || !routes::allowed(version, id)
                     || !self.policy.allows(source, slot, id)
-                    || !self.validation.allows(source, slot, id)
+                    || !self.validation.allows(source, slot, version, id)
                 {
                     continue;
                 }
@@ -155,11 +162,12 @@ struct Day {
 }
 
 impl Day {
-    async fn new(seed: u64, restart: bool) -> Self {
+    async fn new(seed: u64, restart: bool, ranking: ValidationRanking) -> Self {
         let mut day = Self {
-            w: World::start(seed, None, restart.then(|| vec![V4, V6])),
+            w: World::start(seed, None, restart.then(|| vec![V4, V6]), ranking),
             input: Model {
                 per_client: seed % 2 == 1,
+                ranking,
                 ..Model::default()
             },
         };
@@ -246,7 +254,7 @@ impl Day {
     }
 
     async fn restart(&self) {
-        let mut fresh = Self::new(self.w.seed, true).await;
+        let mut fresh = Self::new(self.w.seed, true, self.input.ranking).await;
         for (&(source, slot), &version) in &self.input.paths {
             fresh.put(source, slot, version).await;
         }
@@ -383,9 +391,9 @@ impl Day {
     }
 }
 
-async fn history(seed: u64) {
+async fn history(seed: u64, ranking: ValidationRanking) {
     let mut draw = generator(seed);
-    let mut day = Day::new(seed, false).await;
+    let mut day = Day::new(seed, false, ranking).await;
     Box::pin(day.traffic(&mut draw)).await;
     for version in [
         3 + u8::try_from(seed % 12).unwrap(),
@@ -421,18 +429,20 @@ async fn route_server_histories() {
     let count = std::env::var("RS_COUNT").map_or(24, |v| v.parse::<u64>().unwrap());
     assert!(count > 0);
     for seed in start..start + count {
-        let begin = Instant::now();
-        let run = async {
-            let work = Box::pin(history(seed));
-            match seed % 3 {
-                0 => RibManager::bench_history_rows(1, work).await,
-                1 => RibManager::bench_history_rows(4, work).await,
-                _ => work.await,
+        for ranking in [ValidationRanking::Off, ValidationRanking::On] {
+            let begin = Instant::now();
+            let run = async {
+                let work = Box::pin(history(seed, ranking));
+                match seed % 3 {
+                    0 => RibManager::bench_history_rows(1, work).await,
+                    1 => RibManager::bench_history_rows(4, work).await,
+                    _ => work.await,
+                }
+            };
+            tokio::select! {
+                ()=Box::pin(run)=>{},
+                ()=async {while begin.elapsed()<Duration::from_secs(15){tokio::task::yield_now().await;}}=>panic!("seed {seed} {ranking:?} stalled"),
             }
-        };
-        tokio::select! {
-            ()=Box::pin(run)=>{},
-            ()=async {while begin.elapsed()<Duration::from_secs(15){tokio::task::yield_now().await;}}=>panic!("seed {seed} stalled"),
         }
     }
 }

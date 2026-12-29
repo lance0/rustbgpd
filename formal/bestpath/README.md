@@ -11,8 +11,8 @@ The model covers IPv4 and IPv6 unicast, VPN and labeled unicast. Each step maps 
 | Step | Lower key |
 |---|---|
 | Stale tier | Normal (including ordinary GR-stale) first, then LLGR-stale or carrying `LLGR_STALE` |
-| RPKI (unicast) | Valid, then NotFound, then Invalid |
-| ASPA (unicast) | Valid and Unknown together, then Invalid |
+| RPKI (unicast, only with `rank_by_validation`) | Valid before Invalid. For one prefix and VRP table, all paths are NotFound or none are. |
+| ASPA (unicast, only with `rank_by_validation`) | Valid and Unknown together, then Invalid |
 | `LOCAL_PREF` | Higher value; absent is 100 |
 | `AS_PATH` | Fewer ASNs; an `AS_SET` is one, absent is 0 |
 | `ORIGIN` | IGP, EGP, Incomplete; absent is Incomplete |
@@ -27,6 +27,8 @@ The model covers IPv4 and IPv6 unicast, VPN and labeled unicast. Each step maps 
 
 Ordinary graceful-restart stale state leaves the route in the normal tier, so it ties with a fresh route and reaches the same later tie-breaks. The stale flag stays on the route for retention, export gates and metrics. Locally LLGR-stale routes and routes carrying `LLGR_STALE` stay least preferred, and two least-preferred routes fall through to the remaining steps. Other implementations [differ](../../docs/reference/rfc-notes.md#stale-ranking-placement) on ordinary stale routes.
 
+`order` takes `[rpki] rank_by_validation` as a parameter. When it is off, the two validation steps are not in the list, so the states cannot affect any comparison.
+
 There is no `always-compare-med` or deterministic-MED option because MED is always compared. Before selection, `eligible` excludes unicast and VPN routes with no usable SRv6 service SID when SIDs are present (RFC 9252 §7). It takes `srv6Usable` as input, not a SID to validate.
 
 ## Where the rules come from
@@ -36,7 +38,7 @@ Only our documentation specifies the RPKI ranking, cross-AS MED comparison, loca
 | Rule | Source |
 |---|---|
 | Stale tier | [RFC 9494](https://www.rfc-editor.org/rfc/rfc9494) §§4.2–4.4. Applying the community rule even without advertising LLGR is a [local choice](../../docs/reference/rfc-notes.md#stale-ranking-placement). |
-| RPKI | [Design](../../docs/explanation/design.md). RFC 6811 §5 leaves the use of the validation state to local policy |
+| RPKI | RFC 6811 §5 leaves the use of the validation state to local policy, and RFC 8481 §5 forbids it without operator configuration: [ADR-0149](../../docs/adr/0149-opt-in-validation-ranking.md) |
 | ASPA | draft-ietf-sidrops-aspa-verification-34 §5.7 for the equal rank of Valid and Unknown. The draft recommends that an Invalid route is not eligible at all. Ranking it last instead is our own choice: [ADR-0148](../../docs/adr/0148-aspa-preference-parity.md) |
 | `LOCAL_PREF` | [RFC 4271](https://www.rfc-editor.org/rfc/rfc4271) §9.1.1 and §9.1.2. The default of 100 is only in our own documentation |
 | `AS_PATH`, `ORIGIN` | RFC 4271 §9.1.2.2 a and b. The values for an absent attribute are our own choice |
@@ -55,6 +57,8 @@ Only our documentation specifies the RPKI ranking, cross-AS MED comparison, loca
 - `cmp_total_preorder`, `order_total_preorder`: the comparison is reflexive, total and transitive.
 - `cmp_stale_neutral`, `best_stale_neutral`: either route's ordinary GR-stale flag can change without affecting comparison. Setting the flag uniformly across a list preserves the winner with that flag updated.
 - `stale_tie_break_matches_fresh`: a GR-stale route and a fresh route that tie above the final tie-break resolve by the same endpoint, path identifier and handle steps as two fresh routes.
+- `best_validation_neutral`: with `rank_by_validation` off, any change of any candidates' RPKI and ASPA states leaves the same route selected.
+- `validation_ranks_before_local_pref`: with it on, a Valid route beats an Invalid one with a higher `LOCAL_PREF`; with it off, it loses.
 - `least_preferred_loses`, `llgr_stale_loses`, `llgr_community_loses`, `least_preferred_tie_falls_through`: locally LLGR-stale and received `LLGR_STALE` routes lose at the first step to normal routes, while two least-preferred routes continue to the remaining tie-breaks.
 - `tie_same_identity`: two routes tie only when they share an endpoint, a path identifier and a handle.
 - `final_tie_break`, `lower_address_wins`, `lower_path_id_wins`, `lower_handle_wins`: when every earlier step ties, the endpoint decides, then the path identifier, then the stable handle of two live handles on one endpoint.
@@ -70,7 +74,7 @@ One theorem records what does not hold:
 
 ## Replay
 
-[Vectors.lean](Vectors.lean) writes 30,000 cases, 10,000 per family, with the answers of the spec. The routes of a case start as copies of one route and each redraws up to three attributes from two to six values, so most comparisons reach a late step. The [Rust test](../../crates/rib/src/manager/tests/bestpath_model.rs) checks:
+[Vectors.lean](Vectors.lean) writes 30,000 cases, 10,000 per family, with the answers of the spec. Within each family the cases alternate between the two settings of `rank_by_validation`, each replayed through a manager with that setting. The routes of a case start as copies of one route and each redraws up to three attributes from two to six values, so most comparisons reach a late step. The [Rust test](../../crates/rib/src/manager/tests/bestpath_model.rs) checks:
 
 - each pair in both directions, with and without ORR costs, and the forward reason for unicast;
 - a one-shot `LocRib` recompute over the final candidates in both orders, without ORR;
@@ -80,6 +84,6 @@ The replay uses IPv4 prefixes even for IPv6 peers. Every nonempty AS path uses o
 
 In Rust, `recompute_best_after_announce` rereads the unicast winner from Adj-RIB-In and compares the announcing peer's best eligible path, rescanning if that peer owns the winner. `challenge_vpn` and `challenge_labeled` compare only surviving changed paths against the stored winner when its identity is untouched. The proofs assume the shortcut's inputs; they do not verify how Rust supplies them.
 
-Each of thirteen adjacent step swaps must change at least one unicast pair result. Replacing the endpoint, path ID and handle with arrival order must change pair, selection and UPDATE results in all three families. These changes affect replay answers, not the proofs.
+Each of thirteen adjacent step swaps must change at least one unicast pair result. Answering each case for the other setting of `rank_by_validation` must change unicast pair, selection and UPDATE results. Replacing the endpoint, path ID and handle with arrival order must change pair, selection and UPDATE results in all three families. These changes affect replay answers, not the proofs.
 
 The proofs are about the model. The replay is what connects it to Rust, and it samples. It does not cover FlowSpec, EVPN, BGP-LS and RT-Constrain selection, ECMP grouping, per-client and Add-Path ranking, the paged selection after a restart, in-place stale marking, or a session whose handle no longer resolves. Existing Rust tests cover those separately.

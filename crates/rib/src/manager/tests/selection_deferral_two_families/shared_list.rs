@@ -2024,3 +2024,53 @@ fn a_client_without_a_record_beside_the_list_follows_the_released_family() {
         }
     }
 }
+
+/// Early clients on a shared one-row release receive the validation-ranking
+/// winner: the page's proof positions carry the selected route for both
+/// settings.
+#[test]
+fn shared_release_content_follows_validation_ranking() {
+    use super::super::orr_and_held_first_table::PageSizeGuard;
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let _pages = PageSizeGuard::set(1, 1);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let other = Ipv4Addr::new(192, 0, 2, 33);
+    for (ranking, winner) in [
+        (crate::ValidationRanking::Off, SOURCE),
+        (crate::ValidationRanking::On, other),
+    ] {
+        let mut rig = Rig::held(0, 18, &[V4]);
+        rig.m.loc_rib.set_validation_ranking(ranking);
+        rig.m.handle_rpki_cache_update(
+            std::sync::Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: prefix.addr.into(),
+                prefix_len: prefix.len,
+                max_len: prefix.len,
+                origin_asn: 65005,
+            }])),
+            None,
+        );
+        rig.m.handle_update(registering_peer_up(peer_v4(other), 1));
+        let a = make_multipath_route(prefix, SOURCE, vec![65001, 65003], 200);
+        let b = make_multipath_route(prefix, other, vec![65001, 65005], 100);
+        let mut rows = v4_rows(4);
+        rows.push(a);
+        rig.m.handle_update(update(SOURCE, rows));
+        rig.m.handle_update(update(other, vec![b]));
+        drain_route_chunks(&mut rig.m);
+        assert!(rig.m.loc_rib.get(&Prefix::V4(prefix)).is_none());
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.advance_past(0);
+        rig.read();
+        assert_eq!(rig.lists(), 1);
+        rig.settle();
+        for client in &rig.clients {
+            let row = client
+                .table
+                .get(&(Prefix::V4(prefix), 0))
+                .expect("the released prefix reached every early client");
+            assert_eq!(row.0, peer_v4(winner), "{ranking:?} client {}", client.n);
+        }
+    }
+}

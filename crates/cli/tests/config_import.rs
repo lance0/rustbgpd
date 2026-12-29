@@ -6226,7 +6226,7 @@ fn skipped_lines_name_the_setting_to_use() {
         (
             Gobgp,
             "[[rpki-servers]]",
-            "Valid above NotFound above Invalid",
+            "a cache alone rejects and prefers no route",
         ),
     ] {
         let report = import_source(
@@ -6369,7 +6369,10 @@ fn frr_rpki_block_is_one_entry() {
         panic!("{:?}", report.skipped);
     };
     assert_eq!(skip.line, Some(1));
-    assert!(skip.guidance.contains("before LOCAL_PREF"));
+    assert!(
+        skip.guidance
+            .contains("a cache alone rejects and prefers no route")
+    );
 }
 
 #[test]

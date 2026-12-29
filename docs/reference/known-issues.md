@@ -1426,9 +1426,11 @@ resolved.
   On the first combination that does not fit, rustbgpd logs
   `route source context table is full` once. For these new combinations,
   ingress still checks ASPA, but the RIB keeps the stored verdict when
-  cache data changes. A path can still rank as `Valid` after a provider
-  authorization is withdrawn. Routes from affected IPv6 link-local
-  neighbors also lack the source interface, so scoped selectors miss them.
+  cache data changes. A path can still count as `Valid` after a provider
+  authorization is withdrawn. Policy matching and, with `[rpki]
+  rank_by_validation`, best-path selection read that stored verdict. Routes
+  from affected IPv6 link-local neighbors also lack the source interface, so
+  scoped selectors miss them.
 
   **What to do:** restart the daemon to clear the table and relearn the
   routes. A session reset alone does not free entries. If the active
@@ -1600,9 +1602,9 @@ resolved.
   compares the configured `remote_asn` with the local ASN; clients of an
   accept-any dynamic range always count as EBGP.
   The rule sets `LOCAL_PREF` to zero. A draining path can still win:
-  LLGR staleness and validation come first, and another path can also
-  have zero preference. Check the selected paths and the traffic shift
-  before disabling the session.
+  LLGR staleness, and validation when `[rpki] rank_by_validation` is set, come
+  first, and another path can also have zero preference. Check the selected
+  paths and the traffic shift before disabling the session.
   This is correct for traditional EBGP/iBGP topologies (which is all
   rustbgpd supports today). RFC 5065 support is rejected under the
   current roadmap. If a future recorded decision revives confederations,

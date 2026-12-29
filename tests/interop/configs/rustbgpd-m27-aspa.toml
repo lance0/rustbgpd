@@ -13,6 +13,8 @@ token_file = "/run/rustbgpd/grpc-test-only-operator.token"
 principal = "rustbgpd://operator/test-only"
 
 [rpki]
+# The lab proves the opt-in ASPA step of best-path selection.
+rank_by_validation = true
 
 [[rpki.cache_servers]]
 address = "STAYRTR_ADDR:3323"

@@ -52,11 +52,8 @@ impl World {
             // Supply the peer's refreshed input, not a modified RIB row.
             for (&(kind, rd, source), &version) in &input.paths {
                 if source == id {
-                    self.send(
-                        id,
-                        announce(fixtures::reach(kind, rd, id, version), id, version),
-                    )
-                    .await;
+                    self.send(id, validation::update(kind, rd, id, version))
+                        .await;
                 }
             }
             input.import = true;
@@ -108,7 +105,17 @@ impl World {
                     when_to_refresh: WhenToRefresh::Immediate,
                     groups: vec![OrfEntryGroup {
                         orf_type: OrfType::AddressPrefix,
-                        entries: one_permit_entry(),
+                        entries: OrfEntries::AddressPrefix(vec![AddressPrefixOrf {
+                            action: OrfAction::Add,
+                            match_: OrfMatch::Permit,
+                            sequence: 1,
+                            min_len: 24,
+                            max_len: 24,
+                            prefix: Some(Prefix::V4(Ipv4Prefix::new(
+                                Ipv4Addr::new(198, 18, 0, 0),
+                                16,
+                            ))),
+                        }]),
                     }],
                 },
             )

@@ -2343,6 +2343,9 @@ pub struct ExplainBestPath {
     /// (e.g. `"local_pref 200 > 100"`). Empty when `best_reason` is
     /// `None`.
     pub best_reason_detail: String,
+    /// Whether validation states took part in the ranking. Off means that a
+    /// state differing between two paths did not decide between them.
+    pub validation_ranking: crate::best_path::ValidationRanking,
     /// The peer table as of this reply, for rendering its handles and
     /// building continuation cursors after the RIB moves on.
     pub peer_scope: PeerScope,

@@ -563,8 +563,8 @@ On the first overflow the daemon logs `route source context table is full`.
 Routes from new combinations then report an empty `peer_interface`, so scoped
 selectors miss affected link-local routes. Affected eBGP unicast paths also
 keep their stored `aspa_state` when ASPA data changes. A stale verdict can
-affect best-path selection. Restart the daemon to clear the table and learn
-the routes again.
+affect policy matching and, with `[rpki] rank_by_validation`, best-path
+selection. Restart the daemon to clear the table and learn the routes again.
 Routes retained across a Graceful Restart and the history of a deleted
 neighbor keep the interface they had. A `BgpEvent` envelope's
 `peer_address`, `previous_peer_address` and `target_peer_address` are bare IP
@@ -3031,6 +3031,13 @@ edits, the original session context and the current ASPA table. It does not
 change `aspa_state`. The field is absent if the route is not Invalid or the
 check cannot prove a pair, including a first-AS mismatch, missing context or
 a table that no longer confirms the failure.
+
+`rank_by_validation` in the same responses reports `[rpki] rank_by_validation`.
+When it is `false`, no path wins or loses by `rpki_preference` or
+`aspa_preference`, whatever the states in the rows. A daemon that predates the
+setting leaves the field unset and always ranks by validation state.
+`ExplainAdvertisedRoute` has no such field; an ORR export explanation names
+`rpki_preference` or `aspa_preference` only when the setting is on.
 
 SRv6 semantic ineligibility is distinct from an import-policy rejection.
 `ExplainBestPath` retains these candidates with `vs_best_reason =

@@ -2425,6 +2425,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         }
         let (response_peer, response_interface) = daemon_peer(&req.peer_address);
         Ok(Response::new(server_proto::ExplainBestPathResponse {
+            rank_by_validation: None,
             best_aspa_invalid_hop: None,
             prefix: "203.0.113.0".to_string(),
             prefix_length: 24,
@@ -2477,6 +2478,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
             .await
             .take()
             .unwrap_or_else(|| server_proto::ExplainBestPathResponse {
+                rank_by_validation: None,
                 best_aspa_invalid_hop: None,
                 prefix: "203.0.113.0".to_string(),
                 prefix_length: 24,

@@ -5,7 +5,7 @@ Writes pseudo-random cases with the answers of `BestPath.Spec`, for the replay i
 `crates/rib/src/manager/tests/bestpath_model.rs`. One record per line:
 
     peer <handle> <4|6> <address> <interface|->
-    case <number> <family>
+    case <number> <family> <rank_by_validation>
     route <handle> <pathId> <kind> <routerId> <stale> <llgrStale> <llgrCommunity>
           <rpki> <aspa> <localPref> <asPath> <origin> <med> <originatorId>
           <clusterList> <cost> <srv6Usable>
@@ -15,8 +15,9 @@ Writes pseudo-random cases with the answers of `BestPath.Spec`, for the replay i
 
 Routes are named by their position in the case; `-` is an absent value.
 
-Usage: `vectors <seed> <cases> [swap:<n> | arrival]`. `swap` exchanges decision
-steps n and n+1; `arrival` replaces the final tie-break with arrival order.
+Usage: `vectors <seed> <cases> [swap:<n> | arrival | ranking]`. `swap` exchanges
+decision steps n and n+1; `arrival` replaces the final tie-break with arrival
+order; `ranking` answers each case with the other setting of `rank_by_validation`.
 -/
 
 open BestPath
@@ -26,17 +27,18 @@ deriving instance Inhabited for Kind, Rpki, Aspa, Endpoint
 structure Mutation where
   swap : Option Nat := none
   arrival : Bool := false
+  ranking : Bool := false
 
-def Mutation.order (m : Mutation) (f : Family) (orr : Bool) : List Step :=
+def Mutation.order (m : Mutation) (f : Family) (validation orr : Bool) : List Step :=
   -- `swap` counts in the longest order, so a step has one number everywhere.
-  let all := BestPath.order .unicast true
+  let all := BestPath.order .unicast true true
   let all := match m.swap with
     | some n => match all[n]?, all[n + 1]? with
       | some a, some b => (all.set n b).set (n + 1) a
       | _, _ => all
     | none => all
   let all := if m.arrival then all.filter (fun s => s ≠ .peer ∧ s ≠ .pathId ∧ s ≠ .handle) else all
-  all.filter (· ∈ BestPath.order f orr)
+  all.filter (· ∈ BestPath.order f (validation ^^ m.ranking) orr)
 
 /-- The code `rbgp` prints for the deciding step. -/
 def reason (steps : List Step) (a b : Route) : String :=
@@ -183,17 +185,19 @@ def routeLine (r : Route) : String :=
 def emitCase (m : Mutation) (number : Nat) : StateT StdGen IO Unit := do
   let run {α} (g : Gen α) : StateT StdGen IO α := modifyGet (g.run ·)
   let f := #[Family.unicast, .vpn, .labeled][number % 3]'(by simp; omega)
+  -- Each family alternates between the two settings.
+  let validation := number / 3 % 2 = 0
   let pool ← run (genRoutes f)
   let line (s : String) : StateT StdGen IO Unit := do (← IO.getStdout).putStrLn s
-  line s!"case {number} {ctor f}"
+  line s!"case {number} {ctor f} {bit validation}"
   for r in pool do line (routeLine r)
   for (a, i) in pool.zipIdx do
     for (b, j) in pool.zipIdx do
       if i < j then
         for orr in [false, true] do
-          let steps := m.order f orr
+          let steps := m.order f validation orr
           line s!"pair {i} {j} {bit orr} {ctor (cmp steps a b)} {reason steps a b}"
-  let steps := m.order f false
+  let steps := m.order f validation false
   -- The table holds positions, so equal routes in a case stay apart.
   let route (i : Nat) := pool[i]!
   let bests (table : List Nat) : List Nat :=
@@ -216,12 +220,13 @@ def main (args : List String) : IO UInt32 := do
   let some (seed, cases, m) := (match args with
     | [s, c] => return (← s.toNat?, ← c.toNat?, {})
     | [s, c, "arrival"] => return (← s.toNat?, ← c.toNat?, { arrival := true })
+    | [s, c, "ranking"] => return (← s.toNat?, ← c.toNat?, { ranking := true })
     | [s, c, mutation] => do
       let n ← (← mutation.dropPrefix? "swap:").toNat?
-      guard (n + 1 < (BestPath.order .unicast true).length)
+      guard (n + 1 < (BestPath.order .unicast true true).length)
       return (← s.toNat?, ← c.toNat?, { swap := some n })
     | _ => none : Option (Nat × Nat × Mutation))
-    | IO.eprintln "usage: vectors <seed> <cases> [swap:<n> | arrival]"; return 2
+    | IO.eprintln "usage: vectors <seed> <cases> [swap:<n> | arrival | ranking]"; return 2
   for (e, handle) in endpoints.zipIdx do
     let interface := e.interface.map fun name => String.fromUTF8! ⟨(name.map Nat.toUInt8).toArray⟩
     IO.println s!"peer {handle} {if e.v6 then 6 else 4} {e.addr} {opt id interface}"

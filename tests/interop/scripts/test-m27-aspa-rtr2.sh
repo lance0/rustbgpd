@@ -6,7 +6,8 @@
 #   2. ASPA record delivery over RTR v2
 #   3. ASPA validation states: valid (single-hop), valid (multi-hop),
 #      invalid (non-provider hop), unknown (no ASPA record)
-#   4. Best-path ASPA preference (step 0.7): Valid beats Invalid
+#   4. Best-path ASPA preference (step 0.7, enabled by
+#      rank_by_validation in the lab config): Valid beats Invalid
 #   5. Best-path explain shows aspa_preference as decisive reason
 #   6. ROA + ASPA coexistence over single RTR v2 session
 #

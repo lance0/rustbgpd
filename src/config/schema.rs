@@ -522,6 +522,12 @@ pub struct RpkiConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("default" = false))]
     pub local_revalidation: bool,
+    /// Keep the old IPv4/IPv6 unicast order: rank Invalid origins last,
+    /// then Invalid ASPA paths last, before comparing `LOCAL_PREF`.
+    /// By default only policy acts on validation state. Requires a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
+    pub rank_by_validation: bool,
     /// Most RPKI records one cache may hold, counting each VRP and each
     /// ASPA provider ASN. A cache transfer that would exceed it is refused
     /// while it is received; the cache keeps its last accepted data and

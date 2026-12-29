@@ -3177,6 +3177,7 @@ fn explain_best_path_to_proto(explain: ExplainBestPath) -> proto::ExplainBestPat
         peer_address: explain.peer.map(|p| peers.display(p)).unwrap_or_default(),
         // Echoed from the request by the handler.
         peer_interface: String::new(),
+        rank_by_validation: Some(explain.validation_ranking == rustbgpd_rib::ValidationRanking::On),
         add_path_send_max: explain.add_path_send_max,
         orr_vantage: explain
             .orr_vantage
@@ -8875,6 +8876,7 @@ mod tests {
             add_path_send_max: 0,
             best_reason: None,
             best_reason_detail: String::new(),
+            validation_ranking: rustbgpd_rib::ValidationRanking::Off,
         };
         let response = make_lookup_best_path_service(Some(explanation))
             .lookup_best_path(Request::new(lookup_best_path_request()))
@@ -8929,6 +8931,7 @@ mod tests {
             add_path_send_max: 0,
             best_reason: Some(rustbgpd_rib::BestPathReason::HigherLocalPref),
             best_reason_detail: "local_pref 200 > 100".to_string(),
+            validation_ranking: rustbgpd_rib::ValidationRanking::Off,
         };
 
         let resp = make_explain_best_path_service(Some(explanation))
@@ -8970,6 +8973,7 @@ mod tests {
             best_aspa_invalid_hop: None,
             peer_scope: rustbgpd_rib::PeerScope::default(),
             prefix,
+            validation_ranking: rustbgpd_rib::ValidationRanking::Off,
             best: Some(best),
             candidates: vec![],
             peer: None,
@@ -9031,6 +9035,7 @@ mod tests {
             add_path_send_max: 0,
             best_reason: None,
             best_reason_detail: String::new(),
+            validation_ranking: rustbgpd_rib::ValidationRanking::Off,
         };
 
         let resp = make_explain_best_path_service(Some(explanation))
@@ -9061,6 +9066,7 @@ mod tests {
             add_path_send_max: 0,
             best_reason: None,
             best_reason_detail: String::new(),
+            validation_ranking: rustbgpd_rib::ValidationRanking::Off,
         };
 
         let resp = make_explain_best_path_service(Some(explanation))
@@ -9096,6 +9102,7 @@ mod tests {
             add_path_send_max: 0,
             best_reason: None,
             best_reason_detail: String::new(),
+            validation_ranking: rustbgpd_rib::ValidationRanking::Off,
         };
         let response = make_explain_best_path_service(Some(explanation))
             .explain_best_path(Request::new(explain_best_path_request()))
@@ -9126,6 +9133,7 @@ mod tests {
             add_path_send_max: 0,
             best_reason: None,
             best_reason_detail: String::new(),
+            validation_ranking: rustbgpd_rib::ValidationRanking::Off,
         };
 
         let status = make_explain_best_path_service(Some(explanation))

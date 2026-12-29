@@ -1193,9 +1193,12 @@ gains `direction`, `path_id` on each route sample, and
 `families_without_end_of_rib`, which is omitted when empty. The new
 `rib received PEER --pre-policy` document is part of version 1.8 too.
 Version 1.9 adds `enabled` to the `gshut` result and `peer_group` to that of
-`peer-group attach`. It also adds `effective_expire_seconds` to the `accepted`
-data of `rpki caches`, and an optional `prefix_admission` object to the
-`rib advertised --explain` result when a prefix-level gate blocks admission.
+`peer-group attach`, and `rank_by_validation` to the best-path explanations of
+`rib --explain` and `rib lookup`: whether the daemon compares RPKI and ASPA
+state in best-path selection, omitted when it does not say. It also adds
+`effective_expire_seconds` to the `accepted` data of `rpki caches`, and an
+optional `prefix_admission` object to the `rib advertised --explain` result when
+a prefix-level gate blocks admission.
 Before the 1.0 freeze, some values also changed in place, in
 plain `-j` and in version 1. `page_version.epoch` of `rib vpn`, `rib labeled`,
 `rib rtc` and `evpn best`, and `communities` of `rib received PEER --rejected`,

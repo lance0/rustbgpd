@@ -49,6 +49,8 @@ Allow for monitoring traffic too. One scrape of the 0.90.4 reflector with 2,000 
 
 Count received paths, not just winning prefixes. On the 50-client reflector, using 175,487 archived attribute sets instead of two shared sets for the same prefixes added **671 MiB** to the cgroup peak. Keeping 100,000 rejected routes for diagnostics took about 29 MiB above an empty session pair. The default cap is 1,024 rejects per peer.
 
+With `[rpki] local_revalidation`, each session whose import policy depends on validation state keeps its pre-policy unicast input: 137–183 bytes per retained route in the October 2026 A/B (52.5–69.8 MiB for 400,400 routes, plus up to 68.7 MiB peak during a cache delta) ([receipt](../perf/rpki-local-revalidation-2026-10-13.md)).
+
 Unicast clients with the same export policy can share an outbound table. Distinct policies, Add-Path send, EVPN and FlowSpec can each add storage per receiver.
 
 For **FlowSpec**, count rules times receivers. In separate 0.90.4 runs, injecting 2,000 IPv4 discard rules added 160, 321, 647 and 1,296 MiB of live allocation at 250, 500, 1,000 and 2,000 receivers. We subtracted `jemalloc_allocated_bytes` with the same connections open but no rules. These rules had just one destination prefix. More complex rules can cost more. The difference excludes idle session memory, kernel buffers and reload peaks.

@@ -4761,6 +4761,7 @@ impl RibManager {
                 Self::distribute_multipath_prefix_with_checkpoint(
                     &self.ribs,
                     &self.unicast_prefix_peers,
+                    self.loc_rib.validation_ranking(),
                     &initial_view,
                     self.adj_ribs_out.get(&peer).unwrap_or(&initial_view),
                     self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
@@ -4811,6 +4812,7 @@ impl RibManager {
                 Self::distribute_multipath_prefix_with_checkpoint(
                     &self.ribs,
                     &self.unicast_prefix_peers,
+                    self.loc_rib.validation_ranking(),
                     &initial_view,
                     self.adj_ribs_out.get(&peer).unwrap_or(&initial_view),
                     self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
@@ -4852,6 +4854,7 @@ impl RibManager {
                 Self::distribute_orr_best_prefix_with_checkpoint(
                     &self.ribs,
                     &self.unicast_prefix_peers,
+                    self.loc_rib.validation_ranking(),
                     &initial_view,
                     &self.peer_is_rr_client,
                     orr_topology,

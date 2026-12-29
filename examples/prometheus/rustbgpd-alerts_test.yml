@@ -1450,8 +1450,9 @@ tests:
               description: >-
                 The merged RPKI VRP table on edge1:9179 has been empty
                 for 30 minutes. All configured RTR caches are down,
-                expired, or delivering no data; prefix origin validation
-                is not filtering anything.
+                expired, or delivering no data; every route falls back to
+                not_found, so validation state cannot reject or prefer
+                routes.
 
   # Both routers lose a third. Only edge1 has a second cache masking it.
   - interval: 1m

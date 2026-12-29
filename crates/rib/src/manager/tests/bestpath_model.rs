@@ -12,7 +12,8 @@ use rustbgpd_wire::{AspaValidation, COMMUNITY_LLGR_STALE};
 
 use super::*;
 use crate::best_path::{
-    best_path_cmp, best_path_cmp_orr, best_path_cmp_orr_with_reason, best_path_cmp_with_reason,
+    ValidationRanking, best_path_cmp, best_path_cmp_orr, best_path_cmp_orr_with_reason,
+    best_path_cmp_with_reason,
 };
 use crate::loc_rib::{
     LocRib, labeled_tiebreak, labeled_tiebreak_orr, vpn_tiebreak, vpn_tiebreak_orr,
@@ -202,7 +203,7 @@ fn installed(loc_rib: &LocRib, family: &str, case: &[Candidate]) -> Option<usize
 }
 
 /// `0.0.0.0` originates local routes; every other endpoint gets a session.
-fn register(manager: &mut RibManager, version: &str, addr: &str, interface: &str) -> PeerId {
+fn register(managers: &mut [RibManager; 2], version: &str, addr: &str, interface: &str) -> PeerId {
     let addr = match version {
         "4" => IpAddr::V4(Ipv4Addr::from_bits(addr.parse().unwrap())),
         _ => IpAddr::V6(Ipv6Addr::from_bits(addr.parse().unwrap())),
@@ -212,7 +213,9 @@ fn register(manager: &mut RibManager, version: &str, addr: &str, interface: &str
     }
     let interface = (interface != "-").then_some(interface);
     let peer = PeerId::allocate(PeerEndpoint::new(addr, interface));
-    register_test_peer(manager, peer, 0);
+    for manager in managers {
+        register_test_peer(manager, peer, 0);
+    }
     peer
 }
 
@@ -276,19 +279,25 @@ fn receive(manager: &mut RibManager, family: &str, withdrawn: &[&Candidate], new
     drain_route_chunks(manager);
 }
 
-fn compare(family: &str, a: &Candidate, b: &Candidate, orr: bool) -> (Ordering, Option<String>) {
+fn compare(
+    family: &str,
+    ranking: ValidationRanking,
+    a: &Candidate,
+    b: &Candidate,
+    orr: bool,
+) -> (Ordering, Option<String>) {
     match (family, orr) {
         ("unicast", false) => {
-            let (ordering, reason) = best_path_cmp_with_reason(&a.unicast, &b.unicast);
-            assert_eq!(ordering, best_path_cmp(&a.unicast, &b.unicast));
+            let (ordering, reason) = best_path_cmp_with_reason(&a.unicast, &b.unicast, ranking);
+            assert_eq!(ordering, best_path_cmp(&a.unicast, &b.unicast, ranking));
             (ordering, Some(reason.to_string()))
         }
         ("unicast", true) => {
             let (ordering, reason) =
-                best_path_cmp_orr_with_reason(&a.unicast, &b.unicast, a.cost, b.cost);
+                best_path_cmp_orr_with_reason(&a.unicast, &b.unicast, a.cost, b.cost, ranking);
             assert_eq!(
                 ordering,
-                best_path_cmp_orr(&a.unicast, &b.unicast, a.cost, b.cost)
+                best_path_cmp_orr(&a.unicast, &b.unicast, a.cost, b.cost, ranking)
             );
             (ordering, Some(reason.to_string()))
         }
@@ -303,8 +312,14 @@ fn compare(family: &str, a: &Candidate, b: &Candidate, orr: bool) -> (Ordering, 
     }
 }
 
-fn select(family: &str, case: &[Candidate], order: &[usize]) -> Option<usize> {
+fn select(
+    family: &str,
+    ranking: ValidationRanking,
+    case: &[Candidate],
+    order: &[usize],
+) -> Option<usize> {
     let mut loc_rib = LocRib::new();
+    loc_rib.set_validation_ranking(ranking);
     let order = order.iter().map(|&index| &case[index]);
     match family {
         "unicast" => loc_rib.recompute(prefix(), order.map(|route| &route.unicast)),
@@ -323,8 +338,13 @@ fn select(family: &str, case: &[Candidate], order: &[usize]) -> Option<usize> {
 fn replay_lean_cases() {
     let path = std::env::var_os("BESTPATH_VECTORS").expect("BESTPATH_VECTORS is unset");
     let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
-    let (_tx, rx) = mpsc::channel(8);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    // One manager per setting, indexed by it: the choice is fixed at startup.
+    let mut managers = [ValidationRanking::Off, ValidationRanking::On].map(|ranking| {
+        let (_tx, rx) = mpsc::channel(8);
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_validation_ranking(ranking)
+    });
+    let mut ranked = 0;
     let mut peers = vec![];
     let mut family = String::new();
     let mut case: Vec<Candidate> = vec![];
@@ -333,7 +353,7 @@ fn replay_lean_cases() {
     let mut header = String::new();
     // A last empty case withdraws what the previous one left behind.
     let lines = file.lines().map(Result::unwrap);
-    for line in lines.chain(["case end unicast".to_owned()]) {
+    for line in lines.chain(["case end unicast 0".to_owned()]) {
         let (record, rest) = line.split_once(' ').unwrap();
         let fields: Vec<&str> = rest.split(' ').collect();
         let pick = |list: &str| -> Vec<&Candidate> {
@@ -342,19 +362,22 @@ fn replay_lean_cases() {
                 .map(|index| &case[index])
                 .collect()
         };
+        let manager = &mut managers[ranked];
+        let ranking = manager.loc_rib.validation_ranking();
         let matches = match (record, fields.as_slice()) {
             ("peer", &[handle, version, addr, interface]) => {
                 assert_eq!(handle.parse(), Ok(peers.len()));
-                peers.push(register(&mut manager, version, addr, interface));
+                peers.push(register(&mut managers, version, addr, interface));
                 continue;
             }
-            ("case", &[_, next]) => {
+            ("case", &[_, next, validation]) => {
                 for route in &case {
-                    receive(&mut manager, &family, &[route], &[]);
+                    receive(manager, &family, &[route], &[]);
                 }
                 assert!(case.is_empty() || installed(&manager.loc_rib, &family, &case).is_none());
                 case.clear();
                 next.clone_into(&mut family);
+                ranked = usize::from(validation == "1");
                 header.clone_from(&line);
                 continue;
             }
@@ -373,20 +396,20 @@ fn replay_lean_cases() {
                     "gt" => Ordering::Greater,
                     _ => panic!("bad ordering {ordering}"),
                 };
-                let (forward, code) = compare(&family, a, b, orr == "1");
-                let (backward, _) = compare(&family, b, a, orr == "1");
+                let (forward, code) = compare(&family, ranking, a, b, orr == "1");
+                let (backward, _) = compare(&family, ranking, b, a, orr == "1");
                 forward == expected
                     && backward == expected.reverse()
                     && code.is_none_or(|code| code == reason)
             }
             ("update", &[withdrawn, new, bests]) => {
-                receive(&mut manager, &family, &pick(withdrawn), &pick(new));
+                receive(manager, &family, &pick(withdrawn), &pick(new));
                 let bests = indexes(bests);
                 installed(&manager.loc_rib, &family, &case)
                     .map_or(bests.is_empty(), |best| bests.contains(&best))
             }
             ("select", &[order, best]) => {
-                select(&family, &case, &indexes(order)) == opt::<usize>(best)
+                select(&family, ranking, &case, &indexes(order)) == opt::<usize>(best)
             }
             _ => panic!("bad record {line}"),
         };

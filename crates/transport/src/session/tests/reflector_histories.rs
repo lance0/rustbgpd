@@ -2,7 +2,9 @@
 use super::*;
 use ledger::Ledger;
 use reference::Input;
-use rustbgpd_rib::{RibManager, SelectionDeferralConfig, SelectionDeferralWaiterConfig};
+use rustbgpd_rib::{
+    RibManager, SelectionDeferralConfig, SelectionDeferralWaiterConfig, ValidationRanking,
+};
 use rustbgpd_wire::{EvpnRoute, ExtendedCommunity, MpReachNlri, MpUnreachNlri, RtcNlri};
 use std::collections::BTreeMap;
 
@@ -13,6 +15,7 @@ mod operations;
 mod reference;
 mod rs;
 mod sessions;
+mod validation;
 
 type Family = (Afi, Safi);
 type Tx = mpsc::Sender<RibUpdate>;
@@ -115,10 +118,16 @@ fn announce(mp: MpReachNlri, source: u8, version: u8) -> UpdateMessage {
 }
 
 impl World {
-    fn start(seed: u64, cluster: Option<Ipv4Addr>, wait: Option<Vec<Family>>) -> Self {
+    fn start(
+        seed: u64,
+        cluster: Option<Ipv4Addr>,
+        wait: Option<Vec<Family>>,
+        ranking: ValidationRanking,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(512);
         let (queries, qrx) = mpsc::channel(8);
-        let mut manager = RibManager::new(rx, qrx, None, cluster, BgpMetrics::new());
+        let mut manager = RibManager::new(rx, qrx, None, cluster, BgpMetrics::new())
+            .with_validation_ranking(ranking);
         if let Some(families) = wait {
             let timeout = Duration::from_secs(30);
             let waiters = vec![SelectionDeferralWaiterConfig {
@@ -146,11 +155,14 @@ impl World {
         }
     }
 
-    async fn new(seed: u64, restart: bool) -> Self {
-        let mut world = Self::start(seed, Some(CLUSTER), restart.then(|| families(1)));
+    async fn new(seed: u64, restart: bool, ranking: ValidationRanking) -> Self {
+        let mut world = Self::start(seed, Some(CLUSTER), restart.then(|| families(1)), ranking);
+        world.load_validation_tables().await;
         for id in 1..=8 {
             world.join(id, 1, false).await;
         }
+        // Peer 4 defers its IPv4 table until its first ORF request.
+        world.refresh(4, true).await;
         world.send(8, announce(backbone(), 8, 1)).await;
         world.barrier().await;
         world
@@ -220,8 +232,8 @@ impl World {
 
     async fn path(&mut self, input: &mut Input, key: (u8, u8, u8), version: u8) {
         let (kind, rd, source) = key;
-        let mp = fixtures::reach(kind, rd, source, version);
-        self.send(source, announce(mp, source, version)).await;
+        self.send(source, validation::update(kind, rd, source, version))
+            .await;
         input.paths.insert(key, version);
     }
 
@@ -333,7 +345,7 @@ impl World {
 }
 
 async fn replay(seed: u64, input: &Input) -> World {
-    let mut fresh = World::new(seed, true).await;
+    let mut fresh = World::new(seed, true, input.ranking).await;
     let mut loaded = Input::default();
     drop(fresh.page.take());
     fresh.join(9, 1, false).await;
@@ -427,9 +439,12 @@ fn generator(seed: u64) -> impl FnMut() -> u64 {
     }
 }
 
-async fn day(seed: u64) {
-    let mut w = World::new(seed, false).await;
-    let mut input = Input::default();
+async fn day(seed: u64, ranking: ValidationRanking) {
+    let mut w = World::new(seed, false, ranking).await;
+    let mut input = Input {
+        ranking,
+        ..Input::default()
+    };
     let mut draw = generator(seed);
     let kind = u8::try_from(seed % 11).unwrap();
     let key = (kind, 1, 1);
@@ -452,6 +467,16 @@ async fn day(seed: u64) {
     w.overlap(0, async |w| {
         for k in events {
             w.path(&mut input, k, 1).await;
+        }
+        for (k, version) in [
+            ((validation::KIND, 1, 2), 1),
+            ((validation::KIND, 1, 7), 1),
+            ((validation::KIND, 2, 2), 1),
+            ((validation::KIND, 2, 7), 2),
+            ((validation::KIND, 3, 2), 1),
+            ((validation::KIND, 3, 7), 2),
+        ] {
+            w.path(&mut input, k, version).await;
         }
     })
     .await;
@@ -532,10 +557,12 @@ async fn mixed_reflector_histories() {
     let count = std::env::var("REFLECTOR_COUNT").map_or(44, |v| v.parse::<u64>().unwrap());
     assert!(count > 0);
     for seed in start..start + count {
-        let begin = Instant::now();
-        tokio::select! {
-            ()=Box::pin(RibManager::bench_history_rows(1, day(seed)))=>{},
-            ()=async {while begin.elapsed()<Duration::from_secs(15){tokio::task::yield_now().await;}}=>panic!("seed {seed} stalled"),
+        for ranking in [ValidationRanking::Off, ValidationRanking::On] {
+            let begin = Instant::now();
+            tokio::select! {
+                ()=Box::pin(RibManager::bench_history_rows(1, day(seed, ranking)))=>{},
+                ()=async {while begin.elapsed()<Duration::from_secs(15){tokio::task::yield_now().await;}}=>panic!("seed {seed} {ranking:?} stalled"),
+            }
         }
     }
 }

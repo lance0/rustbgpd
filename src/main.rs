@@ -2047,6 +2047,14 @@ fn check_warnings(config: &Config, listeners: &[GrpcListenerConfig]) -> usize {
     warnings
 }
 
+/// Printed by `--check` and logged at startup when validation state is
+/// computed and nothing uses it. Not one of the counted warnings: a looking
+/// glass that shows the states may run like this on purpose.
+const VALIDATION_STATE_UNUSED: &str = "RPKI caches are configured, but no neighbor's policy matches \
+     validation state and [rpki] rank_by_validation is off: the states are shown and change no \
+     route. To reject Invalid routes, use separate import deny rules for match_rpki_validation \
+     and match_aspa_validation.";
+
 /// Log each advisory `config` raises that `prior` did not, one WARN line each.
 ///
 /// The single advisory log event: startup passes no prior, and the config
@@ -3704,6 +3712,9 @@ fn main() -> ExitCode {
         // code stays 0 either way — these are warnings, not failures.
         let warnings = check_warnings(&config, &grpc_listeners);
         let output = write_stdout(|writer| {
+            if config.validation_state_is_unused() {
+                writeln!(writer, "note: {VALIDATION_STATE_UNUSED}")?;
+            }
             if warnings == 0 {
                 writeln!(writer, "config OK: {config_path}")
             } else {
@@ -5340,6 +5351,9 @@ async fn run<T>(
     // point on the daemon path with a subscriber installed — `Config::load`
     // runs before `init_logging`.
     log_config_advisories(&config, None);
+    if config.validation_state_is_unused() {
+        warn!("{VALIDATION_STATE_UNUSED}");
+    }
     // The eBGP policy posture, in the log. `--check` frames this before
     // deployment, but a runtime config mutation rewrites the file
     // canonically and takes any banner the operator wrote with it — the log
@@ -5845,6 +5859,7 @@ async fn run<T>(
     let (dampening_capacity_tx, dampening_capacity_rx) = mpsc::unbounded_channel();
     let mut rib_manager = RibManager::new(rib_rx, rib_query_rx, None, cluster_id, metrics.clone())
         .with_local_as(config.global.asn)
+        .with_validation_ranking(config.validation_ranking())
         .with_readiness_queries(rib_readiness_rx)
         .with_summary_queries(rib_summary_rx)
         .with_dampening_capacity_notices(dampening_capacity_tx)

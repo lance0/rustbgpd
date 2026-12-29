@@ -61,5 +61,7 @@ reject() {
 for step in {0..12}; do
     reject "swap:$step" "unicast pair"
 done
+# The other setting of rank_by_validation.
+reject ranking unicast\ {pair,select,update}
 # Arrival order in place of the endpoint, path identifier and handle.
 reject arrival {unicast,vpn,labeled}\ {pair,select,update}

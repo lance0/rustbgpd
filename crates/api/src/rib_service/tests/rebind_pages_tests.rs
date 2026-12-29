@@ -233,6 +233,7 @@ fn an_explanation_held_across_a_rebind_keeps_its_endpoints() {
         add_path_send_max: 0,
         best_reason: Some(rustbgpd_rib::BestPathReason::LowerPathId),
         best_reason_detail: "path_id 0 < 2".to_string(),
+        validation_ranking: rustbgpd_rib::ValidationRanking::Off,
     };
     assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
         "fe80::9".parse().unwrap(),

@@ -1,6 +1,6 @@
 use super::*;
 use crate::attr_set::AttrSet;
-use crate::best_path::BestPathReason;
+use crate::best_path::{BestPathReason, MultipathEligibility, ValidationRanking};
 use crate::test_support::peer_v4;
 
 /// Helper: build an IPv6 route with specific peer, AS path, and
@@ -3323,6 +3323,77 @@ fn received_multipath_blackhole_stays_blackholed_and_agrees_with_both_explain_mi
         Err(mpsc::error::TryRecvError::Empty)
     ));
     assert_add_path_mirrors_agree(&mut manager, source, target, prefix, &only_nine);
+}
+
+/// `ExplainBestPath` reports the multipath cut under the ranking setting:
+/// without ranking the two paths group on `AS_PATH` length, with ranking
+/// their validation states part the group before the cut.
+#[test]
+fn explain_best_path_multipath_eligibility_follows_validation_ranking() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 24);
+    let source_a = Ipv4Addr::new(192, 0, 2, 11);
+    let source_b = Ipv4Addr::new(192, 0, 2, 12);
+    for (ranking, best, multipath, reason) in [
+        (
+            ValidationRanking::Off,
+            source_a,
+            MultipathEligibility::RelaxOnly,
+            BestPathReason::LowerBgpIdentifier,
+        ),
+        (
+            ValidationRanking::On,
+            source_b,
+            MultipathEligibility::None,
+            BestPathReason::RpkiPreference,
+        ),
+    ] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_validation_ranking(ranking);
+        for source in [source_a, source_b] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        manager.handle_rpki_cache_update(
+            std::sync::Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: prefix.addr.into(),
+                prefix_len: prefix.len,
+                max_len: prefix.len,
+                origin_asn: 65005,
+            }])),
+            None,
+        );
+        let a = make_multipath_route(prefix, source_a, vec![65001, 65003], 200);
+        let b = make_multipath_route(prefix, source_b, vec![65001, 65005], 200);
+        for (source, route) in [(source_a, a), (source_b, b)] {
+            manager.handle_update(super::lifecycle::test_routes_received(
+                peer_v4(source),
+                vec![route],
+            ));
+        }
+        drain_route_chunks(&mut manager);
+        let (reply, mut explained) = oneshot::channel();
+        manager.handle_update(RibUpdate::ExplainBestPath {
+            prefix: Prefix::V4(prefix),
+            peer: None,
+            reply,
+        });
+        let explain = explained.try_recv().unwrap().unwrap();
+        assert_eq!(
+            explain.best.as_ref().map(|route| route.peer),
+            Some(peer_v4(best)),
+            "{ranking:?}"
+        );
+        let other = if best == source_a { source_b } else { source_a };
+        let candidate = explain
+            .candidates
+            .iter()
+            .find(|candidate| candidate.route.peer == peer_v4(other))
+            .expect("the other path is a candidate");
+        assert_eq!(candidate.multipath, multipath, "{ranking:?}");
+        assert_eq!(candidate.vs_best_reason, reason, "{ranking:?}");
+    }
 }
 
 // ── Outbound Route Filtering (ORF) — RFC 5291/5292 ──────────────────────

@@ -604,8 +604,8 @@ groups:
         # Series only exist once an RTR cache has delivered data, so
         # this cannot fire on deployments without RPKI configured. An
         # empty merged VRP table afterwards means every configured
-        # cache is down or expired — origin validation is effectively
-        # off (routes fall back to not_found).
+        # cache is down or expired — every route falls back to not_found,
+        # so validation state cannot reject or prefer routes.
         expr: sum by (instance, job) (bgp_rpki_vrps) == 0
         for: 30m
         labels:
@@ -615,8 +615,8 @@ groups:
           description: >-
             The merged RPKI VRP table on {{ $labels.instance }} has been
             empty for 30 minutes. All configured RTR caches are down,
-            expired, or delivering no data; prefix origin validation is
-            not filtering anything.
+            expired, or delivering no data; every route falls back to
+            not_found, so validation state cannot reject or prefer routes.
 
       - alert: RpkiCacheRecordDrop
         expr: bgp_rpki_cache_record_drop == 1

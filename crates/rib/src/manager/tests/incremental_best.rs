@@ -1096,3 +1096,65 @@ fn joining_sets_moves_the_smaller_one() {
         assert_eq!(joined.capacity(), room, "swapped={swapped}");
     }
 }
+
+/// The announce fast path compares the challenger under the ranking setting:
+/// without ranking it skips the lower-preference challenger, with ranking it
+/// installs the Valid challenger directly (no BMP tap).
+#[test]
+fn announce_fast_path_follows_validation_ranking() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let incumbent_source = Ipv4Addr::new(192, 0, 2, 11);
+    let challenger_source = Ipv4Addr::new(192, 0, 2, 12);
+    for (ranking, winner, winner_state) in [
+        (
+            crate::ValidationRanking::Off,
+            incumbent_source,
+            RpkiValidation::Invalid,
+        ),
+        (
+            crate::ValidationRanking::On,
+            challenger_source,
+            RpkiValidation::Valid,
+        ),
+    ] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_validation_ranking(ranking);
+        manager.handle_rpki_cache_update(
+            std::sync::Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: prefix.addr.into(),
+                prefix_len: prefix.len,
+                max_len: prefix.len,
+                origin_asn: 65005,
+            }])),
+            None,
+        );
+        for source in [incumbent_source, challenger_source] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        let incumbent = make_multipath_route(prefix, incumbent_source, vec![65001, 65003], 200);
+        let challenger = make_multipath_route(prefix, challenger_source, vec![65001, 65005], 100);
+        manager.handle_update(super::lifecycle::test_routes_received(
+            peer_v4(incumbent_source),
+            vec![incumbent],
+        ));
+        while manager.process_next_route_chunk() {}
+        assert_eq!(
+            manager.loc_rib.get(&Prefix::V4(prefix)).unwrap().peer,
+            peer_v4(incumbent_source)
+        );
+        manager.handle_update(super::lifecycle::test_routes_received(
+            peer_v4(challenger_source),
+            vec![challenger],
+        ));
+        while manager.process_next_route_chunk() {}
+        let best = manager
+            .loc_rib
+            .get(&Prefix::V4(prefix))
+            .expect("a best route");
+        assert_eq!(best.peer, peer_v4(winner), "{ranking:?}");
+        assert_eq!(best.validation_state, winner_state, "{ranking:?}");
+    }
+}

@@ -739,7 +739,7 @@ fn tied_speaker_bests(successor_first: bool) -> ([u32; 3], u32) {
         manager.ribs[&new].get(&Prefix::V4(prefix), 0).unwrap(),
     );
     assert_ne!(
-        crate::best_path::best_path_cmp(old_path, new_path),
+        crate::best_path::best_path_cmp(old_path, new_path, manager.loc_rib.validation_ranking()),
         std::cmp::Ordering::Equal
     );
     let expected = if old < new { 65001 } else { 65002 };

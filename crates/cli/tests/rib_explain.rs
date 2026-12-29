@@ -719,6 +719,66 @@ async fn accepted_aspa_invalid_explain_keeps_hops_with_their_paths() {
     }
 }
 
+/// The text names the skipped steps only when they are off and a path's state
+/// differs, since that is when a reader looks for them. JSON always carries
+/// what the daemon reported, and nothing for a daemon that reports nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_says_when_selection_ignores_validation_state() {
+    let server = test_support::spawn_mock_server(None).await;
+    let route = |peer: &str, (rpki, aspa): (&str, &str)| proto::Route {
+        peer_address: peer.into(),
+        validation_state: rpki.into(),
+        aspa_state: aspa.into(),
+        ..Default::default()
+    };
+    for (setting, other, noted) in [
+        (Some(false), ("valid", "unknown"), true),
+        (Some(false), ("invalid", "invalid"), true),
+        // ASPA Valid and Unknown rank alike with the setting on, too.
+        (Some(false), ("invalid", "valid"), false),
+        (Some(false), ("invalid", "unknown"), false),
+        (Some(true), ("valid", "unknown"), false),
+        (None, ("valid", "unknown"), false),
+    ] {
+        *server.state.explain_best_path_response.lock().await =
+            Some(proto::ExplainBestPathResponse {
+                prefix: "203.0.113.0".into(),
+                prefix_length: 24,
+                best_route: Some(route("192.0.2.1", ("invalid", "unknown"))),
+                candidates: vec![proto::BestPathCandidate {
+                    route: Some(route("192.0.2.2", other)),
+                    vs_best_reason: "higher_local_pref".into(),
+                    ..Default::default()
+                }],
+                rank_by_validation: setting,
+                ..Default::default()
+            });
+        for json in [false, true] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+            command.args(["--addr", &server.addr]);
+            if json {
+                command.arg("--json");
+            }
+            let output = command
+                .args(["rib", "--prefix", "203.0.113.0/24", "--explain"])
+                .env("NO_COLOR", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            if json {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    value.get("rank_by_validation"),
+                    setting.map(serde_json::Value::Bool).as_ref()
+                );
+            } else {
+                assert_eq!(text.contains("rank_by_validation is off"), noted, "{text}");
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn srv6_invalid_only_explain_keeps_candidate_details_in_text_and_json() {
     let server = test_support::spawn_mock_server(None).await;

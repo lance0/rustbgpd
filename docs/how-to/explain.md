@@ -50,8 +50,8 @@ for the distinction from malformed Prefix-SID handling and the
 ## Best-path explain
 
 Run `rbgp rib --prefix PREFIX --explain` to compare the winner with each
-alternative. If the earlier stale and validation checks tie, higher local
-preference wins before shorter AS path.
+alternative. If the earlier staleness checks tie, and validation when
+`rank_by_validation` is set, higher local preference wins before shorter AS path.
 
 Best-path and export explanations infer IPv4 or IPv6 from the exact prefix.
 An optional `--family` must be a matching IPv4/IPv6 unicast alias; conflicting
@@ -76,7 +76,9 @@ speaker holds LLGR-stale, or one that arrived carrying the `LLGR_STALE`
 community, is least preferred (RFC 9494 §4.3/§4.4). When that decides the
 comparison, `stale_preference` means this speaker holds the loser LLGR-stale.
 `llgr_stale_community` means the received community alone put it last, even
-if the route is also GR-stale. Without `LLGR_STALE`, ordinary GR-stale
+if the route is also GR-stale. With `[rpki] rank_by_validation`,
+`rpki_preference` and `aspa_preference` name the validation steps, where only
+Invalid ranks below the other states. Without `LLGR_STALE`, ordinary GR-stale
 routes keep their normal rank and report no stale reason:
 
 ```console
@@ -436,6 +438,20 @@ comparison to look at next.
 | `rbgp config diff <candidate>` / `rbgp config plan <candidate>` | What a config change would touch, each field annotated hot-applied / session reset / restart required ([OPERATIONS.md](../reference/operations.md#config-diff-dry-run-reload)) |
 | `rbgp diff advertised --against <snapshot>` | Live Adj-RIB-Out vs a recorded snapshot — the shadow-cutover gate ([ribdiff.md](ribdiff.md)) |
 | `rbgp doctor` | Red/green triage checks plus a redacted support bundle ([OPERATIONS.md](../reference/operations.md#support-bundles-and-triage-checks-rbgp-doctor)) |
+
+### A route won although it is RPKI or ASPA invalid
+
+Selection ignores validation state unless `[rpki] rank_by_validation` is set.
+When paths differ in RPKI state or in whether ASPA is Invalid, and the setting
+is off, `rbgp rib --prefix P --explain` prints:
+
+```text
+Validation: paths differ in RPKI or ASPA state; selection ignores it ([rpki] rank_by_validation is off)
+```
+
+JSON carries the setting as `rank_by_validation`. To keep Invalid routes out,
+reject them in an import policy; see [validation
+states](../reference/configuration.md#validation-states).
 
 ### Check ASPA evidence
 

@@ -207,7 +207,7 @@ releases rather than carried forward from older measurements.
 | ORIGINATOR_ID | No | Yes | RFC 4456 §9; the GoBGP router-ID step compares the advertising peer's ID |
 | Lowest peer tiebreaker | Yes | Yes | |
 | Stale route demotion | LLGR only | LLGR only | Step 0. rustbgpd and GoBGP rank only locally LLGR-stale routes or routes carrying `LLGR_STALE` least preferred; ordinary GR-stale routes keep normal rank. GoBGP checks only the community in [`Path.Compare`](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/path.go#L1469-L1475) and [`compareByLLGRStaleCommunity`](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L718-L727). Ordinary GR-stale and fresh paths can share an ECMP set on both sides; GoBGP groups paths by `Path.Compare` equality in its [multipath filter](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L1048-L1058) |
-| RPKI preference | No | Yes | Step 0.5: Valid > NotFound > Invalid; GoBGP applies RPKI state through policy conditions |
+| RPKI preference | No | Opt-in | Both apply RPKI state through policy conditions; `[rpki] rank_by_validation` adds steps 0.5 and 0.7, which rank Invalid below other paths |
 | Optimal Route Reflection (RFC 9107) | No | **Yes** | Per-client interior-cost tiebreak from a configured vantage, SPF over the BGP-LS-sourced topology (ADR-0095, M76) |
 | AIGP | No | No | GoBGP carries the attribute but does not compare it |
 | Multipath/ECMP | Yes | Yes | Classic unicast FIB ECMP ships via ADR-0066: `[[fib_tables]].maximum_paths`, per-class `maximum_paths_ebgp` / `maximum_paths_ibgp`, homogeneous eBGP or iBGP groups, and kernel `RTA_MULTIPATH` install. `[global].multipath_relax` provides FRR-style AS_PATH-length grouping; ADR-0068 adds Link Bandwidth weighted multipath. Add-Path multi-path send and EVPN aliasing ECMP also ship |
@@ -250,7 +250,7 @@ Competing head-to-head with GoBGP for all use cases:
 - **Unsafe confined to four reviewed modules** — `deny(unsafe_code)` at every crate root; the Linux socket-option, BFD receive-TTL, watchdog-exit, and RA-discovery ICMPv6 filter / `AsyncFd` registration sites are the scoped exceptions ([SECURITY.md](../../SECURITY.md))
 - **Property testing** — `proptest` suites in the wire, FSM, RIB, and BFD crates; GoBGP's tests are table-driven and its `go.mod` pulls in no property-testing library
 - **ASPA path verification** — RTR v2, BGP-Role-selected upstream/downstream
-  verification, best-path step 0.7, and import/export policy matching; GoBGP has
+  verification, opt-in best-path step 0.7, and import/export policy matching; GoBGP has
   no ASPA support
 - **Unicast FIB ECMP beyond Add-Path** — rustbgpd installs kernel `RTA_MULTIPATH` routes with `maximum_paths`, per-class eBGP/iBGP caps, `multipath_relax`, and Link Bandwidth weighted multipath
 - **gNMI / OpenConfig telemetry + Set subset** — rustbgpd exposes a native `gnmi.gNMI` service for OpenConfig BGP operational state (`Capabilities`, `Get`, `Subscribe` SAMPLE/POLL/ONCE, plus STREAM ON_CHANGE v1 for neighbor `session-state`) and a transaction-backed static-neighbor `Set` subset, verified with `gnmic`; GoBGP exposes its own gRPC API but not an OpenConfig/gNMI target

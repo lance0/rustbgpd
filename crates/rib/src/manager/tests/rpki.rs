@@ -1,5 +1,6 @@
 use super::*;
 use crate::PeerId;
+use crate::ValidationRanking;
 use crate::manager::helpers::AspaInvalidHopSummary;
 use crate::test_support::peer_v4;
 
@@ -895,7 +896,8 @@ async fn rpki_cache_update_revalidates_existing_routes() {
 async fn rpki_cache_update_changes_best_path() {
     use rustbgpd_rpki::{VrpEntry, VrpTable};
     let (tx, rx) = mpsc::channel(64);
-    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_validation_ranking(ValidationRanking::On);
     let handle = tokio::spawn(manager.run());
 
     let peer1 = peer_v4(Ipv4Addr::new(1, 0, 0, 1));
@@ -962,10 +964,11 @@ async fn rpki_cache_update_changes_best_path() {
     .await
     .unwrap();
 
-    // After RPKI: peer2 should be best (Valid > NotFound)
-    // But peer1's route has origin 65001, not covered → still NotFound.
-    // peer2's route has origin 65002, covered with matching ASN → Valid.
-    // Wait a moment for processing...
+    // The VRP covers the prefix on both paths and authorizes only peer2.
+    let first = query_received_routes(&tx, peer1).await;
+    let second = query_received_routes(&tx, peer2).await;
+    assert_eq!(first[0].validation_state, RpkiValidation::Invalid);
+    assert_eq!(second[0].validation_state, RpkiValidation::Valid);
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::QueryBestRoutes {
         deadline: full_snapshot_query_deadline(),
@@ -975,7 +978,6 @@ async fn rpki_cache_update_changes_best_path() {
     .unwrap();
     let best = reply_rx.await.unwrap();
     assert_eq!(best.len(), 1);
-    // peer2 wins: Valid beats NotFound
     assert_eq!(best[0].peer, peer2);
 
     drop(tx);
@@ -986,7 +988,8 @@ async fn rpki_cache_update_changes_best_path() {
 async fn rpki_cache_update_invalid_demotes_best_path() {
     use rustbgpd_rpki::{VrpEntry, VrpTable};
     let (tx, rx) = mpsc::channel(64);
-    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_validation_ranking(ValidationRanking::On);
     let handle = tokio::spawn(manager.run());
 
     let peer1 = peer_v4(Ipv4Addr::new(1, 0, 0, 1));
@@ -1372,6 +1375,7 @@ fn delta_table(entries: &[rustbgpd_rpki::VrpEntry]) -> Arc<rustbgpd_rpki::VrpTab
 fn delta_manager() -> RibManager {
     let (_tx, rx) = mpsc::channel(1);
     RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_validation_ranking(ValidationRanking::On)
 }
 
 fn insert_routes(manager: &mut RibManager, peer: Ipv4Addr, routes: Vec<Route>) {

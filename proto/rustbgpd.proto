@@ -3531,6 +3531,11 @@ message ExplainBestPathResponse {
   string peer_interface = 10;
   // Same evidence as BestPathCandidate.aspa_invalid_hop, for best_route.
   optional AspaInvalidHop best_aspa_invalid_hop = 11;
+  // Whether selection ranks by validation state ([rpki] rank_by_validation).
+  // When false, no path wins or loses by rpki_preference or
+  // aspa_preference. Absent from a daemon that predates the setting; that
+  // daemon always ranks by validation state.
+  optional bool rank_by_validation = 12;
 }
 
 message ListBlackholeDiscardsRequest {}

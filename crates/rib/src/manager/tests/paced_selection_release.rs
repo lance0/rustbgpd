@@ -1832,7 +1832,9 @@ impl Candidates {
         let mut table = BTreeMap::new();
         for (prefix, paths) in &self.0 {
             let mut ranked: Vec<_> = paths.iter().collect();
-            ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b));
+            ranked.sort_by(|a, b| {
+                crate::best_path::best_path_cmp(a, b, crate::best_path::ValidationRanking::Off)
+            });
             if let Some(best) = ranked.into_iter().find(|route| {
                 route.local_pref() < DENIED_FROM
                     && route.peer != member

@@ -6,7 +6,9 @@ use std::task::Poll;
 use rustbgpd_wire::{Afi, Prefix};
 
 use super::{BestSource, RibManager};
-use crate::best_path::{best_path_cmp_ranked, best_path_cmp_with_reason, stale_rank};
+use crate::best_path::{
+    ValidationRanking, best_path_cmp_ranked, best_path_cmp_with_reason, selection_rank,
+};
 use crate::manager::helpers::{UNICAST_FAMILIES, gauge_val, set_loc_rib_prefixes};
 use crate::manager::{PrefixAnnouncers, UnicastPrefixPeers};
 use crate::route::Route;
@@ -33,11 +35,11 @@ impl ReleaseSelection {
         }
     }
 
-    fn consider(&mut self, route: &Route, bmp: bool) {
+    fn consider(&mut self, route: &Route, ranking: ValidationRanking, bmp: bool) {
         if !crate::srv6::unicast_eligible(route) {
             return;
         }
-        let rank = stale_rank(route);
+        let rank = selection_rank(route, ranking);
         let wins = |(other, other_rank): &(Route, u8)| {
             best_path_cmp_ranked(route, rank, other, *other_rank).is_lt()
         };
@@ -100,6 +102,7 @@ impl RibManager {
         budget: &mut usize,
     ) -> Poll<bool> {
         let prefix = selection.prefix;
+        let ranking = self.loc_rib.validation_ranking();
         while *budget > 0 {
             let epoch = self
                 .unicast_prefix_peers
@@ -116,9 +119,11 @@ impl RibManager {
                 let changed = self.loc_rib.recompute(prefix, best.into_iter());
                 if changed {
                     if self.bmp_tx.is_some() {
-                        let reason = best
-                            .zip(selection.runner_up.as_ref())
-                            .map(|(best, (other, _))| best_path_cmp_with_reason(best, other).1);
+                        let reason =
+                            best.zip(selection.runner_up.as_ref())
+                                .map(|(best, (other, _))| {
+                                    best_path_cmp_with_reason(best, other, ranking).1
+                                });
                         self.emit_unicast_best_bmp(prefix, reason);
                     }
                     self.publish_best_change_events(prefix, previous_best);
@@ -137,7 +142,7 @@ impl RibManager {
                 *budget -= 1;
                 if let Some(route) = paths.next() {
                     selection.after_path = Some(route.path_id);
-                    selection.consider(route, self.bmp_tx.is_some());
+                    selection.consider(route, ranking, self.bmp_tx.is_some());
                 } else {
                     if selection.after_path.take().is_some() {
                         self.unicast_prefix_peers.keep_release_announcer(
@@ -313,6 +318,64 @@ mod tests {
         assert!(bmp_rx.try_recv().is_err());
     }
 
+    #[test]
+    fn one_candidate_per_turn_keeps_the_ranked_winner_and_bmp_reason() {
+        use rustbgpd_wire::RpkiValidation::{Invalid, Valid};
+
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+        let key = Prefix::V4(prefix);
+        let addr = Ipv4Addr::new(198, 51, 100, 1);
+        let peer = peer_v4(addr);
+        // Path Marking has a code for LOCAL_PREF but none for RPKI.
+        for (ranking, winner, reason) in [
+            (ValidationRanking::Off, 1, Some(0x0003)),
+            (ValidationRanking::On, 2, None),
+        ] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut manager = RibManager::new(
+                mpsc::channel(1).1,
+                mpsc::channel(1).1,
+                None,
+                None,
+                BgpMetrics::new(),
+            )
+            .with_validation_ranking(ranking)
+            .with_bmp_tx(tx);
+            let mut rib = AdjRibIn::new(peer);
+            for (id, lp, state) in [(1, 200, Invalid), (2, 100, Valid)] {
+                let mut route = make_route_with_lp(prefix, addr, lp);
+                route.path_id = id;
+                route.validation_state = state;
+                rib.insert(route);
+            }
+            manager.ribs.insert(peer, rib);
+            manager.register_unicast_announcer(peer, key);
+            let mut selection = ReleaseSelection::new(key);
+            // Two paths, the end of the source, then the commit.
+            for _ in 0..3 {
+                assert!(
+                    manager
+                        .poll_release_selection(&mut selection, &mut 1)
+                        .is_pending()
+                );
+                assert!(manager.loc_rib.get(&key).is_none());
+                assert!(rx.try_recv().is_err());
+            }
+            assert!(
+                manager
+                    .poll_release_selection(&mut selection, &mut 1)
+                    .is_ready()
+            );
+            assert_eq!(manager.loc_rib.get(&key).unwrap().path_id, winner);
+            let rustbgpd_bmp::BmpEvent::LocRibRouteMonitoring { path_status, .. } =
+                rx.try_recv().unwrap()
+            else {
+                panic!("missing unicast best announcement");
+            };
+            assert_eq!(path_status.unwrap().reason, reason, "{ranking:?}");
+        }
+    }
+
     /// The release walk, like ordinary selection, never picks a route whose
     /// `SRv6` service cannot be used.
     #[test]
@@ -322,7 +385,7 @@ mod tests {
         route.attributes =
             crate::attr_set::AttrSet::new(vec![crate::srv6::tests::unusable_service()]);
         let mut selection = ReleaseSelection::new(route.prefix);
-        selection.consider(&route, true);
+        selection.consider(&route, ValidationRanking::Off, true);
         assert!(selection.best.is_none());
     }
 }

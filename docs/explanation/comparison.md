@@ -587,7 +587,7 @@ member individually.
 | CLUSTER_LIST length | Yes | Yes | Yes | No[^gobgp-bestpath] | Yes |
 | ORIGINATOR_ID | Yes | Yes | Yes | No[^gobgp-bestpath] | Yes |
 | Stale route demotion | LLGR[^gr-stale] | LLGR[^frr-stale] | LLGR[^bird-stale] | LLGR | No |
-| RPKI preference (built-in step)[^rpki-step] | Yes | No | No | No | No |
+| RPKI preference (built-in step)[^rpki-step] | Opt-in | No | No | No | No |
 | AIGP | No | Yes | Yes | No[^gobgp-bestpath] | No |
 | Multipath/ECMP | Yes[^multipath] | Yes | Yes | Yes | Add-Path send only[^openbgpd-ecmp] |
 
@@ -647,7 +647,9 @@ member individually.
 
 [^rpki-step]: FRR 10.7.1, BIRD 3.3.3 and 2.19.3, GoBGP v4.12.0 and OpenBGPD 9.3
     apply RPKI origin state through policy, for example by rejecting Invalid
-    routes or setting LOCAL_PREF.
+    routes or setting LOCAL_PREF. So does rustbgpd by default; `[rpki]
+    rank_by_validation` adds steps 0.5 and 0.7 before LOCAL_PREF, which in
+    practice only rank Invalid below other paths.
 
 [^openbgpd-ecmp]: OpenBGPD 9.3 identifies equal-cost paths and can send them
     with `announce add-path send ecmp`; it installs only the best path in the

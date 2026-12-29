@@ -386,7 +386,8 @@ IXP member C (AS 64503) ──┘
   *permitted* candidate instead of nothing (the BIRD-`secondary`
   equivalent), and `rbgp rib --prefix <prefix> advertised <member> --explain`
   shows the per-candidate verdict ladder
-- **RPKI validation** — drop RPKI-invalid routes, prefer valid over not-found
+- **RPKI validation** — drop RPKI-invalid routes, and prefer valid over
+  not-found, by policy
 - **Receive-side Prefix ORF** — let members push prefix filters that constrain
   what the route server advertises back to them
 - **Policy chains** — per-member import/export filtering via named policies
@@ -449,8 +450,8 @@ selected unicast best routes into explicit non-reserved kernel tables.
 - Customer cancels → automation calls `DeletePath` → prefix is withdrawn
 - Injected routes are process-local: re-drive `AddPath` from provisioning after
   a rustbgpd restart (neighbor and policy mutations do persist to TOML)
-- RPKI validation marks each route's origin validation state; an import or
-  export policy that matches it decides what is rejected
+- Import policy rejects Invalid routes received from either edge. It does
+  not filter `AddPath` requests. Check customer prefixes before injection.
 - The full example sends the collector [Loc-RIB changes](../reference/configuration.md#rfc-9069-loc-rib-monitoring)
   and live post-policy updates toward each edge. The default inbound BMP
   stream alone misses locally injected prefixes. Check the edge's own
@@ -486,11 +487,25 @@ log_format = "json"
 # provisioning-system = "operator"
 # use-case-remote-tcp:end
 
-# RPKI validation: marks each route's origin validation state (route.rpki).
-# It rejects nothing by itself; enforce it with an import or export policy.
+# Reject Invalid routes received from the edges at import. This does not
+# filter local AddPath injections. Check those in the provisioning system.
 [rpki]
 [[rpki.cache_servers]]
 address = "127.0.0.1:3323"
+
+# Reject a route whose RPKI origin or ASPA path validation state is Invalid.
+# iBGP routes carry ASPA state "unknown", so that statement covers any eBGP
+# neighbor added later; RPKI origin state is checked for both edge sessions.
+[policy.definitions.reject-invalid]
+[[policy.definitions.reject-invalid.statements]]
+match_rpki_validation = "invalid"
+action = "deny"
+[[policy.definitions.reject-invalid.statements]]
+match_aspa_validation = "invalid"
+action = "deny"
+
+[policy]
+import_chain = ["reject-invalid"]
 
 # iBGP to edge routers
 [[neighbors]]

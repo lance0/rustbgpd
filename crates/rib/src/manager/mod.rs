@@ -4290,6 +4290,18 @@ impl RibManager {
         self
     }
 
+    /// Choose whether validation states take part in unicast selection
+    /// (`[rpki] rank_by_validation`). Fixed at startup, like the caches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the Loc-RIB already holds a unicast route.
+    #[must_use]
+    pub fn with_validation_ranking(mut self, ranking: crate::best_path::ValidationRanking) -> Self {
+        self.loc_rib.set_validation_ranking(ranking);
+        self
+    }
+
     /// Install the dedicated type-narrow RIB readiness-query receiver.
     #[must_use]
     pub fn with_readiness_queries(

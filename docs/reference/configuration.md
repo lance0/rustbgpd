@@ -377,9 +377,10 @@ match community = GRACEFUL_SHUTDOWN (65535:0) → permit, set local_pref = 0
 ```
 
 An accepted route carrying `GRACEFUL_SHUTDOWN` gets `LOCAL_PREF = 0`.
-It can still win: best-path selection compares LLGR staleness, RPKI and
-ASPA before `LOCAL_PREF`, and a zero-preference alternate may lose on
-`AS_PATH` length or a later tie-breaker. Check that traffic has moved
+It can still win: best-path selection compares LLGR staleness, and with
+[`rank_by_validation`](#validation-states) RPKI and ASPA, before
+`LOCAL_PREF`, and a zero-preference alternate may lose on `AS_PATH` length or
+a later tie-breaker. Check that traffic has moved
 before closing the session.
 
 The implicit rule sits at the **end** of the resolved chain so it wins the
@@ -3568,7 +3569,7 @@ be a planned restart; see [Planned-restart window](#planned-restart-window).
 
 Best-path selection leaves ordinary GR-stale routes at normal rank. A route
 this speaker holds LLGR-stale, or any route that carries `LLGR_STALE`, is
-least preferred at step 0 (before RPKI validation and `LOCAL_PREF`), in every
+least preferred at step 0 (before `LOCAL_PREF`), in every
 address family. LLGR-stale routes still participate in best-path selection
 until the LLGR timer expires. Two least-preferred routes compare by the
 remaining steps. ECMP grouping uses the same rank, so an LLGR-stale route
@@ -4893,11 +4894,47 @@ Like the rest of `[rpki]`, changing them requires a restart.
 
 Every route receives a validation state based on RPKI data:
 
-| State | Meaning | Best-path effect |
-|-------|---------|------------------|
-| **Valid** | At least one covering VRP has the route's origin AS and a `maxLength` that allows its length | Preferred |
-| **NotFound** | No VRP covers the prefix | Neutral (default) |
-| **Invalid** | VRPs cover the prefix, but none matches both origin AS and length | Deprioritized |
+| State | Meaning |
+|-------|---------|
+| **Valid** | At least one covering VRP has the route's origin AS and a `maxLength` that allows its length |
+| **NotFound** | No VRP covers the prefix, or no cache has delivered data (default) |
+| **Invalid** | VRPs cover the prefix, but none matches both origin AS and length |
+
+The validation states change nothing by themselves: an Invalid route is
+accepted, can be selected, and is advertised until a policy acts on the state
+or `rank_by_validation` enables the steps below ([policy integration](#policy-integration)).
+The same holds for the ASPA states. If a cache is configured, no neighbor's policy
+matches either state and an export policy may permit routes, the daemon says so
+at startup and in `--check`. That message is a note, not a warning that
+`--check --strict` counts: a looking glass may show the states on purpose.
+
+With one VRP table, coverage depends on the prefix, not the path. Either all
+paths for that prefix are NotFound, or each is Valid or Invalid. For ASPA,
+Valid and Unknown tie. Each step below therefore puts only Invalid last.
+
+| Field | Type | Required | Default | Description |
+|-------|------|:--------:|:-------:|-------------|
+| `rank_by_validation` | bool | no | `false` | Compare validation state in best-path selection before `LOCAL_PREF`: RPKI first (Valid, NotFound, Invalid), then ASPA (Valid and Unknown, Invalid). In practice only Invalid moves below the other states |
+
+```toml
+[rpki]
+rank_by_validation = true
+```
+
+These steps follow the long-lived stale check and precede `LOCAL_PREF`.
+They cover every ordering of IPv4 and IPv6
+unicast paths: the Loc-RIB, per-client best paths, Add-Path, ORR and multipath.
+Other families have no validation step. `rbgp rib --prefix P --explain` names
+the deciding step, and says when paths differ in state but the ranking is off.
+
+Reject Invalid origins and paths at eBGP import; where caches can differ, add
+the origin rule on iBGP sessions too (the doctor's RPKI warning covers them).
+Locally added routes bypass import policy. Use this key only if you depend on
+the order from earlier releases. Set it on every router in the AS and use the
+same caches. Each router checks the origin against its own data, even on iBGP,
+where ASPA is Unknown. Disagreement can cause a forwarding loop. Like the rest
+of `[rpki]`, changing the key requires a restart. See
+[ADR-0149](../adr/0149-opt-in-validation-ranking.md).
 
 ### Policy integration
 
@@ -4912,7 +4949,9 @@ Reconsidering previously denied routes requires negotiated Route Refresh and
 the peer's replay; peers that cannot be refreshed evaluate against the new
 snapshot when routes are naturally re-advertised or a new session replays them.
 [Local re-evaluation](#local-re-evaluation-rfc-9324) replaces that replay with
-a local one.
+a local one. It matters most when an import policy rejects Invalid: without it,
+and with the default `local_revalidation = false`, each change of the cache data
+asks those neighbors to send their validation-dependent routes again.
 
 ### Local re-evaluation (RFC 9324)
 
@@ -4984,17 +5023,20 @@ falls back, because its retained input predates the policy change.
 While a peer is down, rustbgpd does not rerun import policy on its GR or
 LLGR routes, with or without this setting. Each keeps its last import
 decision until the peer sends it again or End-of-RIB or a stale timer
-removes it. Cache changes can still change the validation states used for
-best-path selection. If the process runs out of ASPA source contexts,
-affected paths keep their stored ASPA verdict on cache changes (see
+removes it. Cache changes still change its validation states, which export
+policy and, with `rank_by_validation`, best-path selection read. If the process
+runs out of ASPA source contexts, affected paths keep their stored ASPA verdict on cache changes (see
 [known issues](known-issues.md)).
 
 The retained input costs memory in proportion to the routes received from
-validation-dependent peers. RFC 9324 Section 4 requires this control to be
-global, so it is not available per neighbor. Like the rest of `[rpki]`,
-changing it requires a restart. IRR and other policy dataset swaps still use
-Route Refresh, unless the neighbor keeps all its routes under
-[`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy).
+validation-dependent peers. In the October 2026 A/B at 700 dual-stack members
+and 400,400 routes, the store held 52.5–69.8 MiB more at steady state
+(137–183 bytes per route) and peaked 44.6–68.7 MiB higher during a delta
+([receipt](../perf/rpki-local-revalidation-2026-10-13.md)). RFC 9324 Section 4
+requires this control to be global, so it is not available per neighbor. Like
+the rest of `[rpki]`, changing it requires a restart. IRR and other policy
+dataset swaps still use Route Refresh, unless the neighbor keeps all its routes
+under [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy).
 
 Drop RPKI-invalid routes (recommended):
 

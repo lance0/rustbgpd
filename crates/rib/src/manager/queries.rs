@@ -2287,6 +2287,7 @@ impl RibManager {
         }
 
         let cap = max_paths.max(1) as usize;
+        let ranking = self.loc_rib.validation_ranking();
         let mut out = Vec::with_capacity(self.loc_rib.len());
         let mut peer_rib_work = 0;
         let mut sibling_work = 0;
@@ -2311,7 +2312,7 @@ impl RibManager {
                             );
                             return None;
                         }
-                        if multipath_equal(best, route, relax) {
+                        if multipath_equal(best, route, relax, ranking) {
                             siblings.push(route);
                         }
                     }
@@ -2350,6 +2351,7 @@ impl RibManager {
         }
 
         let cap = max_paths.clamp(1, DATAPLANE_PAGE_MAX_PATHS) as usize;
+        let ranking = self.loc_rib.validation_ranking();
         let mut candidates = Vec::with_capacity(DATAPLANE_PAGE_MAX_PREFIXES);
         let mut next_hop_rows = 0usize;
         let mut prefix_visits = 0usize;
@@ -2392,7 +2394,7 @@ impl RibManager {
                     if dataplane_visit(&mut sibling_visits, &mut *canceled) {
                         return None;
                     }
-                    if multipath_equal(best, route, relax) {
+                    if multipath_equal(best, route, relax, ranking) {
                         siblings.push(route);
                     }
                 }
@@ -2569,6 +2571,7 @@ impl RibManager {
             return;
         }
         let cap = max_paths.clamp(1, DATAPLANE_PAGE_MAX_PATHS) as usize;
+        let ranking = self.loc_rib.validation_ranking();
         if prefixes.len() > DATAPLANE_PAGE_MAX_PREFIXES
             || prefixes.len().saturating_mul(cap) > DATAPLANE_PAGE_MAX_NEXT_HOPS
         {
@@ -2626,7 +2629,7 @@ impl RibManager {
                     }) {
                         return;
                     }
-                    if multipath_equal(best, route, relax) {
+                    if multipath_equal(best, route, relax, ranking) {
                         siblings.push(route);
                     }
                 }
@@ -4626,28 +4629,31 @@ impl RibManager {
             });
         }
 
+        let ranking = self.loc_rib.validation_ranking();
         let compare = |a: &crate::route::Route, b: &crate::route::Route| {
             orr_ctx.map_or_else(
-                || best_path_cmp(a, b),
+                || best_path_cmp(a, b, ranking),
                 |(_, spf)| {
                     best_path_cmp_orr(
                         a,
                         b,
                         spf.cost_to(&self.orr.topology, a.next_hop),
                         spf.cost_to(&self.orr.topology, b.next_hop),
+                        ranking,
                     )
                 },
             )
         };
         let compare_with_reason = |a: &crate::route::Route, b: &crate::route::Route| {
             orr_ctx.map_or_else(
-                || best_path_cmp_with_reason(a, b),
+                || best_path_cmp_with_reason(a, b, ranking),
                 |(_, spf)| {
                     best_path_cmp_orr_with_reason(
                         a,
                         b,
                         spf.cost_to(&self.orr.topology, a.next_hop),
                         spf.cost_to(&self.orr.topology, b.next_hop),
+                        ranking,
                     )
                 },
             )
@@ -4960,7 +4966,8 @@ impl RibManager {
                     }
                     let (ordering, reason) = compare_with_reason(&candidate, best_route);
                     let vs_best_detail = reason_detail(reason, &candidate, best_route);
-                    let multipath = crate::best_path::multipath_eligibility(best_route, &candidate);
+                    let multipath =
+                        crate::best_path::multipath_eligibility(best_route, &candidate, ranking);
                     let advertised_path_id = advertised_rank
                         .get(&(candidate.peer, candidate.path_id))
                         .copied()
@@ -5017,6 +5024,7 @@ impl RibManager {
             add_path_send_max,
             best_reason,
             best_reason_detail,
+            validation_ranking: ranking,
         };
 
         if reply.send(Some(explanation)).is_err() {
@@ -5041,6 +5049,7 @@ impl RibManager {
             return;
         };
         let best = best.clone();
+        let ranking = self.loc_rib.validation_ranking();
         let local_only = self.selection_deferred(prefix_family(&prefix));
         let mut invalid_hop = self.aspa_hop_explainer();
         let candidates: Vec<BestPathCandidate> = local_only
@@ -5062,11 +5071,12 @@ impl RibManager {
                 if !crate::srv6::unicast_eligible(&route) {
                     return srv6_ineligible_candidate(route, aspa_invalid_hop);
                 }
-                let (vs_best_ordering, vs_best_reason) = best_path_cmp_with_reason(&route, &best);
+                let (vs_best_ordering, vs_best_reason) =
+                    best_path_cmp_with_reason(&route, &best, ranking);
                 BestPathCandidate {
                     vs_best_detail: best_path_reason_detail(vs_best_reason, &route, &best),
                     aspa_invalid_hop,
-                    multipath: multipath_eligibility(&best, &route),
+                    multipath: multipath_eligibility(&best, &route, ranking),
                     route,
                     vs_best_reason,
                     vs_best_ordering,
@@ -5080,11 +5090,11 @@ impl RibManager {
                 candidate.vs_best_reason != crate::best_path::BestPathReason::Srv6SidInvalid
             })
             .map(|candidate| &candidate.route)
-            .min_by(|a, b| best_path_cmp(a, b))
+            .min_by(|a, b| best_path_cmp(a, b, ranking))
             .map_or_else(
                 || (None, String::new()),
                 |runner_up| {
-                    let (_, reason) = best_path_cmp_with_reason(&best, runner_up);
+                    let (_, reason) = best_path_cmp_with_reason(&best, runner_up, ranking);
                     (
                         Some(reason),
                         best_path_reason_detail(reason, &best, runner_up),
@@ -5102,6 +5112,7 @@ impl RibManager {
             add_path_send_max: 0,
             best_reason,
             best_reason_detail,
+            validation_ranking: ranking,
         };
         if reply.send(Some(explanation)).is_err() {
             debug!("query caller dropped before receiving best-path lookup");

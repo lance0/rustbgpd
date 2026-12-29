@@ -421,6 +421,7 @@ impl RibManager {
                         Self::distribute_group_per_client_best_prefix(
                             &self.ribs,
                             &self.unicast_prefix_peers,
+                            self.loc_rib.validation_ranking(),
                             // A private repair replaces the complete route.
                             (!replace_existing).then_some(&group.table),
                             &prior_prefix,

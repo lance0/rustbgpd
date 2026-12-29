@@ -125,10 +125,11 @@ def Route.key (r : Route) : Step → Key
   -- Two live handles of one endpoint, after the endpoint and path identifier.
   | .handle => [r.handle]
 
-/-- The decision order. There is no configuration knob: `orr` is true only when
-ranking for a route-reflector client with a resolved `orr_vantage`. -/
-def order (f : Family) (orr : Bool) : List Step :=
-  .leastPreferred :: (if f = .unicast then [.rpki, .aspa] else []) ++
+/-- The decision order. `validation` is `[rpki] rank_by_validation`, off unless
+the operator sets it. `orr` is true only when ranking for a route-reflector
+client with a resolved `orr_vantage`. -/
+def order (f : Family) (validation orr : Bool) : List Step :=
+  .leastPreferred :: (if f = .unicast ∧ validation then [.rpki, .aspa] else []) ++
     [.localPref, .asPath, .origin, .med, .ebgp] ++
     (if orr then [.orrCost] else []) ++
     [.identifier, .clusterList, .peer, .pathId, .handle]

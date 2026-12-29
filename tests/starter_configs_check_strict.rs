@@ -213,6 +213,24 @@ fn every_example_config_passes_check_strict() {
     }
 }
 
+/// The hosting-provider example configures an RPKI cache and its import policy
+/// rejects Invalid routes, so `--check --strict` passes without the unused-
+/// validation note.
+#[test]
+fn hosting_provider_example_uses_its_rpki_cache() {
+    let source = fs::read_to_string(repo_root().join("examples/hosting-provider/config.toml"))
+        .expect("read hosting-provider example");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("hosting-provider.toml");
+    fs::write(&path, source).expect("write hosting-provider config");
+    let (code, stdout, stderr) = run(&["--check", "--strict", path.to_str().expect("utf-8 path")]);
+    assert_clean("hosting-provider example", code, &stdout, &stderr);
+    assert!(
+        !stdout.contains("RPKI caches are configured"),
+        "the example's import policy uses validation state:\n{stdout}"
+    );
+}
+
 #[test]
 fn mitigation_example_allows_injection_and_mirrors_outbound_updates() {
     let source = fs::read_to_string(repo_root().join("examples/ddos-mitigation/config.toml"))

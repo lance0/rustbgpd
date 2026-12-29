@@ -73,8 +73,8 @@ newer. Release-by-release crate changes are recorded in the
   flush or expiry clears that comparison.
 
 The standalone crate does not select BGP best paths or evaluate rustbgpd policy
-statements. In the daemon, `rustbgpd-rib` consumes these validation results in
-best-path selection and `rustbgpd-policy` exposes validation match conditions;
+statements. In the daemon, `rustbgpd-policy` exposes validation match conditions
+and `rustbgpd-rib` can rank paths by these validation results when configured;
 those are workspace integrations, not capabilities supplied by this package.
 
 The crate's direct dependency set is `rustbgpd-wire`, `smallvec`, `socket2`,

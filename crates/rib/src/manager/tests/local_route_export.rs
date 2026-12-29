@@ -331,6 +331,96 @@ fn not_selected_row_does_not_copy_the_selected_path_validation_deny() {
     assert_eq!(export.deny_validation, Vec::<String>::new());
 }
 
+/// With a local origin ASN the local path is Valid while the higher
+/// `LOCAL_PREF` received path is Invalid. Without validation ranking the
+/// received path wins and the local row is `not_selected`; with ranking the
+/// local path wins and its export is committed.
+#[test]
+fn local_route_export_follows_validation_ranking() {
+    let prefix = v4_prefix();
+    let target = PeerId::from_addr(v4(2));
+    let source = Ipv4Addr::new(10, 0, 0, 9);
+    for (ranking, local_selected) in [
+        (crate::ValidationRanking::Off, false),
+        (crate::ValidationRanking::On, true),
+    ] {
+        let (manager, _tx) = manager();
+        let mut manager = manager
+            .with_validation_ranking(ranking)
+            .with_local_as(65_002);
+        let _target_rx = peer_up(
+            &mut manager,
+            target,
+            ipv4_sendable(),
+            Some(deny_prefixes_if_rpki(&[prefix], RpkiValidation::Invalid)),
+            0,
+            64,
+        );
+        let _source_rx = peer_up(&mut manager, peer_v4(source), ipv4_sendable(), None, 0, 64);
+        inject(&mut manager, local_route(prefix, 0));
+        let Prefix::V4(v4_prefix) = prefix else {
+            unreachable!()
+        };
+        let mut better = make_route_with_lp(v4_prefix, source, 200);
+        better.origin_type = crate::route::RouteOrigin::Ibgp;
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: peer_v4(source),
+            session_id: 0,
+            announced: vec![better],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        manager.handle_update(RibUpdate::ValidationTables {
+            update: rustbgpd_rpki::RpkiTableUpdate::new(
+                Arc::new(VrpTable::new(vec![VrpEntry {
+                    prefix: v4_prefix.addr.into(),
+                    prefix_len: v4_prefix.len,
+                    max_len: v4_prefix.len,
+                    origin_asn: 65_002,
+                }])),
+                None,
+            )
+            .into(),
+            admission: None,
+        });
+        while manager.advance_validation_walk() {}
+        let expected = if local_selected {
+            PeerId::LOCAL
+        } else {
+            peer_v4(source)
+        };
+        assert_eq!(
+            manager.loc_rib.get(&prefix).unwrap().peer,
+            expected,
+            "{ranking:?}"
+        );
+        let page = query(&mut manager, prefix, 0, None, 10).unwrap();
+        let export = row(&page, target);
+        if local_selected {
+            assert_eq!(
+                export.disposition,
+                RouteExportDisposition::Committed,
+                "{ranking:?}"
+            );
+            assert_eq!(export.reason, "", "{ranking:?}");
+        } else {
+            assert_eq!(
+                export.disposition,
+                RouteExportDisposition::Withheld,
+                "{ranking:?}"
+            );
+            assert_eq!(export.reason, "not_selected", "{ranking:?}");
+            assert_eq!(export.explain_code, "policy_denied", "{ranking:?}");
+            assert_eq!(export.deny_validation, Vec::<String>::new(), "{ranking:?}");
+        }
+    }
+}
+
 /// Two local paths for one prefix with identical content: the peer's
 /// Adj-RIB-Out entry is byte-identical for either, so only the source
 /// identity check tells the selected path from the other one.

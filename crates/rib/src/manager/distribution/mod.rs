@@ -15182,6 +15182,7 @@ impl RibManager {
             return self.recompute_best(affected);
         }
         self.record_selection_input_changes(affected);
+        let ranking = self.loc_rib.validation_ranking();
         let partial = self.unicast_release_partial();
         // Some(true): install the challenger directly (case 5).
         // Some(false): provably unchanged, skip (case 4).
@@ -15218,12 +15219,12 @@ impl RibManager {
                 let challenger = self.ribs.get(&peer).and_then(|rib| {
                     rib.iter_prefix(prefix)
                         .filter(|route| crate::srv6::unicast_eligible(route))
-                        .min_by(|a, b| crate::best_path::best_path_cmp(a, b))
+                        .min_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking))
                 });
                 let Some(challenger) = challenger else {
                     break 'fast None; // no eligible challenger: rescan
                 };
-                match crate::best_path::best_path_cmp(challenger, best_in_rib) {
+                match crate::best_path::best_path_cmp(challenger, best_in_rib, ranking) {
                     Ordering::Greater => Some(false),                      // case 4
                     Ordering::Less if self.bmp_tx.is_none() => Some(true), // case 5
                     _ => None, // case 5 with BMP on, or case 6
@@ -15241,7 +15242,7 @@ impl RibManager {
                     let Some(winner) = self.ribs.get(&peer).and_then(|rib| {
                         rib.iter_prefix(prefix)
                             .filter(|route| crate::srv6::unicast_eligible(route))
-                            .min_by(|a, b| crate::best_path::best_path_cmp(a, b))
+                            .min_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking))
                     }) else {
                         needs_full.insert(*prefix);
                         continue;
@@ -15372,6 +15373,7 @@ impl RibManager {
                 let mut candidates: smallvec::SmallVec<[&crate::route::Route; 8]> =
                     smallvec::SmallVec::new();
                 let ribs = &self.ribs;
+                let ranking = self.loc_rib.validation_ranking();
                 if self.selection_deferred(prefix_family(prefix)) {
                     checkpoint();
                     if let Some(rib) = ribs.get(&LOCAL_PEER) {
@@ -15421,8 +15423,10 @@ impl RibManager {
                             .copied()
                             .filter(|c| !(c.peer == best.peer && c.path_id == best.path_id))
                             .filter(|route| crate::srv6::unicast_eligible(route))
-                            .min_by(|a, b| crate::best_path::best_path_cmp(a, b))?;
-                        Some(crate::best_path::best_path_cmp_with_reason(best, runner_up).1)
+                            .min_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking))?;
+                        Some(
+                            crate::best_path::best_path_cmp_with_reason(best, runner_up, ranking).1,
+                        )
                     });
                     self.emit_unicast_best_bmp(*prefix, reason);
                 }
@@ -17977,6 +17981,7 @@ impl RibManager {
                             Self::distribute_multipath_prefix_with_checkpoint(
                                 &self.ribs,
                                 &self.unicast_prefix_peers,
+                                self.loc_rib.validation_ranking(),
                                 rib_out,
                                 rib_out,
                                 self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
@@ -18034,6 +18039,7 @@ impl RibManager {
                             Self::distribute_multipath_prefix_with_checkpoint(
                                 &self.ribs,
                                 &self.unicast_prefix_peers,
+                                self.loc_rib.validation_ranking(),
                                 rib_out,
                                 rib_out,
                                 self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
@@ -18079,6 +18085,7 @@ impl RibManager {
                             Self::distribute_orr_best_prefix_with_checkpoint(
                                 &self.ribs,
                                 &self.unicast_prefix_peers,
+                                self.loc_rib.validation_ranking(),
                                 rib_out,
                                 &self.peer_is_rr_client,
                                 orr_topology,

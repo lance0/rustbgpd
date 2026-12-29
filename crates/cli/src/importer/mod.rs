@@ -49,9 +49,8 @@ const DYNAMIC_GUIDANCE: &str = "declare [[dynamic_neighbors]] by hand. Copy any 
 const RS_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand; the importer \
     does not enable transparent route serving. GoBGP relays control communities between clients; \
     set rs_control_communities = false for transparent relay";
-/// Validation state ranks in best path whether or not a policy uses it.
-const RPKI_GUIDANCE: &str = "configure the RPKI cache by hand; with a connected cache rustbgpd \
-    ranks Valid above NotFound above Invalid before LOCAL_PREF even without a validation policy";
+const RPKI_GUIDANCE: &str = "configure the RPKI cache by hand in [rpki], and translate the \
+    policies that match validation state; a cache alone rejects and prefers no route";
 const HELPER_GUIDANCE: &str = "rustbgpd has no helper-only mode; leave graceful_restart on to keep \
     a restarting peer's routes (it then lists GR families itself), or set it to false to do neither";
 const RETAIN_GUIDANCE: &str = "to retain pre-policy unicast routes, review retain_pre_policy and \
