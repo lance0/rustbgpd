@@ -265,9 +265,10 @@ impl PeerManager {
     /// A config diff with the reload's TCP-AO live-rotation eligibility. An
     /// interface-only neighbor without a peer has no session to reset.
     pub(super) fn live_rotation_diff(&self, candidate: &Config) -> crate::config::ConfigDiff {
-        let mut diff = crate::config::diff_config_with(
+        let mut diff = crate::config::diff_config_running(
             &self.current_config,
             candidate,
+            self.evpn_actors,
             crate::reload::tcp_ao_live_rotation_candidate,
         );
         (diff.interface_only_rebinds).retain(|label| self.interface_only_is_bound(label));

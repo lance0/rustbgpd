@@ -35,7 +35,8 @@ pub struct RtcNlri {
 }
 
 impl RtcNlri {
-    /// The default (zero-length) RT membership NLRI: matches every RT.
+    /// The default (zero-length) RT membership NLRI: matches every
+    /// two-part Route Target (see [`Self::matches`]).
     pub const DEFAULT: Self = Self {
         origin_as: 0,
         route_target_bits: 0,
@@ -80,7 +81,8 @@ impl RtcNlri {
     /// matches, even against the default NLRI. Compare the RT prefix bits
     /// after the origin-AS field. The origin AS identifies the source of
     /// membership information (§3.1), not the RT's global administrator.
-    /// A /32 membership has no RT bits and covers every Route Target.
+    /// The default NLRI and a /32 membership, which has no RT bits, cover every
+    /// two-part Route Target.
     #[must_use]
     pub fn matches(&self, rt: ExtendedCommunity) -> bool {
         if rt.route_target().is_none() || self.prefix_len > 96 {

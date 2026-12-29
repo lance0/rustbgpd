@@ -995,7 +995,7 @@ effective-impact view:
   `[global.telemetry.grpc_*]` listener config (including TLS / mTLS),
   `[rpki]`, `[bmp]`, `[mrt]`, unsupported EVPN shapes, and
   `apply_bum_enforcement`. Supported EVPN edits are shape-aware and appear
-  under Reload-applied.
+  under Reload-applied, except the first L2VNI, `advertise_svi_mac` or IP-VRF.
 - **Effectively impacted neighbors (via inheritance)** — every
   neighbor whose resolved import / export chain would move at reload,
   with the upstream change(s) responsible (peer-group / policy /
@@ -1014,6 +1014,10 @@ effective-impact view:
   `.2` term suffixes are preserved. Changed sets, call arguments, term order,
   or other ambiguous structural edits retain the broader reasons; this is
   structural attribution, not a proof of changed route outcomes.
+
+If SIGHUP would reject the candidate, the output lists no reload-applied
+changes: it names the reason and ends with `Plan: the reload is rejected and
+applies nothing`.
 
 Exit codes: `rustbgpd --diff` returns 0 = no actionable changes,
 1 = actionable changes found, 2 = error (bad config, missing file).
@@ -1704,8 +1708,9 @@ L2VNI/IP-VRF/ES shapes, additive build-up, atomic tenant teardown,
 `ip_vrf` relink, and L2VNI-only mixed compositions. Static
 `rustbgpd --diff` is shape-aware: supported EVPN edits appear under
 Reload-applied, while unsupported mixed edits or L3VNI/device/table IP-VRF
-identity changes remain restart-required or rejected. Missing EVPN actors
-or actor convergence failure are runtime outcomes; those pin back to the
+identity changes, and the first L2VNI, `advertise_svi_mac` or IP-VRF, remain
+restart-required or rejected. An actor that failed to start and an actor
+convergence failure are runtime outcomes; those pin back to the
 committed runtime model and are logged. `apply_bum_enforcement` remains
 restart-required because it is a Gate 8b dataplane actor startup flag.
 

@@ -888,6 +888,23 @@ fn a_link_local_neighbor_on_an_impossible_interface_name_is_rejected() {
     }
 }
 
+/// As above; discovery compares this name with the kernel's.
+#[test]
+fn an_interface_only_neighbor_on_an_impossible_interface_name_is_rejected() {
+    for (interface, reason) in [
+        ("sixteen-bytes-00", "15-byte"),
+        ("a/b", "must not contain '/'"),
+        ("eth0:1", "must not contain '/'"),
+        ("..", "must not be '.' or '..'"),
+    ] {
+        let error = rejected(&SWP1.replace("swp1", interface));
+        assert!(error.contains(reason), "{interface}: {error}");
+    }
+    for interface in ["fifteen-bytes-0", "uplink%1"] {
+        parse(&with(&SWP1.replace("swp1", interface))).unwrap();
+    }
+}
+
 /// Counts the events a filter lets through.
 struct EventCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 

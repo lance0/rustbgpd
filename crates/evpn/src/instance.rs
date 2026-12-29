@@ -277,7 +277,7 @@ impl EvpnInstance {
     /// # Errors
     /// Returns [`EvpnInstanceTableError::EmptyRouteTargets`] when
     /// `route_targets` is empty, and [`EvpnInstanceTableError::NonUnicastVtepIp`]
-    /// when `local_vtep_ip` is unspecified, multicast, or loopback.
+    /// when `local_vtep_ip` is unspecified, multicast, loopback, or broadcast.
     pub fn new(
         id: EvpnInstanceId,
         rd: RouteDistinguisher,
@@ -513,12 +513,14 @@ impl std::fmt::Display for EvpnInstance {
 }
 
 /// Reject VTEP source addresses that can't be a real VXLAN tunnel
-/// endpoint: unspecified, multicast, and loopback. Link-local is
+/// endpoint: unspecified, multicast, loopback and broadcast. Link-local is
 /// permitted to support IPv6 link-local VTEP loopbacks if an operator
 /// wants them.
-fn is_unicast_vtep_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_unicast_vtep_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast() && !v4.is_loopback(),
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified() && !v4.is_multicast() && !v4.is_loopback() && !v4.is_broadcast()
+        }
         IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast() && !v6.is_loopback(),
     }
 }
@@ -699,7 +701,7 @@ pub enum EvpnInstanceTableError {
         /// The VNI of the instance being rejected.
         vni: u32,
     },
-    /// `local_vtep_ip` was unspecified, multicast, or loopback.
+    /// `local_vtep_ip` was unspecified, multicast, loopback, or broadcast.
     #[error("EVPN instance with VNI {vni} has non-unicast local_vtep_ip {ip}")]
     NonUnicastVtepIp {
         /// The VNI of the instance being rejected.
@@ -1060,7 +1062,15 @@ mod tests {
 
     #[test]
     fn instance_rejects_non_unicast_vtep_ip() {
-        for bad in ["0.0.0.0", "127.0.0.1", "224.0.0.1", "::", "::1", "ff02::1"] {
+        for bad in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "ff02::1",
+        ] {
             let err = EvpnInstance::new(
                 EvpnInstanceId::new(100).unwrap(),
                 rd("65000:100"),

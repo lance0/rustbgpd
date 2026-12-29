@@ -2096,8 +2096,8 @@ fn gnmi_set_after_a_partial_reload_keeps_the_edits_that_do_not_run() {
     let evpn = lab.effective()["evpn_instances"].clone();
     let diff = lab.config_answer("diff");
     assert_eq!(
-        diff["reload_applied"]["evpn_instances_changed"], true,
-        "{diff}"
+        diff["restart_required"]["evpn_instances_changed"], true,
+        "a reload refused the first L2VNI: {diff}"
     );
 
     lab.gnmi_set(Some("203.0.113.1"), None);

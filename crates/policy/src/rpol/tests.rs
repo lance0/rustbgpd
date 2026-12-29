@@ -10381,6 +10381,9 @@ fn if_nesting_is_capped_at_four_levels() {
         rendered.contains("`if` statements nest more than 4 deep"),
         "{rendered}"
     );
+    // Conditions never fail, so that is no reason to avoid `&&`.
+    assert!(rendered.contains("or split the term"), "{rendered}");
+    assert!(!rendered.contains("fail closed"), "{rendered}");
 
     let chain: String = (0..20)
         .map(|n| format!("if route.med == {n} {{ set local-pref {n} }}"))

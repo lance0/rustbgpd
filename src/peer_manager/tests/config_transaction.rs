@@ -2354,6 +2354,38 @@ async fn first_fib_table_needs_a_restart_only_without_a_reconciler() {
     }
 }
 
+/// The EVPN actors start only for the startup config. If they run, an L2VNI
+/// can come back after the last one was deleted; if not, the first one needs a
+/// restart, and no output may call it hot-applied.
+#[tokio::test]
+async fn first_l2vni_needs_a_restart_only_without_its_actors() {
+    let empty = load_test_config(RR_TRANSACTION_TOML);
+    let with_l2vni = load_test_config(&format!(
+        "{RR_TRANSACTION_TOML}\n[[evpn_instances]]\nvni = 100\nrd = \"65001:100\"\n\
+         route_targets = [\"65001:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n"
+    ));
+    let candidate = toml::to_string_pretty(&with_l2vni).unwrap();
+    for (startup, running) in [(&with_l2vni, true), (&empty, false)] {
+        let mut mgr = derived_rr_transaction_manager_with(startup.clone());
+        mgr.current_config = empty.clone();
+        let diff = mgr.diff_runtime_config(&candidate).unwrap();
+        assert_eq!(diff.has_restart_required_changes, !running);
+        let plan = mgr
+            .plan_config_transaction(&candidate, None, true)
+            .await
+            .unwrap();
+        for text in [&diff.human_text, &plan.diff.human_text] {
+            assert_eq!(text.contains("hot-applied"), running, "{text}");
+        }
+        assert_eq!(
+            (plan.restart_required_sections.iter()).any(|s| s == "[[evpn_instances]]"),
+            !running,
+            "{:?}",
+            plan.restart_required_sections
+        );
+    }
+}
+
 /// A genuine explicit `[global].cluster_id` edit stays restart-required.
 #[tokio::test]
 async fn transaction_explicit_cluster_id_change_is_still_restart_required() {

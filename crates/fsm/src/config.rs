@@ -100,8 +100,9 @@ pub struct PeerConfig {
     pub send_hold_time: u32,
     /// Base connect-retry timer in seconds. Use a positive value; the default
     /// is 120 seconds (RFC 4271 §10). Normal exponential backoff is capped
-    /// at 300 seconds. Zero produces zero-second timer actions rather than
-    /// disabling retries. The FSM does not validate this field.
+    /// at 300 seconds. Zero does not disable retries: the first two TCP
+    /// connection failures still wait one second, and later retries produce
+    /// zero-second timer actions. The FSM does not validate this field.
     pub connect_retry_secs: u32,
     /// Address families to advertise in OPEN capabilities. IPv4 unicast is
     /// suppressed when [`Self::disable_ipv4_unicast`] is set.

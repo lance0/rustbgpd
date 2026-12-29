@@ -251,9 +251,9 @@ impl PeerManager {
         // configured while enforcing it on no socket.
         if group.md5_password.is_some() || group.ttl_security == Some(true) {
             return Err(DynamicRangeError::Precondition(format!(
-                "peer_group {peer_group:?} sets md5_password or ttl_security, which are \
-                 enforced on the startup-pinned BGP listener and cannot be installed at \
-                 runtime; restart rustbgpd with an updated configuration"
+                "peer_group {peer_group:?} sets md5_password or ttl_security, which only a \
+                 config reload can install on the BGP listener; add the range to the config \
+                 file and reload it (SIGHUP)"
             )));
         }
 

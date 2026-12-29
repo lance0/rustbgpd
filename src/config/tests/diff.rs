@@ -3824,3 +3824,182 @@ discard_path_attributes = [8]
     assert_eq!(json["reload_applied"], serde_json::json!({}));
     assert_eq!(json["sighup_reload"]["route"], "rejected");
 }
+
+/// A reload that is refused for a mix of families applies nothing, so no
+/// output may show a plan of applied changes beside the refusal.
+#[test]
+fn a_rejected_reload_shows_no_applied_changes() {
+    let old = parse(&format!(
+        "{}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 100\nfamilies = [\"ipv4_unicast\"]\n",
+        valid_toml()
+    ))
+    .unwrap();
+    let mut new = old.clone();
+    new.fib_tables[0].metric += 1;
+    new.neighbors[0].remote_asn = 65003.into();
+    let diff = super::diff_config(&old, &new);
+    assert!(matches!(
+        diff.sighup_route,
+        super::SighupReloadRoute::Rejected { .. }
+    ));
+    assert!(!diff.has_reload_applied_changes());
+    assert!(diff.has_actionable_changes(), "`--diff` must still exit 1");
+
+    let text = super::format_config_diff(&diff);
+    for claim in ["Reload-applied", "hot-applied", "to change", "will reset"] {
+        assert!(!text.contains(claim), "{claim:?} in {text}");
+    }
+    assert!(text.contains("SIGHUP reload route: rejected"), "{text}");
+    assert!(
+        text.ends_with("Plan: the reload is rejected and applies nothing\n"),
+        "{text}"
+    );
+    let json = super::config_diff_json_value(&diff);
+    assert_eq!(json["reload_applied"], serde_json::json!({}));
+    assert_eq!(json["summary"]["neighbors_changed"], 0);
+    assert_eq!(json["summary"]["sessions_will_reset"], 0);
+    assert_eq!(json["has_actionable_changes"], true);
+
+    // A transaction has its own verdict, so its text leaves SIGHUP's out.
+    let mut transaction = super::diff_config(&old, &new);
+    transaction.expect_transaction_resets();
+    let text = super::format_config_diff(&transaction);
+    assert!(text.contains("remote_asn"), "{text}");
+    assert!(!text.contains("rejected"), "{text}");
+
+    // Either edit alone applies.
+    new.fib_tables = old.fib_tables.clone();
+    let text = super::format_config_diff(&super::diff_config(&old, &new));
+    assert!(text.contains("Reload-applied changes:"), "{text}");
+}
+
+/// Markers show where a test case writes a key.
+const WITHOUT_DEFAULTS: &str = r#"
+config_epoch = 2
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+#GLOBAL
+[global.telemetry]
+log_format = "json"
+[global.telemetry.grpc_tcp]
+address = "127.0.0.1:50051"
+token_file = "tests/fixtures/grpc-test-only-operator.token"
+principal = "operator"
+#GRPC
+[security.grpc.roles]
+operator = "operator"
+#TABLES
+[rpki]
+#RPKI
+[[rpki.cache_servers]]
+address = "192.0.2.10:3323"
+[bmp]
+#BMP
+[[bmp.collectors]]
+address = "192.0.2.11:5000"
+[[evpn_instances]]
+vni = 100
+rd = "65001:100"
+route_targets = ["65001:100"]
+local_vtep_ip = "10.0.0.1"
+[[ethernet_segments]]
+esi = "00:00:00:00:00:00:00:00:00:01"
+member_vnis = [100]
+originator_ip = "10.0.0.1"
+interface = "bond0"
+#ES
+[[fib_tables]]
+name = "edge"
+table_id = 1000
+metric = 100
+families = ["ipv4_unicast"]
+#FIB
+"#;
+
+/// Writing out a default value, or leaving one out again, changes nothing.
+#[test]
+fn a_written_default_value_is_no_change() {
+    let load = |edits: &[(&str, &str)]| {
+        let mut toml = WITHOUT_DEFAULTS.to_string();
+        for (marker, text) in edits {
+            assert!(toml.contains(marker), "{marker}");
+            toml = toml.replacen(marker, text, 1);
+        }
+        parse_strict(&toml).unwrap_or_else(|error| panic!("{edits:?}: {error}"))
+    };
+    let short = load(&[]);
+    let socket = format!(
+        "[global.telemetry.grpc_uds]\npath = \"{}\"\nmode = 384\nmax_tier = \"operator_only\"\n",
+        short.default_grpc_uds_path().display()
+    );
+    // Marker, the default value written out, and another value.
+    for (marker, default, other) in [
+        (
+            "#GLOBAL",
+            "dynamic_neighbor_limit = 100",
+            "dynamic_neighbor_limit = 99",
+        ),
+        (
+            "#GLOBAL",
+            "fast_external_failover = true",
+            "fast_external_failover = false",
+        ),
+        ("#GLOBAL", "worker_threads = 0", "worker_threads = 3"),
+        (
+            "#TABLES",
+            "[global.unnumbered]\nrouter_advertisements = true\nra_interval_secs = 10",
+            "[global.unnumbered]\nra_interval_secs = 11",
+        ),
+        (
+            "#GRPC",
+            "max_tier = \"operator_only\"",
+            "max_tier = \"read\"",
+        ),
+        (
+            "#TABLES",
+            &socket,
+            "[global.telemetry.grpc_uds]\nenabled = false\n",
+        ),
+        (
+            "#RPKI",
+            "max_records_per_cache = 4000000\nmax_records_total = 10000000",
+            "max_records_per_cache = 3999999",
+        ),
+        ("#BMP", "sys_name = \"rustbgpd\"", "sys_name = \"edge\""),
+        ("#BMP", "sys_name = \"\"", "sys_name = \" \""),
+        (
+            "#ES",
+            "recovery_delay_seconds = 30",
+            "recovery_delay_seconds = 31",
+        ),
+        ("#FIB", "maximum_paths = 1", "maximum_paths = 2"),
+    ] {
+        let long = load(&[(marker, default)]);
+        for (old, new) in [(&short, &long), (&long, &short)] {
+            let diff = super::diff_config(old, new);
+            assert!(
+                !diff.has_any_changes(),
+                "{default}: {}",
+                super::format_config_diff(&diff)
+            );
+            assert!(super::classify_config_transaction_v1(&diff).is_noop());
+        }
+        for old in [&short, &long] {
+            let diff = super::diff_config(old, &load(&[(marker, other)]));
+            assert!(diff.has_any_changes(), "{other}");
+        }
+    }
+
+    // A written default beside a real edit in the same table is not listed.
+    let diff = super::diff_config(
+        &short,
+        &load(&[(
+            "#RPKI",
+            "max_records_per_cache = 9\nmax_records_total = 10000000",
+        )]),
+    );
+    let fields: Vec<_> = diff.rpki_changes.iter().map(|c| &c.field).collect();
+    assert_eq!(fields, ["max_records_per_cache"]);
+}

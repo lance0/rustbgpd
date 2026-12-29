@@ -1549,9 +1549,7 @@ impl<'a> Checker<'a> {
                 )
                 .with_note(
                     "every level conjoins another guard into each branch; use `else if` \
-                     or split the term (`&&` also joins conditions, but its operands may \
-                     evaluate in either order, so it cannot stand in for nesting when an \
-                     operand can fail closed)",
+                     or split the term",
                 ),
             );
         }

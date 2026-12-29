@@ -258,7 +258,7 @@ local_vtep_ip = "10.0.0.100"
 "#,
     ))
     .unwrap();
-    let diff = diff_config(&old, &new);
+    let diff = diff_config_running(&old, &new, EvpnActors::of(&new), |_, _| false);
     let class = classify_config_transaction_v1(&diff);
 
     assert_eq!(
@@ -269,6 +269,11 @@ local_vtep_ip = "10.0.0.100"
     assert!(class.supported_sections.is_empty(), "{class:?}");
     assert_eq!(class.unsupported_sections, vec!["EVPN runtime coordinator"]);
     assert!(class.restart_required_sections.is_empty(), "{class:?}");
+
+    // Without the actors, the plan names the restart instead.
+    let class = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert!(!class.is_committable());
+    assert_eq!(class.restart_required_sections, vec!["[[evpn_instances]]"]);
 }
 
 #[test]

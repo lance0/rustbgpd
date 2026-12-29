@@ -88,6 +88,9 @@ fn bmp_monitor_loc_rib_accepted() {
 fn bmp_empty_monitor_rejected() {
     let err = parse(&bmp_toml("monitor = []")).unwrap_err();
     assert!(matches!(err, ConfigError::InvalidBmpCollector { .. }));
+    for view in ["rib_in_pre", "rib_out_post", "loc_rib"] {
+        assert!(err.to_string().contains(view), "{view}: {err}");
+    }
 }
 
 #[test]

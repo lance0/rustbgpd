@@ -342,10 +342,13 @@ interface = "eth1"
 }
 
 #[test]
-fn ethernet_segment_rejects_empty_or_overlong_interface() {
+fn ethernet_segment_rejects_an_impossible_interface_name() {
     for (interface, needle) in [
         ("\"\"", "must not be empty"),
-        ("\"a-name-longer-than-ifnamsiz\"", "IFNAMSIZ"),
+        ("\"a-name-longer-than-ifnamsiz\"", "15-byte"),
+        ("\"a/b\"", "must not contain '/'"),
+        ("\"eth 0\"", "must not contain '/'"),
+        ("\"..\"", "must not be '.' or '..'"),
     ] {
         let toml = evpn_toml_with(&format!(
             r#"
@@ -986,6 +989,24 @@ fn evpn_core_isolation_rejects_an_uplink_naming_a_bound_interface() {
     .unwrap();
 }
 
+/// The originator identifies the VTEP in the DF election, so an address that
+/// names no router is refused.
+#[test]
+fn ethernet_segment_rejects_an_unspecified_originator() {
+    let toml = |originator: &str| {
+        core_isolation_toml("bond1", "").replacen(
+            "originator_ip = \"10.0.0.100\"",
+            &format!("originator_ip = \"{originator}\""),
+            1,
+        )
+    };
+    parse(&toml("10.0.0.7")).unwrap();
+    for originator in ["0.0.0.0", "::"] {
+        let error = parse(&toml(originator)).unwrap_err().to_string();
+        assert!(error.contains("does not identify a router"), "{error}");
+    }
+}
+
 #[test]
 fn evpn_core_isolation_bounds_timers_and_requires_a_bound_segment() {
     for (table, needle) in [
@@ -997,11 +1018,12 @@ fn evpn_core_isolation_bounds_timers_and_requires_a_bound_segment() {
             "hold_after_sync_seconds 3601",
         ),
         ("uplinks = [\"eth1\", \"eth1\"]", "duplicate uplink"),
-        ("uplinks = [\"\"]", "not a Linux interface name"),
+        ("uplinks = [\"\"]", "must not be empty"),
+        ("uplinks = [\"a/b\"]", "must not contain '/'"),
         // The final é takes two bytes: 15 characters exceed IFNAMSIZ - 1.
         (
             "uplinks = [\"eth12345678901é\"]",
-            "not a Linux interface name",
+            "exceeds the Linux 15-byte",
         ),
     ] {
         let toml = core_isolation_toml(
