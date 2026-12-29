@@ -238,27 +238,32 @@ impl Rig {
 
     /// The local rules: destination, owner and admission revision.
     async fn rules(&self) -> Vec<(String, String, Option<u64>)> {
-        let mut rules: Vec<_> = self
-            .rib
-            .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest {
-                afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
-                received_peer_address: "0.0.0.0".into(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner()
-            .received_routes
-            .into_iter()
-            .filter_map(|row| row.route)
-            .map(|route| {
-                (
+        let mut rules = Vec::new();
+        let mut request = proto::ListFlowSpecRequest {
+            afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+            received_peer_address: "0.0.0.0".into(),
+            ..Default::default()
+        };
+        loop {
+            let page = self
+                .rib
+                .list_flow_spec_routes(Request::new(request.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            for row in page.received_routes {
+                let route = row.route.unwrap();
+                rules.push((
                     route.components[0].prefix.clone(),
                     route.injection_owner,
                     route.admission_revision,
-                )
-            })
-            .collect();
+                ));
+            }
+            if page.next_page_token.is_empty() {
+                break;
+            }
+            request.page_token = page.next_page_token;
+        }
         rules.sort();
         rules
     }
@@ -795,10 +800,9 @@ async fn the_window_cap_is_resource_exhausted_and_changes_nothing() {
 
 mod vpn_flowspec;
 
-/// Paging is opt-in for guarded rules too: a listing without `page_size`
-/// returns every guarded rule in one reply, past the largest page.
+/// Guarded intent retains its owner and revision across default pages.
 #[tokio::test]
-async fn unpaged_listing_returns_every_guarded_rule_past_the_largest_page() {
+async fn default_pages_return_every_guarded_rule_past_the_largest_page() {
     let rig = Rig::start();
     let rules = rustbgpd_rib::manager::ROUTE_QUERY_MAX_PAGE_SIZE + 1;
     let window = rig.window("ctl", 120).await;
@@ -828,7 +832,8 @@ async fn unpaged_listing_returns_every_guarded_rule_past_the_largest_page() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(best.routes.len(), rules);
-    assert_eq!(best.next_page_token, "");
+    assert_eq!(best.routes.len(), 100);
+    assert_eq!(best.total_count, rules as u64);
+    assert_ne!(best.next_page_token, "");
     rig.stop().await;
 }

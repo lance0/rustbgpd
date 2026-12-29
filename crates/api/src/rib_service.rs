@@ -653,8 +653,7 @@ impl RibService {
     }
 
     /// Received `FlowSpec` rows as listed, each local rule annotated with
-    /// its lease. A page's rows render the source address of the page's RIB
-    /// turn; a whole-view reply's rows the RIB turn that built it.
+    /// its lease. Render source addresses as of the page's RIB turn.
     fn received_flowspec_rows_to_proto(
         &self,
         rows: &[ReceivedFlowSpecRoute],
@@ -671,8 +670,7 @@ impl RibService {
             .collect()
     }
 
-    /// One bounded `ListFlowSpecRoutes` page (`page_size > 0`) under the
-    /// family-page token contract.
+    /// One bounded `ListFlowSpecRoutes` page under the family-page token contract.
     async fn list_flow_spec_routes_page(
         &self,
         req: proto::ListFlowSpecRequest,
@@ -3677,85 +3675,7 @@ impl proto::rib_service_server::RibService for RibService {
             ));
         }
 
-        if req.page_size != 0 {
-            return self.list_flow_spec_routes_page(req).await;
-        }
-        if !req.page_token.is_empty() {
-            return Err(Status::invalid_argument("page_token requires page_size"));
-        }
-
-        // Family narrowing runs inside the RIB task, so a single-family
-        // listing never costs a copy of the other family's rows.
-        let family = req.afi_safi;
-        if !req.received_peer_address.is_empty() {
-            let key = crate::peer_selector::require_neighbor(
-                "received_peer_address",
-                &req.received_peer_address,
-                "",
-                self.roster(),
-            )?;
-            let peer = self.rib_peer(&key).await?;
-            let filter = row_filter(true, move |row: &ReceivedFlowSpecRoute| {
-                flowspec_matches_family(&row.route, family)
-            });
-            let matched = rib_manager_read(&self.rib_tx, |reply| {
-                RibUpdate::QueryReceivedFlowSpecRoutes {
-                    peer,
-                    filter,
-                    reply,
-                }
-            })
-            .await?;
-            self.require_known_peer_if_empty(&key, matched.routes.is_empty())
-                .await?;
-            return Ok(Response::new(proto::ListFlowSpecResponse {
-                routes: Vec::new(),
-                received_routes: self
-                    .received_flowspec_rows_to_proto(&matched.routes, &matched.peer_scope),
-                received_view: true,
-                advertised_view: false,
-                ..Default::default()
-            }));
-        }
-        let filter = row_filter(true, move |route: &FlowSpecRoute| {
-            flowspec_matches_family(route, family)
-        });
-
-        let advertised_key = crate::peer_selector::parse_neighbor(
-            "advertised_peer_address",
-            &req.advertised_peer_address,
-            "",
-            self.roster(),
-        )?;
-        let advertised_to = self.optional_rib_peer(advertised_key.as_ref()).await?;
-        let matched = rib_manager_read(&self.rib_tx, |reply| match advertised_to {
-            Some(peer) => RibUpdate::QueryAdvertisedFlowSpecRoutes {
-                peer,
-                filter,
-                reply,
-            },
-            None => RibUpdate::QueryFlowSpecRoutes { filter, reply },
-        })
-        .await?;
-        if let Some(key) = &advertised_key {
-            self.require_known_peer_if_empty(key, matched.routes.is_empty())
-                .await?;
-        }
-
-        let peers = &matched.peer_scope;
-        let routes = matched
-            .routes
-            .iter()
-            .map(|route| flowspec_route_to_proto_in(route, peers))
-            .collect();
-
-        Ok(Response::new(proto::ListFlowSpecResponse {
-            routes,
-            received_routes: Vec::new(),
-            received_view: false,
-            advertised_view: advertised_key.is_some(),
-            ..Default::default()
-        }))
+        self.list_flow_spec_routes_page(req).await
     }
 
     async fn list_received_evpn_routes(
@@ -5430,6 +5350,17 @@ fn format_bitmask_ops(ops: &[rustbgpd_wire::BitmaskMatch]) -> String {
 }
 
 #[cfg(test)]
+fn test_flowspec_page<T>(routes: Vec<T>, peer_scope: PeerScope) -> rustbgpd_rib::RibRowsPage<T> {
+    rustbgpd_rib::RibRowsPage {
+        total: routes.len() as u64,
+        routes,
+        peer_scope,
+        has_more: false,
+        version: RoutePageVersion::default(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use rustbgpd_rib::PeerId;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -5439,7 +5370,6 @@ mod tests {
     use bytes::Bytes;
 
     use rustbgpd_rib::AttrSet;
-    use rustbgpd_rib::update::FlowSpecQueryRows;
     use rustbgpd_wire::{
         Aggregator, AsPath, Ipv4Prefix, Ipv6Prefix, RawAttribute, bgpls::decode_bgpls_vpn_nlri,
     };
@@ -5836,17 +5766,13 @@ mod tests {
                             version: RoutePageVersion::default(),
                         }));
                     }
-                    RibUpdate::QueryReceivedFlowSpecRoutes { reply, .. } => {
-                        let _ = reply.send(FlowSpecQueryRows {
-                            routes: Vec::new(),
-                            peer_scope: rustbgpd_rib::PeerScope::default(),
-                        });
+                    RibUpdate::QueryReceivedFlowSpecRoutesPage { reply, .. } => {
+                        let _ =
+                            reply.send(Ok(test_flowspec_page(Vec::new(), PeerScope::default())));
                     }
-                    RibUpdate::QueryAdvertisedFlowSpecRoutes { reply, .. } => {
-                        let _ = reply.send(FlowSpecQueryRows {
-                            routes: Vec::new(),
-                            peer_scope: rustbgpd_rib::PeerScope::default(),
-                        });
+                    RibUpdate::QueryFlowSpecRoutesPage { reply, .. } => {
+                        let _ =
+                            reply.send(Ok(test_flowspec_page(Vec::new(), PeerScope::default())));
                     }
                     RibUpdate::ExplainEvpnRoute {
                         key,
@@ -10175,10 +10101,11 @@ mod tests {
         let svc = RibService::new(tx);
         let actor = tokio::spawn(async move {
             for afi in [Afi::Ipv4, Afi::Ipv6, Afi::Ipv4] {
-                let RibUpdate::QueryAdvertisedFlowSpecRoutes {
-                    peer,
+                let RibUpdate::QueryFlowSpecRoutesPage {
+                    scope: RouteQueryScope::Advertised { peer },
                     filter,
                     reply,
+                    ..
                 } = rx.recv().await.unwrap()
                 else {
                     panic!("expected advertised FlowSpec query");
@@ -10210,24 +10137,17 @@ mod tests {
                 };
                 assert!(!filter(&row));
                 row.afi = afi;
-                if afi == Afi::Ipv6 {
+                let routes = if afi == Afi::Ipv6 {
                     AttrSet::edit(&mut row.attributes, |attrs| {
                         attrs.push(PathAttribute::Communities(vec![(65000 << 16) | 0x002a]));
                     });
-                    reply
-                        .send(FlowSpecQueryRows {
-                            routes: vec![row],
-                            peer_scope: rustbgpd_rib::PeerScope::default(),
-                        })
-                        .unwrap();
+                    vec![row]
                 } else {
-                    reply
-                        .send(FlowSpecQueryRows {
-                            routes: Vec::new(),
-                            peer_scope: rustbgpd_rib::PeerScope::default(),
-                        })
-                        .unwrap();
-                }
+                    vec![]
+                };
+                reply
+                    .send(Ok(test_flowspec_page(routes, PeerScope::default())))
+                    .unwrap();
             }
         });
         for family in [
@@ -10393,10 +10313,11 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let svc = RibService::new(tx);
         let actor = tokio::spawn(async move {
-            let RibUpdate::QueryReceivedFlowSpecRoutes {
+            let RibUpdate::QueryReceivedFlowSpecRoutesPage {
                 peer,
                 filter,
                 reply,
+                ..
             } = rx.recv().await.unwrap()
             else {
                 panic!("expected received FlowSpec query")
@@ -10434,15 +10355,12 @@ mod tests {
                 injection: None,
             };
             let filter = filter.expect("family filter runs in actor");
-            assert!(filter(&row));
+            assert!(filter(&row.route));
             row.route.afi = Afi::Ipv6;
-            assert!(!filter(&row));
+            assert!(!filter(&row.route));
             row.route.afi = Afi::Ipv4;
             reply
-                .send(FlowSpecQueryRows {
-                    routes: vec![row],
-                    peer_scope: rustbgpd_rib::PeerScope::default(),
-                })
+                .send(Ok(test_flowspec_page(vec![row], PeerScope::default())))
                 .unwrap();
         });
         let response = svc
@@ -10548,10 +10466,11 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let svc = RibService::new(tx);
         let actor = tokio::spawn(async move {
-            let RibUpdate::QueryAdvertisedFlowSpecRoutes {
-                peer,
+            let RibUpdate::QueryFlowSpecRoutesPage {
+                scope: RouteQueryScope::Advertised { peer },
                 filter,
                 reply,
+                ..
             } = rx.recv().await.unwrap()
             else {
                 panic!("expected committed advertised query");
@@ -10559,10 +10478,7 @@ mod tests {
             assert_eq!(peer, PeerId::from_addr("2001:db8::1".parse().unwrap()));
             assert!(filter.unwrap()(&row));
             reply
-                .send(FlowSpecQueryRows {
-                    routes: vec![row],
-                    peer_scope: rustbgpd_rib::PeerScope::default(),
-                })
+                .send(Ok(test_flowspec_page(vec![row], PeerScope::default())))
                 .unwrap();
         });
         let response = svc
@@ -10675,27 +10591,27 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let svc = RibService::new(tx);
         let actor = tokio::spawn(async move {
-            let RibUpdate::QueryFlowSpecRoutes { filter, reply } = rx.recv().await.unwrap() else {
+            let RibUpdate::QueryFlowSpecRoutesPage {
+                scope: RouteQueryScope::Best,
+                filter,
+                reply,
+                ..
+            } = rx.recv().await.unwrap()
+            else {
                 panic!("ordinary listing must use selected query")
             };
             assert!(filter.is_some());
             reply
-                .send(FlowSpecQueryRows {
-                    routes: Vec::new(),
-                    peer_scope: rustbgpd_rib::PeerScope::default(),
-                })
+                .send(Ok(test_flowspec_page(Vec::new(), PeerScope::default())))
                 .unwrap();
-            let RibUpdate::QueryReceivedFlowSpecRoutes { filter, reply, .. } =
+            let RibUpdate::QueryReceivedFlowSpecRoutesPage { filter, reply, .. } =
                 rx.recv().await.unwrap()
             else {
                 panic!("expected received query")
             };
             assert!(filter.is_some());
             reply
-                .send(FlowSpecQueryRows {
-                    routes: Vec::new(),
-                    peer_scope: rustbgpd_rib::PeerScope::default(),
-                })
+                .send(Ok(test_flowspec_page(Vec::new(), PeerScope::default())))
                 .unwrap();
         });
         for received in [false, true] {
@@ -10720,6 +10636,7 @@ mod tests {
                     received_routes: Vec::new(),
                     received_view: received,
                     advertised_view: false,
+                    page_version: Some(proto::RoutePageVersion::default()),
                     ..Default::default()
                 }
             );

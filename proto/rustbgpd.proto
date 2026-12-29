@@ -3049,9 +3049,7 @@ message ListRoutesRequest {
   // link-local neighbor needs its scope (see "Neighbor selectors").
   string neighbor_address = 1;
   AddressFamily afi_safi = 2;
-  // Zero defaults to 100 routes, unlike FlowSpec and keyset neighbor lists
-  // where zero requests the full view. Generic clients should set a positive
-  // page_size and follow next_page_token until empty.
+  // Zero defaults to 100 routes. Follow next_page_token until empty.
   uint32 page_size = 3;
   // Opaque, process-local continuation returned by next_page_token. The token
   // is bound to this RPC's exact route scope, canonical filter semantics,
@@ -5054,6 +5052,9 @@ message AddFlowSpecRequest {
   // repeated; the daemon does not reorder them. Out-of-order or duplicate
   // types, and a rule encoding to more than 4095 NLRI bytes, return
   // INVALID_ARGUMENT, as does a value wider than its component's field.
+  // On adds only, INVALID_ARGUMENT also covers incompatible headers: ICMP
+  // type/code with ports or TCP flags, a protocol selector excluding the
+  // required protocol, or a transport field restricted to non-first fragments.
   repeated FlowSpecComponent components = 2;
   // Every entry must set a supported oneof action. An entry with no action
   // set, including one an older daemon cannot decode from a newer client,
@@ -5381,11 +5382,9 @@ message ListFlowSpecRequest {
   // peer. A full channel leaves the previous committed rows until dirty resync;
   // this view does not prove remote acceptance, installation or enforcement.
   string advertised_peer_address = 3;
-  // 0 returns the whole selected view in one response, as before paging
-  // existed; page_token must then be empty. Otherwise at most page_size rows
-  // (values above 1000 clamp), ordered by AFI, then global before RD-scoped
-  // rules by RD, then rule, source and path ID. A rule set near the client's
-  // gRPC message limit needs paging.
+  // Zero defaults to 100 routes; values above 1000 clamp to 1000. Order:
+  // AFI, then global before RD-scoped rules by RD, then rule, source and
+  // path ID. Follow next_page_token until empty.
   uint32 page_size = 4;
   // next_page_token of the previous page; empty for the first page. Opaque
   // and process-local: it binds the view, peer and afi_safi (a different
@@ -5430,18 +5429,13 @@ message ListFlowSpecResponse {
   // True acknowledges advertised mode, including an empty table. Clients must
   // check this: older servers ignore the selector and return Loc-RIB rows.
   bool advertised_view = 4;
-  // Opaque continuation; empty when the listing is complete, and always
-  // empty when page_size was 0. A server that predates paging ignores
-  // page_size and returns the whole view with this empty.
+  // Opaque continuation; empty when the listing is complete.
   string next_page_token = 5;
   // Rows the whole walk returns: the same view, peer and afi_safi (every RD
   // of a VPN family), counted in the RIB turn that drew page_version, so
-  // it is the walk's size at that version, independent of the cursor. Set
-  // only when page_size > 0. A reply with 0 here and no next_page_token
-  // holds the whole set: the view is empty, page_size was 0, or the server
-  // predates paging.
+  // it is the walk's size at that version, independent of the cursor.
   uint64 total_count = 6;
-  // Consistency fence of this page; set only when page_size > 0. Opaque as
+  // Consistency fence of this page. Opaque as
   // in RoutePageVersion, but drawn from FlowSpec's own table and export
   // versions: never compare it with a unicast or family page's version.
   RoutePageVersion page_version = 7;

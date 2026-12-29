@@ -95,10 +95,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - **Repeated UPDATEs (RFC 4271 §9.2).** A `LOCAL_PREF` change alone can
   trigger another announcement even though rustbgpd omits that attribute
   on eBGP. Compare the advertised paths before counting route changes.
-- **FlowSpec (RFC 8955 §4.2).** rustbgpd can propagate a rule that combines
-  a port with an ICMP type. No packet can match both, but the rule can use
-  downstream filter space. Check combinations at the source and use
-  separate rules for distinct protocols.
+- **FlowSpec (RFC 8955 §4.2, RFC 8956 §3).** The [injection API](api.md#flowspec-injection-contract)
+  rejects incompatible headers such as a port with an ICMP type. A peer
+  can still send that combination. The rule can use downstream filter
+  space even though no packet can match it.
 - **BGP-LS (RFC 9552 §§8.1.2, 8.2.3, 8.2.5).** There is no per-neighbor
   rate limit on announcements or withdrawals, including the recommended
   200 per second. Table limits do not prevent bursts. Pace changes at the

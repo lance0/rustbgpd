@@ -691,30 +691,23 @@ families = {json.dumps(fams)}
                 assert page.advertised_view and not page.received_view
             else:
                 assert not page.received_view and not page.advertised_view
-            if page_size == 0:
-                assert page.next_page_token == "" and not page.HasField("page_version")
-                assert page.total_count == 0
-            else:
-                assert len(chunk) <= page_size, ("page exceeds page_size", len(chunk), page_size)
-                assert page.HasField("page_version"), page
-                if total is None:
-                    total = page.total_count
-                else:
-                    assert total == page.total_count
-                if version is not None:
-                    assert version == page.page_version, (version, page.page_version)
+            assert len(chunk) <= (page_size or 100), ("page exceeds page_size", len(chunk), page_size)
+            assert page.HasField("page_version"), page
+            if total is None:
+                total = page.total_count
                 version = page.page_version
+            else:
+                assert total == page.total_count
+                assert version == page.page_version, (version, page.page_version)
             if page.next_page_token:
                 assert chunk, ("continuation token on empty page", page)
             rows.extend(chunk)
             if not page.next_page_token:
                 break
-            assert page_size > 0
             req.page_token = page.next_page_token
-        if page_size:
-            assert total == len(rows), (total, len(rows))
-            groups = [r.afi_safi for r in rows]
-            assert groups == sorted(groups), ("AFI order", groups)
+        assert total == len(rows), (total, len(rows))
+        groups = [r.afi_safi for r in rows]
+        assert groups == sorted(groups), ("AFI order", groups)
         return rows
 
     def _compare_flow_rows(self, rows, wanted, mode, world):

@@ -76,7 +76,7 @@ add("ListRouteEvents", "all", limit=4096)
 add("ListRouteEvents", "neighbor", neighbor_address=P1, limit=4096)
 add("ListRouteEvents", "prefix", prefix=PFX, prefix_length=PLEN, limit=1000)
 add("ListRouteEvents", "family", afi_safi=A4, limit=1000)
-add("ListFlowSpecRoutes", "all", page_size=0); add("ListFlowSpecRoutes", "paged", page_size=100)
+add("ListFlowSpecRoutes", "default", page_size=0); add("ListFlowSpecRoutes", "paged", page_size=100)
 add("ListFlowSpecRoutes", "received_n1", received_peer_address=P1, afi_safi=FS4, page_size=100)
 add("ListFlowSpecRoutes", "advertised_n5", advertised_peer_address=P5, afi_safi=FS4, page_size=100)
 for m, p in (("ListReceivedEvpnRoutes", P1), ("ListAdvertisedEvpnRoutes", P5)):

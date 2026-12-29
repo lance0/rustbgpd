@@ -53,19 +53,17 @@ def listing(rib, expected, peer, family, size, owners):
         if peer == LOCAL:
             assert all(item.selected for item in page.received_routes)
             chunk = [item.route for item in page.received_routes]
-        if size:
-            assert page.HasField('page_version') and page.total_count == len(wanted), (peer, family, page, wanted)
-            assert len(chunk) <= size and (version is None or version == page.page_version)
-            version = page.page_version
+        assert page.HasField('page_version') and page.total_count == len(wanted), (peer, family, page, wanted)
+        assert len(chunk) <= (size or 100) and (version is None or version == page.page_version)
+        version = page.page_version
         rows.extend(chunk)
         if not page.next_page_token:
             break
-        assert size and chunk and len(rows) < len(wanted)
+        assert chunk and len(rows) < len(wanted)
         req.page_token = page.next_page_token
     # Cursor order groups by AFI and RD. It is not packet-match precedence.
-    if size:
-        groups = [order(r)[:2] for r in rows]
-        assert groups == sorted(groups), groups
+    groups = [order(r)[:2] for r in rows]
+    assert groups == sorted(groups), groups
     assert len(rows) == len(wanted), (peer, family, rows, wanted)
     for r, row in zip(sorted(wanted, key=order), sorted(rows, key=order)):
         check_row(r, row)
@@ -91,15 +89,9 @@ def action(a):
     return ('copy-to-ip=' if v.copy else 'redirect-to-ip=') + v.address
 
 
-def check_cli(cli, family, rows, paged):
+def check_cli(cli, family, rows):
     actual = cli('flowspec', *(['-a', NAMES[family]] if family else []))
     assert len(actual) == len(rows), (actual, rows)
-    def priority(item):
-        return order(pb.FlowSpecRouteEntry(afi_safi=next(f for f in NAMES if NAMES[f] == item['afi_safi']),
-                     rd=item.get('rd', ''), components=item['component_details']))
-    if not paged:
-        actual.sort(key=priority)
-        rows.sort(key=order)
     for item, r in zip(actual, rows):
         assert item['afi_safi'] == NAMES[r.afi_safi] and item['peer_address'] == LOCAL
         assert item['component_details'] == [dict(type=c.type, prefix=c.prefix, value=c.value, offset=c.offset)

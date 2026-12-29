@@ -203,7 +203,7 @@ families = {json.dumps([NAMES[f] for f in families])}
             for family in (0, 13, 14):
                 rows = listing(self.rib, expected, peer, family, size, self.owners)
                 if not peer and family == cli_family:
-                    check_cli(self.cli, family, rows, size > 0)
+                    check_cli(self.cli, family, rows)
         eventually(lambda: None if self.events == self.expected else (self.events, self.expected))
 
     def batch(self, rules):
