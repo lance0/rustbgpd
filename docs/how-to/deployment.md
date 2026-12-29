@@ -2078,6 +2078,17 @@ does not prove the other end switched.
 | API server key, certificate or client CA bundle | Replace files at the same paths and send SIGHUP. Rebuild clients with their new identity and trust roots. | Test fresh connections with both identities. Check [certificate dates and handshake logs](../reference/operations.md#native-grpc-certificate-expiry), not a running `WatchEvents` stream. |
 | [RTR](../reference/configuration.md#transport-authentication) MD5 or TCP-AO | Coordinate with the cache and restart rustbgpd. Native RTR uses TCP, not TLS or SSH. | Check `rbgp rpki caches` for a new accepted data set. A key mismatch prevents the handshake. |
 
+Tested client-side commands for BGP key rotation:
+
+- **TCP MD5:** update the peer password and send SIGHUP on rustbgpd:
+  - Nokia SR Linux 26.7.2: `set / network-instance default protocols bgp group <group> authentication password <new>` (then `commit now`)
+  - Juniper cJunos Evolved 25.2R1.8-EVO: `set protocols bgp group <group> authentication-key <new>` (then `commit`)
+  - FRR 10.7.1: `neighbor <addr> password <new>`
+- **TCP-AO planned rotation with Juniper cJunos Evolved 25.2R1.8-EVO** (`hmac-sha-1-96` matching `hmac(sha1)`, with `send-id`/`recv-id` reversed relative to rustbgpd):
+  1. Add the successor key with a future `start-time` (receive-only) on Junos (`set security authentication-key-chains key-chain <chain> key <new> secret <secret> start-time <future> algorithm ao ao-attribute send-id <peer-send> recv-id <peer-recv> cryptographic-algorithm hmac-sha-1-96 tcp-ao-option enabled`) and as a non-preferred key on rustbgpd, then reload.
+  2. Mark the old key `deprecated = true` and the successor `preferred = true` on rustbgpd and reload (phase enters `awaiting_peer`). On Junos, move the successor's `start-time` into the past after the old key's `start-time` (`set security authentication-key-chains key-chain <chain> key <new> start-time <past-after-old>`) and commit. Once BGP traffic uses the new key, repeat the identical reload on rustbgpd and wait for `idle` with matching desired and applied generations.
+  3. Delete the old key on rustbgpd with a reload and on Junos (`delete security authentication-key-chains key-chain <chain> key <old>`). In testing, the session stayed Established with zero flaps across all three steps.
+
 For a CA change, first trust both roots on each side that checks the
 changing certificates. Reload the server and rebuild client channels.
 Switch the leaf certificates and matching keys, preserving the client's

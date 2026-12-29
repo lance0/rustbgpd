@@ -215,8 +215,14 @@ client:
 rbgp neighbor <client> disable --reason "maintenance"
 ```
 
-The client removes the routes at once, also with notification graceful
-restart (RFC 8538). Check its active paths, then stop the daemon. The
+The client removes the routes at once on RFC 8538 peers that honor Hard Reset
+(`Cease/9`), verified on Juniper cJunos Evolved 25.2R1.8-EVO and FRR 10.7.1.
+Nokia SR Linux 26.7.2 with `graceful-restart admin-state enable` kept stale
+routes (`u*>x`) until `gr_restart_time` expired even after `Cease/9`; to clear
+its paths before stopping the RR, wait out `gr_restart_time` or disable the
+peer on SR Linux
+(`set / network-instance default protocols bgp neighbor <rr> admin-state disable`,
+then `commit now`). Check each client's active paths, then stop the daemon. The
 sessions come back when the daemon starts.
 
 **A short restart.** Clients can keep the routes:
@@ -229,6 +235,14 @@ The command prints how soon the daemon must be back. That time comes from
 `gr_restart_time` and `llgr_stale_time`: with the settings above 7 minutes,
 or 2 where the client did not negotiate LLGR. If the work can take longer,
 run `sudo rbgp prepare-restart --cancel` and use the first procedure.
+In trials, cJunos Evolved 25.2R1.8-EVO advertised the RFC 8538 N-bit by
+default and retained IPv4, IPv6, and VPNv4 routes for
+`gr_restart_time + llgr_stale_time` when
+`family <af> graceful-restart long-lived restarter stale-time` was configured.
+SR Linux 26.7.2 enabled the N-bit with `graceful-restart admin-state enable`
+and did not advertise LLGR (capability 71) even with
+`extended-route-retention` configured, so retention matched `gr_restart_time`
+only.
 
 Read the per-neighbor list from `rbgp prepare-restart`. A dynamic client
 gets a Cease. With plain GR it drops the routes; with `notification
