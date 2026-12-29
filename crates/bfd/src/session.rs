@@ -32,9 +32,8 @@ pub enum SessionError {
 
 /// Static configuration for a session. Intervals are in microseconds.
 ///
-/// This implementation keeps the local intervals fixed for the session's life
-/// (no runtime renegotiation beyond the slow→fast change when coming Up), which
-/// keeps the Poll machinery to the bring-up case only.
+/// The configured intervals stay fixed. The advertised transmit interval
+/// changes when entering or leaving `Up` if the slow floor applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionConfig {
     /// Our discriminator. Must be non-zero and unique per local session.
@@ -45,6 +44,14 @@ pub struct SessionConfig {
     pub required_min_rx_interval_us: u32,
     /// Detection multiplier we advertise (clamped to at least 1).
     pub detect_mult: u8,
+}
+
+/// A Final for the previous interval cannot acknowledge an unsent Poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Poll {
+    Idle,
+    Pending,
+    Sent,
 }
 
 /// A BFD session. Construct with [`Session::new`]; drive with [`Session::handle`];
@@ -64,8 +71,7 @@ pub struct Session {
     /// detection timer (which can't be inferred from the remote's interval
     /// fields, since 0 is a legal advertisement).
     remote_seen: bool,
-    /// We are running a Poll Sequence (sending `P` until we get an `F`).
-    poll_in_progress: bool,
+    poll: Poll,
     /// Last transmit interval we asked the actor to arm (`None` = tx stopped).
     current_tx_interval_us: Option<u32>,
     /// Whether the most recent reason this session is not Up is the remote
@@ -103,7 +109,7 @@ impl Session {
             remote_desired_min_tx_us: 0,
             remote_detect_mult: 1,
             remote_seen: false,
-            poll_in_progress: false,
+            poll: Poll::Idle,
             current_tx_interval_us: Some(tx),
             remote_admin_down: false,
         };
@@ -189,7 +195,7 @@ impl Session {
         self.local_diag = Diagnostic::AdministrativelyDown;
         // This is our own administrative shutdown, not the remote's.
         self.remote_admin_down = false;
-        self.poll_in_progress = false;
+        self.poll = Poll::Idle;
         self.current_tx_interval_us = None;
         vec![
             Action::StateChanged {
@@ -234,6 +240,7 @@ impl Session {
             return Vec::new();
         }
 
+        let old_discriminator = self.remote_discriminator;
         self.remote_seen = true;
         self.remote_discriminator = pkt.my_discriminator;
         self.remote_min_rx_us = pkt.required_min_rx_interval;
@@ -243,36 +250,15 @@ impl Session {
         let mut actions = Vec::new();
 
         // Poll/Final bookkeeping (RFC 5880 §6.8.6).
-        if pkt.final_bit {
-            self.poll_in_progress = false;
+        if pkt.final_bit && self.poll == Poll::Sent {
+            self.poll = Poll::Idle;
         }
 
         let old = self.state;
         let was_remote_admin_down = self.remote_admin_down;
         self.apply_fsm(pkt.state);
-        if self.state != old {
-            // A Poll Sequence exists only while Up (RFC 5880 §6.8.7): leaving
-            // Up ends it, and coming Up starts a fresh one for the fast rate
-            // (RFC 5880 §6.8.3).
-            if old == SessionState::Up && self.state != SessionState::Up {
-                self.poll_in_progress = false;
-            }
-            if self.state == SessionState::Up {
-                self.poll_in_progress = true;
-            }
-            actions.push(Action::StateChanged {
-                old,
-                new: self.state,
-                diagnostic: self.local_diag,
-            });
-        } else if self.remote_admin_down != was_remote_admin_down {
-            // The local state did not move (already Down), but the *reason*
-            // changed: the remote now signals `AdminDown`. RFC 5882 §4.1/§4.2
-            // treats "peer disabled BFD" and "genuine liveness failure"
-            // differently at the coupling layer, so this must be published
-            // even without a local state transition. Otherwise a remote
-            // AdminDown while we are already Down is swallowed and BGP stays
-            // torn down.
+        if self.state != old || self.remote_admin_down != was_remote_admin_down {
+            // RFC 5882 §4.2: report a change in cause even while still Down.
             actions.push(Action::StateChanged {
                 old,
                 new: self.state,
@@ -288,15 +274,32 @@ impl Session {
             });
         }
 
-        // Re-arm the transmit timer only when the interval actually changed.
-        self.sync_tx_timer(&mut actions);
+        self.update_tx(old, old_discriminator, pkt.poll, &mut actions);
+        actions
+    }
 
-        // Respond to a Poll immediately with a Final, outside the tx timer.
-        if pkt.poll {
-            actions.push(Action::SendPacket(self.build_packet(false, true)));
+    fn update_tx(
+        &mut self,
+        old: SessionState,
+        old_discriminator: u32,
+        reply: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        // §6.8.3 applies in both directions, even when the peer's receive
+        // interval masks the change in our advertised Desired Min TX.
+        let fast = self.cfg.desired_min_tx_interval_us;
+        if slow_or_fast(old, fast) != slow_or_fast(self.state, fast) {
+            self.poll = Poll::Pending;
         }
 
-        actions
+        // §6.8.7: send changed contents between periodic packets. A Final
+        // carries the change itself. Our own Poll belongs only on scheduled
+        // transmissions (§6.5), never on an extra packet or a Final.
+        let changed = old != self.state || old_discriminator != self.remote_discriminator;
+        if reply || (changed && self.remote_min_rx_us != 0 && self.poll == Poll::Idle) {
+            actions.push(Action::SendPacket(self.build_packet(false, reply)));
+        }
+        self.sync_tx_timer(actions);
     }
 
     fn on_tx_timer(&mut self) -> Vec<Action> {
@@ -304,8 +307,11 @@ impl Session {
             return Vec::new();
         }
         let interval = self.tx_interval_us();
+        if self.poll == Poll::Pending {
+            self.poll = Poll::Sent;
+        }
         vec![
-            Action::SendPacket(self.build_packet(self.poll_in_progress, false)),
+            Action::SendPacket(self.build_packet(self.poll == Poll::Sent, false)),
             Action::StartTimer {
                 kind: TimerKind::Tx,
                 interval_us: interval,
@@ -319,32 +325,25 @@ impl Session {
         }
         // RFC 5880 §§6.8.1, 6.8.18: even if already Down, resume discovery
         // without addressing a restarted peer by its old discriminator.
+        let old_discriminator = self.remote_discriminator;
         self.remote_discriminator = 0;
         self.remote_min_rx_us = 1;
-        if self.state == SessionState::Down {
-            let mut actions = Vec::new();
-            self.sync_tx_timer(&mut actions);
-            return actions;
-        }
         let old = self.state;
-        self.state = SessionState::Down;
-        self.local_diag = Diagnostic::ControlDetectionTimeExpired;
-        // A detection timeout is a genuine liveness failure, not a remote
-        // AdminDown — the BGP coupling must tear the session down.
-        self.remote_admin_down = false;
-        self.poll_in_progress = false;
-        let mut actions = vec![
-            Action::StateChanged {
+        let mut actions = Vec::new();
+        if old != SessionState::Down {
+            self.state = SessionState::Down;
+            self.local_diag = Diagnostic::ControlDetectionTimeExpired;
+            self.remote_admin_down = false;
+            actions.push(Action::StateChanged {
                 old,
                 new: SessionState::Down,
                 diagnostic: self.local_diag,
-            },
-            Action::StopTimer {
+            });
+            actions.push(Action::StopTimer {
                 kind: TimerKind::Detect,
-            },
-        ];
-        // Drop back to the slow transmit rate now that we are no longer Up.
-        self.sync_tx_timer(&mut actions);
+            });
+        }
+        self.update_tx(old, old_discriminator, false, &mut actions);
         actions
     }
 
@@ -511,7 +510,7 @@ mod proofs {
             remote_desired_min_tx_us,
             remote_detect_mult,
             remote_seen,
-            poll_in_progress: false,
+            poll: Poll::Idle,
             current_tx_interval_us: None,
             remote_admin_down: false,
         };
@@ -735,18 +734,54 @@ mod tests {
     }
 
     #[test]
-    fn peer_down_ends_the_poll_sequence() {
-        assert!(!poll_after_leaving_up(Some(SessionState::Down)));
+    fn slow_poll_replaces_outstanding_fast_poll_on_each_exit_from_up() {
+        assert!(poll_after_leaving_up(Some(SessionState::Down)));
+        assert!(poll_after_leaving_up(Some(SessionState::AdminDown)));
+        assert!(poll_after_leaving_up(None));
     }
 
     #[test]
-    fn peer_admin_down_ends_the_poll_sequence() {
-        assert!(!poll_after_leaving_up(Some(SessionState::AdminDown)));
+    fn final_cannot_acknowledge_an_unsent_slow_poll() {
+        let (mut s, _) = bring_up();
+        let _ = s.handle(Event::TxTimerExpires);
+        let mut down = peer(SessionState::Down, cfg().local_discriminator);
+        down.poll = true;
+        let reply = s.handle(Event::PacketReceived(down));
+        assert!(matches!(sent(&reply).as_slice(), [p] if p.final_bit && !p.poll));
+        let mut late = peer(SessionState::Up, cfg().local_discriminator);
+        late.final_bit = true;
+        let _ = s.handle(Event::PacketReceived(late.clone()));
+        assert!(sent(&s.handle(Event::TxTimerExpires))[0].poll);
+        let _ = s.handle(Event::PacketReceived(late));
+        assert!(!sent(&s.handle(Event::TxTimerExpires))[0].poll);
     }
 
     #[test]
-    fn detection_timeout_ends_the_poll_sequence() {
-        assert!(!poll_after_leaving_up(None));
+    fn unchanged_rate_reports_changes_once_without_polling() {
+        const NO_PACKETS: [&ControlPacket; 0] = [];
+        let (mut s, _) = Session::new(SessionConfig {
+            desired_min_tx_interval_us: SLOW_TX_INTERVAL_US,
+            ..cfg()
+        })
+        .unwrap();
+        let mut packet = peer(SessionState::Init, cfg().local_discriminator);
+        let up = s.handle(Event::PacketReceived(packet.clone()));
+        assert!(matches!(sent(&up).as_slice(), [p] if p.state == SessionState::Up && !p.poll));
+        let repeated = s.handle(Event::PacketReceived(packet.clone()));
+        assert_eq!(sent(&repeated), NO_PACKETS);
+        packet.my_discriminator += 1;
+        let updated = s.handle(Event::PacketReceived(packet.clone()));
+        assert_eq!(
+            sent(&updated)[0].your_discriminator,
+            packet.my_discriminator
+        );
+        packet.required_min_rx_interval = 0;
+        packet.state = SessionState::Down;
+        let silent = s.handle(Event::PacketReceived(packet.clone()));
+        assert_eq!(sent(&silent), NO_PACKETS);
+        packet.poll = true;
+        let reply = s.handle(Event::PacketReceived(packet));
+        assert!(matches!(sent(&reply).as_slice(), [p] if p.final_bit && !p.poll));
     }
 
     #[test]
@@ -851,6 +886,33 @@ mod tests {
         assert_eq!(s.handle(Event::PacketReceived(stray)).len(), 0);
         assert_eq!(s.state(), SessionState::Up);
         assert_eq!(s.remote_discriminator(), 0x0000_00BB);
+    }
+
+    #[test]
+    fn rfc5880_changed_state_is_sent_before_the_next_periodic_packet() {
+        let (mut s, _) = Session::new(cfg()).unwrap();
+        let actions = s.handle(Event::PacketReceived(peer(SessionState::Down, 0)));
+        assert_eq!(s.state(), SessionState::Init);
+        assert!(sent(&actions).iter().any(|p| p.state == SessionState::Init));
+    }
+
+    #[test]
+    fn rfc5880_return_to_slow_rate_starts_a_new_poll_sequence() {
+        let (mut s, _) = bring_up();
+        assert!(sent(&s.handle(Event::TxTimerExpires))[0].poll);
+        let mut final_reply = peer(SessionState::Up, cfg().local_discriminator);
+        final_reply.final_bit = true;
+        let _ = s.handle(Event::PacketReceived(final_reply));
+        let fast = s.handle(Event::TxTimerExpires);
+        assert!(!sent(&fast)[0].poll);
+        assert_eq!(sent(&fast)[0].desired_min_tx_interval, 300_000);
+        let _ = s.handle(Event::PacketReceived(peer(
+            SessionState::Down,
+            cfg().local_discriminator,
+        )));
+        let slow = s.handle(Event::TxTimerExpires);
+        assert_eq!(sent(&slow)[0].desired_min_tx_interval, 1_000_000);
+        assert!(sent(&slow)[0].poll);
     }
 
     #[test]

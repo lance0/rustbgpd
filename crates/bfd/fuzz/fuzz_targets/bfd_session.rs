@@ -12,6 +12,7 @@ use rustbgpd_bfd::{
 };
 
 const LOCAL: u32 = 0x0a0a_0a0a;
+const SLOW_TX_INTERVAL_US: u32 = 1_000_000;
 const INTERVALS: [u32; 8] = [
     0,
     1,
@@ -77,6 +78,13 @@ fn next_state(local: SessionState, remote: SessionState) -> SessionState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Poll {
+    Idle,
+    Pending,
+    Sent,
+}
+
 fn detect_timer(actions: &[Action]) -> Option<u64> {
     actions.iter().find_map(|action| match action {
         Action::StartTimer {
@@ -100,11 +108,13 @@ fuzz_target!(|data: &[u8]| {
     let (mut session, _) = Session::new(config).expect("nonzero discriminator");
     // The model: our state and what the last accepted packet told us.
     let (mut state, mut peer, mut peer_min_rx) = (SessionState::Down, 0, 1);
-    let mut polling = false;
+    let mut poll = Poll::Idle;
 
     for event in events.as_chunks::<4>().0 {
         let before = state;
+        let old_peer = peer;
         let mut reply_final = false;
+        let mut periodic = false;
         let actions = match event[0] % 8 {
             0..=4 => {
                 let packet = packet(*event);
@@ -114,13 +124,13 @@ fuzz_target!(|data: &[u8]| {
                     assert_eq!(session.state(), state);
                     continue;
                 }
+
+                if packet.final_bit && poll == Poll::Sent {
+                    poll = Poll::Idle;
+                }
                 peer = packet.my_discriminator;
                 peer_min_rx = packet.required_min_rx_interval;
                 state = next_state(state, packet.state);
-                // Section 6.8.7: a poll sequence announces the fast rate on
-                // reaching Up, and a Final bit ends it.
-                polling = state == SessionState::Up
-                    && (before != SessionState::Up || polling && !packet.final_bit);
                 reply_final = packet.poll;
 
                 // Section 6.8.4, below the documented ceiling.
@@ -137,38 +147,47 @@ fuzz_target!(|data: &[u8]| {
             }
             5 | 6 if event[1] & 1 == 0 => {
                 let actions = session.handle(Event::TxTimerExpires);
-                // Section 6.8.7: no periodic packets for a peer that asks
-                // for none, and none once we are administratively down.
-                let silent = peer_min_rx == 0 || state == SessionState::AdminDown;
-                let expected = match actions.as_slice() {
-                    [] => silent,
-                    [
-                        Action::SendPacket(_),
-                        Action::StartTimer {
-                            kind: TimerKind::Tx,
-                            ..
-                        },
-                    ] => !silent,
-                    _ => false,
-                };
-                assert!(expected, "periodic transmission: {actions:?}");
+                periodic = peer_min_rx != 0 && state != SessionState::AdminDown;
+                if periodic {
+                    if poll == Poll::Pending {
+                        poll = Poll::Sent;
+                    }
+                    assert!(matches!(
+                        actions.as_slice(),
+                        [
+                            Action::SendPacket(_),
+                            Action::StartTimer {
+                                kind: TimerKind::Tx,
+                                ..
+                            }
+                        ]
+                    ));
+                } else {
+                    assert!(actions.is_empty());
+                }
                 actions
             }
             5 | 6 => {
-                // Section 6.8.4, and 6.8.1 for the forgotten peer.
                 if state != SessionState::AdminDown {
                     (state, peer, peer_min_rx) = (SessionState::Down, 0, 1);
-                    polling = false;
                 }
                 session.handle(Event::DetectTimerExpires)
             }
             _ => {
                 state = SessionState::AdminDown;
-                polling = false;
+                poll = Poll::Idle;
                 session.administratively_down()
             }
         };
 
+        // Section 6.8.3: crossing Up changes the advertised rate in either
+        // direction if the one-second floor applies.
+        if state != SessionState::AdminDown
+            && (before == SessionState::Up) != (state == SessionState::Up)
+            && config.desired_min_tx_interval_us < SLOW_TX_INTERVAL_US
+        {
+            poll = Poll::Pending;
+        }
         assert_eq!(session.state(), state, "state after {before:?}");
         let mut changes = actions.iter().filter_map(|action| match action {
             Action::StateChanged { old, new, .. } => Some((*old, *new)),
@@ -180,20 +199,24 @@ fuzz_target!(|data: &[u8]| {
         // A repeated report may only tell why the session is still down.
         assert!(changes.all(|change| change == (SessionState::Down, SessionState::Down)));
 
-        let mut finals = 0;
+        let changed = (before, old_peer) != (state, peer);
+        let report =
+            changed && poll == Poll::Idle && (peer_min_rx != 0 || state == SessionState::AdminDown);
+        let mut packets = 0;
         for action in &actions {
             match action {
                 Action::SendPacket(sent) => {
-                    finals += usize::from(sent.final_bit);
-                    assert!(!(sent.poll && sent.final_bit));
-                    assert_eq!(sent.poll, polling && !sent.final_bit, "poll sequence");
+                    packets += 1;
+                    assert_eq!(sent.final_bit, reply_final);
+                    assert_eq!(sent.poll, periodic && poll == Poll::Sent);
                     assert_eq!(
                         (sent.state, sent.my_discriminator, sent.your_discriminator),
                         (state, LOCAL, peer)
                     );
-                    // Section 6.8.3: at most one packet a second until Up.
-                    let slow = state != SessionState::Up;
-                    assert!(!slow || sent.desired_min_tx_interval >= 1_000_000);
+                    assert!(
+                        state == SessionState::Up
+                            || sent.desired_min_tx_interval >= SLOW_TX_INTERVAL_US
+                    );
                 }
                 Action::StartTimer {
                     kind: TimerKind::Tx,
@@ -202,7 +225,7 @@ fuzz_target!(|data: &[u8]| {
                     let floor = if state == SessionState::Up {
                         1
                     } else {
-                        1_000_000
+                        SLOW_TX_INTERVAL_US
                     };
                     let desired = config.desired_min_tx_interval_us.max(floor);
                     assert_eq!(*interval_us, desired.max(peer_min_rx), "transmit rate");
@@ -210,6 +233,6 @@ fuzz_target!(|data: &[u8]| {
                 _ => {}
             }
         }
-        assert_eq!(finals, usize::from(reply_final), "answers to a poll");
+        assert_eq!(packets, usize::from(periodic || reply_final || report));
     }
 });

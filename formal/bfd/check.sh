@@ -59,7 +59,7 @@ held='s/Holds = .*/Holds = {"b"}/;s/Passive = .*/Passive = {"b"}/;s/Retimes = .*
 
 # Nothing but timer changes and losses, one event more.
 timers="$(only '"lose"');s/Restarts = .*/Restarts = {}/;s/Admins = .*/Admins = {}/;s/Budget = 2/Budget = 3/"
-# Packets overtake each other. The two properties that then do not hold are
+# Packets overtake each other. The properties that then do not hold are
 # not checked.
 overtaken="$(only '"late"');s/Retimes = .*/Retimes = {}/;s/Restarts = .*/Restarts = {}/"
 overtaken+=';/^INVARIANT NoFalseDown/d;/^INVARIANT SlowerWhenAllowed/d'
@@ -75,7 +75,7 @@ start accept settles-held "$held;$settles"
 
 # Shipped bugs.
 start reject silent-after-timeout Settles '"forget-interval"' "$held;$settles"
-start reject poll-after-up PollOnlyWhenUp '"poll-ends-with-up"'
+start reject missing-slow-poll PollOnRateChange '"poll-slow"'
 start reject handshake-timeout FailureOfUp '"report-previous"'
 start reject one-admin-down ShutdownIsNotFailure '"repeat-admin-down"'
 start reject forged-down NoFalseDown '"known-sender"' "$(only '"forge"')"
