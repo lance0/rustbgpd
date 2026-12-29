@@ -2659,7 +2659,7 @@ A large source departure or an accepted export-policy reload build splits its wo
 
 | Source departure | While the job is live |
 | --- | --- |
-| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages, or an EVPN or VPN UPDATE once only VPN and EVPN routes of the source are left. |
+| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE, or an EVPN-only or VPN UPDATE from another peer, can pass between pages (including unicast pages). |
 | Waits | Session changes, commands, other reads and summaries, resyncs, replays, first-group registration and publication, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. An active single-best first-group build still gets one private discovery or repair page after each retirement page and after each admitted route chunk; per-client-best builds wait for the departure and can be restarted by a large one. |
 
 | Accepted reload build | While the job is live |

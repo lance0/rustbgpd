@@ -186,10 +186,9 @@ sudo install -m 0644 share/systemd/rustbgpd-dataplane.conf \
 The man pages and completions are also generated on demand by the
 binaries themselves (`rbgp man`, `rustbgpd --man`,
 `rbgp completions bash|zsh|fish`), so an installed binary can always
-regenerate them. Bash and Zsh complete flags at every command level. Fish
-completes flags only for top-level commands and their direct subcommands;
-for deeper commands such as `rbgp policy chain set-import`, it completes the
-subcommand name but not its flags. All three shells offer `--json-lines`,
+regenerate them. All three shells complete flags at every command level,
+including three-level commands such as `rbgp policy chain set-import` and
+`rbgp rib vpn received`. All three shells offer `--json-lines`,
 `--pager`, and `--json-version` only on command paths where those flags apply.
 
 To pin to a specific tag for reproducibility, swap `latest` for the

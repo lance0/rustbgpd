@@ -158,6 +158,6 @@ rbgp evpn diagnose
 ## Related
 
 - [`../rr-evpn-fabric/`](../rr-evpn-fabric/) — RR-side counterpart
-- [`../../docs/adr/0052-evpn-vtep-foundation.md`](../../docs/adr/0052-evpn-vtep-foundation.md) — boundaries between this slice and the future dataplane crate
+- [`../../docs/adr/0052-evpn-vtep-foundation.md`](../../docs/adr/0052-evpn-vtep-foundation.md) — EVPN VTEP foundation domain model and boundary with `crates/evpn-linux` (later realized in ADR-0054)
 - [`../../docs/project/evpn-enablement.md`](../../docs/project/evpn-enablement.md) — historical Gate 7a / 7b roadmap
 - [`../../docs/reference/known-issues.md`](../../docs/reference/known-issues.md) — `[[evpn_instances]]` SIGHUP semantics

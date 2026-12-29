@@ -179,8 +179,8 @@ backup-via-transit-b
 `applied` is what the gate does now. `observed` is the current condition and
 how long it has held. While a changed condition waits out `settle_time`, the
 settle line reads `pending, 3.1s left (settle_time 5s)`; at startup under RFC
-4724 selection deferral it reads `held by selection deferral`. Add `--json`
-for scripts.
+4724 selection deferral it reads `held by selection deferral (settle_time 5s)`.
+Add `--json` for scripts.
 
 When transit A's default route is withdrawn, the condition reads `absent`
 immediately. After `settle_time`, `bgp_conditional_advertisement_permitted`

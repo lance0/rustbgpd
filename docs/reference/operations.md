@@ -2830,7 +2830,9 @@ remains in Adj-RIB-In, but is excluded from best-path selection and export.
 For unicast, `rbgp rib --prefix <cidr> --explain` reports
 `srv6_sid_invalid`; an exact EVPN selector uses
 `rbgp evpn explain ip-prefix --rd <rd> --prefix <cidr>`. This is distinct from
-an import-policy rejection. VPN has no received-route query.
+an import-policy rejection. For VPN, `rbgp rib vpn received <peer>`
+(`ListVpnRibRoutes` with `view = RECEIVED`) inspects Adj-RIB-In, though VPN
+has no best-path `explain` query reporting `srv6_sid_invalid`.
 
 This is not malformed-attribute handling. A malformed recognized Service TLV
 is treated as withdrawn; a malformed generic Prefix-SID attribute is discarded
@@ -7585,7 +7587,8 @@ not advertise that MAC itself.
   Ordinary GR-stale routes keep their normal best-path rank, including
   Type 2 sticky selection; LLGR-stale routes and routes carrying
   `LLGR_STALE` are least preferred (RFC 4724 §4.2 / RFC 9494 §§4.3–4.4).
-  Unit and integration tests cover the transitions; the
+  Unit and integration tests plus CI qualification M122 (GoBGP 4.12.0, EVPN
+  Types 1–5 RR GR/EoR/LLGR) cover the transitions; the
   [live FRR VTEP restart evidence](../interop.md#p15--evpn-route-reflector-validation-depth)
   remains pending.
 - **Late-joining peer.** A VTEP that connects to a converged RR

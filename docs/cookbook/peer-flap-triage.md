@@ -54,7 +54,7 @@ The cause is one of:
   reason in the description. A valid RFC 9003 shutdown communication
   follows in quotes, with control and non-ASCII characters escaped.
 - A transport cause, such as `TCP reader I/O failure (ConnectionReset)`
-  or `send hold timer expired after 180s (RFC 9687)`.
+  or `send hold timer expired after 180s (RFC 9687, 8/0)`.
 - `closed without NOTIFICATION` when the TCP connection closed with no
   NOTIFICATION in either direction.
 

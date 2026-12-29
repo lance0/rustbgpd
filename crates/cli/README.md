@@ -323,7 +323,7 @@ for monitoring reset behavior, completion evidence, and the five-second bound.
 `complete`, and `omitted` fields in JSON. AS 0 appears only as a sole provider.
 `rpki verify-path`
 requires the **local receiving role** (`none`, `provider`, `customer`, `peer`,
-`route_server`, or `route_server_client`; `route-server`, `rs` and `rs-client`
+`route_server`, or `route_server_client`; `rs` and `rs-client`
 are accepted aliases) and an explicit nonzero neighbor ASN. Only
 `route_server_client` skips the first-AS check; `customer` selects downstream verification.
 The literal path accepts nonzero decimal ASNs and `{ASN ASN}` sets, at most

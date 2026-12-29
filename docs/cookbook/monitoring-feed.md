@@ -283,9 +283,9 @@ signal to reopen the watch and then re-read state (or resubscribe without
 **A BMP collector shows nothing after a network blip.** The daemon
 waits one second after a failed dial, then doubles the delay up to
 `reconnect_interval`. On connection it replays cached Peer Up
-state. It performs a fresh EoR-closed table dump only for collectors with
-`monitor = ["loc_rib"]`. Adj-RIB-In and Adj-RIB-Out have no automatic
-reconnect dump. For a late outbound collector, follow the
+state. It performs a fresh EoR-closed table dump only for the `loc_rib` view
+(any collector whose `monitor` list includes `"loc_rib"`). Adj-RIB-In and
+Adj-RIB-Out have no automatic reconnect dump. For a late outbound collector, follow the
 [outbound capture procedure](paired-route-servers.md#inter-rs-consistency-rbgp-diff-advertised).
 Its experimental `replay-out` operation reannounces the selected peer's routes
 on the live BGP session; successful scheduling alone does not prove a complete
