@@ -331,6 +331,8 @@ let families = self.allocated.collect();'''
                 " and on (instance, vni, mac) ",
                 " + on (instance, vni, mac) ",
             ),
+            # `_other` counts every quarantined MAC that shares the label.
+            ("Time since first recorded move for active quarantines", "} > 0))", "} == 1))"),
             ("Quarantined local Type-2 keys", 'instance=~"$instance"})', 'instance=~"$instance"} == 1)'),
         )
         for title, old, new in mutations:

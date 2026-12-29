@@ -1966,6 +1966,11 @@ fn last_transition_by_peer(
             let retry = dialing(state) && event["old_state"].as_str().is_some_and(dialing);
             let since = match transitions.get(peer) {
                 Some(&(last, since)) if retry && dialing(last) => since,
+                _ if retry => {
+                    // The first dial can precede the returned history window.
+                    transitions.remove(peer);
+                    continue;
+                }
                 _ => time,
             };
             transitions.insert(peer, (state, since));
@@ -10412,6 +10417,11 @@ remote_asn = 65003
         events.push(event("501", "connect", "active"));
         assert_eq!(since(&events, "Active"), Some(100));
         assert_eq!(since(&events, "Connect"), None);
+        // A bounded request can omit the first dial even without ring eviction.
+        for evicted in [false, true] {
+            let clipped = last_transition_by_peer(&events[1..], evicted);
+            assert_eq!(state_entry_time(clipped.get("10.0.0.2"), "Active"), None);
+        }
         events.push(event("531", "active", "connect"));
         assert_eq!(since(&events, "Connect"), Some(100));
 

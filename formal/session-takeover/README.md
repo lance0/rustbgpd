@@ -24,7 +24,7 @@ It starts with an Established session whose routes are in the RIB.
 | `OneSpeaks` | Only the neighbor's primary session is ever Established, so at most one connection speaks for the neighbor. |
 | `KeepsEstablished` | A session that is Established is not closed as the loser of a collision (RFC 4271 §6.8). |
 | `KeepsPrimary` | The primary is not ended for a candidate whose connection was already gone when the manager claimed it. |
-| `TakesNewer` | A newer connection from the neighbor is not refused for an older one from the neighbor that is not Established: not with its own OPEN, and not at accept while the older one is a candidate without an OPEN. The latter holds beside an Established session too. Nor is it refused with its own OPEN for a connection that we opened and that the neighbor has not answered in time. |
+| `TakesNewer` | A newer connection from the neighbor is not refused for an older one from the neighbor that is not Established: not with its own OPEN, and not at accept while the older one is a candidate without an OPEN or one that has ended. The latter holds beside an Established session too. Nor is it refused with its own OPEN for a connection that we opened and that the neighbor has not answered in time. |
 | `WaitsForOpen` | A connection from the neighbor that is still exchanging OPENs is not ended for a newer one that has not sent its own. |
 | `Retained` | A takeover does not lose routes that the end of the old session should retain, including those it had received but not yet delivered. |
 | `NoReturn` | The registration never goes back to a session that another one replaced. |

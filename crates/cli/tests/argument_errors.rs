@@ -30,6 +30,7 @@ fn parser_and_neighbor_usage_errors_exit_usage_before_transport() {
         vec!["neighbor", "fe80::1%eth0%eth1"],
         vec!["neighbor", "192.0.2.1%eth0"],
         vec!["neighbor", "delete"],
+        vec!["neighbor", "--wide", "prefix-limits"],
         vec!["summary", "refresh-out"],
         vec![
             "policy",
@@ -50,6 +51,14 @@ fn parser_and_neighbor_usage_errors_exit_usage_before_transport() {
             !error.contains("cannot reach rustbgpd"),
             "{args:?}: {error}"
         );
+    }
+}
+
+#[test]
+fn evpn_listing_rejects_out_of_range_route_types() {
+    for value in ["0", "7"] {
+        let output = run(&["evpn", "--route-type", value]);
+        assert_eq!(output.status.code(), Some(USAGE), "{output:?}");
     }
 }
 
@@ -85,6 +94,11 @@ fn semantic_argument_errors_keep_exit_one_before_transport() {
     for (args, message) in [
         (vec!["top", "--interval", "0"], "interval must be between"),
         (vec!["top", "--interval", "61"], "interval must be between"),
+        (
+            vec!["events", "watch", "--family", "ipv4_flowspec"],
+            "unicast",
+        ),
+        (vec!["events", "watch", "--family", "linkstate"], "unicast"),
         (
             vec!["policy", "chain", "set-import", "--global"],
             "set-import requires",
@@ -133,6 +147,14 @@ fn semantic_argument_errors_keep_exit_one_before_transport() {
             !error.contains("cannot reach rustbgpd"),
             "{args:?}: {error}"
         );
+    }
+}
+
+#[test]
+fn evpn_history_rejects_out_of_range_route_types() {
+    for value in ["0", "7"] {
+        let output = run(&["events", "evpn", "--route-type", value]);
+        assert_eq!(output.status.code(), Some(USAGE), "{output:?}");
     }
 }
 
@@ -241,6 +263,14 @@ fn removed_flag_spellings_exit_usage_and_name_the_replacement() {
         assert!(output.stdout.is_empty(), "{args:?}");
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains(tip), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn bgpls_listing_rejects_zero_and_oversized_nlri_types() {
+    for value in ["0", "65536"] {
+        let output = run(&["rib", "bgpls", "--nlri-type", value]);
+        assert_eq!(output.status.code(), Some(USAGE), "{output:?}");
     }
 }
 

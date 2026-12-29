@@ -1010,6 +1010,13 @@ pub fn events_watch_filter(
         ));
     }
     validate_route_only_filters(&categories, &event_types, family, prefix.as_deref())?;
+    if family.is_some_and(|f| {
+        f != AddressFamily::Ipv4Unicast as i32 && f != AddressFamily::Ipv6Unicast as i32
+    }) {
+        return Err(CliError::Argument(
+            "events watch supports only ipv4_unicast and ipv6_unicast".into(),
+        ));
+    }
     let (prefix, prefix_length) = parse_optional_prefix_filter(prefix, family)?;
     Ok(EventsWatchFilter {
         categories,

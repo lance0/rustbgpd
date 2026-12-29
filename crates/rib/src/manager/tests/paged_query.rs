@@ -3028,6 +3028,64 @@ fn crowded_add_path_prefix_filter_pages_bound_path_index_visits() {
     assert_eq!(seen, (0..PATH_COUNT).collect::<Vec<_>>());
 }
 
+#[test]
+fn canceled_known_total_prefix_continuation_stops_scanning() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    for addr in [source, Ipv4Addr::new(192, 0, 2, 2)] {
+        let peer = peer_v4(addr);
+        let mut inbound = AdjRibIn::new(peer);
+        for path_id in 0..4096 {
+            let mut route = make_route(prefix, addr);
+            route.path_id = path_id;
+            inbound.insert(route);
+        }
+        inbound.last_unicast_write = manager.route_page_table_version;
+        manager.ribs.insert(peer, inbound);
+    }
+
+    for peer in [Some(peer_v4(source)), None] {
+        let scope = RouteQueryScope::Received { peer };
+        let (reply, mut response) = oneshot::channel();
+        let matches = |route: &crate::route::Route| matches!(route.path_id, 0 | 4095);
+        let filter = crate::update::prefix_route_query_filter_with_total(
+            Prefix::V4(prefix),
+            matches,
+            None,
+            false,
+        );
+        manager.handle_query_routes_page_versioned(scope, Some(&filter), None, None, 1, reply);
+        let first = response.try_recv().unwrap().unwrap();
+        assert!(first.has_more);
+
+        // Close during the scan, before the next matching path.
+        let (reply, receiver) = oneshot::channel();
+        let receiver = std::sync::Mutex::new(Some(receiver));
+        let filter = crate::update::prefix_route_query_filter_with_total(
+            Prefix::V4(prefix),
+            move |route| {
+                drop(receiver.lock().unwrap().take());
+                matches(route)
+            },
+            Some(first.total),
+            false,
+        );
+        let _ = AdjRibIn::take_path_visits();
+        manager.handle_query_routes_page_versioned(
+            scope,
+            Some(&filter),
+            Some(route_query_key(&first.routes[0])),
+            Some(first.version),
+            1,
+            reply,
+        );
+        let visits = AdjRibIn::take_path_visits();
+        assert!((1..=1024).contains(&visits), "{scope:?}: {visits} visits");
+    }
+}
+
 /// A row withdrawn mid-walk ahead of a live cursor stops appearing, and every
 /// row present for the whole walk still appears once, in every scope.
 #[test]

@@ -6085,6 +6085,48 @@ async fn silent_candidate_gives_way_to_a_newer_inbound() {
     }
 }
 
+/// A pending candidate whose task already exited cannot hold off the
+/// neighbor's next connection. One that only does not answer in time stays:
+/// it may be about to establish.
+#[tokio::test]
+async fn dead_pending_inbound_candidate_gives_way_to_a_newer_inbound() {
+    for exited in [true, false] {
+        let (mut mgr, _rib_tx, _rib_rx) = replacement_residual_manager(SessionState::OpenSent);
+        let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let old_id = mgr.allocate_session_id();
+        let (commands, unanswered) = mpsc::channel(8);
+        let unanswered = (!exited).then_some(unanswered);
+        attach_test_pending_inbound(
+            &mut mgr,
+            peer.address,
+            PeerHandle::from_parts(commands, tokio::spawn(async { Ok(()) })),
+            old_id,
+        );
+
+        let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+        mgr.handle_inbound(server, sock(peer.address), None, None)
+            .await;
+
+        let candidate = mgr.peers[&peer]
+            .pending_inbound
+            .as_ref()
+            .unwrap()
+            .session_id;
+        assert_eq!(candidate != old_id, exited);
+        assert_eq!(mgr.peer_key_for_session(candidate), Some(peer.clone()));
+        if exited {
+            assert_eq!(mgr.peer_key_for_session(old_id), None);
+            assert!(matches!(
+                read_bgp_message(&mut client, &mut BytesMut::new()).await,
+                Message::Open(_)
+            ));
+        } else {
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0, "closed unanswered");
+        }
+        drop(unanswered);
+    }
+}
+
 /// A dynamic member's reconnect is promoted only once the old session's
 /// reconnect wait is known. A session that exited or does not answer retires
 /// the member with its candidate, and the neighbor connects again.

@@ -653,6 +653,29 @@ fn defaults_bird_resolves_route_server_switches_independently() {
 }
 
 #[test]
+fn bird_template_interpret_communities_off_is_omitted_on_ibgp_member() {
+    let source = "router id 192.0.2.10;
+        template bgp base { local as 65000; interpret communities off; }
+        protocol bgp internal from base { neighbor 192.0.2.1 as 65000; }
+        protocol bgp external from base { neighbor 192.0.2.2 as 65001; }";
+    let result = import_source(SourceFormat::Bird, "bird.conf", source).unwrap();
+    let doc: toml::Value = toml::from_str(&result.config_toml).unwrap();
+    let peers = doc["neighbors"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    assert!(
+        peers[0].get("interpret_rfc1997").is_none(),
+        "an iBGP member ignores interpret_rfc1997 and must not carry it: {:#?}",
+        peers[0]
+    );
+    assert_eq!(peers[1]["interpret_rfc1997"].as_bool(), Some(false));
+    let text = result.report.render_text();
+    assert!(
+        text.contains("BIRD interpret communities off relays NO_ADVERTISE to every neighbor"),
+        "the source guidance about BIRD interpret communities must stay: {text}"
+    );
+}
+
+#[test]
 fn defaults_frr_profile_respects_explicit_timers() {
     for (profile, hold) in [("", 180), ("traditional", 180), ("datacenter", 9)] {
         let profile_line = if profile.is_empty() {

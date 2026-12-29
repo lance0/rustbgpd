@@ -885,8 +885,9 @@ impl RuntimeConfigPolicyFailureCode {
     }
 
     /// Whether a refusal with this code, raised before any effect, can end
-    /// without a change by the operator: a session or the RIB was busy, or
-    /// its state could not be read in time.
+    /// soon without a change by the operator: a session or the RIB was busy,
+    /// or its state could not be read in time. `StateNonEstablished` is not
+    /// one: the stale routes it waits for can stay for days.
     #[must_use]
     pub const fn is_retryable_refusal(self) -> bool {
         matches!(

@@ -237,7 +237,7 @@ EVPN_TARGETS: dict[tuple[str, str], tuple[str, str]] = {
         "{{instance}} threshold {{action}}/s",
     ),
     ("Time since first recorded move for active quarantines", "A"): (
-        'max by (instance) (clamp_min(time() - evpn_duplicate_mac_first_move_timestamp_seconds{instance=~"$instance"}, 0) and on (instance, vni, mac) (evpn_duplicate_mac_quarantine_active{instance=~"$instance"} == 1))',
+        'max by (instance) (clamp_min(time() - evpn_duplicate_mac_first_move_timestamp_seconds{instance=~"$instance"}, 0) and on (instance, vni, mac) (evpn_duplicate_mac_quarantine_active{instance=~"$instance"} > 0))',
         "{{instance}} since first recorded move",
     ),
     ("Managed netdev state", "A"): (

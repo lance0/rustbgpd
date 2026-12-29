@@ -1394,7 +1394,7 @@ _arguments "${_arguments_options[@]}" : \
 '-a+[BGP-LS family filter\: linkstate (aliases bgpls, bgp_ls) or linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)]:FAMILY:_default' \
 '--family=[BGP-LS family filter\: linkstate (aliases bgpls, bgp_ls) or linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)]:FAMILY:_default' \
 '--neighbor=[Neighbor IP address filter]:NEIGHBOR:_default' \
-'--nlri-type=[NLRI type filter (1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)]:NLRI_TYPE:_default' \
+'--nlri-type=[NLRI type filter (1..=65535; 1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)]:NLRI_TYPE:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
@@ -1415,7 +1415,7 @@ _arguments "${_arguments_options[@]}" : \
 '-a+[BGP-LS family filter\: linkstate (aliases bgpls, bgp_ls) or linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)]:FAMILY:_default' \
 '--family=[BGP-LS family filter\: linkstate (aliases bgpls, bgp_ls) or linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)]:FAMILY:_default' \
 '--neighbor=[Neighbor IP address filter]:NEIGHBOR:_default' \
-'--nlri-type=[NLRI type filter (1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)]:NLRI_TYPE:_default' \
+'--nlri-type=[NLRI type filter (1..=65535; 1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)]:NLRI_TYPE:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
@@ -3408,8 +3408,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '*--category=[Event category filter\: route, session, policy, dataplane, evpn, bfd]:CATEGORIES:_default' \
 '--neighbor=[Neighbor address filter]:NEIGHBOR:_default' \
-'-a+[Address family filter]:FAMILY:_default' \
-'--family=[Address family filter]:FAMILY:_default' \
+'-a+[Address family filter (ipv4_unicast or ipv6_unicast)]:FAMILY:_default' \
+'--family=[Address family filter (ipv4_unicast or ipv6_unicast)]:FAMILY:_default' \
 '--prefix=[Exact prefix filter, e.g. 203.0.113.0/24]:PREFIX:_default' \
 '*--type=[Event type filter (comma-separated)]:EVENT_TYPES:(added withdrawn best_changed policy_filtered state_changed established lost peer_added peer_removed peer_enabled peer_disabled max_prefix_warning notification_sent notification_received policy_changed dataplane_status_changed dataplane_route_installed dataplane_route_withdrawn dataplane_route_failed evpn_added evpn_withdrawn evpn_best_changed bfd_up bfd_down bfd_state_changed stream_lagged)' \
 '--backfill=[Print recent route history before tailing the live stream. Applies only to route-capable event streams. Replays the daemon'\''s process-local route ring, which resets on restart]:BACKFILL:_default' \

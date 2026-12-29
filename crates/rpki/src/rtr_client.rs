@@ -1564,14 +1564,8 @@ impl RtrClient {
         let mut next_query = None;
 
         // A Cache Reset voids the session for the PDUs behind it in the buffer.
-        while let Some(pdu) = self.next_pdu(
-            parse_buf,
-            ResponsePhase::Idle(
-                self.epoch
-                    .filter(|e| !e.full_table_due)
-                    .map(|e| e.session_id),
-            ),
-        )? {
+        let mut identity = self.epoch.map(|epoch| epoch.session_id);
+        while let Some(pdu) = self.next_pdu(parse_buf, ResponsePhase::Idle(identity))? {
             match pdu {
                 RtrPdu::SerialNotify { session_id, serial } => {
                     debug!(
@@ -1580,11 +1574,11 @@ impl RtrClient {
                         serial,
                         "RTR Serial Notify received"
                     );
-                    let query = if self.epoch.map(|e| e.session_id) == Some(session_id) {
-                        self.current_query_kind()
-                    } else {
-                        QueryKind::Reset
-                    };
+                    if self.epoch.is_some_and(|e| e.session_id != session_id) {
+                        // A disconnect before the reply must not revive the old serial.
+                        self.require_full_table();
+                    }
+                    let query = self.current_query_kind();
                     if !matches!(next_query, Some(QueryKind::Reset)) {
                         next_query = Some(query);
                     }
@@ -1598,6 +1592,7 @@ impl RtrClient {
                         "RTR cache reset received while idle, resynchronizing with Reset Query"
                     );
                     self.require_full_table();
+                    identity = None;
                     next_query = Some(QueryKind::Reset);
                 }
                 RtrPdu::ErrorReport { code, text, .. } => {
@@ -2546,7 +2541,7 @@ mod tests {
     /// announcements, and a removal releases it.
     struct Updates {
         rx: mpsc::Receiver<EnhancedVrpUpdate>,
-        _resync: tokio::sync::watch::Sender<crate::vrp_manager::ResyncRequests>,
+        resync: tokio::sync::watch::Sender<crate::vrp_manager::ResyncRequests>,
         held: Option<Reservation>,
     }
 
@@ -2558,7 +2553,7 @@ mod tests {
             CacheUpdateHandle(tx, resync_rx),
             Updates {
                 rx,
-                _resync: resync,
+                resync,
                 held: None,
             },
         )

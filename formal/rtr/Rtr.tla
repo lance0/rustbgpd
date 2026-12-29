@@ -236,10 +236,11 @@ Receive(c, s, e) ==
           [] e[1] = "malformed" -> End(c, r, e)
           [] e[1] = "error" -> End(c, IF voided THEN Void(r) ELSE r, e)
           [] e[1] = "notify" -> IF s.ph = "fetch" THEN Stay(s)
-                                ELSE Requery(s, IF s.ev # 0 /\ s.es = e[2] THEN Query(s) ELSE "reset")
+                                ELSE LET t == IF s.ev # 0 /\ s.es # e[2] THEN Void(s) ELSE s
+                                     IN Requery(t, Query(t))
           [] e[1] = "reset" -> IF s.ph = "wait" THEN Requery(Void(s), "reset") ELSE StartOver(c, r)
           [] e[1] \notin {"closed", "length", "malformed", "error", "notify", "reset"} /\ s.ph = "wait" ->
-                IF e[1] \in {"response", "end"} /\ s.ev # 0 /\ ~s.full /\ s.es # e[2]
+                IF e[1] \in {"response", "end"} /\ s.ev # 0 /\ s.es # e[2]
                 THEN End(c, r, <<"conflict">>) ELSE Stay(s)
           [] e[1] = "response" /\ s.ph = "fetch" ->
                 IF s.got # None THEN End(c, r, IF s.got # e[2] THEN <<"conflict">> ELSE <<"violation">>)

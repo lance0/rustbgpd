@@ -511,7 +511,8 @@ impl PeerManager {
     }
 
     /// Close `peer_key`'s candidate if the neighbor never sent its OPEN on it,
-    /// or if it is Idle: it has ended, and its notice is still queued.
+    /// or if it has ended and its notice is still queued: it is Idle, or its
+    /// task is gone.
     /// A neighbor that connects again has given up such a connection, and if
     /// it vanished, nothing else ends it before the initial hold time. Without
     /// an answer in time the candidate stays.
@@ -523,11 +524,14 @@ impl PeerManager {
         else {
             return;
         };
-        if matches!(
-            pending.handle.query_state_outcome(PEER_QUERY_TIMEOUT).await,
-            StateQueryOutcome::State(state)
-                if matches!(state.fsm_state, SessionState::OpenSent | SessionState::Idle)
-        ) {
+        let replace = match pending.handle.query_state_outcome(PEER_QUERY_TIMEOUT).await {
+            StateQueryOutcome::State(state) => {
+                matches!(state.fsm_state, SessionState::OpenSent | SessionState::Idle)
+            }
+            StateQueryOutcome::SessionGone => true,
+            StateQueryOutcome::TimedOut => false,
+        };
+        if replace {
             connection_log!(
                 self,
                 peer_key,

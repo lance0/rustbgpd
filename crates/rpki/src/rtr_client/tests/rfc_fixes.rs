@@ -139,6 +139,33 @@ async fn cache_shutdown_flushes_and_keeps_the_supplied_retry_interval() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn changed_notify_identity_still_requires_reset_after_disconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tx, mut updates) = updates(8);
+    let client = zero_retry_client(listener.local_addr().unwrap(), tx);
+    let task = tokio::spawn(client.run());
+    let mut stream = establish_v1_epoch(&listener, &mut updates, 3600).await;
+    write_pdu_version(
+        &mut stream,
+        RtrPdu::SerialNotify {
+            session_id: 8,
+            serial: 1,
+        },
+        RTR_VERSION,
+    )
+    .await;
+    assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+    drop(stream);
+    let (mut retry, _) = listener.accept().await.unwrap();
+    assert_eq!(
+        read_pdu_with_version(&mut retry).await,
+        (RTR_VERSION, RtrPdu::ResetQuery)
+    );
+    assert!(updates.try_recv().is_err());
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn rfc_fix_unexpected_identity_conflicts_report_close_and_flush() {
     for (during_fetch, offending) in [
         (false, RtrPdu::CacheResponse { session_id: 8 }),
@@ -420,6 +447,29 @@ async fn rfc_fix_repeated_conflicts_are_paced_by_the_retry_interval() {
         start.elapsed()
     );
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn manager_resync_does_not_void_the_idle_cache_identity() {
+    let server = "127.0.0.1:323".parse().unwrap();
+    let (tx, updates) = updates(8);
+    let mut client = zero_retry_client(server, tx);
+    client.select_v1_until_reprobe();
+    client.commit_end_of_data((60, 5, 600), 0, 7, 100);
+    updates.resync.send_modify(|requests| {
+        requests.insert(server, 1);
+    });
+    assert!(client.take_resync_request());
+    let mut buf = Vec::new();
+    RtrPdu::CacheResponse { session_id: 8 }
+        .encode_with_version(&mut buf, RTR_VERSION)
+        .unwrap();
+    let error = client.handle_idle_pdus(&mut buf).unwrap_err();
+    assert!(matches!(
+        error,
+        RtrError::ProtocolViolation(CONFLICTING_RESPONSE)
+    ));
+    assert_eq!(error.disposition(), SessionEndDisposition::FlushAndDrop);
 }
 
 /// A Cache Reset voids the session ID for what follows in the same read, so

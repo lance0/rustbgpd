@@ -325,8 +325,9 @@ The retention rule, evaluated under the activation state lock:
 `prune` **refuses outright (exit 2) while any host fence exists** (checked under
 the host lock every fence write happens under, and the lock is held until the
 last removal, so no fence can appear mid-prune; a held lock refuses as busy), and
-while the activation receipt or lifecycle journal exists but cannot be parsed; resolve
-damaged fences, receipts, and journals with the [manual-recovery
+while the activation receipt cannot be parsed, the `current` generation fails
+verification, or the lifecycle journal is unreadable, not private, or belongs to
+another handle or host. Resolve damaged state files with the [manual-recovery
 runbook](../../docs/cookbook/activation-manual-recovery.md#damaged-state-files)
 first. Output is
 exact and stable: one `keep <digest> <reasons>` line per retained generation,
