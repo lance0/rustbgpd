@@ -439,6 +439,26 @@ answer, queryable without knowing a prefix in advance:
 rbgp rib received 198.51.100.2 --rejected
 ```
 
+When comparing this view against BIRD's `show route filtered` on the same
+ARouteServer data, expect two differences that do not change which routes
+are accepted:
+
+- **Reject reason on multi-violation routes:** `rs-hygiene` checks prefix
+  length and RPKI origin validation ahead of the per-client IRR policy,
+  whereas ARouteServer's BIRD template checks IRR ahead of its
+  blackhole, RPKI, and prefix-length branch. A route that violates both
+  rules is rejected by both daemons, but rustbgpd reports
+  `rs-hygiene:reject-v4-len-outside-window`,
+  `rs-hygiene:reject-v6-len-outside-window`, or
+  `rs-hygiene:reject-rpki-invalid` where BIRD tags IRR cause `12`.
+- **Retention cap and `AS_SET`:** `[policy.reject_retention]` keeps up to
+  1,024 rejected routes per peer by default and reports any overflow in
+  `evictions_since_reset`; raise `max_routes_per_peer` if a large member
+  triggers bulk rejections (for example, a `never_via_route_servers`
+  match). Routes withdrawn at decode for carrying an `AS_SET` (RFC 9774)
+  also appear here as `treat_as_withdraw`, whereas BIRD counts them as
+  import withdraws rather than filtered routes.
+
 The [route-server cookbook](route-server.md#member-support-the-filtered-route-view)
 covers this view, its retention knobs, and the follow-up explain
 workflow; the full explain surface catalog is in
@@ -470,8 +490,11 @@ For a site using `tag_and_reject`, pass
 `--arouteserver-reject-communities-file /etc/rustbgpd/birdwatcher-reject-communities.json`
 at startup to use the site's namespaces and labels instead. Restart the
 adapter when the file changes. Check `/routes/filtered/<member-ip>`:
-an ordinary IRR prefix rejection can carry causes `0` and `12`, but an
-RPKI-invalid rejection gets only the generic `0`, not BIRD's `14`.
+an ordinary IRR prefix rejection can carry causes `0` and `12`, while
+hygiene rejections whose BIRD cause depends on filter order or
+transit-free vs. never-via-RS classification — including RPKI-invalid,
+prefix-length, and never-via-route-servers rejections — get only the
+generic `0`, not BIRD's `13`, `14`, or `15`.
 Check `reject_reason_detail` and `rpki_validation` or use
 `rbgp rib received <member-ip> --rejected` for the decision.
 
