@@ -88,15 +88,21 @@ Check the source address before bringing up a session. FRR `update-source`,
 BIRD `local ADDRESS` and GoBGP `transport.config.local-address` are
 per-peer settings. `[global].listen_addresses` also binds inbound listeners
 and needs those addresses at startup. It is not a per-peer replacement.
-BIRD `passive` does not carry over: rustbgpd also dials out. It does not
-enforce `direct` or copy a `multihop` TTL to an inbound GTSM check.
+Static rustbgpd peers also dial out, so put the other end in passive
+mode if you need just one side to initiate the connection.
+rustbgpd does not enforce BIRD `direct` or copy a `multihop` TTL to an
+inbound GTSM check.
 FRR `timers connect` and BIRD `connect retry time` do not set the hold
 timer. rustbgpd uses its own retry backoff.
 
 Check prefix limits before enabling an imported peer:
 
-- BIRD 2.19 and 2.20 stay blocked until the limit resets. BIRD 3.3 and
-  rustbgpd accept new routes again once the count falls below the limit.
+- With `action block`, BIRD 2.20.1 stays blocked until the limit resets,
+  while BIRD 3.4.1 and rustbgpd accept new prefixes once the count falls
+  below the limit.
+- For BIRD `export limit` or OpenBGPD `max-prefix N out`, set
+  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast`
+  by hand and expect excess prefixes to be withheld instead of a shutdown.
 - FRR warns above 75 percent by default. rustbgpd has no early warning
   unless you set `max_prefix_warning_percent`, which fires at the threshold.
 - GoBGP counts paths **before** import policy. The importer sets
@@ -123,9 +129,15 @@ and review iBGP exports: BIRD defaults to `export none`, whereas
 rustbgpd permits otherwise eligible iBGP routes without an export policy.
 
 Compare the winning path and next hop, not just the prefix count.
-rustbgpd compares MED across neighboring ASes by default, unlike all three
-sources. It does not use BIRD's or FRR's IGP cost, or FRR's and GoBGP's preference
-for older external paths. On a shared link, BIRD and FRR can keep a
+Unlike the defaults in FRR, BIRD, OpenBGPD and GoBGP, rustbgpd always
+compares MED across neighboring ASes, so use import policy to set
+`LOCAL_PREF` when one member should win regardless of MED.
+A missing MED counts as zero, with no equivalent of FRR's `missing-as-worst`.
+With an RPKI cache, rustbgpd ranks Valid above NotFound above Invalid
+before `LOCAL_PREF` even without a validation policy.
+The [remaining tie-breaks](../reference/limitations.md#routing-role) can
+also change the winner.
+On a shared link, BIRD and FRR can keep a
 third-party next hop where ordinary rustbgpd eBGP rewrites it to self.
 GoBGP also avoids sending paths containing the destination AS; check
 export policy if the receiver relies on that filter.
@@ -145,10 +157,15 @@ explicit capability settings:
   than one path per prefix, set `receive = true` in `[neighbors.add_path]`.
   Sending multiple paths is a separate choice.
 - By default, rustbgpd advertises graceful restart with a 120-second restart time and
-  lists the configured families in its offer. BIRD 2.19.3, BIRD 3.3.3 and
-  FRR 10.7.1 can offer helper-only restart without family entries. FRR can
-  also advertise a zero LLGR stale time where rustbgpd omits LLGR. Review
-  `graceful_restart`, `gr_restart_time` and `llgr_stale_time` per peer.
+  lists its supported families, whereas BIRD 2.20.1, BIRD 3.4.1 and FRR
+  10.7.1 default to helper-only offers without family entries.
+  There is no helper-only setting in rustbgpd; `graceful_restart = false`
+  also stops it from retaining a restarting peer's routes.
+- To keep routes beyond normal restart as BIRD can by default, set
+  `llgr_stale_time` to a positive limit and check the peer's offer.
+- FRR starts its stale-path timer at disconnect, so check both
+  `gr_peer_restart_time_max` for the outage and `gr_stale_routes_time`
+  for the wait after reconnect in rustbgpd.
 - GoBGP 4.12.0 defaults to plain route refresh without graceful restart.
   The importer sets `graceful_restart = false` unless the peer or its group
   enables restart. Check restart time and per-family negotiation when enabled.
@@ -267,8 +284,8 @@ omits `strict-mode`. The importer translates the router-level limit as
 IPv4 unicast, not as a limit across all families.
 FRR and GoBGP pass control communities between clients unless policy
 acts on them. Set `rs_control_communities = false` for that behavior.
-FRR also distinguishes routes from non-clients: rustbgpd preserves next hop
-and MED toward a route-server client regardless of the source.
+FRR and rustbgpd keep the unicast next hop toward a client, but FRR normally
+drops a learned MED from a non-client where rustbgpd keeps it.
 
 ```toml
 [[neighbors]]
@@ -316,8 +333,16 @@ Notes:
   chains, or to `.rpol` for reusable hygiene logic. The M80 receipt proves
   route-for-route parity between `.rpol` and FRR route-maps for the core
   import/export pattern.
-- `neighbor ... addpath-tx-all-paths` maps to `[neighbors.add_path] send = true`
-  with an explicit `send_max`.
+- For `addpath-tx-all-paths`, set `send = true` under `[neighbors.add_path]`
+  and omit `send_max` unless you want a local cap.
+- To match FRR's treatment of `BLACKHOLE` between members, add `NO_EXPORT`
+  with `match_community = ["BLACKHOLE"]` and `set_community_add = ["NO_EXPORT"]`
+  on import rather than enabling `honor_blackhole`, which stops redistribution.
+- Set `[global] honor_graceful_shutdown = true` to match FRR's automatic
+  reduction of `LOCAL_PREF` to zero on eBGP routes marked `GRACEFUL_SHUTDOWN`.
+- FRR can remove private ASNs toward a route-server client, but rustbgpd
+  skips `remove_private_as` for those clients, so arrange any required
+  removal at the source.
 
 ## BIRD
 
@@ -357,6 +382,8 @@ send_max = 8
 Notes:
 
 - BIRD's `rs client` maps to `route_server_client = true`.
+- The example caps Add-Path at eight paths per prefix; omit `send_max`
+  to send all eligible paths as BIRD does with `add paths tx`.
 - BIRD's `interpret communities` is on by default, also with `rs client`: a
   route with `NO_EXPORT`, `NO_EXPORT_SUBCONFED` or `NO_ADVERTISE` then reaches
   no member. rustbgpd passes a member's communities on by default. The importer
@@ -395,6 +422,8 @@ where path hiding must be mitigated,
   blackhole request with `BLACKHOLE` and `NO_ADVERTISE` also reaches the other
   members while `honor_blackhole` is off. To stop it, set
   `interpret_rfc1997 = true` or deny such routes in export policy.
+- Set `rs_control_communities = false` to relay steering communities
+  unchanged when the OpenBGPD rules did not interpret them.
 - Map inbound and outbound rules to `import_policy_chain` and
   `export_policy_chain`; translate the policy itself by hand to `.rpol`.
 - `rde evaluate all` maps to `per_client_best = true` for a member that cannot
@@ -422,6 +451,17 @@ See [route-server failure modes](route-server.md#failure-modes).
 
 Validate the completed config with `rustbgpd --check --strict`, then compare
 each member's post-filter view manually as described below.
+
+## Origin validation communities
+
+GoBGP 4.12.0 and rustbgpd pass a member's origin validation state to
+other route-server clients, unlike FRR 10.7.1, BIRD 2.20.1 and 3.4.1,
+and OpenBGPD 9.3.
+To keep those states off the wire without losing route targets, set
+`set_community_remove = ["OV_VALID", "OV_NOT_FOUND", "OV_INVALID"]`
+in the export policy.
+Use `match_rpki_validation` for the local cache result rather than
+trusting a member's community.
 
 ## ARouteServer
 

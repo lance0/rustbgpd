@@ -65,22 +65,32 @@ out of alpha.
   IPv6 and IPv4 rules are unaffected.
   The [qualification receipt](../artifacts/interop/vpn-flowspec-qualification-20261106/README.md)
   separates that comparator failure from the passing core checks.
-- Confederations are not implemented.
+- With FlowSpec validation enabled, BIRD 2.20.1 and 3.4.1 accept an empty
+  iBGP `AS_PATH` without a covering route, but rustbgpd still needs the
+  unicast cover, so advertise it before the rule.
+- rustbgpd does not participate in confederations and treats a received
+  `AS_PATH` containing a confederation segment as a withdrawal when the
+  UPDATE carries reachable routes.
+- GoBGP 4.12.0 can relay an `AS_SET`, but rustbgpd has no switch to accept
+  one; replace the aggregate with routes that use ordinary AS sequences.
+- At 751 AS numbers in a unicast announcement, OpenBGPD 9.3 closes the
+  session and rustbgpd withdraws the route; raise `[global].max_as_path_length`
+  if you need longer paths from FRR, BIRD or GoBGP.
+- A duplicate MED can reset an OpenBGPD 9.3 session, while rustbgpd keeps
+  the first value and continues the session.
+- rustbgpd has no equivalent of FRR's nonzero `advertisement-interval`;
+  pace changes at the source if a receiver depends on that delay.
 - Conditional advertisement ([ADR-0137](../adr/0137-conditional-advertisement.md))
   is alpha and outside the v1 inventory. It covers IPv4 and IPv6 unicast only,
   `[[dynamic_neighbors]]` ranges do not accept attachments, and an attached
   neighbor leaves update-group sharing. See
   [Conditional advertisements](configuration.md#conditional-advertisements).
-- RFC 5004 (prefer the existing external best path) is not implemented. Path
-  selection is deterministic: below the eBGP-over-iBGP step, ties are broken
-  by the lowest effective BGP Identifier, then the shorter CLUSTER_LIST, then
-  the lowest peer address, path identifier and immutable peer handle, so a
-  newly learned external path that ties the current best down to the
-  identifier and carries the lower identifier
-  replaces it. BIRD and OpenBGPD default to the same behavior. If an operator
-  asks, the change would take the shape of an opt-in preference for the
-  existing external path; see the RFC 4271 §9.1.2.2 notes in
-  [`docs/reference/rfc-notes.md`](rfc-notes.md).
+- Unlike FRR 10.7.1 and GoBGP 4.12.0, rustbgpd gives no preference to the
+  older external path (RFC 5004), so a new path with a lower effective
+  router ID can win an otherwise equal tie.
+- Unlike BIRD and FRR, rustbgpd does not compare IGP costs by default;
+  use [optimal route reflection](../cookbook/route-reflector.md#optional-per-client-optimal-paths-orr-rfc-9107)
+  for client-specific cost comparisons, not to detect failed exits.
 - Transparent route-server export preserves the accepted unicast next hop
   unless policy rewrites it. [Link-local scope](rfc-notes.md#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06)
   can prevent export to another interface.

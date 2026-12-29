@@ -257,6 +257,22 @@ each client has `route_reflector_client = true` while the session to the
 other RR does not. Set `listen_addresses`. Add RTC and Add-Path by hand
 where needed.
 
+Check these differences before copying the old policy:
+
+- FRR 10.7.1 ignores route-map attribute changes on reflected routes
+  unless `bgp route-reflector allow-outbound-policy` is set, so omit
+  those changes in rustbgpd if the old map only filtered routes.
+- If FRR disabled client-to-client reflection, tag client routes on
+  import and deny that tag on export to clients because rustbgpd has
+  no equivalent switch.
+- For FRR `addpath-tx-best-selected 1`, set `send = true` and
+  `send_max = 2` to allow the best path and one alternative.
+- GoBGP 4.12.0 can leave a send slot empty when it filters the preferred
+  path, while rustbgpd applies `send_max` to the eligible paths.
+- Where GoBGP compares the sending router IDs on tied iBGP paths,
+  rustbgpd compares `ORIGINATOR_ID` when present and then prefers the
+  shorter `CLUSTER_LIST`; use import `LOCAL_PREF` to favor a specific exit.
+
 Give the trial RR a separate loopback and router ID. Send it the same
 routes as the pair. Keep its routes out of the clients' forwarding tables:
 start with an export policy that denies everything. To test the intended
