@@ -1,10 +1,14 @@
-//! Random orders of table changes, busy turns, policy changes, reconnects and
-//! neighbor replacements. A session that is held in the middle of a turn must
-//! end with the same routes as one that is never busy, and as a model that
-//! judges every announced route by the last tables and the last policy.
+//! Random orders of table changes, busy turns, policy changes, complete and
+//! undone reloads, reconnects and neighbor replacements. A session that is
+//! held in the middle of a turn must end with the same routes as one that is
+//! never busy, and as a model that judges every announced route by the last
+//! tables and the last policy.
 //! `BUSY_FIRST` and `BUSY_SEEDS` choose other seeds and more of them.
 
 use super::*;
+use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::test_support::ReloadRandom as Random;
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_rpki::{AspaRecord, AspaTable};
 use rustbgpd_wire::{AsPath, AsPathSegment, Ipv4NlriEntry, Origin, PathAttribute};
@@ -12,21 +16,6 @@ use std::sync::atomic::AtomicUsize;
 
 const ROUTES: usize = 8;
 const CHAINS: [&str; 5] = ["valid", "pass", "strict", "first", "aspa"];
-
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        usize::try_from((self.0 >> 11) % bound as u64).unwrap()
-    }
-
-    fn chance(&mut self, percent: usize) -> bool {
-        self.below(100) < percent
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 struct Shape {
@@ -174,14 +163,32 @@ fn withdraw(route: usize) -> Message {
     ))
 }
 
-enum Say {
+const SPEECH: Speech = Speech {
+    announce,
+    withdraw,
+    family: |_| (Afi::Ipv4, Safi::Unicast),
+    end: || vec![restart_reconnect::end_of_rib()],
+};
+
+/// How a peer words its routes, and the family each one belongs to.
+#[derive(Clone, Copy)]
+pub(super) struct Speech {
+    pub(super) announce: fn(usize) -> Message,
+    pub(super) withdraw: fn(usize) -> Message,
+    pub(super) family: fn(usize) -> (Afi, Safi),
+    /// Ends the first table.
+    pub(super) end: fn() -> Vec<Message>,
+}
+
+pub(super) enum Say {
     Announce(usize),
     Withdraw(usize),
     Close,
 }
 
 /// A peer that answers each Route Refresh with every route it has.
-async fn peer(
+pub(super) async fn peer(
+    speech: Speech,
     mut stream: TcpStream,
     mut table: BTreeSet<usize>,
     mut say: mpsc::UnboundedReceiver<Say>,
@@ -189,30 +196,34 @@ async fn peer(
 ) {
     let mut buf = BytesMut::new();
     for &route in &table {
-        send_bgp_message(&mut stream, &announce(route)).await;
+        send_bgp_message(&mut stream, &(speech.announce)(route)).await;
     }
-    let end = UpdateMessage::build(&[], &[], &[], true, false, Ipv4UnicastMode::Body);
-    send_bgp_message(&mut stream, &Message::Update(end)).await;
+    for end in (speech.end)() {
+        send_bgp_message(&mut stream, &end).await;
+    }
     loop {
         tokio::select! {
             said = say.recv() => match said {
                 Some(Say::Announce(route)) => {
                     table.insert(route);
-                    send_bgp_message(&mut stream, &announce(route)).await;
+                    send_bgp_message(&mut stream, &(speech.announce)(route)).await;
                 }
                 Some(Say::Withdraw(route)) => {
                     table.remove(&route);
-                    send_bgp_message(&mut stream, &withdraw(route)).await;
+                    send_bgp_message(&mut stream, &(speech.withdraw)(route)).await;
                 }
                 Some(Say::Close) | None => return,
             },
             message = read_bgp_message(&mut stream, &mut buf) => {
-                if let Message::RouteRefresh(refresh) = message
-                    && refresh.afi_raw == 1
-                {
+                if let Message::RouteRefresh(refresh) = message {
                     refreshes.fetch_add(1, Ordering::SeqCst);
-                    for &route in &table {
-                        send_bgp_message(&mut stream, &announce(route)).await;
+                    let asked = (refresh.afi_raw, refresh.safi_raw);
+                    let asked = |route: &&usize| {
+                        let (afi, safi) = (speech.family)(**route);
+                        (afi as u16, safi as u8) == asked
+                    };
+                    for &route in table.iter().filter(asked) {
+                        send_bgp_message(&mut stream, &(speech.announce)(route)).await;
                     }
                 }
             }
@@ -284,6 +295,7 @@ impl Side {
         let (say, said) = mpsc::unbounded_channel();
         self.say = say;
         tokio::spawn(peer(
+            SPEECH,
             stream,
             self.announced.clone(),
             said,
@@ -377,8 +389,36 @@ impl Side {
         .await;
         if applied.is_ok() {
             self.chain = chain;
+            self.mgr.current_config = shaped(self.shape, chain);
         }
         applied.is_ok()
+    }
+
+    /// Reload to `chain`. With `fails`, a neighbor that cannot start undoes
+    /// the reload after its policy step. A session that can neither ask its
+    /// peer nor read kept input refuses another import policy.
+    async fn reload(&mut self, chain: usize, fails: bool) {
+        let refused = !self.shape.route_refresh && !self.shape.retain && chain != self.chain;
+        if self.shape.retain {
+            self.await_policy_change().await;
+        }
+        let mut candidate = shaped(self.shape, chain);
+        if fails {
+            let added = "address = \"127.0.0.90\"\nremote_asn = 65090";
+            candidate.neighbors.push(toml::from_str(added).unwrap());
+        }
+        let actions = plan_reload_peer_actions(&self.mgr.current_config, &candidate).unwrap();
+        self.mgr.fail_next_peer_start = fails;
+        let datasets = PreparedDatasetGeneration::default();
+        let outcome =
+            Box::pin((self.mgr).apply_reload_generation(candidate, actions, datasets)).await;
+        self.mgr.fail_next_peer_start = false;
+        match outcome {
+            ReloadGenerationOutcome::RejectedNoEffect(_) if refused => {}
+            ReloadGenerationOutcome::FullyCompensated(_) if fails && !refused => {}
+            ReloadGenerationOutcome::Applied(_) if !fails && !refused => self.chain = chain,
+            other => panic!("chain {chain}, fails {fails}: {other:?}"),
+        }
     }
 
     async fn settles(&self, tables: &Tables, case: &str) {
@@ -421,8 +461,8 @@ fn change(random: &mut Random, tables: &mut Tables) -> ImportValidationDependenc
 }
 
 /// Free table changes, busy ones, policy changes, reconnects, neighbor
-/// replacements and routes.
-type Counts = [usize; 6];
+/// replacements, routes and reloads.
+type Counts = [usize; 7];
 
 async fn busy_change(
     random: &mut Random,
@@ -493,7 +533,7 @@ async fn history(shape: Shape, seed: u64, steps: usize) -> Counts {
         }
     });
     let mut log = vec![format!("starts with {}", CHAINS[start])];
-    let mut counts = [0; 6];
+    let mut counts = [0; 7];
     for step in 0..steps {
         let what = match random.below(10) {
             0 => {
@@ -505,7 +545,7 @@ async fn history(shape: Shape, seed: u64, steps: usize) -> Counts {
                 }
                 format!("{dependency:?} changes, free")
             }
-            1..=5 => {
+            1..=4 => {
                 counts[1] += 1;
                 let dependency = change(&mut random, &mut tables);
                 free.tables.send_replace(tables.snapshot());
@@ -520,7 +560,15 @@ async fn history(shape: Shape, seed: u64, steps: usize) -> Counts {
                 ))
                 .await
             }
-            6 if policies => {
+            5 | 6 if !policies || random.chance(70) => {
+                counts[6] += 1;
+                let (chain, fails) = (random.below(CHAINS.len()), random.chance(50));
+                for side in [&mut busy, &mut free] {
+                    side.reload(chain, fails).await;
+                }
+                format!("reload to {} fails {fails}", CHAINS[chain])
+            }
+            5 | 6 => {
                 counts[2] += 1;
                 let chain = random.below(CHAINS.len());
                 for side in [&mut busy, &mut free] {
@@ -585,7 +633,7 @@ async fn histories(local: bool, retain: bool, route_refresh: bool) {
             .unwrap_or(default)
     };
     let (first, seeds) = (read("BUSY_FIRST", 1), read("BUSY_SEEDS", 2));
-    let mut total = [0; 6];
+    let mut total = [0; 7];
     for seed in first..first + seeds {
         let counts = Box::pin(history(shape, seed, 10)).await;
         for (total, count) in total.iter_mut().zip(counts) {
@@ -593,7 +641,7 @@ async fn histories(local: bool, retain: bool, route_refresh: bool) {
         }
     }
     println!(
-        "{shape:?}: {seeds} histories; free changes, busy changes, policies, reconnects, replacements, routes: {total:?}"
+        "{shape:?}: {seeds} histories; free changes, busy changes, policies, reconnects, replacements, routes, reloads: {total:?}"
     );
 }
 

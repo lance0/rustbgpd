@@ -9,6 +9,26 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 
+/// How many seeded histories a test runs. `RELOAD_HISTORIES` runs more of them.
+pub(crate) fn reload_histories(default: u64) -> u64 {
+    std::env::var("RELOAD_HISTORIES").map_or(default, |count| count.parse().unwrap())
+}
+
+pub(crate) struct ReloadRandom(pub(crate) u64);
+
+impl ReloadRandom {
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from((self.0 >> 11) % bound as u64).unwrap()
+    }
+
+    pub(crate) fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn wait_for_pipe_refusal<T: Send + 'static>(
     fifo: &Path,

@@ -3802,6 +3802,7 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
         .await
         .unwrap();
         let authority = SighupAuthority {
+            admission_hold: Arc::default(),
             runtime: working,
             desired: accepted,
             dialout_targets: Vec::new(),

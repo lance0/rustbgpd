@@ -502,6 +502,10 @@ fn neighbor_trace_target(neighbor: &config::Neighbor) -> String {
 
 #[derive(Clone)]
 pub(crate) struct SighupAuthority {
+    /// Sequential reconciliation changes the peer table before the snapshot
+    /// used for learned-address admission. Keep preflight protection until
+    /// the manager adopts the snapshot or this authority is dropped.
+    pub(crate) admission_hold: Arc<()>,
     pub(crate) runtime: Config,
     pub(crate) desired: Arc<AcceptedConfigSnapshot>,
     pub(crate) dialout_targets: Vec<DialoutTarget>,
@@ -927,6 +931,7 @@ fn acknowledged_reload(
     deletions: Vec<policy_admin::CatalogDeletion>,
 ) -> SighupReloadOutcome {
     SighupReloadOutcome::Acknowledged(SighupAuthority {
+        admission_hold: Arc::default(),
         runtime,
         desired,
         dialout_targets,
@@ -2558,8 +2563,10 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
     // The settle path awaits a listener restore, which makes the whole reload
     // future large; keep it boxed so every caller's stack frame stays small.
     let outcome = Box::pin(async {
-        let outcome = Box::pin(reload_config_with_tcp_ao_recorded_inner(
+        let admission_hold = Arc::default();
+        let mut outcome = Box::pin(reload_config_with_tcp_ao_recorded_inner(
             plan,
+            &admission_hold,
             live_grpc_tcp,
             live_grpc_uds,
             peer_mgr_tx,
@@ -2572,10 +2579,11 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
             trace.clone(),
         ))
         .await;
-        if let (SighupReloadOutcome::Acknowledged(_), Some(trace), Some(tx)) =
-            (&outcome, &trace, peer_mgr_internal_tx)
-        {
-            recheck_pending_stops(trace, tx).await;
+        if let SighupReloadOutcome::Acknowledged(authority) = &mut outcome {
+            authority.admission_hold = admission_hold;
+            if let (Some(trace), Some(tx)) = (&trace, peer_mgr_internal_tx) {
+                recheck_pending_stops(trace, tx).await;
+            }
         }
         outcome
     })
@@ -2623,6 +2631,7 @@ async fn recheck_pending_stops(
 )]
 async fn reload_config_with_tcp_ao_recorded_inner(
     plan: SighupReloadPlan,
+    admission_hold: &Arc<()>,
     live_grpc_tcp: Option<&config::GrpcTcpListenerConfig>,
     live_grpc_uds: Option<&config::GrpcUdsListenerConfig>,
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
@@ -3386,14 +3395,11 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             }
         }
     }
-    // Held through the generation, or through the whole sequential
-    // application below.
-    let admission_hold = Arc::new(());
     if !matches!(route, config::SighupReloadRoute::Rejected { .. })
         && let Some(internal_tx) = peer_mgr_internal_tx
         && unnumbered_preflight_needed(&new_config)
         && let Some(outcome) =
-            unnumbered_reload_preflight(internal_tx, &new_config, &admission_hold).await
+            unnumbered_reload_preflight(internal_tx, &new_config, admission_hold).await
     {
         return outcome;
     }
@@ -5721,6 +5727,7 @@ async fn acknowledge_partial(
 
 #[cfg(test)]
 mod tests {
+    mod limit_histories;
 
     use std::fmt::Write as _;
     use std::path::PathBuf;
@@ -21403,6 +21410,7 @@ hold_time = 90
                 &bridge_tx,
                 &dialout,
                 SighupAuthority {
+                    admission_hold: Arc::default(),
                     runtime: config.clone(),
                     desired: AcceptedConfigSnapshot::from_config_for_test(desired.clone()),
                     dialout_targets: Vec::new(),

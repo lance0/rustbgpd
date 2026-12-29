@@ -2,6 +2,7 @@
 //! session gets no command in that time, and applies the change once the turn
 //! ends.
 
+mod flow_histories;
 mod histories;
 
 use super::*;
