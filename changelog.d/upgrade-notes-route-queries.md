@@ -4,8 +4,9 @@
   daemon answers an old token with `INVALID_ARGUMENT`.
 - Handle `ABORTED` with the reason `WALK_INVALIDATED` from
   `ListRejectedRoutes`: the neighbor's session was reset or replaced between
-  two pages. Discard all pages and start again without a token. With no live
-  session, the call still returns `NOT_FOUND`.
+  two pages. Discard all pages and start again without a token. A neighbor
+  without a session task returns `NOT_FOUND`. An idle neighbor with a session
+  task can return an empty list even before its first connection.
 - `ExplainAdvertisedRoute` returns `FAILED_PRECONDITION` for a VPN or
   labeled-unicast route if the neighbor negotiated Add-Path send for that
   family, and `rbgp` exits 1. List the paths with

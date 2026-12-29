@@ -10,8 +10,8 @@
   Set a number to accept only one AS.
 - FRR `bgp bestpath as-path multipath-relax` becomes `multipath_relax = true`.
   This does not turn on ECMP by itself.
-- FRR `maximum-prefix` directly under `router bgp` is now imported as an IPv4
-  unicast limit. A member with `restart` keeps the `warning-only` action of its
+- FRR `neighbor PEER maximum-prefix` directly under `router bgp` is now an
+  IPv4 unicast limit. A member with `restart` keeps the `warning-only` action of its
   peer group, where earlier imports wrote `shutdown`. The restart interval is
   not imported. With `force`, FRR also counts filtered routes, but the imported
   limit counts accepted routes only.

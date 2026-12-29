@@ -459,16 +459,49 @@ fn with_table_context(source: &str, offset: usize, message: &str) -> String {
 /// a setting adds its key: `[global].asn` or `[[neighbors]].tcp_ao`.
 fn owner_at(source: &str, offset: usize) -> Option<String> {
     // The value can start on an earlier line, such as an array of tables.
-    let setting = parse_im(source).and_then(|doc| setting_start(doc.as_table(), offset));
+    let doc = parse_im(source);
+    let setting = doc
+        .as_ref()
+        .and_then(|doc| setting_start(doc.as_table(), offset));
     let (line_start, line) = line_at(source, setting.unwrap_or(offset));
-    let header = header_on_line(source, line_start, line)
-        .or_else(|| enclosing_header(source, line_start))
-        .filter(|header| !header.contains(['"', '\'']))?;
+    let Some(header) =
+        header_on_line(source, line_start, line).or_else(|| enclosing_header(source, line_start))
+    else {
+        let key = schema_key_on_line(source, line_start, line)?;
+        return inline_owner(doc.as_ref()?.get(key)?.as_value()?, key, offset);
+    };
+    if header.contains(['"', '\'']) {
+        return None;
+    }
     let in_value = source[line_start..offset.min(source.len())].contains('=');
     Some(match schema_key_on_line(source, line_start, line) {
         Some(key) if in_value => format!("{header}.{key}"),
         _ => header.to_string(),
     })
+}
+
+/// Root inline tables have no preceding header. Show the same table and
+/// setting as for a header, without repeating arbitrary names or values.
+fn inline_owner(value: &Value, key: &str, offset: usize) -> Option<String> {
+    let (table, mut owner) = match value {
+        Value::InlineTable(table) => (table, format!("[{key}]")),
+        Value::Array(values) => {
+            let row = values
+                .iter()
+                .find(|v| v.span().is_some_and(|s| s.contains(&offset)))?;
+            (row.as_inline_table()?, format!("[[{key}]]"))
+        }
+        _ => return None,
+    };
+    if let Some((name, _)) = table
+        .iter()
+        .find(|(_, item)| item.span().is_some_and(|s| s.contains(&offset)))
+        && is_schema_key(name)
+    {
+        owner.push('.');
+        owner.push_str(name);
+    }
+    Some(owner)
 }
 
 /// The start of the setting whose value holds `offset`.
@@ -699,13 +732,22 @@ fn find_value_anywhere(
     label: &str,
 ) -> Option<(Range<usize>, String)> {
     let doc = parse_im(source)?;
+    // A group validation error names its owner even if a member overrides
+    // the field. Compare the rendered name, including any escaped quotes.
+    let group = label.starts_with("peer_group ");
     let mut found = neighbor_and_group_records(&doc)
         .into_iter()
+        .filter(|(owner, _)| {
+            !group
+                || label
+                    .strip_prefix(owner)
+                    .is_some_and(|s| s.starts_with(": "))
+        })
         .filter_map(|(owner, record)| {
             Some((owner, match_field_value(record, field_name, value_hint)?))
         });
     let (owner, span) = found.next()?;
-    let named = label.starts_with("peer_group ") || found.next().is_some();
+    let named = group || found.next().is_some();
     let label = if named {
         label.to_string()
     } else {
@@ -819,22 +861,20 @@ fn find_family_field_span(
 
 /// Try to locate a GR-related field from the error reason text.
 fn try_gr_field_span(source: &str, reason: &str) -> Option<(Range<usize>, String)> {
-    let field = if reason.contains("gr_eor_replay_owners") {
-        "gr_eor_replay_owners"
-    } else if reason.contains("gr_eor_grace_time") {
-        "gr_eor_grace_time"
-    } else if reason.contains("gr_peer_restart_time_max") {
-        "gr_peer_restart_time_max"
-    } else if reason.contains("gr_restart_time") {
-        "gr_restart_time"
-    } else if reason.contains("gr_stale_routes_time") {
-        "gr_stale_routes_time"
-    } else if reason.contains("llgr_stale_time") {
-        "llgr_stale_time"
+    // Timer errors start with the key and, for a range violation, the
+    // rejected value. A group name can itself contain a timer key.
+    let message = reason.rsplit_once(": ").map_or(reason, |(_, text)| text);
+    let (field, detail) = message.split_once(' ')?;
+    let value = if detail.starts_with("must be > 0") {
+        "0"
     } else {
-        return None;
+        detail
+            .split_whitespace()
+            .next()
+            .filter(|word| word.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or_default()
     };
-    find_value_anywhere(source, field, "", reason)
+    find_value_anywhere(source, field, value, reason)
 }
 
 /// Find a quoted string in the source text (for undefined policy/chain references).
@@ -1951,6 +1991,22 @@ log_format = \"json\"
                 "[global]\nasn = 1\n",
                 "^ missing field `router_id` in [global]",
             ),
+            (
+                "global = { asn = 1 }\n",
+                "^ missing field `router_id` in [global]",
+            ),
+            (
+                "neighbors = [\n  { address = \"10.0.0.2\" },\n]\n",
+                "^ missing field `remote_asn` in [[neighbors]]",
+            ),
+            (
+                "global = { asn = 1, router_id = \"10.0.0.1\", listen_port = 179, telemetry = {} }\n",
+                "^ missing field `log_format` in [global].telemetry",
+            ),
+            (
+                "neighbors = [{ address = \"10.0.0.2\", remote_asn = 65001, tcp_ao = { key = \"a\", send_id = 1, recv_id = 1 } }]\n",
+                "^ missing field `algorithm` in [[neighbors]].tcp_ao",
+            ),
             ("[zzzqqq]\nx = 1\n", "`"),
             (
                 "[[neighbors]]\ntcp_ao = { key = \"a\", key = \"b\" }\n",
@@ -1986,6 +2042,21 @@ log_format = \"json\"
     }
 
     #[test]
+    fn a_group_error_marks_the_group_value_not_a_member_override() {
+        let source = crate::test_support::tier_authorized_uds_test_config(
+            "[global]\nasn = 65000\nrouter_id = \"192.0.2.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [peer_groups.gr_restart_time]\ngr_eor_grace_time = 4096\n\
+             [[neighbors]]\naddress = \"10.0.0.1\"\nremote_asn = 65001\n\
+             peer_group = \"gr_restart_time\"\ngr_eor_grace_time = 10\n",
+        );
+        let error =
+            super::super::Config::load_toml_with_diagnostics(&source, "config.toml").unwrap_err();
+        assert!(error.contains("gr_eor_grace_time = 4096"), "{error}");
+        assert!(!error.contains("gr_eor_grace_time = 10"), "{error}");
+    }
+
+    #[test]
     fn a_validation_error_names_a_record_only_if_no_other_can_be_meant() {
         let render = |neighbors: [&str; 2]| {
             let source = crate::test_support::tier_authorized_uds_test_config(&format!(
@@ -2006,13 +2077,15 @@ log_format = \"json\"
                 "slow_peer_threshold_pct = 0",
             ],
             ["min_hold_time = 20", "min_hold_time = 2"],
+            ["gr_restart_time = 100", "gr_restart_time = 5000"],
+            ["gr_stale_routes_time = 100", "gr_stale_routes_time = 0"],
             ["per_client_best = false", "per_client_best = true"],
         ] {
             let error = render(neighbors);
             assert!(error.contains("(set in neighbor 10.0.0.2)"), "{error}");
         }
         for neighbors in [
-            ["gr_restart_time = 100", "gr_restart_time = 5000"],
+            ["gr_restart_time = 5000", "gr_restart_time = 5000"],
             ["min_hold_time = 20", "min_hold_time = 20\nhold_time = 9"],
         ] {
             let error = render(neighbors);

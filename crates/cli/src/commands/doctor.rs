@@ -65,10 +65,8 @@ const STUCK_PEER_SECS: u64 = 120;
 /// Investigation policy, not a bound on legitimate registration deferral.
 const OUTBOUND_REGISTRATION_GRACE_SECS: u64 = 300;
 
-/// The RIB retries a dirty peer's full export resync every second, so a
-/// resync still pending after this long has failed about sixty consecutive
-/// attempts. It is twice the default `slow_peer_duration`, so a merely slow
-/// receiver is flagged as a slow peer first.
+/// Twice the default `slow_peer_duration`. This measures pending time,
+/// not retries: a paged reload or restart hold can also keep a peer pending.
 const OUTBOUND_RESYNC_WARN_SECS: u64 = 60;
 
 /// Fallback causes from the fixed recovery caps or allocation failure; the
@@ -5000,7 +4998,8 @@ fn config_freshness_check(
             format!(
                 "config {config_path} has changed since daemon pid {pid}'s last config-file \
                  marker — on-disk changes may be pending; validate with `rustbgpd --check \
-                 {config_path}` and apply them with `rbgp reload`"
+                 {}` and apply them with `rbgp reload`",
+                super::config::shell_word(config_path)
             ),
         )
     } else {
@@ -5607,6 +5606,7 @@ fn upgrade_posture_check(
 ) -> Check {
     let name = "upgrade.posture".to_string();
     let path = candidate_path.display();
+    let argument = || super::config::shell_word(&candidate_path.to_string_lossy());
     let fail = |detail: String| Check {
         name: name.clone(),
         status: CheckStatus::Fail,
@@ -5648,7 +5648,8 @@ fn upgrade_posture_check(
         Err(error) => {
             return fail(format!(
                 "candidate config {path} posture unreadable: {error}; fix the file, then \
-                 repeat the candidate `rustbgpd --check --strict {path}`"
+                 repeat the candidate `rustbgpd --check --strict {}`",
+                argument()
             ));
         }
     };
@@ -5662,9 +5663,10 @@ fn upgrade_posture_check(
             ),
         }
     } else {
+        let file = argument();
         let restore = match live.effective() {
-            (1, false) => format!("run `rustbgpd --migrate-config pin-legacy --offline {path}`"),
-            (2, true) => format!("run `rustbgpd --migrate-config prepare-secure --offline {path}`"),
+            (1, false) => format!("run `rustbgpd --migrate-config pin-legacy --offline {file}`"),
+            (2, true) => format!("run `rustbgpd --migrate-config prepare-secure --offline {file}`"),
             (epoch, policy) => format!(
                 "set top-level `config_epoch = {epoch}` and `[global] ebgp_requires_policy = {policy}` explicitly in {path}"
             ),
@@ -5673,9 +5675,9 @@ fn upgrade_posture_check(
             "candidate {path} resolves to {candidate} but the live daemon runs {live} — \
              restarting on this file changes the RFC 8212 posture. Decide before the \
              coordinated stop: keep the change only if every eBGP direction has explicit \
-             policy (the candidate `rustbgpd --check --strict {path}` names unpoliced \
+             policy (the candidate `rustbgpd --check --strict {file}` names unpoliced \
              directions), or restore the live posture in the file after the stop: \
-             {restore}; repeat the candidate `rustbgpd --check --strict {path}` after \
+             {restore}; repeat the candidate `rustbgpd --check --strict {file}` after \
              any rewrite. This check rewrote nothing"
         ))
     }
@@ -12523,13 +12525,19 @@ paths = ["x"]
         let secs = |s| Duration::from_secs(s);
         let stale = config_freshness_check(
             7,
-            "/etc/rustbgpd/config.toml",
+            "-router's config.toml",
             secs(2_000),
             FreshnessReference::Seconds(1_000),
         );
         assert_eq!(stale.status, CheckStatus::Warn);
         assert!(stale.detail.contains("`rbgp reload`"), "{}", stale.detail);
-        assert!(stale.detail.contains("--check"), "{}", stale.detail);
+        assert!(
+            stale
+                .detail
+                .contains(r"`rustbgpd --check './-router'\''s config.toml'`"),
+            "{}",
+            stale.detail
+        );
         let fresh = config_freshness_check(
             7,
             "/etc/rustbgpd/config.toml",
@@ -15880,7 +15888,8 @@ paths = ["x"]
     #[test]
     fn pre_upgrade_posture_check_reports_mismatch_without_rewriting() {
         let dir = private_tempdir();
-        let candidate = dir.path().join("config.toml");
+        let candidate = dir.path().join("edge router.toml");
+        let strict = format!("rustbgpd --check --strict '{}'", candidate.display());
         let live_legacy =
             "config_epoch = 1\n\n[global]\nasn = 65000\nebgp_requires_policy = false\n";
 
@@ -15897,9 +15906,9 @@ paths = ["x"]
                 "ebgp_requires_policy = true (epoch_2_default)",
                 "ebgp_requires_policy = false (explicit)",
                 "changes the RFC 8212 posture",
-                &format!("rustbgpd --check --strict {}", candidate.display()),
+                &strict,
                 &format!(
-                    "--migrate-config pin-legacy --offline {}",
+                    "--migrate-config pin-legacy --offline '{}'",
                     candidate.display()
                 ),
                 "rewrote nothing",
@@ -15966,7 +15975,7 @@ paths = ["x"]
         fs::write(&candidate, "config_epoch = 3\n").unwrap();
         let check = upgrade_posture_check(&candidate, Ok(&toml::from_str(live_legacy).unwrap()));
         assert_eq!(check.status, CheckStatus::Fail);
-        assert_detail_mentions(&check, &["must be 1 or 2", "rustbgpd --check --strict"]);
+        assert_detail_mentions(&check, &["must be 1 or 2", &strict]);
     }
 
     #[test]

@@ -11,7 +11,9 @@
   used to miss failures shared by several neighbors. It now counts each once,
   not once per neighbor.
 - `bgp_update_malformed_total` now includes UPDATEs that reset the session
-  because of a wrong inner length. `bgp_evpn_nlri_discarded_total`,
+  because of a wrong inner length. `bgp_update_malformed_causes_total` counts
+  them with `disposition="session_reset"`, `reason="attribute_list"` and
+  `type_code="none"`. `bgp_evpn_nlri_discarded_total`,
   `bgp_evpn_nlri_discarded_by_type_total` and `bgp_bgpls_nlri_discarded_total`
   no longer count routes from an UPDATE that resets the session.
 - `evpn_ip_vrf_observed_routes_filtered_total` can rise faster. Every scan

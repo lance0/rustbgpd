@@ -77,11 +77,11 @@ async fn advertised_explain_shows_export_policy_statements_in_text_and_json() {
                 gate: "export_policy".into(),
                 code: "policy_denied".into(),
                 verdict: proto::ExportGateVerdict::Stop as i32,
-                detail: "export policy \"edge-out\" denied this route".into(),
+                detail: "export policy \"-edge: out\" denied this route".into(),
             }],
             statements: vec![proto::ImportExplainStatementStep {
                 policy_index: 0,
-                policy_name: "edge-out".into(),
+                policy_name: "-edge: out".into(),
                 default_action: true,
                 action: "deny".into(),
                 unmatched_statements: vec![
@@ -127,7 +127,11 @@ async fn advertised_explain_shows_export_policy_statements_in_text_and_json() {
         } else {
             assert!(stdout.contains("Policy statements:"), "{stdout}");
             assert!(
-                stdout.contains("[0] policy edge-out default-action deny"),
+                stdout.contains("[0] policy -edge: out default-action deny"),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains("`rbgp policy get -- '-edge: out'`"),
                 "{stdout}"
             );
             assert!(

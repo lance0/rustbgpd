@@ -2920,10 +2920,10 @@ Per-peer state is in `rbgp neighbor <addr>` and `NeighborState`:
   withdrawals. Otherwise it lists the baseline.
 
 `rbgp doctor` adds two checks. `peer.<scoped-address>.outbound_resync` is
-yellow while a fallback cause is set or a resync has been pending for 60
-seconds or more (about sixty failed retries, twice the default
-`slow_peer_duration`), and green while a shorter resync is pending; settled
-peers add no check. After an export-policy change during a restart hold, a
+yellow while a fallback cause is set or outbound work has been pending for
+60 seconds or more, and green for a shorter wait. Settled peers add no check.
+The time includes policy and dataset changes in pages, even while the pages
+are progressing. After an export-policy change during a restart hold, a
 client can also be pending until the hold ends, for up to `gr_restart_time`.
 Nothing is retried then, and the check, like the one of the latest reload, turns
 green by itself after the hold. `rib.update_group_recovery` is yellow when the
@@ -5062,6 +5062,8 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | Message | Level | Meaning |
 |---------|-------|---------|
 | `starting rustbgpd` | INFO | Runtime setup has begun. Check `/readyz` for readiness. |
+| `periodic MRT dump failed` | ERROR | `error` gives the reason the scheduled dump failed. |
+| `on-demand MRT dump failed` | ERROR | `stage` identifies the failed step and `error` gives the reason. |
 | `session established` | INFO | BGP session reached Established |
 | `session down` | INFO | BGP session left Established |
 | `graceful restart withheld: the import policy changed and the peer's routes were not all replayed under it` | INFO | The peer negotiated Graceful Restart, but its routes are withdrawn at this session loss, not kept as stale. `waiting` says what each family still owed. Without Enhanced Route Refresh the wait lasts up to five minutes after the refresh request. See [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart) |

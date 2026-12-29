@@ -8113,8 +8113,8 @@ equivalent canonical rendering:
 
 The rewritten file starts with a header saying the same thing, so a later
 reader of the file is not surprised by it. On the daemon host, the `rbgp`
-command that causes the first rewrite says so too, if it can read the file and
-runs without `--json`.
+command that causes the first rewrite says so too, if it can read the file,
+connects over a Unix socket and runs without `--json`.
 
 A list that you do not use stays in the rewritten file as an empty one, such
 as `fib_tables = []`, `dynamic_neighbors = []`, or `statements = []` in a named

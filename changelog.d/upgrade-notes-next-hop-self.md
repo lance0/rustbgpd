@@ -2,7 +2,7 @@
 
 - Set `local_ipv6_nexthop` on iBGP neighbors and route-server clients that get
   IPv6 unicast routes with next-hop self, unless the session itself uses a
-  global IPv6 address. Without a usable address, rustbgpd now withholds these
+  global or unique-local IPv6 address. Without one, rustbgpd now withholds these
   routes, and withdraws those already sent. Before, it sent them with the
   received next hop. A link-local session can use its own address if both sides
   negotiated Link-Local Next Hop.

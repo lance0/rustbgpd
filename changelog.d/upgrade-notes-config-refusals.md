@@ -11,5 +11,6 @@
   - `local_vtep_ip = "255.255.255.255"` in `[[evpn_instances]]`;
   - an `.rpol` policy that adds a FlowSpec traffic rate as a raw extended
     community with a negative rate or NaN. Use the rate 0 to discard traffic.
-- A failed test in an `.rpol` file stops the config load. If a file has tests
-  for the removal of raw route targets, see the note on `rbgp policy check`.
+- Failed `.rpol` tests fail `rustbgpd --check`. They block daemon startup
+  and reload only with `require_passing_tests = true`. For tests of raw
+  route target removal, see the note on `rbgp policy check`.

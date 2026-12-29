@@ -13,6 +13,7 @@
   | `events`, `events sessions`, `events policy` and `events evpn` with `--json`, no event | a line `[]` | no output; every line is one event object |
   | `gshut --json` | the same result for enable and `--clear` | adds `"enabled":true` or `false` |
   | `peer-group attach --json` | result without the group | adds `"peer_group":"NAME"` |
+  | `rustbgpd --json --diff` and `rbgp config diff --json` | no TCP-AO rotation flags under `reload_applied` | adds `neighbor_tcp_ao_changed` and `dynamic_neighbor_tcp_ao_changed` when the preview lists reload changes |
   | `neighbor ACTION` without an address | exit 1 after connecting | exit 64 before connecting |
   | `policy test --direction` with an unknown value | exit 1 after connecting | exit 64 before connecting |
   | `events watch` with `--backfill`, `--family` or `--prefix` that cannot match | exit 1 after connecting | exit 1 before connecting |

@@ -1787,7 +1787,11 @@ fn gate_verdict_label(verdict: i32) -> &'static str {
     }
 }
 
-fn export_gate_line(step: &crate::proto::ExportGateStep, deny_validation: &[String]) -> String {
+fn export_gate_line(
+    step: &crate::proto::ExportGateStep,
+    deny_validation: &[String],
+    statements: &[crate::proto::ImportExplainStatementStep],
+) -> String {
     let mark =
         match ExportGateVerdict::try_from(step.verdict).unwrap_or(ExportGateVerdict::Unspecified) {
             ExportGateVerdict::Pass => "pass",
@@ -1798,15 +1802,24 @@ fn export_gate_line(step: &crate::proto::ExportGateStep, deny_validation: &[Stri
     if step.gate == "export_policy" && step.code == "policy_denied" && !deny_validation.is_empty() {
         line.push_str(&format!(" ({})", deny_validation.join(", ")));
     }
-    // A label with a `:` names the rpol term. One without is a TOML policy, or
-    // an rpol policy whose default action denied, which `policy get` can't show.
-    if step.code == "policy_denied"
-        && let Some(policy) = step.detail.split('"').nth(1)
-        && policy != "inline"
-        && policy
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
+    if step.code != "policy_denied" {
+        return line;
+    }
+    // A configured name can itself contain `:` or be called `inline`. Only
+    // fall back to simple labels for a daemon that sent no statement trace.
+    let policy = match statements.last() {
+        Some(last) => {
+            (last.action == "deny" && last.term.is_empty() && !last.policy_name.is_empty())
+                .then_some(last.policy_name.as_str())
+        }
+        None => step.detail.split('"').nth(1).filter(|name| {
+            *name != "inline"
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        }),
+    };
+    if let Some(policy) = policy {
         line.push_str(&format!(
             "; for a TOML policy, `rbgp policy get {}` lists its statements",
             super::config::name_argument(policy)
@@ -1947,7 +1960,11 @@ fn print_explain_advertised(
         for step in &explain.gates {
             outln!(
                 "{}",
-                output::escape_controls(&export_gate_line(step, &explain.deny_validation))
+                output::escape_controls(&export_gate_line(
+                    step,
+                    &explain.deny_validation,
+                    &explain.statements,
+                ))
             )?;
         }
     }
@@ -5145,15 +5162,15 @@ mod tests {
         };
         let codes = vec!["rpki_invalid".into(), "aspa_unknown".into()];
         assert_eq!(
-            export_gate_line(&step, &codes),
+            export_gate_line(&step, &codes, &[]),
             "  [STOP] export_policy  export policy denied this route (rpki_invalid, aspa_unknown)"
         );
-        assert!(!export_gate_line(&step, &[]).contains("rpki_invalid"));
+        assert!(!export_gate_line(&step, &[], &[]).contains("rpki_invalid"));
         let permitted = crate::proto::ExportGateStep {
             code: "policy_permitted".into(),
             ..step
         };
-        assert!(!export_gate_line(&permitted, &codes).contains("rpki_invalid"));
+        assert!(!export_gate_line(&permitted, &codes, &[]).contains("rpki_invalid"));
         for (label, argument) in [
             ("transparent", Some("transparent")),
             // A TOML policy, or an rpol policy with only `default-action reject`.
@@ -5173,7 +5190,7 @@ mod tests {
                 format!("; for a TOML policy, `rbgp policy get {argument}` lists its statements")
             });
             assert_eq!(
-                export_gate_line(&step, &[]),
+                export_gate_line(&step, &[], &[]),
                 format!("  [STOP] export_policy  {}{hint}", step.detail)
             );
         }
