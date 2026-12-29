@@ -189,6 +189,64 @@ impl UpdateMessage {
     /// syntactically incorrect body NLRI / Withdrawn Routes fields (§5.3 —
     /// treat-as-withdraw is impossible when the NLRI itself cannot be parsed,
     /// §3 (j)).
+    ///
+    /// # Examples
+    ///
+    /// Combine `parse_revised` with [`crate::validate::validate_update_attributes`]
+    /// to get the effective RFC 7606 disposition (`parse_revised` takes `is_ibgp`,
+    /// whereas `validate_update_attributes` takes `is_ebgp`):
+    ///
+    /// ```rust
+    /// use std::net::Ipv4Addr;
+    /// use rustbgpd_wire::validate::{ErrorDisposition, validate_update_attributes};
+    /// use rustbgpd_wire::{
+    ///     AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Ipv4UnicastMode, Origin,
+    ///     PathAttribute, UpdateMessage,
+    /// };
+    ///
+    /// let attrs = vec![
+    ///     PathAttribute::Origin(Origin::Igp),
+    ///     PathAttribute::AsPath(AsPath {
+    ///         segments: vec![AsPathSegment::AsSequence(vec![65001])],
+    ///     }),
+    ///     PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1)),
+    /// ];
+    /// let entry = Ipv4NlriEntry {
+    ///     path_id: 0,
+    ///     prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
+    /// };
+    /// let update = UpdateMessage::try_build(
+    ///     &[entry],
+    ///     &[],
+    ///     &attrs,
+    ///     true,
+    ///     false,
+    ///     Ipv4UnicastMode::Body,
+    /// )
+    /// .unwrap();
+    ///
+    /// let is_ibgp = false;
+    /// let revised = update.parse_revised(true, is_ibgp, false, &[]).unwrap();
+    /// let mut disp = revised.malformed.iter().map(|m| m.disposition).max();
+    /// if disp < Some(ErrorDisposition::TreatAsWithdraw) {
+    ///     let has_body_nlri = !revised.update.announced.is_empty();
+    ///     let has_nlri = has_body_nlri
+    ///         || revised
+    ///             .update
+    ///             .attributes
+    ///             .iter()
+    ///             .any(|a| matches!(a, PathAttribute::MpReachNlri(_)));
+    ///     if let Err(err) = validate_update_attributes(
+    ///         &revised.update.attributes,
+    ///         has_nlri,
+    ///         has_body_nlri,
+    ///         !is_ibgp,
+    ///     ) {
+    ///         disp = Some(disp.map_or(err.disposition, |d| d.max(err.disposition)));
+    ///     }
+    /// }
+    /// assert_eq!(disp, None);
+    /// ```
     pub fn parse_revised(
         &self,
         four_octet_as: bool,
@@ -381,6 +439,13 @@ impl UpdateMessage {
     /// Pre-existing `AS4_PATH` / `AS4_AGGREGATOR` attributes and unknown
     /// optional non-transitive attributes are not encoded; AS4 compatibility
     /// attributes are derived from `AS_PATH` / `AGGREGATOR` when needed.
+    ///
+    /// `try_build` encodes all supplied prefixes into one `UpdateMessage`
+    /// without enforcing the session's `max_message_len`; check
+    /// [`Self::encoded_len`] and split large prefix lists across multiple
+    /// messages before calling [`Self::encode_with_limit`]. In
+    /// [`Ipv4UnicastMode::MpReach`], the `announced` and `withdrawn` slices
+    /// are ignored silently.
     ///
     /// # Errors
     ///

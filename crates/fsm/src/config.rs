@@ -93,7 +93,9 @@ pub struct PeerConfig {
     /// outbound BGP data cannot be handed to the peer's TCP stream for
     /// this long. 0 = disabled. When non-zero it MUST be greater than
     /// `hold_time` (RFC 9687 §4.4). The embedding application must enforce
-    /// this relationship; the FSM does not validate local timer settings.
+    /// this relationship and run the timer: `rustbgpd-fsm` stores this value
+    /// as configuration metadata only and does not validate it or emit timer
+    /// actions for it.
     /// Use [`default_send_hold_time`] to derive the RFC 9687 §6 default.
     pub send_hold_time: u32,
     /// Base connect-retry timer in seconds. Use a positive value; the default

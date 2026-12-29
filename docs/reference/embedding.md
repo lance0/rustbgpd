@@ -85,7 +85,9 @@ Public surface (re-exported at crate root — `crates/wire/src/lib.rs`):
   split off exactly that many. A decode error can consume part of the frame.
 - **Optional Tokio framing:** the default-off `tokio-codec` feature exports
   `BgpCodec` and `BgpCodecError`, with independent inbound/outbound ceilings
-  for directional Extended Message negotiation.
+  for directional Extended Message negotiation. Driving `tokio_util::codec::Framed`
+  over a `TcpStream` with `StreamExt::next` and `SinkExt::send` also requires
+  `futures-util` with `features = ["sink"]`.
 - **`Message`** enum: `Open`, `Update`, `Keepalive`, `Notification`, `RouteRefresh`.
 - **`OpenMessage`** — capabilities negotiation; `Capability` enum (MP-BGP,
   4-octet AS, Add-Path, experimental Paths-Limit via `PathsLimitFamily`,
@@ -113,6 +115,11 @@ Public surface (re-exported at crate root — `crates/wire/src/lib.rs`):
 - **`DecodeError` / `EncodeError`** via `thiserror`.
 - **`UpdateMessage::build` / `try_build`** — construct a wire UPDATE from typed
   components; `try_build` is the fallible counterpart (returns `EncodeError`).
+  Neither splits large prefix lists against `max_message_len`; check
+  `UpdateMessage::encoded_len` and pack prefixes into multiple messages before
+  calling `encode_with_limit` or `BgpCodec`. For RFC 7606 revised UPDATE
+  handling, pair `UpdateMessage::parse_revised` (`is_ibgp`) with
+  `rustbgpd_wire::validate::validate_update_attributes` (`is_ebgp`).
 
 ### 2.2 `pub use` boundary
 
@@ -287,8 +294,13 @@ KEEPALIVE never use the extended limit.
 The embedding application owns the following work:
 
 - **Collision:** keep the candidate connections separate until you select
-  the survivor under RFC 4271 §6.8. Close the losing socket without sending
-  its failure to the surviving session.
+  the survivor under RFC 4271 §6.8. `Event` has no collision variant: send
+  `NotificationMessage::new(NotificationCode::Cease,
+  cease_subcode::CONNECTION_COLLISION_RESOLUTION, Bytes::new())` on the losing
+  socket and close it without sending its failure to the surviving session.
+- **Send hold time (RFC 9687):** `PeerConfig::send_hold_time` is stored as
+  configuration metadata only; `rustbgpd-fsm` does not emit timer actions for
+  it, so the embedding transport must enforce send-hold expiry.
 - **Refresh:** inspect the subtype before passing `RouteRefreshReceived`
   to the FSM. The event carries the family but not the subtype. For a valid
   request, replay the routes you export for that family. When enhanced
@@ -352,7 +364,12 @@ RTR uses plain TCP, not TLS or SSH.
    `RtrClient::new(config, update_handle.clone()).run()` with that cache's
    `RtrClientConfig`. Keep draining the receiver: a full channel blocks
    publication. Use the query handle's `list()` for per-cache
-   status, not as a substitute for the validation tables.
+   status, not as a substitute for the validation tables. `RtrClient::run`
+   loops until aborted, and `VrpManager::run` exits once all
+   `CacheUpdateHandle` clones are dropped.
+   Note that `rustbgpd-rpki` currently pulls `tokio` (`full`) unconditionally
+   in its Cargo dependencies even when only synchronous table validation is
+   used.
 
 ### 3.5 What a "prefixd-class" consumer links
 

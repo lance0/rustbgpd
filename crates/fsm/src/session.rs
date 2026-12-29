@@ -86,6 +86,12 @@ impl Session {
     /// This method never fails. Ignored events return no actions, stale timer
     /// ticks return [`Action::StaleTimerIgnored`], and an unexpected event
     /// outside `Idle` returns the session to `Idle`.
+    ///
+    /// On [`Event::TcpConnectionFails`] from `OpenConfirm` or `Established`,
+    /// the FSM emits [`Action::StopTimer`]`(`[`TimerType::ConnectRetry`]`)`
+    /// and transitions to `Idle` without arming a retry timer; the caller must
+    /// schedule its own retry delay and send [`Event::ManualStart`] to
+    /// reconnect.
     pub fn handle_event(&mut self, event: Event) -> Vec<Action> {
         match self.state {
             SessionState::Idle => self.handle_idle(event),
