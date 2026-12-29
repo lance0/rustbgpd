@@ -121,6 +121,7 @@ pub async fn preview_rollback(
     connection: Connection,
     index: u32,
     json: bool,
+    connection_options: &str,
 ) -> Result<i32, CliError> {
     let mut client = connection.config_listing_client();
     let response = rpc_with_timeout(
@@ -152,11 +153,11 @@ pub async fn preview_rollback(
             .await
             .ok()
             .and_then(|status| status.into_inner().confirmation);
-            match confirm_window_footer(status.as_ref()) {
+            match confirm_window_footer(status.as_ref(), connection_options) {
                 Some(footer) => outln!(
                     "next: no rollback is accepted while a confirmed change is pending; {footer}"
                 )?,
-                None => outln!("next: rbgp config rollback {index}")?,
+                None => outln!("next: rbgp{connection_options} config rollback {index}")?,
             }
         }
     }
@@ -372,11 +373,12 @@ fn shell_quote(value: &str) -> String {
 /// Returns the apply's exit code: 0 committed or noop, 3 rejected.
 pub async fn apply(
     connection: Connection,
+    connection_options: &str,
     options: ApplyOptions<'_>,
     json: bool,
 ) -> Result<i32, CliError> {
     let response = apply_response(connection, options).await?;
-    print_apply_response(&response, json)?;
+    print_apply_response(&response, json, connection_options)?;
     transaction_exit_code(response.status, 0)
 }
 
@@ -543,14 +545,19 @@ where
     .into_inner())
 }
 
-fn print_apply_response(resp: &ConfigTransactionApplyResponse, json: bool) -> Result<(), CliError> {
+fn print_apply_response(
+    resp: &ConfigTransactionApplyResponse,
+    json: bool,
+    connection_options: &str,
+) -> Result<(), CliError> {
     if json {
         print_json(apply_to_json(resp))?;
     } else {
         print_apply_human(resp)?;
-    }
-    if let Some(footer) = confirm_window_footer(resp.confirmation.as_ref()) {
-        crate::output::print_next_step(json, &footer);
+        if let Some(footer) = confirm_window_footer(resp.confirmation.as_ref(), connection_options)
+        {
+            crate::output::print_next_step(json, &footer);
+        }
     }
     Ok(())
 }
@@ -746,19 +753,26 @@ impl tonic::codegen::tokio_stream::Stream for ApplyFrameStream {
 /// "What next" footer for a confirmed change that is still open: it
 /// auto-reverts unless the operator confirms in time. After a failed rollback
 /// the daemon keeps it open and still refuses other changes.
-fn confirm_window_footer(confirmation: Option<&ConfigTransactionConfirmation>) -> Option<String> {
+fn confirm_window_footer(
+    confirmation: Option<&ConfigTransactionConfirmation>,
+    options: &str,
+) -> Option<String> {
     let confirmation = confirmation?;
     if confirmation.confirm_id.is_empty() {
         return None;
     }
     let id = name_argument(&confirmation.confirm_id);
     match ConfigTransactionConfirmationStatus::try_from(confirmation.status).ok()? {
+        ConfigTransactionConfirmationStatus::Pending if confirmation.deadline_unix_seconds == 0 => {
+            Some(format!("still applying; check rbgp{options} config status"))
+        }
         ConfigTransactionConfirmationStatus::Pending => Some(format!(
-            "confirm within the window or the change auto-reverts: rbgp config confirm {id} (roll back now: rbgp config abort {id})"
+            "keep before {}: rbgp{options} config confirm {id}\nundo now: rbgp{options} config abort {id}\nWithout confirmation the daemon rolls back automatically.",
+            format_unix_utc_or_seconds(confirmation.deadline_unix_seconds)
         )),
         ConfigTransactionConfirmationStatus::AbortFailed
         | ConfigTransactionConfirmationStatus::AutoRevertFailed => Some(format!(
-            "its rollback failed and the change is still active: retry rbgp config abort {id} (keep the change: rbgp config confirm {id})"
+            "its rollback failed and the change is still active: retry rbgp{options} config abort {id} (keep the change: rbgp{options} config confirm {id})"
         )),
         // An ID without a state: the daemon cannot tell which config runs.
         ConfigTransactionConfirmationStatus::None => Some(
@@ -824,7 +838,11 @@ pub async fn abort(connection: Connection, confirm_id: &str, json: bool) -> Resu
     Ok(())
 }
 
-pub async fn status(connection: Connection, json: bool) -> Result<(), CliError> {
+pub async fn status(
+    connection: Connection,
+    json: bool,
+    connection_options: &str,
+) -> Result<(), CliError> {
     let mut client = connection.config_listing_client();
     let resp = read_rpc(
         "GetConfigTransactionStatus",
@@ -844,7 +862,7 @@ pub async fn status(connection: Connection, json: bool) -> Result<(), CliError> 
         .confirmation
         .as_ref()
         .filter(|confirmation| confirmation.deadline_unix_seconds > 0);
-    if let Some(footer) = confirm_window_footer(window) {
+    if let Some(footer) = confirm_window_footer(window, connection_options) {
         crate::output::print_next_step(json, &footer);
     }
     Ok(())
@@ -1233,6 +1251,7 @@ pub async fn history(connection: Connection, json: bool) -> Result<(), CliError>
 /// receipts and exit codes. Retired TOML rows are ineligible.
 pub async fn rollback(
     connection: Connection,
+    connection_options: &str,
     options: RollbackOptions<'_>,
     json: bool,
 ) -> Result<i32, CliError> {
@@ -1276,16 +1295,13 @@ pub async fn rollback(
     .await?
     .into_inner();
 
-    // A rollback receipt is an apply receipt — same shape, same printers.
-    if json {
-        print_json(apply_to_json(&resp))?;
-    } else {
-        print_apply_human(&resp)?;
-    }
-    if let Some(footer) = confirm_window_footer(resp.confirmation.as_ref()) {
-        crate::output::print_next_step(json, &footer);
-    }
+    print_apply_response(&resp, json, connection_options)?;
     transaction_exit_code(resp.status, 0)
+}
+
+fn rollback_eligible(entry: &crate::proto::ConfigHistoryEntry) -> bool {
+    entry.index > 0
+        && entry.provenance_status == crate::proto::ConfigHistoryProvenanceStatus::Recorded as i32
 }
 
 fn history_to_json(resp: &ListConfigHistoryResponse) -> serde_json::Value {
@@ -1303,7 +1319,7 @@ fn history_to_json(resp: &ListConfigHistoryResponse) -> serde_json::Value {
             "principal": entry.principal.as_deref(),
             "normalized_toml_bytes": entry.normalized_toml_bytes,
             "metadata_only_reason": entry.metadata_only_reason,
-            "rollback_eligible": entry.index > 0 && entry.provenance_status == crate::proto::ConfigHistoryProvenanceStatus::Recorded as i32,
+            "rollback_eligible": rollback_eligible(entry),
         })).collect::<Vec<_>>(),
         "human_text": resp.human_text,
     })
@@ -1314,6 +1330,11 @@ fn print_history_human(resp: &ListConfigHistoryResponse) -> Result<(), CliError>
         outln!("{}", history_human_line(entry))?;
     }
     output::print_text(&resp.human_text)?;
+    if resp.entries.iter().any(rollback_eligible) {
+        outln!(
+            "Row 1 is not necessarily the previous running config. Preview the intended row N with `rbgp config diff --history N`."
+        )?;
+    }
     Ok(())
 }
 
@@ -1329,7 +1350,7 @@ fn history_human_line(entry: &crate::proto::ConfigHistoryEntry) -> String {
         format_unix_utc_or_seconds(entry.timestamp_unix_seconds),
         short_hash,
         entry.summary,
-        history_index_marker(entry.index),
+        history_index_marker(entry),
         history_provenance_label(entry.provenance_status),
         history_principal_label(entry.principal.as_deref()),
         if entry.source_sha256.is_empty() {
@@ -1374,8 +1395,14 @@ fn history_provenance_label(status: i32) -> &'static str {
     }
 }
 
-fn history_index_marker(index: u32) -> &'static str {
-    if index == 0 { " (latest)" } else { "" }
+fn history_index_marker(entry: &crate::proto::ConfigHistoryEntry) -> &'static str {
+    if entry.index == 0 {
+        " (newest, not necessarily running)"
+    } else if rollback_eligible(entry) {
+        " (preview)"
+    } else {
+        ""
+    }
 }
 
 /// Latest instant a four-digit RFC 3339 year can express, 9999-12-31T23:59:59Z.
@@ -2440,6 +2467,7 @@ mod tests {
         let apply_task = tokio::spawn(async move {
             apply(
                 connection,
+                "",
                 ApplyOptions {
                     from_file: &apply_path,
                     expected_runtime_snapshot_token: "kv1:planned:1",
@@ -2805,6 +2833,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: path.to_str().unwrap(),
                 expected_runtime_snapshot_token: "kv1:old:1",
@@ -2849,6 +2878,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: path.to_str().unwrap(),
                 expected_runtime_snapshot_token: "kv1:planned:1",
@@ -2910,6 +2940,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: path.to_str().unwrap(),
                 expected_runtime_snapshot_token: "kv1:planned:1",
@@ -3028,6 +3059,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let error = apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: path.to_str().unwrap(),
                 expected_runtime_snapshot_token: "kv1:planned:1",
@@ -3069,6 +3101,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         let connection = connect(&exact.addr, None).await.unwrap();
         apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: path.to_str().unwrap(),
                 expected_runtime_snapshot_token: "kv1:planned:1",
@@ -3114,6 +3147,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             let connection = connect(&server.addr, None).await.unwrap();
             let result = apply(
                 connection,
+                "",
                 ApplyOptions {
                     from_file: path.to_str().unwrap(),
                     expected_runtime_snapshot_token: "kv1:planned:1",
@@ -3193,6 +3227,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let err = apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: path.to_str().unwrap(),
                 expected_runtime_snapshot_token: TOKEN_SECRET,
@@ -3240,6 +3275,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         ] {
             let err = apply(
                 connection.clone(),
+                "",
                 ApplyOptions {
                     from_file: "/does/not/matter.toml",
                     expected_runtime_snapshot_token: "kv1:old:1",
@@ -3274,6 +3310,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let err = apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: "/does/not/matter.toml",
                 expected_runtime_snapshot_token: "kv1:old:1",
@@ -3302,6 +3339,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let err = apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: "/does/not/matter.toml",
                 expected_runtime_snapshot_token: "kv1:old:1",
@@ -3330,6 +3368,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let err = apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: "/does/not/matter.toml",
                 expected_runtime_snapshot_token: "kv1:old:1",
@@ -3512,7 +3551,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
 
-        status(connection, true).await.unwrap();
+        status(connection, true, "").await.unwrap();
 
         assert_eq!(server.state.config_status_calls.load(Ordering::SeqCst), 1);
     }
@@ -3524,7 +3563,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             Some((tonic::Code::Internal, "status unavailable".to_string()));
         let connection = connect(&server.addr, None).await.unwrap();
 
-        let err = status(connection, true)
+        let err = status(connection, true, "")
             .await
             .expect_err("status RPC error must surface as CLI error");
 
@@ -3553,19 +3592,25 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             status: ConfigTransactionConfirmationStatus::Pending as i32,
             confirm_id: "deploy-1".to_string(),
             timeout_seconds: 120,
-            deadline_unix_seconds: 0,
+            deadline_unix_seconds: 1800,
             committed_sections: Vec::new(),
             runtime_snapshot_token: String::new(),
             human_text: String::new(),
         };
-        let footer = confirm_window_footer(Some(&pending)).unwrap();
-        assert!(footer.contains("rbgp config confirm deploy-1"), "{footer}");
-        assert!(footer.contains("rbgp config abort deploy-1"), "{footer}");
+        let footer = confirm_window_footer(Some(&pending), "").unwrap();
+        assert!(
+            footer.contains("keep before 1970-01-01T00:30:00Z: rbgp config confirm deploy-1"),
+            "{footer}"
+        );
+        assert!(
+            footer.contains("undo now: rbgp config abort deploy-1"),
+            "{footer}"
+        );
 
         let mut confirmed = pending.clone();
         confirmed.status = ConfigTransactionConfirmationStatus::Confirmed as i32;
-        assert!(confirm_window_footer(Some(&confirmed)).is_none());
-        assert!(confirm_window_footer(None).is_none());
+        assert!(confirm_window_footer(Some(&confirmed), "").is_none());
+        assert!(confirm_window_footer(None, "").is_none());
 
         // A failed rollback leaves the change active and other changes refused.
         for status in [
@@ -3574,7 +3619,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         ] {
             let mut failed = pending.clone();
             failed.status = status as i32;
-            let footer = confirm_window_footer(Some(&failed)).unwrap();
+            let footer = confirm_window_footer(Some(&failed), "").unwrap();
             assert!(
                 footer.contains("retry rbgp config abort deploy-1"),
                 "{footer}"
@@ -3586,12 +3631,12 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         let mut none = pending;
         none.status = ConfigTransactionConfirmationStatus::None as i32;
         assert!(
-            confirm_window_footer(Some(&none))
+            confirm_window_footer(Some(&none), "")
                 .unwrap()
                 .contains("restart rustbgpd")
         );
         none.confirm_id.clear();
-        assert!(confirm_window_footer(Some(&none)).is_none());
+        assert!(confirm_window_footer(Some(&none), "").is_none());
     }
 
     #[test]
@@ -3977,7 +4022,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         assert_eq!(
             history_human_line(&recorded),
             format!(
-                "  0  2026-08-17T20:53:20Z  {}  asn 65001 (latest)  provenance=recorded principal=\"ops@example\" source_sha256={}",
+                "  0  2026-08-17T20:53:20Z  {}  asn 65001 (newest, not necessarily running)  provenance=recorded principal=\"ops@example\" source_sha256={}",
                 "ab".repeat(6),
                 "cd".repeat(32)
             )
@@ -4106,9 +4151,18 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
     }
 
     #[test]
-    fn history_index_zero_uses_latest_marker() {
-        assert_eq!(history_index_marker(0), " (latest)");
-        assert_eq!(history_index_marker(1), "");
+    fn only_older_recorded_rows_offer_a_preview() {
+        let mut entry = crate::proto::ConfigHistoryEntry {
+            provenance_status: crate::proto::ConfigHistoryProvenanceStatus::Recorded as i32,
+            ..Default::default()
+        };
+        assert!(!history_index_marker(&entry).contains("preview"));
+        entry.index = 1;
+        assert!(history_index_marker(&entry).contains("preview"));
+        entry.provenance_status = crate::proto::ConfigHistoryProvenanceStatus::MetadataOnly as i32;
+        assert!(!history_index_marker(&entry).contains("preview"));
+        entry.provenance_status = 999;
+        assert!(!history_index_marker(&entry).contains("preview"));
     }
 
     #[test]
@@ -4148,6 +4202,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         rollback(
             connection,
+            "",
             RollbackOptions {
                 index: 2,
                 expected_runtime_snapshot_token: Some("kv1:old:1"),
@@ -4184,6 +4239,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let err = rollback(
             connection,
+            "",
             RollbackOptions {
                 index: 0,
                 expected_runtime_snapshot_token: None,
@@ -4214,6 +4270,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let err = rollback(
             connection,
+            "",
             RollbackOptions {
                 index: 1,
                 expected_runtime_snapshot_token: None,
@@ -4245,6 +4302,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
 
         let err = rollback(
             connection,
+            "",
             RollbackOptions {
                 index: 5,
                 expected_runtime_snapshot_token: None,
@@ -4423,6 +4481,7 @@ path = "datasets/client-origins.list"
         let connection = connect(&server.addr, None).await.unwrap();
         let err = rollback(
             connection.clone(),
+            "",
             RollbackOptions {
                 index: 1,
                 expected_runtime_snapshot_token: None,
@@ -4444,6 +4503,7 @@ path = "datasets/client-origins.list"
 
         let code = rollback(
             connection,
+            "",
             RollbackOptions {
                 index: 1,
                 expected_runtime_snapshot_token: None,
@@ -4473,6 +4533,7 @@ path = "datasets/client-origins.list"
         let connection = connect(&server.addr, None).await.unwrap();
         let err = apply(
             connection,
+            "",
             ApplyOptions {
                 from_file: path.to_str().unwrap(),
                 expected_runtime_snapshot_token: "kv1:old:1",

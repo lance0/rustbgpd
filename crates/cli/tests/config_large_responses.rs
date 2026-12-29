@@ -76,7 +76,7 @@ async fn over_4mib_preview() {
     *server.state.config_rollback_preview_response.lock().await = plan();
     let text = run(&server.addr, &["diff", "--history", "2"], 1).await;
     assert!(text.contains("last neighbor changed"));
-    assert!(text.contains("next: rbgp config rollback 2"));
+    assert!(text.contains(&format!("next: rbgp -s {} config rollback 2", server.addr)));
 }
 
 async fn plan_candidate(stream: bool) {

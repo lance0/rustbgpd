@@ -4448,16 +4448,20 @@ See the [Policy entries](#policy-entries) section below for field details.
 
 ### Route Reflector (RFC 4456)
 
-rustbgpd can act as a route reflector, relaxing the iBGP full-mesh requirement.
-An explicit `cluster_id` enables route-reflector mode at boot. Without an
-explicit cluster ID, the first static or dynamic iBGP client with
-`route_reflector_client = true` derives the cluster id from `router_id`, but
-the RIB fixes its reflection mode at startup: a client added later by SIGHUP
-does not start reflecting until rustbgpd restarts, and the SIGHUP reports
-`cluster_id (derived)` as restart-required until then. A gRPC change that would
-add the first client is refused with `FAILED_PRECONDITION`. iBGP-learned
-routes from clients are reflected to all iBGP peers, while routes from
-non-clients go to clients only.
+Set `cluster_id` in `[global]` and `route_reflector_client = true` on
+the iBGP neighbor (same ASN), as below. Run `rustbgpd --check FILE`,
+then `rbgp config diff FILE` before installing the file.
+
+- **New or changed cluster ID:** start or restart rustbgpd with the file.
+- **Same explicit cluster ID:** `rbgp reload` can add a client or change
+  the client flag. Changing the flag resets that session, not the daemon.
+- **No explicit cluster ID:** the first static or dynamic iBGP client
+  derives it from `router_id` at startup. Adding that first client via
+  gRPC is refused (`FAILED_PRECONDITION`). SIGHUP can add the session but
+  reports `cluster_id (derived)`; restart before expecting reflection.
+
+Routes from clients go to all eligible iBGP peers. Routes from non-clients
+go only to clients.
 
 For ordinary unicast reflection the next hop stays unchanged unless policy
 rewrites it. Check that clients can [reach the original next hop](../cookbook/route-reflector.md#failure-modes).
@@ -6229,6 +6233,13 @@ action = "deny"
 ---
 
 ## `[bmp]`
+
+Set `[[bmp.collectors]]` and `address` as below, then restart rustbgpd.
+Run `journalctl -u rustbgpd -f` and look for `connected to BMP collector`
+with the right address. That confirms a TCP connection, not delivery.
+On the collector, check for Initiation, Peer Up for established peers
+and Route Monitoring when a matching update arrives. `rbgp doctor`
+tests TCP from the CLI host only, not the daemon's connection.
 
 Optional. Configures BMP (BGP Monitoring Protocol, RFC 7854 + RFC 8671 +
 RFC 9069) export to external collectors. rustbgpd acts as a BMP client, initiating TCP
