@@ -250,10 +250,15 @@ this attempt: `matches-current` (its `candidate_sha256` equals the generation
 landed; `previous_generation` is then whatever generation `current` pointed at
 *before* the failed run — confirm it by the hand diff in appendix A, and pass
 it to `rollback --to`). `keep-current` and `rollback` rewrite the receipt
-(`kept`, `rolled_back`) so it describes what you decided; `activate` and
-`ixp-manager-lifecycle` never read it back — they verify `render-receipt.json`
-inside each generation instead (`status`, `recover`, and `prune` read it as
-advisory metadata, and `prune` refuses if it is corrupt).
+(`kept`, `rolled_back`) so it describes what you decided. `activate` and
+`ixp-manager-lifecycle run` never read it back — they verify
+`render-receipt.json` inside the candidate and each generation instead;
+`ixp-manager-lifecycle resume` replays the journaled callback without verifying
+a generation. `status`, `recover`, and `prune` read the receipt as advisory
+metadata. `prune` refuses when the file cannot be read or parsed, when
+`candidate_sha256` is missing or not a digest, or when a present string
+`previous_generation` is not `generations/<digest>`; it does not check `status`
+or the schema.
 
 ## 5. When automation may resume
 
@@ -497,7 +502,7 @@ should own them.
 | `activation.lock`, `ixp-manager-lifecycle.lock`, `ixp-manager-host.lock` | Wrong mode, symlink, directory, or extra hard link: the file must be a private mode-0600 regular file, and a symlink is refused without touching its target. A busy lock means another command is still running; wait for it | Fix the mode or remove the damaged lock file while no activation, lifecycle, or host command is running |
 | `ixp-manager-host-fence.json` | Unreadable or another handle's binding: `activate` and `ixp-manager-lifecycle run` exit 5; `ixp-manager-lifecycle resume` exits 5 on an unreadable fence and refuses (exit 2) on another handle's binding; `recover` and `prune` refuse (exit 2) | Inspect who wrote it. Remove a stale unreadable fence by hand only when no command runs; resolve a foreign fence with its own handle's binding |
 | `ixp-manager-lifecycle.json` | Wrong mode, symlink, invalid JSON, unsupported schema, or another handle's identity: `status` reads `journal: unreadable` (or `present` for another handle); `resume` and `run` exit 5 or refuse; `recover` and `prune` refuse | Read `status`: when the journal is readable, `lock: retained` or `lock: unknown` means the upstream lock is owed. Deliver the owed callback with `recover release-lock --kept --apply` (candidate stays live) or `recover release-lock --rolled-back --apply` (rolled back or nothing activated), then `recover clear --apply` removes the journal and fence. When the journal is unreadable, `status` cannot prove the lock is free (`lock: none` is not evidence); check the journal text if readable and the IXP Manager router record (`last_update_started` newer than `last_updated`), and when the lock may be held deliver the matching callback by hand from appendix B (`updated` if the candidate stays live, `release-update-lock` if rolled back or nothing was activated), because `recover` refuses an unreadable journal. Only then remove `ixp-manager-lifecycle.json` and `ixp-manager-host-fence.json` together |
-| `activation-receipt.json` | Corrupt or unparseable: `status` reads `advisory_receipt: unreadable`, `recover rollback` needs `--to generations/<digest>`, and `prune` refuses | Restore it from backup or remove it when unparseable; it is advisory and the next activation rewrites it |
+| `activation-receipt.json` | Unreadable, unparseable, or without a valid `candidate_sha256`: `status` reads `advisory_receipt: unreadable`, `recover rollback` needs `--to generations/<digest>`, and `prune` refuses. A present string `previous_generation` that is not `generations/<digest>` makes `prune` refuse. A valid `candidate_sha256` with no `status` also reads `unreadable` in `status`, but `prune` still runs and keeps that candidate (and a valid predecessor), because it checks only the digest fields | Restore it from backup or remove it when unparseable; it is advisory and the next activation rewrites it |
 | `generations/` | Unreadable directory: `activate` and `prune` refuse | Fix its permissions or restore it from backup |
 | `generations/.*` staging leftovers | A crash during staging or removable pruning left a `.<digest>.<pid>.<nanos>` directory | Leave it; `prune --apply` sweeps it once its contents are writable |
 | `.activation-receipt.json.*`, `.current.*`, `.ixp-manager-lifecycle.json.*.tmp` temporary files | A crash between write and rename left a hidden temporary file | Leave it; the next successful run ignores or replaces it |

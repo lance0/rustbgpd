@@ -5,6 +5,7 @@
 //! reads the plain table description and the route's fixed
 //! `[asn(source); source] ++ [65099]` path, never the daemon's tables.
 
+use super::super::ledger::{Event, Key};
 use super::*;
 use rustbgpd_policy::{Policy, PolicyAction, PolicyChain, PolicyStatement};
 use rustbgpd_rib::RibUpdate;
@@ -284,6 +285,88 @@ async fn publish_tables(
 }
 
 impl Day {
+    async fn validate_max_len(
+        &mut self,
+        first: PolicyKind,
+        parity: u8,
+        vrps_a: &[Vrp],
+        aspas_a: &BTreeMap<u32, Vec<u32>>,
+    ) {
+        // Slot 1 is the /25 under slot 0's /24 VRP. Pick an origin whose ASPA
+        // verdict leaves RPKI validity as the deciding export input, so only
+        // the max_len boundary can move the route on the wire.
+        let max_len_source = match (first, parity) {
+            (PolicyKind::DenyInvalid, 1) | (PolicyKind::PermitEitherValid, 0) => 1,
+            _ => 2,
+        };
+        let mut widened_vrps = vrps_a.to_vec();
+        widened_vrps[0].max_len = prefix(1).prefix_len();
+        self.put(max_len_source, 1, 1).await;
+        self.check("validation max_len covered").await;
+
+        let widen = vrp_delta(vrps_a, &widened_vrps);
+        publish_tables(
+            self,
+            &widened_vrps,
+            aspas_a,
+            Some(widen),
+            Some(HashSet::new()),
+        )
+        .await;
+        self.input.validation.vrps = widened_vrps.clone();
+        self.w.seen.get_mut(&TARGET_MEMBER).unwrap().clear_trace();
+        self.check("validation max_len widen").await;
+        assert_eq!(self.w.seen[&TARGET_MEMBER].trace, [Event::Announce(V4)]);
+        assert!(
+            self.w.seen[&TARGET_MEMBER]
+                .rows
+                .keys()
+                .any(|key| matches!(key, Key::Unicast(p, _) if *p == prefix(1))),
+            "widened max_len must announce slot 1 /25 to member {TARGET_MEMBER}"
+        );
+
+        let tighten = vrp_delta(&widened_vrps, vrps_a);
+        publish_tables(self, vrps_a, aspas_a, Some(tighten), Some(HashSet::new())).await;
+        self.input.validation.vrps = vrps_a.to_vec();
+        self.w.seen.get_mut(&TARGET_MEMBER).unwrap().clear_trace();
+        self.check("validation max_len tighten").await;
+        assert_eq!(self.w.seen[&TARGET_MEMBER].trace, [Event::Withdraw(V4)]);
+        assert!(
+            !self.w.seen[&TARGET_MEMBER]
+                .rows
+                .keys()
+                .any(|key| matches!(key, Key::Unicast(p, _) if *p == prefix(1))),
+            "tightened max_len must withdraw slot 1 /25 from member {TARGET_MEMBER}"
+        );
+
+        let reannounce = vrp_delta(vrps_a, &widened_vrps);
+        publish_tables(
+            self,
+            &widened_vrps,
+            aspas_a,
+            Some(reannounce),
+            Some(HashSet::new()),
+        )
+        .await;
+        self.input.validation.vrps = widened_vrps.clone();
+        self.w.seen.get_mut(&TARGET_MEMBER).unwrap().clear_trace();
+        self.check("validation max_len reannounce").await;
+        assert_eq!(self.w.seen[&TARGET_MEMBER].trace, [Event::Announce(V4)]);
+
+        self.erase(max_len_source, 1).await;
+        let clear_max_len = vrp_delta(&widened_vrps, vrps_a);
+        publish_tables(
+            self,
+            vrps_a,
+            aspas_a,
+            Some(clear_max_len),
+            Some(HashSet::new()),
+        )
+        .await;
+        self.input.validation.vrps = vrps_a.to_vec();
+        self.check("validation max_len cleanup").await;
+    }
+
     pub(super) async fn validate_tables(&mut self) {
         let seed = self.w.seed;
         let first = if seed & 2 == 0 {
@@ -319,6 +402,9 @@ impl Day {
             target: Some(TARGET_MEMBER),
         };
         self.check("validation load").await;
+
+        self.validate_max_len(first, parity, &vrps_a, &aspas_a)
+            .await;
 
         let vrp_change = vrp_delta(&vrps_a, &vrps_b);
         let aspa_change = changed_customers(&aspas_a, &aspas_b);

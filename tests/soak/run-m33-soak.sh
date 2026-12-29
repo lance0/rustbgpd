@@ -10,7 +10,8 @@
 #   - samples.csv     one-row-per-minute timeseries (mem, cpu, rib counts, counters)
 #   - soak.log        stdout + stderr from this script
 #   - monitor.json    final report from the synthetic observer peer
-#   - run.json        run metadata (image SHA, git rev, env at start)
+#   - run.json        run metadata (image SHA, git rev, env at start, soak
+#                     duration and monitor observe window)
 #   - report.json     analyzer verdict (slope, percentiles, gates)
 #
 # Prerequisites:
@@ -120,8 +121,10 @@ log "  output:     $RUN_DIR"
     echo "{"
     printf '  "run_id": "%s",\n' "$RUN_ID"
     printf '  "soak_hours": %d,\n' "$SOAK_HOURS"
+    printf '  "soak_seconds": %d,\n' "$SOAK_SEC"
     printf '  "warmup_sec": %d,\n' "$WARMUP_SEC"
     printf '  "sample_interval_sec": %d,\n' "$SAMPLE_INTERVAL"
+    printf '  "monitor_observe_sec": %d,\n' "$MONITOR_OBSERVE_SEC"
     printf '  "churn_rate_rps": %d,\n' "$CHURN_RATE"
     printf '  "advertise_rate": %d,\n' "$ADVERTISE_RATE"
     printf '  "count_per_tester": %d,\n' "$COUNT_PER_TESTER"
@@ -169,12 +172,33 @@ sample_metrics() {
         return
     }
     awk '
-        /^bgp_rib_loc_prefixes\{family="l2vpn_evpn"\}/                          { rib_loc=$2 }
-        /^bgp_rib_adj_out_prefixes\{.*family="l2vpn_evpn".*\}/                  { adj_out += $2 }
-        /^bgp_session_flaps_total\{/                                        { flaps   += $2 }
-        /^bgp_outbound_route_drops_total\{/                                 { drops   += $2 }
-        /^bgp_messages_sent_total\{/                                        { sent    += $2 }
-        /^bgp_messages_received_total\{/                                    { recv    += $2 }
+        function valid_number(value) {
+            return value ~ /^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$/
+        }
+        /^bgp_rib_loc_prefixes\{family="l2vpn_evpn"\}/ {
+            if (valid_number($2)) rib_loc=$2
+            else rib_loc_bad=1
+        }
+        /^bgp_rib_adj_out_prefixes\{.*family="l2vpn_evpn".*\}/ {
+            if (valid_number($2)) adj_out += $2
+            else adj_out_bad=1
+        }
+        /^bgp_session_flaps_total\{/ {
+            if (valid_number($2)) flaps += $2
+            else flaps_bad=1
+        }
+        /^bgp_outbound_route_drops_total\{/ {
+            if (valid_number($2)) drops += $2
+            else drops_bad=1
+        }
+        /^bgp_messages_sent_total\{/ {
+            if (valid_number($2)) sent += $2
+            else sent_bad=1
+        }
+        /^bgp_messages_received_total\{/ {
+            if (valid_number($2)) recv += $2
+            else recv_bad=1
+        }
         /^bgp_peer_session_established\{/ {
             sessions++
             if ($2 !~ /^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$/ \
@@ -186,12 +210,12 @@ sample_metrics() {
             sessions_ok = (sessions != 3 || sessions_invalid) ? "NaN" \
                 : (established == 3 ? "1" : "0")
             printf "%s %s %s %s %s %s %s\n",
-                (rib_loc==""?"NaN":rib_loc),
-                (adj_out==""?"NaN":adj_out),
-                (flaps==""?"NaN":flaps),
-                (drops==""?"NaN":drops),
-                (sent==""?"NaN":sent),
-                (recv==""?"NaN":recv), sessions_ok
+                (rib_loc=="" || rib_loc_bad ? "NaN" : rib_loc),
+                (adj_out=="" || adj_out_bad ? "NaN" : adj_out),
+                (flaps=="" || flaps_bad ? "NaN" : flaps),
+                (drops=="" || drops_bad ? "NaN" : drops),
+                (sent=="" || sent_bad ? "NaN" : sent),
+                (recv=="" || recv_bad ? "NaN" : recv), sessions_ok
         }
     ' <<<"$body"
 }
@@ -458,6 +482,9 @@ analyzer_exit=0
 python3 "$SOAK_SCRIPT_DIR/analyze-soak.py" \
     "$CSV" \
     --monitor-json "$MONITOR_JSON" \
+    --observe-sec "$MONITOR_OBSERVE_SEC" \
+    --duration-sec "$SOAK_SEC" \
+    --sample-interval-sec "$SAMPLE_INTERVAL" \
     --warmup-sec "$WARMUP_SEC" \
     --soak-hours "$SOAK_HOURS" \
     --output "$REPORT_JSON" \

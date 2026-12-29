@@ -19,7 +19,10 @@
     and up | map(attribute='prefixes_received') | sum * 100
         >= rustbgpd_before | map(attribute='prefixes_received') | sum * rustbgpd_min_routes_percent | int
   vars:
-    up: "{{ rustbgpd_now.stdout | from_json | selectattr('state', 'equalto', 'Established') }}"
+    up: >-
+      {{ rustbgpd_now.stdout | from_json
+         | selectattr('state', 'equalto', 'Established')
+         | selectattr('address', 'in', rustbgpd_before | map(attribute='address')) }}
   retries: "{{ rustbgpd_wait_tries }}"
   delay: "{{ rustbgpd_wait_delay }}"
   changed_when: false

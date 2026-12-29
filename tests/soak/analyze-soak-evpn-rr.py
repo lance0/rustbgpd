@@ -69,7 +69,13 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
-from flagship_daemon_log import analyze_daemon_log, reject_constant, unique_members  # noqa: E402
+from flagship_daemon_log import analyze_daemon_log  # noqa: E402
+from soak_evidence import (  # noqa: E402
+    check_csv_columns,
+    check_nonnegative,
+    check_time_order,
+    strict_json_loads,
+)
 
 _SPEC = importlib.util.spec_from_file_location(
     "rs_soak_analyzer", HERE / "analyze-soak-rs-flagship.py")
@@ -374,7 +380,7 @@ def deferral_events(run_dir: str) -> tuple[list[tuple[float, str]], str | None]:
                 if "EVPN update deferred" not in line:
                     continue
                 try:
-                    record = json.loads(line)
+                    record = strict_json_loads(line)
                     fields = record["fields"]
                     if fields["message"] != DEFERRED_MESSAGE:
                         continue
@@ -556,7 +562,7 @@ def probe_gates(path: Path, start: float, end: float) -> dict:
     try:
         with path.open(encoding="utf-8") as stream:
             for number, line in enumerate(stream, 1):
-                row = json.loads(line, object_pairs_hook=unique_members, parse_constant=reject_constant)
+                row = strict_json_loads(line)
                 if not line.endswith("\n") or not isinstance(row, dict):
                     raise ValueError(f"line {number}: incomplete probe record")
                 event = row.get("event")
@@ -726,17 +732,14 @@ def main() -> int:
     args = parser.parse_args()
     run = Path(args.run_dir)
     try:
-        meta = json.loads((run / "run.json").read_text(encoding="utf-8"),
-                          object_pairs_hook=unique_members, parse_constant=reject_constant)
+        meta = strict_json_loads((run / "run.json").read_text(encoding="utf-8"))
         if not isinstance(meta, dict):
             raise ValueError("run.json is not an object")
         current = "reflector_version" in meta
         required = rs.REQUIRED | REFLECTOR_COLUMNS if current else rs.REQUIRED
         with (run / "samples.csv").open(newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            columns = reader.fieldnames or []
-            if len(columns) != len(set(columns)):
-                raise ValueError("duplicate samples.csv column")
+            columns = check_csv_columns(reader.fieldnames or [])
             missing = required - set(columns)
             if missing:
                 print("error: missing required columns: " + ", ".join(sorted(missing)),
@@ -766,7 +769,15 @@ def main() -> int:
     for line, row in enumerate(rows, 2):
         for column in required - {"timestamp"}:
             value = rs.safe_float(row.get(column))
-            if value is None or value < 0 or (column in counters and not value.is_integer()):
+            if value is None:
+                print(f"error: row {line}: invalid {column}", file=sys.stderr)
+                return 2
+            try:
+                check_nonnegative(value, column, line=line)
+            except ValueError:
+                print(f"error: row {line}: invalid {column}", file=sys.stderr)
+                return 2
+            if column in counters and not value.is_integer():
                 print(f"error: row {line}: invalid {column}", file=sys.stderr)
                 return 2
         if "allocated_mb" in row and not (rs.safe_float(row["allocated_mb"]) or 0) > 0:
@@ -780,9 +791,11 @@ def main() -> int:
         except (ValueError, TypeError):
             print(f"error: row {line}: invalid timestamp", file=sys.stderr)
             return 2
-    if any(float(a["elapsed_sec"]) >= float(b["elapsed_sec"])
-           for a, b in zip(rows, rows[1:])):
-        print("error: sample elapsed times must strictly increase", file=sys.stderr)
+    try:
+        check_time_order([float(r["elapsed_sec"]) for r in rows],
+                         label="elapsed_sec", strict=True)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
 
     try:

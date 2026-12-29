@@ -65,6 +65,49 @@ fi
 [ "$(complete_jsonl </dev/null | jq -rs 'last | .epoch // 0')" = 0 ]
 [ "$(complete_jsonl </dev/null | jq -cs 'last // {}')" = '{}' ]
 
+# Failed scrapes must preserve their nonzero status and discard the partial
+# output from a failed HTTP attempt, so a timeout cannot look complete.
+resolve_ip() { printf '192.0.2.10\n'; }
+curl() { printf 'partial_curl\n'; return 28; }
+wget() { printf 'partial_wget\n'; return 1; }
+if out=$(prom_scrape scrape-test 2>/dev/null); then
+    echo 'failed prom_scrape reported success' >&2
+    exit 1
+fi
+[ -z "$out" ]
+
+curl() { printf 'partial_curl\n'; return 28; }
+wget() { printf 'metric 1\n'; return 0; }
+[ "$(prom_scrape scrape-test)" = 'metric 1' ]
+
+curl() { printf 'metric 2\n'; return 0; }
+wget() { return 99; }
+[ "$(prom_scrape scrape-test)" = 'metric 2' ]
+
+resolve_ip() { :; }
+curl() { printf 'metric 3\n'; return 0; }
+if out=$(prom_scrape scrape-test 2>/dev/null); then
+    echo 'prom_scrape with no management IP reported success' >&2
+    exit 1
+fi
+[ -z "$out" ]
+
+VNI=100
+ESI='00:00:00:00:00:00:00:00:00:01'
+resolve_ip() { printf '192.0.2.10\n'; }
+curl() { return 7; }
+wget() { return 1; }
+if out=$(prom_value scrape-test metric 2>/dev/null); then
+    echo 'prom_value reported success on failed scrape' >&2
+    exit 1
+fi
+[ -z "$out" ]
+if out=$(drain_gauge scrape-test link 2>/dev/null); then
+    echo 'drain_gauge reported success on failed scrape' >&2
+    exit 1
+fi
+[ -z "$out" ]
+
 # Prober log parsing: require two actual reply icmp_seq values, ignore
 # "no answer yet" lines and malformed "bytes from" lines, and preserve
 # the maximum missed-probe run for valid logs.
@@ -92,6 +135,15 @@ docker() {
                 '64 bytes from 192.0.2.1: icmp_seq=6 ttl=64 time=0.12 ms' \
                 '64 bytes from 192.0.2.1: icmp_seq=7 ttl=64 time=0.13 ms'
             ;;
+        trailing_outage)
+            printf '%s\n' \
+                '64 bytes from 192.0.2.1: icmp_seq=1 ttl=64 time=0.10 ms' \
+                '64 bytes from 192.0.2.1: icmp_seq=2 ttl=64 time=0.11 ms'
+            for seq in $(seq 3 42); do
+                printf 'no answer yet for icmp_seq=%s - timestamp %s\n' \
+                    "$seq" "$((seq * 100))"
+            done
+            ;;
         missing) return 1 ;;
         empty) : ;;
         one_reply)
@@ -113,6 +165,11 @@ docker() {
     $'64 bytes from x: icmp_seq=1 ttl=64\nno answer yet for icmp_seq=2\n64 bytes from x: icmp_seq=4 ttl=64')" = '2 2' ]
 prober_case=good_gap
 [ "$(prober_max_gap_ms tag)" = 300 ]
+[ "$(prober_log_gap_stats \
+    $'64 bytes from x: icmp_seq=1 ttl=64\n64 bytes from x: icmp_seq=2 ttl=64\nno answer yet for icmp_seq=3\nno answer yet for icmp_seq=4')" = '2 2' ]
+prober_case=trailing_outage
+[ "$(prober_log_gap_stats "$(docker exec x cat log)")" = '40 2' ]
+[ "$(prober_max_gap_ms tag)" = 4000 ]
 for prober_case in missing empty one_reply malformed_bytes unanswered_only; do
     if out=$(prober_max_gap_ms tag 2>/dev/null); then
         echo "prober_max_gap_ms accepted $prober_case log" >&2

@@ -57,9 +57,26 @@ def run_analyzer(rows, *extra_args):
     return result, payload
 
 
+def run_analyzer_with_text(csv_text, *extra_args):
+    with tempfile.TemporaryDirectory() as tmp:
+        samples = Path(tmp) / "samples.csv"
+        samples.write_text(csv_text)
+        output = Path(tmp) / "report.json"
+        result = subprocess.run(
+            ["python3", str(ANALYZER), str(samples), "--output", str(output),
+             *extra_args],
+            text=True, capture_output=True, check=False,
+        )
+        payload = json.loads(output.read_text()) if output.exists() else None
+    return result, payload
+
+
 class Gate9AnalyzerContracts(unittest.TestCase):
+    def default_args(self):
+        return ("--duration-sec", "660", "--sample-interval-sec", "60")
+
     def test_good_fixture_passes(self):
-        result, report = run_analyzer(good_rows())
+        result, report = run_analyzer(good_rows(), *self.default_args())
         self.assertEqual(result.returncode, 0, report)
         self.assertIsNotNone(report)
         self.assertEqual(report["verdict"], "pass")
@@ -68,7 +85,7 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         self.assertEqual(report["max_cycle"], 4)
 
     def test_empty_evidence_fails(self):
-        result, report = run_analyzer([])
+        result, report = run_analyzer([], *self.default_args())
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["nonempty_rows"]["pass"])
@@ -85,15 +102,86 @@ class Gate9AnalyzerContracts(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 rows = good_rows()
                 rows[4][field] = value
-                result, report = run_analyzer(rows)
+                result, report = run_analyzer(rows, *self.default_args())
                 self.assertEqual(result.returncode, 1, report)
                 self.assertFalse(report["gates"][1]["pass"], report)
+
+    def test_negative_measurements_or_counts_fail(self):
+        for field in FIELDS:
+            with self.subTest(field=field):
+                rows = good_rows()
+                for row in rows:
+                    row[field] = "-20"
+                result, report = run_analyzer(rows, *self.default_args())
+                self.assertEqual(result.returncode, 1, report)
+                gates = {gate["name"]: gate for gate in report["gates"]}
+                self.assertFalse(gates["evidence_complete"]["pass"], report)
+
+    def test_duplicate_csv_columns_fail(self):
+        header = ",".join([*FIELDS, "bgp_established"])
+        lines = [header]
+        for row in good_rows():
+            values = [str(row[name]) for name in FIELDS]
+            values.append("1")
+            # DictReader keeps the last duplicate; the first says down.
+            values[FIELDS.index("bgp_established")] = "0"
+            lines.append(",".join(values))
+        result, report = run_analyzer_with_text(
+            "\n".join(lines) + "\n", *self.default_args())
+        self.assertEqual(result.returncode, 1, report)
+        gates = {gate["name"]: gate for gate in report["gates"]}
+        self.assertFalse(gates["evidence_complete"]["pass"], report)
+        self.assertIn("duplicate", gates["evidence_complete"]["detail"])
+
+    def test_elapsed_times_must_strictly_increase(self):
+        rows = good_rows()
+        rows[5]["elapsed_sec"] = "130"
+        result, report = run_analyzer(rows, *self.default_args())
+        self.assertEqual(result.returncode, 1, report)
+        gates = {gate["name"]: gate for gate in report["gates"]}
+        self.assertFalse(gates["evidence_complete"]["pass"], report)
+        self.assertIn("strictly increase", gates["evidence_complete"]["detail"])
+
+    def test_early_fragment_of_planned_window_fails(self):
+        rows = good_rows()[:5]
+        result, report = run_analyzer(
+            rows, "--duration-sec", "86400", "--sample-interval-sec", "60")
+        self.assertEqual(result.returncode, 1, report)
+        gates = {gate["name"]: gate for gate in report["gates"]}
+        self.assertFalse(gates["evidence_complete"]["pass"], report)
+        self.assertIn("planned duration", gates["evidence_complete"]["detail"])
+
+    def test_planned_stop_boundary_tolerates_sample_interval(self):
+        rows = good_rows()[:9]  # 120..600, planned 600 + interval 60
+        result, report = run_analyzer(
+            rows, "--duration-sec", "600", "--sample-interval-sec", "60")
+        self.assertEqual(result.returncode, 0, report)
+
+    def test_archived_24h_record_covers_planned_window(self):
+        archived = (HERE.parents[1] / "docs" / "artifacts" / "soak" /
+                    "gate9-slice6-20260511T214936Z" / "samples.csv")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "report.json"
+            result = subprocess.run(
+                ["python3", str(ANALYZER), str(archived),
+                 "--output", str(output),
+                 "--duration-sec", "86400",
+                 "--sample-interval-sec", "60"],
+                text=True, capture_output=True, check=False,
+            )
+            report = json.loads(output.read_text())
+        self.assertEqual(result.returncode, 1, report)
+        gates = {gate["name"]: gate for gate in report["gates"]}
+        self.assertTrue(gates["evidence_complete"]["pass"], report)
+        self.assertEqual(
+            [name for name, gate in gates.items() if not gate["pass"]],
+            ["tenant_observed_agreement"], report)
 
     def test_rss_slope_growth_fails(self):
         rows = good_rows()
         for index, row in enumerate(rows):
             row["pe1_rss_mb"] = str(20 + index * 10)
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["pe1_rss_slope"]["pass"])
@@ -101,7 +189,7 @@ class Gate9AnalyzerContracts(unittest.TestCase):
 
     def test_short_run_unevaluated_slope_fails(self):
         rows = good_rows()[:4]
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         for node in ("pe1", "pe2"):
@@ -112,7 +200,7 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         rows = good_rows()
         for row in rows:
             row["pe2_rss_mb"] = "500"
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["pe2_rss_peak"]["pass"])
@@ -126,7 +214,7 @@ class Gate9AnalyzerContracts(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 rows = good_rows()
                 rows[5][field] = "0"
-                result, report = run_analyzer(rows)
+                result, report = run_analyzer(rows, *self.default_args())
                 self.assertEqual(result.returncode, 1, report)
                 gate_name = (
                     "bgp_established_post_warmup" if field == "bgp_established"
@@ -140,7 +228,7 @@ class Gate9AnalyzerContracts(unittest.TestCase):
             rows[index]["tenant_present"] = "1"
             rows[index]["pe1_observed_routes"] = "1"
         rows[5]["pe1_observed_routes"] = "0"
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["tenant_observed_agreement"]["pass"])
@@ -148,14 +236,14 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         rows = good_rows()
         for row in rows:
             row["pe1_observed_routes"] = row["tenant_present"]
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 0, report)
 
     def test_stuck_observed_state_fails_despite_one_sample_lag(self):
         rows = good_rows()
         for row in rows[4:]:
             row["pe1_observed_routes"] = "1"
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["tenant_observed_agreement"]["pass"])
@@ -167,13 +255,13 @@ class Gate9AnalyzerContracts(unittest.TestCase):
             row["pe1_observed_routes"] = "1"
         rows[-1]["tenant_present"] = "0"
         rows[-1]["pe1_observed_routes"] = "1"
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 0, report)
 
     def test_churn_cycles_must_be_monotone_and_reach_floor(self):
         rows = good_rows()
         rows[6]["churn_cycles"] = "0"
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["churn_cycles_monotone"]["pass"])
@@ -181,16 +269,24 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         rows = good_rows()
         for row in rows:
             row["churn_cycles"] = "0"
-        result, report = run_analyzer(rows)
+        result, report = run_analyzer(rows, *self.default_args())
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["minimum_churn_cycles"]["pass"])
 
     def test_recorded_harness_failures_fail(self):
-        result, report = run_analyzer(good_rows(), "--harness-failures", "1")
+        result, report = run_analyzer(good_rows(), *self.default_args(),
+                                      "--harness-failures", "1")
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["harness_failures"]["pass"])
+
+    def test_runner_passes_planned_window_and_persists_it(self):
+        runner = (HERE / "run-gate9-slice6-soak.sh").read_text()
+        self.assertIn("REQUESTED_DURATION_SEC", runner)
+        self.assertIn('"soak_seconds": $REQUESTED_DURATION_SEC', runner)
+        self.assertIn('--duration-sec "$REQUESTED_DURATION_SEC"', runner)
+        self.assertIn('--sample-interval-sec "$SAMPLE_INTERVAL"', runner)
 
 
 if __name__ == "__main__":

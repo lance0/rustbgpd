@@ -154,7 +154,7 @@ vrf_rc=0
 frr_vrf_route_installed || vrf_rc=$?
 kernel_rc=0
 frr_kernel_route_installed || kernel_rc=$?
-if [ "$vrf_rc" -eq 2 ] || [ "$kernel_rc" -eq 2 ]; then
+if { [ "$vrf_rc" -ne 0 ] && [ "$vrf_rc" -ne 1 ]; } || { [ "$kernel_rc" -ne 0 ] && [ "$kernel_rc" -ne 1 ]; }; then
     fail "could not read FRR vrf1 RIB or kernel route before Type 2 (rc $vrf_rc/$kernel_rc)"
 elif [ "$vrf_rc" -eq 0 ] || [ "$kernel_rc" -eq 0 ]; then
     fail "FRR installed $TARGET_PREFIX before the Gateway Address Type 2 existed"

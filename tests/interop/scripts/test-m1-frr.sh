@@ -173,7 +173,7 @@ test_peer_restart() {
     local cleared=0 count_after_kill=0 read_ok=0 routes_after_kill
     for _ in $(seq 1 10); do
         if routes_after_kill=$(grpc_list_routes_for_peer "10.0.0.2" 2>/dev/null) \
-            && count_after_kill=$(jq -er '(.routes // []) | if type == "array" then length else error end' <<<"$routes_after_kill"); then
+            && count_after_kill=$(jq -er 'if type != "object" then error else ((.routes // []) | if type == "array" then length else error end) end' <<<"$routes_after_kill"); then
             read_ok=1
             if [ "$count_after_kill" -eq 0 ]; then
                 cleared=1

@@ -424,7 +424,7 @@ if docker exec "$PE1" sh -c 'grep -q "attachment-circuit carrier changed Etherne
 else
     fail "pe1 link-drain coordinator log line missing"
 fi
-drained_df=$(prom_df_role "$PE1" df)
+drained_df=$(prom_df_role "$PE1" df) || drained_df="<scrape failed>"
 if [ "${drained_df:-_}" = "0" ]; then
     ok "pe1 df gauge dropped to 0 (drained PE exits its own election)"
 else
@@ -535,7 +535,7 @@ hold_samples=0
 while :; do
     elapsed=$(( $(now_ms) - up_ms ))
     [ "$elapsed" -ge "$HOLD_SAMPLE_WINDOW_MS" ] && break
-    gauge=$(drain_gauge "$PE1" link)
+    gauge=$(drain_gauge "$PE1" link) || gauge="<scrape failed>"
     hold_samples=$((hold_samples + 1))
     if [ "$gauge" != "1" ]; then
         hold_held=0
@@ -649,7 +649,7 @@ got=$(wait_vtep_routes_gone 4 "$PE1_IP" "true" 90) \
 pe1_ac_up
 first_up_ms=$(now_ms)
 sleep 2.5
-gauge=$(drain_gauge "$PE1" link)
+gauge=$(drain_gauge "$PE1" link) || gauge="<scrape failed>"
 if [ "$gauge" = "1" ]; then
     ok "flap: still drained 2.5s into the first hold-off"
 else
@@ -669,7 +669,7 @@ sleep 2.5
 sample_ms=$(now_ms)
 since_first=$(( sample_ms - first_up_ms ))
 since_last=$(( sample_ms - last_up_ms ))
-gauge=$(drain_gauge "$PE1" link)
+gauge=$(drain_gauge "$PE1" link) || gauge="<scrape failed>"
 if [ "$since_first" -ge $(( RECOVERY_DELAY_SECS * 1000 )) ] && [ "$since_last" -le 4000 ]; then
     if [ "$gauge" = "1" ]; then
         ok "flap damping: still drained ${since_first}ms after the FIRST up (its deadline passed un-fired — the re-arm cancelled it; ${since_last}ms after the last up)"

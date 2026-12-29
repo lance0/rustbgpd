@@ -257,10 +257,12 @@ fabric-wide and they re-learn on re-establish.
 Before [restarting one reflector](rr-pair-day2.md#draining-an-rr-for-maintenance),
 check on each leaf that the other reflector supplies the expected EVPN
 paths. After the restart, verify both copies again before touching the twin.
-`prepare-restart` is not a traffic drain: it excludes plain graceful restart
-EVPN sessions (closing them with Cease), and for RFC 8538 Notification-GR EVPN
-peers it only reports the retention window they already keep across a Cease
-NOTIFICATION.
+`prepare-restart` is not a traffic drain: it only arms the next stop and
+closes nothing itself. The EVPN exclusion applies only to closing without a
+NOTIFICATION, so at shutdown established EVPN sessions still receive Cease
+(including RFC 8538 Notification-GR EVPN peers). For those peers
+`prepare-restart` reports the retention window as an upper bound, not a
+guarantee that the routes are kept across the Cease NOTIFICATION.
 
 For **leaf** maintenance, withdraw the affected routes at the leaf and
 verify their removal on the other leaves before shutting it down. With

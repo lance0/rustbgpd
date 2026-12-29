@@ -368,7 +368,7 @@ if docker exec "$PE1" sh -c 'grep -q "draining Ethernet Segment (operator)" /var
 else
     fail "pe1 drain log line missing"
 fi
-drained_df=$(prom_df_role "$PE1" df)
+drained_df=$(prom_df_role "$PE1" df) || drained_df="<scrape failed>"
 if [ "${drained_df:-_}" = "0" ]; then
     ok "pe1 df gauge dropped to 0 (drained PE exits its own election)"
 else
@@ -405,7 +405,7 @@ fi
 # Receive-side swap transient: ordering-dependent (the vtep may
 # process pe1's EAD-per-ES withdrawal before the Type 2 withdrawal,
 # firing one backup swap before the row teardown). Informational only.
-swaps=$(prom_value "$VTEP" "evpn_single_active_backup_swaps_total")
+swaps=$(prom_value "$VTEP" "evpn_single_active_backup_swaps_total") || swaps="<scrape failed>"
 log "  INFO: vtep evpn_single_active_backup_swaps_total=${swaps:-absent} after the drain (transient, not asserted)"
 
 # ---------------------------------------------------------------------------
@@ -506,7 +506,7 @@ fi
 # Settle, then assert the drain survived the republish.
 sleep 5
 assert_pe1_routes_absent "post-SIGHUP (still drained)"
-post_hup_df=$(prom_df_role "$PE1" df)
+post_hup_df=$(prom_df_role "$PE1" df) || post_hup_df="<scrape failed>"
 if [ "${post_hup_df:-_}" = "0" ]; then
     ok "pe1 df gauge still 0 after the reload (drain survived)"
 else

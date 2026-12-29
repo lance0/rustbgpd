@@ -47,7 +47,14 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from flagship_daemon_log import analyze_daemon_log, unique_members
+from flagship_daemon_log import analyze_daemon_log
+from soak_evidence import (
+    check_csv_columns,
+    check_nonnegative,
+    check_time_order,
+    strict_json_load,
+    strict_json_loads,
+)
 
 REQUIRED = {
     "elapsed_sec", "rss_mb", "intern_size", "live_target", "frr_route_count",
@@ -197,7 +204,7 @@ def load_lease_evidence(run_dir: str, meta: dict):
     samples = []
     for number, line in enumerate(
             (root / "lease-samples.jsonl").read_text(encoding="utf-8").splitlines(), 1):
-        row = json.loads(line, object_pairs_hook=unique_members)
+        row = strict_json_loads(line)
         if (not isinstance(row, dict) or type(row.get("elapsed_sec")) is not int
                 or row["elapsed_sec"] < 0
                 or not isinstance(row.get("leases"), list)
@@ -208,7 +215,8 @@ def load_lease_evidence(run_dir: str, meta: dict):
         samples.append(row)
     with (root / "readyz.csv").open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
-        if reader.fieldnames != ["epoch", "code", "seconds"]:
+        columns = check_csv_columns(reader.fieldnames or [], "readyz.csv")
+        if columns != ["epoch", "code", "seconds"]:
             raise ValueError("readyz.csv has the wrong header")
         readyz = []
         for number, row in enumerate(reader, 2):
@@ -357,40 +365,47 @@ def main() -> int:
     try:
         with open(csv_path, newline="") as f:
             reader = csv.DictReader(f)
-            missing = REQUIRED - set(reader.fieldnames or [])
+            columns = check_csv_columns(reader.fieldnames or [])
+            missing = REQUIRED - set(columns)
             if missing:
                 print(f"error: missing required columns: {', '.join(sorted(missing))}", file=sys.stderr)
                 return 2
             rows = list(reader)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"error reading {csv_path}: {e}", file=sys.stderr)
         return 2
 
     if not rows:
         print("error: samples.csv is empty", file=sys.stderr)
         return 2
-    previous_elapsed = None
+    elapsed_values = []
     for line, row in enumerate(rows, 2):
         for column in REQUIRED - {"bgp_established"}:
             value = safe_float(row.get(column))
-            if value is None or value < 0:
+            if value is None:
+                print(f"error: row {line}: invalid {column}", file=sys.stderr)
+                return 2
+            try:
+                check_nonnegative(value, column, line=line)
+            except ValueError:
                 print(f"error: row {line}: invalid {column}", file=sys.stderr)
                 return 2
             if column in COUNTERS and not value.is_integer():
                 print(f"error: row {line}: invalid counter {column}", file=sys.stderr)
                 return 2
-        elapsed = safe_float(row.get("elapsed_sec"))
-        if previous_elapsed is not None and elapsed < previous_elapsed:
-            print(f"error: row {line}: elapsed_sec must not go backwards", file=sys.stderr)
-            return 2
-        previous_elapsed = elapsed
+        elapsed_values.append(safe_float(row.get("elapsed_sec")))
         if row["bgp_established"] not in {"0", "1"}:
             print(f"error: row {line}: invalid bgp_established", file=sys.stderr)
             return 2
+    try:
+        check_time_order(elapsed_values, label="elapsed_sec", strict=False)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
     try:
         with open(f"{args.run_dir}/run.json", encoding="utf-8") as stream:
-            meta = json.load(stream, object_pairs_hook=unique_members)
+            meta = strict_json_load(stream)
         if not isinstance(meta, dict):
             raise ValueError("run.json must be an object")
         for key in ("soak_seconds", "churn_interval_sec", "warmup_sec"):

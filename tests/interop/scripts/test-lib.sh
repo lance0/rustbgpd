@@ -449,14 +449,28 @@ ce_mac_egress_ips() {
 }
 
 # Scrape Prometheus via a container's management IP (M38/M66/M67 pattern).
+# A failed attempt may have written a partial body before timing out; buffer
+# each attempt and emit only a complete response. Return nonzero when the
+# address is unknown or both HTTP clients fail so callers cannot mistake a
+# failed scrape for an absent series.
 prom_scrape() {
     local container=${1:?}
-    local ip
+    local ip body
     ip=$(resolve_ip "$container")
-    [ -z "$ip" ] && return 0
-    curl -sfm 5 "http://${ip}:9179/metrics" 2>/dev/null \
-        || wget -qO- -T 5 "http://${ip}:9179/metrics" 2>/dev/null \
-        || true
+    if [ -z "$ip" ]; then
+        echo "ERROR: cannot resolve management IP for $container" >&2
+        return 1
+    fi
+    if body=$(curl -sfm 5 "http://${ip}:9179/metrics" 2>/dev/null); then
+        printf '%s\n' "$body"
+        return 0
+    fi
+    if body=$(wget -qO- -T 5 "http://${ip}:9179/metrics" 2>/dev/null); then
+        printf '%s\n' "$body"
+        return 0
+    fi
+    echo "ERROR: Prometheus scrape failed for $container ($ip:9179)" >&2
+    return 1
 }
 
 prom_value() {
@@ -526,13 +540,16 @@ assert_ac_gate() {
 }
 
 # evpn_es_drained{esi=...,reason=$2} on $1, normalized: absent series reads 0.
+# A failed scrape returns nonzero rather than reading as an absent zero.
 drain_gauge() {
     local container=${1:?}
     local reason=${2:?}
     local value
-    value=$(prom_scrape "$container" \
+    if ! value=$(prom_scrape "$container" \
         | awk -v r="reason=\"${reason}\"" -v e="esi=\"${ESI}\"" \
-            '!found && $0 ~ /^evpn_es_drained\{/ && index($0, r) && index($0, e) { print $2; found=1 }')
+            '!found && $0 ~ /^evpn_es_drained\{/ && index($0, r) && index($0, e) { print $2; found=1 }'); then
+        return 1
+    fi
     echo "${value:-0}"
 }
 
@@ -548,7 +565,10 @@ wait_drain_gauge() {
 assert_drain_gauge() {
     local container=${1:?} reason=${2:?} want=${3:?} label=${4:?}
     local got
-    got=$(drain_gauge "$container" "$reason")
+    if ! got=$(drain_gauge "$container" "$reason"); then
+        fail "$label (evpn_es_drained scrape failed)"
+        return 0
+    fi
     if [ "$got" = "$want" ]; then
         ok "$label (evpn_es_drained{reason=\"$reason\"}=$got)"
     else
@@ -676,18 +696,23 @@ stop_prober() {
 }
 
 # Parse the reply lines of a ping -O prober log ($1, text). Prints
-# "<max_gap> <reply_count>": the largest run of missing icmp_seq values
-# between reply lines and how many reply lines carried an actual
+# "<max_gap> <reply_count>": the largest run of missing icmp_seq values,
+# including unanswered probes after the last reply (an outage still open
+# when the prober stopped), and how many reply lines carried an actual
 # icmp_seq. "no answer yet" lines contain icmp_seq too and do not count
 # as replies; malformed "bytes from" lines without icmp_seq do not count.
 prober_log_gap_stats() {
     awk '
-        function reply_seq(line) {
+        function seq_of(line) {
             if (!match(line, /icmp_seq=[0-9]+/)) return -1
             return substr(line, RSTART + 9, RLENGTH - 9) + 0
         }
+        {
+            seq = seq_of($0)
+            if (seq > max_seq) max_seq = seq
+        }
         index($0, "bytes from") {
-            seq = reply_seq($0)
+            seq = seq_of($0)
             if (seq < 0) next
             count++
             if (count > 1 && seq > prev + 1) {
@@ -696,7 +721,13 @@ prober_log_gap_stats() {
             }
             prev = seq
         }
-        END { printf "%d %d\n", max + 0, count + 0 }
+        END {
+            if (count > 0 && max_seq > prev) {
+                gap = max_seq - prev
+                if (gap > max) max = gap
+            }
+            printf "%d %d\n", max + 0, count + 0
+        }
     ' <<<"${1:-}"
 }
 

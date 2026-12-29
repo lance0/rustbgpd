@@ -118,7 +118,7 @@ prom_df_role_changes() {
                 print $NF
                 found = 1
             }
-        '
+        ' || return 1
 }
 
 role_is() {
@@ -184,7 +184,10 @@ assert "PE2 LocRib has Type 1 EAD-per-ES with ESI Label extcomm" \
     wait_until 30 1 has_extcomm_typesub "$PE2" 1 "$ESI_LABEL_TYPESUB"
 
 # Capture PE2's transition counter before forcing the flip.
-PE2_BEFORE=$(prom_df_role_changes "$PE2")
+if ! PE2_BEFORE=$(prom_df_role_changes "$PE2"); then
+    fail "could not scrape evpn_df_role_changes_total from PE2 before promotion"
+    PE2_BEFORE=0
+fi
 PE2_BEFORE=${PE2_BEFORE:-0}
 echo "PE2 evpn_df_role_changes_total before PE1 shutdown: $PE2_BEFORE"
 
@@ -206,7 +209,10 @@ assert "PE2 promotes to DF after PE1 shutdown" \
     wait_for_role "$PE2" df 1 120
 
 # The transition counter should have advanced by at least 1.
-PE2_AFTER=$(prom_df_role_changes "$PE2")
+if ! PE2_AFTER=$(prom_df_role_changes "$PE2"); then
+    fail "could not scrape evpn_df_role_changes_total from PE2 after promotion"
+    PE2_AFTER=0
+fi
 PE2_AFTER=${PE2_AFTER:-0}
 echo "PE2 evpn_df_role_changes_total after promotion: $PE2_AFTER"
 assert "PE2 evpn_df_role_changes_total advanced after promotion" \

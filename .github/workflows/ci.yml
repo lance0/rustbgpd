@@ -201,7 +201,8 @@ jobs:
             tests/interop/scripts/test-test-wait-helper.sh \
             tests/interop/scripts/test-m69-evpn-preference-df-frr.sh \
             tests/interop/scripts/start-rustbgpd-m69-vtep.sh \
-            tests/interop/scripts/test-m1-frr.sh; do
+            tests/interop/scripts/test-m1-frr.sh \
+            tests/interop/scripts/test-interop-response-guards.sh; do
             bash -n "$f"
           done
           shellcheck -x tests/interop/scripts/test-lib.sh \
@@ -212,11 +213,13 @@ jobs:
             tests/interop/scripts/test-test-wait-helper.sh \
             tests/interop/scripts/test-m69-evpn-preference-df-frr.sh \
             tests/interop/scripts/start-rustbgpd-m69-vtep.sh \
-            tests/interop/scripts/test-m1-frr.sh
+            tests/interop/scripts/test-m1-frr.sh \
+            tests/interop/scripts/test-interop-response-guards.sh
           bash tests/interop/scripts/test-test-operator-auth-helper.sh
           bash tests/interop/scripts/test-test-source-id-guard.sh
           bash tests/interop/scripts/test-test-vtep-route-oracles.sh
           bash tests/interop/scripts/test-test-wait-helper.sh
+          bash tests/interop/scripts/test-interop-response-guards.sh
           python3 tests/interop/scripts/test_evpn_peer_sync_oracle.py
           python3 tests/interop/scripts/test_evpn_frr_peer_sync.py
           python3 tests/interop/scripts/test_m121_all_active_oracle.py

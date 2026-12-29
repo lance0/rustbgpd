@@ -32,6 +32,20 @@
   vars:
     check_host: "{{ rustbgpd_partner }}"
 
+- name: Compare the installed config file with the running daemon
+  ansible.builtin.command: rbgp -j config plan {{ rustbgpd_config }}
+  register: rustbgpd_running_file
+  failed_when: rustbgpd_running_file.rc not in [0, 2, 3]
+  changed_when: false
+  when: rustbgpd_file.rc != 0
+
+- name: Stop if the installed config file differs from both the daemon and the new config
+  ansible.builtin.assert:
+    that: rustbgpd_file.rc == 0 or (rustbgpd_running_file.rc | default(1)) == 0
+    fail_msg: >-
+      {{ rustbgpd_config }} differs from both the running daemon and the new config.
+      Reconcile the config file on this host before the rollout.
+
 - name: Keep the present config file
   ansible.builtin.copy:
     src: "{{ rustbgpd_config }}"
@@ -41,6 +55,7 @@
     group: rustbgpd
     mode: "0600"
   diff: false
+  when: rustbgpd_file.rc != 0
 
 - name: Change, check, and undo on failure
   vars:
@@ -98,7 +113,10 @@
           - "Routes before: {{ rustbgpd_before | map(attribute='prefixes_received') | sum }}"
           - "Routes now: {{ up | map(attribute='prefixes_received') | sum }}"
       vars:
-        up: "{{ rustbgpd_now.stdout | default('[]', true) | from_json | selectattr('state', 'equalto', 'Established') }}"
+        up: >-
+          {{ rustbgpd_now.stdout | default('[]', true) | from_json
+             | selectattr('state', 'equalto', 'Established')
+             | selectattr('address', 'in', rustbgpd_before | map(attribute='address')) }}
 
     - name: Undo the applied change
       ansible.builtin.command: rbgp config abort {{ rustbgpd_confirm_id }}

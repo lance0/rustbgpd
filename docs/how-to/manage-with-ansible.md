@@ -85,6 +85,13 @@ cannot be reached, it stops and changes nothing. Then, for one router at a time:
    are back.
 4. It checks that the daemon runs the new config, and confirms the change.
 
+Before it changes a router, it stops if the router's config file differs from
+both the running daemon and the new config. That file is not the running
+config, so it cannot be used for rollback. Reconcile the file on that router by
+hand before you run the playbook again. If the config file already equals the
+new config from an interrupted run, the previous file
+`/etc/rustbgpd/config.toml.before-ansible` is kept.
+
 If step 2, 3 or 4 fails, the playbook tries to undo the change and stops
 before the next router. For `apply`, it checks for `aborted` or `auto_reverted`
 with its own confirmation ID before it reports that the change was undone.

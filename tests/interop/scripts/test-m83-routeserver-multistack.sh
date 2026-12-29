@@ -1061,7 +1061,7 @@ test_rtr_vrps() {
     log "Assertion 1: StayRTR VRPs loaded over RTR"
     local count=""
     for _ in $(seq 1 30); do
-        count=$(prom_value "$RUSTBGPD" 'bgp_rpki_vrps{afi="ipv4"}')
+        count=$(prom_value "$RUSTBGPD" 'bgp_rpki_vrps{afi="ipv4"}') || count=""
         [ "${count:-0}" = "2" ] && break
         sleep 2
     done
@@ -1210,7 +1210,7 @@ assert_bird_discard_boundary() {
     fi
 
     local metric_after
-    metric_after=$(discard_metric_value)
+    metric_after=$(discard_metric_value) || metric_after=""
     metric_after=${metric_after:-0}
     if awk -v before="$M83_DISCARD_METRIC_BEFORE" -v after="$metric_after" \
         'BEGIN { exit !(after > before) }'; then
@@ -1844,7 +1844,10 @@ main() {
     patch_rs_config
     start_rustbgpd \
         "/usr/local/bin/rustbgpd /tmp/config.toml >/tmp/rustbgpd.log 2>&1"
-    M83_DISCARD_METRIC_BEFORE=$(discard_metric_value)
+    if ! M83_DISCARD_METRIC_BEFORE=$(discard_metric_value); then
+        fail "could not scrape bgp_path_attribute_discarded_total baseline"
+        M83_DISCARD_METRIC_BEFORE=0
+    fi
     M83_DISCARD_METRIC_BEFORE=${M83_DISCARD_METRIC_BEFORE:-0}
     start_bird
 

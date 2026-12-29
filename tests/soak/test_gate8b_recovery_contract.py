@@ -93,6 +93,19 @@ class Gate8bRecoveryContract(unittest.TestCase):
                 self.assertIsNone(report)
                 self.assertIn(field, result.stderr)
 
+    def test_duplicate_header_and_negative_measurement_are_input_errors(self):
+        fields = [*FIELDS, "elapsed_sec"]
+        result, report = run_analyzer(fields, healthy_rows())
+        self.assertEqual(result.returncode, 2)
+        self.assertIsNone(report)
+        self.assertIn("duplicate", result.stderr)
+        negative = healthy_rows()
+        negative[1]["pe1_rss_mb"] = "-1"
+        result, report = run_analyzer(FIELDS, negative)
+        self.assertEqual(result.returncode, 2)
+        self.assertIsNone(report)
+        self.assertIn("pe1_rss_mb", result.stderr)
+
     def test_reordered_or_invalid_elapsed_is_an_input_error(self):
         reordered = healthy_rows()
         reordered.reverse()

@@ -117,7 +117,7 @@ assert_link_local_capability() {
 
 assert_no_ipv4_on_fabric() {
     local addrs
-    if ! addrs=$(docker exec "$RUSTBGPD" sh -lc 'ip -4 addr show dev eth1; ip -4 addr show dev eth2' 2>/dev/null); then
+    if ! addrs=$(docker exec "$RUSTBGPD" sh -lc 'ip -4 addr show dev eth1 && ip -4 addr show dev eth2' 2>/dev/null); then
         fail "could not inspect rustbgpd fabric interfaces"
         return 1
     fi
