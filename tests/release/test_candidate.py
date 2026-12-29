@@ -85,6 +85,12 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete documented limits"):
                 candidate.lab(self.root, "documented-limits", self.root, {})
 
+    def test_flowspec_histories_without_capacity_probe_do_not_qualify(self):
+        partial = "PREFLIGHT invalid=111 token=ok\nPASS histories=3 elapsed=30.0s\n"
+        with mock.patch.object(candidate, "run", return_value=partial):
+            with self.assertRaisesRegex(ValueError, "FlowSpec capacity checks"):
+                candidate.lab(self.root, "flowspec-histories", self.root, {})
+
     def test_interrupted_repeat_does_not_leave_the_old_result(self):
         reviewed = mock.Mock(return_value="1 models: no listed function changed")
         self.main("--only", "check-model-functions", run=reviewed)

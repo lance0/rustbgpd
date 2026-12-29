@@ -728,7 +728,7 @@ socket memory.
 | 30 peers × 1k prefixes | 3 s / 108.5 | 3 s / 11.3 | 4 s / 68.6 | 4 s / 51.2 |
 | 100 peers × 1k prefixes | 3 s / 212.0 | 5 s / 32.8 | 20 s / 193.5 | 7 s / 134.1 |
 
-The raw rows are retained without comparative interpretation. Rustbgpd's own
+The raw rows are retained without comparative interpretation. The rustbgpd
 raw-cgroup values span 86.0 / 108.5 / 131.1 MiB across the three 30-peer runs,
 so quote that observation as a range. The campaign's 100 peers × 1k and
 2 peers × 100k rustbgpd cells both record 212.0 MiB, but that coincidence does

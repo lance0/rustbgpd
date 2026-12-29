@@ -1192,13 +1192,22 @@ reporting whether the samples stopped at the size limit. `policy compare` also
 gains `direction`, `path_id` on each route sample, and
 `families_without_end_of_rib`, which is omitted when empty. The new
 `rib received PEER --pre-policy` document is part of version 1.8 too.
-Version 1.9 adds `enabled` to the `gshut` result and `peer_group` to that of
-`peer-group attach`, and `rank_by_validation` to the best-path explanations of
-`rib --explain` and `rib lookup`: whether the daemon compares RPKI and ASPA
-state in best-path selection, omitted when it does not say. It also adds
-`effective_expire_seconds` to the `accepted` data of `rpki caches`, and an
-optional `prefix_admission` object to the `rib advertised --explain` result when
-a prefix-level gate blocks admission.
+Version 1.9 adds these fields:
+
+- `enabled` on `gshut`, `peer_group` on `peer-group attach`, and
+  `effective_expire_seconds` on the `accepted` data of `rpki caches` (`null`
+  when an older daemon does not report the lifetime).
+- `rank_by_validation` on the best-path explanations of `rib --explain` and
+  `rib lookup`. `false` means selection ignores RPKI and ASPA state. Older
+  daemons always ranked by validation and omit the key.
+- `add_path_send_max` (omitted at zero), `statements` (omitted when empty)
+  and `prefix_admission` on `rib advertised --explain` and
+  `policy explain --direction export`. The last key is present only when
+  the daemon reports a prefix-wide stop. Older daemons omit it.
+- On import and export policy explanations, statement traces omit
+  `unmatched_statements` when empty and the counts
+  `unmatched_statements_omitted` and `term_traces_omitted` when zero.
+
 Before the 1.0 freeze, some values also changed in place, in
 plain `-j` and in version 1. `page_version.epoch` of `rib vpn`, `rib labeled`,
 `rib rtc` and `evpn best`, and `communities` of `rib received PEER --rejected`,

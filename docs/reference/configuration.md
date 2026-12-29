@@ -6795,7 +6795,7 @@ route that uses a nexthop object (`nhid`), even when Linux also lists the
 gateway rustbgpd recorded.
 
 Linux can keep multiple IPv4 routes with the same table, metric and prefix.
-Rustbgpd checks every such route against its recorded BGP next hops. When
+The daemon checks every such route against its recorded BGP next hops. When
 the best path changes, rustbgpd reports `foreign_route_exists` instead of
 replacing a foreign first route or taking over another BGP route that already
 has the desired next hops. If multiple BGP routes match the recorded next

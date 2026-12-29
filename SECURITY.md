@@ -212,7 +212,7 @@ or other private data.
 
 ### Notes for Integrators
 
-Integrators documenting rustbgpd's upstream open-source handling can point at:
+Integrators documenting how the rustbgp project handles disclosures can point at:
 
 - This coordinated disclosure policy, including the response timelines
   above.

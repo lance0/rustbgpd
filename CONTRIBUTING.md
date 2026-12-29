@@ -317,7 +317,7 @@ truth. Check the applicable workflows when changing CI or preparing a merge.
 Describe every project by capability and scope, pin the compared release, and
 cite the primary in-tree or upstream source. Do not publish hand-maintained
 counts of external tests, targets, features, or RFCs. Apply the same rule to
-rustbgpd: a current project count is acceptable only when a machine check keeps
+rustbgp: a current project count is acceptable only when a machine check keeps
 it current.
 RFC-defined enumerations, immutable dated receipts, and historical milestones
 are not volatile census claims. Keep `Yes` / `Partial` / `No` verdicts, with

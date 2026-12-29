@@ -10,7 +10,7 @@ from collections import Counter
 from http.client import HTTPConnection
 
 import grpc
-from google.rpc import error_details_pb2, status_pb2
+from refusals import _info
 
 import rustbgpd_pb2 as pb
 import rustbgpd_pb2_grpc as rpc
@@ -65,18 +65,6 @@ def eventually(probe, seconds=6, interval=0.002):
         if time.monotonic() >= deadline:
             raise AssertionError(problem)
         time.sleep(interval)
-
-
-def error_info(err):
-    raw = dict(err.trailing_metadata() or ()).get("grpc-status-details-bin")
-    if not raw:
-        return None, ""
-    for d in status_pb2.Status.FromString(raw).details:
-        if d.type_url.endswith("google.rpc.ErrorInfo"):
-            info = error_details_pb2.ErrorInfo.FromString(d.value)
-            if info.domain == "rustbgpd":
-                return info, info.reason
-    return None, ""
 
 
 class PeerSpec:
@@ -347,8 +335,8 @@ families = {json.dumps(fams)}
             resp = fn(request, timeout=timeout)
             result = CallResult("OK", response=resp)
         except grpc.RpcError as err:
-            info, reason = error_info(err)
-            result = CallResult(err.code().name, reason=reason, info=info,
+            info = _info(err)
+            result = CallResult(err.code().name, reason=info.reason if info else "", info=info,
                                 details=err.details())
         actual_result = AUDIT_RESULT.get(result.code, "handler_internal")
         allowed = allow_results or {result.code}

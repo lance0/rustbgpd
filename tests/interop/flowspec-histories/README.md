@@ -45,7 +45,7 @@ local rules, and its wire tables, listings, lease keys and export dispositions
 must match the original daemon.
 
 The preflight runs every documented invalid input once with a state-unchanged
-check and reuses the shared capacity probe for the 64 owner, 16,384 key, 64
+check and runs the capacity probe for the 64 owner, 16,384 key, 64
 owner-window, 4,096 global-window and 64 watch-stream limits. It checks that
 neither a refused key/owner/window call nor a refused stream changes state or
 consumes a stream slot.

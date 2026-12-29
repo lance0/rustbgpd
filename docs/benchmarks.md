@@ -1931,7 +1931,7 @@ raw rows) differ from the pinned campaign's testers, so only the rustbgpd
 totals are compared. Single run, rustbgpd only; the four-daemon medians
 above remain preserved historical output.*
 
-Rustbgpd's own raw-cgroup runs span 86.0 / 108.5 / 131.1 MiB at 30p × 1k
+The rustbgpd raw-cgroup runs span 86.0 / 108.5 / 131.1 MiB at 30p × 1k
 (42% of the median) and 180.2 / 212.0 / 230.4 MiB at 100p × 1k (24%). Quote
 those rustbgpd observations as ranges. The campaign does not isolate peer
 cost: peer and route counts change together. A later counterbalanced
@@ -2016,7 +2016,7 @@ rustbgpd at first-prefix/full-table 1 s/2 s, BIRD at 1 s/4 s, GoBGP at
 not a ranking, because each target ran at a different point in the fixed-order
 campaign with cumulative sampler work.
 
-**Rustbgpd implementation context.** The measured rustbgpd build included a
+**Implementation context.** The measured rustbgpd build included a
 secondary `AdjRibOut` prefix index and avoided unnecessary `Arc::make_mut()`
 deep clones when no export-policy modifications were configured. Its RIB is a
 single Tokio task without internal locks. The historical rows record 41% CPU
