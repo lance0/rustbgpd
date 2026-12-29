@@ -4365,10 +4365,7 @@ impl PeerManager {
                 .get(peer_key)
                 .map(|pair| pair.for_install(context.install));
             if held && let Some(limits) = limits {
-                self.peers
-                    .get_mut(peer_key)
-                    .expect("adopted member")
-                    .adopt_import_limits(limits);
+                self.adopt_held_import_limits(peer_key, limits);
             }
             if import_changed && !held {
                 let import_commands = self
@@ -7663,6 +7660,17 @@ impl PeerManager {
         true
     }
 
+    /// A held task exit has no live session to reconcile installed bounds.
+    fn adopt_held_import_limits(&mut self, peer: &PeerKey, limits: ImportLimits) {
+        let label = self.peer_metric_label(peer);
+        self.metrics
+            .sync_max_prefix_exceeded_bounds(&label, limits.configured_max_prefix_bounds());
+        self.peers
+            .get_mut(peer)
+            .expect("adopted peer")
+            .adopt_import_limits(limits);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "runtime policy application keeps ordered import and export transitions together"
@@ -7699,10 +7707,7 @@ impl PeerManager {
             export_policy.as_ref(),
         ) {
             if let Some(limits) = limits {
-                self.peers
-                    .get_mut(&peer_key)
-                    .expect("adopted peer")
-                    .adopt_import_limits(limits);
+                self.adopt_held_import_limits(&peer_key, limits);
             }
             return Ok(());
         }

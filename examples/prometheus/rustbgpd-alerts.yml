@@ -359,12 +359,14 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "Peer {{ $labels.peer }} exceeded its max-prefix limit"
+          summary: >-
+            Peer {{ $labels.peer }} exceeded its max-prefix limit
+            ({{ $labels.family }}, {{ $labels.stage }})
           description: >-
-            Peer {{ $labels.peer }} on {{ $labels.instance }} breached
-            a configured max-prefix ceiling in the last 10 minutes;
-            the session was torn down with a Cease / Maximum Number of
-            Prefixes Reached NOTIFICATION.
+            Peer {{ $labels.peer }} on {{ $labels.instance }} breached the
+            {{ $labels.family }} ({{ $labels.stage }}) max-prefix bound in the
+            last 10 minutes; the session was torn down with a Cease / Maximum
+            Number of Prefixes Reached NOTIFICATION.
 
       - alert: BgpMaxPrefixLatched
         # Level alert for the shutdown latch: 1 from the breach until an

@@ -718,7 +718,6 @@ groups:
         self.assertEqual(
             self.vocabularies[("bgp_sighup_reload_outcomes_total", "outcome")],
             {
-                "coalesced",
                 "complete",
                 "known_partial",
                 "rejected_no_effect",

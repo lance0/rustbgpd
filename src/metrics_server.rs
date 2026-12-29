@@ -879,7 +879,23 @@ pub(crate) mod tests {
         let addr = start_server(unused_probe()).await;
 
         let response = request(addr, "/metrics").await;
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(headers.lines().next(), Some("HTTP/1.1 200 OK"), "{headers}");
+        assert!(
+            headers
+                .lines()
+                .any(|line| line == "Content-Type: text/plain; version=0.0.4; charset=utf-8"),
+            "{headers}"
+        );
+        assert!(
+            body.lines().any(|line| line.starts_with("# HELP ")),
+            "{body}"
+        );
+        assert!(
+            body.lines().any(|line| line.starts_with("# TYPE ")),
+            "{body}"
+        );
+        assert!(body.lines().any(|line| line.starts_with("bgp_")), "{body}");
     }
 
     /// Stands in for a slow whole-registry render: `collect()` reports entry,
@@ -1688,6 +1704,54 @@ pub(crate) mod tests {
         let response = request(addr, "/livez").await;
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.ends_with("ok\n"));
+    }
+
+    #[tokio::test]
+    async fn inventoried_get_routes_distinguish_http_from_core_availability() {
+        let inventory: serde_json::Value =
+            serde_json::from_str(include_str!("../docs/reference/v1-stable-surface.json")).unwrap();
+        let listed: std::collections::BTreeSet<&str> = inventory["http_get"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for served in ["/livez", "/readyz", "/metrics"] {
+            assert!(
+                listed.contains(served),
+                "served GET {served} must be listed in http_get"
+            );
+        }
+        let addr = start_server(unused_probe()).await;
+        for path in &listed {
+            let response = request(addr, path).await;
+            match *path {
+                "/livez" => {
+                    assert!(response.starts_with("HTTP/1.1 200 "), "{path}");
+                    assert!(response.ends_with("ok\n"), "{path}");
+                }
+                "/readyz" => {
+                    assert!(response.starts_with("HTTP/1.1 503 "), "{path}");
+                    assert!(response.contains("not ready:"), "{path}");
+                }
+                "/metrics" => {
+                    assert!(response.starts_with("HTTP/1.1 200 "), "{path}");
+                    assert!(
+                        response.contains("Content-Type: text/plain; version=0.0.4"),
+                        "{path}"
+                    );
+                }
+                _ => panic!("unclassified GET {path}"),
+            }
+        }
+        for unlisted in ["/dp-readyz", "/other"] {
+            assert!(
+                request(addr, unlisted)
+                    .await
+                    .starts_with("HTTP/1.1 404 Not Found"),
+                "unlisted GET {unlisted} must not be served"
+            );
+        }
     }
 
     /// Non-zero `bgp_readiness_probe_failures_total` rows.

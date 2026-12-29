@@ -3049,6 +3049,9 @@ message ListRoutesRequest {
   // link-local neighbor needs its scope (see "Neighbor selectors").
   string neighbor_address = 1;
   AddressFamily afi_safi = 2;
+  // Zero defaults to 100 routes, unlike FlowSpec and keyset neighbor lists
+  // where zero requests the full view. Generic clients should set a positive
+  // page_size and follow next_page_token until empty.
   uint32 page_size = 3;
   // Opaque, process-local continuation returned by next_page_token. The token
   // is bound to this RPC's exact route scope, canonical filter semantics,

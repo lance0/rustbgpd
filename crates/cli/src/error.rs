@@ -9,6 +9,39 @@ pub(crate) const PERMISSION_DENIED: &str = "permission denied";
 pub(crate) const REJECTED_ROUTES_HINT: &str = "hint: a route that import policy denied is not in \
      the RIB; list those with `rbgp rib received PEER --rejected`";
 
+/// `google.rpc.Status`, the payload of `grpc-status-details-bin`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct RpcStatus {
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<prost_types::Any>,
+}
+
+/// `google.rpc.ErrorInfo`, reason and domain only.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ErrorInfo {
+    #[prost(string, tag = "1")]
+    reason: String,
+    #[prost(string, tag = "2")]
+    domain: String,
+}
+
+/// The `rustbgpd` `google.rpc.ErrorInfo` reason of a status, or `None` when
+/// the daemon sent no detail (older daemons) or none from this domain.
+pub(crate) fn error_info_reason(status: &tonic::Status, code: tonic::Code) -> Option<String> {
+    use prost::Message as _;
+    if status.code() != code || status.details().is_empty() {
+        return None;
+    }
+    RpcStatus::decode(status.details())
+        .ok()?
+        .details
+        .iter()
+        .filter(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+        .filter_map(|any| ErrorInfo::decode(any.value.as_slice()).ok())
+        .find(|info| info.domain == "rustbgpd")
+        .map(|info| info.reason)
+}
+
 pub enum CliError {
     /// Failed to reach the daemon at connect time. `addr` is the endpoint the
     /// CLI actually dialed; `detail` is a short human failure class derived
@@ -148,7 +181,17 @@ impl From<tonic::Status> for CliError {
                 };
             return CliError::Rpc(format!("{prefix}: {message}\n  hint: {hint}"));
         }
-        if message.starts_with("no paths for prefix ") {
+        let no_paths_hint = match error_info_reason(&s, tonic::Code::NotFound).as_deref() {
+            Some("NO_PATHS") => true,
+            // `PEER_NOT_REGISTERED` and other reasons do not point at
+            // rejected routes.
+            Some(_) => false,
+            // Older daemons send no reason; keep their message-based hint.
+            None => {
+                s.code() == tonic::Code::NotFound && message.starts_with("no paths for prefix ")
+            }
+        };
+        if no_paths_hint {
             return CliError::Rpc(format!("{prefix}: {message}\n  {REJECTED_ROUTES_HINT}"));
         }
         CliError::Rpc(format!("{prefix}: {message}"))
@@ -217,8 +260,25 @@ mod tests {
         assert!(text.contains("is the daemon running"), "{text}");
     }
 
+    fn status_with_error_info(code: tonic::Code, reason: &str, message: &str) -> Status {
+        use prost::Message as _;
+        let info = ErrorInfo {
+            reason: reason.to_string(),
+            domain: "rustbgpd".to_string(),
+        };
+        let details = RpcStatus {
+            details: vec![prost_types::Any {
+                type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_string(),
+                value: info.encode_to_vec(),
+            }],
+        };
+        Status::with_details(code, message, details.encode_to_vec().into())
+    }
+
     #[test]
     fn a_prefix_without_paths_points_to_the_rejected_routes() {
+        // An older daemon sends no ErrorInfo reason: the message still adds
+        // the hint.
         let text = CliError::from(Status::not_found(
             "no paths for prefix 192.0.2.0/24 in any Adj-RIB-In",
         ))
@@ -228,6 +288,35 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("rbgp rib received PEER --rejected"), "{text}");
+    }
+
+    #[test]
+    fn no_paths_reason_adds_the_rejected_routes_hint() {
+        let message = "prefix 192.0.2.0/24 has no candidates in any Adj-RIB-In";
+        let text = CliError::from(status_with_error_info(
+            tonic::Code::NotFound,
+            "NO_PATHS",
+            message,
+        ))
+        .to_string();
+        assert_eq!(
+            text,
+            format!("not found: {message}\n  {REJECTED_ROUTES_HINT}")
+        );
+    }
+
+    #[test]
+    fn peer_not_registered_reason_does_not_suggest_rejected_routes() {
+        // A structured reason takes precedence even with legacy hint wording.
+        let message = "no paths for prefix 192.0.2.0/24: peer not registered";
+        let text = CliError::from(status_with_error_info(
+            tonic::Code::NotFound,
+            "PEER_NOT_REGISTERED",
+            message,
+        ))
+        .to_string();
+        assert_eq!(text, format!("not found: {message}"));
+        assert!(!text.contains("--rejected"), "{text}");
     }
 
     #[test]

@@ -1031,11 +1031,12 @@ and three abrupt returns. The two scheduled injections are:
   countdown visible in `rbgp neighbor -j` → re-Established within
   `max_prefix_restart_seconds` + 60 s → headroom sane.
 
-The reload engine checks `bgp_sighup_reload_outcomes_total` before recording
-completion or advancing its A/B alternation. A rejected generation fails the
-current cycle explicitly, even if receivers observed the candidate before the
-daemon restored the prior generation. Its bounded metrics checks run at most
-once per second while a reload is unsettled, in addition to the load below.
+The reload engine checks `bgp_sighup_reload_outcomes_total` and
+`bgp_sighup_signals_coalesced_total` before recording completion or advancing
+its A/B alternation. A rejected generation fails the current cycle explicitly,
+even if receivers observed the candidate before the daemon restored the prior
+generation. Its bounded metrics checks run at most once per second while a
+reload is unsettled, in addition to the load below.
 
 After the engine's convergence barrier and before the measured window, the
 runner also starts an independent management-plane load process. It scrapes

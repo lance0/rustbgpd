@@ -1,5 +1,6 @@
 use super::*;
 use rustbgpd_rib::PeerId;
+use rustbgpd_transport::handle::ImportLimits;
 
 mod rollback;
 
@@ -1434,7 +1435,7 @@ async fn max_prefix_latched_gauge_follows_latch_until_enable_or_timed_restart() 
         );
         insert_test_managed_peer(&mut mgr, addr, handle, false);
         assert_eq!(mgr.peers[&key(addr)].session_id(), session_id);
-        mgr.seed_peer_truth_metrics(&key(addr), true);
+        mgr.seed_peer_truth_metrics(&key(addr), true, &ImportLimits::default());
         counters.push(peer_counters);
     }
     mgr.peers
@@ -1485,7 +1486,7 @@ async fn max_prefix_latched_gauge_follows_latch_until_enable_or_timed_restart() 
 
     // A re-added latched peer is seeded from the latch map, not as healthy.
     mgr.metrics.reap_peer_identity_series("10.0.0.90", "");
-    mgr.seed_peer_truth_metrics(&key(enabled_addr), false);
+    mgr.seed_peer_truth_metrics(&key(enabled_addr), false, &ImportLimits::default());
     assert_eq!(latched(&mgr, "10.0.0.90"), Some(1.0));
 
     mgr.enable_peer(key(enabled_addr)).await.unwrap();

@@ -1676,10 +1676,12 @@ define_neighbor_and_peer_group_configs! {
                 /// to the per-family bounds and requires the aggregate
                 /// `max_prefixes` to be unset; `block` and `warning` exclude
                 /// `max_prefix_restart_seconds`.
+                #[schemars(extend("enum" = ["shutdown", "block", "warning", null]))]
             }
             peer_group {
                 /// Max-prefix action inherited by neighbors in this group. See
                 /// the neighbor-level `max_prefix_action`.
+                #[schemars(extend("enum" = ["shutdown", "block", "warning", null]))]
             }
         }
         max_prefix_warning_percent: Option<u8> {
@@ -2117,10 +2119,12 @@ define_neighbor_and_peer_group_configs! {
                 /// - `"replace"` — replace each private ASN with the local ASN
                 ///
                 /// Only valid for eBGP neighbors.
+                #[schemars(extend("enum" = ["remove", "all", "replace", null]))]
             }
             peer_group {
                 /// Remove private ASNs before eBGP advertisement (`"remove"`,
                 /// `"all"`, or `"replace"`). See the neighbor-level `remove_private_as`.
+                #[schemars(extend("enum" = ["remove", "all", "replace", null]))]
             }
         }
         discard_path_attributes: Option<BTreeSet<u8>> {
@@ -3444,6 +3448,7 @@ pub struct NeighborSetConfig {
 pub struct NamedPolicyConfig {
     /// Default action when no statement matches: `"permit"` (default) or `"deny"`.
     #[serde(default = "default_policy_action_str")]
+    #[schemars(extend("enum" = ["permit", "deny"]))]
     pub default_action: String,
     /// Policy statements evaluated in order; first match wins.
     #[serde(default)]
@@ -3458,6 +3463,7 @@ fn default_policy_action_str() -> String {
 #[serde(deny_unknown_fields)]
 pub struct PolicyStatementConfig {
     /// Action when the statement matches: `"permit"` or `"deny"`.
+    #[schemars(extend("enum" = ["permit", "deny"]))]
     pub action: String,
     /// CIDR prefix to match. Optional when any other match criterion is set.
     pub prefix: Option<String>,

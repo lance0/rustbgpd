@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import os
 import shlex
 import shutil
@@ -705,6 +706,20 @@ class ReleaseInstallContractTest(unittest.TestCase):
 
     def test_repository_contract(self) -> None:
         self.assertEqual(contract.check(ROOT), [])
+
+    def test_inventoried_install_paths_match_both_unit_checks(self) -> None:
+        inventory = json.loads((ROOT / "docs/reference/v1-stable-surface.json").read_text())
+        paths = inventory["installation"]
+        self.assertEqual(paths["unit"], Path(contract.SYSTEMD_UNIT).name)
+        for channel in ("package", "tarball"):
+            binary, state = paths[channel], paths["state"]
+            unit = (
+                f"[Service]\nExecStart={binary} --runtime-state-dir {state} {paths['config']}\n"
+                f"ExecStopPost=-{binary} --release-core-isolation --runtime-state-dir {state}\n"
+            )
+            errors = []
+            contract.check_systemd_core_isolation(errors, unit, packaged=channel == "package")
+            self.assertEqual(errors, [])
 
     def test_postinstall_warns_only_for_tarball_units(self) -> None:
         script = (ROOT / "packaging/postinstall.sh").read_text()

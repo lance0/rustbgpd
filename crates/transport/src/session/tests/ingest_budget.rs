@@ -1571,7 +1571,11 @@ fn max_prefix_trips(session: &PeerSession) -> f64 {
     counter(
         &session.metrics,
         "bgp_max_prefix_exceeded_total",
-        &[("peer", &session.peer_label)],
+        &[
+            ("peer", &session.peer_label),
+            ("family", "aggregate"),
+            ("stage", "accepted"),
+        ],
     )
 }
 

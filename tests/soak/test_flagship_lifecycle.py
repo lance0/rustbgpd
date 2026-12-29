@@ -246,7 +246,7 @@ class FlagshipLifecycleContracts(unittest.TestCase):
                 bgp_peer_session_established 16
                 bgp_session_flaps_total 0
                 bgp_messages_sent_total 1
-                bgp_max_prefix_exceeded_total 0
+                bgp_max_prefix_exceeded_total{family="aggregate",peer="10.0.0.1",stage="accepted"} 0
                 EOF
                 """),
             fake_bin / "ss": "#!/usr/bin/env bash\nexit 0\n",

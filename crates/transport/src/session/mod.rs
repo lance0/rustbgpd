@@ -1016,18 +1016,16 @@ impl ImportAllowance {
     }
 }
 
-/// One exceeded max-prefix bound: the offending count, the configured
-/// bound, and the family for a per-family limit (`None` = the legacy
-/// aggregate `max_prefixes`). ADR-0108.
+/// A per-prefix path cap has no RFC 4486 prefix bound or prefix counter.
+enum ExceededBound {
+    Prefixes(MaxPrefixScope),
+    Paths((Afi, Safi)),
+}
+
 struct MaxPrefixViolation {
     count: usize,
     bound: u32,
-    family: Option<(Afi, Safi)>,
-    /// The pre-policy received bound (`max_prefixes_received_*`) rather than
-    /// an accepted-route bound.
-    received: bool,
-    /// Count is retained Add-Path identities for one prefix, not prefixes.
-    path_limit: bool,
+    kind: ExceededBound,
 }
 
 /// Reservations for one UPDATE after its explicit withdrawals have been
@@ -2227,9 +2225,7 @@ impl PeerSession {
             self.shutdown_for_prefix_violation(MaxPrefixViolation {
                 count,
                 bound: u32::from(bound),
-                family: Some(family),
-                received: true,
-                path_limit: true,
+                kind: ExceededBound::Paths(family),
             })
             .await;
         }
@@ -2269,10 +2265,12 @@ impl PeerSession {
     /// exceeded.
     fn over_accepted_limit(&self) -> bool {
         self.max_prefix_violation(true).is_some_and(|violation| {
-            !violation.received
-                && violation
-                    .family
-                    .is_none_or(|(_, safi)| safi == Safi::Unicast)
+            matches!(
+                violation.kind,
+                ExceededBound::Prefixes(
+                    MaxPrefixScope::Aggregate | MaxPrefixScope::Ipv4 | MaxPrefixScope::Ipv6
+                )
+            )
         })
     }
 
@@ -2321,9 +2319,7 @@ impl PeerSession {
             return Some(MaxPrefixViolation {
                 count: self.known_prefix_count(),
                 bound: max,
-                family: None,
-                received: false,
-                path_limit: false,
+                kind: ExceededBound::Prefixes(MaxPrefixScope::Aggregate),
             });
         }
         if let Some(max) = self.config.max_prefixes_ipv4
@@ -2333,9 +2329,7 @@ impl PeerSession {
             return Some(MaxPrefixViolation {
                 count: self.known_unicast_v4,
                 bound: max,
-                family: Some((Afi::Ipv4, Safi::Unicast)),
-                received: false,
-                path_limit: false,
+                kind: ExceededBound::Prefixes(MaxPrefixScope::Ipv4),
             });
         }
         if let Some(max) = self.config.max_prefixes_ipv6
@@ -2345,9 +2339,7 @@ impl PeerSession {
             return Some(MaxPrefixViolation {
                 count: self.known_unicast_v6,
                 bound: max,
-                family: Some((Afi::Ipv6, Safi::Unicast)),
-                received: false,
-                path_limit: false,
+                kind: ExceededBound::Prefixes(MaxPrefixScope::Ipv6),
             });
         }
         if let Some(max) = self.config.max_prefixes_received_ipv4
@@ -2356,9 +2348,7 @@ impl PeerSession {
             return Some(MaxPrefixViolation {
                 count: self.received_unicast_v4(),
                 bound: max,
-                family: Some((Afi::Ipv4, Safi::Unicast)),
-                received: true,
-                path_limit: false,
+                kind: ExceededBound::Prefixes(MaxPrefixScope::Ipv4Received),
             });
         }
         if let Some(max) = self.config.max_prefixes_received_ipv6
@@ -2367,21 +2357,17 @@ impl PeerSession {
             return Some(MaxPrefixViolation {
                 count: self.received_unicast_v6(),
                 bound: max,
-                family: Some((Afi::Ipv6, Safi::Unicast)),
-                received: true,
-                path_limit: false,
+                kind: ExceededBound::Prefixes(MaxPrefixScope::Ipv6Received),
             });
         }
         PrefixLimitFamily::ALL.into_iter().find_map(|family| {
             let max = self.config.max_prefixes_family.get(family)?;
             let count = self.family_prefix_usage(family);
             (count > max as usize && !self.replay_covers(MaxPrefixScope::Family(family), count))
-                .then(|| MaxPrefixViolation {
+                .then_some(MaxPrefixViolation {
                     count,
                     bound: max,
-                    family: Some(family.afi_safi()),
-                    received: false,
-                    path_limit: false,
+                    kind: ExceededBound::Prefixes(MaxPrefixScope::Family(family)),
                 })
         })
     }
@@ -2414,8 +2400,14 @@ impl PeerSession {
         self.shutdown_for_prefix_violation(violation).await
     }
 
-    async fn shutdown_for_prefix_violation(&mut self, violation: MaxPrefixViolation) -> bool {
-        let data = match violation.family {
+    fn prefix_cease_data(
+        &self,
+        violation: &MaxPrefixViolation,
+        family: Option<(Afi, Safi)>,
+        received: bool,
+        path_limit: bool,
+    ) -> Bytes {
+        match family {
             None => {
                 warn!(
                     peer = %self.peer_label,
@@ -2425,7 +2417,7 @@ impl PeerSession {
                 );
                 Bytes::new()
             }
-            Some((afi, safi)) if violation.path_limit => {
+            Some((afi, safi)) if path_limit => {
                 warn!(
                     peer = %self.peer_label,
                     count = violation.count,
@@ -2438,7 +2430,7 @@ impl PeerSession {
                 // bound. A per-prefix path-ID cap has no matching wire field.
                 Bytes::new()
             }
-            Some((afi, safi)) if violation.received => {
+            Some((afi, safi)) if received => {
                 warn!(
                     peer = %self.peer_label,
                     count = violation.count,
@@ -2468,10 +2460,30 @@ impl PeerSession {
                 data.extend_from_slice(&violation.bound.to_be_bytes());
                 Bytes::from(data)
             }
-        };
-        if !violation.path_limit {
-            self.metrics.record_max_prefix_exceeded(&self.peer_label);
         }
+    }
+
+    async fn shutdown_for_prefix_violation(&mut self, violation: MaxPrefixViolation) -> bool {
+        let (family, received, path_limit) = match violation.kind {
+            ExceededBound::Paths(family) => (Some(family), true, true),
+            ExceededBound::Prefixes(scope) => {
+                self.metrics.record_max_prefix_exceeded(
+                    &self.peer_label,
+                    scope.family_label(),
+                    scope.stage(),
+                );
+                (
+                    scope.family(),
+                    matches!(
+                        scope,
+                        MaxPrefixScope::Ipv4Received | MaxPrefixScope::Ipv6Received
+                    ),
+                    false,
+                )
+            }
+        };
+        let data = self.prefix_cease_data(&violation, family, received, path_limit);
+
         // A max-prefix shutdown is operator-latched, not a transient session
         // failure. Suppress this session actor's normal deferred reconnect
         // before driving the FSM to Idle; PeerManager owns the durable latch,
@@ -2485,9 +2497,9 @@ impl PeerSession {
                 peer_addr: self.peer_ip,
                 count: violation.count,
                 bound: violation.bound,
-                family: violation.family,
-                received: violation.received,
-                path_limit: violation.path_limit,
+                family,
+                received,
+                path_limit,
             })
         {
             warn!(
@@ -2549,9 +2561,7 @@ impl PeerSession {
         self.shutdown_for_prefix_violation(MaxPrefixViolation {
             count,
             bound: u32::from(bound),
-            family: Some(family),
-            received: true,
-            path_limit: true,
+            kind: ExceededBound::Paths(family),
         })
         .await
     }

@@ -12,40 +12,13 @@ use crate::proto::{
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
-/// `google.rpc.Status`, the payload of the `grpc-status-details-bin` trailer.
-#[derive(Clone, PartialEq, prost::Message)]
-struct RpcStatus {
-    #[prost(message, repeated, tag = "3")]
-    details: Vec<prost_types::Any>,
-}
-
-/// `google.rpc.ErrorInfo`, reason and domain only.
-#[derive(Clone, PartialEq, prost::Message)]
-struct ErrorInfo {
-    #[prost(string, tag = "1")]
-    reason: String,
-    #[prost(string, tag = "2")]
-    domain: String,
-}
-
 /// The daemon-gate reason (`DAEMON_SHUTTING_DOWN`,
 /// `RUNTIME_CONFIG_RECOVERY_FENCE`, ...) of a `GetHealth` `UNAVAILABLE`:
 /// the `google.rpc.ErrorInfo` reason in the `rustbgpd` domain. `None` for a
 /// probe deadline miss or any other status. A gate fault lasts until the
 /// daemon exits, so a caller should not retry it.
 pub(crate) fn health_gate_reason(status: &tonic::Status) -> Option<String> {
-    use prost::Message as _;
-    if status.code() != tonic::Code::Unavailable {
-        return None;
-    }
-    RpcStatus::decode(status.details())
-        .ok()?
-        .details
-        .iter()
-        .filter(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
-        .filter_map(|any| ErrorInfo::decode(any.value.as_slice()).ok())
-        .find(|info| info.domain == "rustbgpd")
-        .map(|info| info.reason)
+    crate::error::error_info_reason(status, tonic::Code::Unavailable)
 }
 
 /// `rbgp health` error for a `GetHealth` status: a daemon-gate fault names

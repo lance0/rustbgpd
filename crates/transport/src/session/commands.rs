@@ -227,6 +227,12 @@ impl PeerSession {
         let previous = (!with_policy && self.import_allowance.is_some())
             .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
         let path_cap = self.path_cap();
+        // Both standalone edits and limits paired with an import policy
+        // reach this point after refusal checks and before enforcement.
+        self.metrics.sync_max_prefix_exceeded_bounds(
+            &self.peer_label,
+            limits.configured_max_prefix_bounds(),
+        );
         limits.apply(&mut self.config);
         if self.path_cap() > path_cap
             && let Some(store) = self.validation_retention.as_mut()

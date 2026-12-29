@@ -298,10 +298,11 @@ The manifest freezes these bars before any result:
   the owned PID is first seen running the daemon binary, which cannot be told
   from a launcher failure.
 - **Applied:** each SIGHUP adds exactly one `complete` to
-  `bgp_sighup_reload_outcomes_total` and nothing to any other outcome, and
-  `rbgp config last-reload` reports outcome `complete` with nothing unapplied.
-  Otherwise FAIL, including an outcome that lands after the reload wait but
-  before the post-reload scrape. A counter that decreases is INVALID.
+  `bgp_sighup_reload_outcomes_total`, nothing to any other outcome, and nothing
+  to `bgp_sighup_signals_coalesced_total`, and `rbgp config last-reload`
+  reports outcome `complete` with nothing unapplied. Otherwise FAIL, including
+  an outcome that lands after the reload wait but before the post-reload
+  scrape. A counter that decreases is INVALID.
 - **Exact fold:** every receiver reaches the table a fresh start with the new
   dataset would send. A wrong verdict, a return to the prior value after the
   new one, a withdrawal or a session loss is FAIL. A prior-value replay before
@@ -522,12 +523,13 @@ they are not reset at reload boundaries. The pending latch retains its existing
 behavior across reconnects. Existing CSV headers and rows are unchanged.
 
 Native SIGHUP reloads also require a terminal daemon success from
-`bgp_sighup_reload_outcomes_total`. Receiver delivery alone can precede a
+`bgp_sighup_reload_outcomes_total` and no coalesced signal from
+`bgp_sighup_signals_coalesced_total`. Receiver delivery alone can precede a
 failed apply acknowledgement and rollback. The driver snapshots the counters
 before staging and timing each signal, then checks them while waiting for
-receiver completion. A rejected, partial, coalesced, or failed outcome aborts
-that reload before its CSV row and before the next A/B policy copy. Missing,
-decreasing, duplicate, or malformed evidence also fails closed.
+receiver completion. A rejected, partial, or failed outcome, or a coalesced
+signal, aborts that reload before its CSV row and before the next A/B policy
+copy. Missing, decreasing, duplicate, or malformed evidence also fails closed.
 
 The metrics address defaults to `127.0.0.1:9179`, matching the scenario
 generators; set `RELOADSTALL_RELOAD_METRICS_ADDR` for another loopback address.
@@ -1309,9 +1311,10 @@ from these records.
 - `reloadstall_actor_csv,reload,outcome,scrapes,actor_poll_pre_us,actor_poll_stage_us,actor_poll_max_us,
   phase_lines,phase_outcome,cohort_targets,remainder_targets,
   authoritative_remainder_apply_us,phase_total_us`: one row per reload.
-  `outcome` is the `bgp_sighup_reload_outcomes_total` label that moved
-  (`complete`, `rejected_no_effect` for a rolled-back reload, or `pending`
-  when the reload failed before it settled). Every failure exit after the
+  `outcome` names the counter that moved: a `bgp_sighup_reload_outcomes_total`
+  label (`complete`, `rejected_no_effect` for a rolled-back reload),
+  `coalesced` for `bgp_sighup_signals_coalesced_total`, or `pending` when the
+  reload failed before it settled. Every failure exit after the
   trigger (a non-complete outcome, a failed scrape, a delivery watchdog stall,
   or an integrity check) prints this row and the run row, flushed, before its
   `FAIL:` line (the soak runner stops the harness on that line), then fails

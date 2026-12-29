@@ -555,13 +555,21 @@ const RELOAD_OUTCOMES: [&str; 5] = [
     "task_failed",
 ];
 
+/// One reload counter sample, in `RELOAD_OUTCOMES` order. The coalesced entry
+/// is the signal counter `bgp_sighup_signals_coalesced_total`; the others are
+/// terminal outcome rows of `bgp_sighup_reload_outcomes_total`.
+fn reload_metric_name(outcome: &str) -> String {
+    if outcome == "coalesced" {
+        "bgp_sighup_signals_coalesced_total".to_owned()
+    } else {
+        format!("bgp_sighup_reload_outcomes_total{{outcome=\"{outcome}\"}}")
+    }
+}
+
 fn reload_outcomes(body: &str) -> Result<[u64; 5], String> {
     let mut outcomes = [0; 5];
     for (index, outcome) in RELOAD_OUTCOMES.iter().enumerate() {
-        outcomes[index] = metric_value(
-            body,
-            &format!("bgp_sighup_reload_outcomes_total{{outcome=\"{outcome}\"}}"),
-        )?;
+        outcomes[index] = metric_value(body, &reload_metric_name(outcome))?;
     }
     Ok(outcomes)
 }
@@ -570,9 +578,13 @@ fn reload_applied(before: [u64; 5], after: [u64; 5]) -> Result<bool, String> {
     for (index, outcome) in RELOAD_OUTCOMES.iter().enumerate() {
         let delta = after[index]
             .checked_sub(before[index])
-            .ok_or_else(|| format!("SIGHUP outcome counter decreased: {outcome}"))?;
+            .ok_or_else(|| format!("SIGHUP counter decreased: {outcome}"))?;
         if index != 0 && delta != 0 {
-            return Err(format!("daemon SIGHUP outcome {outcome} (+{delta})"));
+            return Err(if *outcome == "coalesced" {
+                format!("daemon SIGHUP signals coalesced (+{delta})")
+            } else {
+                format!("daemon SIGHUP outcome {outcome} (+{delta})")
+            });
         }
         if index == 0 && delta > 1 {
             return Err("multiple SIGHUP completions for one trigger".into());
@@ -908,7 +920,11 @@ async fn notification_checkpoint(
         }
         *prior_high = depth.high;
         if depth.current == 0 {
-            println!("session_notification_receipt,stage={stage},round={round},sessions={sessions},completions={completions},target={target},current=0,high_watermark={},parse_errors={parse_errors},drain_wait_us={}", depth.high, started.elapsed().as_micros());
+            println!(
+                "session_notification_receipt,stage={stage},round={round},sessions={sessions},completions={completions},target={target},current=0,high_watermark={},parse_errors={parse_errors},drain_wait_us={}",
+                depth.high,
+                started.elapsed().as_micros()
+            );
             return;
         }
         if Instant::now() >= deadline {
@@ -3407,7 +3423,9 @@ async fn report_rejoin_completion(ctx: &Ctx, k: u32, round: u32) -> Stats {
             || ("absent", "absent".to_owned()),
             |eor| ("present", (eor < progress.complete_us.unwrap()).to_string()),
         );
-        println!("flap {round} peer {i} rejoin_complete_s={seconds:.6} eor_before_full_table={eor_before_full_table} eor={eor}");
+        println!(
+            "flap {round} peer {i} rejoin_complete_s={seconds:.6} eor_before_full_table={eor_before_full_table} eor={eor}"
+        );
     }
     stats_line(&format!("flap {round} rejoin_complete_s"), values)
 }
@@ -3668,7 +3686,11 @@ async fn verify_converged_table(
     if !current_rejoin_tables_complete(ctx, k, k + 2) {
         return Err("fresh survivor table/EoR proof incomplete".into());
     }
-    println!("converged_table_checkpoint,round={round},phase={phase},observers={k}:{},unique={},eor=present", k + 1, ctx.totals[0] - ctx.per_peer);
+    println!(
+        "converged_table_checkpoint,round={round},phase={phase},observers={k}:{},unique={},eor=present",
+        k + 1,
+        ctx.totals[0] - ctx.per_peer
+    );
     for i in k..k + 2 {
         *ctx.obs[i as usize].rejoin.lock().unwrap() = None;
     }
@@ -3685,7 +3707,9 @@ async fn run_converged_rejoin(
     pid: i32,
     addr: SocketAddr,
 ) -> Result<(), String> {
-    println!("converged_rejoin_csv_header,round,peers_total,peers_flapped,prefixes,rejoin_p50_s,rejoin_max_s,survivor_maxgap_ms,readiness_samples,rss_mib,sessions_up,parse_errors");
+    println!(
+        "converged_rejoin_csv_header,round,peers_total,peers_flapped,prefixes,rejoin_p50_s,rejoin_max_s,survivor_maxgap_ms,readiness_samples,rss_mib,sessions_up,parse_errors"
+    );
     for round in 1..=rounds {
         let withdrawn: Vec<u64> = ctx
             .obs
@@ -3928,7 +3952,9 @@ async fn run_flapstorm(
                 .count();
             let errors = ctx.parse_errors.load(Ordering::Relaxed);
             if up != 650 || completed != 650 || errors != 0 {
-                eprintln!("FAIL: withdraw receipt integrity: sessions={up}, completions={completed}, parse_errors={errors}");
+                eprintln!(
+                    "FAIL: withdraw receipt integrity: sessions={up}, completions={completed}, parse_errors={errors}"
+                );
                 std::process::exit(1);
             }
             notification_checkpoint(
@@ -4741,7 +4767,9 @@ fn main() {
     if reload_metrics_addr.is_some_and(|addr| !addr.ip().is_loopback() || addr.port() == 0)
         || reload_metrics_addr.is_some() && !native_sighup
     {
-        eprintln!("RELOADSTALL_RELOAD_METRICS_ADDR requires native SIGHUP reloads and a loopback SocketAddr with nonzero port");
+        eprintln!(
+            "RELOADSTALL_RELOAD_METRICS_ADDR requires native SIGHUP reloads and a loopback SocketAddr with nonzero port"
+        );
         std::process::exit(2);
     }
     let notification_metrics_addr = std::env::var("RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR")
@@ -4755,7 +4783,9 @@ fn main() {
     if notification_metrics_addr.is_some_and(|addr| !addr.ip().is_loopback() || addr.port() == 0)
         || notification_metrics_addr.is_some() && flapstorm.is_none()
     {
-        eprintln!("RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR requires --flapstorm and a loopback SocketAddr with nonzero port");
+        eprintln!(
+            "RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR requires --flapstorm and a loopback SocketAddr with nonzero port"
+        );
         std::process::exit(2);
     }
     let heap_metrics_addr = std::env::var("RELOADSTALL_HEAP_METRICS_ADDR")
@@ -4767,7 +4797,9 @@ fn main() {
             Some(addr)
         }
         Some(_) => {
-            eprintln!("RELOADSTALL_HEAP_METRICS_ADDR requires --flapstorm and a loopback SocketAddr with nonzero port");
+            eprintln!(
+                "RELOADSTALL_HEAP_METRICS_ADDR requires --flapstorm and a loopback SocketAddr with nonzero port"
+            );
             std::process::exit(2);
         }
     };
@@ -4784,11 +4816,16 @@ fn main() {
         (1..=1 << 16).contains(&reader_pacing.bytes),
         "RELOADSTALL_READER_BYTES must be in 1..=65536"
     );
-    assert!(paced_readers == 0 || (native_sighup && reloads > 0 && flapstorm.is_none()
-        && paced_readers < changed_peers as usize
-        && paced_readers < n_peers.saturating_sub(CHURNERS) as usize
-        && (!reader_pacing.pause.is_zero() || !reader_pacing.delay.is_zero())),
-        "reader pacing requires native reloads and a non-churner subset of changed peers with pause or delay");
+    assert!(
+        paced_readers == 0
+            || (native_sighup
+                && reloads > 0
+                && flapstorm.is_none()
+                && paced_readers < changed_peers as usize
+                && paced_readers < n_peers.saturating_sub(CHURNERS) as usize
+                && (!reader_pacing.pause.is_zero() || !reader_pacing.delay.is_zero())),
+        "reader pacing requires native reloads and a non-churner subset of changed peers with pause or delay"
+    );
     let trip_every = u32::try_from(env_u64("RELOADSTALL_TRIP_EVERY", 0)).unwrap();
     let trip_prefix_count = u32::try_from(env_u64("RELOADSTALL_TRIP_PREFIXES", 64)).unwrap();
     let trip_reestablish = Duration::from_secs(env_u64("RELOADSTALL_TRIP_REESTABLISH_SECS", 300));
@@ -5084,12 +5121,24 @@ fn main() {
         assert!(rs_control_tags::TAGS.set(tags).is_ok());
     }
     assert!(
-        !converged_rejoin || converged_rejoin_allowed(flapstorm, reloads,
-            rejoin_coverage_only || changed_peers != n_peers || reload_cmd.is_some()
-                || convergence_only || no_churn || dualstack_enabled || ibgp_rr.is_some()
-                || trip_every > 0 || overlap_file.is_some() || filter_count > 0
-                || notification_metrics_addr.is_some() || heap_metrics_addr.is_some()
-                || std::env::var_os("RELOADSTALL_FAILOVER_METRICS_ADDR").is_some()),
+        !converged_rejoin
+            || converged_rejoin_allowed(
+                flapstorm,
+                reloads,
+                rejoin_coverage_only
+                    || changed_peers != n_peers
+                    || reload_cmd.is_some()
+                    || convergence_only
+                    || no_churn
+                    || dualstack_enabled
+                    || ibgp_rr.is_some()
+                    || trip_every > 0
+                    || overlap_file.is_some()
+                    || filter_count > 0
+                    || notification_metrics_addr.is_some()
+                    || heap_metrics_addr.is_some()
+                    || std::env::var_os("RELOADSTALL_FAILOVER_METRICS_ADDR").is_some()
+            ),
         "--converged-rejoin requires zero-reload, disjoint all-peer IPv4 --flapstorm without other measurement modes"
     );
     let rejoin_metrics_addr = std::env::var("RELOADSTALL_REJOIN_METRICS_ADDR").ok();
@@ -7080,15 +7129,23 @@ mod tests {
 
     #[test]
     fn reload_outcome_evidence_rejects_missing_duplicate_and_invalid_samples() {
-        let body: String = RELOAD_OUTCOMES
-            .iter()
-            .map(|outcome| format!("bgp_sighup_reload_outcomes_total{{outcome=\"{outcome}\"}} 0\n"))
-            .collect();
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for outcome in RELOAD_OUTCOMES {
+            writeln!(body, "{} 0", reload_metric_name(outcome)).unwrap();
+        }
         assert_eq!(reload_outcomes(&body), Ok([0; 5]));
         assert!(reload_outcomes("").is_err());
         let first = body.lines().next().unwrap();
         assert!(reload_outcomes(&body.replacen(first, "", 1)).is_err());
         assert!(reload_outcomes(&format!("{body}{first}\n")).is_err());
+        let missing_coalesced = body.replacen(
+            "bgp_sighup_signals_coalesced_total 0\n",
+            "bgp_sighup_reload_outcomes_total{outcome=\"coalesced\"} 0\n",
+            1,
+        );
+        assert_ne!(missing_coalesced, body);
+        assert!(reload_outcomes(&missing_coalesced).is_err());
         for value in ["-1", "NaN", "0.5", "18446744073709551616", "1 123"] {
             assert!(reload_outcomes(&body.replacen(" 0\n", &format!(" {value}\n"), 1)).is_err());
         }
@@ -7098,7 +7155,7 @@ mod tests {
     fn settlement_sample_reads_only_the_actor_poll_stage() {
         let outcomes: String = RELOAD_OUTCOMES
             .iter()
-            .map(|outcome| format!("bgp_sighup_reload_outcomes_total{{outcome=\"{outcome}\"}} 0\n"))
+            .map(|outcome| format!("{} 0\n", reload_metric_name(outcome)))
             .collect();
         let gauge = |stage: &str, value: &str| {
             format!("bgp_rib_actor_slice_max_microseconds{{stage=\"{stage}\"}} {value}\n")
@@ -7135,6 +7192,7 @@ mod tests {
             reload_outcome_label(before, [25, 1, 0, 0, 0]),
             "known_partial"
         );
+        assert_eq!(reload_outcome_label(before, [24, 0, 0, 1, 0]), "coalesced");
     }
 
     #[test]
@@ -8813,7 +8871,11 @@ mod tests {
     #[test]
     fn converged_rejoin_requires_helper_state_for_each_peer() {
         let sample = |i, active, stale| {
-            format!("bgp_gr_active_peers{{peer=\"{}\"}} {active}\nbgp_gr_stale_routes{{peer=\"{}\"}} {stale}\n", stub_addr(i), stub_addr(i))
+            format!(
+                "bgp_gr_active_peers{{peer=\"{}\"}} {active}\nbgp_gr_stale_routes{{peer=\"{}\"}} {stale}\n",
+                stub_addr(i),
+                stub_addr(i)
+            )
         };
         let retained = sample(0, 1, 4) + &sample(1, 1, 4);
         assert_eq!(gr_state_matches(&retained, 2, 4, true), Ok(true));

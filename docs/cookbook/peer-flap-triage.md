@@ -23,8 +23,8 @@ of 0, neither side sends keepalives. The shipped alert pack
 ([`examples/prometheus/rustbgpd-alerts.yml`](../../examples/prometheus/rustbgpd-alerts.yml))
 fires `BgpSessionFlapping` on
 `round(increase(bgp_session_flaps_total[15m])) > 5`; check the peer's
-`bgp_session_flaps_total` and `bgp_max_prefix_exceeded_total{peer}`
-series in `rbgp metrics` output for the same signal without Prometheus.
+`bgp_session_flaps_total` and `bgp_max_prefix_exceeded_total{peer, family,
+stage}` series in `rbgp metrics` output for the same signal without Prometheus.
 
 ## 2. Read the session event history
 

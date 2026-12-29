@@ -46,6 +46,7 @@ async fn refused(before: Config, reconnect: bool, disable: bool) -> PeerInfo {
     let (f, mut socket) = Box::pin(client(&before)).await;
     send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
     await_loc_rib_count(&f.rib_tx, 2).await;
+    let metrics = f.mgr.metrics.clone();
     let mut daemon = run(f);
     let peers = daemon.peers.clone();
     let result = daemon
@@ -80,6 +81,18 @@ async fn refused(before: Config, reconnect: bool, disable: bool) -> PeerInfo {
         }
         assert!(Client::connect(&daemon.peers).await.is_some());
     }
+    let count = if reconnect { 1.0 } else { 0.0 };
+    assert_eq!(
+        metrics::peer_counter_labeled_value(
+            &metrics,
+            "bgp_max_prefix_exceeded_total",
+            &SOURCE.to_string(),
+            "aggregate",
+            "accepted",
+        ),
+        before.neighbors[0].max_prefixes.map(|_| count),
+        "undo keeps the shutdown count only if the bound remains configured"
+    );
     daemon.stop();
     info
 }
@@ -97,6 +110,15 @@ async fn old_session_above_new_limit_is_replaced() {
 async fn candidate_only_breach_before_refused_persist() {
     assert!(
         Box::pin(refused(limited(2, "shutdown"), true, false))
+            .await
+            .enabled
+    );
+}
+
+#[tokio::test]
+async fn undo_removes_a_trial_only_limit_after_a_breach() {
+    assert!(
+        Box::pin(refused(static_config(90), true, false))
             .await
             .enabled
     );

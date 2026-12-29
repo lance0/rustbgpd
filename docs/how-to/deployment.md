@@ -247,8 +247,9 @@ without runtime effect. The prior link is then restored without another
 activation and the prior runtime is verified unchanged. The helper accepts a
 rejection only when `rbgp metrics`, read before the executable and again after
 the prior link is restored, shows the same daemon process recorded exactly one
-SIGHUP outcome, `rejected_no_effect`, and no runtime-config settlement is in
-progress. Otherwise, once the executable starts, a nonzero exit, timeout, or
+SIGHUP outcome, `rejected_no_effect`, the same
+`bgp_sighup_signals_coalesced_total` count, and no runtime-config settlement
+is in progress. Otherwise, once the executable starts, a nonzero exit, timeout, or
 unsettled result leaves `current` on the candidate and returns exit 5; a
 rejection that cannot be re-proven after the prior link is restored also returns
 exit 5, with `current` on the previous generation. Leave
@@ -2030,7 +2031,8 @@ serves `/livez` and `/readyz` for orchestrators. Key counters operators watch:
   remote_role}`. Canonical `reason` values are documented in
   `docs/reference/operations.md` ("Ingress rejection / route-leak detection").
 - **Route processing** — `bgp_rib_prefixes{peer, family}`,
-  `bgp_rib_loc_prefixes{family}`, `bgp_max_prefix_exceeded_total`.
+  `bgp_rib_loc_prefixes{family}`, `bgp_max_prefix_exceeded_total{peer, family,
+  stage}`.
 - **GR / FIB** — `bgp_gr_active_peers`, `bgp_gr_stale_routes`,
   `bgp_fib_routes_installed_total`, `bgp_fib_kernel_failures_total`.
 - **Allocator** — `jemalloc_allocated_bytes`, `jemalloc_active_bytes`,

@@ -1,5 +1,6 @@
 use super::*;
 use crate::peer_manager::bfd::BfdIntent;
+use rustbgpd_transport::handle::ImportLimits;
 
 // ---------------------------------------------------------------------------
 // ADR-0067 step 4 — RFC 5882 BFD/BGP coupling (non-strict). Adversarial around
@@ -2268,7 +2269,7 @@ async fn strict_bfd_max_prefix_expiry_clears_latched_gauge_without_start() {
     let managed = mgr.peers.get_mut(&key(peer)).unwrap();
     managed.enabled = false;
     managed.max_prefix_restart_seconds = Some(30);
-    mgr.seed_peer_truth_metrics(&key(peer), false);
+    mgr.seed_peer_truth_metrics(&key(peer), false, &ImportLimits::default());
     assert!(mgr.install_max_prefix_latch(key(peer), 1, "max-prefix".to_string(), Some(30)));
     let latched = |mgr: &PeerManager| {
         peer_identity_gauge(&mgr.metrics, "bgp_max_prefix_latched", "10.0.0.95", "")

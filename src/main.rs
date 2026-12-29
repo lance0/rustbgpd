@@ -4797,7 +4797,7 @@ fn sighup_reload_metric_outcome(
 }
 
 fn record_sighup_coalesced(metrics: &BgpMetrics) {
-    metrics.record_sighup_reload_outcome(SighupReloadMetricOutcome::Coalesced);
+    metrics.record_sighup_signal_coalesced();
 }
 
 /// `CLOCK_MONOTONIC` in microseconds, the clock `rbgp reload` reads before it
@@ -12346,14 +12346,13 @@ mod tests {
     }
 
     #[test]
-    fn sighup_coalesced_records_one_bounded_row() {
+    fn sighup_coalesced_counts_a_signal_not_a_reload_outcome() {
         let metrics = BgpMetrics::new();
         record_sighup_coalesced(&metrics);
 
-        let family = metrics
-            .registry()
-            .gather()
-            .into_iter()
+        let gathered = metrics.registry().gather();
+        let family = gathered
+            .iter()
             .find(|family| family.name() == "bgp_sighup_reload_outcomes_total")
             .expect("SIGHUP outcome family registered");
         let mut outcomes = BTreeSet::new();
@@ -12365,22 +12364,27 @@ mod tests {
                 .expect("outcome label")
                 .value();
             assert!(outcomes.insert(outcome), "duplicate {outcome} row");
-            let expected = if outcome == "coalesced" { 1.0 } else { 0.0 };
             assert!(
-                (metric.get_counter().get_value() - expected).abs() < f64::EPSILON,
-                "unexpected {outcome} SIGHUP outcome count"
+                metric.get_counter().get_value().abs() < f64::EPSILON,
+                "coalesced signal must not increment outcome {outcome}"
             );
         }
         assert_eq!(
             outcomes,
             BTreeSet::from([
-                "coalesced",
                 "complete",
                 "known_partial",
                 "rejected_no_effect",
                 "task_failed",
             ])
         );
+        let coalesced = gathered
+            .iter()
+            .find(|family| family.name() == "bgp_sighup_signals_coalesced_total")
+            .expect("coalesced SIGHUP signal family registered");
+        assert_eq!(coalesced.get_metric().len(), 1);
+        assert_eq!(coalesced.get_metric()[0].get_label(), []);
+        assert!((coalesced.get_metric()[0].get_counter().get_value() - 1.0).abs() < f64::EPSILON);
     }
 
     /// Real-time ceiling that turns a hung drain into a fast failure.

@@ -198,7 +198,10 @@ def case_add_path_receive_max():
         p.update([('198.51.100.0/24', 1), ('198.51.100.0/24', 2), ('198.51.100.0/24', 3)], add=True)
         body = p.notification(); assert body[:2] == b'\x06\x01', body[:2].hex()
         until(lambda: metric(d, 'bgp_add_path_receive_limit_attempts_total', action='shutdown', **counters) == 1)
-        assert metric(d, 'bgp_max_prefix_exceeded_total', peer='127.0.0.20') in (None, 0.0)
+        for stage in ('received', 'accepted'):
+            assert metric(d, 'bgp_max_prefix_exceeded_total', stage=stage, **counters) in (None, 0.0)
+        assert metric(d, 'bgp_max_prefix_exceeded_total', peer='127.0.0.20',
+                      family='aggregate', stage='accepted') in (None, 0.0)
         until(lambda: state(d, '127.0.0.20').admin_state == pb.NEIGHBOR_ADMIN_STATE_MAX_PREFIX_LATCHED)
         p.close()
 

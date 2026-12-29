@@ -783,6 +783,16 @@ class MetricFloorTests(unittest.TestCase):
             "pinned metric bgp_export_family_suppressed_total changed labels",
         )
 
+    def test_coalesced_signal_counter_cannot_gain_an_outcome_label(self):
+        name = "bgp_sighup_signals_coalesced_total"
+        row = next(s for s in self.inventory["metrics"]["stable_series"] if s["name"] == name)
+        self.assertEqual(row["labels"], [])
+        source = f'IntCounterVec::new(Opts::new("{name}", "Signals"), &["outcome"])'
+        self.rejected(
+            lambda: checker.check_metric_series("stable_series", [row], source, {}),
+            f"pinned metric {name} changed labels",
+        )
+
     def test_floor_series_drift_fails(self):
         inventory = copy.deepcopy(self.inventory)
         series = inventory["metrics"]["stable_series"]
@@ -803,6 +813,15 @@ class MetricFloorTests(unittest.TestCase):
                 inventory = copy.deepcopy(self.inventory)
                 inventory["metrics"]["diagnostic_series"] = patterns
                 self.rejected(lambda inventory=inventory: self.check(inventory), expected)
+
+    def test_diagnostic_series_finds_scalar_int_counter(self):
+        section = {
+            "diagnostic_series": ["bgp_scalar_*"],
+            "stable_series": [],
+            "scoped_rr_only_series": [],
+        }
+        source = 'let counter = IntCounter::new("bgp_scalar_total", "Help").expect("valid");'
+        checker.check_diagnostic_series(section, source)
 
 
 class PassThroughEmissionTests(unittest.TestCase):

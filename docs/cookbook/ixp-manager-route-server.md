@@ -510,7 +510,7 @@ Exit codes, and exactly what each one guarantees:
 |---|---|---|
 | 0 | activated, or no-op (equal content) | `current` → the candidate's generation; receipt current |
 | 2 | refused before any effect (bad candidate/receipt, wrong modes, `--initial` misuse, helper contract violation) | unchanged |
-| 7 | the activation command **could not start**, or the daemon **rejected the reload without runtime effect** (proven from `rbgp metrics`: one `rejected_no_effect` SIGHUP outcome in the same process, no settlement in progress) | the prior `current` is restored without a second activation and the prior runtime is verified unchanged — proven prior-runtime restoration |
+| 7 | the activation command **could not start**, or the daemon **rejected the reload without runtime effect** (proven from `rbgp metrics`: one `rejected_no_effect` SIGHUP outcome in the same process, no new coalesced notification, no settlement in progress) | the prior `current` is restored without a second activation and the prior runtime is verified unchanged — proven prior-runtime restoration |
 | 5 | the command started and then failed, timed out, or the runtime did not settle, and no no-effect rejection was proven | `current` stays on the candidate (or on the previous generation if the rejection could not be re-proven after restoring it); **recovery is operator-owned**; a synced owner fence stays in the host-state directory and every later activation or lifecycle run returns 5 until it is resolved — [Activation manual recovery](activation-manual-recovery.md) |
 
 Real exit-7 and exit-5 runs, on a changed candidate:

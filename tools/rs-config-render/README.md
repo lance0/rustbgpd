@@ -194,9 +194,9 @@ the prior link without a second activation and verifies the unchanged prior
 runtime. A rejection counts only on the daemon's own evidence: `rbgp metrics`,
 read before the command and again after `current` is restored, shows the same
 daemon process (`process_start_time_seconds`) recorded exactly one SIGHUP
-outcome, `bgp_sighup_reload_outcomes_total{outcome="rejected_no_effect"}`, and
-no runtime-config settlement is in progress
-(`bgp_runtime_config_settlement_active` absent). (The daemon also records that
+outcome, `bgp_sighup_reload_outcomes_total{outcome="rejected_no_effect"}`,
+with `bgp_sighup_signals_coalesced_total` unchanged, and no runtime-config
+settlement is in progress (`bgp_runtime_config_settlement_active` absent). (The daemon also records that
 outcome when its generation route restored the prior generation after a later
 failure, so a replaced member session may have reset once.) Otherwise, once the
 command starts, a nonzero exit, timeout, or unsettled runtime leaves `current`

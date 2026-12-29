@@ -873,6 +873,17 @@ async fn a_generation_limit_when_routes_become_held_before_it(policy: bool) {
         front.f.mgr.peers[&key(SOURCE)].max_prefixes,
         policy.then_some(5_000)
     );
+    assert_eq!(
+        metrics::peer_counter_labeled_value(
+            &metrics,
+            "bgp_max_prefix_exceeded_total",
+            "127.0.0.7",
+            "aggregate",
+            "accepted",
+        ),
+        policy.then_some(0.0),
+        "only an installed limit should create a series"
+    );
 }
 
 #[tokio::test]

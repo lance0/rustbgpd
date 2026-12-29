@@ -241,13 +241,14 @@ def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injecte
                                 barrier_seen = BARRIER in engine_log.read_text()
                                 outcomes = dict(complete=0, known_partial=0,
                                                 rejected_no_effect=int(barrier_seen),
-                                                coalesced=0, task_failed=0)
+                                                task_failed=0)
                                 body = "".join(
                                     f'bgp_sighup_reload_outcomes_total{{outcome="{key}"}} {value}\n'
                                     for key, value in outcomes.items()).encode()
+                                body += b"bgp_sighup_signals_coalesced_total 0\n"
                                 with (dest / "injected-metrics.jsonl").open("a") as log:
                                     log.write(json.dumps({"receiver_barriers_complete": barrier_seen,
-                                                          "outcomes": outcomes}) + "\n")
+                                                          "outcomes": {**outcomes, "coalesced": 0}}) + "\n")
                             else:
                                 # Both engines scrape after receiver settlement with the fleet
                                 # still connected. Probe teardown is outside the compared work.

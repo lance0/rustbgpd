@@ -1074,9 +1074,9 @@ connect. Check `rbgp --token-file NEW config last-reload` before signaling
 again. If you start the command with a token the daemon does not yet
 accept, the first read fails and the command sends no signal.
 
-One reload runs at a time. A SIGHUP that arrives while a reload is running
-is coalesced: it sets one pending follow-up, and further signals fold into
-it. When the running reload settles, whatever its outcome, exactly one
+One reload runs at a time. All SIGHUP notifications the daemon receives
+during a reload request a single follow-up. Several signals can arrive as
+one notification. When the running reload settles, whatever its outcome, one
 follow-up reload re-reads the config file, so an edit written after the
 running reload read the file is still applied, and a rejected reload's
 candidate can be fixed and picked up by the follow-up. Signals already queued
@@ -1556,7 +1556,7 @@ The daemon log and `rustbgpd --check` show the line itself. The RPC carries this
 text as `failure_detail`, and `--json` leaves it out. The read-only outside-v1 `GetLastSighupReload` RPC
 retains one record in memory; restart clears it. Only a settled reload
 publishes a record, and each settled reload replaces the previous one; a
-coalesced signal publishes none of its own. The record's
+coalesced notification publishes none of its own. The record's
 `pending_restart_required_fields` lists the field names this attempt found
 pending a daemon restart. For settings pinned together, the list identifies
 the section or shared control. For example, `[[dynamic_neighbors]].tcp_ao`
@@ -1653,14 +1653,15 @@ no listener gets new credentials. The daemon log names the file. Restart to
 use the new paths, or put the file back.
 
 `bgp_sighup_reload_outcomes_total{outcome}` is process-global and
-preinitializes five bounded outcomes: `complete` includes a clean no-op;
+preinitializes four bounded outcomes: `complete` includes a clean no-op;
 `known_partial` means the retained task settled with an authoritative partial
 receipt; `rejected_no_effect` means it rejected before any runtime effect or
 the generation route restored the prior generation after a later failure (a
-replaced session may already have reset once);
-`coalesced` counts each signal received while another reload owns the lane,
-which one follow-up reload serves and records under its own outcome (three
-signals during one reload count `coalesced` 3 and run one follow-up); and `task_failed` means the retained Tokio task itself failed.
+replaced session may already have reset once); and `task_failed` means the
+retained Tokio task itself failed. `bgp_sighup_signals_coalesced_total` is a
+separate process-wide counter without labels. It counts SIGHUP notifications
+the daemon receives during a reload. Several signals can arrive as one
+notification. A follow-up reload records its own outcome.
 Recovery-fenced ownership deliberately has no outcome row because it remains
 parked. Diagnose that state with `bgp_runtime_config_settlement_active`,
 `bgp_runtime_config_settlement_elapsed_seconds`,
@@ -2735,8 +2736,9 @@ explicit enable, or when the timed hold-down expires into a successful restart
 or, under strict BFD, into the BFD withhold (BGP then starts on BFD Up).
 The latched peer also reads `bgp_peer_admin_enabled` = 0, so the shipped
 `BgpSessionNotEstablished` alert stays silent for it. The shipped
-`BgpMaxPrefixLimitExceeded` alert pages on the breach and resolves 10 minutes
-later; `BgpMaxPrefixLatched` keeps firing until the latch clears. A
+`BgpMaxPrefixLimitExceeded` alert pages on the breach, naming its `family` and
+`stage`, and resolves 10 minutes later; `BgpMaxPrefixLatched` keeps firing
+until the latch clears. A
 session-crash latched peer is the same shape: `BgpSessionCrashLatched` holds
 until an explicit enable. For a
 `max_prefix_action = "block"` episode, the shipped `BgpMaxPrefixBlocking` alert
@@ -4104,7 +4106,7 @@ without a `reason` label encode the mechanism in the metric name.
 | `bgp_update_malformed_causes_total{peer,type_code,reason,disposition}` | Causes reported while processing malformed UPDATEs, with the final applied disposition on every cause. `type_code` is decimal 0–255 or `none` when no attribute type is attributable. Multiple independent causes can occur in one UPDATE or attribute; this is neither an UPDATE nor an NLRI count. A prohibited AS-set contributes one `as_set_prohibited` cause per attribute type in an UPDATE, and a duplicated attribute type contributes one duplicate cause, however many times either repeats. A missing mandatory attribute caused by the decoder removing that same malformed attribute adds no second cause. Counters survive session resets; configured-peer deletion reaps them. |
 | `bgp_exact_export_rejections_total{peer,family,reason}` | Post-policy announcements rejected before Adj-RIB-Out commit because the session's exact one-route encoder could not produce a legal wire message. `family` is a canonical configuration family label (BGP-LS is `linkstate` / `linkstate_vpn`); `reason` is `encoding`, `missing_ipv6_next_hop`, `missing_ipv4_next_hop`, `ipv4_requires_extended_next_hop`, `message_too_long`, or `multiple_labels_not_negotiated`. `missing_ipv4_next_hop` counts an IPv4 unicast route that needs the session's own IPv4 next hop (eBGP rewrite, next-hop self, injected next-hop-self route) on an IPv6-transport session without Extended Next Hop, which has no local IPv4 address; the route is withheld and a copy already sent is withdrawn, rather than sending the router ID. Set the next hop with export policy `set_next_hop` to send it. Its zero series exists only for `ipv4_unicast`. `multiple_labels_not_negotiated` counts a labeled-unicast or VPN route whose NLRI binds more than one MPLS label: rustbgpd does not advertise the RFC 8277 Multiple Labels Capability, so such a route is withheld from every peer and a copy already sent is withdrawn. Its zero series exists only for those four families. `missing_ipv6_next_hop` counts a route that needs the session's own IPv6 next hop when it has none, including export next-hop self on an iBGP or route-server-client session; set `local_ipv6_nexthop`. It also counts a link-local next hop withheld because the destination is not on the interface where it was learned (warning detail: `link-local next hop cannot be advertised outside its interface scope`), with or without capability 77. Alert on a sustained increase, then correlate the peer/family with the warning log's bounded route identity and detail. Series are reaped only when the configured peer is deleted. |
 | `bgp_export_family_suppressed_total{peer,family,reason}` | Session establishments at which a negotiated family was withheld from export, counted once per establishment rather than per route. The family stays withheld until a reload supplies what it lacks; that restores export on the live session, so the counter records that suppression began, not that it is still in effect. Part of the v1 RS/RR metric floor: the labels and the values below are stable, and further bounded `family` and `reason` values may be added. Today the only series is `family="ipv6_unicast"`, `reason="missing_ipv6_next_hop"`: an eBGP session (not a route-server client) with no `local_ipv6_nexthop` and no usable local IPv6 address, typically IPv6 unicast over IPv4 transport. No IPv6 unicast route, local or learned, reaches that peer, and `bgp_exact_export_rejections_total` does not count them because they never reach the exact-export probe. The zero series exists for every peer configured with `ipv6_unicast`. Alert on `increase(...) > 0`. To fix, set `local_ipv6_nexthop` and reload: an established session then exports the family without a reset, and the counter does not move again. `rustbgpd --check` names the affected static neighbors. Series are reaped only when the configured peer is deleted. |
-| `bgp_max_prefix_exceeded_total{peer}` | Max-prefix teardowns under `max_prefix_action = "shutdown"`, one per breach of any max-prefix bound: the aggregate `max_prefixes`, a per-family `max_prefixes_<family>` cap (unicast or non-unicast), or a pre-policy `max_prefixes_received_<family>` cap. Each increment is followed by the teardown: bare Cease/1 (not wrapped in Hard Reset) without Notification GR, or RFC 8538 Hard Reset encapsulating Cease/1 when the N-bit was negotiated (see "Peer max-prefix exceeded" above). A teardown for the per-prefix Add-Path receive cap (`receive_max`) does not increment it; `bgp_add_path_receive_limit_attempts_total` with `action="shutdown"` counts those |
+| `bgp_max_prefix_exceeded_total{peer,family,stage}` | Max-prefix shutdowns under `max_prefix_action = "shutdown"`, one per breach of the bound named by `family` and `stage`; the labels use the same values as `bgp_max_prefix_usage`: `family="aggregate"` for the aggregate `max_prefixes`, a canonical family label for a per-family `max_prefixes_<family>` cap (unicast or non-unicast), and `stage="received"` for a pre-policy `max_prefixes_received_<family>` cap, with `stage="accepted"` for accepted bounds. Each increment is followed by the teardown: bare Cease/1 (not wrapped in Hard Reset) without Notification GR, or RFC 8538 Hard Reset encapsulating Cease/1 when the N-bit was negotiated (see "Peer max-prefix exceeded" above). A teardown for the per-prefix Add-Path receive cap (`receive_max`) does not increment it; `bgp_add_path_receive_limit_attempts_total` with `action="shutdown"` counts those. Each bound starts at zero. Changing its value keeps the count, including a shutdown under a lower trial limit that you later undo. Removing the bound drops its series even while the session is down. Adding it again starts at zero. Undoing a trial drops any series for a bound only the trial configured. Deleting the neighbor drops all its series. |
 | `bgp_max_prefix_blocked_total{peer,family,stage}` | Blocking episodes opened for a per-family bound under `max_prefix_action = "block"`, counted once when the first net-new prefix is withheld by a full bound — not once per withheld prefix. `"block"` is refused together with an aggregate `max_prefixes`, so there is no `family="aggregate"` series. Each increment marks a `bgp_max_prefix_blocking{peer,family,stage}` transition to 1; the bound must recover to 0 before another withheld prefix increments the counter again. Read it as how often a peer has driven a bound to full, never as how much it sent: a `rate()` over it measures episode frequency, the gauge answers whether prefixes are being withheld right now, and the peer's replay after recovery, or `rbgp rib received <addr>`, shows what is installed. Carries no prefix label: the withheld set is exactly the unbounded quantity the limit exists to contain |
 | `bgp_max_prefix_warning_total{peer,family,stage}` | Crossings of `max_prefix_warning_percent` (or the bound itself under `max_prefix_action = "warning"`). Each crossing logs one warning and increments the counter once. A queued `max_prefix_warning` event can report several crossings of the same bound |
 
@@ -4159,8 +4161,9 @@ The shipped `BgpMaxPrefixNearLimit` example alert warns after a finite scope
 has remained at or above 80% usage for ten minutes. This threshold lives in the
 editable Prometheus rule, not daemon configuration. Unlimited and disconnected
 scopes cannot fire because their limit series is absent. After a teardown,
-the `BgpMaxPrefixLimitExceeded` counter alert pages on the breach and resolves
-10 minutes later; `BgpMaxPrefixLatched` holds while the peer stays latched.
+the `BgpMaxPrefixLimitExceeded` counter alert pages on the breach, naming its
+`family` and `stage`, and resolves 10 minutes later; `BgpMaxPrefixLatched`
+holds while the peer stays latched.
 
 The shipped `BgpMaxPrefixLimitTooHigh` example alert applies the
 [high-limit test](#prefix-limits-far-above-real-use) to the highest usage of

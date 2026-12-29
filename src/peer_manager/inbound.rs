@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use rustbgpd_api::peer_types::PeerKey;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_telemetry::reason_labels::InboundConnectionDropReason;
+use rustbgpd_transport::handle::ImportLimits;
 use rustbgpd_transport::{
     PeerHandle, PeerSessionState, SessionIdentity, StateQueryOutcome, TcpAoInfoSnapshot,
     TcpAoRotationGeneration,
@@ -1002,6 +1003,7 @@ impl PeerManager {
                     handle.inherit_rib_registration(registration, *retired_id);
                 }
 
+                let limits = ImportLimits::from(&transport);
                 let Ok(handle) = self
                     .provision_new_peer_session(
                         &dynamic_peer_key,
@@ -1009,6 +1011,7 @@ impl PeerManager {
                         true,
                         handle,
                         "dynamic peer start failure",
+                        &limits,
                     )
                     .await
                 else {

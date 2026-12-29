@@ -171,6 +171,17 @@ async fn narrowing_replay_drains_inherited_shutdown_excess_without_a_reset() {
         matches!(outcome, ReloadGenerationOutcome::Applied(_)),
         "{outcome:?}"
     );
+    assert_eq!(
+        metrics::peer_counter_labeled_value(
+            &f.mgr.metrics,
+            "bgp_max_prefix_exceeded_total",
+            "127.0.0.7",
+            "ipv4_unicast",
+            "accepted",
+        ),
+        Some(0.0),
+        "a limit installed with the new import chain must start at zero"
+    );
     // The survivor can arrive before the route now denied.
     for prefix in [[198, 51, 100, 0], [203, 0, 113, 0]] {
         send_bgp_message(&mut source, &peer_update(prefix, None)).await;

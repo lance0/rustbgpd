@@ -370,6 +370,15 @@ TARGETS = {
         "sum by (instance, outcome) (rate(bgp_sighup_reload_outcomes_total"
         '{instance=~"$instance"}[$__rate_interval]))'
     ),
+    ("Config lifecycle outcomes", "C"): (
+        "sum by (instance) (rate(bgp_sighup_signals_coalesced_total"
+        '{instance=~"$instance"}[$__rate_interval]))'
+    ),
+    ("Protection rejections", "A"): (
+        "sum by (instance, peer, family, stage) "
+        "(rate(bgp_max_prefix_exceeded_total"
+        '{instance=~"$instance",peer=~"$peer"}[$__rate_interval]))'
+    ),
     ("Peer administrative / session truth", "B"): (
         'bgp_peer_session_established{instance=~"$instance",peer=~"$peer"}'
     ),

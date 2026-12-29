@@ -370,6 +370,24 @@ mod tests {
     }
 
     #[test]
+    fn peer_group_get_json_keys_are_not_set_input() {
+        let get_view = r#"{
+            "name": "customers",
+            "families": ["ipv4_unicast"],
+            "inline_import_policy_count": 1,
+            "inline_export_policy_count": 0
+        }"#;
+        let err = serde_json::from_str::<JsonPeerGroupDefinition>(get_view).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+
+        let stripped: JsonPeerGroupDefinition =
+            serde_json::from_str(r#"{"families":["ipv4_unicast"]}"#).unwrap();
+        let definition = proto::PeerGroupDefinition::from(stripped);
+        assert!(definition.import_policy.is_empty());
+        assert!(definition.export_policy.is_empty());
+    }
+
+    #[test]
     fn peer_group_definition_round_trip() {
         let json = r#"{
             "hold_time": 90,

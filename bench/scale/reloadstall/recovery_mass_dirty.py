@@ -53,12 +53,14 @@ DATASET_COHORTS = ("dataset-delta", "dataset-full")
 DATASET_STRIDE = 100
 DATASET_FIXTURE_INPUTS = ("config.toml", "member.rpol", "generation-base.list", "generation-swapped.list")
 DATASET_FULL_FIXTURE_INPUTS = (*DATASET_FIXTURE_INPUTS, "fullpass-base.list", "fullpass-swapped.list")
-RELOAD_OUTCOMES = ("coalesced", "complete", "known_partial", "rejected_no_effect", "task_failed")
+RELOAD_OUTCOMES = ("complete", "known_partial", "rejected_no_effect", "task_failed")
+RELOAD_COUNTERS = ("complete", "known_partial", "rejected_no_effect", "coalesced", "task_failed")
+COALESCED_SIGNALS = "bgp_sighup_signals_coalesced_total"
 REEVALUATION_MESSAGE = "dataset export re-evaluation complete"
 DATASET_BARS = {
     "fail_stop": "the daemon runs through both reloads; any exit, including fail-stop exit 70, is FAIL",
-    "reload_applied": "each SIGHUP adds exactly one complete outcome and no other outcome, and "
-                      "last-reload reports outcome complete with nothing unapplied; otherwise FAIL",
+    "reload_applied": "each SIGHUP adds exactly one complete outcome, no other outcome and no "
+                      "coalesced signal, and last-reload reports outcome complete with nothing unapplied; otherwise FAIL",
     "exact_fold": "every receiver reaches the exact table a fresh start with the new dataset would send, "
                   "with no withdrawal, no wrong verdict, no reversal and continuous sessions; otherwise FAIL",
     "readiness": "every /readyz sample is 200; any non-200 or failed sample is FAIL and each contiguous "
@@ -1199,17 +1201,22 @@ def run_cell(args):
 
 
 def reload_outcomes(text):
-    return {outcome: integer_metric(text, "bgp_sighup_reload_outcomes_total", f'{{outcome="{outcome}"}}')
-            for outcome in RELOAD_OUTCOMES}
+    return {outcome: integer_metric(text, COALESCED_SIGNALS if outcome == "coalesced"
+                                    else "bgp_sighup_reload_outcomes_total",
+                                    "" if outcome == "coalesced" else f'{{outcome="{outcome}"}}')
+            for outcome in RELOAD_COUNTERS}
 
 
 def outcome_failure(before, after):
-    """The reload-outcome bar: one complete outcome and nothing else, or None while in flight."""
-    deltas = {outcome: after[outcome] - before[outcome] for outcome in RELOAD_OUTCOMES}
+    """The reload bar: one complete outcome, no other outcome and no coalesced signal, or None while in flight."""
+    deltas = {outcome: after[outcome] - before[outcome] for outcome in RELOAD_COUNTERS}
     require(all(value >= 0 for value in deltas.values()), "reload outcome counter regressed")
-    bad = [f"{outcome} +{value}" for outcome, value in deltas.items() if outcome != "complete" and value]
+    bad = [
+        f"signals coalesced +{value}" if outcome == "coalesced" else f"outcome {outcome} +{value}"
+        for outcome, value in deltas.items() if outcome != "complete" and value
+    ]
     if bad:
-        return deltas, "SIGHUP reload outcome " + ", ".join(bad)
+        return deltas, "SIGHUP reload " + ", ".join(bad)
     if deltas["complete"] > 1:
         return deltas, f"one SIGHUP completed {deltas['complete']} reloads"
     return deltas, None

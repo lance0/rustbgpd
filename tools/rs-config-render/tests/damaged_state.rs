@@ -155,7 +155,7 @@ impl Rig {
         mode(&checker, 0o700);
         let rbgp = root.join("rbgp");
         let script = format!(
-            "#!/bin/sh\nroot=$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\ncase \"$*\" in\n  *\" health\")\n    [ -f \"$root/runtime\" ] || {{ echo 'Error: cannot reach rustbgpd at test (connection refused)' >&2; exit 1; }}\n    echo '{{\"healthy\":true}}'; exit 0;;\n  *\" metrics\")\n    printf '%s\\n' 'process_start_time_seconds 1700000000' 'bgp_sighup_reload_outcomes_total{{outcome=\"rejected_no_effect\"}} 0'; exit 0;;\nesac\n[ \"$(cat \"$root/runtime\" 2>/dev/null)\" = \"$(readlink \"$root/{HANDLE}/activation/current\" 2>/dev/null)\" ] && exit 0\nexit 1\n"
+            "#!/bin/sh\nroot=$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\ncase \"$*\" in\n  *\" health\")\n    [ -f \"$root/runtime\" ] || {{ echo 'Error: cannot reach rustbgpd at test (connection refused)' >&2; exit 1; }}\n    echo '{{\"healthy\":true}}'; exit 0;;\n  *\" metrics\")\n    printf '%s\\n' 'process_start_time_seconds 1700000000' 'bgp_sighup_reload_outcomes_total{{outcome=\"rejected_no_effect\"}} 0' 'bgp_sighup_signals_coalesced_total 0'; exit 0;;\nesac\n[ \"$(cat \"$root/runtime\" 2>/dev/null)\" = \"$(readlink \"$root/{HANDLE}/activation/current\" 2>/dev/null)\" ] && exit 0\nexit 1\n"
         );
         fs::write(&rbgp, script).unwrap();
         mode(&rbgp, 0o700);
