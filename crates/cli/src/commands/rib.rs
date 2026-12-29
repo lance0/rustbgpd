@@ -2286,7 +2286,7 @@ fn scope_explain_best_path(resp: &mut crate::proto::ExplainBestPathResponse) {
     }
 }
 
-fn print_aspa_failure(
+fn print_aspa_verdict(
     route: &Route,
     hop: Option<&crate::proto::AspaInvalidHop>,
 ) -> Result<(), CliError> {
@@ -2294,6 +2294,8 @@ fn print_aspa_failure(
         outln!("  ASPA invalid ({hop})")?;
     } else if route.aspa_state == "invalid" {
         outln!("  ASPA invalid (no proven hop)")?;
+    } else if !route.aspa_state.is_empty() {
+        outln!("  ASPA {}", route.aspa_state)?;
     }
     Ok(())
 }
@@ -2332,7 +2334,7 @@ fn print_explain_best_path(
             best.next_hop,
             best.as_path
         )?;
-        print_aspa_failure(best, resp.best_aspa_invalid_hop.as_ref())?;
+        print_aspa_verdict(best, resp.best_aspa_invalid_hop.as_ref())?;
         if resp.best_reason == "only_path" {
             if resp
                 .candidates
@@ -2442,7 +2444,7 @@ fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliErr
                 c.multipath
             )?;
         }
-        print_aspa_failure(r, c.aspa_invalid_hop.as_ref())?;
+        print_aspa_verdict(r, c.aspa_invalid_hop.as_ref())?;
     }
     Ok(())
 }

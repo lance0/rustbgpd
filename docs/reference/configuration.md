@@ -5811,7 +5811,7 @@ same entry are ANDed.
 | `match_med_le`           | u32      | no*      | Maximum MED to match (inclusive)                      |
 | `match_next_hop`         | string   | no*      | Exact next-hop IP address to match, in any family except FlowSpec |
 | `match_rpki_validation`  | string   | no*      | RPKI state: `"valid"`, `"invalid"`, or `"not_found"`. Every route is `"not_found"` until the first RPKI table is loaded, so rejecting it can [cost helpers their routes after a planned restart](#planned-restart-wait-for-returning-neighbors) |
-| `match_aspa_validation`  | string   | no*      | ASPA state: `"valid"`, `"invalid"`, or `"unknown"`. Every route is `"unknown"` until the first ASPA table is loaded, with the same effect |
+| `match_aspa_validation`  | string   | no*      | ASPA state: `"valid"`, `"invalid"`, or `"unknown"`. Every route is `"unknown"` before the first accepted RTR transfer. Even a [v1-only cache](aspa-conformance.md#cache-state-and-verdicts) initializes an empty table |
 | `action`                 | string   | yes      | `"permit"` or `"deny"`                                |
 
 *At least one of `prefix`, `match_community`, `match_as_path`,

@@ -18,7 +18,7 @@
 //! # RTR protocol support
 //!
 //! The RTR client implements a deliberately scoped subset of RFC 8210 and
-//! draft-ietf-sidrops-8210bis:
+//! draft-ietf-sidrops-8210bis-32:
 //!
 //! - **Versions** — v2 (8210bis) is preferred for ASPA support, with
 //!   automatic fallback to v1 (RFC 8210) on explicit rejection (error
@@ -335,6 +335,57 @@ mod tests {
             ),
             AspaValidation::Unknown,
         );
+    }
+
+    #[test]
+    fn aspa_snapshot_boundaries_by_receiving_role() {
+        use rustbgpd_wire::AspaValidation::{Invalid, Unknown, Valid};
+        use rustbgpd_wire::BgpRole::{Customer, Peer, Provider, RouteServer, RouteServerClient};
+
+        let absent = ValidationSnapshot::default();
+        // A completed RTR v1 transfer initializes an empty ASPA table.
+        let empty = ValidationSnapshot::new(None, Some(Arc::new(AspaTable::new(vec![]))));
+        let loaded = snap_with_table();
+        let direct = AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![2, 2])],
+        };
+        let split = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(vec![2]),
+                AsPathSegment::AsSequence(vec![2, 1]),
+            ],
+        };
+        let no_providers = ValidationSnapshot::new(
+            None,
+            Some(Arc::new(AspaTable::new(vec![AspaRecord {
+                customer_asn: 1,
+                provider_asns: vec![0],
+            }]))),
+        );
+
+        for (snapshot, path, role, neighbor, expected) in [
+            (&absent, &direct, RouteServer, 2, Unknown),
+            (&empty, &direct, RouteServer, 2, Valid),
+            (&empty, &split, RouteServer, 2, Unknown),
+            (&empty, &split, Customer, 2, Valid),
+            // A prepend across segment boundaries is still one hop.
+            (&loaded, &split, Peer, 2, Valid),
+            (&loaded, &split, Provider, 2, Valid),
+            (&loaded, &split, RouteServer, 3, Invalid),
+            (&loaded, &split, RouteServerClient, 3, Valid),
+            // A transparent server exempts only the first-AS check.
+            (&no_providers, &split, RouteServerClient, 3, Invalid),
+            (&no_providers, &split, RouteServer, 2, Invalid),
+            (&no_providers, &split, Peer, 2, Invalid),
+            (&no_providers, &split, Customer, 2, Valid),
+        ] {
+            let context = aspa_verify::validation_context(neighbor, Some(role));
+            assert_eq!(
+                snapshot.validate_aspa(Some(path), (Afi::Ipv4, Safi::Unicast), context),
+                expected,
+                "{role:?} neighbor={neighbor} path={path:?} snapshot={snapshot:?}"
+            );
+        }
     }
 
     #[test]

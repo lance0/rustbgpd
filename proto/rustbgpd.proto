@@ -2063,14 +2063,12 @@ message ImportExplainMatch {
   // Empty on NOT_SEEN / EVICTED outcomes.
   string matched_policy        = 7;
 
-  // RPKI origin-validation state at evaluation time, as a stable
-  // snake_case string: "valid", "invalid", "not_found", "unknown".
-  // Unset on NOT_SEEN / EVICTED.
+  // RPKI at evaluation time: "valid", "invalid", or "not_found".
+  // Empty when there is no recorded decision.
   string rpki_validation       = 8;
 
-  // ASPA upstream-path verification state at evaluation time, as a
-  // stable snake_case string: "valid", "invalid", "unknown",
-  // "unverified". Unset on NOT_SEEN / EVICTED.
+  // ASPA at evaluation time: "valid", "invalid", or "unknown".
+  // Empty when there is no recorded decision.
   string aspa_validation       = 9;
 
   // Modifications the chain applied (PERMIT) or would have applied
@@ -2278,11 +2276,11 @@ message RejectedRoute {
   uint32 communities_dropped = 14;
   uint32 large_communities_dropped = 15;
 
-  // RPKI origin-validation state at rejection time, as a stable
-  // snake_case string: "valid", "invalid", "not_found", "unknown".
+  // RPKI at rejection: "valid", "invalid", or "not_found".
+  // Empty if rejected before evaluation.
   string rpki_validation = 11;
-  // ASPA path-verification state at rejection time, as a stable
-  // snake_case string: "valid", "invalid", "unknown", "unverified".
+  // ASPA at rejection: "valid", "invalid", or "unknown".
+  // Empty if rejected before evaluation.
   string aspa_validation = 12;
 
   // Rejection wall-clock time as Unix nanoseconds.

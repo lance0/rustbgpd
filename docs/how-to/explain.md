@@ -85,6 +85,7 @@ routes keep their normal rank and report no stale reason:
 $ rbgp rib --prefix 203.0.113.0/24 --explain
 Best-path explanation for 203.0.113.0/24
 Best route: peer=10.0.0.2, next_hop=10.0.0.2, as_path=[65002]
+  ASPA unknown
 Selected:   only path for this prefix
 No candidates
 ```
@@ -456,9 +457,11 @@ states](../reference/configuration.md#validation-states).
 
 ### Check ASPA evidence
 
-For an accepted ASPA-invalid route, `rbgp rib --prefix P --explain` prints the
-customer and excluded provider below the winner or candidate, or
-`no proven hop`. JSON uses `best_aspa_invalid_hop` and
+`rbgp rib --prefix P --explain` prints the recorded ASPA state (`valid`,
+`invalid` or `unknown`) below the winner and each candidate. An older daemon
+that supplies no state gets no line. For `invalid`, the CLI also prints the
+customer and excluded provider, or `no proven hop`.
+JSON uses `aspa_state` on each route, with `best_aspa_invalid_hop` and
 `candidates[].aspa_invalid_hop`.
 See [Explain a best-path
 decision](../reference/operations.md#explain-a-best-path-decision).

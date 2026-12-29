@@ -7005,10 +7005,13 @@ This is hypothetical eBGP IPv4/IPv6-unicast verification of an **effective
 four-octet AS_PATH**, after AS4 reconstruction. It does not evaluate a complete
 UPDATE, peer admission, other address families, or import policy. Live ingress
 may treat an AS_SET or first-AS mismatch as a withdrawal before reaching ASPA.
-Until a cache has delivered an ASPA table, both methods return `UNAVAILABLE`,
-or `FAILED_PRECONDITION` if no cache is configured. An authoritative empty
-table still runs the verifier, so structural
-invalidity is not hidden as `UNKNOWN`. Malformed or oversized requests return
+Both methods return `FAILED_PRECONDITION` without a configured cache and
+`UNAVAILABLE` before the first accepted RTR transfer. A v1-only cache
+initializes an empty ASPA table, as does a v2 cache with no ASPA records.
+The verifier still runs: a matching one-hop path is `VALID`, an upstream
+path needing an attestation is `UNKNOWN`, and structural failures are
+`INVALID`. See [cache transitions](aspa-conformance.md#cache-state-and-verdicts).
+Malformed or oversized requests return
 `INVALID_ARGUMENT` before table lookup. Successful diagnostic verdicts,
 including `invalid`, produce CLI exit 0; malformed CLI input exits 64 before
 connecting, and operational RPC failures exit 1.

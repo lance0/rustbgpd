@@ -293,6 +293,9 @@ results say which case they are in, so the agent does not have to infer it:
   does not mean there were more routes than the request asked to see. The counts
   cover every evaluated route. Compile errors are part of the result. The tool
   does not check TOML configuration.
+- ASPA verdicts are `valid`, `invalid` or `unknown`. An empty `aspa_validation`
+  means there was no recorded import decision or the route was rejected before
+  validation. It is not the same as a recorded `unknown`.
 - `rbgp_explain_best_path` reports `best_validation_state` and `best_aspa_state`
   for the winner (empty strings if no path is eligible), and `validation_state`
   and `aspa_state` on each candidate. `rank_by_validation: false` means only
