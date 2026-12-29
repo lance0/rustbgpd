@@ -37,6 +37,8 @@ use rustbgpctl::ribdiff_snapshot::{
     SnapshotData, apply_ignores, as_path_segment, family_retained, parse_large_community,
     parse_prefix, parse_snapshot as parse_snapshot_records,
 };
+use rustbgpd_wire::COMMUNITY_LLGR_STALE;
+use rustbgpd_wire::constants::attr_type;
 use tokio::time::Instant;
 
 /// Complete inputs, no semantic differences.
@@ -67,8 +69,8 @@ const LIVE_SOURCE_NOTES: &[&str] = &[
     "as_path: the daemon proto exposes a flattened ASN list, so AS_PATH is compared as a \
      single AS_SEQUENCE on both sides; AS_SET structure is not compared",
     "unknown attributes: path attributes outside the typed set (origin, as_path, next_hop, \
-     med, local_pref, communities, extended/large communities) are not visible over gRPC \
-     and are not compared",
+     med, local_pref, communities, extended/large communities) and the Partial flag of a \
+     community attribute are not visible over gRPC and are not compared",
     "local_pref: no UPDATE to an eBGP neighbor carries LOCAL_PREF, so it is left out on both \
      sides for eBGP neighbors; every UPDATE to an iBGP neighbor carries it, so there an \
      absent value counts as 100 on both sides",
@@ -566,6 +568,17 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
         let ebgp = *remote_asn != local_asn;
         for (family, nlri, mut path) in snapshot_bucket.map(|b| b.records).unwrap_or_default() {
             wire_local_pref(&mut path.attrs, ebgp, &ignored);
+            // `from-bmp` records the Partial flag of a typed community
+            // attribute this way. The live side cannot show it.
+            path.attrs.unknown.retain(|attr| {
+                !(attr.value.is_empty()
+                    && matches!(
+                        attr.type_code,
+                        attr_type::COMMUNITIES
+                            | attr_type::EXTENDED_COMMUNITIES
+                            | attr_type::LARGE_COMMUNITIES
+                    ))
+            });
             incumbent
                 .insert(peer_id.clone(), family, nlri, path)
                 .map_err(|e| op(format!("snapshot peer {peer_addr}: {e}")))?;
@@ -578,7 +591,7 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             },
             limits,
         );
-        fetch_advertised_into(
+        let llgr_stale = fetch_advertised_into(
             &mut rib_client,
             &peer_id,
             peer_display,
@@ -590,6 +603,24 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             deadline,
         )
         .await?;
+
+        // The neighbor's own LLGR capability decides the LOCAL_PREF and
+        // NO_EXPORT of these routes on an iBGP session (RFC 9494 section 4.6),
+        // and no API field reports it.
+        if !ebgp
+            && llgr_stale > 0
+            && !["local_pref", "communities"]
+                .iter()
+                .all(|name| ignored.iter().any(|i| i == name))
+        {
+            report.incomparable_reasons.push(format!(
+                "peer {peer_display}: {llgr_stale} LLGR-stale route(s): whether they were sent \
+                 with LOCAL_PREF 0 and NO_EXPORT depends on the neighbor's LLGR capability, which \
+                 the daemon does not report; equality refused. Retry when their source has \
+                 recovered, or compare BMP captures with diff snapshots"
+            ));
+            continue;
+        }
 
         if !negotiated_families
             .iter()
@@ -776,6 +807,8 @@ struct LiveCaptureState {
 /// - the fetched route count must equal the server's `total_count`;
 /// - `--max-routes` is enforced before each page is buffered into the set;
 /// - every RPC await is bounded by the shared deadline.
+///
+/// Returns how many of the inserted routes are LLGR-stale.
 #[expect(
     clippy::too_many_arguments,
     reason = "the live capture threads one peer's identity, selector, sinks and shared budgets"
@@ -790,7 +823,7 @@ async fn fetch_advertised_into(
     ebgp: bool,
     capture: &mut LiveCaptureState,
     deadline: Instant,
-) -> Result<(), CliError> {
+) -> Result<usize, CliError> {
     let peer_addr = peer.address;
     let mut req = ListRoutesRequest {
         neighbor_address: selector.to_string(),
@@ -807,6 +840,7 @@ async fn fetch_advertised_into(
     };
     let mut seen_tokens: HashSet<String> = HashSet::new();
     let mut fetched: u64 = 0;
+    let mut llgr_stale = 0;
     let mut expected_total: Option<u64> = None;
     loop {
         let operation = format!("fetching advertised routes for peer {peer_addr}");
@@ -853,6 +887,14 @@ async fn fetch_advertised_into(
                 continue;
             }
             let mut path = path;
+            // The encoder treats a route as LLGR-stale on either sign, and
+            // puts back the community that export policy removed.
+            if route.llgr_stale || path.attrs.communities.contains(&COMMUNITY_LLGR_STALE) {
+                llgr_stale += 1;
+                if !path.attrs.communities.contains(&COMMUNITY_LLGR_STALE) {
+                    path.attrs.communities.push(COMMUNITY_LLGR_STALE);
+                }
+            }
             apply_ignores(&mut path.attrs, ignored);
             wire_local_pref(&mut path.attrs, ebgp, ignored);
             live.insert(peer.clone(), family, nlri, path)
@@ -877,7 +919,7 @@ async fn fetch_advertised_into(
              routes but the server reported total_count {total}; refusing to compare"
         )));
     }
-    Ok(())
+    Ok(llgr_stale)
 }
 
 /// Bring `LOCAL_PREF` to its form on the wire. The advertised view holds the
@@ -2555,6 +2597,61 @@ mod tests {
             } else {
                 assert_eq!(code, EXIT_IN_SYNC, "{case}: {rendered}");
             }
+        }
+    }
+
+    /// What the wire carries for an LLGR-stale route on iBGP depends on the
+    /// neighbor's LLGR capability, which the API does not show. On eBGP the
+    /// community is always there.
+    #[tokio::test]
+    async fn llgr_stale_routes_compare_as_sent_or_not_at_all() {
+        const IBGP: u32 = 65001; // the mock daemon's own ASN
+        const BOTH: &[&str] = &["local_pref", "communities"];
+        for (asn, flag, stored, ignore, expected) in [
+            (IBGP, true, true, &[][..], EXIT_INCOMPARABLE),
+            (IBGP, false, true, &[], EXIT_INCOMPARABLE),
+            (IBGP, true, true, &["local_pref"], EXIT_INCOMPARABLE),
+            (IBGP, true, true, BOTH, EXIT_IN_SYNC),
+            (PEER_ASN, true, true, &[], EXIT_IN_SYNC),
+            (PEER_ASN, true, false, &[], EXIT_IN_SYNC),
+        ] {
+            let mut record: serde_json::Value =
+                serde_json::from_str(&route_line("10.0.0.0/24", None)).unwrap();
+            record["peer_asn"] = asn.into();
+            record["local_pref"] = 100.into();
+            record["communities"] = serde_json::json!(["LLGR_STALE"]);
+            let file = snapshot_file(&[header_line(), record.to_string(), trailer_line(1)]);
+            let mut route = live_route("10.0.0.0", 0);
+            route.llgr_stale = flag;
+            route.communities = stored.then_some(COMMUNITY_LLGR_STALE).into_iter().collect();
+            let server = server_with_pages(vec![page(vec![route], "", 1)]).await;
+            *server.state.list_neighbors_response.lock().await = vec![neighbor(PEER, asn)];
+            let mut opts = opts(file.path());
+            opts.ignore_attributes = ignore.iter().map(|&name| name.to_owned()).collect();
+            let (rendered, code) = run_against(&server, &opts).await.unwrap();
+            assert_eq!(code, expected, "AS{asn} {ignore:?}: {rendered}");
+            assert_eq!(
+                rendered.contains("1 LLGR-stale route(s)"),
+                expected == EXIT_INCOMPARABLE,
+                "{rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_flag_of_a_community_is_not_compared_live() {
+        let mut record: serde_json::Value =
+            serde_json::from_str(&route_line("10.0.0.0/24", None)).unwrap();
+        record["communities"] = serde_json::json!(["65001:7"]);
+        for (value, expected) in [("", EXIT_IN_SYNC), ("fde90007", EXIT_DIVERGENT)] {
+            record["unknown_attrs"] =
+                serde_json::json!([{"flags": 224, "type_code": 8, "value": value}]);
+            let file = snapshot_file(&[header_line(), record.to_string(), trailer_line(1)]);
+            let mut route = live_route("10.0.0.0", 0);
+            route.communities = vec![(65001 << 16) | 7];
+            let server = server_with_pages(vec![page(vec![route], "", 1)]).await;
+            let (rendered, code) = run_against(&server, &opts(file.path())).await.unwrap();
+            assert_eq!(code, expected, "{rendered}");
         }
     }
 

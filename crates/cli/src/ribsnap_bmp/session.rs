@@ -17,8 +17,8 @@ use rustbgpd_wire::{
 use serde_json::json;
 
 use super::{
-    InputBudget, Limits, attr_type, convert_attribute, ignored_attributes,
-    validate_decoded_attributes,
+    InputBudget, Limits, UpdateValidationOptions, advertises, attr_type, capability_code,
+    convert_attribute, ignored_attributes, validate_decoded_attributes,
 };
 use crate::ribdiff_snapshot::{Capture, CaptureFamily, SESSION_SCHEMA, parse_hex};
 use crate::ribsnap::{EXIT_REFUSED, SnapRoute, hex, route_fields, trailer_line, write_streamed};
@@ -191,7 +191,11 @@ impl Table {
             self.eor = true;
             return Ok(());
         }
-        validate_decoded_attributes(attrs, !parsed.update.announced.is_empty())?;
+        validate_decoded_attributes(
+            attrs,
+            !parsed.update.announced.is_empty(),
+            UpdateValidationOptions::default(),
+        )?;
         for attr in attrs {
             if let PathAttribute::MpUnreachNlri(mp) = attr
                 && (mp.afi, mp.safi) == self.family
@@ -273,15 +277,13 @@ fn prepare(
     if rr.four_byte_as() != peer_asn {
         return Err("expected an iBGP reflector session".into());
     }
-    let both = |code| {
-        [&rr, &client]
-            .iter()
-            .all(|o| o.capabilities.iter().any(|cap| cap.code() == code))
-    };
-    let max = if both(super::capability_code::EXTENDED_MESSAGE) {
-        EXTENDED_MAX_MESSAGE_LEN
-    } else {
-        MAX_MESSAGE_LEN
+    // RFC 8654 section 4: the receiver's OPEN alone permits long messages.
+    let limit = |receiver| {
+        if advertises(receiver, capability_code::EXTENDED_MESSAGE) {
+            EXTENDED_MAX_MESSAGE_LEN
+        } else {
+            MAX_MESSAGE_LEN
+        }
     };
     let addpath: Vec<_> = modes(&rr, AddPathMode::Send)
         .filter(|f| modes(&client, AddPathMode::Receive).any(|r| r == *f))
@@ -292,11 +294,16 @@ fn prepare(
     let mut table = Table {
         family: family.wire(),
         addpath,
-        four_octet: both(super::capability_code::FOUR_OCTET_AS),
+        four_octet: [&rr, &client]
+            .iter()
+            .all(|open| advertises(open, capability_code::FOUR_OCTET_AS)),
         routes: BTreeMap::new(),
         eor: false,
     };
-    for (stream, outbound) in [(&mut sent, true), (&mut received, false)] {
+    for (stream, max, outbound) in [
+        (&mut sent, limit(&client), true),
+        (&mut received, limit(&rr), false),
+    ] {
         while !stream.is_empty() {
             match message(stream, max)? {
                 Message::Update(update) if outbound => table.fold(&update, limits.routes)?,

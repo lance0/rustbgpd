@@ -62,10 +62,12 @@ use rustbgpd_wire::header::{BgpHeader, MessageType};
 use rustbgpd_wire::nlri::Prefix;
 use rustbgpd_wire::open::OpenMessage;
 use rustbgpd_wire::update::UpdateMessage;
-use rustbgpd_wire::validate::{UpdateError, validate_update_attributes};
+use rustbgpd_wire::validate::{
+    UpdateError, UpdateValidationOptions, validate_update_attributes_with_options,
+};
 
 use crate::ribsnap::{
-    Cursor, EXIT_REFUSED, MAX_OUTPUT_BYTES, SNAPSHOT_SCHEMA, SnapRoute, read_full,
+    Cursor, EXIT_REFUSED, MAX_OUTPUT_BYTES, SNAPSHOT_SCHEMA, SnapRoute, UnknownWireAttr, read_full,
     route_record_json_with, trailer_line, write_streamed,
 };
 
@@ -473,6 +475,11 @@ type RouteKey = (Fam, IpAddr, u8, u32);
 /// One monitored peer's state within the current connection generation.
 struct PeerState {
     asn: u32,
+    /// Both OPENs carry a unicast family. `expected` cannot answer this: a
+    /// stray End-of-RIB adds to it.
+    negotiated_unicast: bool,
+    /// Next-hop forms that the OPENs allow.
+    validation: UpdateValidationOptions,
     /// Families where Add-Path is in effect incumbent→peer (path IDs
     /// present in the encapsulated UPDATEs).
     addpath: BTreeSet<Fam>,
@@ -625,6 +632,12 @@ impl Importer {
             })
             .collect();
 
+        let both = |code| advertises(&sent_open, code) && advertises(&received_open, code);
+        let mut validation = UpdateValidationOptions::default();
+        validation.link_local_next_hop = both(capability_code::LINK_LOCAL_NEXT_HOP);
+        validation.allow_ipv4_link_local_mp_reach_next_hop =
+            both(capability_code::EXTENDED_NEXT_HOP);
+
         // A repeated Peer Up resets the peer: prior routes and
         // End-of-RIB state belong to the previous peer generation.
         if let Some(old) = self.peers.remove(&pph.addr) {
@@ -639,6 +652,8 @@ impl Importer {
             pph.addr,
             PeerState {
                 asn: pph.asn,
+                negotiated_unicast: !expected.is_empty(),
+                validation,
                 addpath,
                 eor: BTreeSet::new(),
                 routes: BTreeMap::new(),
@@ -849,7 +864,7 @@ impl Importer {
             ));
         }
         for (addr, state) in &selected {
-            if state.expected.is_empty() {
+            if !state.negotiated_unicast {
                 return Err(format!(
                     "{display}: incomparable: peer {addr} negotiated no unicast family; \
                      use from-bgp for VPN or EVPN"
@@ -949,6 +964,10 @@ fn parse_open_pdu(cur: &mut Cursor<'_>) -> Result<OpenMessage, String> {
     let open = OpenMessage::decode(&mut buf, body_len).map_err(|e| e.to_string())?;
     cur.take(usize::from(header.length))?;
     Ok(open)
+}
+
+fn advertises(open: &OpenMessage, code: u8) -> bool {
+    open.capabilities.iter().any(|cap| cap.code() == code)
 }
 
 /// True for a negotiated `MultiProtocol` capability naming a family
@@ -1059,7 +1078,11 @@ fn fold_update(
         }
         return Ok(());
     }
-    validate_decoded_attributes(&parsed.attributes, !parsed.announced.is_empty())?;
+    validate_decoded_attributes(
+        &parsed.attributes,
+        !parsed.announced.is_empty(),
+        state.validation,
+    )?;
 
     let mut base = SnapRoute::default();
     let mut mp_reach: Option<&MpReachNlri> = None;
@@ -1146,12 +1169,13 @@ fn split_prefix(prefix: Prefix) -> (IpAddr, u8) {
 fn validate_decoded_attributes(
     attributes: &[PathAttribute],
     has_body_nlri: bool,
+    options: UpdateValidationOptions,
 ) -> Result<(), String> {
     let has_nlri = has_body_nlri
         || attributes
             .iter()
             .any(|attr| matches!(attr, PathAttribute::MpReachNlri(_)));
-    validate_update_attributes(attributes, has_nlri, has_body_nlri)
+    validate_update_attributes_with_options(attributes, has_nlri, has_body_nlri, options)
         .map_err(|error| validation_error(&error))
 }
 
@@ -1209,6 +1233,17 @@ fn ignored_attributes<'a>(
         })
 }
 
+/// The Partial bit of a typed community attribute, as an entry without a value.
+fn partial_flag(attribute: &PathAttribute) -> Option<UnknownWireAttr> {
+    matches!(
+        attribute,
+        PathAttribute::CommunitiesPartial(_)
+            | PathAttribute::ExtendedCommunitiesPartial(_)
+            | PathAttribute::LargeCommunitiesPartial(_)
+    )
+    .then(|| (attribute.flags(), attribute.type_code(), Vec::new()))
+}
+
 /// Fold one decoded path attribute into the shared `SnapRoute` template.
 ///
 /// Attributes with typed snapshot fields map directly. The wire decoder has
@@ -1218,13 +1253,15 @@ fn ignored_attributes<'a>(
 /// IPv6 extended communities, and anything the wire decoder itself leaves
 /// untyped) retain their value bytes and semantic flags in `unknown_attrs`.
 /// The `EXTENDED_LENGTH` bit is cleared because it is an encoding artifact,
-/// not attribute semantics.
+/// not attribute semantics. A typed community field has no flags, so a set
+/// Partial bit adds an entry without a value for its type code.
 fn convert_attribute<'a>(
     attribute: &'a PathAttribute,
     base: &mut SnapRoute,
     mp_reach: &mut Option<&'a MpReachNlri>,
     mp_unreach: &mut Option<&'a MpUnreachNlri>,
 ) -> Result<(), String> {
+    base.unknown_attrs.extend(partial_flag(attribute));
     match attribute {
         PathAttribute::Origin(origin) => base.origin = Some(*origin as u8),
         PathAttribute::AsPath(path) => base.as_path = flatten_as_path(path),
@@ -1847,6 +1884,63 @@ mod tests {
         let mut capture = initiation();
         capture.extend(peer_up(&info, &open, &open));
         assert!(run_capture(&capture).unwrap_err().contains("incomparable"));
+        // An End-of-RIB is not a negotiated family.
+        capture.extend(route_monitoring(&info, &eor_v4()));
+        assert!(run_capture(&capture).unwrap_err().contains("incomparable"));
+    }
+
+    #[test]
+    fn link_local_next_hop_follows_the_negotiation() {
+        const NEXT_HOP: &str = "fe80::1";
+        let info = rib_out_info("fe80::2", 65001);
+        let v6 = {
+            let mut attrs = attr(attr_type::ORIGIN, &[0]);
+            attrs.extend(as_path_attr(&[65500]));
+            attrs.extend(mp_reach_v6_attr(NEXT_HOP, &v6_nlri("2001:db8:1::", 48)));
+            update_pdu(&[], &attrs, &[])
+        };
+        // RFC 8950: IPv4 unicast behind the link-local address, sent twice.
+        let v4 = {
+            let address = NEXT_HOP.parse::<Ipv6Addr>().unwrap().octets();
+            let mut value = vec![0, 1, 1, 32];
+            value.extend(address);
+            value.extend(address);
+            value.push(0);
+            value.extend(v4_nlri([10, 0, 0, 0], 8, None));
+            let mut attrs = attr(attr_type::ORIGIN, &[0]);
+            attrs.extend(as_path_attr(&[65500]));
+            attrs.extend(attr(attr_type::MP_REACH_NLRI, &value));
+            update_pdu(&[], &attrs, &[])
+        };
+        let extended_next_hop =
+            Capability::ExtendedNextHop(vec![rustbgpd_wire::capability::ExtendedNextHopFamily {
+                nlri_afi: Afi::Ipv4,
+                nlri_safi: Safi::Unicast,
+                next_hop_afi: Afi::Ipv6,
+            }]);
+        for (update, eor, family, capability) in [
+            (v6, eor_mp(2, 1), Afi::Ipv6, Capability::LinkLocalNextHop),
+            (v4, eor_v4(), Afi::Ipv4, extended_next_hop),
+        ] {
+            for (sent, received) in [(true, true), (true, false), (false, true)] {
+                let open = |asn, with: bool| {
+                    let mut caps = vec![mp(family, Safi::Unicast)];
+                    caps.extend(with.then(|| capability.clone()));
+                    open_pdu(asn, caps)
+                };
+                let mut capture = initiation();
+                capture.extend(peer_up(&info, &open(65500, sent), &open(65001, received)));
+                capture.extend(route_monitoring(&info, &update));
+                capture.extend(route_monitoring(&info, &eor));
+                let result = run_capture(&capture);
+                if sent && received {
+                    let (snapshot, _) = result.unwrap();
+                    assert!(snapshot.contains(r#""next_hop":"fe80::1""#), "{snapshot}");
+                } else {
+                    assert!(result.unwrap_err().contains("invalid NEXT_HOP"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -2102,6 +2196,14 @@ mod tests {
         assert_eq!(
             route["large_communities"],
             serde_json::json!(["65000:1:100"])
+        );
+        assert_eq!(
+            route["unknown_attrs"],
+            serde_json::json!([
+                {"flags": 224, "type_code": 8, "value": ""},
+                {"flags": 224, "type_code": 16, "value": ""},
+                {"flags": 224, "type_code": 32, "value": ""},
+            ])
         );
     }
 
