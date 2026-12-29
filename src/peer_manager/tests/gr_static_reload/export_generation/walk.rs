@@ -2,6 +2,7 @@
 //! while routes keep arriving. No route may leave that neither the old nor the
 //! new configuration sends, and every step ends on the exact table of the
 //! configuration in force.
+mod interleavings;
 use super::*;
 use crate::peer_manager::TransactionConfigScope;
 use rustbgpd_api::peer_types::{PeerManagerCommand, ResolvedPeerPolicy};
@@ -264,7 +265,7 @@ impl Walk {
         }
     }
 
-    async fn install_chains(&mut self, config: &Config) {
+    async fn install_chains(&mut self, config: &Config) -> Vec<ResolvedPeerPolicy> {
         let chains = config
             .effective_policy_for_neighbor(&config.neighbors[0], false)
             .unwrap();
@@ -280,8 +281,9 @@ impl Walk {
             reply,
         };
         let _ = Box::pin(self.f.mgr.dispatch_command(command)).await;
-        applied.await.unwrap().unwrap();
+        let priors = applied.await.unwrap().unwrap();
         self.f.mgr.run_due_reconciles().await;
+        priors
     }
 
     /// A stage nobody settles, superseded before its chains install.
@@ -297,19 +299,26 @@ impl Walk {
         self.f.mgr.run_due_reconciles().await;
     }
 
-    async fn transaction(&mut self, candidate: Config, current: &Config, commit: bool) {
+    async fn transaction(&mut self, candidate: Config, commit: bool) {
         let stage =
             (self.f.mgr).stage_transaction_config(candidate.clone(), TransactionConfigScope::Full);
         let rollback = Box::pin(stage).await.unwrap();
         self.f.mgr.run_due_reconciles().await;
-        self.install_chains(&candidate).await;
+        let priors = self.install_chains(&candidate).await;
         if commit {
             let (reply, committed) = oneshot::channel();
             let command = PeerManagerCommand::CommitConfigSnapshotStage { reply };
             let _ = Box::pin(self.f.mgr.dispatch_command(command)).await;
             committed.await.unwrap().unwrap();
         } else {
-            self.install_chains(current).await;
+            let (reply, restored) = oneshot::channel();
+            let command = PeerManagerCommand::RestoreResolvedPolicySnapshot {
+                priors,
+                dynamic_ranges: Vec::new(),
+                reply,
+            };
+            let _ = Box::pin(self.f.mgr.dispatch_command(command)).await;
+            restored.await.unwrap().unwrap();
             Box::pin(self.f.mgr.restore_transaction_config(rollback))
                 .await
                 .unwrap();
@@ -451,7 +460,7 @@ async fn walk(seed: u64) {
                     walk.abandon_stage(running, &current).await;
                 }
                 let commit = change == Change::Transaction;
-                walk.transaction(candidate, &current, commit).await;
+                walk.transaction(candidate, commit).await;
             }
         }
         if !owed {

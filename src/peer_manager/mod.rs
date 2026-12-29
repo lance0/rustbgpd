@@ -1460,6 +1460,7 @@ impl PeerManager {
                 deletion.affected,
             );
         }
+        self.release_generation_hold();
     }
 
     /// [`Self::replace_current_config`], also returning whether the BFD

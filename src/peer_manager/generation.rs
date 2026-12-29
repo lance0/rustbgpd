@@ -835,7 +835,6 @@ impl PeerManager {
                 Ok(detach) => {
                     detached.push(detach);
                     runtime_state.push(state);
-                    self.take_dead_lettered_pending(peer.address);
                 }
                 Err(error) => {
                     remove_failure = Some(format!("remove {peer}: {error}"));
@@ -934,6 +933,11 @@ impl PeerManager {
         }
 
         // 7. Post-commit bookkeeping the targeted catalog paths also perform.
+        // Only a committed static deletion ends an earlier dynamic member's
+        // intent. Keep its place in the bounded eviction queue through undo.
+        for removed in &applied.removed {
+            self.take_dead_lettered_pending(removed.config.address);
+        }
         let prior_config = applied
             .prior_config
             .take()

@@ -10865,6 +10865,7 @@ mod tests {
         )
         .unwrap();
         let authority = SighupAuthority {
+            admission_hold: Arc::default(),
             runtime: config.clone(),
             desired: AcceptedConfigSnapshot::from_config_for_test(config),
             dialout_targets: Vec::new(),
@@ -10936,6 +10937,7 @@ mod tests {
         )
         .unwrap();
         let authority = SighupAuthority {
+            admission_hold: Arc::default(),
             runtime: config.clone(),
             desired: AcceptedConfigSnapshot::from_config_for_test(config),
             dialout_targets: Vec::new(),
@@ -12183,6 +12185,7 @@ mod tests {
         )
         .unwrap();
         let complete = SighupAuthority {
+            admission_hold: Arc::default(),
             deletions: Vec::new(),
             runtime: config.clone(),
             desired: AcceptedConfigSnapshot::from_config_for_test(config),

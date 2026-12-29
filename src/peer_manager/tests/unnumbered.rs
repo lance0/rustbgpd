@@ -4696,6 +4696,86 @@ async fn a_preflighted_generation_holds_its_static_address_from_discovery() {
     );
 }
 
+/// A listener edit takes the sequential route. Between its reconciliation and
+/// the adopted snapshot, learned addresses are checked against the old record
+/// of the static neighbor, so its address stays reserved until then, and no
+/// longer.
+#[tokio::test]
+async fn sequential_reload_keeps_a_static_address_reserved_until_snapshot_adoption() {
+    use crate::reload::{HonorRedrive, SighupReloadOutcome, SighupReloadPlan};
+
+    let owner = PeerKey::new(IpAddr::V6(ll(2)), Some("lo".into()));
+    for adds_password in [true, false] {
+        let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+        let mut prior = static_on_lo(2);
+        prior.md5_password = (!adds_password).then(|| "test-key".into());
+        h.mgr.current_config.neighbors.push(prior.clone());
+        let resolved = h.mgr.current_config.resolve_neighbor(&prior).unwrap();
+        let peer = PeerManager::peer_manager_config_from_resolved(resolved, false);
+        Box::pin(h.mgr.add_peer(peer)).await.unwrap();
+        let mut next = h.mgr.current_config.clone();
+        next.neighbors[0].md5_password = adds_password.then(|| "test-key".into());
+        let (internal, mut requests) = mpsc::channel(4);
+        let plan = SighupReloadPlan {
+            running_cluster_id: None,
+            baseline_runtime: h.mgr.current_config.clone(),
+            desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(next),
+            honor_redrive: HonorRedrive::default(),
+        };
+        let reload = crate::reload::reload_config_with_tcp_ao(
+            plan,
+            None,
+            None,
+            &h.tx,
+            Some(&internal),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let manager = async {
+            let Some(InternalCommand::PreflightReloadGeneration {
+                candidate,
+                route,
+                reply,
+            }) = requests.recv().await
+            else {
+                panic!("expected a preflight")
+            };
+            let checked = h.mgr.preflight_reload_generation(&candidate, route);
+            reply.send(checked).unwrap();
+            let command = h.mgr.rx.recv().await.unwrap();
+            assert!(matches!(command, PeerManagerCommand::ReconcilePeers { .. }));
+            let _ = Box::pin(h.mgr.dispatch_command(command)).await;
+        };
+        let both = async { tokio::join!(Box::pin(reload), Box::pin(manager)) };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("sequential reconciliation finishes");
+        let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+            panic!("{outcome:?}")
+        };
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        assert_eq!(
+            h.peers_at(ll(2)),
+            std::slice::from_ref(&owner),
+            "reserved while the snapshot is old"
+        );
+        // The authority outlives this turn in the daemon too, so adoption
+        // itself has to end the reservation.
+        h.mgr
+            .adopt_sighup_catalog(authority.runtime.clone(), Vec::new());
+        h.reconcile().await;
+        assert_eq!(
+            h.peers_at(ll(2)).contains(&swp1_key(2)),
+            !adds_password,
+            "only a neighbor without a password shares its address"
+        );
+        drop(authority);
+    }
+}
+
 /// Answer the RIB requests a running manager awaits; drop the rest.
 fn answer_rib(mut rib_rx: mpsc::Receiver<RibUpdate>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {

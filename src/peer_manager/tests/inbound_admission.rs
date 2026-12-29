@@ -1080,6 +1080,64 @@ async fn a_deleted_static_neighbor_ends_a_dead_lettered_graceful_shutdown() {
     assert_no_dead_lettered_intent(&mgr, peer_addr);
 }
 
+/// A later start failure undoes the static deletion. It must not free a
+/// slot in the dynamic intent queue or change which entry is oldest.
+#[tokio::test]
+async fn a_failed_static_removal_preserves_dynamic_intent_until_commit() {
+    use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+    use crate::peer_manager::generation::ReloadGenerationOutcome;
+
+    let mut mgr = dynamic_test_manager();
+    let (tx, rx) = mpsc::channel(64);
+    mgr.rib_tx = tx;
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, mpsc::channel(4).1, None, None, BgpMetrics::new()).run(),
+    );
+    let (addr, client) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, addr).await;
+    drop(client);
+
+    let before = mgr.current_config.clone();
+    let mut prior = before.clone();
+    prior
+        .neighbors
+        .push(toml::from_str(&format!("address = \"{addr}\"\nremote_asn = 65099\n")).unwrap());
+    mgr.current_config = prior.clone();
+    mgr.add_peer(make_config(addr, 65099)).await.unwrap();
+    let mut next = before.clone();
+    next.neighbors
+        .push(toml::from_str("address = \"127.0.0.2\"\nremote_asn = 65098\n").unwrap());
+    for fail in [true, false] {
+        let actions = plan_reload_peer_actions(&prior, &next).unwrap();
+        mgr.fail_next_peer_start = fail;
+        let outcome = Box::pin(mgr.apply_reload_generation(
+            next.clone(),
+            actions,
+            PreparedDatasetGeneration::default(),
+        ))
+        .await;
+        if fail {
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+                "{outcome:?}"
+            );
+            assert!(mgr.peers.contains_key(&key(addr)));
+            assert!(mgr.dead_lettered_pending[&addr].graceful_shutdown);
+            assert_eq!(mgr.dead_lettered_pending_order.front(), Some(&addr));
+        } else {
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+            assert!(mgr.dead_lettered_pending_order.is_empty());
+            let (returned, _stream) = accept_loopback_dynamic(&mut mgr).await;
+            assert_no_dead_lettered_intent(&mgr, returned);
+        }
+    }
+    rib.abort();
+}
+
 /// Taking back the add of a static neighbor puts things back as they were: the
 /// mark saved for the dynamic neighbor stays, whichever edit is undone.
 #[tokio::test]
