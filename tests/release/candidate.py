@@ -679,11 +679,19 @@ def dispatch(stack):
             # Hold the directory lock across read, execution and publication.
             lock = stack.enter_context((out / ".lock").open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not args.preflight and summary.exists():
+        if args.out is not None and summary.exists():
             prior = load(out, args.commit, names)
             rows, images = prior["checks"], prior["images"]
-        elif not args.preflight and any(out.glob("checks-*/summary.json")):
-            parser.error("missing summary.json beside existing attempts")
+        elif not args.preflight:
+            attempts = sorted(out.glob("checks-*/summary.json"))
+            if attempts:
+                if len(attempts) != 1 or args.list:
+                    parser.error("missing summary.json beside existing attempts")
+                # A stop between publishing an attempt summary and linking it
+                # as summary.json leaves one complete snapshot; adopt it.
+                summary.symlink_to(attempts[0].relative_to(out))
+                prior = load(out, args.commit, names)
+                rows, images = prior["checks"], prior["images"]
     except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
     groups["failed"] = [key for key in names

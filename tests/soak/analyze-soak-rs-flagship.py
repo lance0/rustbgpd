@@ -1082,7 +1082,11 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
                       "planned": planned_reloads},
             "pass": planned_reloads > 0 and issued == complete == planned_reloads
             and sorted(cycles["reload_issued"]) == list(range(1, planned_reloads + 1))
-            and sorted(cycles["reload_complete"]) == list(range(1, planned_reloads + 1)),
+            and sorted(cycles["reload_complete"]) == list(range(1, planned_reloads + 1))
+            and sum(event.endswith(" issued") for event in cycles["reload_events"])
+            == planned_reloads
+            and sum(event.endswith(" complete") for event in cycles["reload_events"])
+            == planned_reloads,
         },
         "trip_accounting": {
             "value": {"executed": len(executed_trips),

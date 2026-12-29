@@ -10,4 +10,4 @@
   retrying. A request the daemon refuses for size makes no change. The MCP
   server keeps its 4 MiB reply limit, names the arguments that narrow the
   answer, and reports a cut-off or unreadable reply as a temporary failure.
-  Request limits and page sizes have not changed.
+  Request limits have not changed.

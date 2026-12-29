@@ -14,8 +14,14 @@ import tempfile
 import tomllib
 
 ROOT = Path.cwd()
-UV_ROWS = {"write-recovery", "documented-limits", "reload-matrix", "everything-on", "observer-histories"}
-UV_PACKAGES = ("grpcio-tools==1.86.1", "googleapis-common-protos==1.76.0", "tomli-w==1.2.0")
+UV_ROW_PACKAGES = {
+    "write-recovery": ("grpcio-tools==1.86.1", "googleapis-common-protos==1.76.0"),
+    "documented-limits": ("grpcio-tools==1.86.1", "googleapis-common-protos==1.76.0"),
+    "reload-matrix": ("grpcio-tools==1.86.1", "tomli-w==1.2.0"),
+    "everything-on": ("grpcio-tools==1.86.1",),
+    "observer-histories": ("grpcio-tools==1.86.1",),
+}
+UV_ROWS = set(UV_ROW_PACKAGES)
 
 
 def _run(argv, seconds=3):
@@ -162,9 +168,11 @@ def problems(selected, images):
     missing = {tool for tool in tools if not which(tool)}
     issues.extend(f"missing tool: {tool}" for tool in sorted(missing))
     if selected & UV_ROWS and not ({"uv", "python3.12"} & missing):
+        packages = sorted({package for name in selected & UV_ROWS
+                           for package in UV_ROW_PACKAGES[name]})
         with tempfile.TemporaryDirectory() as target:
             rc, text = _run(["uv", "pip", "install", "--offline", "--dry-run", "--no-python-downloads",
-                             "--python", "3.12", "--target", target, *UV_PACKAGES])
+                             "--python", "3.12", "--target", target, *packages])
         if rc:
             issues.append(f"uv offline cache is incomplete for Python 3.12: {text.splitlines()[0] if text else 'unknown error'}")
     for check, args in ((model_problems, (selected,)), (docker_problems, (selected, images))):

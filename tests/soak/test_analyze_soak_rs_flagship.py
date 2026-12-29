@@ -572,6 +572,16 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertFalse(gate["pass"])
         self.assertEqual(gate["value"]["complete"], 47)
 
+    def test_duplicate_reload_pair_fails_with_all_planned_markers_present(self):
+        cycles = long_cycles() + [cline(86480, "reload 4 issued"),
+                                  cline(86481, "reload 4 complete")]
+        result, payload = run_analyzer(long_rows(), cycles, long_meta(),
+                                       min_slope_seconds=None)
+        self.assertEqual(result.returncode, 1)
+        gate = payload["gates"]["reload_accounting"]
+        self.assertFalse(gate["pass"])
+        self.assertEqual(gate["value"]["issued"], 48)
+
     def test_spurious_latch_off_breaks_exact_exceeded_accounting(self):
         rows = smoke_rows()
         rows[-1]["max_prefix_exceeded_total"] = "3"

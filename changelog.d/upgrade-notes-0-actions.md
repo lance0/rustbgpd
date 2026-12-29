@@ -181,6 +181,15 @@
 ##### FlowSpec controllers
 
 - Keep desired rules outside the daemon for replay.
+- `ListFlowSpecRoutes` now returns the first 100 rows at most when you omit
+  `page_size` or send zero, so follow `next_page_token` until it is empty.
+  If the walk returns `ABORTED`, discard the partial result and start again.
+- Omit rules with incompatible headers when replaying saved FlowSpec intent.
+  Plain, leased and guarded adds now return `INVALID_ARGUMENT` for ICMP
+  with ports or TCP flags and for conflicting protocol or fragment tests.
+  You can still delete an old rule by its saved key. Splitting it into
+  separate rules can make previously inactive filters match traffic.
+  This check does not apply to routes learned from neighbors.
 - In `AddFlowSpecRequest.actions`, set a supported action in each entry.
   Unknown or unset actions return `INVALID_ARGUMENT` with the index.
   Empty lists still work.
@@ -266,11 +275,22 @@
 - If you proxy `rbgp` or MCP, offer TLS 1.3 with X25519MLKEM768 or P-384.
   For Envoy, copy both `tls_params` and `alpn_protocols: [h2]` into the
   listener's `common_tls_context` from the [example](../examples/envoy-mtls/envoy.yaml).
+- If you run `rustbgpd-mcp`, update the TLS and token flag names to match
+  `rbgp`: `--tls-ca`, `--tls-cert`, `--tls-key`, `--tls-server-name`, and
+  `--token-file`. The old `--grpc-tls-ca-file`, `--grpc-tls-cert-file`,
+  `--grpc-tls-key-file`, `--grpc-tls-server-name`, and `--grpc-token-file`
+  names are removed; using one exits with a usage error that names its
+  replacement. `--grpc-addr` and the `RUSTBGPD_GRPC_*` environment variable
+  names are unchanged. Update existing MCP host configurations, or regenerate
+  them with `--print-config`.
 
 #### Change a script, query or client
 
 ##### CLI scripts
 
+- If you check the exit code of `rbgp config diff CANDIDATE`, expect `1` when
+  a dataset file differs from the entries in use, even if the TOML and the
+  file paths have not changed.
 - If you parse JSON, accept `rbgp-json/1.9` for version 1 and `rbgp-json/2.1`
   for version 2. Read `page_version.epoch` as a decimal string on VPN,
   labeled, RTC and `evpn best` listings.

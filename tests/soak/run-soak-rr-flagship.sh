@@ -248,6 +248,9 @@ sample_row() {
     read -r code seconds <<<"$readyz"
     ms=$(awk -v t="$seconds" 'BEGIN { printf "%.1f", t * 1000 }')
     if ! prom_scrape; then
+        # The terminal receipt may arrive during the scrape; failures during
+        # the engine's own teardown are not daemon un-health.
+        grep -q '^rr_terminal_receipt,' "$RELOADSTALL_LOG" 2>/dev/null && return 0
         SCRAPE_FAILS=$((SCRAPE_FAILS + 1))
         cycle_log "sample scrape failed (consecutive=$SCRAPE_FAILS)"
         if ((SCRAPE_FAILS >= 5)); then

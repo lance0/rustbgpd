@@ -142,6 +142,7 @@ def parse_cycles(lines: list[str]) -> dict:
     holds: list[dict[str, int]] = []
     live = []
     receipts: list[dict[str, int]] = []
+    receipt_ts: Optional[float] = None
     aborts: list[str] = []
     sample_scrape_failures = 0
     terminal_start: Optional[float] = None
@@ -173,8 +174,11 @@ def parse_cycles(lines: list[str]) -> dict:
             continue
         r = RECEIPT_RE.match(body)
         if r:
+            if receipt_ts is None:
+                receipt_ts = parse_ts(m.group("ts"))
             receipts.append(parse_receipt(r.group("fields")))
-    return {"holds": holds, "receipts": receipts, "aborts": aborts, "live": live,
+    return {"holds": holds, "receipts": receipts, "receipt_ts": receipt_ts,
+            "aborts": aborts, "live": live,
             "terminal_start": terminal_start, "recoveries": recoveries,
             "sample_scrape_failures": sample_scrape_failures}
 
@@ -264,6 +268,14 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
         for a, b in zip(sample_boundaries, sample_boundaries[1:])
         if b - a >= 2 * grace
     ]
+    # Sampling continues through the terminal refresh until the receipt, when
+    # the harness starts tearing down its own sessions. Cover that tail even
+    # after the final row reaches the planned hold duration.
+    if stamps and cycles["receipt_ts"] is not None:
+        tail = cycles["receipt_ts"] - stamps[-1]
+        if tail >= 2 * grace:
+            observation_gaps.append(
+                {"from_sec": elapsed[-1], "to_sec": elapsed[-1] + tail})
 
     # readyz split (gates doc scenario 11): strict 200-within-250ms on
     # hold-window samples; samples inside the terminal-refresh window
