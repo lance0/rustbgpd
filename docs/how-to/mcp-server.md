@@ -62,13 +62,12 @@ gRPC authorization is startup configuration. Changing it needs a daemon
 restart, not a reload.
 
 The MCP client needs the server's CA and its own client certificate and key.
-`https://` requires all three `--grpc-tls-*-file` options below; `rbgp` calls
-the same options `--tls-ca`, `--tls-cert` and `--tls-key`. `http://` and
-`unix://` endpoints refuse them.
+`https://` requires `--tls-ca`, `--tls-cert` and `--tls-key`, the same names
+`rbgp` uses. `http://` and `unix://` endpoints refuse them.
 
 - The server certificate needs the `serverAuth` extended key usage and a SAN
   that matches the host name or IP address in `--grpc-addr`. Use
-  `--grpc-tls-server-name` to check for another name.
+  `--tls-server-name` to check for another name.
 - The client certificate needs the `clientAuth` extended key usage and the URI
   SAN that `[security.grpc.roles]` maps.
 - The MCP server speaks TLS 1.3 only, with the key exchanges X25519MLKEM768 and
@@ -81,7 +80,7 @@ the same options `--tls-ca`, `--tls-cert` and `--tls-key`. `http://` and
 - A configuration without a `[global.telemetry]` table needs one with
   `log_format` before you add `[global.telemetry.grpc_tcp]`.
 
-For an existing bearer-token listener, use `--grpc-token-file` with the
+For an existing bearer-token listener, use `--token-file` with the
 appropriate endpoint. See [configuration](../reference/configuration.md) for
 the listener's token, principal, and role settings.
 
@@ -92,9 +91,9 @@ paths. It never echoes token values or certificate/key contents:
 
 ```sh
 rustbgpd-mcp --grpc-addr https://10.0.0.1:50051 \
-  --grpc-tls-ca-file /etc/rustbgpd/pki/server-ca.pem \
-  --grpc-tls-cert-file /etc/rustbgpd/pki/mcp-client.crt \
-  --grpc-tls-key-file /etc/rustbgpd/pki/mcp-client.key --print-config
+  --tls-ca /etc/rustbgpd/pki/server-ca.pem \
+  --tls-cert /etc/rustbgpd/pki/mcp-client.crt \
+  --tls-key /etc/rustbgpd/pki/mcp-client.key --print-config
 ```
 
 ```json
@@ -104,11 +103,11 @@ rustbgpd-mcp --grpc-addr https://10.0.0.1:50051 \
       "args": [
         "--grpc-addr",
         "https://10.0.0.1:50051",
-        "--grpc-tls-ca-file",
+        "--tls-ca",
         "/path/to/ca.pem",
-        "--grpc-tls-cert-file",
+        "--tls-cert",
         "/path/to/client.crt",
-        "--grpc-tls-key-file",
+        "--tls-key",
         "/path/to/client.key"
       ],
       "command": "/usr/local/bin/rustbgpd-mcp"
@@ -125,15 +124,16 @@ For Claude Code:
 ```sh
 claude mcp add rustbgpd -- /usr/local/bin/rustbgpd-mcp \
   --grpc-addr https://10.0.0.1:50051 \
-  --grpc-tls-ca-file /etc/rustbgpd/pki/server-ca.pem \
-  --grpc-tls-cert-file /etc/rustbgpd/pki/mcp-client.crt \
-  --grpc-tls-key-file /etc/rustbgpd/pki/mcp-client.key
+  --tls-ca /etc/rustbgpd/pki/server-ca.pem \
+  --tls-cert /etc/rustbgpd/pki/mcp-client.crt \
+  --tls-key /etc/rustbgpd/pki/mcp-client.key
 ```
 
-`--grpc-addr` and `--grpc-token-file` also read `RUSTBGPD_GRPC_ADDR` and
+`--grpc-addr` and `--token-file` also read `RUSTBGPD_GRPC_ADDR` and
 `RUSTBGPD_GRPC_TOKEN_FILE`. The TLS options read `RUSTBGPD_GRPC_TLS_CA_FILE`,
 `RUSTBGPD_GRPC_TLS_CERT_FILE`, `RUSTBGPD_GRPC_TLS_KEY_FILE`, and
-`RUSTBGPD_GRPC_TLS_SERVER_NAME`.
+`RUSTBGPD_GRPC_TLS_SERVER_NAME`. The environment names keep the `RUSTBGPD_GRPC_`
+prefix so the MCP server does not inherit `rbgp` credentials.
 
 Every tool accepts replies up to gRPC's default 4 MiB. When an answer is
 larger, the tool error says so in one sentence and names the arguments that

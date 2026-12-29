@@ -20,20 +20,34 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 | `config import` | `0` clean / `1` error / `2` written with warnings or skips / `3` refused, no BGP configuration found |
 | `reload` | `0` complete / `1` error or timeout / `2` partly applied / `3` rejected or failed |
 | `doctor` | `0` no red check / `1` error / `2` bundle written, a check is red |
-| `policy check` | `0` clean / `1` compile or file error / `2` failing test / `3` coverage too low / `4` denied lint |
+| `policy check` | `0` clean / `1` error or compile diagnostics / `2` failing test, or no tests under `--fail-on-empty` / `3` coverage too low / `4` denied lint |
+| `policy test` | `0` ran / `1` error or compile diagnostics |
+| `policy compare` | `0` ran / `1` error or compile diagnostics |
+| `policy fmt` | `0` clean or formatted / `1` needs formatting (`--check`) or error |
 
 Some arguments are checked only after parsing, such as an address in `bfd show`
 or a combination of `rib` filters. Those errors use the command's error code,
 `1` or `2`, not `64`.
 
-With `--json`, a failed request leaves stdout empty and prints the error on
-stderr. A result document can still come with a nonzero exit code: the codes
-`2`, `3` and `4` above except a refused `config import`, `1` from the diff
-commands, `1` from `policy check`, `policy test` or `policy compare` when the
-policy does not compile, and `1` from `policy explain --direction import`
-without an answer (`cache_disabled` or `no_session`). A closed stdout, as in
-`rbgp rib | head`, ends the command with its error code and no message;
-`doctor` still saves its bundle and prints the path on stderr.
+For commands that support `--json`, stdout carries the command's result
+document, or nothing when the request fails before a result exists. Error
+messages are plain text on stderr. There is no common JSON error object.
+A nonzero exit can still carry a complete result, for example a diff with
+changes, a rejected plan, a red doctor check, or a policy compile error.
+`policy explain --direction import` returns a document and exits `1` for
+`cache_disabled` or `no_session`. Check the exit code as well as the
+document: `policy check` can report `ok: true` and still exit `3` or `4`.
+
+Partial output is not a result document. `--json-lines` writes route records as
+pages arrive and ends with an `end` record; a later failure omits that record,
+exits 1, and leaves the earlier rows on stdout. Human `rib received PEER
+--pre-policy` likewise streams rows as pages arrive, then exits 1 with a
+warning on stderr if a later page fails. Discard partial output when the exit
+code is nonzero; use `--json` where the command waits for all pages. Event and
+watch streams with `--json` are one JSON object per line, not a result
+document. A closed stdout, as in `rbgp rib | head`, ends the command with its
+error code and no message; `doctor` still saves its bundle and prints the path
+on stderr.
 
 `rbgp shutdown`, a global policy-chain change, and an all-peers `rbgp gshut`
 change every session at once. When stdin and stdout are both terminals, they
@@ -852,8 +866,9 @@ is unchanged by the flag and always includes the raw
 ### Policy check as a CI and editor gate
 
 `rbgp policy check FILE` runs offline. If several of its [exit codes](#exit-codes)
-apply, the lowest nonzero one wins. Code 1 includes a failed output write. Code 2
-includes a file without any `test` block under `--fail-on-empty`.
+apply, the lowest nonzero one wins. Code 1 includes compile diagnostics, an
+unreadable file, and a failed output write. Code 2 includes a file without any
+`test` block under `--fail-on-empty`.
 
 Every check computes the static lints. Their stable names are `unused-set`,
 `unused-dataset`, `unused-fn`, `unreachable-term`, `unreachable-branch`,

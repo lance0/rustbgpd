@@ -284,6 +284,9 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     0  success\n  \
     1  error (argument validation, declined confirmation, connection, daemon, or runtime failure)\n  \
     64 parser or usage error (unknown flag or subcommand, missing or malformed argument)\n\n\
+    Exit status is authoritative: a nonzero exit can still print a complete result document on stdout;\n  \
+    error messages are plain text on stderr, with no common JSON error envelope. A partial --json-lines\n  \
+    or streamed listing on stdout is not a complete result.\n\n\
     Detailed contracts after parsing (also in each subcommand's --help):\n  \
     diff advertised      0 no differences / 1 differences / 2 non-comparable input or error\n  \
     diff snapshots       0 no differences / 1 differences / 2 non-comparable input or error\n  \
@@ -297,9 +300,9 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     config import        0 clean / 1 error / 2 warnings or skips / 3 nothing translatable\n  \
     reload               0 complete / 1 error or timeout / 2 known partial / 3 rejected or failed\n  \
     doctor               0 no red checks (warnings allowed) / 1 error / 2 red checks found\n  \
-    policy check         0 clean / 1 diagnostics / 2 test failures / 3 coverage below a threshold / 4 a lint denied by --deny-lints\n  \
-    policy test          0 ran / 1 compile diagnostics\n  \
-    policy compare       0 ran / 1 compile diagnostics\n  \
+    policy check         0 clean / 1 error or compile diagnostics / 2 test failures / 3 coverage below a threshold / 4 a lint denied by --deny-lints\n  \
+    policy test          0 ran / 1 error or compile diagnostics\n  \
+    policy compare       0 ran / 1 error or compile diagnostics\n  \
     policy fmt           0 clean or formatted / 1 needs formatting (--check) or error";
 
 const ROOT_EXAMPLES: &str = "Examples:
@@ -12804,8 +12807,9 @@ printf '%s\n' "${COMPREPLY[@]}"
         let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             normalized.contains(
-                "policy check 0 clean / 1 diagnostics / 2 test failures / \
-                 3 coverage below a threshold / 4 a lint denied by --deny-lints"
+                "policy check 0 clean / 1 error or compile diagnostics / \
+                 2 test failures / 3 coverage below a threshold / \
+                 4 a lint denied by --deny-lints"
             ),
             "help was: {help}"
         );

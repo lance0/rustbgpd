@@ -161,6 +161,16 @@ fn valid_config_parses() {
 }
 
 #[test]
+fn listen_port_has_no_default() {
+    let missing = valid_toml().replace("listen_port = 179", "");
+    let error = parse(&missing).unwrap_err();
+    assert!(
+        error.to_string().contains("missing field `listen_port`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn marked_documentation_config_parses_with_the_real_schema() {
     const MARKER: &str = "<!-- rustbgpd-config-conformance -->";
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

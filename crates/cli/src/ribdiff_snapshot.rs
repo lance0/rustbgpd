@@ -87,12 +87,16 @@ pub fn parse_prefix(prefix: &str) -> Result<(IpAddr, u8, FamilyId), String> {
 pub(crate) fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
         return Err(format!(
-            "invalid hex value {s:?} (expected an even number of hex digits)"
+            "invalid hex value ({} bytes; expected an even number of hex digits)",
+            s.len()
         ));
     }
     // `u8::from_str_radix` also takes a leading `+`.
     if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid hex value {s:?} (non-hex digit)"));
+        return Err(format!(
+            "invalid hex value ({} bytes; non-hex digit)",
+            s.len()
+        ));
     }
     (0..s.len())
         .step_by(2)
@@ -734,6 +738,17 @@ mod tests {
         // A sign in place of a digit would change the value.
         for damaged in ["+aF0", "0a+0", "0a 0", "0a0"] {
             assert!(parse_hex(damaged).is_err(), "{damaged:?}");
+        }
+    }
+
+    #[test]
+    fn hex_errors_do_not_echo_snapshot_payloads() {
+        for suffix in ["z", "zz"] {
+            let value = format!("{}{suffix}", "fa".repeat(4096));
+            let error = parse_hex(&value).unwrap_err();
+            assert!(error.contains("invalid hex value"));
+            assert!(error.contains(&value.len().to_string()));
+            assert!(error.len() < 128);
         }
     }
 

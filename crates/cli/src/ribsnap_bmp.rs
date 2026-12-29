@@ -1960,6 +1960,33 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_global_plus_link_local_next_hop_keeps_the_global_address() {
+        let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
+        let info = rib_out_info("fe80::2", 65001);
+        let mut value = vec![0, 2, 1, 32];
+        value.extend_from_slice(&global.octets());
+        value.extend_from_slice(&link_local.octets());
+        value.push(0);
+        value.extend_from_slice(&v6_nlri("2001:db8:1::", 48));
+        let mut attrs = attr(attr_type::ORIGIN, &[0]);
+        attrs.extend(as_path_attr(&[65500]));
+        attrs.extend(attr(attr_type::MP_REACH_NLRI, &value));
+        let update = update_pdu(&[], &attrs, &[]);
+        let open = |asn| open_pdu(asn, vec![mp(Afi::Ipv6, Safi::Unicast)]);
+        let mut capture = initiation();
+        capture.extend(peer_up(&info, &open(65500), &open(65001)));
+        capture.extend(route_monitoring(&info, &update));
+        capture.extend(route_monitoring(&info, &eor_mp(2, 1)));
+        let (snapshot, _) = run_capture(&capture).unwrap();
+        assert!(snapshot.contains(r#""peer":"fe80::2""#), "{snapshot}");
+        assert!(
+            snapshot.contains(r#""next_hop":"2001:db8::1""#),
+            "{snapshot}"
+        );
+    }
+
+    #[test]
     fn link_local_next_hop_rejects_malformed_and_unrelated_capabilities() {
         let info = rib_out_info("fe80::2", 65001);
         let v6 = {

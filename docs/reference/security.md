@@ -213,10 +213,12 @@ Preferred posture:
   any existing `max_tier`, and delete `access_mode = "read_write"`.
 - gRPC `grpc_authz` audit records are result-aware for forwarded calls and use
   bounded result labels such as `handler_ok`, `handler_invalid_argument`, and
-  `listener_tier_denied`. The `request_summary` of every mutating call names
-  what it acts on, also when the call fails, for example
-  `peer=192.0.2.10 enabled=true`. Values are cut at 128 characters. It is empty
-  for a call that authorization refuses, because the request is not read.
+  `listener_tier_denied`. A mutating handler records its target in
+  `request_summary` before validation, for example `peer=192.0.2.10 enabled=true`.
+  Values are cut at 128 characters. Authentication, authorization and startup
+  refusals leave the summary empty because the handler never reads the request.
+  A decode failure or early cancellation can also leave it empty. Use `result`,
+  not an empty summary, to identify a denial.
   Free text, such as a shutdown reason, is never logged there.
   Credential-bearing request summaries are masked:
   `DiffRuntimeConfigRequest.candidate_toml`,

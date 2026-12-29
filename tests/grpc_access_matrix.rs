@@ -249,7 +249,14 @@ fn assert_audit_json_selectors(logs: [&str; 2]) {
         };
         if row["target"] == audit["target"] && row["fields"]["path"].is_string() {
             tiers.insert(row["fields"]["tier"].as_str().unwrap().to_owned());
-            results.insert(row["fields"]["result"].as_str().unwrap().to_owned());
+            let result = row["fields"]["result"].as_str().unwrap();
+            if matches!(
+                result,
+                "authn_failed" | "listener_tier_denied" | "principal_unmapped" | "role_tier_denied"
+            ) {
+                assert_eq!(row["fields"]["request_summary"], "", "{result}");
+            }
+            results.insert(result.to_owned());
         }
     }
     let listed = |key: &str| -> std::collections::BTreeSet<String> {
