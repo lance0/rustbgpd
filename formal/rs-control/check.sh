@@ -21,6 +21,42 @@ if grep 'depends on axioms' "$work/proofs.log" |
     exit 1
 fi
 
+# A changed model that prepends the staged path's first ASN instead of the
+# member's ASN from before export policy must fail the proof.
+reject_lean() {
+    local name=$1
+    local mutant="$work/mutant"
+    rm -rf "$mutant"
+    mkdir -p "$mutant"
+    cp -r formal/rs-control/RsControl formal/rs-control/lakefile.toml \
+        formal/rs-control/lean-toolchain formal/rs-control/lake-manifest.json "$mutant/"
+    sed "$3" formal/rs-control/RsControl/Spec.lean >"$mutant/RsControl/Spec.lean"
+    ! cmp -s "$mutant/RsControl/Spec.lean" formal/rs-control/RsControl/Spec.lean || {
+        echo "$name: edit matched nothing" >&2
+        exit 1
+    }
+    local status=0
+    (cd "$mutant" && lake build --wfail RsControl >"$work/$name.log" 2>&1) || status=$?
+    if [[ $status == 0 ]]; then
+        cat "$work/$name.log"
+        echo "$name: expected a proof failure" >&2
+        exit 1
+    fi
+    local line found
+    line=$(sed -n 's/.*RsControl\/Proofs\.lean:\([0-9]*\):[0-9]*:.*/\1/p' \
+        "$work/$name.log" | sort -n | head -1)
+    found=$(head -n "${line:-0}" "$mutant/RsControl/Proofs.lean" |
+        sed -n 's/^theorem \([A-Za-z_]*\).*/\1/p' | tail -1)
+    if [[ $found != "$2" ]]; then
+        cat "$work/$name.log"
+        echo "$name: expected an error in $2, got '${found:-}'" >&2
+        exit 1
+    fi
+    echo "Rejected: $name ($2)"
+}
+reject_lean prepend-staged-asn delivered_path \
+    's/| some asn => List.replicate n asn ++ path/| some _ => match path with | [] => [] | asn :: _ => List.replicate n asn ++ path/'
+
 vectors() {
     formal/rs-control/.lake/build/bin/vectors "$@"
 }

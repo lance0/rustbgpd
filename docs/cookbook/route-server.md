@@ -275,8 +275,8 @@ tagging announcements for the *target* member's ASN — the same convention the
 major IXPs document. `RS` below is the route server's ASN, `PEER` the target
 member's ASN. A standard form exists when every ASN in it fits 16 bits: with a
 4-byte `RS`, `0:PEER` still works for a 2-byte `PEER`, but `0:RS` and `RS:PEER`
-do not exist. The RFC 8195 large-community forms work for 4-byte ASNs. Extended-community
-control forms are deliberately not implemented. The related
+do not exist. The RFC 8195 large-community forms work for 4-byte ASNs.
+The route server does not treat extended communities as control commands. The related
 [draft-ietf-grow-ixp-ext-comms-03](https://datatracker.ietf.org/doc/html/draft-ietf-grow-ixp-ext-comms-03)
 expired on 2026-06-12 without RFC publication. It provides background for this
 implementation choice, not an RFC requirement.

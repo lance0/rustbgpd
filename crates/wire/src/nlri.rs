@@ -605,6 +605,83 @@ mod proofs {
         assert!(prefix.len == len.min(128));
         assert!(prefix.addr.to_bits() & mask == if bit < len { addr & mask } else { 0 });
     }
+
+    // Error text is discarded; keep formatting out of the codec proofs.
+    fn discard_message(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    // One field, complete or cut anywhere. No following field can supply
+    // missing octets. Check the decoded address against an arbitrary bit.
+    fn field(bytes: &[u8]) -> (&[u8], bool) {
+        let bits = usize::from(bytes[0]);
+        let available: usize = kani::any();
+        kani::assume(available < bytes.len() && available <= bits.div_ceil(8));
+        (&bytes[..=available], bits <= available * 8)
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(6)]
+    fn ipv4_nlri_length() {
+        let bytes: [u8; 5] = kani::any();
+        let (input, complete) = field(&bytes);
+        let decoded = decode_nlri(input);
+        assert!(decoded.is_ok() == complete, "IPv4 NLRI acceptance");
+        if let Ok(entries) = decoded {
+            kani::cover!(bytes[0] == 32, "full IPv4 prefix");
+            assert!(entries.len() == 1 && entries[0].len == bytes[0]);
+            let bit: u8 = kani::any();
+            kani::assume(bit < 32);
+            let raw = u32::from_be_bytes(bytes[1..].try_into().unwrap());
+            let mask = 1_u32 << (31 - bit);
+            assert!(
+                entries[0].addr.to_bits() & mask == if bit < bytes[0] { raw & mask } else { 0 }
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(6)]
+    fn ipv6_nlri_length() {
+        let bytes: [u8; 17] = kani::any();
+        let (input, complete) = field(&bytes);
+        let decoded = decode_ipv6_nlri(input);
+        assert!(decoded.is_ok() == complete, "IPv6 NLRI acceptance");
+        if let Ok(entries) = decoded {
+            kani::cover!(bytes[0] == 128, "full IPv6 prefix");
+            assert!(entries.len() == 1 && entries[0].len == bytes[0]);
+            let bit: u8 = kani::any();
+            kani::assume(bit < 128);
+            let raw = u128::from_be_bytes(bytes[1..].try_into().unwrap());
+            let mask = 1_u128 << (127 - bit);
+            assert!(
+                entries[0].addr.to_bits() & mask == if bit < bytes[0] { raw & mask } else { 0 }
+            );
+        }
+    }
+
+    // Mutate the inclusive width check to a strict one.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(6)]
+    fn old_ipv4_length() {
+        let bytes: [u8; 5] = kani::any();
+        let (input, complete) = field(&bytes);
+        let accepted = input[0] < 32 && decode_nlri(input).is_ok();
+        assert!(accepted == complete, "full IPv4 prefix rejected");
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(6)]
+    fn old_ipv6_length() {
+        let bytes: [u8; 17] = kani::any();
+        let (input, complete) = field(&bytes);
+        let accepted = input[0] < 128 && decode_ipv6_nlri(input).is_ok();
+        assert!(accepted == complete, "full IPv6 prefix rejected");
+    }
 }
 
 #[cfg(test)]

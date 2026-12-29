@@ -1,4 +1,8 @@
-reviewed: 875692fdc6763194
+reviewed: 191b295d948ae634
+src/confirm_journal/v3.rs PendingFiles::record_undo_document e170e84a9ee12017
+src/confirm_journal/v3.rs Entry::read_config_with_digest c95dcb18d940df56
+src/config_transaction_control.rs ConfigTransactionController::rollback_with_context 9ab1807d4bb6d292
+src/config_transaction_control.rs ConfigTransactionController::apply_prepared_rollback 9e851b40747ad3d1
 src/config_transaction_control.rs check_revertible 5fe45631215df326
 src/config_transaction_control.rs ConfigTransactionController::revertible_document 095baa634dd50d7c
 src/config_transaction_control.rs ConfigTransactionController::refuse_changed_sources 66a27ca405296ec6

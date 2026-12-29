@@ -135,6 +135,7 @@ These are known windows in which another program's row can be lost or the daemon
 - Several reads in a row leave out the same row. The table worker gives up a row at another program's key after three reads, half a second apart; `FibTables` lets the second read show it. The discard worker gives up a row after five reads, each at least 20 seconds after the one before; `Discards` uses three, and does not let the last of them leave out a live row. At a stop, and for a discard that is still wanted, there is no such limit.
 - An IPv6 discard delete also matches another program's `unreachable` or nexthop-object route with the same protocol and metric. The daemon sends it only if the last read showed its own row.
 - A table is edited while the daemon is down. The daemon then leaves the rows of that table alone, as [documented](../../docs/reference/configuration.md#fib_tables).
+- An unreadable, malformed, or future-schema receipt. `load_owned_state` quarantines or ignores it and starts with no remembered rows, leaving old kernel rows foreign; `OwnershipState::load` starts with no receipt and disables BLACKHOLE kernel mutations until restart. The models assume a valid receipt at start.
 - Discards that are turned off. The worker then does not start, and what a crash left stays.
 
 The models also leave out:

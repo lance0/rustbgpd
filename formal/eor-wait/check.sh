@@ -57,3 +57,12 @@ control deleted-rule fs-kept RemovedGone
 control mutual-flowspec cycle NoCycle
 control mutual-flowspec receiver NoCycle
 control mutual-flowspec fs-receiver NoCycle
+
+sed 's/Omit = "none"/Omit = "sibling"/' "$model.cfg" >"$work/$module.cfg"
+status=0
+run_tlc sibling || status=$?
+if [[ $status != 13 ]] || ! grep -Fxq 'Error: Action property SiblingGate is violated.' "$work/sibling.log"; then
+    cat "$work/sibling.log"
+    exit 1
+fi
+echo 'Counterexample: sibling (SiblingGate)'

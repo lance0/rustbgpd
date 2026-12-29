@@ -20,6 +20,17 @@ Each session runs one tuple: export chain, import chain, inbound prefix limits, 
 | `HoldReleased` | No export hold outlives its generation. A fail-stop, or a rollback that left a session behind, keeps it, because the daemon exits. |
 | `Progress` | An unfinished generation always has a next step. |
 
+`FailStop` also stands for a forced daemon stop during a generation or its
+rollback. An orderly shutdown waits for the owned runtime-config settlement to
+finish (`drain_runtime_config` in `src/main.rs`); a second signal or an
+expired settlement budget fences the owner and fails the process
+(`stop_waiting_on_signal` in `src/main.rs`;
+`RuntimeConfigSettlementWatchdog` in
+`crates/api/src/runtime_config_settlement.rs`). Once the daemon exits no
+session is live, so `FailStop` clears every session and the invariants do not
+constrain the holds and gates it leaves behind. A compensation that finishes
+while shutdown waits follows the ordinary unwind and rollback path.
+
 TLC explores two sessions through one reload (6,090,967 distinct states, up to swapping the two) and one session through two reloads (7,880,868). It also runs a one-session, one-reload import case (`ImportCase = TRUE`) that lets import policy and inbound limits vary; the other runs pin both to 0. The recipe fails if any action is never taken. Only the first reload adds or removes neighbors; the second keeps the set of the configuration in place. There are no other bounds and no trace-length cutoff.
 
 The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run. One session is enough to find every one of these faults, so these runs use that bound.
@@ -34,6 +45,7 @@ The recipe then removes one rule at a time, through `Dropped` or by editing a te
 | The old gate is removed last | `Paired` |
 | A port awaiting rebind keeps its gate | `Paired` |
 | Rollback restores the gate last | `Paired` |
+| Rollback restores the old gate, not the candidate one | `RolledBack` |
 | Rollback restores contents after the sessions | `Paired`, `Loaded` |
 | Rollback stops before contents and policies when a session did not return | `Paired`, `Loaded` |
 | All of the above except the frozen copy and the closing order, which is how reloads used to run | `Paired` |
@@ -102,9 +114,9 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 |---|---|
 | `Begin`, `Plan` | `plan_reload_peer_actions` in `src/config/mod.rs`; `resolve_reload_generation` in `src/peer_manager/generation.rs`; `binding_needs_replacement` in `src/peer_manager/unnumbered.rs`; `dynamic_policy_deferred` in `src/peer_manager/inbound.rs`; `peer_group_hot_cohort` in `src/peer_manager/policy.rs` |
 | `InPlace` | `dataset_change_needs_new_handles` in `src/peer_manager/generation.rs`, including its import-limits check; `PreparedDatasetGeneration::rebind` in `src/config/mod.rs` |
-| `Reject` | early returns of `apply_reload_generation_inner` and `apply_resolved_generation` in `src/peer_manager/generation.rs` |
+| `Reject` | early returns of `apply_held_reload_generation`, `apply_reload_generation_inner` and `apply_resolved_generation` in `src/peer_manager/generation.rs` |
 | `TakeHold`, `Release` | `hot_export_holds` in `src/peer_manager/lifecycle.rs`; `set_export_reload_holds` in `src/peer_manager/generation.rs`; `export_reload_held` in `crates/rib/src/manager/outbound_credit.rs` |
-| `OpenGate` | `conditional_set_with_bindings`, `pair_gates` and `install_conditional_advertisements` in `src/peer_manager/conditional.rs` |
+| `OpenGate` | `conditional_set_with_bindings`, `pair_gates` and `install_conditional_advertisements` in `src/peer_manager/conditional.rs`; `capture_conditional_advertisements_reading` takes the pre-publication tracker capture before `Publish` |
 | `InstallChain` | `apply_resolved_policy_snapshot_nested` in `src/peer_manager/policy.rs`; `update_import_policy_via` with `ImportLimitPair::for_install` in `src/peer_manager/lifecycle.rs` and `src/peer_manager/policy.rs` |
 | `Frozen` | `retirement_copy` in `crates/policy/src/datasets.rs`; retirement pins for both chains in `resolve_reload_generation` in `src/peer_manager/generation.rs` |
 | `Publish` | `PreparedDatasetGeneration::publish` and `StagedDatasetCommit::commit` in `src/config/mod.rs` |
@@ -114,8 +126,8 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `AddPeer` | `add_peer` in `src/peer_manager/lifecycle.rs` |
 | `Advance`, `Commit` | step order in `apply_resolved_generation` |
 | `CloseGate` | `reconcile_conditional_advertisements` after a commit and `restore_conditional_advertisements` after a rollback, both in `src/peer_manager/conditional.rs`. On success the model closes before `Release`; Rust releases the holds before the loop reconciles pending gates. `Applied` describes the settled model, not the instant Rust replies. |
-| `Fail`, `UndoSession`, `UndoFails`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `paired_import_limits` and `ImportLimitPair::for_install` in `src/peer_manager/lifecycle.rs`, `src/peer_manager/generation.rs` and `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
-| `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous` |
+| `Fail`, `UndoSession`, `UndoFails`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `reobserve_conditional_advertisement_datasets` and `restore_conditional_advertisements` in `src/peer_manager/conditional.rs` and `crates/rib/src/manager/conditional_advertisement.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `paired_import_limits` and `ImportLimitPair::for_install` in `src/peer_manager/lifecycle.rs`, `src/peer_manager/generation.rs` and `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
+| `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous`; a failed `end_import_retention_scope` or `commit_bfd_reload` in `apply_held_reload_generation` (`src/peer_manager/generation.rs`); a failed `GenerationSideEffects::restore_then_reject` (`src/reload.rs`); an operator-forced or budget fail-stop during shutdown (`drain_runtime_config`, `stop_waiting_on_signal` in `src/main.rs`; `RuntimeConfigSettlementWatchdog` in `crates/api/src/runtime_config_settlement.rs`) |
 | `Down`, `Reconnect`, `Accept` | session events outside the generation; for a crashed session task, `handle_session_task_exit` in `src/peer_manager/notifications.rs`, which may delay `Reconnect` until a rollback ends |
 | `Rebind` | `run_due_reconciles` in `src/peer_manager/mod.rs`; `reconcile_unnumbered` and `install_binding_gate` in `src/peer_manager/unnumbered.rs` |
 | `Reload` in `Datasets` | `StagedDatasetCommit::commit` and `DatasetRollback::restore` in `src/config/mod.rs`; `DatasetHandle::refresh_batch` in `crates/policy/src/datasets.rs` |
@@ -129,17 +141,20 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 |---|---|
 | A replaced session starts with nothing of ours at the neighbor (`ReplacePeer`, `Reconnect`). | None. A neighbor that keeps stale routes over a graceful restart holds the old ones until End-of-RIB. |
 | A dataset evaluation sees loads and stores whole and in the order of the steps (`Datasets`). | None. No test explores weaker memory orderings. |
+| A daemon stop during a generation or its rollback leaves no live session for the invariants to constrain. | `drain_runtime_config` waits for the owned settlement in `src/main.rs`; `stop_waiting_on_signal` and `RuntimeConfigSettlementWatchdog::wait_until_idle_or_fail_stop` fence and fail-stop a forced or over-budget wait. The model's `FailStop` is that exit. |
 
 ## Left out
 
 - Routes, policy verdicts and wire bytes. A mixed tuple or import pair is reported even when it would export the same routes or admit the same prefixes.
 - What an import policy or inbound limit does to routes already accepted. `ImportLoaded` checks that the import chain, its limits and the contents it reads belong together, not which route they admit.
 - Catalog edits, config transactions and peer group changes, which use the same gate-then-chain order.
-- Condition observation and settle time of conditional advertisements. The gate is one versioned value plus the contents that its `advertise_policy` or `condition_policy` reads. After contents change in place, the code keeps a condition's last decision until it observes the condition again and `settle_time` passes; the model applies the new contents at once.
+- Condition observation and settle time of conditional advertisements. The gate is one versioned value plus the contents that its `advertise_policy` or `condition_policy` reads. After contents change in place, the code keeps a condition's last decision until it observes the condition again and `settle_time` passes; the model applies the new contents at once. On a rejected dataset reload the code captures the condition trackers before publishing the new contents (`capture_conditional_advertisements_reading`), re-observes after the publication, and restores that capture after the contents and chains return (`restore_conditional_advertisements`; a definition the failed generation neither replaced nor published a dataset for keeps its live state). The model's `CloseGate` restores the prior gate and `UndoContents` restores the contents, without decisions or deadlines; an unacknowledged capture is `FailStop`.
 - Batching of the policy walk. Sessions take their chains one at a time in any order, which allows every batch order.
 - Individual policy walks within one export. The RIB takes one dataset snapshot across the active `advertise_policy` predicates and the export chain before it evaluates any of them. `Datasets` models the shared read, not the number or order of predicates. Condition observation remains separate.
 - Memory ordering. `Datasets` makes every load and store atomic and visible at once; it checks the order of the steps, not the fences in the code.
 - A closing gate install that fails and is retried later. The code keeps both gates until the retry; the model closes them before the generation ends.
 - A dynamic member that gives way to a static neighbor added at its address. The code holds and pins it like a replaced session, and an undone reload leaves the router to connect again.
 - `retain_pre_policy`, which does not change what a session accepts or exports. A reload turns it off after its last step that can fail.
+- Static link-local address reservations and dynamic saved requests kept through a reload: `admission_hold` and `unnumbered_reload_preflight` in `src/reload.rs`, `preflight_reload_generation`, `generation_held` and `release_generation_hold` in `src/peer_manager/unnumbered.rs`, and `take_dead_lettered_pending` moved after the commit in `src/peer_manager/generation.rs`. They govern which later learned accepts or reconnects are admitted, not which configuration a live session runs; saved requests across config changes are in the [neighbor model](../neighbor-run-state/README.md).
+- Outbound prefix maxima and the listener inbound inventory that the reload route stages outside the peer manager (`reload_generation_route` and `GenerationSideEffects::restore_then_reject` in `src/reload.rs`). A rejected or compensated generation restores them; a failed restore is `FailStop`. Neither changes the session tuple the model checks.
 - Time, and progress under a RIB that never replies.

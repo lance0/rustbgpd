@@ -582,7 +582,11 @@ async fn retried_abort_keeps_the_displaced_members_disable() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("refused by the test"), "{error}");
+    let mut second = router(&daemon.peers, &daemon.rib_tx).await;
+    let live = daemon.info().await;
+    assert!(live.is_dynamic && live.enabled);
     Box::pin(daemon.abort("undo")).await.unwrap();
+    assert!(second.table().await.is_none());
     let info = daemon.info().await;
     assert!(!info.is_dynamic && !info.enabled);
     assert!(info.graceful_shutdown_advertise_intent);

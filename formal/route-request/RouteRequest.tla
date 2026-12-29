@@ -77,6 +77,20 @@ Plain(p) ==
     IF ~p.ready /\ p.hold = "selection" THEN [p EXCEPT !.deferred = TRUE]
     ELSE Request(p, p.installed)
 
+\* An operator refresh asks for every family not behind the peer's ORF
+\* gate. It marks the owed answer without changing installed, waiting for
+\* an RTC membership or reopening an unrequested ORF family. Omit =
+\* "operator" restores counting it as the peer's own request.
+Operator(p) ==
+    IF p.open THEN
+        [p EXCEPT !.dirty = TRUE,
+                  !.answer = @ \/ ~p.initial,
+                  !.used = IF p.hold = "rtc" THEN @ ELSE p.installed]
+    ELSE
+        [p EXCEPT !.open = TRUE,
+                  !.dirty = TRUE,
+                  !.answer = @ \/ ~p.initial]
+
 \* Decide at release: a family still withheld has no initial table. Its
 \* empty EoR precedes the queued answer. If it unlocked first, the request
 \* supplies that table instead. The observer owes a pair only in case one.
@@ -162,6 +176,7 @@ Step(i, p) ==
           \/ /\ p.open /\ \E k \in Permit : Set(i, Touch(p, k))
           \/ /\ ~p.ready /\ Set(i, Unlock(p))
     \/ /\ Run # "group" /\ Set(i, Plain(p))
+    \/ /\ Run # "group" /\ (p.open \/ Omit = "operator") /\ Set(i, Operator(p))
     \/ /\ Run = "flap"
        /\ \E k \in IF p.kind = "plain" THEN {"rtc", "orf"} ELSE {"plain"} :
              Set(i, Open(k, "none", TRUE, p.wire, TRUE))
@@ -186,6 +201,7 @@ Withdrawn == \A i \in Clients : LET p == peers[i] IN
     /\ (Run = "group" => (p.adj \ Want(p, table)) \subseteq p.residue)
     /\ (~p.dirty => p.adj \subseteq Want(p, table))
 Closed == \A i \in Clients : ~peers[i].asked => peers[i].adj = {}
+Gated == \A i \in Clients : ~peers[i].asked => ~peers[i].open /\ ~peers[i].answer
 Ordered == \A i \in Clients : ~peers[i].early /\ ~peers[i].gap
 SeparateAnswer == \A i \in Clients : LET p == peers[i] IN
     p.bracketDue => ~Serve(Serve(p)).bracketDue

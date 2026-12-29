@@ -272,17 +272,27 @@ theorem at_most_three (rq : List Request) (peer : Asn) : prepends rq peer ≤ 3 
 
 /-! ## What the client receives -/
 
-/-- The path is the member's path behind at most three more copies of the
-member's own AS number. The route server's is not added. -/
+/-- The path is the staged path behind at most three more copies of the
+member's own AS number from before export policy. The route server's AS number
+is not added. -/
 theorem delivered_path {rs peer : Asn} {received : Tags} {staged out : Route} {member : Asn}
-    {rest : List Asn} (hp : staged.path = member :: rest)
+    (hm : staged.memberAsn = some member)
     (h : deliver (some rs) peer received staged = some out) :
     ∃ n ≤ 3, out.path = List.replicate n member ++ staged.path := by
   simp only [deliver, verdict, Option.map_eq_some_iff] at h
   obtain ⟨n, hn, rfl⟩ := h
-  refine ⟨n, ?_, by simp [prependMember, hp]⟩
+  refine ⟨n, ?_, by simp [prependMember, hm]⟩
   split at hn <;> cases hn
   exact at_most_three _ _
+
+/-- With both mechanisms, the control copies come first, then the explicit
+export-policy prepend, then the member's original path. -/
+theorem export_prepend_order :
+    (deliver (some 65000) 65001
+      { standard := [], large := [⟨65000, 102, 65001⟩] }
+      { path := [64496, 65010, 64510], tags := ⟨[], []⟩, memberAsn := some 65010 }).map
+        (·.path) = some [65010, 65010, 64496, 65010, 64510] := by
+  decide
 
 /-- No control tag is left, and every other community stays in its place. -/
 theorem delivered_tags {rs peer : Asn} {received : Tags} {staged out : Route}
@@ -322,9 +332,9 @@ theorem delivered_asks_nothing {rs peer : Asn} {received : Tags} {staged out : R
 theorem untagged_unchanged {rs peer : Asn} {received : Tags} {staged : Route}
     (hr : received.requests rs = []) (hs : staged.tags.scrub rs = staged.tags) :
     deliver (some rs) peer received staged = some staged := by
-  have : prependMember 0 staged.path = staged.path := by
-    simp only [prependMember]; split <;> simp_all
-  simp [deliver, verdict, announced, prepends, hr, hs, this]
+  have hp : prependMember 0 staged.memberAsn staged.path = staged.path := by
+    cases staged.memberAsn <;> simp [prependMember]
+  simp [deliver, verdict, announced, prepends, hr, hs, hp]
 
 /-- A session with the feature off gets the route as it is. -/
 theorem off_is_transparent (peer : Asn) (received : Tags) (staged : Route) :

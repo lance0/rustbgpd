@@ -102,26 +102,34 @@ def Tags.scrub (rs : Asn) (t : Tags) : Tags where
   standard := t.standard.filter fun c => ¬ c.scrubbed rs
   large := t.large.filter fun c => ¬ c.scrubbed rs
 
-/-- What is sent. `path` is the leading `AS_SEQUENCE`, the announcing member
-first, because the route server does not insert its own AS number. -/
+/-- What is sent. `path` is the route after export policy, starting with the
+leading `AS_SEQUENCE` (the announcing member first when export policy adds no
+prepend), because the route server does not insert its own AS number.
+`memberAsn` is the announcing member's leftmost ASN from before export policy,
+or `none` when no prepend applies (an empty path or an `AS_SET` first segment). -/
 structure Route where
   path : List Asn
   tags : Tags
+  memberAsn : Option Asn
   deriving DecidableEq, Repr
 
-/-- "Prepending inserts the announcing member's own leftmost ASN." -/
-def prependMember (n : Nat) (path : List Asn) : List Asn :=
-  match path with
-  | [] => []
-  | member :: _ => List.replicate n member ++ path
+/-- "Control prepends repeat the announcing member's leftmost ASN from before
+export policy. Those copies come first, followed by any explicit export-policy
+prepend and then the original path." -/
+def prependMember (n : Nat) (member : Option Asn) (path : List Asn) : List Asn :=
+  match member with
+  | none => path
+  | some asn => List.replicate n asn ++ path
 
 /-- What one client receives. `rs` is `none` on a session with
 `rs_control_communities` off. The tags of the member's route decide, before
-export policy; `staged` is that route after export policy. -/
+export policy; `staged` is that route after export policy, and its `memberAsn`
+is the announcing ASN from before export policy. -/
 def deliver (rs : Option Asn) (peer : Asn) (received : Tags) (staged : Route) : Option Route :=
   match rs with
   | none => some staged
   | some rs => (verdict rs received peer).map fun n =>
-    { path := prependMember n staged.path, tags := staged.tags.scrub rs }
+    { path := prependMember n staged.memberAsn staged.path, tags := staged.tags.scrub rs,
+      memberAsn := staged.memberAsn }
 
 end RsControl

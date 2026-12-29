@@ -17,7 +17,7 @@ The spec is written from the text of [draft-ietf-sidrops-aspa-verification-34](h
 | 5.5, 5.6 steps 4 to 6 | `verifyRamps`: Invalid if the maximum ramps are shorter than the path together, Unknown if the minimum ramps are, otherwise Valid. The down-ramps are 0 for an upstream path |
 | 5.5, 5.6 | `Relation.direction`: downstream for a route from a provider, upstream for all others |
 
-Only our [documentation](../../docs/reference/aspa-conformance.md#validation-procedures-draft-ietf-sidrops-aspa-verification-34) specifies which invalid hop to report and the default without a configured role: upstream with the neighbor-AS check.
+Only our [documentation](../../docs/reference/aspa-conformance.md#validation-procedures-draft-ietf-sidrops-aspa-verification-34) specifies which invalid hop to report and the default without a configured role: upstream with the neighbor-AS check. The verifier also skips that check when the neighbor ASN is unknown, which happens for a peer known only as `AS_TRANS` (ADR-0049); the model has no absent-neighbor input.
 
 ## Proofs
 
@@ -52,5 +52,5 @@ The proofs are about the model. The replay is what connects it to Rust, and it s
 
 - the RTR side: ASPA records on the wire, sessions, expiry and the merge of tables from several caches, including AS 0 removal; see [the conformance page](../../docs/reference/aspa-conformance.md);
 - local policy: what rustbgpd does with a verdict, its rank in the best-path order, and the revalidation of routes after a table changes;
-- how the path and the context are made: `AS4_PATH` reconstruction, AS confederations, the limit to IPv4 and IPv6 unicast on eBGP, and the checks that treat a route as withdrawn before validation (section 5.1);
+- how the path and the context are made: `AS4_PATH` reconstruction, AS confederations, the limit to IPv4 and IPv6 unicast on eBGP, the absent neighbor ASN of a peer known only as `AS_TRANS`, and the checks that treat a route as withdrawn before validation (section 5.1);
 - the choice of a procedure per prefix on a Complex session (section 6.4).

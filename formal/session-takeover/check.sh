@@ -81,6 +81,7 @@ start reject takeover-keeps-old-settings TakesEdit '"compare-settings"' "$member
 start reject older-half-open-wins TakesNewer '"same-side"'
 start reject silent-newer-wins WaitsForOpen '"same-side"' "$member"
 start reject silent-candidate-stays TakesNewer '"renew-candidate"'
+start reject ended-candidate-stays TakesNewer '"renew-ended"'
 start reject silent-reconnect-stays TakesNewer '"renew-reconnect"'
 start reject unanswered-dial-stays TakesNewer '"unanswered-dial"'
 start reject enabled-member-stays Recovers '"remove-enabled"' "$member"

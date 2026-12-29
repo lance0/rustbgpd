@@ -107,4 +107,15 @@ start drop confirmed-checks-sources Explained
 start drop start-checks-sources Restored
 
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+
+# The undo stopped partway: an accepted document that stops validating makes
+# the undo write the running config, and a start keeps it only when the
+# recorded digest matches. These runs are sequential so no new TLC worker
+# shares the machine with the runs above.
+model=formal/config-transaction/UndoStop
+module=UndoStop
+(accept undo-stop '' Stop) || failed=1
+(drop undo-fallback Resumed) || failed=1
+(drop undo-digest RefusedStart) || failed=1
+(drop keep-before-restore KeptBackup) || failed=1
 exit "$failed"

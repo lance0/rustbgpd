@@ -309,6 +309,53 @@ mod proofs {
                     .unwrap_or(0)
                     == 0);
     }
+
+    // Error text is discarded; keep formatting out of the codec proof.
+    fn discard_message(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    // One membership, possibly truncated. The bits after the prefix in
+    // the last octet must be zero; the decoder must not just clear them.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(6)]
+    fn rtc_length() {
+        let bytes: [u8; 6] = kani::any();
+        let bits = bytes[0];
+        let available: usize = kani::any();
+        kani::assume(available <= 5 && available <= usize::from(bits.div_ceil(8)));
+        let decoded = decode_rtc_nlri(&bytes[..=available]);
+        let padding = (8 - bits % 8) % 8;
+        let valid = bits == 0
+            || ((32..=96).contains(&bits)
+                && usize::from(bits) <= available * 8
+                && bytes[available] & ((1_u8 << padding) - 1) == 0);
+        assert!(decoded.is_ok() == valid, "RTC NLRI acceptance");
+        if let Ok(entries) = decoded {
+            kani::cover!(bits == 33, "partial route target");
+            assert!(entries.len() == 1 && entries[0].prefix_len == bits);
+            let mut value = [0_u8; 16];
+            value[4..4 + available].copy_from_slice(&bytes[1..=available]);
+            assert!(entries[0].value_u128() == u128::from_be_bytes(value));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(8)]
+    fn old_rtc_prefix_length() {
+        // Dropping the origin-AS minimum admits a padded one-bit field.
+        let bytes = [1_u8, 0x80];
+        let bits = bytes[0];
+        let accepted = bits <= 96
+            && usize::from(bits) <= 8 * (bytes.len() - 1)
+            && bytes[1].trailing_zeros() >= 7;
+        assert!(
+            accepted == decode_rtc_nlri(&bytes).is_ok(),
+            "short RTC prefix accepted"
+        );
+    }
 }
 
 #[cfg(test)]

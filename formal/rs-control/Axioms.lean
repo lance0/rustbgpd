@@ -34,4 +34,5 @@ import RsControl.Proofs
 #print axioms RsControl.requests_are_scrubbed
 #print axioms RsControl.delivered_asks_nothing
 #print axioms RsControl.untagged_unchanged
+#print axioms RsControl.export_prepend_order
 #print axioms RsControl.off_is_transparent

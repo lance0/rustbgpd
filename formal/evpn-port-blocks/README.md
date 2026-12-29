@@ -78,6 +78,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - STP states, a carrier that returns, and flood flags that a kernel reports only in part or never.
 - The vote of the VLANs on a trunk. Its result is the role `split`: one VLAN needs suppression and another needs flooding.
 - A segment without a bound interface, which acts on all ports of its bridge.
+- A BUM row whose instance was deleted or moved to another bridge. On a VLAN-aware bridge with no VLAN inventory the reconciler clears the row's ports and reports `NotReady`; a stale row does not suppress. The model assumes the role's row and the instance table agree.
 
 ## Action map
 

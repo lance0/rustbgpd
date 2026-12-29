@@ -4119,6 +4119,97 @@ fn encode_as_path(as_path: &AsPath, buf: &mut Vec<u8>, four_octet_as: bool) {
         }
     }
 }
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Error text is discarded; keep formatting out of the framing proof.
+    fn discard_message(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    // Any buffer through 8 octets. Compare the splitter with RFC 4271
+    // flags, type and one- or two-octet length framing, and require an
+    // error to leave the buffer unchanged.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(12)]
+    fn split_attribute_length() {
+        let bytes: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let input = &bytes[..len];
+        let mut buf = input;
+        let decoded = split_next_attribute(&mut buf);
+        let expected = expected_attribute(input);
+        kani::cover!(decoded.is_ok(), "accepted attribute framing");
+        assert!(decoded.is_ok() == expected.is_some(), "attribute framing");
+        match decoded {
+            Ok((flags, type_code, value)) => {
+                let (want_flags, want_type, want_value, want_rest) = expected.unwrap();
+                assert!(flags == want_flags && type_code == want_type);
+                assert!(value == want_value);
+                assert!(buf == want_rest);
+            }
+            Err(_) => assert!(buf == input, "error changed buffer"),
+        }
+    }
+
+    fn expected_attribute(input: &[u8]) -> Option<(u8, u8, &[u8], &[u8])> {
+        if input.len() < 2 {
+            return None;
+        }
+        let flags = input[0];
+        let type_code = input[1];
+        let extended = (flags & attr_flags::EXTENDED_LENGTH) != 0;
+        let header_len = 2 + if extended { 2 } else { 1 };
+        if input.len() < header_len {
+            return None;
+        }
+        let value_len = if extended {
+            usize::from(u16::from_be_bytes([input[2], input[3]]))
+        } else {
+            usize::from(input[2])
+        };
+        if input.len() - header_len < value_len {
+            return None;
+        }
+        Some((
+            flags,
+            type_code,
+            &input[header_len..header_len + value_len],
+            &input[header_len + value_len..],
+        ))
+    }
+
+    // Negative control: ignoring EXTENDED_LENGTH admits a truncated value.
+    fn split_one_octet_length(buf: &mut &[u8]) -> Option<(u8, u8, usize)> {
+        if buf.len() < 3 {
+            return None;
+        }
+        let flags = buf[0];
+        let type_code = buf[1];
+        let value_len = usize::from(buf[2]);
+        if buf.len() - 3 < value_len {
+            return None;
+        }
+        *buf = &buf[3 + value_len..];
+        Some((flags, type_code, value_len))
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(8)]
+    fn old_attribute_length() {
+        let bytes = [attr_flags::EXTENDED_LENGTH, 0, 0, 0xff, 0];
+        let mut old_buf: &[u8] = &bytes;
+        let old = split_one_octet_length(&mut old_buf);
+        let mut real_buf: &[u8] = &bytes;
+        let real = split_next_attribute(&mut real_buf);
+        assert!(real.is_err());
+        assert!(old.is_none(), "extended length ignored");
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

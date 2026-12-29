@@ -78,9 +78,9 @@ mapping is manual. The overtake tests live in `tests/inbound_overtake.rs`.
 | `CanPass`, `Dispatch`, `Admit` | `mod.rs`: `take_overtake`, `drain_primary_unit`, `run_actor`, `admit_fifo`; `parked_primaries.rs`: `small_head`, `take_candidate`, `admitted`, `put_classified` |
 | `Apply`, `Complete`, `Publish` | `mod.rs`: `handle_update`, `traced_route_chunk`; `peer_lifecycle.rs`: `handle_peer_up`, `handle_peer_down`; `route_refresh.rs`: `handle_route_refresh_request`, `resolve_end_of_rib_with_readiness` |
 | `Best` | `../best_path.rs`: `stale_tier`, for the rank of long-lived stale paths |
-| `Begin`, `Independent` | `source_departure.rs`: `install_source_departure`, `SourceDeparture::independent_routes`; `graceful_restart.rs`: `RetentionPages::source_left` |
+| `Begin`, `Independent` | `source_departure.rs`: `install_source_departure`, `SourceDeparture::independent_routes`, `SourceDeparture::owns_no_key_of`; `graceful_restart.rs`: `RetentionPages::source_left` |
 | `Page`, `Finish` | `source_departure.rs`: `poll_source_departure_unit`, `select_departure_input_page`, `advance_source_departure`; `graceful_restart.rs`: `retention_page` |
-| `Send`, refresh answer | `eor_hold.rs`: `eor_holds`, `settle_eor_now`; `source_departure.rs`: `finish_source_departure_markers`; `route_refresh.rs`: `handle_route_refresh_request` |
+| `Send`, refresh answer | `eor_hold.rs`: `eor_holds`, `settle_eor_now`, `finish_source_departure_markers`; `route_refresh.rs`: `handle_route_refresh_request` |
 
 ## Bounds and exceptions
 
@@ -127,7 +127,11 @@ other input. The reference applies the change and then every arrival at
 once. The other machine keeps up to two such messages in an ordered window
 and lets later input pass them. After the commit they return to the front
 of the queue. Both A and B send routes, refresh, finish their tables,
-disconnect and return. A can also open and close a refresh window.
+disconnect and return. A can also open and close a refresh window. An
+operator's resend (`OperatorRefreshOutbound`) waits on the same request path
+as a peer refresh: `owe_operator_refresh` defers per-family answers with
+Enhanced Route Refresh, and `handle_refresh_peer_outbound` forces the resend
+otherwise. The model's single refresh message covers either source.
 
 - `Tables` compares the received tables, stale sets, policy, selection gate
   and both clients' tables when everything has settled.
@@ -144,7 +148,7 @@ disconnect and return. A can also open and close a refresh window.
 
 | Model | Rust |
 |---|---|
-| `Decision` | `first_group_order.rs`: `primary_intake_for`, `intake_for`, `reload_route_intake`, `marker_passes_retained_end`, `holds_earlier_input_of`, `first_group_writer_affects_peer` |
+| `Decision` | `first_group_order.rs`: `primary_intake_for`, `intake_for`, `reload_route_intake`, `ordered_peer`, `applies_before_writer`, `marker_passes_retained_end`, `holds_earlier_input_of`, `first_group_writer_affects_peer`; `intake.rs`: `resend`, `waits_beside_fifo` |
 | `Dispatch` with `shared` | `route_refresh.rs`: `take_refresh_cohort`; `first_group_order.rs`: `parked_head_applies` |
 | `Waiting`, `writer` | `first_group_build.rs`: `first_group_pending_writer` |
 | `Commit` | `first_group_order.rs`: `take_first_group_deferred_intent` |

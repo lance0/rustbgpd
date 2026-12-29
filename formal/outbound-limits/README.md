@@ -152,11 +152,11 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 | `Change` | `distribution/mod.rs` `distribute_changes`; `update_groups.rs` `defer_unsent_outbound_pass`, `capture_group_admitted_keys`, `record_group_recovery_refusal` |
 | `Resync`, `Recheck`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs` `assemble_group_resync`; `update_groups.rs` `clear_grouped_member_synced`; `outbound_prefix_limits.rs` `settle_limit_inventory`, `begin_limit_recheck`, `settle_limit_recovery` |
 | `Headroom` | `outbound_prefix_limits.rs` `recover_outbound_limit_headroom` |
-| `Eligible`, `StartPages` | `initial_member_replay.rs` `resync_reconcile_refusal`, `enroll_grouped_reconcile` |
+| `Eligible`, `StartPages` | `initial_member_replay.rs` `resync_reconcile_refusal`, `enroll_grouped_reconcile`, `prepare_initial_member_proof_page` |
 | `Page`, `EndPages` | `initial_member_replay.rs` `send_initial_member_page`, `sweep_initial_member_page`, `commit_initial_member_batch`, `complete_initial_member_replay`; `initial_member_replay/changes.rs` `record_initial_replay_changes` |
 | `Recover`, `Waits`, `Partial`, `RecoveryNext` | `outbound_prefix_limits.rs` `drain_outbound_limit_recovery`, `outbound_limit_recovery_ready`, `lift_for_limit_recovery`, `complete_outbound_limit_recovery`, `recovery_room`, `unsent_prefixes`, `stop_limit_recovery`; `route_refresh.rs` `send_route_refresh_response_with_readiness` |
 | `Split` | `update_groups.rs` `handle_peer_slow_state`; `update_groups/membership.rs` `recompute_update_group_inner` |
-| `Edit` | `outbound_prefix_limits.rs` `prepare_outbound_prefix_limits`, `tightened_outbound_limit`, `install_prepared_limits` |
+| `Edit` | `outbound_prefix_limits.rs` `prepare_outbound_prefix_limits`, `apply_outbound_prefix_limits`, `tightened_outbound_limit`, `install_prepared_limits` |
 | `Install`, `Unneeded` | `outbound_prefix_limits.rs` `install_outbound_limit`, `grouped_admitted_from_proof`, `outbound_limit_recovery_unneeded`; `initial_member_replay.rs` `recover_initial_member_replay` |
 
 ## Limits
@@ -168,7 +168,9 @@ prefix. A client that left its group and caught up stays readable and stays
 out; the [owed withdrawal model](../owed-withdrawals/README.md) covers private
 tables and moves between groups. The paged first table of a client that never
 joins a group is left out: `rewind_blocked_table` starts it over when a limit
-that withheld a prefix is raised or removed. `Marked` speaks about the end of a
+that withheld a prefix is raised or removed. `private_pages_allowed` also
+keeps a client with a configured or removed limit out of the private reload
+page path. `Marked` speaks about the end of a
 resync: if the withheld prefix goes away while the client is at its limit and
 nothing is pending, the mark stays until the next resync or until the client
 has room. Also left out are selection deferral, a pending ORF, sessions that

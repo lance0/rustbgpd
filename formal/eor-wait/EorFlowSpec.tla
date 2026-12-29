@@ -38,7 +38,11 @@ ValHold(m, pending) == pending /\ Omit # "fs-val" /\
 
 Selection(p, m) == [f \in DOMAIN selecting |-> (selecting[f] \ {p}) \cup
     (IF f \in Expected(p, m) THEN {p} ELSE {})]
-Release(next) == [f \in {g \in DOMAIN next : next[g] # {}} |-> next[f]]
+\* Each source only owns its own family's gate. A release keeps a dormant
+\* family of another source in `selecting` so its source can still arm it.
+Owned(p) == IF p = "a" THEN {"ip"} ELSE IF p = "b" THEN {"flow"} ELSE {}
+Release(next, owned) ==
+    [f \in {g \in DOMAIN next : (Omit # "sibling" /\ g \notin owned) \/ next[g] # {}} |-> next[f]]
 ArmedIn(s, f) == f \in DOMAIN s /\ s[f] # {}
 Armed(f) == ArmedIn(selecting, f)
 
@@ -100,7 +104,7 @@ Open(p, m) ==
     LET m1 == [mode EXCEPT ![p] = m]
         w1 == waiting \ (From(p) \ ({p} \X Owes(p, m)))
         s1 == IF p \notin Sources \/ m = "added" THEN selecting
-              ELSE Release(Selection(p, m))
+              ELSE Release(Selection(p, m), Owned(p))
     IN
     /\ mode' = m1
     /\ waiting' = w1
@@ -117,7 +121,7 @@ Close(p, why) ==
     /\ LET m1 == [mode EXCEPT ![p] = IF mode[p] = "added" THEN "deleted" ELSE why]
            w1 == IF why = "deleted" \/ clock # "running" THEN waiting \ From(p) ELSE waiting
            s1 == IF p \in Sources /\ Up(mode[p]) /\ mode[p] # "added"
-                 THEN Release(Selection(p, "down")) ELSE selecting
+                 THEN Release(Selection(p, "down"), Owned(p)) ELSE selecting
            r1 == rows \ From(p)
            v0 == IF p = "b" /\ <<"b", "flow">> \in rows
                  THEN [val EXCEPT !.pending = FALSE, !.feasible = FALSE]
@@ -175,7 +179,7 @@ End(p, f) ==
     /\ f \in Negotiated(p, mode[p])
     /\ LET w1 == waiting \ {<<p, f>>}
            s1 == IF f \in DOMAIN selecting /\ p \in selecting[f]
-                 THEN Release([selecting EXCEPT ![f] = @ \ {p}]) ELSE selecting
+                 THEN Release([selecting EXCEPT ![f] = @ \ {p}], {f}) ELSE selecting
        IN
        /\ waiting' = w1
        /\ selecting' = s1
@@ -292,6 +296,9 @@ Next == IF Run = "mutual-flowspec" THEN MutualFlowSpec /\ UNCHANGED injected ELS
 
 RosterOnly == [][(\E p \in Peers \ Sources : mode'[p] # mode[p]) =>
                  UNCHANGED selecting]_selecting
+SiblingGate == [][\A p \in Sources : mode'[p] # mode[p] =>
+    \A f \in DOMAIN selecting \ Owned(p) :
+        f \in DOMAIN selecting' /\ selecting'[f] = selecting[f]]_selecting
 RoutesFirst == ~client.gap
 SelectionResumes == \A f \in Families :
     Armed(f) => \E p \in Sources : f \in Owes(p, mode[p])

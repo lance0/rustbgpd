@@ -1,7 +1,8 @@
 # Paced RIB work
 
-`just check-paced-work` runs TLC on the RIB's event ordering, completion and
-repeated refresh-start rules. A lone per-client-best build finishes if its
+`just check-paced-work` runs TLC on the RIB's event ordering, completion,
+repeated refresh-start, join proof-walk and cohort-rejoin rules. A lone
+per-client-best build finishes if its
 outstanding repairs fit one priority burst. Above that budget the actor bounds
 the pause, not the time to finish. The check distinguishes access to a turn
 from completion under endless changes. This is an optional local check.
@@ -51,8 +52,12 @@ successive ages (clean, new, older, saturated). A scan restart doesn't count
 as writer progress. `FallbackRecorded` requires a matching recorded cause
 at entry to the one-turn path, before that work can finish. The driver
 mutates temporary copies: restart age on redirect, remove the replay refresh
-rule, omit fallback accounting. Each must fail its own invariant with TLC
-exit 12. These checks cover the model, not the Rust metrics registry.
+rule, omit fallback accounting, make the proof seek inclusive, stop before the
+last prefix, never mark the walk complete, finish a rejoining member at the
+current cursor, reset the shared scan or keep a rejoining session's old rows.
+Each must fail its own invariant with TLC exit 12, except the never-complete
+walk, which must show a `Completes` cycle (exit 13). These checks cover the
+model, not the Rust metrics registry.
 
 ## Repeated refresh starts
 
@@ -120,12 +125,14 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   that one meets only open batches and the other only boundaries. Whenever
   `b` ends, a new client takes its place. The changed keys fit the log, so
   no restart can end a replay. `a` still ends, because a boundary serves
-  the first replay in the queue that is owed a catch-up. The model gives
-  each client its own scan. It does not model the shared proof walk or the
-  log between a shared scan and its readers. In Rust, a scan can offer a
-  reader its whole pass before its first send turn. The reader can then
-  take a catch-up. Log pages that were unread when the turn started do not
-  count toward the unfinished-page limit, but each turn counts at least one. The
+  the first replay in the queue that is owed a catch-up. This run gives
+  each client its own scan and does not model the log between a shared scan
+  and its readers; the isolated JoinProof and CohortRejoin runs below cover
+  the proof page cursor and a returning member's lap end. In Rust, a scan
+  can offer a reader its whole pass before its first send turn. The reader
+  can then take a catch-up. Log pages that were unread when the turn started
+  do not count toward the unfinished-page limit, but each turn counts at least
+  one. The
   [steady-change tests](../../crates/rib/src/manager/tests/first_group_build/rs_cohort_work/shared_scan/steady_changes.rs)
   cover that case.
 * **Per-client best:** after discovery, two crowded keys need repeated
@@ -170,6 +177,45 @@ front of the queue, stops counting unfinished turns, or takes away
 the share of the pass. Shortening the
 normal interval must violate `FairShare` (exit 12).
 Handing off a reload on its first overflow must violate `Recorded`.
+
+## Join proof and cohort rejoin
+
+Two isolated runs cover steps that the completion runs leave out.
+
+[JoinProof](JoinProof.tla) models a grouped single-best join's proof walk over
+three ordered prefixes with a one-row page, the smallest legal page. Each page
+visits the next prefix strictly after the last checked one; a page after the
+last prefix marks the walk complete. `NoRevisit` requires one visit per prefix
+and `ProofExact` requires every prefix when the walk ends. `Completes` requires
+the walk to finish under weak fairness. The inclusive-seek control visits the
+last checked prefix again, the skip-last control finishes with two prefixes,
+and the never-complete control cycles after the last prefix. In Rust,
+`prepare_initial_member_proof_page` uses `AdjRibOut::unicast_prefixes_after`,
+which seeks strictly after the cursor and keys each prefix at path ID zero.
+The old inclusive `iter_ordered_from` seek could not advance past the last
+prefix with a one-row page. The
+[one-row tests](../../crates/rib/src/manager/tests/one_row_pages.rs) cover the
+walk.
+
+[CohortRejoin](CohortRejoin.tla) models two members on one circular cohort
+scan over three ordered prefixes, one row per page. Each boundary is a shard
+boundary and the table is stable. A real join inside a shard can revisit its
+suffix when rounding up to the next boundary; `NoRepeat` does not cover that
+case or a rehash. Member `b` leaves and its
+new session joins again in one action between two pages, within the first
+pass; member `a` stays. The returning session starts empty and completes one
+full lap after the current cursor. `NoRepeat` requires no prefix twice in a
+member's pass; `ExactJoined` requires every prefix in both tables when both
+finish. Controls finish the returning session at the current cursor, reset the
+shared cursor while `a` stays, or keep `b`'s old rows. In Rust,
+`join_cohort_scan` sets the lap end from `cohort_replay_lap_end` (one lap
+later) and its `seq` at the log tail; `leave_cohort_scan` keeps the scan while
+another rider remains. The
+[cohort test](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/per_client_best/cohort.rs)
+leaves and rejoins a member within a turn and compares every table with a
+one-turn join; the
+[walk test](../../crates/rib/src/manager/tests/first_group_build/rs_cohort_work.rs)
+checks a departure, a joiner and a rewind keep one walk.
 
 ## Where the rules come from
 
@@ -237,6 +283,8 @@ and bounds when the corresponding owner changes.
 | `Recover`, `Reconcile`, `Redirect` | `initial_member_replay.rs`: `recover_initial_member_replay`, `coalesce_rewind`, `move_blocked_policy_member`, `enroll_grouped_reconcile`, `replay_writer_current` |
 | `Retry`, `Overflow`, `Note`, `Whole` | `first_group_build.rs`: `advance_first_group_build_inner`, `count_founder_overflow`, `authoritative_registration_due`, `restart_reload_overflow`, `retire_reload_build`; `initial_member_replay.rs`: `note_paced_fallback`, `recover_initial_member_replay` |
 | `Owed`, `CatchUpTurn`, `Borrows`, `Clients` | `initial_member_replay.rs`: `catch_up_owed`, `catch_up_initial_member`, `catch_up_unfinished`, `service_initial_member_replay` |
+| `JoinProof` pages | `initial_member_replay.rs`: `prepare_initial_member_proof_page`, `join_cohort_scan`; `../adj_rib_out.rs`: `unicast_prefixes_after` |
+| `CohortRejoin` pages | `initial_member_replay.rs`: `join_cohort_scan`, `leave_cohort_scan`, `next_cohort_page`; `../loc_rib.rs`: `cohort_replay_lap_end`, `cohort_replay_lap_reached` |
 | `Input`, `Serve`, `Shared`, `Access` | `mod.rs`: `run_actor`, `drain_ready_updates`; `initial_member_replay.rs`: `service_initial_member_replay`, `advance_initial_member_replay`; `initial_member_replay/changes.rs`: `take_ordered_turn`, `push`; `first_group_build.rs`: `advance_busy_first_group` |
 | `RankInput`, `RankPoll` | `first_group_build/pcb.rs`: `FirstGroupPcb::advance`, `discard`, `finish_turn`; `first_group_build.rs`: `pcb_burst_due`; `../loc_rib.rs`: `registration_candidate_queued` |
 | `ReloadInput`, `ReloadPoll` | `first_group_build.rs`: `first_group_outrun`, `advance_first_group_page`, `commit_authoritative_reload`; `update_groups/reload_comparison.rs`: `walked`, `reload_comparison_settled` |

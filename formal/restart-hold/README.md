@@ -1,9 +1,11 @@
 # What a client keeps during a planned restart
 
-`just check-restart-hold` runs [RestartHold.tla](RestartHold.tla) with TLC.
-It needs Java and uses the [shared runner](../tlc.sh). This is the sending
-side of Graceful Restart. The [retention model](../gr/README.md) checks the
-receiving side.
+`just check-restart-hold` runs [RestartHold.tla](RestartHold.tla) and
+[PrepareRestart.tla](PrepareRestart.tla) with TLC. It needs Java and uses the
+[shared runner](../tlc.sh). RestartHold is the sending side of Graceful
+Restart. The [retention model](../gr/README.md) checks the receiving side.
+PrepareRestart checks the planned restart's preparation gate and its restart
+marker. All runs are sequential, so the two models never share TLC workers.
 
 A writer accepted a replacement for a blackhole route. Did the client read
 it before the connection ended? The RIB cannot tell. The model keeps three
@@ -118,3 +120,71 @@ Only our documentation requires `InjectedKept`, `SpareKept`, `LearnedKept`, `For
 | `LearnedKept` | Our own documentation only: the RFC notes for FlowSpec |
 | `ForceWoken` | Our own documentation only: the resolved [known issue](../../docs/reference/known-issues.md) for a resend during a restart release, and [RIB lifecycle](../../docs/reference/rib-lifecycle.md#session-comes-up). Tests: `a_force_arriving_after_enrollment_retries_on_the_dirty_ring`, `immediate_orf_mid_stage_is_handed_to_the_resync_tick` |
 | `DebtOutlivesHold` | Our own documentation only: the resolved [known issue](../../docs/reference/known-issues.md) for a dataset refresh during a restart hold, and [RIB lifecycle](../../docs/reference/rib-lifecycle.md#session-comes-up). Tests: `a_held_change_leaves_the_owed_table_of_the_other_family`, `a_held_change_leaves_rows_owed_after_a_send_in_the_hold` |
+
+## Prepared restart and its marker
+
+`PrepareRestart.tla` models `PrepareRestart`, its marker check, the gate's
+clear/cancel/expiry, and the stop's marker publication and renewal. The gate
+starts clear (`init`). A prepare request first clears any earlier preparation
+(`DaemonGate::begin_prepare_restart`); its marker check
+(`check_restart_marker` -> `GrRestartMarkerStore::check_writable`) refuses a
+directory at the real marker entry, writes and removes the spare
+`gr-restart-check.toml` twice, and returns Ok when a write renamed its file
+even if its directory sync failed. Only a successful check arms the
+preparation (`DaemonGate::prepare_restart`). Failure, a timeout, a later
+request, a cancel, an expiry, or shutdown clears it.
+
+At stop, `take_shutdown_preparation` clears the gate and honors the
+preparation only for a signal stop while it is live. The stop publishes the
+marker (`publish_gr_restart_marker_with_fallback` ->
+`GrRestartMarkerStore::write_inner_with_sample`) and renews it
+(`renew_gr_restart_marker`). A write that renamed the marker before failing
+its directory sync has `visible_outcome` Some and counts as written and as
+renewed. Without confirmation of a visible renewal, `main.rs` clears
+`restart_prepared` and sends the ordinary Cease. A timeout does not prove
+that the disk write stopped or that no marker exists.
+
+The model checks:
+
+- `LateFailure`: a stop keeps routes only when both the initial publication
+  and the renewal left a visible marker. The marker may become a directory or
+  another failed write after preparation, or between the initial publication
+  and the renewal. A late failure therefore sends the Cease, not kept routes.
+- `VisibleSuccess`: a visible postrename result counts as success at both
+  marker writes. With a live preparation on a signal stop, an `ok` or
+  `visible` initial publication and an `ok` or `visible` renewal keep the
+  routes, including when the directory sync failed after the rename.
+- `FailedCheckClears`: a failed or timed-out marker check leaves no earlier
+  preparation in force.
+- `CancelClears` and `StopClears`: cancel and any stop clear the gate
+  immediately, so a canceled preparation or a second request cannot survive
+  into the stop.
+- `KeptNeedsSignal`: only a signal stop can keep routes; the Shutdown RPC and
+  other non-signal stops send the Cease.
+- `PreparedAtStop`: an expired preparation is not treated as live at stop,
+  so it also sends the Cease.
+
+The script requires counterexamples for eight faults: keeping routes without a
+visible final marker, treating a visible initial publication or a visible
+renewal as failure, letting a failed check or a cancel or a stop keep an
+earlier preparation, letting the Shutdown RPC honor a preparation, and
+treating an expired preparation as live.
+
+The model assumes one preparation gate and folds the generation-bound
+publication and its generationless fallback into one initial outcome. It does
+not model concurrent prepare requests (the gate's `latest_request` guard is
+left to `prepare_restart_that_is_refused_or_canceled_prepares_nothing` and
+`a_slow_prepare_restart_does_not_undo_a_later_request`), the marker's file
+format and clock authority, the five-second check timeout scheduling, or
+which neighbors plain graceful restart closes without a NOTIFICATION
+(`prepared_restart_neighbor`; the notification-GR and non-GR cases stay in
+[`tests/grpc_failure_exit_code.rs`](../../tests/grpc_failure_exit_code.rs)).
+It also leaves the slow-stop renewal timing (`renewed_restart_marker_counts_from_the_second_write`)
+and the fallback outcome unit tests in `src/main.rs`.
+
+| Rule | Source |
+|---|---|
+| `LateFailure` | [API reference](../../docs/reference/api.md) for `PrepareRestart`'s `FAILED_PRECONDITION`, and `prepare_restart_changes_only_the_next_signal_stop` ("marker becomes a directory after preparation"); `renewed_restart_marker_counts_from_the_second_write` |
+| `VisibleSuccess` | `write_inner_with_sample` (`visible_outcome: renamed.then_some(outcome)`), `publish_gr_restart_marker_with_fallback`, `renew_gr_restart_marker`, and `check_writable`. Tests: `generationless_postrename_failure_reports_visible_uncertain_marker`, `gr_restart_marker_postrename_failure_exposes_only_complete_v3`, `fallback_postrename_failure_reports_visible_generationless_marker`, `restart_marker_check_finds_a_bad_disk_and_leaves_nothing` |
+| `FailedCheckClears` | `prepare_restart_that_is_refused_or_canceled_prepares_nothing`, `prepare_restart_needs_a_writable_restart_marker`, `an_unwritable_state_directory_refuses_a_prepared_restart_and_is_named_at_the_start` |
+| `KeptNeedsSignal`, `PreparedAtStop`, `CancelClears`, `StopClears` | `only_a_signal_stop_honors_a_live_preparation`, `only_a_signal_stop_warns_about_an_expired_preparation`, `prepare_restart_changes_only_the_next_signal_stop` |
