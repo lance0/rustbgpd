@@ -50,6 +50,10 @@ and [Validation-only constraints](#validation-only-constraints).
 
 ## SIGHUP reload routes
 
+These routes describe a candidate, not permission to apply it. A
+[pending confirmation](operations.md#when-config-changes-overlap) stops
+SIGHUP before it reads the TOML or datasets, even for a dataset-only refresh.
+
 The classes above say what happens to one field. `classify_sighup_reload()`
 in `src/config/mod.rs` says how a whole candidate is executed, and
 `reject_unappliable_sequential_reload()` then rejects a sequential candidate
@@ -1368,7 +1372,8 @@ actionable changes, 1 for actionable changes and 2 for a load error.
 `rbgp config diff` exits 0 for no changes, 1 for changes and 2 for an error.
 
 One follow-up reload serves all SIGHUP notifications the daemon receives
-during a reload. It re-reads the file after the running reload settles; see
+during a reload. After the running reload settles, the follow-up checks
+for a pending transaction before reading the TOML and its sources again; see
 [Configuration reload](operations.md#configuration-reload-sighup).
 
 `rustbgpd --diff` calls into the same `ConfigDiff` machinery and route

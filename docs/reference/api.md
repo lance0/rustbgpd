@@ -1185,9 +1185,12 @@ The diff does not list dataset record values. `token_certificate_and_key_files`
 says `"not compared"`: validation can read these files, but the diff does not
 compare their contents.
 
+These flags classify the candidate against the running config. They do not
+check whether a confirmed transaction currently blocks SIGHUP.
+
 | `DiffRuntimeConfigResponse` field | When true |
 |---|---|
-| `has_reload_applied_changes` | SIGHUP would reconcile at least one classified change. False if SIGHUP would refuse the reload; `sighup_reload` in `diff_json` has the reason. No reload is performed by the diff. |
+| `has_reload_applied_changes` | At least one change would apply on reload. False for a rejected route; `sighup_reload` in `diff_json` has the reason. No reload is performed by the diff. |
 | `has_restart_required_changes` | At least one classified change needs a daemon restart; other changes in the same diff may be reloadable. |
 | `has_actionable_changes` | Either the reload-applied or restart-required flag is true, or SIGHUP would refuse the candidate. This does not mean a config transaction can commit the candidate. |
 | `has_informational_changes` | A transaction plan makes the RFC 8212 `config_epoch` and `ebgp_requires_policy` settings explicit without changing their effective values. Always false for `DiffRuntimeConfig` itself. |
@@ -1320,9 +1323,10 @@ token fails without mutation. `client_request_id` and `comment` are audit
 metadata only and are not logged verbatim.
 To use a commit-confirmed workflow, include `confirm_id` on
 `ApplyConfigTransaction`; `confirm_timeout_seconds` defaults to 600 when omitted
-and is capped at 86400. While a confirmed transaction is applying or awaiting
-confirmation, other persisted runtime config mutators fail with
-`FAILED_PRECONDITION`. Call `ConfirmConfigTransaction` with the same
+and is capped at 86400. If the transaction still awaits confirmation when
+another persisted config change [gets its turn](operations.md#when-config-changes-overlap),
+the daemon refuses that change with `FAILED_PRECONDITION`.
+Call `ConfirmConfigTransaction` with the same
 `confirm_id` to make the change permanent, or `AbortConfigTransaction` to roll
 back immediately. If the timer expires first, the daemon re-applies the
 pre-commit runtime snapshot through the same transaction executor and persists

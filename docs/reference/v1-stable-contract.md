@@ -891,6 +891,8 @@ planner for supported changes, but it is not a general atomic compound-mutation
 API: the reload matrix decides which changes hot-apply, reset sessions, require
 restart, or are rejected. Operators that need snapshot fencing and
 commit-confirmed rollback must use the transaction path.
+See [When config changes overlap](operations.md#when-config-changes-overlap)
+for the order of file reloads, dataset refreshes and API writes.
 
 ## Upgrade receipt
 

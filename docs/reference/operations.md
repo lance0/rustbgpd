@@ -575,20 +575,21 @@ confirmed apply returns `FAILED_PRECONDITION` with the actual and limit byte
 counts before publishing authority or mutating peer, persisted, or runtime
 state. Apply without `--confirm-id`, or reduce the canonical config size.
 
-While a confirmed transaction is applying or awaiting confirmation, SIGHUP
-reload is rejected at preflight with no effect (SIGHUP outcome
-`rejected_no_effect`) and every persisted runtime config mutator (FIB-table and
-dynamic-neighbor CRUD, neighbor lifecycle, a further `config apply`) is rejected
-with `FAILED_PRECONDITION`, so a pending timeout rollback cannot be overwritten
-by a later ad hoc change. The fence clears only after the transaction is
+A competing writer waits for the current change to finish. If a confirmed
+transaction still awaits confirmation when the writer gets its turn, the
+daemon refuses SIGHUP before reading the file (`rejected_no_effect`,
+`transaction_pending`) and refuses other persisted config changes with
+`FAILED_PRECONDITION`. The same restriction applies to `EnableNeighbor`,
+but not `DisableNeighbor`. The fence clears only after the transaction is
 terminal, including durable locator removal and parent-directory sync. If that
 authority removal fails after a confirm or otherwise successful rollback, the
 operation remains nonterminal and config mutations stay blocked; failure only
 in the later exact metadata/raw cleanup or pending-directory `fsync` is
 warning-only.
 
-`rbgp config status` reports `pending` both while Apply runs and after it
-commits. Check the ID and deadline before confirming:
+`rbgp config status` does not show a queued Apply. It reports `pending`
+once the confirmed apply starts and again after it commits. Check the ID
+and deadline before confirming:
 
 - While the status says the transaction is applying, wait and check again.
   `rbgp --json config status` shows the confirm ID, zero `timeout_seconds`
@@ -637,8 +638,9 @@ until a restart boot-reverts.
 
 An abort or timer rollback restores the `.rpol` policies that ran before the
 transaction from memory and keeps the live datasets. It does not read their
-files, so it also works if one was edited or deleted inside the window. The next
-SIGHUP reads the files. A restart inside the window does need them: the boot
+files, so it also works if one was edited or deleted inside the window.
+Confirm also leaves those edits on disk without loading them. Send SIGHUP
+after the window to load them. A restart inside the window does need them: the boot
 revert refuses to start if a policy or dataset file changed or is gone, until
 you put back the earlier file.
 
@@ -1052,6 +1054,40 @@ with the dataset in use, not with a previous file on disk. A missing or
 invalid dataset is an error (exit 2). The diff names changed `.rpol` files
 and marks token, certificate and key file contents as `not compared`.
 
+## When config changes overlap
+
+The daemon takes one config writer at a time. Sending SIGHUP does not reserve
+a turn or save a copy of the file. An editor does not take the daemon's lock.
+
+- **Reload and API write.** After a reload, a targeted change such as
+  `dynamic-neighbor add` updates the file the daemon accepted, including
+  [edits waiting for restart](#runtime-changes-rewrite-the-config-file).
+  In the other order, the reload reads the file the API wrote unless someone
+  has replaced it since. A saved but unadopted TOML edit blocks a new write.
+- **Plan and apply.** A plan reserves nothing. If a reload or API write
+  changes the normalized running TOML or an accepted restart-only edit, the
+  old snapshot token fails with `FAILED_PRECONDITION`. Review the new diff
+  and plan again. An apply replaces the document, not just the fields you
+  meant to change.
+- **Pending confirmation.** Wait for `rbgp config status` to show how the
+  transaction ended, then retry a refused reload. Do not edit the main file
+  during the window: the [file check](#runtime-changes-rewrite-the-config-file)
+  can block even an abort or timeout rollback. Save your edit elsewhere,
+  restore the exact file the apply wrote and retry the abort.
+- **Dataset refresh.** SIGHUP reads the datasets with the TOML, even when
+  only a dataset changed. A targeted write does not pick up new entries.
+  It keeps the last accepted dataset until the next successful refresh.
+  The snapshot token does not cover dataset bytes. A confirmed apply checks
+  them separately, even when `config diff` shows no entry changes. Reload
+  first and review the plan again.
+
+`rbgp config history` records accepted documents and their sources, not
+attempts. A dataset refresh can change `source_sha256` without changing
+`sha256`. `config status` tracks confirmed transactions only. Use
+`config last-reload` for the reload outcome and `config diff FILE` for what
+still differs from the running configuration. A clean diff does not prove a
+reload ran.
+
 ## Configuration reload (SIGHUP)
 
 ```bash
@@ -1061,8 +1097,8 @@ sudo systemctl reload rustbgpd # or: kill -HUP $(pidof rustbgpd); returns at onc
 
 `systemctl reload` and `kill -HUP` return as soon as the signal is sent, so
 they cannot report whether the new config applied. `rbgp reload` sends SIGHUP
-to the daemon behind its local Unix socket, waits for a reload that read the
-config file after that signal to settle, prints the same receipt as
+to the daemon behind its local Unix socket, waits for a reload attempt to
+settle, prints the same receipt as
 `rbgp config last-reload` (`--json` for automation), and exits 0 for
 `complete` (including no changes), 2 for `known_partial`, 3 for
 `rejected_no_effect` or `task_failed`, and 1 when it cannot signal the
@@ -1071,12 +1107,12 @@ seconds by default, bounding the whole command from connecting on; the error
 says whether SIGHUP was sent) first. It needs the local
 socket and permission to signal the daemon's process (its user or root), which
 it signals through a pidfd so a reused PID is never hit; against a TCP endpoint
-it refuses and points to `rbgp config last-reload`. It returns the first
-settled reload whose `CLOCK_MONOTONIC` start stamp is at or after the moment
-it signaled, so that reload read the config file after the command's signal.
-When another sender signals at the same time, that reload may have been
-started by the other signal; it still read the file after this one, which is
-what an operator who edited the file before running the command needs.
+it refuses and points to `rbgp config last-reload`. The command takes a
+`CLOCK_MONOTONIC` timestamp just before signaling and accepts the first
+receipt it sees with a start time at or after that timestamp. Another
+sender can start that reload. A [pending confirmation](#when-config-changes-overlap)
+can stop it before it reads the file. A CLI timeout after signaling does
+not cancel a reload waiting behind another writer.
 
 If the daemon stays up but refuses the receipt RPC after signaling,
 `rbgp reload` exits 1 and reports `SIGHUP was sent` with the RPC error.
@@ -1088,9 +1124,8 @@ accept, the first read fails and the command sends no signal.
 One reload runs at a time. All SIGHUP notifications the daemon receives
 during a reload request a single follow-up. Several signals can arrive as
 one notification. When the running reload settles, whatever its outcome, one
-follow-up reload re-reads the config file, so an edit written after the
-running reload read the file is still applied, and a rejected reload's
-candidate can be fixed and picked up by the follow-up. Signals already queued
+follow-up reload tries the file again, so it can pick up a later edit or
+a correction to a rejected candidate. Signals already queued
 when a reload starts are served by that reload and do not schedule another.
 Coordinated shutdown takes precedence: it discards a pending follow-up instead
 of starting it and logs a warning. A SIGHUP sent during startup, before the
@@ -1760,8 +1795,8 @@ chain, etc.).
 
 | State | Where | Written / purpose | If deleted |
 |-------|-------|-------------------|-----------|
-| Neighbor add/delete/modify via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls runtime back if the write is rejected | Deletes the whole config file, not only this change: the running daemon keeps its configuration but refuses reloads and config writes, and the next start fails |
-| Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls the matcher back if the write is rejected | Same as above |
+| Neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP. A staging refusal leaves the peer alone. If publication fails after the peer change, the [daemon stops](#runtime-changes-rewrite-the-config-file) | Deletes the whole config file, not only this change: the running daemon keeps its configuration but refuses reloads and config writes, and the next start fails |
+| Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Same as neighbor add/delete, including a stop if publication fails after the range changes | Same as above |
 | GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
 | Config plan uploads | `<runtime_state_dir>/stream-plan-v1/` | Created at startup, mode `0700`. Holds the candidate of `rbgp config plan` or `rbgp config apply` while the daemon reads it, in a file that is already unlinked. After a restart the folder is used again; its plan tokens are forgotten. An empty `.candidate-*` file left by a crash is never read | While stopped: created again at start. While running: these commands fail until the daemon restarts |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
@@ -1899,9 +1934,9 @@ apply.
 For example, after a gNMI `Set` that kept a waiting edit, `rbgp config rollback 1`
 is refused as restart-required until the restart.
 
-A persisted mutation never overwrites an edit the daemon has not adopted.
-Before it writes, the daemon checks that the file still holds the bytes it
-last read (at boot or SIGHUP) or wrote. The check runs when the mutation
+To protect an edit it has not adopted, the daemon checks for changes before
+writing. The file must still hold the bytes the daemon last accepted
+(at boot or SIGHUP) or wrote. The check runs when the mutation
 stages its write, before any runtime change, and again just before the
 rename.
 
