@@ -998,6 +998,7 @@ config. The clients are Python BGP sessions from
 table.
 
 ```bash
+# Choose one. The smoke exits 1: the last quarter is too short to measure growth.
 SOAK_SECONDS=600 GAP_SEC=2 SAMPLE_INTERVAL=10 bash tests/soak/run-soak-hot-reload.sh   # smoke
 bash tests/soak/run-soak-hot-reload.sh                                                 # 24 h
 ```
@@ -1122,7 +1123,7 @@ peer-manager probe; the readyz pass rule is unchanged.
 # Full 24 h flagship run (defaults):
 bash tests/soak/run-soak-rs-flagship.sh
 
-# ~7-minute smoke:
+# ~7-minute smoke: expect exit 1. The last quarter is too short for the slope gates.
 SOAK_PEERS=16 SOAK_ROUTES_PER_PEER=50 SOAK_SECONDS=300 \
 RELOAD_INTERVAL_SEC=60 TRIP_INTERVAL_SEC=120 \
 TRIP_RESTART_SECONDS=20 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
@@ -1217,7 +1218,7 @@ selects a directory containing prebuilt `rustbgpd`, `rbgp` and `reloadstall`.
 # Full 24 h flagship run (defaults):
 bash tests/soak/run-soak-rr-flagship.sh
 
-# ~6-minute smoke:
+# ~6-minute smoke: expect exit 1. The last quarter is too short for the slope gates.
 SOAK_PEERS=16 SOAK_ROUTES_PER_PEER=20 SOAK_SECONDS=300 \
 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 bash tests/soak/run-soak-rr-flagship.sh
@@ -1251,7 +1252,7 @@ the time an unrelated update takes. No containers or dataplane are involved.
 # 24 h default (150 clients x 200 Type 2 + 50 Type 5, 60 s epochs):
 bash tests/soak/run-soak-evpn-rr.sh
 
-# Ten-minute smoke at the same load:
+# Ten-minute smoke at the same load: expect exit 1 (late window under one hour).
 SOAK_SECONDS=600 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 MANAGEMENT_DOCTOR_INTERVAL_SEC=60 METRICS_SNAPSHOT_EVERY=3 \
 bash tests/soak/run-soak-evpn-rr.sh

@@ -53,7 +53,7 @@
 //!   including SVD / collect-metadata VXLAN, while keeping EVPN Ethernet Tag
 //!   ID `0`.
 //! - Full RFC 9135 overlay-index IRB (Gate 9 ships the
-//!   Interface-less variant per RFC 9136 §4.4.2).
+//!   Interface-less variant per RFC 9136 §4.4.1).
 //! - EVPN duplicate-MAC quarantine action.
 //! - Anti-spoof policy beyond the operator-facing `sticky_macs`
 //!   list (ADR-0056) and the same-AF projection invariant

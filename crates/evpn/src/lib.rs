@@ -48,7 +48,7 @@
 //!   Router MAC (ADR-0058 §4). The `ip_vrf::readiness` probe
 //!   checks the seven ADR-0058 §3 predicates.
 //! - Pure-logic Type 5 origination + projection helpers
-//!   (RFC 9136 §4.4.2 Interface-less IRB) shipped in v0.18.0;
+//!   (RFC 9136 §4.4.1 Interface-less IRB) shipped in v0.18.0;
 //!   `RemoteIpPrefixTable` and `OriginatedIpPrefixRoute` flow
 //!   through `DataplaneIntent`.
 //!

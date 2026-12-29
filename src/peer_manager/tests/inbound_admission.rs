@@ -1640,10 +1640,15 @@ async fn reconnect_as_soon_as_rollback_reopens_the_wide_range() {
     let mut narrow = wide.dynamic_neighbors[0].clone();
     narrow.prefix = "127.0.0.0/24".into();
     candidate.dynamic_neighbors.push(narrow);
-    let trial = mgr
-        .configured_owner_publication(Publication::Begin)
-        .await
-        .unwrap();
+    let (reply, begun) = oneshot::channel();
+    let _ = Box::pin(
+        mgr.dispatch_command(PeerManagerCommand::ConfiguredOwnerPublication {
+            operation: Publication::Begin,
+            reply,
+        }),
+    )
+    .await;
+    let trial = begun.await.unwrap().unwrap();
     mgr.stage_transaction_config(candidate, Full).await.unwrap();
     mgr.finish_snapshot_stage();
     let (_, client) = accept_loopback_dynamic(&mut mgr).await;
@@ -1658,6 +1663,11 @@ async fn reconnect_as_soon_as_rollback_reopens_the_wide_range() {
     let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::CommitConfigSnapshotStage { reply }))
         .await;
     committed.await.unwrap().unwrap();
+    let (_, first) = accept_loopback_dynamic(&mut mgr).await;
+    assert_all_dead_lettered_intent(&mgr, addr);
+    // The first restored session can drop before the controller settles.
+    remove_dynamic_peer_to_dead_letter(&mut mgr, addr).await;
+    drop(first);
     let (_, _client) = accept_loopback_dynamic(&mut mgr).await;
     assert_all_dead_lettered_intent(&mgr, addr);
     Box::pin(mgr.finish_limit_trial(trial, true)).await;

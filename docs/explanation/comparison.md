@@ -113,7 +113,7 @@ IPv4/IPv6 `Prefix` routes.
     EVPN BUM-flood suppression + DF election (RFC 7432 §14 aliasing, §8.4
     mass-withdraw, §8.5 kernel BUM-port enforcement, ADR-0059
     FDB-nexthop-group ECMP for multi-homed Type 2, M40 FRR-validated);
-    and symmetric Interface-less IRB / L3VNI / Type 5 (RFC 9136 §4.4.2)
+    and symmetric Interface-less IRB / L3VNI / Type 5 (RFC 9136 §4.4.1)
     end-to-end with transactional L3 ownership, receive-side GW-IP
     overlay-index recursion, native GW-IP + ESI overlay-index Type 5
     origination. Type 5 routes with an ESI overlay index are reflected but not

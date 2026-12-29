@@ -166,7 +166,7 @@ five minutes.
 | Daemon log | no malformed record and no `ERROR`, except exactly one `SIGHUP reload rejected without runtime effect` within the span of each refused reload; `bgp_log_lines_dropped_total` is 0 | The daemon must report a refused reload. No other message is planned. A dropped line could be an `ERROR`; the queue of 8 MiB holds minutes of this log. `WARN` is counted. |
 | `/readyz` | longest time without a 200 at most 1 s, asked five times a second | One second is the default timeout of a Kubernetes probe. |
 | Unrelated client | longest wait for one route change at most 1 s, 99th percentile at most 250 ms | One second is the keepalive interval of the shortest legal hold time (3 s). The percentile is the bound of the other soaks for `/readyz`; the calibration run had 92 ms, with a longest wait of 130 ms. |
-| Allocated memory | slope below 10 MB/h over the final 25 %, evaluated when that window is at least 1 h | The bound of scenarios 10 to 12. Route changes add attribute sets for the first hours until every version of a route has been drawn, so a short run says nothing about growth. Allocated bytes do not move with free pages that the allocator keeps, so RSS is only reported. The slope does not see growth that ended before the last quarter; the verdict reports the median of each quarter for that. |
+| Allocated memory | slope below 10 MB/h over the final 25 %, fails if that window spans less than 1 h | The bound of scenarios 10 to 12. Route changes add attribute sets for the first hours until every version of a route has been drawn, so a short run says nothing about growth. Allocated bytes do not move with free pages that the allocator keeps, so RSS is only reported. The slope does not see growth that ended before the last quarter; the verdict reports the median of each quarter for that. |
 | Rounds | at least the window divided by `20 * GAP_SEC + 180` s (149 in 24 h) | The operations and pauses of a round take about six minutes at the default; the bound is three fifths of that pace. The long constant is for short pauses, where slow clients decide the length. |
 | Progress | no gap over `20 * GAP_SEC + 180` s (580 s at the default) between two completed operations, or between two client events, from the start to the end | Totals alone would pass a run that did its work early and then stopped. In runs of 7 minutes to 1 hour the longest gap was 180 s at the default pace, and 126 s against a limit of 220 s at `GAP_SEC=2`. The longest ones are at the end, where no new operation starts while the clients of the last round finish. |
 | Operations | each of the eight in every completed round; the first round may lack a rollback | An empty run must not pass, and extra operations of one round must not hide missing ones of another. The first round may have no older config to return to. |
@@ -284,7 +284,8 @@ post-warmup RSS slope < 1.0 MB/h (precedent says expect ≲ 0.2).
 
 Repeated real carrier down/up on the active PE's attachment circuit.
 Gates (analyzer defaults): verdict `pass`; per-node RSS slope
-< 1.5 MB/h once past `--min-slope-seconds` (1800 s); peak RSS
+< 1.5 MB/h (requires `--min-slope-seconds`, default 1800 s, and at
+least five post-warmup samples; otherwise the gate fails); peak RSS
 < 512 MB; measured failover blackout ≤ 30 000 ms and drain release
 ≤ 30 000 ms per cycle (a `-1` unmeasured sentinel fails the cycle —
 a missing prober log can never read as a perfect 0 ms failover);
@@ -480,9 +481,9 @@ The slope gate bounds only the LATE window (final 25 % of the run), not the
 early settle; 10 MB/h is well above the ±30–50 MiB anonymous-residency variance
 band averaged over ≥ 6 h of 30 s samples, while still catching a
 ~240 MB/day leak. The late-window slope gates are evaluated only when
-the late window spans ≥ 1 h (`--min-slope-seconds`); on shorter smokes
-the analyzer records the values and annotates them as not evaluated —
-never as silent green.
+the late window spans ≥ 1 h (`--min-slope-seconds`). On a shorter smoke
+the analyzer records `null` for the slopes, marks the gates failed and
+exits 1. Check the other gates in `verdict.json` separately.
 
 | Gate | Precommitted bound | Evidence | Refreshes under scenario via |
 |------|--------------------|----------|------------------------------|
@@ -585,8 +586,8 @@ here, so no additional reload-cycle headroom is added (contrast
 scenario 10's 3 GiB). The late-window slope bounds match scenario 10:
 10 MB/h is above the anonymous-residency variance band averaged over a ≥ 6 h late
 window while catching a ~240 MB/day leak; slope gates are evaluated
-only when the late window spans ≥ 1 h (`--min-slope-seconds`), else
-recorded and annotated as not evaluated — never silent green.
+only when the late window spans ≥ 1 h (`--min-slope-seconds`). A shorter
+window gives `null` slopes, failed gates and exit 1, as in scenario 10.
 
 | Gate | Precommitted bound | Evidence | Refreshes under scenario via |
 |------|--------------------|----------|------------------------------|
@@ -713,7 +714,7 @@ their verdicts stand. Scenarios 10 and 11 keep the RSS slope gate.
 | Aggregate sent counter | `bgp_messages_sent_total` sum never decreases (scenario 10 rule) | CSV `msgs_sent_total` | Churn and keepalives on every session. |
 | Max-prefix flat | `bgp_max_prefix_exceeded_total` == 0 on every sample | CSV `max_prefix_exceeded_total` | No bounds are configured. |
 | Peak RSS | < 1,700 MB; < 4096 MB for receipts without the version (rationale above) | CSV `rss_mb` | Full-table dumps at start and after every flap; route identities rotate every epoch. |
-| Allocated-memory slope / intern slope | < 10 MB/h and < 100 entries/h over the final 25 %, evaluated when that window ≥ 1 h; a missing or zero `allocated_mb` sample makes the run invalid (analyzer exit 2) | `jemalloc_allocated_bytes` → CSV `allocated_mb`; CSV `intern_size` | Route identities rotate every epoch. |
+| Allocated-memory slope / intern slope | < 10 MB/h and < 100 entries/h over the final 25 %, fails if that window spans less than 1 h; a missing or zero `allocated_mb` sample makes the run invalid (analyzer exit 2) | `jemalloc_allocated_bytes` → CSV `allocated_mb`; CSV `intern_size` | Route identities rotate every epoch. |
 | readyz availability | scenario 10 rule (fewer than 3 consecutive misses of 200 within 250 ms; no dropped scrape or observation gap) | CSV `readyz_code`, `readyz_ms` | Probed every sample under churn, flaps and reloads. |
 | Outbound registration wait | scenario 10 rule (the run's maximum sampled oldest registration wait is recorded and must not exceed 300 s); client flaps re-register, and a deferred registration clears within seconds once queued imports drain | `bgp_rib_outbound_registration_pending_oldest_seconds` → CSV `registration_pending_oldest_sec` | Sampled every row under churn, flaps and reloads. |
 | Management plane | Scenario 10's gates with `evpn_peer == 127.1.0.1`; each row matches its requested type, sourced from client 0 (received and best) or never from client 0 (advertised) | `management-plane-load.jsonl` | Bounded reads throughout the measured window |

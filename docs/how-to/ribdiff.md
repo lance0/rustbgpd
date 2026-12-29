@@ -609,7 +609,13 @@ messages are still refused. Completeness never requires them.
 Scope and bounds: BMP version 3 streams; global-instance peers
 (RD/local-instance peers are skipped with a note); IPv4/IPv6 unicast
 NLRI only. A selected peer without a common unicast family makes the
-conversion fail. If a peer also carries other families, the header's
+conversion fail. For a link-local next hop sent alone, check that both
+OPENs advertise Link-Local Next Hop. For IPv4 unicast with that IPv6 next
+hop, both must also advertise Extended Next Hop for IPv4 unicast over
+IPv6. A VPNv4 entry does not cover unicast. The converter rejects an
+invalid next hop rather than comparing it.
+
+If a peer also carries other families, the header's
 `source`, a note and the comparison report say `unicast only for` that
 peer: equality there covers its unicast routes and nothing else. The
 per-peer-header A flag selects the ordinary AS width. On an A=0 legacy stream, type 2/17 and type

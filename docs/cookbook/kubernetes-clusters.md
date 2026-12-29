@@ -145,7 +145,9 @@ The file runs kube-router for BGP only, next to the cluster's CNI and kube-proxy
 5. Wait until the node sessions are up and `rbgp rib fib` shows the routes as `installed`. Dynamic node sessions accepted after the restart do not inherit the earlier `gshut --all`; keep the upstream hold until the routes are installed.
 6. Run `rbgp neighbor 172.31.250.12 enable`, remove the `admin_down = true` line and run `rbgp reload`. If you inject a default route by hand, add it only after the node routes are installed; otherwise nodes can send traffic to A before A can forward it. Repeat the steps for B.
 
-With this procedure, no request failed in tests: 1920 requests per address family with MetalLB, 2080 with Cilium, 1200 each with Calico and kube-router, and 2400 with MetalLB using the `admin_down` variant. (The tests also ran `rbgp prepare-restart` before the stop; a router that forwards traffic does not need it.) Without the restart hold, 9 of 3508 requests failed, because A announced the routes about 190 ms before they were in the kernel.
+With `admin_down`, all 2,400 requests per address family succeeded in the MetalLB test. Node sessions can take about 30 seconds to reconnect.
+
+A different test repeated `gshut --all` immediately after restart instead of holding the upstream session down. No request failed in those runs: 1,920 per address family with MetalLB, 2,080 with Cilium and 1,200 each with Calico and kube-router. That timing is not guaranteed. Without either precaution, 9 of 3,508 requests failed because A announced routes about 190 ms before installing them in the kernel. The tests also ran `rbgp prepare-restart` before the stop. A router that forwards traffic does not need it.
 
 ### One router: a short outage
 

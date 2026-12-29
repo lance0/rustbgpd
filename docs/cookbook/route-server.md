@@ -68,12 +68,14 @@ Service-user path:
 rustbgpd rs.toml
 ```
 
-For the local non-root lab, apply the overrides and start the daemon in the
-first terminal:
+For a non-root lab, stop any other lab daemon using port 1179 or
+`/tmp/rustbgpd`. In the first terminal, apply these overrides once to a
+fresh copy. The last edit handles the explicit socket in the inline config:
 
 ```bash
 sed -i '/^\[global\]/a runtime_state_dir = "/tmp/rustbgpd"' rs.toml
 sed -i 's/^listen_port = 179/listen_port = 1179/' rs.toml
+sed -i 's#^path = "/var/lib/rustbgpd/grpc.sock"#path = "/tmp/rustbgpd/grpc.sock"#' rs.toml
 rustbgpd rs.toml
 ```
 
@@ -414,14 +416,20 @@ rbgp neighbor 198.51.100.3             # Distribution Mode: per_client_best
 for the result. The member must offer Add-Path receive for the family
 (RFC 7911 §5). Without it, this first member gets one best path.
 
-For the export check, set `PREFIX` to an IPv4 prefix accepted from
-`member-alpha` in the first command. The starter rejects documentation
-prefixes such as `203.0.113.0/24` before export policy runs.
+Check which routes reached the server and which it sent:
 
 <!-- rbgp-cli-conformance -->
 ```bash
 rbgp rib recv 198.51.100.2             # accepted routes
 rbgp rib sent 198.51.100.3             # what we advertise, not proof of acceptance
+```
+
+Set `PREFIX` to an IPv4 prefix accepted from `member-alpha` in the first
+command. The starter rejects documentation prefixes such as
+`203.0.113.0/24` before export policy runs.
+
+<!-- rbgp-cli-conformance -->
+```bash
 rbgp rib --prefix "$PREFIX" advertised 198.51.100.3 --explain
 ```
 
@@ -433,7 +441,15 @@ it, followed by the runner-up actually advertised — instead of the false
 Before changing a member's export policy, compare the candidate with the
 chain installed for that member. Only the routes whose outcome would change
 are counted: newly rejected, newly accepted, and accepted with different
-attributes, with up to 10 samples per class by default:
+attributes, with up to 10 samples per class by default. For example, save
+this policy as `candidate.rpol` to see which routes the member would lose
+if you blocked all exports. The comparison does not install it.
+
+```rpol
+policy rs-member-export {
+    term block-all { reject }
+}
+```
 
 <!-- rbgp-cli-conformance -->
 ```bash
@@ -593,12 +609,13 @@ knowing the prefix in advance:
 rbgp rib received 198.51.100.2 --rejected
 ```
 
-Example output:
+With the starter and no covering ROA, member-alpha's documentation
+prefix hits the special-purpose filter:
 
 ```text
 Prefix                 PathId   Reason             Detail                       Next Hop           RPKI       ASPA       AS Path
 -----------------------------------------------------------------------------------------------------------------------------------
-203.0.113.0/24         0        policy_reject      member-import                198.51.100.2       invalid    unknown    64500 64501
+203.0.113.0/24         0        policy_reject      reject-special-purpose:reject-non-global 198.51.100.2       not_found  unknown    64501
 ```
 
 `--json` emits the same rows for a looking-glass or portal backend
@@ -617,11 +634,10 @@ statement-level *why* on a specific prefix, follow up with
 
 **A member's routes never appear (`rbgp rib received <addr>` is empty
 but the session is Established).** Check the negotiated family and list
-retained rejections. For a `policy_reject`, look up the deciding term:
+retained rejections:
 
 ```bash
 rbgp rib received 198.51.100.2 --rejected
-rbgp policy explain --neighbor 198.51.100.2 --prefix 203.0.113.0/24 --direction import
 ```
 
 An empty rejection list does not prove that the member sent the route.
@@ -629,7 +645,7 @@ Check what the member advertised, any retention warnings, and the
 [inbound limits](../reference/operations.md#peer-max-prefix-exceeded)
 in `rbgp neighbor 198.51.100.2`.
 
-The first command works on a stock route server. The second needs
+For a `policy_reject`, look up the deciding term. This needs
 `[policy.explain] enabled = true` — import explain is opt-in and the
 route-server starter turns it off explicitly, because the decision cache
 is per session and its cost multiplies by member count
@@ -638,9 +654,16 @@ Enable it and reload so future sessions adopt the setting; the target
 member must then re-establish before you query the statement-level trace.
 The rejected-route view above needs no such switch.
 
-The explain names the deciding term — typically `reject-rpki-invalid`
-(fix the member's ROA or your RTR feed) or `ixp-hygiene`'s
-`reject-aspa-invalid`. For a TOML policy that falls through to its default
+After the member sends the route again, use its rejected prefix here:
+
+```bash
+rbgp policy explain --neighbor 198.51.100.2 --prefix 203.0.113.0/24 --direction import
+```
+
+Here the deciding term is `reject-non-global` in `reject-special-purpose`.
+Other routes can hit `reject-rpki-invalid` (check the member's ROA and
+your RTR feed) or `ixp-hygiene`'s `reject-aspa-invalid`.
+For a TOML policy that falls through to its default
 action, the default-action row also lists the tried statements and the first
 condition that did not match with both configured and route values, for
 example:
