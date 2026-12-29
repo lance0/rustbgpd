@@ -133,6 +133,63 @@ in an isolated Linux network namespace with loopback up. It sends a fixed
 OPEN without GR and a KEEPALIVE, waits for Established, removes the peer
 by reload and requires an unwrapped Peer De-configured (`6/3`) with no data.
 
+## Mixed-vendor eight-hour run (2026-12-29)
+
+On 2026-12-29 we ran `rustbgpd` development commit `36f54b9575` (a development
+commit before 1.0, not a release) for eight hours (`28,802.3 s`, seed
+`20261229`) across 118 operations of 13 kinds: `drain_undo` (10) and nine each
+of `policy_reload`, `neighbor_add_remove`, `unconfirmed_commit`,
+`cert_or_key_change`, `planned_restart`, `daemon_killed`, `vendor_restart`,
+`link_down` (20–200 s), `host_move`, `max_prefix_trip`, `disk_full`, and
+`clock_jump`. Two EVPN route reflectors (`rr1`, `rr2`) served four VXLAN
+leaves: Nokia SR Linux 26.7.2, cJunos Evolved 25.2R1.8-EVO, and two FRR 10.7.1
+leaves sharing a dual-homed LACP Ethernet segment. One route server (`rs1`,
+mTLS gRPC and TCP-MD5) served ten steady-state members — Nokia SR Linux 26.7.2,
+cJunos Evolved 25.2R1.8-EVO, three FRR 10.7.1, two BIRD 2.20.1, one BIRD 3.4.1,
+and two GoBGP 4.12.0 — plus an eleventh GoBGP 4.12.0 peer for add/remove.
+
+After each operation we checked route-server Loc-RIB and member-table
+transparency against a reference oracle, `rr1` versus `rr2` EVPN equality,
+session state across all 18 sessions, `rbgp doctor` on all three daemons, five
+10 pps traffic probes during the operation, and 15-minute RSS, FD, thread, and
+log-size samples (33 samples; [`result.json`](artifacts/interop/vendor-day-20261229/result.json)).
+
+| Surface | Result |
+|---|---|
+| Control plane (`rr1`, `rr2`, `rs1`) | 0 panics, 0 `ERROR` lines (`12,212` log lines), 0 RS/RR table mismatches, 0 unexpected flaps, 0/354 red post-op `rbgp doctor` checks; all 9 `disk_full` runs flagged `state_dir.disk` red while keeping 10/10 peers Established, then recovered green |
+| `RS-IXP FRR1->BIRD1` probe | 30,986 / 30,986 delivered, 0 lost (`0.000%`) |
+| `RS-IXP FRR1->FRR2` probe | 30,911 / 30,938 delivered, 27 lost (`0.087%`) |
+| `EVPN-T5v6 SRL->FRR1` probe | 29,853 / 29,866 delivered, 13 lost (`0.044%`), only in op 67 (`vendor_restart` `leaf-frr1`, max gap `1,300 ms`) |
+| `EVPN-L2 SRL->EVO` probe | 30,880 / 30,882 delivered, 2 lost (`0.006%`), one packet each in op 5 (`drain_undo`) and op 108 (`daemon_killed` `rr2`) |
+| `EVPN-ES SRL->ES` probe | 22,688 / 29,923 delivered, 7,235 lost (`24.18%`), traced below to a missing bridge-port setting in our lab script |
+| Daemon resources (start → end) | `rr1` 50.7→47.9 MiB (31 FDs, 17 threads); `rr2` 51.1→47.3 MiB (31 FDs, 17 threads); `rs1` 63.8→59.6 MiB (42 FDs, 17 threads); 23-container lab RAM 7.51–8.01 GiB |
+
+Ops 2–9 (`301.9–1,944.2 s`, the first ~32 minutes) used silent hosts whose MACs
+aged out of the Linux bridge's 300 s timer, causing missing Type 2 MAC routes
+on both reflectors; after starting 30 s host keepalives before op 10, zero EVPN
+routes were missing across ops 10–118.
+
+On the exchange path, `RS-IXP FRR1->FRR2` lost packets in only two operations,
+both `vendor_restart` of `rs-frr1`: op 6 (`13 / 108` at `1,190.8 s`) and op 79
+(`14 / 108` at `19,193.8 s`). Zero exchange packets were lost during TCP-MD5
+key rotations, `disk_full` runs, or `rs1` restarts.
+
+Controlled follow-up runs on the same EVPN fabric reproduced the `EVPN-ES
+SRL->ES` loss with FRR 10.7.1 reflectors and no `rustbgpd` (`7,387 / 25,135`,
+`29.4%`, versus `6,676 / 25,967`, `25.7%`, with `rustbgpd` `c5ba9625de`), with
+0 wire attribute differences across all 261 common reflected EVPN NLRIs on
+TCP/179. Captures traced the drops to bridge-port learning left enabled on the
+two FRR leaves of our lab: our setup script set VXLAN `nolearning` but omitted
+`bridge link set dev vxlan10010 learning off`, so VXLAN-flooded ARP replies
+overwrote the `vid=0` FDB row for the CE MAC from `bond-es` to `vxlan10010` and
+hit bridge split-horizon (`hairpin off`). Setting `learning off` on all VXLAN
+bridge ports on both leaves cut steady-state loss to `0 / 8,372` over 15
+minutes with `rustbgpd` reflectors (`25 / 8,659` total, all 25 during a 20 s
+LACP cut).
+
+Not tested: large tables or high peer counts, IPv6 route-server peering, BMP,
+RPKI or ASPA, FlowSpec, BFD, TCP-AO, hardware ASICs, or unscripted failures.
+
 ## Curated leg index
 
 <!-- BEGIN GENERATED: scripts/generate_evidence_index.py -->

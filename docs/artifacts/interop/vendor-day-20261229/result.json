@@ -1,0 +1,125 @@
+{
+  "schema": "vendor-day/1",
+  "run_started_utc": "2026-12-29T11:10:10Z",
+  "run_finished_utc": "2026-12-29T19:10:08Z",
+  "elapsed_s": 28802.3,
+  "seed": 20261229,
+  "rustbgpd": {
+    "commit": "36f54b9575fc08a2ec7665488224c577f6c836d1",
+    "short_commit": "36f54b9575",
+    "release": false,
+    "build": "development commit before 1.0, not a release (release profile)"
+  },
+  "topology": {
+    "rustbgpd_daemons": [
+      {"name": "rr1", "role": "evpn_route_reflector"},
+      {"name": "rr2", "role": "evpn_route_reflector"},
+      {"name": "rs1", "role": "route_server", "features": ["mtls_grpc", "tcp_md5"]}
+    ],
+    "evpn_leaves": [
+      {"product": "Nokia SR Linux", "version": "26.7.2", "count": 1},
+      {"product": "cJunos Evolved", "version": "25.2R1.8-EVO", "count": 1},
+      {"product": "FRR", "version": "10.7.1", "count": 2, "note": "dual-homed LACP Ethernet segment 03:aa:bb:cc:dd:ee:01:00:00:01"}
+    ],
+    "route_server_members": [
+      {"product": "Nokia SR Linux", "version": "26.7.2", "count": 1},
+      {"product": "cJunos Evolved", "version": "25.2R1.8-EVO", "count": 1},
+      {"product": "FRR", "version": "10.7.1", "count": 3},
+      {"product": "BIRD", "version": "2.20.1", "count": 2},
+      {"product": "BIRD", "version": "3.4.1", "count": 1},
+      {"product": "GoBGP", "version": "4.12.0", "count": 2, "spare_add_remove": 1}
+    ],
+    "steady_bgp_sessions": 18
+  },
+  "operations": {
+    "total": 118,
+    "kinds": 13,
+    "counts": {
+      "drain_undo": 10,
+      "policy_reload": 9,
+      "neighbor_add_remove": 9,
+      "unconfirmed_commit": 9,
+      "cert_or_key_change": 9,
+      "planned_restart": 9,
+      "daemon_killed": 9,
+      "vendor_restart": 9,
+      "link_down": 9,
+      "host_move": 9,
+      "max_prefix_trip": 9,
+      "disk_full": 9,
+      "clock_jump": 9
+    }
+  },
+  "control_plane_checks": {
+    "panics": 0,
+    "error_log_lines": 0,
+    "total_log_lines": {"rr1": 3086, "rr2": 3154, "rs1": 5972},
+    "rs_loc_rib_mismatches": 0,
+    "rs_member_table_mismatches": 0,
+    "rr1_rr2_evpn_diffs": 0,
+    "unexpected_session_flaps": 0,
+    "post_op_doctor_runs": 354,
+    "post_op_doctor_reds": 0,
+    "disk_full_doctor_red_then_green": 9,
+    "disk_full_enospc_log_truncations": 9,
+    "early_silent_host_mac_aging": {
+      "ops": "2-9",
+      "elapsed_s": [301.9, 1944.2],
+      "cause": "Linux bridge 300 s MAC aging on silent hosts before 30 s host keepalives started prior to op 10",
+      "missing_evpn_routes_ops_10_to_118": 0
+    }
+  },
+  "probes": {
+    "rate_pps": 10,
+    "totals": {
+      "RS-IXP FRR1->BIRD1": {"tx": 30986, "rx": 30986, "lost": 0, "loss_pct": 0.0},
+      "RS-IXP FRR1->FRR2": {"tx": 30938, "rx": 30911, "lost": 27, "loss_pct": 0.087},
+      "EVPN-T5v6 SRL->FRR1": {"tx": 29866, "rx": 29853, "lost": 13, "loss_pct": 0.044},
+      "EVPN-L2 SRL->EVO": {"tx": 30882, "rx": 30880, "lost": 2, "loss_pct": 0.006},
+      "EVPN-ES SRL->ES": {"tx": 29923, "rx": 22688, "lost": 7235, "loss_pct": 24.179}
+    },
+    "non_es_loss_events": [
+      {"probe": "RS-IXP FRR1->FRR2", "op_idx": 6, "elapsed_s": 1190.8, "op": "vendor_restart", "target": "rs-frr1", "lost": 13, "tx": 108},
+      {"probe": "RS-IXP FRR1->FRR2", "op_idx": 79, "elapsed_s": 19193.8, "op": "vendor_restart", "target": "rs-frr1", "lost": 14, "tx": 108},
+      {"probe": "EVPN-T5v6 SRL->FRR1", "op_idx": 67, "elapsed_s": 16315.5, "op": "vendor_restart", "target": "leaf-frr1", "lost": 13, "tx": 105, "max_gap_ms": 1300.0},
+      {"probe": "EVPN-L2 SRL->EVO", "op_idx": 5, "elapsed_s": 1043.7, "op": "drain_undo", "lost": 1, "tx": 106},
+      {"probe": "EVPN-L2 SRL->EVO", "op_idx": 108, "elapsed_s": 26294.4, "op": "daemon_killed", "target": "rr2", "lost": 1, "tx": 198}
+    ]
+  },
+  "resources": {
+    "samples": 33,
+    "interval_min": 15,
+    "lab_mem_gib": {"start": 7.93, "end": 8.0, "min": 7.51, "max": 8.01},
+    "daemons": {
+      "rr1": {"rss_mib": {"start": 50.7, "end": 47.9, "min": 35.7, "max": 53.8}, "fds": {"start": 31, "end": 31, "min": 31, "max": 33}, "threads": {"start": 17, "end": 17, "min": 17, "max": 17}, "log_kib": {"start": 8.8, "end": 1320.2}},
+      "rr2": {"rss_mib": {"start": 51.1, "end": 47.3, "min": 35.5, "max": 54.0}, "fds": {"start": 31, "end": 31, "min": 31, "max": 33}, "threads": {"start": 17, "end": 17, "min": 17, "max": 17}, "log_kib": {"start": 8.8, "end": 1364.9}},
+      "rs1": {"rss_mib": {"start": 63.8, "end": 59.6, "min": 47.7, "max": 64.5}, "fds": {"start": 42, "end": 42, "min": 38, "max": 44}, "threads": {"start": 17, "end": 17, "min": 16, "max": 19}, "log_kib": {"start": 8.3, "end": 2251.4}}
+    }
+  },
+  "es_loss_followup": {
+    "conclusion": "lab script bridge-port setting, not rustbgpd or FRR",
+    "cause": "our leaf setup script created the VXLAN devices with nolearning but omitted bridge link set dev vxlan10010 learning off on the two FRR leaves; flooded ARP replies over VXLAN overwrote the vid=0 FDB entry for the CE MAC from bond-es to vxlan10010 and triggered Linux bridge split-horizon drops (hairpin off)",
+    "leaf_setting": "bridge link set dev vxlan10010 learning off (and on the other VXLAN bridge ports on both leaves)",
+    "wire_comparison": {
+      "common_reflected_evpn_nlris": 261,
+      "wire_attribute_diffs": 0,
+      "ignored_fields": ["order", "ORIGINATOR_ID", "CLUSTER_LIST"]
+    },
+    "runs": {
+      "run_a_rustbgpd_rr": {"commit": "c5ba9625de", "minutes": 45, "vxlan_bridge_learning": "on", "lost": 6676, "sent": 25967, "loss_pct": 25.71, "pre_flap_lost": 562, "during_cut_lost": 8, "post_flap_lost": 6106},
+      "run_b_frr_rr": {"version": "FRR 10.7.1", "minutes": 45, "vxlan_bridge_learning": "on", "lost": 7387, "sent": 25135, "loss_pct": 29.39, "pre_flap_lost": 617, "during_cut_lost": 235, "post_flap_lost": 6535},
+      "run_c_rustbgpd_rr_fixed": {"commit": "c5ba9625de", "minutes": 15, "vxlan_bridge_learning": "off", "lost": 25, "sent": 8659, "loss_pct": 0.289, "pre_flap_lost": 0, "during_cut_lost": 25, "post_flap_lost": 0, "steady_state_lost": 0, "steady_state_sent": 8372}
+    }
+  },
+  "not_tested": [
+    "large route tables or high peer counts",
+    "IPv6 route-server peering",
+    "BMP",
+    "RPKI or ASPA",
+    "FlowSpec",
+    "BFD",
+    "TCP-AO",
+    "hardware ASICs",
+    "failures outside the 13 scripted operations"
+  ]
+}
