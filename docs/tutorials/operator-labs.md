@@ -24,6 +24,11 @@ address ranges and loopback ports 50051 and 9179. The lab uses its own fixed
 Compose project, `rustbgpd-lab-quickstart`, with separate containers and state.
 Run one instance of this lab at a time.
 
+If another process on the host already uses loopback port 50051 or 9179, change
+only the host side of those `ports:` entries in
+`examples/docker-compose/docker-compose.yml` (for example `15051:50051`). The
+commands in this lab run inside the containers and still use 50051 and 9179.
+
 ```bash
 just lab quickstart up
 just lab quickstart verify

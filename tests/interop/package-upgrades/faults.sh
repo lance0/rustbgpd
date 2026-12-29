@@ -112,6 +112,9 @@ for fault in supervision tarball duplicate disk power rollback; do
         x sed -i '/^\[\[neighbors\]\]/a retain_pre_policy = true' "$cfg"
         as_user rustbgpd --check --strict "$cfg"
     fi
+    # Keep the config locally modified so package installs must preserve it
+    # even when a release changes the packaged example.
+    x sh -c "echo '# local edit' >> $cfg"
     x sh -c "sha256sum $cfg >/saved.sha"
     x systemctl enable --now rustbgpd
     case $fault in

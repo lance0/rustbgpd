@@ -358,8 +358,9 @@ systemd singleton and opt-in per-handle template units (see
 shell completions, and creates
 the `rustbgpd` system user (imperatively at install time, plus a
 declarative `sysusers.d` file). A starter config lands at
-`/etc/rustbgpd/config.toml` (mode `0640 root:rustbgpd`, never
-overwritten on upgrade) — the [minimal profile](../../examples/minimal/config.toml)
+`/etc/rustbgpd/config.toml` (mode `0640 root:rustbgpd`; a locally
+modified file is kept on upgrade, while an unmodified file follows a newer
+package's example) — the [minimal profile](../../examples/minimal/config.toml)
 with its state paths set to `/var/lib/rustbgpd`. Version-matched monitoring
 payloads land under `/usr/share/doc/rustbgpd/monitoring/`. The gRPC protocol
 schema lands at `/usr/share/rustbgpd/proto/rustbgpd.proto`; the BIRD, FRR and
@@ -384,6 +385,9 @@ into `/etc/systemd/system/rustbgpd.service.d/` only for deployments
 that program the kernel (see below). The host-network container unit ships
 as documentation at
 `/usr/share/doc/rustbgpd/examples/rustbgpd-container.service`.
+On Ubuntu images that ship `/etc/dpkg/dpkg.cfg.d/excludes`, dpkg skips man pages
+and most `/usr/share/doc` files on install; the package payload contains them,
+and they appear where that exclusion is not configured.
 `/etc/rustbgpd` is packaged as
 `0750 rustbgpd:rustbgpd` (owned by the service user, with no group or
 other write) because the commit-confirmed v3 journal requires a private
@@ -403,7 +407,8 @@ disables `rustbgpd` and every `rustbgpd@` instance before the binaries are
 deleted, so the unit's `ExecStopPost` still releases any EVPN core-isolation
 links. The stop is graceful and withdraws the daemon's routes from its peers.
 `/var/lib/rustbgpd` and the `rustbgpd` user are kept; `purge` also deletes
-`/etc/rustbgpd/config.toml` on Debian and Ubuntu. On RPM systems, removal
+`/etc/rustbgpd/config.toml` and the now-empty `/etc/rustbgpd` directory on
+Debian and Ubuntu. On RPM systems, removal
 renames an edited config to `/etc/rustbgpd/config.toml.rpmsave`; rename it back
 if you install the package again and want to keep it.
 
@@ -1053,9 +1058,21 @@ For your own deployment:
     ghcr.io/lance0/rustbgpd:latest
   ```
 
-  Mount the directory, not the single file. The daemon replaces its config
-  with a rename, which fails on a mounted file, and an editor that saves with
-  a rename leaves the container on the old file.
+  If a host port is already in use, change only the host side of its `-p`
+  mapping; the daemon still listens on 179 and 9179 inside the container.
+
+  Mount the directory, not the single file. The daemon persists runtime
+  mutations with a temp-file + rename, which fails when the single file is a
+  mount point (`it is a mount point, so it cannot be replaced`). With a
+  directory mount, both an in-place write and a host-side rename are visible
+  inside the container, so a reload sees the new file. With a single-file
+  mount, an in-place write is visible, but replacing the host file by rename
+  leaves the container reading the old inode.
+
+  Keep the config file readable by uid/gid 999 after an edit or replacement.
+  A root-owned `0600` file replacing the host copy makes `rbgp reload` report
+  `rejected_no_effect` at `parse.preflight`; keep the file owned by 999 with
+  mode `0600`, or readable by group 999.
 
   To upgrade, stop the container and repeat this `docker run` command with the
   new image tag; the config and state stay in the two host directories. Follow
@@ -1554,31 +1571,91 @@ against the telemetry HTTP listener instead. The probes exist only when
 `0.0.0.0:9179`). Their status codes and bodies are listed under
 [HTTP probes](../reference/operations.md#http-probes).
 
+The Deployment below assumes a ConfigMap named `rustbgpd-config` holds your
+`config.toml`. It runs as uid/gid 999 with a read-only root filesystem and a
+writable state volume; the init container gives the `emptyDir` the ownership
+and mode the daemon requires.
+
 ```yaml
-containers:
-  - name: rustbgpd
-    image: ghcr.io/lance0/rustbgpd:latest   # pin a release tag in production
-    ports:
-      - name: telemetry
-        containerPort: 9179
-    startupProbe:
-      httpGet: {path: /livez, port: telemetry}
-      periodSeconds: 10
-      timeoutSeconds: 1
-      failureThreshold: 60   # 10 minutes, the unit's TimeoutStartSec
-    readinessProbe:
-      httpGet: {path: /readyz, port: telemetry}
-      periodSeconds: 10
-      timeoutSeconds: 1
-      failureThreshold: 3
-    livenessProbe:
-      httpGet: {path: /livez, port: telemetry}
-      periodSeconds: 10
-      timeoutSeconds: 1
-      failureThreshold: 3
-      terminationGracePeriodSeconds: 90   # liveness kills only; Kubernetes 1.25+
-terminationGracePeriodSeconds: 1920   # ordinary stops; same as docker --stop-timeout
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustbgpd
+spec:
+  replicas: 1
+  strategy: {type: Recreate}   # never two daemons with one router ID
+  selector:
+    matchLabels: {app: rustbgpd}
+  template:
+    metadata:
+      labels: {app: rustbgpd}
+    spec:
+      terminationGracePeriodSeconds: 1920   # ordinary stops; same as docker --stop-timeout
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+      initContainers:
+        - name: state-dir
+          image: ghcr.io/lance0/rustbgpd:latest
+          command: ["sh", "-c", "chmod 0700 /var/lib/rustbgpd && chown 999:999 /var/lib/rustbgpd"]
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+          volumeMounts:
+            - {name: state, mountPath: /var/lib/rustbgpd}
+      containers:
+        - name: rustbgpd
+          image: ghcr.io/lance0/rustbgpd:latest   # pin a release tag in production
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
+          ports:
+            - {name: telemetry, containerPort: 9179}
+            - {name: bgp, containerPort: 179}
+          startupProbe:
+            httpGet: {path: /livez, port: telemetry}
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 60   # 10 minutes, the unit's TimeoutStartSec
+          readinessProbe:
+            httpGet: {path: /readyz, port: telemetry}
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: {path: /livez, port: telemetry}
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
+            terminationGracePeriodSeconds: 90   # liveness kills only; Kubernetes 1.25+
+          volumeMounts:
+            - {name: config, mountPath: /etc/rustbgpd, readOnly: true}
+            - {name: state, mountPath: /var/lib/rustbgpd}
+      volumes:
+        - name: config
+          configMap: {name: rustbgpd-config}
+        - name: state
+          emptyDir: {}
 ```
+
+**State directory.** `rustbgpd` refuses a `runtime_state_dir` it does not own
+or that is group- or world-writable. An `emptyDir` starts as `root:root` with
+mode `0777`, and `fsGroup: 999` only makes it `root:999` mode `2777`, so the
+init container above sets both. It needs only `CAP_CHOWN`. A pre-owned persistent volume works instead when the state must
+survive pod replacement. ConfigMap files default to mode `0644` and are
+readable by uid 999. Keep `NET_BIND_SERVICE` to bind port 179 on a normal
+cluster; some runtimes, including the kind node, set
+`net.ipv4.ip_unprivileged_port_start=0` and hide the requirement.
 
 **Readiness** uses `/readyz` with the Kubernetes defaults: a 10 s period, a
 1 s timeout and three failures. `/readyz` answers `200 ready` when the
@@ -1687,6 +1764,22 @@ shutdown. In either case a runtime-config mutation that was cut short is
 reverted or adopted from its durable state on the next start (see
 [settlement-watchdog.md](settlement-watchdog.md)). On clusters older than
 1.25, the pod-level value applies to liveness kills as well.
+
+**Pod replacement.** With `strategy: Recreate`, Kubernetes stops the old pod
+before it starts the new one. Do not use the default rolling update: it runs the
+old and the new daemon side by side with the same router ID.
+
+A clean stop sends a Cease and, with Graceful Restart, writes
+`gr-restart.toml` to the state directory. A container restart inside the pod
+keeps that file. A new pod starts with an empty `emptyDir`, so it does not
+announce a restart; use a persistent volume to keep the file across pods.
+Routes injected through the API are kept in memory only. After every restart,
+the controller must inject them again.
+
+Neighbors are configured with an address, and a new pod gets a new one. Give the
+daemon a fixed address, for example with `hostNetwork` on a pinned node. A
+neighbor that still uses the old address keeps its stale routes until its timer
+ends. Readiness turns green before the first session is up.
 
 ## Containerlab quick start
 
@@ -2325,9 +2418,15 @@ once on VPN, labeled and BGP-LS route listings.
 4. Install the already-checked package:
 
    ```sh
-   sudo apt-get install -y "$candidate_pkg" # Debian / Ubuntu
+   sudo apt-get install -y -o Dpkg::Options::=--force-confold "$candidate_pkg" # Debian / Ubuntu
    sudo dnf install -y "$candidate_pkg"     # RHEL / Rocky / Alma
    ```
+
+   On Debian and Ubuntu, `--force-confold` keeps a locally modified
+   `/etc/rustbgpd/config.toml` without an interactive conffile prompt when the
+   new package ships a changed example; without it, a noninteractive run fails
+   with "end of file on stdin at conffile prompt". An unmodified file is
+   updated to the new package's example.
 
    Use only the host's package manager. Resolve any installation errors before
    starting. Check the version and the command systemd will actually run:

@@ -47,7 +47,10 @@ package() {
     local action=install target=/var/tmp/$1.$ext
     case $1 in remove|purge) action=$1; target=rustbgpd;; esac
     case $distro in
-        debian*|ubuntu) dx apt-get -y --allow-downgrades "$action" "$target";;
+        debian*|ubuntu)
+            local extra=()
+            if [[ $action == install ]]; then extra=(-o 'Dpkg::Options::=--force-confold'); fi
+            dx apt-get -y --allow-downgrades "${extra[@]}" "$action" "$target";;
         suse) local extra=(); if [[ $action == install ]]; then extra=(--oldpackage); fi
             dx zypper -n --no-refresh --no-gpg-checks "$action" "${extra[@]}" "$target";;
         *) dx dnf --disablerepo='*' -y "$action" "$target";;
