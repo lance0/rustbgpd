@@ -2199,6 +2199,11 @@ impl RibManager {
             return true;
         }
         let table = &self.group_ribs[&gid].table;
+        debug_assert_eq!(
+            table.len(),
+            table.unicast_prefix_count(Afi::Ipv4) + table.unicast_prefix_count(Afi::Ipv6),
+            "a grouped single-best table has one path-0 unicast key per prefix"
+        );
         let mut last = None;
         // A single-best group has one outbound key per prefix, with path ID
         // zero. Seek past it so even a one-row page can advance.

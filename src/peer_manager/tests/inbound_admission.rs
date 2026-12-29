@@ -1665,6 +1665,45 @@ async fn reconnect_as_soon_as_rollback_reopens_the_wide_range() {
     assert!(mgr.dead_lettered_pending.is_empty());
 }
 
+/// The restored range still has to own the saved work. Rollback must not
+/// hand a different range's connection the marked entry.
+#[tokio::test]
+async fn rollback_restore_keeps_saved_work_for_its_own_range_only() {
+    use crate::peer_manager::TransactionConfigScope::{Full, FullRestore};
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    let mut mgr = dynamic_test_manager();
+    let (addr, client) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, addr).await;
+    drop(client);
+
+    let wide = mgr.current_config.clone();
+    let trial = mgr
+        .configured_owner_publication(Publication::Begin)
+        .await
+        .unwrap();
+    mgr.stage_transaction_config(wide.clone(), Full)
+        .await
+        .unwrap();
+    mgr.finish_snapshot_stage();
+    // Mark the saved work as the trial's deletion; it belongs to the /8.
+    mgr.end_dead_lettered_pending(addr);
+
+    let mut narrower = wide.clone();
+    narrower.dynamic_neighbors[0].prefix = "127.0.0.0/24".into();
+    mgr.stage_transaction_config(narrower, FullRestore)
+        .await
+        .unwrap();
+    let (reply, committed) = oneshot::channel();
+    let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::CommitConfigSnapshotStage { reply }))
+        .await;
+    committed.await.unwrap().unwrap();
+    let (_, _client) = accept_loopback_dynamic(&mut mgr).await;
+    assert_no_dead_lettered_intent(&mgr, addr);
+    Box::pin(mgr.finish_limit_trial(trial, true)).await;
+}
+
 #[tokio::test]
 async fn nested_range_does_not_inherit_dead_lettered_intent() {
     let mut mgr = dynamic_test_manager();
