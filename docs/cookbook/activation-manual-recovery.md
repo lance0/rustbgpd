@@ -250,9 +250,10 @@ this attempt: `matches-current` (its `candidate_sha256` equals the generation
 landed; `previous_generation` is then whatever generation `current` pointed at
 *before* the failed run — confirm it by the hand diff in appendix A, and pass
 it to `rollback --to`). `keep-current` and `rollback` rewrite the receipt
-(`kept`, `rolled_back`) so it describes what you decided; the helper never
-reads it back — it verifies the render receipt inside each generation
-instead.
+(`kept`, `rolled_back`) so it describes what you decided; `activate` and
+`ixp-manager-lifecycle` never read it back — they verify `render-receipt.json`
+inside each generation instead (`status`, `recover`, and `prune` read it as
+advisory metadata, and `prune` refuses if it is corrupt).
 
 ## 5. When automation may resume
 
@@ -481,8 +482,9 @@ candidate); leave it alone, the next successful run rewrites it.
 ## Damaged state files
 
 Every refusal below names the file to repair and the next step. `status`
-reports damage without changing anything: `fence` and `journal` read
-`unreadable` or `foreign`, `current` reads `invalid (<reason>)` or `none`,
+reports damage without changing anything: `fence` reads `unreadable` or
+`foreign`, `journal` reads `unreadable` (or `present` even for another handle),
+`current` reads `invalid (<reason>)` or `none`,
 and `advisory_receipt` reads `unreadable`, `stale`, or `absent`. Stop every
 helper before repairing files by hand; only the `rustbgpd` service identity
 should own them.
@@ -491,9 +493,9 @@ should own them.
 |---|---|---|
 | candidate `render-receipt.json` (or any candidate file, mode, or extra file) | `activate`/lifecycle refuse (exit 2) and leave `current` alone | Remove the candidate directory and re-render a fresh one; compare the new receipt before activating |
 | `generations/<digest>/` | A published generation fails its receipt or hash check; `status` shows `current: invalid (...)` | Restore it from backup, or remove it after re-pointing `current` (appendix B) to another published generation |
-| `current` | Missing, not a relative symlink, dangling, or pointing at a non-published or altered generation; activation, recover, and prune refuse | Re-point `current` to a published generation with appendix B's atomic swap; if none exists, follow a first activation with `--initial` only when no daemon is reachable |
+| `current` | Not a relative symlink, dangling, or pointing at a non-published or altered generation: activation, `recover`, and `prune` refuse. Missing: `activate` (without `--initial`), `recover keep-current`, and `recover rollback` refuse (`prune`, `recover release-lock`, and `recover clear` still run) | Re-point `current` to a published generation with appendix B's atomic swap; if none exists, follow a first activation with `--initial` only when no daemon is reachable |
 | `activation.lock`, `ixp-manager-lifecycle.lock`, `ixp-manager-host.lock` | Wrong mode, symlink, directory, or extra hard link: the file must be a private mode-0600 regular file, and a symlink is refused without touching its target. A busy lock means another command is still running; wait for it | Fix the mode or remove the damaged lock file while no activation, lifecycle, or host command is running |
-| `ixp-manager-host-fence.json` | Unreadable or another handle's binding: activation and lifecycle exit 5; `recover` and `prune` refuse (exit 2) | Inspect who wrote it. Remove a stale unreadable fence by hand only when no command runs; resolve a foreign fence with its own handle's binding |
+| `ixp-manager-host-fence.json` | Unreadable or another handle's binding: `activate` and `ixp-manager-lifecycle run` exit 5; `ixp-manager-lifecycle resume` exits 5 on an unreadable fence and refuses (exit 2) on another handle's binding; `recover` and `prune` refuse (exit 2) | Inspect who wrote it. Remove a stale unreadable fence by hand only when no command runs; resolve a foreign fence with its own handle's binding |
 | `ixp-manager-lifecycle.json` | Wrong mode, symlink, invalid JSON, unsupported schema, or another handle's identity: `status` reads `journal: unreadable` (or `present` for another handle); `resume` and `run` exit 5 or refuse; `recover` and `prune` refuse | Read `status`: when the journal is readable, `lock: retained` or `lock: unknown` means the upstream lock is owed. Deliver the owed callback with `recover release-lock --kept --apply` (candidate stays live) or `recover release-lock --rolled-back --apply` (rolled back or nothing activated), then `recover clear --apply` removes the journal and fence. When the journal is unreadable, `status` cannot prove the lock is free (`lock: none` is not evidence); check the journal text if readable and the IXP Manager router record (`last_update_started` newer than `last_updated`), and when the lock may be held deliver the matching callback by hand from appendix B (`updated` if the candidate stays live, `release-update-lock` if rolled back or nothing was activated), because `recover` refuses an unreadable journal. Only then remove `ixp-manager-lifecycle.json` and `ixp-manager-host-fence.json` together |
 | `activation-receipt.json` | Corrupt or unparseable: `status` reads `advisory_receipt: unreadable`, `recover rollback` needs `--to generations/<digest>`, and `prune` refuses | Restore it from backup or remove it when unparseable; it is advisory and the next activation rewrites it |
 | `generations/` | Unreadable directory: `activate` and `prune` refuse | Fix its permissions or restore it from backup |
@@ -511,9 +513,9 @@ After each repair, `status` must read the expected state and `recover` or
   or the daemon rejected the reload without runtime effect): nothing to
   recover, `current` was restored and the lock released.
 - An unreadable or foreign fence or journal (wrong mode, symlink, another
-  handle's binding, unparseable JSON): the helper exits 5 for those too;
-  inspect who wrote them before removing anything, following
-  [Damaged state files](#damaged-state-files).
+  handle's binding, unparseable JSON): the helper exits 5 or refuses (exit 2)
+  depending on the file and subcommand; inspect who wrote them before removing
+  anything, following [Damaged state files](#damaged-state-files).
 - IXP Manager's own state beyond the two callbacks, a `pause_updates` router,
   or an API key that has since expired.
 - The arouteserver refresh loop (`rsync` + SIGHUP); it has no activation state

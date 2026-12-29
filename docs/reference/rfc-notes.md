@@ -1886,7 +1886,8 @@ before that window ends (see §4.1 above).
 - `bgp_gr_timer_expired_total` — counter, incremented on timer expiry
 - `bgp_gr_eor_grace_released_total{peer,reason}` — counter, incremented with
   `reason="deadline"` when a planned-restart End-of-RIB grace window reaches
-  its deadline
+  its deadline, or `reason="replay_complete"` when every controller in
+  `gr_eor_replay_owners` signals replay complete first
 
 ---
 
@@ -3516,10 +3517,10 @@ or finite.
   carries the L3VNI on Type 5 origination, and the Router MAC
   drives the kernel L3 neighbor + L3VXLAN FDB rows on remote
   Type 5 import.
-- **Gate 9 (ADR-0058)** adopts the RFC 9136 §4.4.2 symmetric
+- **Gate 9 (ADR-0058)** adopts the RFC 9136 §4.4.1 symmetric
   Interface-less IP-VRF-to-IP-VRF model as the only IRB mode
   rustbgpd supports. Asymmetric IRB (RFC 9135 §4.1) and the
-  Interface-ful IP-VRF-to-IP-VRF model (RFC 9136 §4.4.1) are
+  Interface-ful IP-VRF-to-IP-VRF model (RFC 9136 §4.4.2) are
   explicit non-goals.
 - The `[[evpn_ip_vrfs]]` config block declares per-tenant IP-VRF /
   L3VNI state (RD, RTs, VTEP source IP, Router MAC, observed

@@ -270,7 +270,7 @@ hand-author them for the shadow: render them. The
 [IXP filter pipeline](ixp-filter-pipeline.md) is unchanged except for two
 small site-local files, which the renderer validates, compiles, attests
 in the receipt, and places *before* the generated transparent export (after
-any renderer-generated `rpki-invalid-export` or `rs-aspa-export` guard) on
+any renderer-generated `rs-rpki-invalid-export` or `rs-aspa-export` guard) on
 every member's chain. They are the shadow posture, verified exactly as
 shown (both files render against the checked-in M90 site context and the
 result passes `rustbgpd --check --strict`):

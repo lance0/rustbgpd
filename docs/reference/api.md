@@ -837,8 +837,9 @@ session is Established and alive but its outbound queue has stayed above
 the configured backlog threshold for the configured duration
 (`slow_peer_threshold_pct` / `slow_peer_duration` in the neighbor
 config). It clears when the queue drains and on session teardown, and
-mirrors the `bgp_peer_slow{peer}` gauge. See the "Slow peers" section
-in `OPERATIONS.md` for interpretation.
+mirrors the `bgp_peer_slow{peer}` gauge. See
+[Slow peers (detection and isolation)](operations.md#slow-peers-detection-and-isolation)
+for interpretation.
 
 `NeighborState.bmp_identity_excluded` is `true` while the neighbor's session
 reports nothing to BMP: another BMP-monitored neighbor held its link-local
