@@ -2007,8 +2007,8 @@ async fn idle_release_releases_a_handle_resolved_while_stopping_the_reconnect() 
 /// is queued. Promotion sync resolves the candidate's own handle, but the
 /// primary establishes before its dump, so the candidate loses. When the
 /// primary's OPEN comes from another AS, its handoff removes the retention
-/// before the run loop reconciles the candidate, and the candidate's handle
-/// must still be released.
+/// and closes the candidate first, and a handle that the candidate resolves
+/// until it has stopped must still be released.
 #[tokio::test]
 async fn another_as_primary_handoff_releases_losing_candidate_identity() {
     primary_handoff_releases_losing_candidate(65099).await;
@@ -2090,9 +2090,12 @@ async fn primary_handoff_releases_losing_candidate(primary_asn: u32) {
     })
     .await;
 
-    let candidate_peer = slot
-        .get()
-        .expect("the real promotion export-policy sync resolved the candidate");
+    let candidate_peer = if primary_asn == MEMBER_ASN {
+        slot.get()
+            .expect("the real promotion export-policy sync resolved the candidate")
+    } else {
+        slot.resolve(|| PeerEndpoint::new(MEMBER, None), 65099)
+    };
     assert_ne!(candidate_peer, retained);
     assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
     assert_eq!(mgr.peers[&key(MEMBER)].session_id(), primary_session);

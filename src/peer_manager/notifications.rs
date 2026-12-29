@@ -1355,6 +1355,12 @@ impl PeerManager {
                 let shares_identity = |mgr: &Self| {
                     is_primary(mgr) && mgr.shares_another_as_identity(&peer_key, peer_asn)
                 };
+                // Before a verdict, which can retire this session: what it
+                // leaves belongs to its AS, whose retention it continues or
+                // ends.
+                if is_primary(self) && !shares_identity(self) {
+                    self.settle_retained_dynamic_open(&peer_key, peer_asn, retirements);
+                }
                 // A session on another AS's identity gets no verdict: one that
                 // retires it would retain that identity for this AS.
                 if !shares_identity(self)
@@ -1369,11 +1375,6 @@ impl PeerManager {
                     let candidate_open = pending.session_id == session_id;
                     let graceful_restart =
                         graceful_restart && pending.restart_reconnect && candidate_open;
-                    // Before the verdict, which can retire this session: what
-                    // is retained for it belongs to this AS.
-                    if !candidate_open {
-                        self.learn_remote_asn(&peer_key, peer_asn);
-                    }
                     super::boxed(|| {
                         self.resolve_collision(
                             peer_key.clone(),
@@ -1410,23 +1411,7 @@ impl PeerManager {
                             .extend(self.prepare_dynamic_notification_retirement(&peer_key, true));
                     }
                 } else if is_primary(self) {
-                    if self.retained_dynamic_open_from(&peer_key, peer_asn)
-                        && let Some(pending) = self
-                            .peers
-                            .get_mut(&peer_key)
-                            .and_then(|m| m.pending_inbound.take())
-                    {
-                        // It would resume the identity just released.
-                        self.queue_notification_retirement(
-                            &peer_key,
-                            pending.session_id,
-                            pending.handle,
-                            "candidate for a released identity",
-                            true,
-                            retirements,
-                        );
-                    }
-                    self.learn_remote_asn(&peer_key, peer_asn);
+                    self.settle_retained_dynamic_open(&peer_key, peer_asn, retirements);
                 }
             }
             SessionNotification::BackToIdle {
@@ -1772,6 +1757,30 @@ impl PeerManager {
                 }
             }
         }
+    }
+
+    /// The OPEN of `peer`'s session came from `peer_asn`: the session continues
+    /// what is retained for that AS, or releases what is retained for another.
+    fn settle_retained_dynamic_open(
+        &mut self,
+        peer: &PeerKey,
+        peer_asn: u32,
+        retirements: &mut Vec<NotificationRetirement>,
+    ) {
+        if self.retained_dynamic_open_from(peer, peer_asn)
+            && let Some(pending) = (self.peers.get_mut(peer)).and_then(|m| m.pending_inbound.take())
+        {
+            // It would resume the identity just released.
+            self.queue_notification_retirement(
+                peer,
+                pending.session_id,
+                pending.handle,
+                "candidate for a released identity",
+                true,
+                retirements,
+            );
+        }
+        self.learn_remote_asn(peer, peer_asn);
     }
 
     /// Promote the restart reconnect pending beside a dynamic member whose
