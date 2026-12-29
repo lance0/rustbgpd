@@ -203,11 +203,6 @@ def version_copy_errors(root: Path, crates: dict[str, tuple[str, str]]) -> list[
 
 
 def crate_release_errors(root: Path, crates: dict[str, tuple[str, str]]) -> list[str]:
-    # Library crates are published with the stable release, not with a
-    # candidate, so their dated headings and released README wording are
-    # checked once the workspace version has no prerelease part.
-    if "-" in workspace_version(root):
-        return []
     errors = []
     for crate in crates:
         heading = top_heading(root, crate)
@@ -275,40 +270,44 @@ def preflight(
     if mode == "auto":
         mode = detect_mode(root)
     release = mode == "release"
+    version = workspace_version(root)
+    release_skip = None if release else "skipped [release-only]"
+    # Library crates publish with the stable release, not with a candidate.
+    crate_skip = release_skip or ("skipped [stable-only]" if "-" in version else None)
     crates = publishable_crates(root)
     named = ", ".join(f"{crate} {meta[1]}" for crate, meta in crates.items())
     checks = [
-        ("metric release notes", True, lambda: metric_release_note_errors(root)),
+        ("metric release notes", None, lambda: metric_release_note_errors(root)),
         (
             f"changelog fragments ({len(pending_fragments(root))} pending)",
-            True,
+            None,
             lambda: fragment_errors(root, release),
         ),
         (
             f"crate changelog headings ({named})",
-            True,
+            None,
             lambda: crate_heading_errors(root, crates),
         ),
         (
             "crate README and embedding snippets and workspace pins name manifest versions",
-            True,
+            None,
             lambda: version_copy_errors(root, crates),
         ),
         (
             f"crate changelog dates and README wording ({named})",
-            release,
+            crate_skip,
             lambda: crate_release_errors(root, crates),
         ),
         (
-            f"root CHANGELOG section for workspace {workspace_version(root)}",
-            release,
+            f"root CHANGELOG section for workspace {version}",
+            release_skip,
             lambda: root_changelog_errors(root),
         ),
     ]
     rows = []
-    for name, enabled, check in checks:
-        errors = check() if enabled else []
-        status = "FAIL" if errors else "ok" if enabled else "skipped [release-only]"
+    for name, skip, check in checks:
+        errors = [] if skip else check()
+        status = "FAIL" if errors else skip or "ok"
         rows.append((status, name, errors))
     for command in heavy_commands(crates):
         name = " ".join(command[2:] if command[0] == "bash" else command)
