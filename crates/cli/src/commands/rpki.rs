@@ -32,6 +32,8 @@ struct JsonAcceptedCache {
     vrp_v6_count: u64,
     aspa_count: u64,
     age_seconds: u64,
+    /// Null from a daemon that predates the field.
+    effective_expire_seconds: Option<u64>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -201,15 +203,15 @@ fn render_caches_human(response: &ListRpkiCachesResponse) -> String {
     } else {
         writeln!(
             rendered,
-            "{:<45} {:<12} {:>10} {:>10} {:>10} {:>10}",
-            "Address", "State", "VRP v4", "VRP v6", "ASPAs", "Age(s)"
+            "{:<45} {:<12} {:>10} {:>10} {:>10} {:>10} {:>10}",
+            "Address", "State", "VRP v4", "VRP v6", "ASPAs", "Age(s)", "Expire(s)"
         )
         .unwrap();
         for cache in &response.caches {
             if let Some(accepted) = &cache.accepted {
                 writeln!(
                     rendered,
-                    "{:<45} {:<12} {:>10} {:>10} {:>10} {:>10}",
+                    "{:<45} {:<12} {:>10} {:>10} {:>10} {:>10} {:>10}",
                     cache.address,
                     if cache.connected {
                         "connected"
@@ -219,19 +221,23 @@ fn render_caches_human(response: &ListRpkiCachesResponse) -> String {
                     accepted.vrp_v4_count,
                     accepted.vrp_v6_count,
                     accepted.aspa_count,
-                    accepted.age_seconds
+                    accepted.age_seconds,
+                    accepted
+                        .effective_expire_seconds
+                        .map_or_else(|| "-".to_string(), |seconds| seconds.to_string())
                 )
                 .unwrap();
             } else {
                 writeln!(
                     rendered,
-                    "{:<45} {:<12} {:>10} {:>10} {:>10} {:>10}",
+                    "{:<45} {:<12} {:>10} {:>10} {:>10} {:>10} {:>10}",
                     cache.address,
                     if cache.connected {
                         "syncing"
                     } else {
                         "disconnected"
                     },
+                    "-",
                     "-",
                     "-",
                     "-",
@@ -269,6 +275,7 @@ fn caches_json(response: &ListRpkiCachesResponse) -> serde_json::Value {
                 vrp_v6_count: state.vrp_v6_count,
                 aspa_count: state.aspa_count,
                 age_seconds: state.age_seconds,
+                effective_expire_seconds: state.effective_expire_seconds,
             }),
         })
         .collect();
@@ -746,6 +753,7 @@ mod tests {
                     vrp_v6_count: 20,
                     aspa_count: 3,
                     age_seconds: 4,
+                    effective_expire_seconds: Some(7200),
                 }),
             }],
             complete: false,
@@ -754,6 +762,17 @@ mod tests {
         let human = render_caches_human(&response);
         assert!(human.contains("192.0.2.1:3323"));
         assert!(human.contains("retained"));
+        let column = |name: &str| {
+            let mut lines = human.lines();
+            let end = lines.next().unwrap().find(name).unwrap() + name.len();
+            lines.next().unwrap()[..end]
+                .rsplit(' ')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(column("Age(s)"), "4");
+        assert_eq!(column("Expire(s)"), "7200");
         assert!(human.ends_with("Listing: incomplete (1 omitted)\n"));
         assert_eq!(
             caches_json(&response),
@@ -761,7 +780,8 @@ mod tests {
                 "caches": [{
                     "address": "192.0.2.1:3323", "connected": false,
                     "accepted": { "protocol_version": 2, "session_id": 7, "serial": 11,
-                        "vrp_v4_count": 10, "vrp_v6_count": 20, "aspa_count": 3, "age_seconds": 4 }
+                        "vrp_v4_count": 10, "vrp_v6_count": 20, "aspa_count": 3, "age_seconds": 4,
+                        "effective_expire_seconds": 7200 }
                 }],
                 "complete": false, "omitted": 1
             })
@@ -783,8 +803,8 @@ mod tests {
         assert_eq!(
             render_caches_human(&unavailable),
             concat!(
-                "Address                                       State            VRP v4     VRP v6      ASPAs     Age(s)\n",
-                "[2001:db8::1]:3323                            disconnected          -          -          -          -\n",
+                "Address                                       State            VRP v4     VRP v6      ASPAs     Age(s)  Expire(s)\n",
+                "[2001:db8::1]:3323                            disconnected          -          -          -          -          -\n",
                 "Listing: complete\n",
             )
         );

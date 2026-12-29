@@ -404,6 +404,12 @@ pub fn neighbor_source_label(neighbor: &proto::NeighborState) -> String {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct JsonFamilyRouteCount {
+    pub family: String,
+    pub count: u64,
+}
+
 #[derive(Serialize)]
 pub struct JsonNeighborDetail {
     pub address: String,
@@ -448,6 +454,10 @@ pub struct JsonNeighborDetail {
     /// is known to hold. `None` means an older daemon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefixes_sent_pending: Option<bool>,
+    /// Routes sent per family that has any; `prefixes_sent` is the unicast sum.
+    /// Omitted when there are none and by an older daemon.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefixes_sent_by_family: Vec<JsonFamilyRouteCount>,
     /// The peer missed outbound delivery and waits for a full export resync.
     /// `None` means an older daemon.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1865,16 +1875,16 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|contract| contract["id"] == "rbgp-json/2.0")
+            .find(|contract| contract["id"] == "rbgp-json/2.1")
             .unwrap();
         let rows = serde_json::json!([{"prefixes_sent": null, "rib_status": "timeout"}]);
         let mut bytes = Vec::new();
-        write_json_document(&mut bytes, &rows, Some("2.0")).unwrap();
+        write_json_document(&mut bytes, &rows, Some("2.1")).unwrap();
         let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_json_shape(&document, contract, "rbgp-json/2.0");
+        assert_json_shape(&document, contract, "rbgp-json/2.1");
         assert_eq!(
             document,
-            serde_json::json!({"format": "rbgp-json", "format_version": "2.0", "data": rows})
+            serde_json::json!({"format": "rbgp-json", "format_version": "2.1", "data": rows})
         );
     }
 
@@ -2344,6 +2354,10 @@ mod tests {
             prefixes_sent: Some(2),
             rib_status: "available",
             prefixes_sent_pending: None,
+            prefixes_sent_by_family: vec![JsonFamilyRouteCount {
+                family: "ipv4_unicast".into(),
+                count: 1,
+            }],
             outbound_resync_pending: None,
             outbound_dirty_seconds: None,
             update_group_recovery_fallback: String::new(),

@@ -7,6 +7,12 @@
   "prefixes_sent": 105,
   "rib_status": "available",
   "prefixes_sent_pending": true,
+  "prefixes_sent_by_family": [
+    {
+      "family": "family-value",
+      "count": 172
+    }
+  ],
   "outbound_resync_pending": true,
   "outbound_dirty_seconds": 163,
   "update_group_recovery_fallback": "update_group_recovery_fallback-value",

@@ -779,7 +779,7 @@ fn remove_private_as_on_ibgp_rejected() {
 
 #[test]
 fn remove_private_as_invalid_neighbor_mode_precedes_ebgp_check() {
-    let expected = "unknown mode \"bogus\", expected \"remove\", \"all\", or \"replace\"";
+    let expected = "unknown mode \"bogus\", expected `remove`, `all`, or `replace`";
     for remote_asn in [65002, 65001] {
         let err = parse(&remove_private_as_toml(
             "",
@@ -793,7 +793,7 @@ fn remove_private_as_invalid_neighbor_mode_precedes_ebgp_check() {
 
 #[test]
 fn remove_private_as_group_errors_include_quoted_group_name() {
-    let expected = "peer_group \"ixp-members\": unknown mode \"bogus\", expected \"remove\", \"all\", or \"replace\"";
+    let expected = "peer_group \"ixp-members\": unknown mode \"bogus\", expected `remove`, `all`, or `replace`";
     for neighbor in ["", "peer_group = \"ixp-members\""] {
         let err = parse(&remove_private_as_toml(
             "[peer_groups.ixp-members]\nremove_private_as = \"bogus\"",

@@ -108,7 +108,7 @@ fn parse_policy_statement(
         "deny" => PolicyAction::Deny,
         other => {
             return Err(ConfigError::InvalidPolicyEntry {
-                reason: format!("unknown action {other:?}, expected \"permit\" or \"deny\""),
+                reason: format!("unknown action {other:?}, expected `permit` or `deny`"),
             });
         }
     };
@@ -145,7 +145,7 @@ fn parse_policy_statement(
         Some(s.parse::<rustbgpd_wire::RpkiValidation>().map_err(|_| {
             ConfigError::InvalidPolicyEntry {
                 reason: format!(
-                    "invalid match_rpki_validation {s:?}: expected \"valid\", \"invalid\", or \"not_found\""
+                    "invalid match_rpki_validation {s:?}: expected `valid`, `invalid`, or `not_found`"
                 ),
             }
         })?)
@@ -157,7 +157,7 @@ fn parse_policy_statement(
         Some(s.parse::<rustbgpd_wire::AspaValidation>().map_err(|_| {
             ConfigError::InvalidPolicyEntry {
                 reason: format!(
-                    "invalid match_aspa_validation {s:?}: expected \"valid\", \"invalid\", or \"unknown\""
+                    "invalid match_aspa_validation {s:?}: expected `valid`, `invalid`, or `unknown`"
                 ),
             }
         })?)
@@ -313,7 +313,7 @@ pub(super) fn parse_named_policy(
         other => {
             return Err(ConfigError::InvalidPolicyEntry {
                 reason: format!(
-                    "policy {name:?}: unknown default_action {other:?}, expected \"permit\" or \"deny\""
+                    "policy {name:?}: unknown default_action {other:?}, expected `permit` or `deny`"
                 ),
             });
         }
@@ -606,7 +606,7 @@ fn parse_route_type(value: &str) -> Result<RouteType, ConfigError> {
         "external" => Ok(RouteType::External),
         other => Err(ConfigError::InvalidPolicyEntry {
             reason: format!(
-                "invalid match_route_type {other:?}: expected \"local\", \"internal\", or \"external\""
+                "invalid match_route_type {other:?}: expected `local`, `internal`, or `external`"
             ),
         }),
     }
@@ -647,7 +647,7 @@ fn parse_modifications(
             other => {
                 let addr: IpAddr = other.parse().map_err(|_| ConfigError::InvalidPolicyEntry {
                     reason: format!(
-                        "invalid set_next_hop {other:?}: expected \"self\" or an IP address"
+                        "invalid set_next_hop {other:?}: expected `self` or an IP address"
                     ),
                 })?;
                 NextHopAction::check_specific(addr).map_err(|why| {

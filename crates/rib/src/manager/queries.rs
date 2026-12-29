@@ -1,7 +1,7 @@
 //! Read-only RIB query, export-explain, and snapshot handlers.
 
 use crate::PeerId;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -5195,35 +5195,18 @@ impl RibManager {
             next_deadline,
         }
     }
-    pub(super) fn handle_query_bmp_peer_stats(
-        &mut self,
-        reply: tokio::sync::oneshot::Sender<crate::update::BmpPeerStats>,
-    ) {
-        let mut counts: crate::update::AdjRibOutCounts = self
-            .adj_ribs_out
-            .iter()
-            .map(|(peer, rib)| (*peer, rib.maintained_family_counts()))
-            .collect();
-        // Grouped members hold no per-peer unicast entries: synthesize
-        // their unicast family counts from the group tables (BMP RFC
-        // 8671 stat type 17 must not report zero for them).
-        for (&peer, membership) in &self.update_groups.members {
-            let update_groups::GroupMembership::Grouped(_) = membership else {
-                continue;
-            };
-            let Some(synthesized) = self.grouped_family_counts(peer) else {
-                continue;
-            };
-            if synthesized.is_empty() {
-                continue;
-            }
-            counts.entry(peer).or_default().extend(synthesized);
-        }
-        for &peer in self.outbound_peers.keys() {
-            if let Some(admitted) = self.initial_group_admitted_counts(peer) {
-                let row = counts.entry(peer).or_default();
-                row.retain(|((_, safi), _)| !matches!(safi, Safi::Unicast | Safi::MplsVpn));
-                for (family, count) in [
+
+    /// Routes advertised to `peer` per family, from maintained counters; no
+    /// table is walked. Families without a route are left out.
+    fn advertised_family_counts(&self, peer: PeerId) -> Vec<((Afi, Safi), u64)> {
+        let table = self.adj_ribs_out.get(&peer);
+        let mut counts = table.map_or_else(Vec::new, AdjRibOut::maintained_family_counts);
+        // A grouped member's unicast and VPN routes are in the group table.
+        counts.extend(self.grouped_family_counts(peer).unwrap_or_default());
+        if let Some(admitted) = self.initial_group_admitted_counts(peer) {
+            counts.retain(|((_, safi), _)| !matches!(safi, Safi::Unicast | Safi::MplsVpn));
+            counts.extend(
+                [
                     (Afi::Ipv4, Safi::Unicast),
                     (Afi::Ipv6, Safi::Unicast),
                     (Afi::Ipv4, Safi::MplsVpn),
@@ -5231,10 +5214,29 @@ impl RibManager {
                 ]
                 .into_iter()
                 .zip(admitted)
-                {
-                    if count != 0 {
-                        row.push((family, u64::try_from(count).unwrap_or(u64::MAX)));
-                    }
+                .filter(|(_, count)| *count != 0)
+                .map(|(family, count)| (family, u64::try_from(count).unwrap_or(u64::MAX))),
+            );
+        }
+        counts
+    }
+
+    pub(super) fn handle_query_bmp_peer_stats(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<crate::update::BmpPeerStats>,
+    ) {
+        let mut counts: crate::update::AdjRibOutCounts = self
+            .adj_ribs_out
+            .keys()
+            .map(|&peer| (peer, self.advertised_family_counts(peer)))
+            .collect();
+        // Grouped members can have no table of their own.
+        let members = self.update_groups.members.keys();
+        for &peer in members.chain(self.outbound_peers.keys()) {
+            if let hash_map::Entry::Vacant(entry) = counts.entry(peer) {
+                let row = self.advertised_family_counts(peer);
+                if !row.is_empty() {
+                    entry.insert(row);
                 }
             }
         }
@@ -5296,6 +5298,7 @@ impl RibManager {
         NeighborRibSnapshot {
             peer,
             advertised_count: self.actual_unicast_advertised_count(peer),
+            advertised_families: self.advertised_family_counts(peer),
             policy_stats: self
                 .export_policy_counters
                 .get(&peer)
@@ -6203,6 +6206,7 @@ mod cancellation_tests {
                     NeighborRibSnapshot {
                         peer,
                         advertised_count: 0,
+                        advertised_families: Vec::new(),
                         policy_stats: crate::update::NeighborPolicyStats::default(),
                         outbound: crate::update::PeerOutboundState {
                             update_group: String::new(),
@@ -6244,6 +6248,7 @@ mod cancellation_tests {
                 NeighborRibSnapshot {
                     peer,
                     advertised_count: 0,
+                    advertised_families: Vec::new(),
                     policy_stats: crate::update::NeighborPolicyStats::default(),
                     outbound: crate::update::PeerOutboundState {
                         update_group: String::new(),

@@ -59,7 +59,8 @@ fn line_and_column(source: &str, offset: usize) -> (usize, usize) {
 }
 
 /// Replace what stands in double quotes: messages quote the values of the
-/// file that way. A quote that is never closed hides the rest.
+/// file that way, and put the words they bring along in backticks. A quote that
+/// is never closed hides the rest.
 fn hide_quoted(message: &str) -> String {
     let mut out = String::new();
     let mut quoted = false;
@@ -899,6 +900,15 @@ mod tests {
             (
                 "local_ipv6_nexthop = \"S3CR3T\"\n",
                 "local_ipv6_nexthop \"...\"",
+            ),
+            // Words that the message brings along are not values of the file.
+            (
+                "max_prefix_action = \"block\"\nmax_prefixes = 9\n",
+                "`block` applies to the per-family bounds only",
+            ),
+            (
+                "max_prefix_action = \"S3CR3T\"\n",
+                "unknown value \"...\"; expected `shutdown`, `block`, or `warning`",
             ),
         ] {
             let error = located(body);

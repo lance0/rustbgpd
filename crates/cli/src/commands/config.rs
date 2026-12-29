@@ -145,7 +145,21 @@ pub async fn preview_rollback(
             if let Some(line) = update_group_line(response.update_group_impact.as_ref()) {
                 outln!("{line}")?;
             }
-            outln!("next: rbgp config rollback {index}")?;
+            // The daemon refuses a rollback during a confirmed change. Without
+            // an answer the hint stays: the preview itself succeeded.
+            let status = read_rpc(
+                "GetConfigTransactionStatus",
+                client.get_config_transaction_status(GetConfigTransactionStatusRequest {}),
+            )
+            .await
+            .ok()
+            .and_then(|status| status.into_inner().confirmation);
+            match confirm_window_footer(status.as_ref()) {
+                Some(footer) => outln!(
+                    "next: no rollback is accepted while a confirmed change is pending; {footer}"
+                )?,
+                None => outln!("next: rbgp config rollback {index}")?,
+            }
         }
     }
     transaction_exit_code(response.status, diff_exit_code(true))

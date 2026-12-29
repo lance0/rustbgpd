@@ -982,6 +982,17 @@ message NeighborState {
   // Session staleness is independent of RIB availability. When missing,
   // ignore group, deferral, outbound limits, resync and retention defaults.
   NeighborRibStatus rib_status = 71;
+  // Routes sent to this neighbor, one row per family that has any, in AFI/SAFI
+  // order. prefixes_sent is the sum of the ipv4_unicast and ipv6_unicast rows.
+  // While outbound_resync_pending is true, the neighbor can hold other routes.
+  // Empty from an older daemon and while rib_status is not AVAILABLE.
+  repeated FamilyRouteCount prefixes_sent_by_family = 72;
+}
+
+message FamilyRouteCount {
+  // Family label, for example "l3vpn_ipv4_unicast".
+  string family = 1;
+  uint64 count = 2;
 }
 
 // Stale routes one family of a neighbor still holds for GR or LLGR.
@@ -2908,6 +2919,11 @@ message AcceptedRpkiCacheState {
   uint64 vrp_v6_count = 5;
   uint64 aspa_count = 6;
   uint64 age_seconds = 7;
+  // Expire interval in effect for this data. The cache's End of Data can set
+  // it and override the configured expire_interval; max_expire_interval limits
+  // it. The data is removed when age_seconds reaches it. Absent from a daemon
+  // that predates the field.
+  optional uint64 effective_expire_seconds = 8;
 }
 
 message RpkiCacheState {

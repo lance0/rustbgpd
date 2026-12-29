@@ -1371,15 +1371,84 @@ fn rpol_as_path_set_reload_compares_canonical_members_and_explains_id_shifts() {
             .is_policy_chain()
     );
 
-    // Dropping an unrelated set renumbers the guard's id. Don't blame the term.
-    let shifted = diff(source.split_once('\n').unwrap().1.to_owned());
+    // Dropping an unrelated set renumbers the guard's id, and a reload keeps
+    // the installed policy. With a real edit beside it, don't blame the term.
+    let shifted = source.split_once('\n').unwrap().1;
+    assert!(
+        diff(shifted.to_owned())
+            .effective_neighbor_impact
+            .is_empty()
+    );
     assert_eq!(
-        shifted.effective_neighbor_impact[0].reasons,
+        diff(shifted.replace("65002$", "65003$")).effective_neighbor_impact[0].reasons,
         [
             "import policy resolved differently",
             "rpol policy file changed"
         ]
     );
+}
+
+/// A new member brings its own set and policy into the shared file. That
+/// renumbers the sets of the other members without a change to their policies.
+#[test]
+fn rpol_member_added_beside_unchanged_neighbors_reports_only_real_changes() {
+    let member = |name: &str, octet: u8| {
+        format!(
+            "prefix-set {name}-routes {{ 45.{octet}.0.0/16 le 24 }}
+            policy {name}-in {{ term own {{ if route.prefix in {name}-routes {{ accept }} }} \
+             term rest {{ reject }} }}\n"
+        )
+    };
+    let members =
+        |port_octet| member("static", 1) + &member("range", 2) + &member("port", port_octet);
+    let dir = rpol_config_dir(&members(3), r#""static-in""#);
+    let path = dir.path().join("config.toml");
+    let config = fs::read_to_string(&path).unwrap()
+        + r#"
+[peer_groups.range]
+import_policy_chain = ["range-in"]
+export_policy_chain = ["range-in"]
+[[dynamic_neighbors]]
+prefix = "10.30.0.0/16"
+peer_group = "range"
+remote_asn = 65030
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+import_policy_chain = ["port-in"]
+export_policy_chain = ["port-in"]
+"#;
+    fs::write(&path, &config).unwrap();
+    let old = load_dir(&dir).unwrap();
+
+    let added = config
+        + r#"
+[[neighbors]]
+address = "192.0.2.4"
+remote_asn = 65004
+import_policy_chain = ["added-in"]
+"#;
+    fs::write(&path, added).unwrap();
+    let diff = |rpol: String| {
+        fs::write(dir.path().join("policies/core.rpol"), rpol).unwrap();
+        diff_config(&old, &load_dir(&dir).unwrap())
+    };
+    let labels = |diff: &ConfigDiff| -> Vec<_> {
+        let impacts = diff.effective_neighbor_impact.iter();
+        impacts.map(EffectiveNeighborImpact::label).collect()
+    };
+    let unchanged = diff(member("added", 4) + &members(3));
+    assert_eq!(unchanged.neighbors.added.len(), 1);
+    assert!(unchanged.policy.rpol_changed);
+    assert_eq!(labels(&unchanged), Vec::<String>::new());
+
+    // The same edit with one real change of a set names that neighbor only.
+    let changed = diff(member("added", 4) + &members(5));
+    assert_eq!(labels(&changed), ["interface swp1"]);
+    let changed = diff(member("added", 4) + &members(3).replace("45.2.", "45.6."));
+    assert_eq!(labels(&changed), ["10.30.0.0/16"]);
+    let changed = diff(member("added", 4) + &members(3).replace("45.1.", "45.6."));
+    assert_eq!(labels(&changed), ["192.0.2.1"]);
 }
 
 #[test]

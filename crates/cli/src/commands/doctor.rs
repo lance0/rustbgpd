@@ -4990,7 +4990,7 @@ fn config_freshness_check(
             format!(
                 "config {config_path} has changed since daemon pid {pid}'s last config-file \
                  marker — on-disk changes may be pending; validate with `rustbgpd --check \
-                 {config_path}` and reload with SIGHUP (systemctl reload rustbgpd)"
+                 {config_path}` and apply them with `rbgp reload`"
             ),
         )
     } else {
@@ -12518,7 +12518,7 @@ paths = ["x"]
             FreshnessReference::Seconds(1_000),
         );
         assert_eq!(stale.status, CheckStatus::Warn);
-        assert!(stale.detail.contains("SIGHUP"), "{}", stale.detail);
+        assert!(stale.detail.contains("`rbgp reload`"), "{}", stale.detail);
         assert!(stale.detail.contains("--check"), "{}", stale.detail);
         let fresh = config_freshness_check(
             7,
@@ -12588,7 +12588,7 @@ paths = ["x"]
             after_external_edit.detail
         );
         assert!(
-            after_external_edit.detail.contains("SIGHUP"),
+            after_external_edit.detail.contains("`rbgp reload`"),
             "{}",
             after_external_edit.detail
         );

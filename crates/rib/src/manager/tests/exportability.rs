@@ -1601,6 +1601,27 @@ async fn advertised_count(tx: &mpsc::Sender<RibUpdate>, peer: PeerId) -> usize {
     result.await.unwrap()
 }
 
+async fn advertised_families(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+) -> Vec<((Afi, Safi), u64)> {
+    let (reply, result) = oneshot::channel();
+    tx.send(RibUpdate::QueryNeighborRibSnapshots {
+        peers: vec![peer],
+        comparison: None,
+        include_retained: crate::update::RetainedRows::None,
+        reply,
+    })
+    .await
+    .unwrap();
+    result
+        .await
+        .unwrap()
+        .snapshots
+        .remove(0)
+        .advertised_families
+}
+
 async fn advertised_routes(tx: &mpsc::Sender<RibUpdate>, peer: PeerId) -> Vec<Route> {
     collect_advertised_routes(tx, peer).await
 }
@@ -2893,6 +2914,12 @@ async fn grouped_vpn_ineligible_replacement_withdraws_previous_advertisement() {
     let counts = result.await.unwrap().adj_rib_out_post;
     assert_eq!(counts[&target].len(), 0);
     assert_eq!(counts[&sibling], vec![((Afi::Ipv4, Safi::MplsVpn), 1)]);
+    assert_eq!(advertised_families(&tx, target).await, []);
+    assert_eq!(advertised_count(&tx, sibling).await, 0);
+    assert_eq!(
+        advertised_families(&tx, sibling).await,
+        [((Afi::Ipv4, Safi::MplsVpn), 1)]
+    );
 
     tx.send(RibUpdate::VpnRoutesReceived {
         session_id: 0,

@@ -182,7 +182,7 @@ async fn flowspec_json_covers_proto_fields() {
     for row in expected_v2.as_array_mut().unwrap() {
         assert!(row.as_object_mut().unwrap().remove("components").is_some());
     }
-    for (version, format_version, expected) in [("1", "1.9", &rows), ("2", "2.0", &expected_v2)] {
+    for (version, format_version, expected) in [("1", "1.9", &rows), ("2", "2.1", &expected_v2)] {
         let output = run(&["--json", "--json-version", version, "flowspec"]);
         assert!(output.status.success(), "{output:?}");
         let versioned: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -680,7 +680,7 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
     ]);
     assert!(output.status.success(), "{output:?}");
     let versioned: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(versioned["format_version"], "2.0");
+    assert_eq!(versioned["format_version"], "2.1");
     let mut expected_v2 = serde_json::json!(expected);
     for row in expected_v2.as_array_mut().unwrap() {
         assert!(
@@ -968,7 +968,7 @@ async fn advertised_flowspec_projects_rows_and_selector() {
     for (version, format_version, keep_components) in [
         (None, None, true),
         (Some("1"), Some("1.9"), true),
-        (Some("2"), Some("2.0"), false),
+        (Some("2"), Some("2.1"), false),
     ] {
         let output = run(version);
         assert!(output.status.success(), "{version:?}: {output:?}");

@@ -134,7 +134,7 @@ It comes from one reading: compare it with the neighbor's peak before lowering a
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&json).unwrap(),
-        serde_json::json!({"format": "rbgp-json", "format_version": "2.0", "data": rows})
+        serde_json::json!({"format": "rbgp-json", "format_version": "2.1", "data": rows})
     );
 
     assert_eq!(

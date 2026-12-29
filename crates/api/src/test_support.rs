@@ -57,6 +57,7 @@ pub(crate) fn neighbor_rib_snapshot(peer: PeerId) -> rustbgpd_rib::NeighborRibSn
     rustbgpd_rib::NeighborRibSnapshot {
         peer,
         advertised_count: 0,
+        advertised_families: Vec::new(),
         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
         outbound: rustbgpd_rib::PeerOutboundState {
             update_group: String::new(),

@@ -2354,10 +2354,11 @@ and leave `NotFound` as a neutral fallback. Watch the session itself:
 - `rbgp rpki caches` shows each cache as `connected`, `retained` (session
   down, contribution still in use), `syncing`, or `disconnected`, with the
   age in seconds of the last accepted End of Data. The retained contribution
-  expires on the deadline set by that transaction unless replaced or flushed.
-  The cache's End of Data can replace your `expire_interval`; the interval in
-  use is `bgp_rpki_cache_effective_expire_seconds` in `rbgp metrics`. Set
-  [`max_expire_interval`](configuration.md#rpki) to limit it.
+  expires on the deadline set by that transaction unless replaced or flushed:
+  when `Age(s)` reaches `Expire(s)`. The cache's End of Data can replace your
+  `expire_interval`. Set [`max_expire_interval`](configuration.md#rpki) to limit
+  it. The RTR client's latest interval is also
+  `bgp_rpki_cache_effective_expire_seconds` in `rbgp metrics`.
 
 `rbgp doctor` reads the same inventory from the daemon (`ListCaches`). The
 daemon-side `rpki.cache.<addr>.session` check is green while the session is

@@ -5,6 +5,9 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.13.0 - Unreleased
 
+- **Breaking:** `AcceptedCacheState` gains the public field
+  `effective_expire_seconds`: the lifetime of the retained data from its
+  accepted End of Data, after the RFC 8210 maximum and the configured ceiling.
 - **Breaking:** Uses `rustbgpd-wire` 0.31. Upgrade direct wire dependencies to
   0.31, and `rustbgpd-fsm` to 0.18 if you share wire types with it.
 - `RtrClient` enables TCP keepalives on its connections, removes expired data

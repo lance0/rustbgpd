@@ -155,6 +155,26 @@ async fn history_preview_prints_redacted_plan_and_exits_zero_one_or_three() {
         let diff = "~ [[neighbors]] 192.0.2.1: hold_time 90 -> 30\n";
         if label == "committable" {
             assert_eq!(stdout, format!("{diff}next: rbgp config rollback 2\n"));
+            // The daemon refuses a rollback while a confirmed change is open.
+            *server.state.config_status_confirmation.lock().await =
+                Some(proto::ConfigTransactionConfirmation {
+                    status: proto::ConfigTransactionConfirmationStatus::Pending as i32,
+                    confirm_id: "deploy-1".into(),
+                    ..Default::default()
+                });
+            let output = run(&server.addr, &["config", "diff", "--history", "2"]).await;
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains("config rollback"), "{stdout}");
+            assert!(stdout.contains("rbgp config confirm deploy-1"), "{stdout}");
+            assert!(stdout.contains("rbgp config abort deploy-1"), "{stdout}");
+            // The preview does not depend on that status.
+            *server.state.config_status_error.lock().await =
+                Some((tonic::Code::Unimplemented, "older daemon".into()));
+            let output = run(&server.addr, &["config", "diff", "--history", "2"]).await;
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(stdout, format!("{diff}next: rbgp config rollback 2\n"));
         } else {
             assert!(
                 stdout.starts_with(&format!("{diff}{human_text}")),

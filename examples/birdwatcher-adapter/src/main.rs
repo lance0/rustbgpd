@@ -989,7 +989,8 @@ fn protocol_row(state: &AppState, n: &proto::NeighborState) -> Result<(String, V
         "state_changed": format_rfc3339_secs_ago(n.uptime_seconds),
         "routes": {
             // Same sources the in-daemon server used: current
-            // Adj-RIB-In count and current advertised count.
+            // Adj-RIB-In count and current advertised count, both of all
+            // families. A daemon without family counts has unicast only.
             //
             // `preferred` is deliberately absent, not zero: the
             // gRPC surface has no per-peer Loc-RIB best count, and
@@ -1000,7 +1001,9 @@ fn protocol_row(state: &AppState, n: &proto::NeighborState) -> Result<(String, V
             // exposes the count on `NeighborState`.
             "imported": n.prefixes_received,
             "filtered": filtered,
-            "exported": n.observed_prefixes_sent()
+            "exported": n.observed_prefixes_sent().map(|unicast| {
+                unicast.max(n.prefixes_sent_by_family.iter().map(|row| row.count).sum())
+            })
         },
         "route_limit_at": n.prefixes_received
     });
@@ -3779,6 +3782,17 @@ mod tests {
             rib_status: proto::NeighborRibStatus::Unspecified as i32,
             ..Default::default()
         };
+        // `imported` counts every family, so `exported` does too.
+        let mut vpn = row(proto::NeighborRibStatus::Available, Some(4));
+        vpn.prefixes_sent_by_family = [("ipv4_unicast", 4), ("l3vpn_ipv4_unicast", 3)]
+            .map(|(family, count)| proto::FamilyRouteCount {
+                family: family.into(),
+                count,
+            })
+            .into();
+        let (_, protocol) = protocol_row(&state, &vpn).unwrap();
+        assert_eq!(protocol["routes"]["exported"], 7);
+
         // Birdwatcher exposes addressed protocols only. An unbound
         // interface on a partial page must not hide an addressed session.
         let visible = finish_neighbor_list(

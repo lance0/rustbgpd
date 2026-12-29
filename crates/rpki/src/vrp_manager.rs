@@ -43,6 +43,9 @@ pub struct AcceptedCacheState {
     pub aspa_count: usize,
     /// Whole seconds elapsed since the last accepted update's monotonic instant.
     pub age_seconds: u64,
+    /// Expire interval of this data in seconds: the data is removed when its
+    /// age reaches it. The cache's End of Data can override the configured one.
+    pub effective_expire_seconds: Option<u64>,
 }
 
 /// Connection and accepted-data state for one configured cache server.
@@ -827,10 +830,8 @@ impl VrpManager {
         server: SocketAddr,
         metadata: &AcceptedMetadata,
     ) -> AcceptedCacheState {
-        let (vrp_v4_count, vrp_v6_count) = self
-            .server_tables
-            .get(&server)
-            .map_or((0, 0), ServerVrpTable::counts);
+        let table = self.server_tables.get(&server);
+        let (vrp_v4_count, vrp_v6_count) = table.map_or((0, 0), ServerVrpTable::counts);
         AcceptedCacheState {
             protocol_version: metadata.version,
             session_id: metadata.session_id,
@@ -839,6 +840,11 @@ impl VrpManager {
             vrp_v6_count,
             aspa_count: self.server_aspa_tables.get(&server).map_or(0, HashMap::len),
             age_seconds: metadata.accepted_at.elapsed().as_secs(),
+            // The client takes `accepted_at` just before it adds the interval.
+            effective_expire_seconds: table.and_then(|table| table.expires_at).map(|at| {
+                let interval = at.into_std().duration_since(metadata.accepted_at);
+                interval.as_secs()
+            }),
         }
     }
 

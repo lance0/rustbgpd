@@ -512,6 +512,10 @@ fn counts_agree(m: &mut RibManager, c: &Client) {
         .map(|(_, count)| count)
         .sum();
     assert_eq!(bmp, sent as u64, "{:?} BMP", c.mode);
+    let row = m.neighbor_rib_snapshot(c.peer);
+    let unicast = [((Afi::Ipv4, Safi::Unicast), sent as u64)];
+    let families = &unicast[..usize::from(sent != 0)];
+    assert_eq!(row.advertised_families, families, "{:?} row", c.mode);
     let label = c.peer.label();
     let gauge = |name| {
         let labels = [("peer", label.as_str()), ("family", "ipv4_unicast")];
