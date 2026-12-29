@@ -68,9 +68,9 @@ To validate a config from the command line without the daemon:
 taplo check --schema file://$PWD/docs/reference/rustbgpd.schema.json /etc/rustbgpd/config.toml
 ```
 
-Note that the schema checks structure, types, and enum values; semantic
-rules (ASN/hold-time ranges, cross-field requirements, name references)
-are still enforced by `rustbgpd --check`. Run both for full coverage. To
+Note that the schema checks structure, types, and some enum values; semantic
+rules (ASN/hold-time ranges, cross-field requirements, name references) are
+enforced only by `rustbgpd --check`. Run both for full coverage. To
 check import policy against recorded routes before a member connects, see
 [offline import check](../how-to/offline-import-check.md).
 
@@ -148,10 +148,10 @@ value in every epoch, so `config_epoch = 2` plus
 Invalid epochs (anything other than integer `1` or `2`) are rejected.
 
 Leaving the posture at legacy omission has one operator-visible consequence:
-every `rustbgpd --check` raises the `rfc8212_secure_default_ready` advisory,
-which exits 0 ordinarily and exits 1 under `--strict`. It fires on the
-omission alone, however well policed the config is; writing an explicit epoch
-plus boolean pair clears it.
+`rustbgpd --check` raises the `rfc8212_secure_default_ready` advisory, which
+exits 0 ordinarily and exits 1 under `--strict`. It fires when the file sets
+neither `config_epoch = 2` nor `ebgp_requires_policy`, however well policed the
+config is; setting either one clears it.
 
 Daemon-written canonical config, applied history, runtime snapshot tokens, and
 effective config output materialize the effective epoch plus the effective
@@ -203,7 +203,7 @@ Required. Defines the local BGP speaker identity.
 | `runtime_state_dir` | string | no       | `"/var/lib/rustbgpd"` | Absolute directory path without `..` components for daemon-owned runtime state (GR restart marker, optional warm checkpoint, FIB and BLACKHOLE ownership receipts, and gRPC socket) |
 | `gr_eor_replay_owners` | array of strings | no | `[]` | Injection controllers whose replay-complete signal releases the [planned-restart End-of-RIB grace window](#planned-restart-end-of-rib-grace-window) early. Release needs every listed controller; the deadline still wins. Names use the lease owner rule (1-64 bytes of `[A-Za-z0-9._-]`), each listed once. Empty keeps the timer-only window. **Restart-required.** |
 | `warm_cache_checkpoint_on_shutdown` | bool | no | `false`             | Publish a bounded daemon-private routing checkpoint during coordinated shutdown. **Restart-required.** Publication only; startup does not restore routes. |
-| `cluster_id`        | string | no       | --                    | Route reflector cluster ID in IPv4 dotted-quad form, not a bind address. Enables RR mode. **Restart-required.** |
+| `cluster_id`        | string | no       | `router_id` if there is a route reflector client, otherwise unset | Route reflector cluster ID in IPv4 dotted-quad form, not a bind address. Enables RR mode. **Restart-required.** |
 | `honor_graceful_shutdown` | bool | no  | `false`              | Enable RFC 8326 §4 receiver behavior on EBGP imports — see below |
 | `honor_blackhole`   | bool   | no       | `false`              | Enable RFC 7999 receiver scoping on EBGP imports — see below |
 | `install_blackhole_discard` | bool | no | `false`              | Install kernel blackhole routes for accepted RFC 7999 host routes — see below. **Restart-required.** |
@@ -284,10 +284,11 @@ not a failure mode to work around.
 step. During a coordinated shutdown, rustbgpd has up to 30 seconds to capture
 eligible established static peers' post-import-policy Adj-RIB-In views and
 atomically publish a content-addressed MRT artifact plus `manifest.json` under
-`<runtime_state_dir>/warm-bundle-v1`. The bundle is capped at 512 MiB, binds
-the exact effective configuration, resolved import policies, live peer/family
-identity, and restart-marker generation, and is readable only through the
-daemon-private runtime-state directory. If checkpoint capture or publication
+`<runtime_state_dir>/warm-bundle-v1`. The MRT artifact is capped at 512 MiB and
+its manifest at 8 MiB. The bundle binds the exact effective configuration,
+resolved import policies, live peer/family identity, and restart-marker
+generation, and is readable only through the daemon-private runtime-state
+directory. If checkpoint capture or publication
 fails, rustbgpd tries to write the Graceful Restart marker without a generation.
 After a new manifest is durably committed, rustbgpd removes superseded
 content-addressed snapshots and recognizable interrupted-write temporary
@@ -406,15 +407,12 @@ applied to them in the first place.
 Hot-apply is **best-effort with partial-apply semantics**: the daemon's
 working config and the peer manager's current config both advance to the
 new value even if the refresh fan-out fails for some peers (channel-full,
-session wedged, etc.). The value reported by `rustbgpd --diff` and
-`rustbgpd --check` therefore always matches what the daemon believes it is
-running.
-A peer left behind (its update or owed Route Refresh failed) does not abort
-the reload; the SIGHUP receipt (`rbgp config last-reload`) reports
-`known_partial` and names the peer until the next reload replaces it. The
-next SIGHUP retries the peer, even with the file unchanged. A generation-route
-reload, a per-peer policy apply that reaches it, a later change to the knob
-(including a revert), or a restart does too; see
+session wedged, etc.). A peer left behind (its update or owed Route Refresh
+failed) does not abort the reload; the SIGHUP receipt (`rbgp config
+last-reload`) reports `known_partial` and names the peer until the next reload
+replaces it. The next SIGHUP retries the peer, even with the file unchanged. A
+generation-route reload, a per-peer policy apply that reaches it, a later
+change to the knob (including a revert), or a restart does too; see
 [Honor-knob partial apply](reload-matrix.md#honor-knob-partial-apply) for
 the exact triggers and limits.
 A SIGHUP that changes this field together with static-neighbor, peer-group,
@@ -613,9 +611,10 @@ policies can refer to it by name without repeating `65535:666`.
 ### `ebgp_requires_policy` — RFC 8212 explicit policy on eBGP
 
 RFC 8212 makes an eBGP route without an explicit import policy ineligible for
-the decision process, and keeps a route without an explicit export policy out
-of that peer's Adj-RIB-Out. rustbgpd's historical behavior is permit-all when a
-session resolves no policy chain, so the RFC 8212 boundary is an opt-in knob:
+the decision process, and keeps a route without an explicit export policy out of
+that peer's Adj-RIB-Out. rustbgpd's historical behavior is permit-all when a
+session resolves no policy chain, so without `config_epoch = 2` the
+RFC 8212 boundary is an opt-in knob:
 
 ```toml
 [global]
@@ -666,10 +665,11 @@ unfiltered. It stays a warning — a permit-all route server is a legitimate
 configuration — but a check with warnings summarizes as `config VALID, <n>
 WARNINGS — NOT a clean check` rather than `config OK`. The exit code is 0
 either way; add `--strict` (see [deployment.md](../how-to/deployment.md)) to make any
-warning exit 1 in a CI or deployment gate. A config that omits the knob
-entirely also raises the separate `rfc8212_secure_default_ready` advisory
-described under [`config_epoch`](#config_epoch), which the same `--strict`
-gate counts. `rbgp config import` sets the knob
+warning exit 1 in a CI or deployment gate. A config that omits the knob and
+does not set `config_epoch = 2` also raises the separate
+`rfc8212_secure_default_ready` advisory described under
+[`config_epoch`](#config_epoch), which the same `--strict` gate counts.
+`rbgp config import` sets the knob
 in every config it generates,
 since it never translates policy. Its report also lists
 [source defaults to check before cutover](../cookbook/route-server-migration.md),
@@ -687,8 +687,9 @@ permit-all by omission is indistinguishable from an oversight.
 - `bgp_rfc8212_missing_import_policy{peer}` /
   `bgp_rfc8212_missing_export_policy{peer}` are 0/1 per direction.
 - `rbgp doctor` fails `peer.<addr>.rfc8212_policy` for a missing direction.
-- `rbgp rib --prefix <cidr> advertised <peer> --explain` reports the reserved export deny as
-  the `rfc8212_missing_export_policy` gate, not as `policy_denied`.
+- `rbgp rib --prefix <cidr> advertised <peer> --explain` reports the reserved export deny
+  under the `export_policy` gate with code `rfc8212_missing_export_policy`, not as
+  `policy_denied`.
 
 `/readyz` stays green: a peer without operator policy is a configuration state
 for `doctor` to fail, not evidence the daemon cannot serve traffic.
@@ -865,8 +866,8 @@ Changing the paths requires a restart.
 | `enabled`    | bool   | no       | `true`  | Enable this listener when the table is present |
 | `address`    | string | yes*     | --      | Bind IP literal and port, e.g. `[::1]:50051` (required when `enabled = true`) |
 | `max_tier`   | string | no       | `"operator_only"` | ADR-0064 per-method listener cap: `read`, `sensitive_read`, `mutating`, or `operator_only` |
-| `token_file` | string | no       | --      | Optional bearer token file for listener auth; see [credential file permissions](#grpc-credential-file-permissions) |
-| `principal`  | string | no       | --      | Stable ADR-0064 audit principal label for non-mTLS bearer-token listeners |
+| `token_file` | string | conditional | --      | Bearer token file. Required unless native mTLS is configured; see [credential file permissions](#grpc-credential-file-permissions) |
+| `principal`  | string | conditional | --      | Stable ADR-0064 audit principal label. Required with `token_file`, and needs a `[security.grpc.roles]` entry |
 | `tls_cert_file` | string | no   | --      | PEM-encoded server certificate (mTLS — requires the two siblings below) |
 | `tls_key_file`  | string | no   | --      | PEM-encoded server private key |
 | `tls_client_ca_file` | string | no | --   | PEM-encoded CA bundle that must sign every client certificate |
@@ -929,8 +930,8 @@ With a CRL file configured:
 
 SIGHUP re-reads the CRL with the other credential files; replace the file
 before its `nextUpdate` and reload. Changing the path, or adding or removing
-the field, is restart-required. The file is public material and is checked
-only as a regular file.
+the field, is restart-required. The file is public material and may be readable
+by others, but it must be a regular file, not world-writable, and at most 4 MiB.
 
 Expiry metrics and successful-client metadata logs are available independently
 of `tls_expiry_warning_seconds`. A positive window adds warnings at startup,
@@ -942,8 +943,8 @@ effective path or trust-anchor cutoff. See
 [native gRPC certificate expiry](operations.md#native-grpc-certificate-expiry).
 
 Native gNMI / OpenConfig telemetry (`gnmi.gNMI`) is registered on TCP only when
-this native mTLS config is present. Plaintext or bearer-token-only TCP listeners
-serve the native `rustbgpd.v1` API but intentionally do not expose network gNMI;
+this native mTLS config is present. A bearer-token TCP listener serves
+the native `rustbgpd.v1` API but intentionally does not expose network gNMI;
 the UDS listener may serve gNMI as a local-only extension. See
 [GNMI.md](gnmi.md) for the supported OpenConfig path subset and `gnmic`
 examples.
@@ -1208,7 +1209,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 |------------------------|----------|----------|---------|--------------------------------------------------|
 | `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). `0.0.0.0` is reserved for local injection. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
 | `interface`            | string   | IPv6 link-local only | -- | Interface name for `fe80::/10` / unnumbered peers |
-| `remote_asn`           | u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`) or `"internal"` (`global.asn`). Both string forms check the peer's OPEN against the running local ASN. A change to `global.asn` takes effect only after restart, even for neighbors added on reload |
+| `remote_asn`           | non-zero u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`) or `"internal"` (`global.asn`). Both string forms check the peer's OPEN against the running local ASN. A change to `global.asn` takes effect only after restart, even for neighbors added on reload |
 | `description`          | string   | no       | --      | Human-readable label (used in logs; defaults to address if absent) |
 | `peer_group`           | string   | no       | --      | Named peer-group to inherit transport and policy defaults from      |
 | `admin_down`           | bool     | no       | false   | Keep the configured neighbor administratively down: added disabled at startup, no connection attempts, inbound connections refused, still listed in `rbgp neighbor` and metrics. Inherits from the peer group. See [Administrative down](#administrative-down-admin_down) |
@@ -1236,20 +1237,20 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefixes_linkstate` | u32 | no | -- | Maximum distinct accepted BGP-LS objects (AFI 16388/SAFI 71). Inherits from the peer group. In `block` mode set each negotiated family's limit separately; the aggregate is not allowed |
 | `max_prefixes_linkstate_vpn` | u32 | no | -- | Maximum distinct accepted BGP-LS VPN objects (AFI 16388/SAFI 72), including the route distinguisher in each key. Inherits from the peer group and is independent of `max_prefixes_linkstate` |
 | `max_prefix_action`    | string   | no       | `"shutdown"` | What a crossed max-prefix bound does. `"shutdown"`: Cease/1 teardown and latch (plus the optional `max_prefix_restart_seconds` timed restart). `"block"`: net-new prefixes beyond a full bound are withheld (never installed; the episode is counted once in `bgp_max_prefix_blocked_total`) while the session stays Established; a prefix already accepted still takes attribute changes and new Add-Path identities. Usage falling below the bound, removing the bound, or leaving `block` ends the episode and requests one route refresh so the peer replays what was withheld. Without negotiated route refresh, peer reannouncement or a session reset is required. With [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy) the session keeps the unicast routes an accepted-prefix bound withholds, and needs neither. `"warning"`: warn once per crossing at the bound and keep accepting. `block` applies to the per-family bounds (unicast and the non-unicast `max_prefixes_<family>` keys) and requires the aggregate `max_prefixes` to be unset; `block` and `warning` exclude `max_prefix_restart_seconds`. Inherits from the peer group (ADR-0108 amendment) |
-| `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite max-prefix bound, independent of `max_prefix_action`. Crossing it (usage ≥ percent of the bound) emits one warn log line and increments `bgp_max_prefix_warning_total`. A queued `max_prefix_warning` session event can report several crossings of the same bound; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
+| `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite inbound max-prefix bound, independent of `max_prefix_action`. The outbound `max_prefixes_out_*` bounds do not use it. Crossing it (usage ≥ percent of the bound) emits one warn log line and increments `bgp_max_prefix_warning_total`. Unset, only `max_prefix_action = "warning"` warns, at 100%. A queued `max_prefix_warning` session event can report several crossings of the same bound; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
 | `max_prefixes_out_ipv4_unicast` | non-zero u32 | no | -- | Maximum distinct IPv4-unicast prefixes advertised **to** this peer (ADR-0113). Excess prefixes are withheld while the session stays Established; no NOTIFICATION is sent. Counts prefixes, not paths: every Add-Path identity for one NLRI shares a slot |
 | `max_prefixes_out_ipv6_unicast` | non-zero u32 | no | -- | IPv6-unicast sibling of `max_prefixes_out_ipv4_unicast` (ADR-0113) |
 | `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Without a timer the latch lasts until explicit enable or daemon restart. Failure to deliver the timed session `Start` command consumes the attempt and leaves the latch in place. A dynamic peer is removed instead of dialed (see [`[[dynamic_neighbors]]`](#dynamic_neighbors)) |
 | `md5_password`         | string   | no       | --      | TCP MD5 authentication password (RFC 2385, Linux only; 1..=80 bytes, the kernel `TCP_MD5SIG` key limit). Also accepted on a peer group with the same bound |
 | `tcp_ao`               | table or array | no | -- | Ordered TCP-AO keyring for static neighbors (RFC 5925; Linux; append a non-preferred successor, then select it in a later observation-gated SIGHUP generation) |
-| `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882). Static neighbors with global addresses can select RFC 5883 with `multihop = true`. Interface-only neighbors use single-hop BFD. Attachment changes apply on SIGHUP; profile definitions require restart. See also [Dynamic-range BFD](#dynamic-range-bfd) |
+| `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882). Set it on a neighbor or its peer group, or on a `[[dynamic_neighbors]]` range (see [Dynamic-range BFD](#dynamic-range-bfd)). Static neighbors with global addresses can select RFC 5883 with `multihop = true`. Interface-only neighbors and ranges use single-hop BFD. Attachment changes apply on SIGHUP; profile definitions require restart |
 | `tcp_mss`              | u16      | no       | --      | TCP maximum segment size clamp in bytes (`TCP_MAXSEG`, 88..=32767; Linux). Set on the active-open socket before connect; each bound passive listener socket takes the smallest effective value across resolved static neighbors of the same address family before listen, so an IPv4 tunnel constraint does not down-clamp IPv6 sessions. Dynamic-range peer groups cannot set it. Restart-required |
 | `ttl_security`         | bool     | no       | false   | Enable GTSM / TTL security (RFC 5082, Linux >= 4.2). Outbound packets use TTL/Hop-Limit 255. Without `ttl_security_hops`, inbound packets must arrive with exactly 255, preserving the historical one-hop policy. Passive-open sessions gate reads until `TCP_INFO.tcpi_bytes_acked` covers our outbound `OPEN`, preventing pipelined pre-`accept()` flights from bypassing post-accept `IP_MINTTL` / `IPV6_MINHOPCOUNT` |
 | `ttl_security_hops`    | non-zero u8 | no    | 1 when GTSM is enabled | Maximum expected peer distance for GTSM (1--255). Requires effective `ttl_security = true`; inbound packets below `256 - ttl_security_hops` are dropped by `IP_MINTTL` / `IPV6_MINHOPCOUNT` (and passive-open sessions wait for a filtered ACK of our outbound `OPEN` before reading pipelined input). Inherits from peer groups and may be overridden per neighbor |
 | `families`             | [string] | no       | (auto)  | Address families to negotiate (see below)        |
 | `required_families`    | [string] | no       | `[]`    | Families that must appear in the final negotiated intersection; must be a subset of effective `families` |
 | `graceful_restart`     | bool     | no       | true    | Enable Graceful Restart receiving speaker (RFC 4724) |
-| `gr_restart_time`      | u16      | no       | 120     | Restart time advertised in GR capability (seconds, 1--4095); also bounds the [restart window](#planned-restart-window) after a planned restart |
+| `gr_restart_time`      | u16      | no       | 120     | Restart time advertised in GR capability (seconds, 0--4095; must be positive while GR is enabled); also bounds the [restart window](#planned-restart-window) after a planned restart |
 | `gr_peer_restart_time_max` | u16  | no       | 4095    | Local upper bound on the peer-advertised Restart Time used for initial disconnected stale-route retention (seconds, 1--4095); ignored when `graceful_restart` is off; does not change this daemon's OPEN |
 | `gr_stale_routes_time` | u64      | no       | 360     | Time to retain stale routes after peer reconnects (seconds, 1--3600); ignored when `graceful_restart` is off |
 | `gr_eor_grace_time`    | u16      | no       | 0 (off) | Planned-restart End-of-RIB grace window toward this static neighbor (seconds, at most the effective `gr_restart_time`); see [End-of-RIB grace window](#planned-restart-end-of-rib-grace-window) |
@@ -1259,23 +1260,24 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its next hop is the advertising session's own address, and drops a link-local companion of a global next hop; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). `false` on a route-server client also passes on a `NO_ADVERTISE` that another client sent. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
-| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted, rejected, or withheld by an accepted-prefix or path limit. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. SIGHUP keeps the session up. Changing this setting on a static neighbor with `rbgp config apply` [resets its session](reload-matrix.md#neighbor-fields-that-keep-the-session). Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
-| `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
+| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted, rejected, or withheld by an accepted-prefix or path limit. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. SIGHUP keeps the session up, except that an interface-only neighbor starts a new one. Changing this setting on a static neighbor with `rbgp config apply` [resets its session](reload-matrix.md#neighbor-fields-that-keep-the-session). Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
+| `rs_control_communities` | bool   | no       | (derived) | Obey RFC 7947 §2.3.2 / RFC 8195 route-server control communities on routes sent to this neighbor: announce suppression, announce-only overrides, and prepend, keyed on this neighbor's ASN. The control communities are removed from the routes it is sent. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
-| `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
+| `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; `true` needs a `role`, set here or on the peer group |
 | `prefix_orf_receive`   | bool     | no       | false   | Advertise receive-side Address-Prefix ORF (RFC 5291/5292); peer-pushed prefix filters constrain outbound advertisements |
 | `disable_ipv4_unicast` | bool     | no       | false   | True IPv6-only peering: never negotiate IPv4 unicast on this session (suppresses the RFC 4760 §8 implicit-IPv4 fallback; see below) |
 | `link_local_next_hop`  | bool     | no       | false   | Advertise the experimental Link-Local Next Hop capability 77 (`draft-ietf-idr-linklocal-capability-06`). Only valid on interface-bound IPv6 link-local neighbors; inherits from the peer-group (see below) |
 | `remove_private_as`   | string   | no       | --      | Remove private ASNs from AS_PATH: `"remove"`, `"all"`, or `"replace"` (eBGP only) |
-| `discard_path_attributes` | [u8] | no | `[]` | Route-server-client-only inbound attribute filter. Canonicalized by numeric type code; a neighbor `[]` clears an inherited group list. See [Inbound path-attribute discard](#inbound-path-attribute-discard) |
+| `discard_path_attributes` | [u8] | no | `[]` | Inbound attribute filter for route-server clients; a non-empty list requires `route_server_client = true`. Canonicalized by numeric type code; a neighbor `[]` clears an inherited group list. See [Inbound path-attribute discard](#inbound-path-attribute-discard) |
 | `route_reflector_client` | bool   | no       | false   | Mark this iBGP peer as a route reflector client (RFC 4456) |
 | `orr_vantage`          | string   | no       | --      | RFC 9107 Optimal Route Reflection IGP location: either an IP identifying a node in the BGP-LS-sourced topology, or the literal `"peer_address"` (alias `"peer-address"`) meaning this peer's own peering address — on a `[[dynamic_neighbors]]` peer group that gives every accepted peer its own vantage. This client's best paths use the interior-cost tiebreak from that node's SPF. Requires `route_reflector_client = true` + iBGP; inherits from the peer-group; an unresolved vantage falls back silently to the standard best (see `rbgp orr`). ADR-0095 |
-| `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP and next-hop-self exports (must be valid non-link-local IPv6); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
+| `local_ipv6_nexthop`   | string   | no       | --      | Override IPv6 next-hop for eBGP and next-hop-self exports (must not be a link-local, loopback, multicast, or unspecified address); also the import `next-hop self` address for IPv6 routes on a session over IPv4 transport |
 | `import_policy_chain`  | [string] | no       | --      | Named policy chain for import (mutually exclusive with inline import_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `export_policy_chain`  | [string] | no       | --      | Named policy chain for export (mutually exclusive with inline export_policy). Used instead of the peer group and global chains, not in addition; see [Policy resolution order](#policy-resolution-order) |
 | `import_policy`        | [table]  | no       | --      | Inline import policy statements (`[[neighbors.import_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `import_policy_chain` |
 | `export_policy`        | [table]  | no       | --      | Inline export policy statements (`[[neighbors.export_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `export_policy_chain` |
 | `conditional_advertisements` | [string] | no | `[]` | Names of [conditional advertisement](#conditional-advertisements) definitions attached to this static neighbor. A non-empty list replaces the peer group's list; an empty one inherits it |
+| `route_flap_dampening` | bool | no | derived | Alpha, not active yet: a value of `true` is refused. Inherits from the peer group, then `[policy.route_flap_dampening].apply_to_ebgp`. See [Route flap dampening](#route-flap-dampening-preparation-alpha) |
 | `llgr_stale_time`      | u32      | no       | 0       | LLGR stale time in seconds (0 = disabled, max 16777215; RFC 9494); ignored when `graceful_restart` is off. Also extends how long a stop still counts as a [planned restart](#planned-restart-window) |
 | `add_path`             | table    | no       | --      | Add-Path (RFC 7911) config table (see below)                         |
 | `log_level`            | string   | no       | --      | Add logging for this peer: `"error"`, `"warn"`, `"info"`, `"debug"`, or `"trace"`. Events pass if either this level or `RUST_LOG` allows them. To make one peer more verbose, start with a quiet global level. Setting `"error"` here cannot silence global `"info"` |
@@ -1475,7 +1477,7 @@ either neighbor of such a pair.
 address = "fe80::5054:ff:fe00:1"
 interface = "eth1"
 remote_asn = 65101
-families = ["ipv4_unicast"]
+families = ["ipv4_unicast", "ipv6_unicast"]
 link_local_next_hop = true  # optional, experimental capability 77
 ```
 
@@ -1583,9 +1585,10 @@ a standards requirement.
 
 BMP keeps its existing per-peer header encoding for these neighbors: the
 global-instance peer type with a zero peer distinguisher. A BMP collector
-cannot tell apart two neighbors that share an address, so neighbors sharing a
-link-local address are not claimed to work with BMP; the one-neighbor-per-address
-rule above still applies.
+cannot tell apart two neighbors that share an address. By default a `[bmp]`
+collector therefore refuses such a pair; with `on_identity_conflict = "exclude"`
+on every collector both run, and only the first one admitted is monitored
+([identity conflicts](#identity-conflicts-on_identity_conflict)).
 
 TCP-AO (RFC 5925) `tcp_ao` is accepted directly on static `[[neighbors]]` and
 on `[[dynamic_neighbors]]` ranges. It is an ordered keyring containing
@@ -1853,8 +1856,9 @@ See the [wire formats and limits](rfc-notes.md#link-local-next-hop-capability--d
   is accepted while the neighbor has no Established session; it is dropped
   while a live Router Advertisement binding or an opening session holds a
   different address (a second router on the link), during a NOTIFICATION
-  reconnect wait, and when another neighbor holds the address. The connection
-  then passes the same checks as any configured neighbor's.
+  reconnect wait, and when another neighbor has the same address and the two
+  cannot share it (see [scoped neighbor identity](#scoped-neighbor-identity)).
+  The connection then passes the same checks as any configured neighbor's.
 - **Binding.** The neighbor binds one learned address at a time and keeps it
   while it stays live. Discovery never ends an Established session: an
   address change takes effect only after the session fails (hold timer, BFD,
@@ -1995,7 +1999,8 @@ makes no connection attempts, refuses inbound connections and reads 0 in
 `bgp_peer_admin_enabled`. On `SIGHUP`, setting the key on a running peer sends
 Cease/Administrative Shutdown carrying `admin_down_reason` (inside a Cease /
 Hard Reset when the peer negotiated RFC 8538 Notification Graceful Restart),
-and clearing it enables the peer. The [reload matrix](reload-matrix.md#administrative-state)
+and clearing it enables the peer. The
+[reload matrix](reload-matrix.md#administrative-state)
 classifies both, and says what the reload reports when a busy session has not
 taken the stop yet.
 
@@ -2004,7 +2009,8 @@ is not persisted to the file). A reload acts only when the resolved
 `admin_down` changes; otherwise it keeps the runtime state. A runtime `enable`
 of a config-down peer therefore lasts until the next restart or a reload that
 changes `admin_down`. To bring the peer up permanently, remove the key and
-reload.
+reload; if its peer group sets `admin_down = true`, set `admin_down = false` on
+the neighbor instead.
 
 Clearing `admin_down` is not an incident acknowledgement. A peer held down by a
 max-prefix latch, a session-crash latch or a dampening capacity block stays
@@ -2018,7 +2024,7 @@ with crashes below the latch threshold starts, and keeps its crash record:
 only an explicit enable forgets it.
 
 `admin_down` can be set on a peer group and overridden per neighbor
-(`admin_down = false`). It is rejected on a group referenced by
+(`admin_down = false`). `admin_down = true` is rejected on a group referenced by
 `[[dynamic_neighbors]]`; remove the range to stop accepting its peers.
 
 ### TCP MSS clamp
@@ -2079,9 +2085,9 @@ ttl_security_hops = 9
 ```
 
 `ttl_security_hops` changes only rustbgpd's inbound floor. It does not rewrite
-packets received from the peer and cannot make an ordinary peer that transmits
-a lower TTL / Hop Limit compatible with GTSM; configure distance-aware GTSM on
-both sides. The hop value also does not enable GTSM by itself: an explicit value
+packets received from the peer and cannot make a peer whose packets arrive
+below the configured floor compatible with GTSM; configure distance-aware GTSM
+on both sides. The hop value also does not enable GTSM by itself: an explicit value
 with effective `ttl_security = false` is a configuration error.
 
 There is no separate `ebgp_multihop` path that disables GTSM. Bounded multihop
@@ -2217,7 +2223,7 @@ bfd = { profile = "fast" }
 | `profile` | string | --      | Name of a `[[bfd_profiles]]` entry (must exist)                   |
 | `enabled` | bool   | true    | Set `false` to disable BFD (e.g. override an inherited group block) |
 | `strict`  | bool   | false   | RFC 5882 strict mode: withhold BGP until BFD is Up or the peer reports AdminDown |
-| `multihop` | bool  | false   | RFC 5883 over UDP/4784; requires a global peer address             |
+| `multihop` | bool  | false | RFC 5883 over UDP/4784; rejected for an IPv6 link-local peer |
 
 In **non-strict** mode (default) BGP establishes normally and a later BFD-down
 tears it down faster than the hold timer; recovery re-establishes. In **strict**
@@ -2327,8 +2333,8 @@ Static neighbors attach BFD through their own or their peer group's `bfd`. A
 `[[dynamic_neighbors]]` range attaches it on the range instead (see
 [Dynamic-range BFD](#dynamic-range-bfd)); a range whose peer group enables BFD
 is rejected at config time. IPv4, IPv6 global, and IPv6
-link-local neighbors are supported for single-hop; multihop requires a global
-peer address. A link-local neighbor already requires a
+link-local neighbors are supported for single-hop; multihop is rejected for an
+IPv6 link-local peer. A link-local neighbor already requires a
 unique bare address plus `interface`; startup resolves that interface to the
 BFD transmit scope, or waits for it when it does not exist yet (see
 [scoped neighbor identity](#scoped-neighbor-identity)).
@@ -2454,7 +2460,8 @@ the peer via MP-BGP capabilities. Supported values:
   enables both families with an explicit export policy for TRANSIT's scope RT.
   Peer receipt does not establish VRF installation or traffic enforcement.
 
-**Defaults:** If `families` is omitted, the default depends on the neighbor
+**Defaults:** If `families` is omitted or empty, a non-empty peer-group list is
+inherited. If the group sets none either, the default depends on the neighbor
 address type:
 
 - IPv4 neighbor address → `["ipv4_unicast"]`
@@ -2479,15 +2486,15 @@ required_families = ["ipv6_unicast"]
 
 ### IPv6-only peering (`disable_ipv4_unicast`)
 
-Per RFC 4760 §8, IPv4 unicast is implicitly available on a BGP session
-whenever it is not explicitly negotiated away — even a `families =
-["ipv6_unicast"]` neighbor still ends up with IPv4 unicast negotiated.
-That default is correct for backward compatibility but wrong for an
-IPv6-only fabric (including ADR-0069 link-local unnumbered peering)
+The default families of an IPv6 neighbor address include IPv4 unicast. While
+they do, RFC 4760 §8 also gives IPv4 unicast to a peer that sends no
+MultiProtocol capability at all. That is correct for backward compatibility but
+wrong for an IPv6-only fabric (including ADR-0069 link-local unnumbered peering)
 where the peer genuinely refuses IPv4 unicast.
 
-Set `disable_ipv4_unicast = true` on a neighbor or peer group to make
-the session truly IPv6-only:
+An explicit `families = ["ipv6_unicast"]` already keeps IPv4 off the session.
+`disable_ipv4_unicast = true` on a neighbor or peer group does the same whatever
+the family list, the group or the default says:
 
 - IPv4 unicast is excluded from the MultiProtocol capability rustbgpd
   advertises in OPEN (and from every family-derived capability: GR,
@@ -2557,8 +2564,8 @@ prefix limits (`max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_u
 GR/LLGR, Add-Path, route-server / RR flags, BGP Role / strict-role defaults,
 receive-side Prefix ORF, `disable_ipv4_unicast`, `link_local_next_hop`,
 private-AS handling, MD5/GTSM, BFD, `tcp_mss`,
-`local_ipv6_nexthop`, `log_level`, slow-peer detection
-(`slow_peer_threshold_pct`, `slow_peer_duration`, `slow_peer_isolation`),
+`local_ipv6_nexthop`, `log_level`, `route_flap_dampening`, slow-peer
+detection (`slow_peer_threshold_pct`, `slow_peer_duration`, `slow_peer_isolation`),
 `fast_external_failover`, and import/export inline policy or named chains, and
 `conditional_advertisements` (static members only). TCP-AO is intentionally not inherited through peer groups; static
 neighbors and dynamic ranges configure their startup key directly.
@@ -2653,16 +2660,19 @@ counted in `bgp_exact_export_rejections_total{reason="missing_ipv4_next_hop"}`;
 a copy already advertised is withdrawn. The router ID is never sent as
 `NEXT_HOP`. Routes whose export policy sets an IPv4 `set_next_hop`, and routes
 that keep a third-party IPv4 next hop (iBGP, route-server clients), are still
-sent. Other families are unaffected. `rustbgpd --check` warns about eBGP
-neighbors on IPv6 transport that carry `ipv4_unicast`, conditionally, since
-only the peer's OPEN shows whether Extended Next Hop is negotiated.
+sent. Other families are unaffected. `rustbgpd --check` warns about static
+eBGP neighbors on IPv6 transport that carry `ipv4_unicast`, conditionally,
+since only the peer's OPEN shows whether Extended Next Hop is negotiated. It
+does not warn about route-server clients, link-local or interface-only
+neighbors, or a neighbor whose export policy denies everything.
 
 An eBGP session without a usable IPv6 next hop (for example IPv6 unicast
 over IPv4 transport) withholds the IPv6 unicast family from export until a
 reload supplies `local_ipv6_nexthop`, which restores the family without a
 session reset. It logs one WARN and counts the session in
 `bgp_export_family_suppressed_total`, and `rustbgpd --check` warns about the
-neighbor.
+neighbor, unless it is a route-server client or its export policy denies
+everything.
 
 iBGP and route-server-client sessions keep the family and send the stored next
 hop, so they need an IPv6 address of their own only for next-hop self: export
@@ -2728,8 +2738,9 @@ Dynamic peers:
 - the ephemeral peer is removed automatically when its session returns to Idle
   (the range itself persists), unless graceful restart retention may still
   hold routes on either side: then the idle peer keeps its identity, and its
-  slot, until that retention lapses (see `dynamic_neighbor_limit` under
-  [`[global]`](#global))
+  slot, until that retention lapses. At the limit, one kept only while it may
+  hold our routes gives its slot to a new peer, oldest first (see
+  `dynamic_neighbor_limit` under [`[global]`](#global))
 - count against `global.dynamic_neighbor_limit`, including idle peers kept
   for graceful restart retention
 - give way to a static neighbor at the same address. When a reload or a config
@@ -2748,7 +2759,7 @@ Dynamic peers:
 | `prefix`      | string | yes      | --      | IPv4 or IPv6 prefix range in CIDR notation |
 | `peer_group`  | string | yes      | --      | Peer group whose settings dynamic peers inherit |
 | `remote_asn`  | u32    | no       | `0`     | Expected remote ASN. `0` accepts any valid ASN except the local ASN when the group requires eBGP |
-| `description` | string | no       | --      | Optional description applied to accepted dynamic peers |
+| `description` | string | no       | `dynamic:<peer_group>` | Optional description applied to accepted dynamic peers |
 | `tcp_ao`      | table or array | no | -- | Direct ordered TCP-AO prefix keyring; Linux; append a non-preferred successor, then select it in a later observation-gated SIGHUP generation |
 | `bfd`         | table  | no       | --      | Single-hop BFD for every accepted session, `{ profile = "..." }`; see [Dynamic-range BFD](#dynamic-range-bfd) |
 
@@ -2898,7 +2909,7 @@ bfd = { profile = "fast" }
   them. A socket preflight failure rejects the reload with no effect, and an
   unacknowledged change fences it. Because a generation cannot carry other
   `[[dynamic_neighbors]]` edits, a candidate that edits an existing range's
-  `bfd` together with another range change, such as its prefix, is rejected
+  `bfd` together with another range change, such as its description, is rejected
   with a message naming the range `bfd` edit; reload the two separately.
 - **Runtime CRUD and transactions.** Runtime range CRUD cannot add BFD to a
   range or delete a range that runs it, and config transactions cannot
@@ -2935,7 +2946,8 @@ rbgp dynamic-neighbor delete 10.0.0.0/24
 - A SIGHUP that edits `[[dynamic_neighbors]]` in the TOML together with
   static-neighbor, peer-group, policy, or dataset changes is rejected before
   any effect; reload the range change on its own
-  ([SIGHUP reload routes](reload-matrix.md#sighup-reload-routes)).
+  ([SIGHUP reload routes](reload-matrix.md#sighup-reload-routes)). The exception
+  is an edit of only the `bfd` of existing ranges, which can share that reload.
 - **Delete stops *future* accepts only.** Already-established dynamic peers from
   a removed range keep running and drain naturally when they next return to
   Idle; delete never tears down a live session.
@@ -2946,7 +2958,9 @@ rbgp dynamic-neighbor delete 10.0.0.0/24
   host-bit variant of the same network (e.g. `10.0.0.7/24`) removes the
   `10.0.0.0/24` range.
 - Protected ranges cannot be added or deleted through runtime CRUD. Adds that
-  overlap a protected range are also rejected; edit TOML and restart instead.
+  overlap a protected range are also rejected. To add or remove an MD5 or GTSM
+  range, edit the TOML and send SIGHUP. Adding or removing a TCP-AO range needs
+  a restart.
 - A runtime `AddNeighbor` whose address falls in a `[[dynamic_neighbors]]`
   range whose peer group applies `md5_password` or `ttl_security` on the
   startup-pinned BGP listener is refused with `FAILED_PRECONDITION` naming the
@@ -3322,8 +3336,8 @@ gr_eor_grace_time = 25   # off by default
   advertises in its own GR capability. A family advertised with the
   Forwarding State bit clear (configured kernel installers) is flushed by the
   helper as soon as the session returns (RFC 4724 §4.2), so the window cannot
-  keep those routes. Neighbors that do not set the key,
-  such as route-reflector clients, get no such window.
+  keep those routes. Neighbors for which `gr_eor_grace_time` is unset or 0 get
+  no such window.
 - **What is held.** Only the End-of-RIB marker. Route announcements and
   withdrawals keep flowing, so replayed routes reach the helper fresh and
   always arrive before the released marker. Route refresh responses, operator
@@ -3573,8 +3587,9 @@ Other path IDs for the prefix are unaffected.
 
 Past the cap, `max_prefix_action = "block"` withholds a net-new ID and
 counts it as `"block"`. `"shutdown"` sends Cease/1, latches the peer and
-counts the attempt as `"shutdown"`, at any `receive_max`. `"warning"` admits
-the ID and counts it as a warning, but only below a hard ceiling of
+counts the attempt as `"shutdown"`, at any `receive_max` you set above 0.
+`"warning"` admits the ID and counts it as a warning, but only below a hard
+ceiling of
 `max(receive_max, 1024)` path IDs per prefix: at the ceiling the excess is
 withheld and counted as `"block"`. So `"warning"` warns only for IDs between
 `receive_max` and 1024; with `receive_max` of 1024 or more it blocks at the
@@ -4005,8 +4020,9 @@ setting is off. After an enhanced refresh, expired routes can still occupy
 memory until the session frees them in batches. Including those routes, a
 family can hold up to twice its peak live route count.
 
-Turning the setting on or off by reload does not reset the session. Turning it
-off frees the kept routes, after any re-evaluation still under way. This is the
+Turning the setting on or off by reload does not reset the session, except that
+an interface-only neighbor starts a new one. Turning it off frees the kept routes,
+after any re-evaluation still under way. This is the
 last change the reload makes to the neighbors: if an earlier one fails and the
 reload is rolled back, the kept routes stay as they were. With
 `[rpki] local_revalidation` the session goes on keeping what
@@ -4205,7 +4221,7 @@ remove_private_as = "all"
 
 Three modes are available:
 
-- **`"remove"`** — remove private ASNs only if *every* ASN in the path is private (safe default)
+- **`"remove"`** — remove private ASNs only if *every* ASN in the path is private
 - **`"all"`** — unconditionally remove all private ASNs from every segment; drop empty segments
 - **`"replace"`** — replace each private ASN with the local ASN
 
@@ -4373,8 +4389,9 @@ An explicit `cluster_id` enables route-reflector mode at boot. Without an
 explicit cluster ID, the first static or dynamic iBGP client with
 `route_reflector_client = true` derives the cluster id from `router_id`, but
 the RIB fixes its reflection mode at startup: a client added later by SIGHUP
-or gRPC does not start reflecting until rustbgpd restarts, and the SIGHUP
-reports `cluster_id (derived)` as restart-required until then. iBGP-learned
+does not start reflecting until rustbgpd restarts, and the SIGHUP reports
+`cluster_id (derived)` as restart-required until then. A gRPC change that would
+add the first client is refused with `FAILED_PRECONDITION`. iBGP-learned
 routes from clients are reflected to all iBGP peers, while routes from
 non-clients go to clients only.
 
@@ -4582,9 +4599,9 @@ itself out of re-establishment (live dynamic peers remain bounded by one active
 session plus RFC 4271 collision handling). A retained dynamic-peer identity
 whose session has dropped re-enters through the dynamic-admission path and
 does spend tokens, and so does each connection that may replace an Established
-session after a graceful restart. (Separately from this limiter, a configured
-neighbor waiting out an escalated NOTIFICATION reconnect wait has its inbound
-connections held until the wait ends; see
+session after a graceful restart. (Separately from this limiter, rustbgpd closes
+inbound connections from a configured neighbor that is waiting out an escalated
+NOTIFICATION reconnect wait; the peer can connect again after it ends. See
 [operations.md](operations.md#debugging-a-session-that-wont-establish).)
 Sources matching no
 configuration at all are dropped by the existing unconfigured-source
@@ -4723,10 +4740,10 @@ address = "[2001:db8::10]:3323"
 
 | Field | Type | Required | Default | Description |
 |-------|------|:--------:|:-------:|-------------|
-| `address` | string | yes | -- | Numeric cache server `IP:port`; bracket IPv6 addresses |
-| `refresh_interval` | u64 | no | 3600 | Seconds between polls until the cache supplies a refresh interval |
-| `retry_interval` | u64 | no | 600 | Seconds before reconnecting after a failure until the cache supplies a retry interval |
-| `expire_interval` | u64 | no | 7200 | Seconds before discarding stale VRPs, until the cache's End of Data supplies its own expire |
+| `address` | string | yes | -- | Numeric cache server `IP:port`; bracket IPv6 addresses. Each cache needs a distinct address and port pair |
+| `refresh_interval` | u64 | no | 3600 | Seconds between polls until the cache supplies a refresh interval. Must be positive |
+| `retry_interval` | u64 | no | 600 | Seconds before reconnecting after a failure until the cache supplies a retry interval. Must be positive; a value above 7200 acts as 7200 |
+| `expire_interval` | u64 | no | 7200 | Seconds before discarding stale VRPs, until the cache's End of Data supplies its own expire. Must be positive and at least `refresh_interval` |
 | `max_expire_interval` | u64 | no | unset | Ceiling on the effective expire, in seconds: the cache-advertised expire (and `expire_interval`) is clamped down to it, so this cache's VRPs are discarded once older than this no matter what the cache advertises. Must be <= 172800 and > both `refresh_interval` and `retry_interval`. Unset: only the two-day maximum applies |
 | `md5_password` | string | no | unset | TCP MD5 key (RFC 2385, 1..=80 bytes) installed on the RTR socket before connect. Mutually exclusive with `tcp_ao` |
 | `tcp_ao` | table or array of tables | no | unset | TCP-AO keyring (RFC 5925) installed on the RTR socket before connect, in the same shape and with the same validation as a neighbor `tcp_ao`. Mutually exclusive with `md5_password` |
@@ -4754,6 +4771,8 @@ third of the total. Records are counted as each transfer is received:
   announcements to the cache's count, and withdrawals do not lower it until
   the next full table. On a long session with heavy churn, the count can
   therefore reach the limit and trigger a full table early.
+- Each withdrawal in an update counts as one record toward `max_records_total`
+  until the update has been applied.
 - While a full table is received, it counts toward `max_records_total`
   together with the data it replaces. Accepted data still waiting to be
   applied to the validation table also counts, until it replaces the old data
@@ -4825,9 +4844,9 @@ Every route receives a validation state based on RPKI data:
 
 | State | Meaning | Best-path effect |
 |-------|---------|------------------|
-| **Valid** | Origin AS matches a VRP covering the prefix | Preferred |
+| **Valid** | At least one covering VRP has the route's origin AS and a `maxLength` that allows its length | Preferred |
 | **NotFound** | No VRP covers the prefix | Neutral (default) |
-| **Invalid** | VRP covers the prefix but origin AS doesn't match, or the route exceeds the VRP `maxLength` | Deprioritized |
+| **Invalid** | VRPs cover the prefix, but none matches both origin AS and length | Deprioritized |
 
 ### Policy integration
 
@@ -5041,7 +5060,8 @@ under `[policy.neighbor_sets.<name>]` and can match by exact neighbor address,
 remote ASN, and/or peer-group name. A policy statement references one with
 `match_neighbor_set = "..."`. Neighbor sets are also manageable at runtime via
 the gRPC `PolicyService`.
-The set name must contain a non-whitespace character.
+The set name must contain a non-whitespace character. A set needs at least one
+address, ASN, or peer group, and every listed peer group must exist.
 
 `addresses` cannot contain IPv6 link-local addresses. Two peers can both use
 `fe80::1` on different interfaces, and an address match cannot tell them apart.
@@ -5099,7 +5119,11 @@ negotiated family. When negotiated, Enhanced Route Refresh can bracket that
 replay with BoRR/EoRR, but does not reduce it to only affected routes. Active
 recovery of routes previously rejected at import depends on negotiated Route
 Refresh; otherwise, those routes wait for natural re-advertisement or a new
-session's replay.
+session's replay. Two settings re-evaluate unicast routes from memory instead of
+asking the peer: [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy)
+for all of these changes, and
+[`local_revalidation`](#local-re-evaluation-rfc-9324) for RPKI and ASPA changes
+only.
 
 ### Conditional advertisements
 
@@ -5240,9 +5264,10 @@ definitions with their applied state and settle deadlines. A dataset swap
 read by an `advertise_policy` re-evaluates the attached neighbors' exports;
 one read by a `condition_policy` re-observes the condition under
 `settle_time`. The exception is a reload that also changes the policy,
-conditional advertisements or export settings of a neighbor that reads a
-changed dataset, or that removes or replaces a neighbor whose conditional
-advertisement reads one: every condition whose `condition_policy` or
+conditional advertisements, export settings, or inbound prefix limits of a
+neighbor that reads a changed dataset, or that removes or replaces a neighbor
+whose conditional advertisement reads one: every condition whose
+`condition_policy` or
 `advertise_policy` reads any dataset changed in that reload is then evaluated
 at once, on every neighbor, and a `settle_time` already running for it ends.
 To keep the delay, change the datasets and the policy in two separate reloads.
@@ -5439,18 +5464,22 @@ path = "/var/lib/rustbgpd/datasets/customers.list"
 - Files are read at config load and re-read on every SIGHUP reload
   (the refresh trigger — there is no file watcher or dedicated RPC).
   Changed content swaps atomically (generation bump) and refreshes
-  only the peers whose chains reference the dataset; unchanged
-  content is a no-op. For an import-chain reference, each affected
+  only the peers whose chains or conditional advertisements read the dataset;
+  unchanged content is a no-op. For an import-chain reference, each affected
   Established peer is asked to replay every negotiated family, not
   only routes matching changed dataset entries. When negotiated,
   Enhanced Route Refresh can bracket the replay with BoRR/EoRR but does
-  not delta-reduce it; recovery of previously rejected routes depends
-  on negotiated Route Refresh and the peer's replay. Export-chain
-  references instead re-evaluate export policy and refresh the resulting
-  advertisements. Shared update groups recompute once per affected group,
-  including per-client-best selection; changed verdicts withdraw denied
+  not delta-reduce it; recovery of previously rejected routes depends on
+  negotiated Route Refresh and the peer's replay, unless the neighbor keeps its
+  unicast routes under
+  [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy).
+  Export-chain references instead re-evaluate export policy and refresh the
+  resulting advertisements. Shared update groups recompute once per affected
+  group, including per-client-best selection; changed verdicts withdraw denied
   routes and announce newly permitted routes without reinstalling chains
-  or resetting their counters. On SIGHUP, every declared file must
+  or resetting their counters. A reload that also changes a neighbor that reads
+  the dataset can install the chains again; see the
+  [reload matrix](reload-matrix.md#policy). On SIGHUP, every declared file must
   load and parse before publication: a malformed or unreadable file
   **rejects the whole reload** with no runtime effect, logs `SIGHUP
   reload rejected without runtime effect` naming the dataset, and
@@ -5553,9 +5582,9 @@ measures the lazy index before snapshot sharing.
 
 This is **diagnostic state only** — it never affects which routes are
 accepted. Scope is IPv4 / IPv6 unicast. The cache resets on peer session
-reset and is **not durable across restart**. Both fields are **restart-required
-per-peer** on reload — a session already established keeps its current
-behavior until it re-establishes; see
+reset and is **not durable across restart**. A reload applies both fields at
+each peer's next session; a session already established keeps its current
+behavior until it re-establishes. See
 [`reload-matrix.md`](reload-matrix.md) and the "Explain an import
 decision" runbook in [`OPERATIONS.md`](operations.md).
 
@@ -5653,7 +5682,7 @@ same entry are ANDed.
 | `match_local_pref_le`    | u32      | no*      | Maximum `LOCAL_PREF` to match (inclusive)             |
 | `match_med_ge`           | u32      | no*      | Minimum MED to match (inclusive)                      |
 | `match_med_le`           | u32      | no*      | Maximum MED to match (inclusive)                      |
-| `match_next_hop`         | string   | no*      | Exact next-hop IP address to match (unicast only)     |
+| `match_next_hop`         | string   | no*      | Exact next-hop IP address to match, in any family except FlowSpec |
 | `match_rpki_validation`  | string   | no*      | RPKI state: `"valid"`, `"invalid"`, or `"not_found"`. Every route is `"not_found"` until the first RPKI table is loaded, so rejecting it can [cost helpers their routes after a planned restart](#planned-restart-wait-for-returning-neighbors) |
 | `match_aspa_validation`  | string   | no*      | ASPA state: `"valid"`, `"invalid"`, or `"unknown"`. Every route is `"unknown"` until the first ASPA table is loaded, with the same effect |
 | `action`                 | string   | yes      | `"permit"` or `"deny"`                                |
@@ -5829,7 +5858,8 @@ the start of the string, a space between ASNs, the end of the string, or
 | `^65100$` | AS_PATH that is exactly 65100 |
 
 Entries are evaluated in order. The first matching entry wins. If no entry
-matches, the default action is **permit**.
+matches, an inline policy permits the route, and a named policy applies its
+`default_action` (**permit** unless set).
 
 ### AS_PATH length matching
 
@@ -5869,8 +5899,9 @@ routes with an explicit attribute, pair the numeric match with
 `match_route_type = "internal"` (LP) or a more specific filter.
 
 `match_next_hop` is exact IP equality against the route's resolved next hop.
-It applies to unicast routes. FlowSpec routes do not expose a policy-matchable
-next hop because FlowSpec `MP_REACH_NLRI` carries NH length 0.
+It applies to every family whose routes carry a next hop, such as EVPN, not only
+to unicast. FlowSpec routes do not expose a policy-matchable next hop because
+FlowSpec `MP_REACH_NLRI` carries NH length 0.
 
 ```toml
 [[policy.definitions.ixp-export.statements]]
@@ -5960,13 +5991,20 @@ log_format = "json"
 # unless explicitly disabled with [global.telemetry.grpc_uds] enabled = false).
 # [global.telemetry.grpc_tcp]
 # address = "127.0.0.1:50051"
-# token_file = "/etc/rustbgpd/grpc.token"
+# token_file = "/etc/rustbgpd/grpc.token"   # create the token file first
+# principal = "observer-readonly"
+#
+# [security.grpc.roles]
+# "observer-readonly" = "observer"
 
-# Global import policy: deny default route and RFC 1918, permit up to /24
+# Global import policy: deny default route and RFC 1918, permit other IPv4
+# prefixes up to /24, deny everything else
 [policy]
 import_chain = ["edge-import"]
 
 [policy.definitions.edge-import]
+default_action = "deny"
+
 [[policy.definitions.edge-import.statements]]
 prefix = "0.0.0.0/0"
 action = "deny"
@@ -5989,6 +6027,8 @@ action = "deny"
 # Prefer routes from AS 65100
 [[policy.definitions.edge-import.statements]]
 match_as_path = "^65100_"
+prefix = "0.0.0.0/0"
+le = 24
 action = "permit"
 set_local_pref = 200
 
@@ -6095,8 +6135,8 @@ monitor = ["rib_in_pre", "rib_out_post"]   # + RFC 8671 Adj-RIB-Out
 
 | Field       | Type   | Required | Default      | Description                          |
 |-------------|--------|----------|--------------|--------------------------------------|
-| `sys_name`  | string | no       | `"rustbgpd"` | System name in BMP Initiation message |
-| `sys_descr` | string | no       | version string | System description in BMP Initiation message |
+| `sys_name`  | string | no       | `"rustbgpd"` | System name in BMP Initiation message; an empty string uses the default |
+| `sys_descr` | string | no       | version string | System description in BMP Initiation message; empty uses the default, `rustbgpd <version>` |
 | `collectors`| array  | no       | `[]`         | List of BMP collector endpoints       |
 
 ### Collector fields
@@ -6104,8 +6144,8 @@ monitor = ["rib_in_pre", "rib_out_post"]   # + RFC 8671 Adj-RIB-Out
 | Field                | Type   | Required | Default | Description                          |
 |----------------------|--------|----------|---------|--------------------------------------|
 | `address`            | string | yes      | --      | Numeric `IP:port` (bracket IPv6); DNS names are refused. Each collector needs a distinct address and port pair |
-| `reconnect_interval` | u64   | no       | 30      | Maximum retry delay in seconds. After a failed connection attempt, rustbgpd waits 1 second, then doubles the delay on each failure up to this limit |
-| `monitor`            | array  | no       | `["rib_in_pre"]` | Route-monitoring streams: `rib_in_pre` (RFC 7854 pre-policy Adj-RIB-In), `rib_out_post` (RFC 8671 post-policy Adj-RIB-Out), and/or `loc_rib` (RFC 9069 Loc-RIB instance with collector-connect table sync) |
+| `reconnect_interval` | u64   | no       | 30      | Maximum retry delay in seconds (at least 1). After a failed connection attempt, rustbgpd waits 1 second, then doubles the delay on each failure up to this limit |
+| `monitor`            | array  | no       | `["rib_in_pre"]` | Route-monitoring streams, at least one: `rib_in_pre` (RFC 7854 pre-policy Adj-RIB-In), `rib_out_post` (RFC 8671 post-policy Adj-RIB-Out), and/or `loc_rib` (RFC 9069 Loc-RIB instance with collector-connect table sync) |
 | `version`            | u8     | no       | 3       | BMP wire version framed for this collector: `3` (RFC 7854) or `4` (BMPv4 TLV framing, see below) |
 | `on_identity_conflict` | string | no     | `"refuse"` | What a neighbor does whose link-local address another monitored neighbor already holds (see below): `"refuse"` or `"exclude"` |
 
@@ -6290,15 +6330,15 @@ tls_key_file = "/etc/rustbgpd/client.key"    # required with tls_cert_file
 |---|---|---|---|---|
 | `name` | string | yes | -- | Unique target name; the `gnmi_dialout_connected{target}` metric label and log key |
 | `address` | string | yes | -- | Collector `host:port` (DNS names allowed; bracket IPv6 literals) |
-| `paths` | array | yes | -- | OpenConfig gNMI paths in xpath form — the same path surface the dial-in Subscribe server supports (see `docs/reference/gnmi.md`) |
+| `paths` | array | yes | -- | 1–16 OpenConfig gNMI paths in xpath form — the same path surface the dial-in Subscribe server supports (see `docs/reference/gnmi.md`) |
 | `mode` | string | no | `"sample"` | `"sample"` (periodic resample) or `"on_change"` (event-driven from the live session-event stream; covers the `session-state` leaf) |
-| `sample_interval` | u64 | no | 10 | Seconds between samples in SAMPLE mode; values from 1 through 3600 are retained, while zero and values above 3600 are rejected |
+| `sample_interval` | u64 | no | 10 | Seconds between samples in SAMPLE mode, 1–3600. ON_CHANGE ignores it, but 0 is rejected in both modes |
 | `backoff_initial` | u64 | no | 1 | First reconnect delay in seconds. Must be positive. Doubles after each consecutive failure |
 | `backoff_max` | u64 | no | 30 | Reconnect delay cap in seconds. Must be at least `backoff_initial` |
 | `tls_ca_file` | string | no | -- | CA bundle (PEM path) verifying the collector's server certificate; setting it enables TLS |
 | `tls_cert_file` | string | no | -- | Client certificate (PEM path) for mutual TLS; requires `tls_key_file` + `tls_ca_file` |
 | `tls_key_file` | string | no | -- | Client private key (PEM path); required together with `tls_cert_file` |
-| `tls_server_name` | string | no | dialed host | Expected TLS server name when dialing by IP |
+| `tls_server_name` | string | no | dialed host | Expected TLS server name when dialing by IP; requires `tls_ca_file` |
 
 For a link-local collector, set `address = "[fe80::1%eth0]:57400"` with
 the daemon's outgoing interface. By default the certificate must cover
@@ -6361,9 +6401,9 @@ offline analysis and archival. Dumps can also be triggered on demand via the
 gRPC `TriggerMrtDump` RPC or the `rbgp mrt-dump` CLI command. Dump health is
 exported as the `mrt_*` Prometheus metrics (see the MRT table in
 [OPERATIONS.md](operations.md)); the shipped alert pack's `MrtDumpStale` fires
-when the wall-clock age since the last success or process start exceeds
-twice `dump_interval` for five minutes. Keep Prometheus and daemon clocks
-synchronized.
+when the wall-clock age of the newest dump has been more than twice
+`dump_interval` for five minutes. Until the first successful dump, the age
+counts from process start. Keep Prometheus and daemon clocks synchronized.
 
 ```toml
 [mrt]
@@ -7000,11 +7040,9 @@ crossings, not to applying a configuration change.
 
 - The combined table enforces uniqueness on both `vni` and `rd` —
   duplicates on either column reject config load.
-- `bridge` (when set) must reference a Linux bridge that already exists
-  or is declared in `[managed_netdevs]` for ADR-0091 bridge lifecycle
-  ownership. ADR-0091 bridge, fixed-VNI `[[managed_netdevs.vxlans]]`,
-  `[[managed_netdevs.svd_vxlans]]`, VRF, and L3VXLAN lifecycle now ship
-  (create/adopt/reap).
+- `bridge` (when set) must be a valid Linux interface name. The bridge need not
+  exist yet: the instance stays `NotReady` until the bridge is there and passes
+  the probe. Create it yourself or declare it under `[managed_netdevs]`.
 - `bridge_vlan` (when set) must be in `1..=4094` and requires
   `bridge`. At runtime it selects the ADR-0089 VLAN-aware path: the
   observed bridge must have `vlan_filtering=1`, the configured VLAN
@@ -7048,6 +7086,10 @@ crossings, not to applying a configuration change.
   apply to SIGHUP reload and `ApplyEvpnRuntime` candidates.
 - Same VNI must not appear in multiple `[[ethernet_segments]]`
   `member_vnis` lists until per-port learned disambiguation is plumbed.
+- On a daemon that started without any `[[evpn_instances]]`, adding the first
+  one needs a restart. So does the first `advertise_svi_mac = true` on a daemon
+  that started with it off on every instance. `rustbgpd --diff` compares only
+  files and still lists both edits as hot-applied.
 
 ### VLAN-aware bundle members
 
@@ -7193,8 +7235,8 @@ committed.
 **Restart edge case**: if you flip `apply_aliasing_ecmp = false` and
 restart the daemon while tagged FDB nexthop groups from the prior run
 are still in the kernel, the orphaned tagged FDB rows remain bound to
-the stale `nh_id` until the next periodic drift cycle cleans them up
-(≤ 60 s, ADR-0059 slice 3.5 PR 2).
+the stale `nh_id` until a periodic drift pass cleans them up (about once a
+minute; netlink errors can delay it, ADR-0059 slice 3.5 PR 2).
 
 ---
 
@@ -7211,7 +7253,7 @@ member_vnis = [100, 200]                       # L2VNIs this ES is reachable on
 df_preference = 32767                          # RFC 9785 preference; default/HRW accept only 32767 (or the former 32768)
 df_algorithm = "default-modulo"                # default-modulo, highest-random-weight, highest-preference, or lowest-preference
 redundancy_mode = "all-active"                 # "all-active" or "single-active"
-originator_ip = "10.0.0.1"                     # source IP used for Type 1/4 origination
+originator_ip = "10.0.0.1"                     # Type 4 originating router IP (next hops use local_vtep_ip)
 ```
 
 ### Fields
@@ -7222,9 +7264,9 @@ originator_ip = "10.0.0.1"                     # source IP used for Type 1/4 ori
 | `member_vnis`   | u32[]    | yes      | --            | L2VNIs this segment is reachable on. Each must match a configured `[[evpn_instances]].vni` |
 | `df_preference` | u32      | no       | `32767`       | RFC 9785 preference value for `"highest-preference"` / `"lowest-preference"` (`0..=65535`). Default-modulo and HRW ignore preference, so only the default is accepted for those algorithms (the former default `32768` is also accepted for them) |
 | `df_algorithm`  | string   | no       | `"default-modulo"` | `"default-modulo"` (RFC 7432 §8.5 service carving), `"highest-random-weight"` (RFC 8584 §3.2), `"highest-preference"` or `"lowest-preference"` (RFC 9785) |
-| `df_dont_preempt` | bool   | no       | `false`       | RFC 9785 Don't-Preempt recovery. Only valid with `"highest-preference"` / `"lowest-preference"`. Startup and drain recovery wait three seconds for remote Type 4 routes, keeping the local role non-DF. Any recovery started within 30 seconds of daemon start (startup, drain, link, or a newly added segment) also waits until an L2VPN/EVPN session is established, every established one has sent End-of-RIB, and graceful-restart selection deferral no longer holds L2VPN/EVPN, at most until those 30 seconds pass. If the preferred remote PE advertises DP=1 and the local administrative preference would preempt it, advertise that remote preference with DP=0. Restore configured preference/DP on becoming the reference PE. Explicit DF configuration changes override inheritance. Mixed DP is allowed but cannot guarantee non-preemption; reference routes arriving after the wait can also allow preemption. |
+| `df_dont_preempt` | bool   | no       | `false`       | RFC 9785 Don't-Preempt recovery. `true` is only valid with `"highest-preference"` / `"lowest-preference"`. Startup and drain recovery wait three seconds for remote Type 4 routes, keeping the local role non-DF. Any recovery started within 30 seconds of daemon start (startup, drain, link, or a newly added segment) also waits until an L2VPN/EVPN session is established, every established one has sent End-of-RIB, and graceful-restart selection deferral no longer holds L2VPN/EVPN, at most until those 30 seconds pass. If the preferred remote PE advertises DP=1 and the local administrative preference would preempt it, advertise that remote preference with DP=0. Restore configured preference/DP on becoming the reference PE. Explicit DF configuration changes override inheritance. Mixed DP is allowed but cannot guarantee non-preemption; reference routes arriving after the wait can also allow preemption. |
 | `redundancy_mode` | string | no       | `"all-active"` | `"all-active"` sets the ESI Label extcomm Single-Active flag to 0 and allows receiver-side aliasing ECMP. `"single-active"` sets the flag to 1, suppresses all-active aliasing ECMP for remote single-active ES reachability, and enables the receive-side backup-path pre-install path from ADR-0083 |
-| `originator_ip` | string   | yes      | --            | Source IP carried in Type 1/4 origination. Usually equals a member VNI's `local_vtep_ip` |
+| `originator_ip` | string   | yes      | --            | Originating Router IP of the Type 4 ES route, which identifies this VTEP in the DF election. Usually equals a member VNI's `local_vtep_ip`, which is the next hop of the Type 1/4 routes |
 | `interface`     | string   | no       | --            | ADR-0085 attachment-circuit link binding: name of the local link whose carrier drives this ES's link drain. Carrier loss drains the segment automatically. If the link is a port of the member VNI's bridge, a non-DF or drained segment targets only that port for BUM suppression. Otherwise it targets all CE-facing ports carrying the service. [Shared trunks have limits](#bum-flooding-on-vlan-aware-bridges). Before changing `interface`, disconnect the CE from the old port: it floods again as soon as the change applies, and the CE could receive BUM frames twice ([ADR-0084](../adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames)) |
 | `recovery_delay_seconds` | u64 | no     | `30`          | ADR-0085 hold-off (seconds, `0..=3600`) to wait after carrier returns before releasing the link drain. Only valid with `interface` — rejected without it. |
 
@@ -7403,10 +7445,12 @@ is running, each segment originates:
   VNI in the route's label field (RFC 8365 §5.1.3). The per-VNI RD
   keeps the routes distinct.
 
-The DF election runs on the union of locally configured ES and
-remote Type 4 routes for the same ESI; the elected DF role drives
-Type 2 origination ESI tagging and the optional BUM-suppression
-filter (see the top-level `apply_bum_enforcement` key).
+The DF election runs on the union of locally configured ES and the remote
+Type 4 routes for the same ESI that carry the matching ES-Import route target.
+The elected DF role drives DF-dependent forwarding, including the optional
+BUM-suppression filter (see the top-level `apply_bum_enforcement` key). Local
+Type 2 routes carry the ESI of the segment that lists their VNI, whatever the
+DF role.
 
 All-active CE forwarding requires `interface`. On a healthy bound all-active segment,
 an imported peer Type 2 with matching EAD-per-ES/EVI reachability installs
@@ -7589,19 +7633,22 @@ serves under the RFC 9136 §4.4.1 symmetric Interface-less IRB model
 (Gate 9, ADR-0058). Empty by default — L2-only VTEPs and RR-only
 deployments leave it empty.
 
-> rustbgpd is observe-only for kernel netdevs: you provision the VRF and
-> L3 VXLAN devices yourself, and the daemon probes them against the seven
-> ADR-0058 §3 predicates. See [docs/how-to/evpn-vtep-setup.md](../how-to/evpn-vtep-setup.md)
-> for the `ip link` recipe the fields below must match.
+> By default rustbgpd is observe-only for kernel netdevs: you provision the VRF
+> and L3 VXLAN devices yourself, and the daemon probes them against the seven
+> ADR-0058 §3 predicates. See
+> [docs/how-to/evpn-vtep-setup.md](../how-to/evpn-vtep-setup.md) for the
+> `ip link` recipe the fields below must match. To let rustbgpd create and
+> remove the devices, declare them in `[[managed_netdevs.vrfs]]` and
+> `[[managed_netdevs.l3vxlans]]`.
 
 The daemon parses and validates this block, builds an `IpVrfTable`,
 runs the per-pass `IpVrfStatus` readiness probe (the seven ADR-0058
 §3 predicates), originates Type 5 routes from observed local
-forwarding routes when the IP-VRF is `Ready`, imports remote Type 5
-routes through the transactional `L3OwnedState` model, and programs
-kernel routes + L3 neighbor + L3VXLAN FDB rows atomically with
-four-phase apply ordering (route-remove → resolution-add → route-add
-→ resolution-remove) and Router MAC conflict detection. Operators
+forwarding routes of the `local_vtep_ip` address family when the IP-VRF is
+`Ready`, imports remote Type 5 routes through the transactional `L3OwnedState`
+model, and programs kernel routes + L3 neighbor + L3VXLAN FDB rows in dependency
+order (route-remove → resolution-add → route-add → resolution-remove) with
+Router MAC conflict detection. Operators
 read readiness, originated-route count, and installed-route count
 via `rbgp evpn vrfs [NAME]` and the `EvpnService.ListIpVrfs` /
 `EvpnService.GetIpVrf` gRPC RPCs. Sub-second tenant withdraw is
@@ -7616,8 +7663,8 @@ route_targets = ["65000:5000"]     # bidirectional RTs (non-empty)
 auto_derive_route_target = false   # derive AS:VNI RT from [global].asn + L3VNI when true (FRR-compatible)
 local_vtep_ip = "10.0.0.1"         # VXLAN source IP for outbound Type 5
 router_mac = "02:00:00:00:00:01"   # Router MAC ext-community value
-vrf_device = "vrf-blue"            # Linux VRF device (observe-only)
-l3vxlan_device = "vni5000"         # Linux L3 VXLAN device (observe-only)
+vrf_device = "vrf-blue"            # Linux VRF device (operator-provisioned or managed)
+l3vxlan_device = "vni5000"         # Linux L3 VXLAN device (operator-provisioned or managed)
 table_id = 5000                    # VRF route table id
 overlay_index_mode = "interface_less" # "interface_less", "gateway_ip", or "esi" (ADR-0087)
 # overlay_index_esi = "00:00:00:00:00:00:00:00:00:01" # required when mode = "esi"
@@ -7630,7 +7677,7 @@ vni = 100
 rd = "65000:100"
 route_targets = ["65000:100"]
 local_vtep_ip = "10.0.0.1"
-ip_vrf = "tenant-blue"             # optional — empty means L2-only
+ip_vrf = "tenant-blue"             # optional; omit for L2-only
 ```
 
 ### IP-VRF fields
@@ -7638,15 +7685,15 @@ ip_vrf = "tenant-blue"             # optional — empty means L2-only
 | Field            | Type      | Required | Default | Description |
 |------------------|-----------|----------|---------|-------------|
 | `name`           | string    | yes      | --      | Operator handle; `^[a-zA-Z][a-zA-Z0-9_-]*$`, unique across `[[evpn_ip_vrfs]]` |
-| `vni`            | u32       | yes      | --      | L3VNI in `1..=16_777_215`; must not collide with any `[[evpn_instances]]` VNI |
+| `vni`            | u32       | yes      | --      | L3VNI in `1..=16_777_215`, unique across `[[evpn_ip_vrfs]]`; must not collide with any `[[evpn_instances]]` VNI |
 | `rd`             | string    | yes      | --      | Route Distinguisher (`asn:value` or `ipv4:value`) |
 | `route_targets`  | [string]  | yes*     | `[]`    | Bidirectional RTs applied to import and export. Required unless `auto_derive_route_target = true` |
 | `auto_derive_route_target` | bool | no | `false` | Append the auto-derived L3VNI RT as plain `AS:VNI` from `[global].asn` and the L3VNI — matches FRR's default tenant-VRF auto-RT (`2-octet AS only`) |
-| `local_vtep_ip`  | string    | yes      | --      | Unicast VTEP source IP for outbound Type 5 `NEXT_HOP` |
+| `local_vtep_ip`  | string    | yes      | --      | Unicast VTEP source IP for outbound Type 5 `NEXT_HOP`. Only prefixes of the same address family are originated |
 | `router_mac`     | string    | yes      | --      | Unicast non-zero MAC (`aa:bb:cc:dd:ee:ff`) advertised via the RFC 9135 §4.2 / RFC 9136 Router MAC extended community |
-| `vrf_device`     | string    | yes      | --      | Linux VRF device name (operator-managed, observe-only) |
-| `l3vxlan_device` | string    | yes      | --      | Linux L3 VXLAN device name (operator-managed, observe-only) |
-| `table_id`       | u32       | yes      | --      | VRF route table id (> 0); cross-checked against `vrf_device`'s `IFLA_VRF_TABLE` |
+| `vrf_device`     | string    | yes      | --      | Linux VRF device name (provisioned by you, or declared in `[managed_netdevs]`) |
+| `l3vxlan_device` | string    | yes      | --      | Linux L3 VXLAN device name (provisioned by you, or declared in `[managed_netdevs]`) |
+| `table_id`       | u32       | yes      | --      | VRF route table id (> 0), unique across `[[evpn_ip_vrfs]]`; cross-checked against `vrf_device`'s `IFLA_VRF_TABLE` |
 | `overlay_index_mode` | string | no      | `"interface_less"` | Outbound Type 5 overlay-index shape (ADR-0087). `"interface_less"` (RFC 9136 §4.4.1) keeps the Gateway Address zero + Router's MAC extcomm. IP-VRFs linked from a VLAN-aware bundle member must use this mode. `"gateway_ip"` (RFC 9136 §4.1/§4.2) originates a route whose kernel via lands on a connected subnet of this VRF with that via in the Gateway Address and no Router's MAC extcomm; routes without an eligible via fall back to interface-less. `"esi"` (RFC 9136 §4.3) originates with a configured non-zero ESI, zero Gateway Address, and `overlay_index_mac` as the Router MAC extcomm; no known receiver forwards such a route ([details](#esi-overlay-index-origination-overlay_index_mode--esi)). `"gateway_ip"` and `"esi"` require at least one `ip_vrf`-linked L2VNI |
 | `overlay_index_esi` | string | `esi` only | -- | Non-zero ESI (`xx:xx:xx:xx:xx:xx:xx:xx:xx:xx`) used as the Type 5 overlay index when `overlay_index_mode = "esi"`; must match a configured explicit `[[ethernet_segments]].esi` (an `auto-lacp` segment does not qualify) |
 | `overlay_index_mac` | string | `esi` only | -- | Unicast non-zero virtual/transit MAC advertised as the Router MAC extcomm when `overlay_index_mode = "esi"` |
@@ -7655,9 +7702,10 @@ ip_vrf = "tenant-blue"             # optional — empty means L2-only
 ### L2VNI binding
 
 `[[evpn_instances]].ip_vrf` is an optional string that names an
-`[[evpn_ip_vrfs]]` entry. Empty / unset leaves that L2VNI as
-bridging-only. Validation rejects a name that does not resolve to any
-declared IP-VRF. A VLAN-aware bundle member can bind only to an IP-VRF with
+`[[evpn_ip_vrfs]]` entry. Without it, that L2VNI is bridging-only. Validation
+rejects a name that does not resolve to a declared IP-VRF, and also an empty
+one. A VLAN-aware bundle member can bind
+only to an IP-VRF with
 `overlay_index_mode = "interface_less"`; this restriction also applies when
 an IP-VRF's mode changes during reload or runtime configuration.
 
@@ -7691,17 +7739,21 @@ the transition once per state change rather than every pass.
 ### Validation rules (Gate 9 foundation)
 
 - `name` matches `^[a-zA-Z][a-zA-Z0-9_-]*$` and is unique across `[[evpn_ip_vrfs]]`.
-- `vni` is in `1..=16_777_215` and does not collide with any `[[evpn_instances]]` VNI.
+- `vni` is in `1..=16_777_215`, unique across `[[evpn_ip_vrfs]]`, and does not
+  collide with any `[[evpn_instances]]` VNI.
 - `rd` parses as `asn:value` or `ipv4:value`.
-- `route_targets` is non-empty and every entry parses unless
+- Every `route_targets` entry parses. The list is non-empty unless
   `auto_derive_route_target = true`.
 - `auto_derive_route_target = true` requires `[global].asn <= 65535`; 4-octet
   ASNs must configure `route_targets` manually.
-- `local_vtep_ip` is a valid unicast IP (rejects unspecified / multicast / loopback).
+- `local_vtep_ip` is a valid unicast IP (rejects unspecified / multicast /
+  loopback).
 - `router_mac` is a unicast non-zero MAC.
-- `vrf_device` and `l3vxlan_device` are non-blank.
-- `table_id` is `> 0` and does not collide with any `[[fib_tables]]`
-  `table_id`: both would install routes into the same kernel table
+- `vrf_device` and `l3vxlan_device` are valid Linux interface names: 1–15 bytes,
+  not `.` or `..`, without `/`, `:` or whitespace.
+- `table_id` is `> 0`, unique across `[[evpn_ip_vrfs]]`, and does not collide
+  with any `[[fib_tables]]` `table_id`: both would install routes into the same
+  kernel table
   under conflicting ownership. To give a running FIB table to an IP-VRF
   without a restart, move or remove the `[[fib_tables]]` entry in one reload
   and add the IP-VRF in the next one. The first IP-VRF of a daemon that started
@@ -7737,7 +7789,7 @@ the transition once per state change rather than every pass.
 By default (`"interface_less"`) every originated Type 5 carries
 Gateway Address zero and the Router's MAC extended community —
 receivers reach the prefix's VTEP and resolve the inner MAC from that
-extcomm (RFC 9136 §4.4.2). With `"gateway_ip"` (RFC 9136 §4.1/§4.2,
+extcomm (RFC 9136 §4.4.1). With `"gateway_ip"` (RFC 9136 §4.1/§4.2,
 ADR-0087), a kernel route whose via (`ip route add <prefix> via <gw>`)
 lands inside a connected subnet of the VRF is originated with that via
 in the Gateway Address and **no** Router's MAC extcomm; receivers
@@ -7746,15 +7798,16 @@ forward straight to wherever the gateway host lives. When the gateway
 host moves, its Type 2 alone re-converges every prefix that points at
 it.
 
-- The via must land on a `Connected` (kernel) prefix of the same VRF
-  with prefix length > 0 and be a usable gateway host. Ordinary IPv4
-  subnet network and directed-broadcast addresses fall back to the
-  interface-less shape; `/31` point-to-point endpoints and `/32` host
-  routes are eligible. An off-subnet via (no Type 2 will ever name it)
-  falls back too, as does a route with no via.
+- The via must be of the prefix's address family and land on a `Connected`
+  (kernel) prefix of the same VRF with prefix length > 0, and be a usable
+  gateway host. Ordinary IPv4 subnet network and directed-broadcast addresses
+  fall back to the interface-less shape; `/31` point-to-point endpoints and
+  `/32` host routes are eligible. An off-subnet via (no Type 2 will ever name
+  it) falls back too, as does a route with no via.
 - The companion Type 2 is a dependency, not a precondition: rustbgpd
   originates the Type 5 immediately, and receivers hold it unresolved
-  (surfaced via the `unresolved_overlay_index_gateway` drop counter)
+  (counted in the gauge
+  `evpn_ip_vrf_remote_prefix_drops{reason="unresolved_overlay_index_gateway"}`)
   until the Type 2 arrives. The L3VNI stays in the label slot in both
   modes (deviating from the RFC 9136 §3.1 SHOULD-zero — our own
   receive side and FRR both keep it).
@@ -7819,8 +7872,9 @@ before their VRF, and a stamped VRF is never removed while slave links remain
 attached.
 
 Any `[managed_netdevs]` add/remove/change is restart-required in this
-tranche for SIGHUP, config transactions, gNMI Set, and
-`EvpnService.ApplyEvpnRuntime`.
+tranche for SIGHUP, config transactions, and gNMI Set.
+`EvpnService.ApplyEvpnRuntime` ignores such an edit and keeps the startup
+devices.
 
 SVD VXLAN and VLAN upper rows depend on `[[evpn_instances]]`: an SVD row needs
 at least one instance with the same `bridge` and a `bridge_vlan`, and a VLAN
@@ -7914,14 +7968,15 @@ rustbgpd:l3vxlan:<owner_token>:<l3vxlan_name>
 
 Validation rejects managed rows without `owner_token`, duplicate managed
 netdev names across bridge, VXLAN, SVD VXLAN, VLAN upper, VRF, and L3VXLAN
-rows, invalid Linux-style link names (`.`, `..`, spaces, or names over 15
-bytes), invalid owner tokens, and derived stamps longer than Linux's 127-byte
-altname limit.
+rows, invalid owner tokens, and derived stamps longer than Linux's 127-byte
+altname limit. A row's name, and the `bridge` or `vrf` it refers to, must be
+1–15 ASCII letters, digits, `_`, `-` or `.`, and not `.` or `..`.
 VXLAN validation also rejects invalid VNIs (outside `1..=16_777_215`), a
 duplicate `vni` shared by two VXLAN rows, `dstport = 0`, and
 `learning = true`. SVD VXLAN validation rejects `dstport = 0`,
-`learning = true`, duplicate SVD bridges, and any row whose `bridge` does not
-match at least one configured `[[evpn_instances]]` row with `bridge_vlan`.
+`learning = true`, duplicate SVD bridges, any row whose `bridge` does not
+match at least one configured `[[evpn_instances]]` row with `bridge_vlan`, and
+conflicting VNIs for one bridge VLAN.
 VLAN upper validation rejects invalid VLAN ids (outside
 `1..=4094`), duplicate `(bridge, vlan)` helper rows, and any row whose
 `(bridge, vlan)` pair does not match a configured `[[evpn_instances]]` row
@@ -7940,10 +7995,11 @@ be managed by both lifecycle paths. If a managed VRF name matches an
 `[[evpn_ip_vrfs]].vrf_device`, the managed `table_id` must equal that IP-VRF's
 table id. If a managed L3VXLAN name
 matches an `[[evpn_ip_vrfs]].l3vxlan_device`, the managed `vni`, `local`, and
-`router_mac` must equal the IP-VRF's L3VNI, local VTEP IP, and Router MAC.
+`router_mac` must equal the IP-VRF's L3VNI, local VTEP IP, and Router MAC, and
+its `vrf` must equal the IP-VRF's `vrf_device`.
 
 rustbgpd preserves foreign links. A same-name bridge, VXLAN, VLAN upper, VRF,
-SVD VXLAN, or L3VXLAN without the exact ownership stamp is reported
+SVD VXLAN, or L3VXLAN without any rustbgpd ownership stamp is reported
 `foreign-present` and is not modified. If a create request times out or loses
 its reply after the kernel creates the link without a stamp, later passes
 report it `foreign-present` without adopting, stamping, or deleting it, and the
@@ -7959,7 +8015,7 @@ Protected attributes are: bridge `vlan_filtering`; fixed-VNI VXLAN `vni`,
 `local`, `dstport`, `learning`, `collect-metadata`, `vnifilter`, and `bridge`
 attachment; SVD VXLAN fixed-VNI absence, optional `local`, `dstport`,
 `learning`, `collect-metadata`, `vnifilter`, and `bridge` attachment;
-VLAN upper `bridge`, `vlan`, and link-up state;
+VLAN upper `bridge` and `vlan`;
 VRF `table_id`; and L3VXLAN `vni`, `local`, `dstport`, `learning`,
 `collect-metadata`, `vnifilter`, `vrf` master, and `router_mac`. The bounded Prometheus gauge
 `evpn_managed_netdev_state{class,name,desired,state}` mirrors the latest
@@ -7997,10 +8053,10 @@ Status states:
 | State | Meaning |
 |-------|---------|
 | `desired-absent` | Configured bridge, VXLAN, SVD VXLAN, VLAN upper, VRF, or L3VXLAN is not present in the kernel snapshot |
-| `foreign-present` | Same-name link exists without the expected rustbgpd ownership stamp |
+| `foreign-present` | Same-name link exists without a rustbgpd ownership stamp, or is a different kind of link |
 | `owned-unsafe` | Link carries a rustbgpd stamp that is not the expected one (including a stamp whose class does not match the link kind), or a protected attribute does not match config |
 | `owned-safe` | Expected stamp and protected attributes match |
-| `orphaned` | A rustbgpd-stamped link exists with no desired config row |
+| `orphaned` | A link with this daemon's own stamp exists with no desired config row |
 | `unknown` | No dataplane status snapshot has been published yet, or the link dump failed |
 
 ---
@@ -8022,8 +8078,9 @@ runtime mutation that persists writes to that file.
 
 ### The config file is rewritten in canonical form
 
-Persistence serializes the daemon's whole runtime config snapshot and replaces
-the file with it (temp file + rename). It is not a patch against your text, so
+Persistence serializes the whole config the daemon last accepted, including
+edits that wait for a restart, and replaces the file with it (temp file +
+rename). It is not a patch against your text, so
 on the **first** runtime mutation the file you wrote is replaced by an
 equivalent canonical rendering:
 
@@ -8032,22 +8089,24 @@ equivalent canonical rendering:
 - **Formatting and key order are not preserved.** Blank lines, spacing, table
   order, and inline-vs-expanded table style are all re-derived.
 - **Defaults are canonicalized.** Most fields you left out appear with their
-  default values (`dynamic_neighbors = []`, `evpn_instances = []`, and the
-  full `[global]` field set). Optional sections still at their defaults
-  (`[security]`, `[policy]`, `[flowspec]`, `[managed_netdevs]`,
-  `[inbound_admission]`) are omitted, so a routine runtime
-  change does not add unused feature tables; once you configure one it is
-  kept. Selected default-empty collections are also omitted, including
-  inline-policy `match_community`, `set_community_add`, and
-  `set_community_remove`; omission and `[]` decode identically.
-  `rbgp config effective` still shows every section with its resolved
-  defaults.
+  default values (`dynamic_neighbors = []`, `evpn_instances = []`, and most of
+  `[global]`); some, such as `cluster_id` and `dynamic_neighbor_limit`, stay
+  out. Sections still at their defaults (`[security]`, `[policy]`,
+  `[flowspec]`, `[managed_netdevs]`, `[inbound_admission]`) are omitted, even
+  if you wrote them out, so a routine runtime change does not add
+  unused feature tables. Selected default-empty
+  collections are also omitted, including inline-policy `match_community`,
+  `set_community_add`, and `set_community_remove`; omission and `[]` decode
+  identically. `rbgp config effective` still shows those sections with their
+  resolved defaults, but not a service you did not configure (`[rpki]`,
+  `[bmp]`, `[mrt]`, `[gnmi_dialout]`, `[evpn_core_isolation]`).
 - **Ownership and mode change.** The rename installs a fresh file owned by the
   daemon user at mode `0600`, whatever the previous file's owner and mode were.
 
 The rewritten file starts with a header saying the same thing, so a later
 reader of the file is not surprised by it. On the daemon host, the `rbgp`
-command that causes the first rewrite says so too.
+command that causes the first rewrite says so too, if it can read the file and
+runs without `--json`.
 
 A list that you do not use stays in the rewritten file as an empty one, such
 as `fib_tables = []`, `dynamic_neighbors = []`, or `statements = []` in a named
@@ -8066,9 +8125,10 @@ alone never writes the file.
 
 ### Undo an edit of the config file
 
-After an edit that the daemon has not read, every change by command is refused
-until the edit is loaded (`rbgp reload`) or undone. `rbgp config rollback` is
-refused in the same way, and `rbgp config effective` prints `<redacted>` in
+After an edit that the daemon has not read, every config change by command is
+refused until the edit is loaded (`rbgp reload`) or undone. Commands that do
+not change the config, such as a route refresh, still work. `rbgp config
+rollback` is refused in the same way, and `rbgp config effective` prints `<redacted>` in
 place of the secrets, so neither restores the file. Put your own copy of the
 file back, or take the last accepted config from the config history. The newest
 entry holds it in the daemon's canonical form, without your comments but with
@@ -8079,6 +8139,7 @@ commands need `jq`:
 sudo sh -c 'umask 077
   file=/etc/rustbgpd/config.toml
   cd /var/lib/rustbgpd/config-history &&
+    rm -f "$file.undo" &&
     newest=$(ls v*.json | sort -t - -k 2 | tail -n 1) &&
     jq -er .normalized_toml "$newest" > "$file.undo" &&
     rustbgpd --check "$file.undo" &&
@@ -8088,12 +8149,13 @@ sudo sh -c 'umask 077
   sudo rbgp reload
 ```
 
-When a step fails, the edited file stays as it is and nothing is reloaded. The
-restored copy then stays next to it as `config.toml.undo`; it holds the secrets,
-so delete it when you no longer need it. The last step replaces the file by a
-rename and keeps its owner and mode. If the file is a symlink, the link stays;
-if it points to another file system, use your own copy instead, because `mv`
-cannot rename across file systems.
+When a step before `mv` fails, the edited file stays as it is and nothing is
+reloaded. The restored copy then stays next to it as `config.toml.undo`; it
+holds the secrets, so delete it when you no longer need it. `mv` replaces your
+edit even if the reload after it fails, so copy the edit first if you may need
+it again. The file keeps its owner and mode. If the file is a symlink, the link
+stays; if it points to another file system, use your own copy instead, because
+`mv` cannot rename across file systems.
 `rbgp config diff` compares the entry with the running config before the entry
 replaces your edit. It must find no change: the daemon writes the history as a
 best effort, so the newest entry can be older than the running config. When it
@@ -8105,14 +8167,18 @@ The reload changes nothing in the running config; it tells the daemon that the
 file is the accepted one again. Use your own paths if `runtime_state_dir` or
 the config file is somewhere else. When normalized TOML exceeds 10 MiB,
 history keeps only metadata. To restore that config you need your own copy.
+Above 4 MiB, `rbgp config diff` refuses the restored file and the commands stop
+there; use your own copy then too.
 
 ### SIGHUP Reload
 
 Sending `SIGHUP` to the rustbgpd process re-reads the config file and its
 `.rpol` and dataset files, pins restart-required fields to their live values,
 and classifies the whole candidate into one of three routes before any
-credential, listener, session, or catalog effect. `rustbgpd --diff` and
-`rbgp config diff` print that route as `SIGHUP reload route`; the
+credential, listener, session, or catalog effect.
+`rustbgpd --diff` and `rbgp config diff` print that route as `SIGHUP reload
+route`, unless a reload would apply nothing; `--json` always has it in
+`sighup_reload`. The
 [reload matrix](reload-matrix.md#sighup-reload-routes) has the full table and
 the [operations guide](operations.md#configuration-reload-sighup) the
 settlement detail. `rbgp reload` sends the signal and waits for that reload's
@@ -8132,7 +8198,8 @@ seconds old. `--json` exposes the same record for automation.
 1. **Generation** — changes to static or interface-only `[[neighbors]]`,
    `[peer_groups]`, BFD member attachments, inline policy definitions, neighbor sets, global chains,
    `[policy.conditional_advertisements]` definitions and neighbor or
-   peer-group `conditional_advertisements` attachments, `.rpol` content,
+   peer-group `conditional_advertisements` attachments,
+   `[policy.route_flap_dampening]` parameters, `.rpol` load settings or content,
    `[policy.datasets]` contents or bindings, or outbound prefix maxima settle
    as one owned runtime generation. The daemon resolves the candidate once,
    derives one action per static neighbor (unchanged, hot update in place,
@@ -8140,7 +8207,10 @@ seconds old. `--json` exposes the same record for automation.
    chains. The prior config, policies, datasets, and session configs are
    retained: a later failure restores them, the reload reports a clean
    rejection, and the candidate file stays on disk for correction. A restore
-   that cannot be proven recovery-fences the daemon instead.
+   that cannot be proven recovery-fences the daemon instead. One step runs after
+   the commit: removing the listener's MD5/GTSM entry of a neighbor that left.
+   If it fails, the new config stays applied and the reload reports
+   `known_partial`.
 2. **Sequential** — a candidate with no generation-class change
    (`[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`,
    `honor_graceful_shutdown` / `honor_blackhole`, TCP-AO rotation, listener
@@ -8154,7 +8224,9 @@ seconds old. `--json` exposes the same record for automation.
    order: listener authentication, EVPN runtime, and outbound prefix maxima;
    definitions and global chains; the `[[neighbors]]` reconcile; the
    honor knobs and `[[fib_tables]]`; then deletes of obsolete definitions in
-   reverse-dependency order. This route halts at the first step failure. If
+   reverse-dependency order. This route halts at the first step failure. A peer
+   that an honor-knob change could not reach does not halt it: the receipt names
+   the peer and the remaining steps run. If
    no step had taken effect, the halt is a clean no-effect rejection; once a
    step has landed, it returns an authoritative known-partial receipt that
    records the failing bucket, target, and error, and the daemon's in-memory
@@ -8174,6 +8246,11 @@ seconds old. `--json` exposes the same record for automation.
    - adds, removes or edits an interface-only neighbor, directly or through
      its peer group;
    - edits `[policy.route_flap_dampening]`;
+   - changes inbound prefix limits or their action alongside an import-policy
+     change;
+   - changes `discard_path_attributes`, `accept_origin_validation_state`, or
+     `next_hop_ownership` for a neighbor whose import policy also changes
+     through its peer group, a named policy or set, or the global chain;
    - changes both policy (definitions, inline rules or chain attachments) and
      export settings (such as `route_server_client`, `remove_private_as`,
      `families` or `add_path`) on any group or neighbor, even on different
@@ -8196,8 +8273,9 @@ after a chain swap.
 
 `[global]` identity and daemon-wide flags (ASN, router-id, listen
 port, cluster-id, the RFC 8212 posture tuple, blackhole-discard admission
-limits and multipath knobs; `dynamic_neighbor_limit`, `honor_graceful_shutdown`
-and `honor_blackhole` are the reload-applied exceptions),
+limits and multipath knobs; the reload-applied exceptions are
+`dynamic_neighbor_limit`, `honor_graceful_shutdown`, and `honor_blackhole` while
+`install_blackhole_discard` is off in both the running and the new config),
 `[global.telemetry]` `prometheus_addr`, `dataplane_readiness` and `log_format`,
 `[global.telemetry.grpc_*]` listener config, `[rpki]`, `[bmp]`,
 `[mrt]`, `[flowspec]`, `[inbound_admission]`,
@@ -8211,8 +8289,9 @@ whole-model `EvpnService.ApplyEvpnRuntime` RPC validate a full candidate,
 converge the daemon actors in order, and advance the committed runtime
 snapshot only after the actors accept the change. Supported live shapes
 include single L2VNI/Ethernet-Segment/IP-VRF add/delete/redefine (except the
-[first IP-VRF on a daemon started without one](#evpn_ip_vrfs)), additive
-build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed
+first L2VNI, the first `advertise_svi_mac = true` and the
+[first IP-VRF](#evpn_ip_vrfs) on a daemon started without one), additive build-up,
+atomic tenant teardown, `ip_vrf` relink, and decomposable mixed
 edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds.
 Unsupported dependency cycles, missing actors,
 actor convergence failure, or restart-only IP-VRF identity changes pin back to
@@ -8291,7 +8370,7 @@ quoting it:
 | RPKI `max_expire_interval`, when set, must be <= 172800 and > both `refresh_interval` and `retry_interval` | `max_expire_interval ... must be <= 172800` / `must be > refresh_interval` / `must be > retry_interval` |
 | RPKI cache addresses must be unique numeric `IP:port` endpoints (bracketed for IPv6) | `invalid address` / `duplicate address` |
 | RPKI `max_records_per_cache` and `max_records_total` must be >= 1, and the per-cache limit must not exceed the total | `must be >= 1` / `max_records_per_cache (...) must be <= max_records_total (...)` |
-| Named policy referenced in chain must exist in `[policy.definitions]` | `undefined policy` |
+| Named policy referenced in chain must exist in `[policy.definitions]` or a loaded `.rpol` file | `undefined policy` |
 | Inline policy and policy chain cannot both be set for the same neighbor/direction | `mutually exclusive` |
 | `route_server_client` is only valid on eBGP neighbors | `route_server_client requires eBGP` |
 | `per_client_best` requires `route_server_client = true` | `per_client_best on neighbor ... requires route_server_client = true` |
@@ -8316,7 +8395,7 @@ quoting it:
 | `[[fib_tables]].max_routes` must be omitted or greater than zero | `max_routes must be greater than zero` |
 | `llgr_stale_time` must be <= 16777215 (24-bit) | `llgr_stale_time <value> exceeds 16777215 (24-bit max)` |
 | `route_reflector_client` requires iBGP (local ASN == remote ASN) | `route_reflector_client requires iBGP` |
-| `local_ipv6_nexthop` must be a valid non-link-local, non-loopback, non-multicast IPv6 address | `invalid local_ipv6_nexthop` |
+| `local_ipv6_nexthop` must be a valid IPv6 address, not link-local, loopback, multicast or unspecified | `invalid local_ipv6_nexthop` |
 | `ttl_security_hops` must be 1--255 and requires effective `ttl_security = true`; a peer-group value requires `ttl_security = true` on that same group | TOML parse error (outside 1--255) / `requires ... ttl_security = true` |
 | `ge` must be >= prefix length and <= AFI max (32 for IPv4, 128 for IPv6) | `ge value ... is less than prefix length` / `ge value ... exceeds` |
 | `le` must be >= prefix length and <= AFI max | `le value ... is less than prefix length` / `le value ... exceeds` |
@@ -8369,7 +8448,7 @@ only the warnings of the file it came from.
 | `gr_restart_time` | 120 seconds |
 | `gr_stale_routes_time` | 360 seconds |
 | `llgr_stale_time` | 0 (disabled) |
-| `description` | peer address used as label |
+| `description` | peer address; `dynamic:<peer_group>` for a dynamic peer |
 | `route_server_client` | `false` |
 | `per_client_best` | `false` |
 | `prefix_orf_receive` | `false` |
@@ -8378,4 +8457,4 @@ only the warnings of the file it came from.
 | `role` / `strict_role` | disabled / `false` |
 | `remove_private_as` | disabled (absent) |
 | `discard_path_attributes` | empty (disabled) |
-| Policy default action | permit (when no entry matches) |
+| Policy default action | permit (when no entry matches); a named policy can change it with `default_action` |

@@ -176,11 +176,12 @@ pub struct UnnumberedConfig {
     /// interface-only neighbors' interfaces. `false` disables sending only;
     /// reception stays on, so `CAP_NET_RAW` is still required. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
     pub router_advertisements: Option<bool>,
     /// RFC 4861 `MaxRtrAdvInterval` in seconds, 4..=1800. The advertised
     /// Router Lifetime is three times this value. Default: 10.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 4, max = 1800))]
+    #[schemars(range(min = 4, max = 1800), extend("default" = 10))]
     pub ra_interval_secs: Option<u16>,
 }
 

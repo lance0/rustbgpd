@@ -110,7 +110,11 @@ CONTEXTUAL_POSTURE_LINKAGE = {
     ),
     "schema_representation": (
         ('epoch["default"], 1', "pin the config_epoch schema representation default"),
-        ('policy["default"], false', "pin the ebgp_requires_policy schema representation default"),
+        (
+            'policy.get("default").is_none()',
+            "pin that ebgp_requires_policy, whose default depends on the epoch, has no "
+            "schema default",
+        ),
     ),
 }
 EFFECTIVE_DEFAULT_ASSERTION_MACRO = "assert_v1_effective_default"
