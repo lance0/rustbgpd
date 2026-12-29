@@ -631,6 +631,13 @@ impl Config {
                     "interface must not contain whitespace",
                 ));
             }
+            if let Err(reason) = rustbgpd_evpn::validate_kernel_ifname(interface) {
+                return Err(invalid(
+                    neighbor,
+                    "interface",
+                    &format!("interface {reason}"),
+                ));
+            }
             if !seen.insert(interface) {
                 return Err(invalid(
                     neighbor,

@@ -1042,6 +1042,8 @@ pub struct PeerManager {
     /// `[[fib_tables]]`, and deleting the last table does not stop it. If it
     /// could not start, nothing deletes the tables from `current_config`.
     fib_reconciler_running: bool,
+    /// The EVPN actors of the startup config; no other one starts later.
+    evpn_actors: crate::config::EvpnActors,
     /// True between typed transaction staging and the controller's
     /// persist/rollback completion signal. Dynamic inbound accepts are refused
     /// in this window so candidate-only ranges cannot create live peers before
@@ -2403,6 +2405,7 @@ impl PeerManager {
         };
         Self {
             fib_reconciler_running: !current_config.fib_tables.is_empty(),
+            evpn_actors: crate::config::EvpnActors::of(&current_config),
             peers: PeerTable::new(&current_config),
             configured_owners: configured_owners::ConfiguredOwners::new(&current_config),
             deferred_rib: DeferredRibUpdates::default(),

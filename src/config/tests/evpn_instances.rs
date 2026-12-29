@@ -636,8 +636,12 @@ rd = "10.0.0.100:100"
 route_targets = ["65000:100"]
 local_vtep_ip = "10.0.0.100"
 "#;
-    let old = parse(&evpn_toml_with(ip_vrf)).unwrap();
-    let mut new = parse(&evpn_toml_with(&format!("{ip_vrf}{instance}"))).unwrap();
+    let started = format!(
+        "{ip_vrf}{}",
+        instance.replace("100\"", "200\"").replace("= 100", "= 200")
+    );
+    let old = parse(&evpn_toml_with(&started)).unwrap();
+    let mut new = parse(&evpn_toml_with(&format!("{started}{instance}"))).unwrap();
     new.global.asn = old.global.asn + 1;
     let diff = diff_config(&old, &new);
     assert!(diff.global_changed);
@@ -648,7 +652,7 @@ local_vtep_ip = "10.0.0.100"
 }
 
 #[test]
-fn evpn_instance_single_add_diff_marks_reload_applied() {
+fn evpn_instance_single_add_diff_marks_reload_applied_if_its_actors_run() {
     let without_evi = parse(&evpn_toml_with("")).unwrap();
     let with_evi = parse(&evpn_toml_with(
         r#"
@@ -661,7 +665,23 @@ local_vtep_ip = "10.0.0.100"
     ))
     .unwrap();
 
-    let added = diff_config(&without_evi, &with_evi);
+    // The daemon started without EVPN: no actor can take the first L2VNI.
+    let first = diff_config(&without_evi, &with_evi);
+    assert_eq!(
+        first.evpn_runtime_change_class,
+        EvpnRuntimeChangeClass::RestartRequired
+    );
+    assert!(!first.has_reload_applied_changes());
+    assert!(first.has_restart_required_changes());
+    let json = config_diff_json_value(&first);
+    assert_eq!(json["restart_required"]["evpn_instances_changed"], true);
+    let text = format_config_diff(&first);
+    assert!(!text.contains("hot-applied"), "{text}");
+    assert!(text.contains("the first L2VNI"), "{text}");
+
+    // It started with one, which a reload has deleted since: they still run.
+    let actors = EvpnActors::of(&with_evi);
+    let added = diff_config_running(&without_evi, &with_evi, actors, |_, _| false);
     assert!(added.evpn_instances_changed);
     assert_eq!(
         added.evpn_runtime_change_class,

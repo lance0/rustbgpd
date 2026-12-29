@@ -2644,7 +2644,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // preflight below, so a rejected authentication-boundary reload cannot
     // leak new policy data into running chains.
     let mut desired_config = desired_snapshot.config();
-    let mut new_config = desired_config.clone();
+    // Later comparisons see no change in a setting that the file only writes
+    // out with its default value.
+    let mut new_config = config::keep_running_form(&desired_config, current).into_owned();
 
     let honor_graceful_shutdown_changed =
         new_config.global.honor_graceful_shutdown != current.global.honor_graceful_shutdown;
@@ -18140,6 +18142,36 @@ peer_group = "secure"
                     && effect.target == "[policy.reject_retention]")
         );
         assert!(trace.pending_restart_required_fields.is_empty());
+    }
+
+    /// Writing out default values changes nothing: no restart is pending and
+    /// no step is planned.
+    #[tokio::test]
+    async fn reload_of_written_default_values_is_no_change() {
+        let old = format!(
+            "{}\n[rpki]\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n\
+             [bmp]\n[[bmp.collectors]]\naddress = \"127.0.0.1:5000\"\n",
+            baseline_toml()
+        );
+        let new = old
+            .replace(
+                "[global]\n",
+                "[global]\nfast_external_failover = true\ndynamic_neighbor_limit = 100\n",
+            )
+            .replace(
+                "[rpki]\n",
+                "[rpki]\nmax_records_per_cache = 4000000\nmax_records_total = 10000000\n",
+            )
+            .replace("[bmp]\n", "[bmp]\nsys_name = \"rustbgpd\"\n");
+        for (from, to) in [(&old, &new), (&new, &old)] {
+            let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+            let (mut outcomes, _tags) =
+                drive_reloads_traced(from, to, 1, Some(Arc::clone(&trace))).await;
+            outcomes.pop().unwrap().expect("reload must succeed");
+            let trace = trace.lock().unwrap();
+            assert!(trace.pending_restart_required_fields.is_empty());
+            assert!(trace.planned.is_empty(), "{:?}", trace.planned);
+        }
     }
 
     /// A retention-only reload names `[policy.reject_retention]`, not

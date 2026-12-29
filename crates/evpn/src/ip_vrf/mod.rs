@@ -183,7 +183,7 @@ impl IpVrf {
         if route_targets.is_empty() {
             return Err(IpVrfError::EmptyRouteTargets { name });
         }
-        if !is_unicast_vtep_ip(local_vtep_ip) {
+        if !crate::instance::is_unicast_vtep_ip(local_vtep_ip) {
             return Err(IpVrfError::NonUnicastVtepIp {
                 name,
                 ip: local_vtep_ip,
@@ -482,15 +482,6 @@ pub enum IpVrfTableError {
         existing: String,
         duplicate: String,
     },
-}
-
-fn is_unicast_vtep_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            !v4.is_unspecified() && !v4.is_multicast() && !v4.is_loopback() && !v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast() && !v6.is_loopback(),
-    }
 }
 
 fn is_valid_router_mac(mac: MacAddress) -> bool {

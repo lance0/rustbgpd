@@ -53,8 +53,9 @@ The classes above say what happens to one field. `classify_sighup_reload()`
 in `src/config/mod.rs` says how a whole candidate is executed, and
 `reject_unappliable_sequential_reload()` then rejects a sequential candidate
 that carries changes that route cannot apply (below). `rustbgpd --diff` prints
-the result as `SIGHUP reload route`, unless a reload would apply nothing;
-`--json` always has it in `sighup_reload`:
+the result as `SIGHUP reload route`, unless the reload would be accepted and
+apply nothing; `--json` always has it in `sighup_reload`. For a rejected route,
+the text and `reload_applied` list no applied changes:
 
 | Route | Candidate | Guarantee |
 |---|---|---|
@@ -840,7 +841,7 @@ as the default `hold_time`, does not defer its policies.
 
 | Field | Class | Notes |
 |---|---|---|
-| `admin_down` | live | Same as neighbor for inheriting static members. Rejected on a group referenced by `[[dynamic_neighbors]]`. |
+| `admin_down` | live | Same as neighbor for inheriting static members. `true` is rejected on a group referenced by `[[dynamic_neighbors]]`. |
 | `admin_down_reason` | live | Same as neighbor. |
 | `hold_time` | live (effective next session) | Same as neighbor. |
 | `min_hold_time` | live (effective next session) | Same as neighbor; static members are rebuilt, while accepted dynamic members follow the group caveat above. |
@@ -1153,7 +1154,7 @@ reload.
 | `rpol_max_graph_bytes` | live | Read from the incoming config on every load (`load_rpol_files` consumes it before compiling each unit), so the value in the reloaded file governs that same SIGHUP's recompile — no restart, no second reload. A candidate/reloaded config whose units exceed its own budget is rejected whole; the running generation is untouched. |
 | `require_passing_tests` | live | Read from the incoming config on every load, like `rpol_max_graph_bytes`: with it on, a SIGHUP whose `.rpol` units have a failing in-language test is rejected before any runtime effect (the error names the file, the test, and the expected and actual outcome), and the running generation is untouched. Turning it on while the loaded units fail their tests rejects that same reload. Config transactions reject a change to it as unsupported, like the other `.rpol` load settings. |
 | `[policy.datasets]` | live | SIGHUP stages content for generation settlement. Changed contents normally go in place, through the live handles the running policies already read, and referencing peers are refreshed; this includes reloads that add, remove or replace neighbors. rustbgpd instead installs the referencing import and export chains again, bound to the new contents, when a neighbor that reads the changed dataset keeps its session and also changes its own policy chain, conditional advertisements, `local_ipv6_nexthop` or `remove_private_as`, or its inbound prefix limits or their action while its import policy reads the dataset, or when a neighbor that is being removed, replaced or rebound has a conditional advertisement that reads it. A conditional advertisement reads a dataset through its `advertise_policy` or its `condition_policy`; in these reloads every dataset that changed gets new contents this way, not only the ones that neighbor reads, so any condition that reads one of them, including an unrelated neighbor's, is evaluated at once, like an edited definition, and a `settle_time` already running for it ends. To keep the delay, change the datasets and the policy in two separate reloads. No import or export chain then runs with the other configuration's contents, a reinstalled chain with unchanged rules keeps its counters, and a rollback puts the prior chains back without republishing contents. This costs a rebuild of each affected update group's table. For an in-place change, export re-evaluation reaches every member of the referencing peers' update groups and takes one of three paths. A per-peer full resync is used when any of them has no live outbound registration or sends a family other than IPv4/IPv6 unicast and VPNv4/VPNv6, when a VPN best-path selection is held by graceful-restart deferral, or while any conditional advertisement is installed. Otherwise only the routes whose prefix (a VPN route's inner prefix) or origin AS the old and new contents answer differently are re-evaluated, provided every export chain probes the swapped dataset only with `route.prefix in` or `route.origin-as in`, no chain reads a different dataset handle of the same name, and no other publication of that dataset intervened. If any of those three conditions fails, the full re-evaluation runs once per update group and sends members only the routes whose export changed (see [refresh and observability](rpol-language.md#refresh-failure-and-observability)). Content-equal re-reads are no-ops; malformed input rejects before publication. Adding, removing, or re-mapping an entry (a member's datasets, say) rides in the same generation: a new dataset must load cleanly or the candidate is rejected at load, a removed one must no longer be declared, and a re-mapped one is a content change through its existing handle. Compensation of an in-place change restores prior contents at a new generation, after the neighbors it added, removed or replaced are back as they were, and the prior binding set with the prior config. If one of those neighbors cannot be put back, the rollback stops before contents and policies, and the daemon exits with status 70; see [dataset settlement](operations.md#configuration-reload-sighup). |
-| `[policy.explain] enabled` (ADR-0073) | live (next session) | A reload or `rbgp config apply` logs a warning and leaves established sessions unchanged. Each peer takes the new setting when BGP next reaches Established, after a reconnect or `rbgp neighbor <addr> reset`. No daemon restart is needed. This affects diagnostics only, not route acceptance. |
+| `[policy.explain] enabled` (ADR-0073) | live (next session) | A reload or `rbgp config apply` leaves established sessions unchanged; the config diff and plan say so. Each peer takes the new setting when BGP next reaches Established, after a reconnect or `rbgp neighbor <addr> reset`. No daemon restart is needed. This affects diagnostics only, not route acceptance. |
 | `[policy.explain] cache_size` (ADR-0073) | live (next session) | The new cache capacity applies at the next establishment, not in place. |
 | `[policy.reject_retention] enabled` | live (next session) | Like import explain, rejected-route retention changes at the next establishment after a reconnect or neighbor reset. It does not affect route acceptance. |
 | `[policy.reject_retention] capacity` | live (next session) | The new store capacity applies at the next establishment, not in place. |
@@ -1221,9 +1222,13 @@ logged at `ERROR`, so repeated SIGHUPs keep surfacing the drift. Static
 under reload-applied — a decomposable mixed edit shows as "hot-applied
 through the ADR-0063 coordinator (decomposed: N steps, one runtime
 generation each)" — and keeps undecomposable mixed edits or restart-only
-identity changes in restart-required. The static diff still cannot predict
-live actor availability or a later convergence failure; those remain runtime
-SIGHUP outcomes.
+identity changes in restart-required. The daemon starts its EVPN actors only
+for the startup config, so the first L2VNI, the first `advertise_svi_mac` and
+the first IP-VRF are restart-required too. Without an L2VNI, so is removing
+several IP-VRFs at once; one per reload is live. `rbgp config diff` uses the actors
+that the running daemon started; `rustbgpd --diff` takes the old file for its
+startup config. Neither can predict an actor that failed to start or a later
+convergence failure; those remain runtime SIGHUP outcomes.
 
 **Managed SVD exception:** adding, removing or remapping a VLAN-to-VNI
 binding on a bridge with a startup-managed SVD requires a restart. SIGHUP

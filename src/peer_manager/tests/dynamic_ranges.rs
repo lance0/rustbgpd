@@ -233,7 +233,7 @@ fn add_dynamic_range_rejects_listener_enforced_group_auth() {
             matches!(
                 &err,
                 rustbgpd_api::peer_types::DynamicRangeError::Precondition(reason)
-                    if reason.contains("startup-pinned BGP listener")
+                    if reason.contains("reload it (SIGHUP)")
                         || reason.contains("static neighbors only")
             ),
             "{err}"

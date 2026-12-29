@@ -1138,9 +1138,9 @@ presence.
 
 | `DiffRuntimeConfigResponse` field | When true |
 |---|---|
-| `has_reload_applied_changes` | SIGHUP would reconcile at least one classified change. False if validation of the candidate with startup-only settings pinned refuses the reload. No reload is performed by the diff. |
+| `has_reload_applied_changes` | SIGHUP would reconcile at least one classified change. False if SIGHUP would refuse the reload; `sighup_reload` in `diff_json` has the reason. No reload is performed by the diff. |
 | `has_restart_required_changes` | At least one classified change needs a daemon restart; other changes in the same diff may be reloadable. |
-| `has_actionable_changes` | Either the reload-applied or restart-required flag is true. This does not mean a config transaction can commit the candidate. |
+| `has_actionable_changes` | Either the reload-applied or restart-required flag is true, or SIGHUP would refuse the candidate. This does not mean a config transaction can commit the candidate. |
 | `has_informational_changes` | A transaction plan makes the RFC 8212 `config_epoch` and `ebgp_requires_policy` settings explicit without changing their effective values. Always false for `DiffRuntimeConfig` itself. |
 | `has_any_changes` | The underlying runtime diff has a reload-applied, restart-required or informational change. This is not a comparison of TOML bytes and does not count a file-only transaction edit. |
 

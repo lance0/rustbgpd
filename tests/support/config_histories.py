@@ -929,7 +929,7 @@ def admin_down(m, address):
 
 
 class History:
-    marker_lost = reload_refused = behind = kept_ipv6 = False
+    marker_lost = reload_refused = auto_reverted = behind = kept_ipv6 = False
 
     def __init__(self, seed, only=None):
         self.seed = seed
@@ -1076,7 +1076,7 @@ class History:
             p.port = self.daemon.port
         self.disabled, self.enabled, self.drained = set(), set(), set()
         self.need_restart = self.reset_all = self.reset_dynamic = self.marker_lost = False
-        self.reload_refused = self.kept_ipv6 = self.behind = False
+        self.reload_refused = self.auto_reverted = self.kept_ipv6 = self.behind = False
 
     def make_peers(self, port, like=()):
         routes = {p.address: p.routes for p in like}
@@ -1417,6 +1417,7 @@ class History:
                 raise Finding(f"timeout: the window of {done} did not end")
             time.sleep(0.1)
         self.note(" window ended", str(status))
+        self.auto_reverted |= status == "auto_reverted"
         if status not in ("aborted", "auto_reverted"):
             self.findings.append(f"revert: {end} of {done} ended as {status}")
         self.check_no_reset({p: n for p, n in before.items() if p.traits["refresh"]}, f"{end} of a plan of {done}", allowed)
@@ -2651,6 +2652,12 @@ class History:
             return "doctor counts the resets of this history"
         if "/doctor/daemon.last_sighup_reload" in line and self.reload_refused:
             return "doctor warns about a refused last reload"
+        if line == '/doctor/config.transaction: used="warn" fresh="<absent>"' and self.auto_reverted:
+            return "doctor warns about an automatic rollback in the last hour"
+        if re.fullmatch(r'/doctor/daemon\.grpc\.rpc\.\w+: used="ok" fresh="<absent>"', line):
+            return "doctor counts the failed RPCs of this history"
+        if line == '/doctor/config_history.current: used="ok" fresh="<absent>"':
+            return "doctor notes that a load of an identical config reused a history row"
         if "/update_group" in line and self.kept_ipv6:
             return "a session keeps IPv6 after local_ipv6_nexthop is removed"
         return None

@@ -68,8 +68,11 @@ To validate a config from the command line without the daemon:
 taplo check --schema file://$PWD/docs/reference/rustbgpd.schema.json /etc/rustbgpd/config.toml
 ```
 
-Note that the schema checks structure, types, and some enum values; semantic
-rules (ASN/hold-time ranges, cross-field requirements, name references) are
+Note that the schema checks structure, types, and some enum values. It takes
+any string for the others: policy `action`, `default_action` and `match_*`
+states, `log_level`, `max_prefix_action`, `remove_private_as`, `families`,
+`df_algorithm` and `redundancy_mode`. These and the semantic rules
+(ASN/hold-time ranges, cross-field requirements, name references) are
 enforced only by `rustbgpd --check`. Run both for full coverage. To
 check import policy against recorded routes before a member connects, see
 [offline import check](../how-to/offline-import-check.md).
@@ -1881,7 +1884,9 @@ See the [wire formats and limits](rfc-notes.md#link-local-next-hop-capability--d
   clearing it again keeps an operator disable, which it would end on a bound
   neighbor.
 - **One per interface.** Each interface has at most one interface-only
-  neighbor, and none if it already has a static link-local neighbor.
+  neighbor, and none if it already has a static link-local neighbor. The name
+  must be one that Linux allows: 1–15 bytes, not `.` or `..`, without `/`, `:`
+  or whitespace.
 - **BFD.** Single-hop BFD (`bfd = { profile = "..." }`, own or inherited) runs
   on the learned endpoint: binding an address creates the session to it on
   the interface, a new address or a recreated interface replaces it, and
@@ -7088,8 +7093,11 @@ crossings, not to applying a configuration change.
   `member_vnis` lists until per-port learned disambiguation is plumbed.
 - On a daemon that started without any `[[evpn_instances]]`, adding the first
   one needs a restart. So does the first `advertise_svi_mac = true` on a daemon
-  that started with it off on every instance. `rustbgpd --diff` compares only
-  files and still lists both edits as hot-applied.
+  that started with it off on every instance. `rbgp config diff` asks the
+  daemon. `rustbgpd --diff` takes the old file for the one the daemon started
+  with.
+- `local_vtep_ip` must be a unicast address: not unspecified, multicast,
+  loopback or `255.255.255.255`.
 
 ### VLAN-aware bundle members
 
@@ -7266,8 +7274,8 @@ originator_ip = "10.0.0.1"                     # Type 4 originating router IP (n
 | `df_algorithm`  | string   | no       | `"default-modulo"` | `"default-modulo"` (RFC 7432 §8.5 service carving), `"highest-random-weight"` (RFC 8584 §3.2), `"highest-preference"` or `"lowest-preference"` (RFC 9785) |
 | `df_dont_preempt` | bool   | no       | `false`       | RFC 9785 Don't-Preempt recovery. `true` is only valid with `"highest-preference"` / `"lowest-preference"`. Startup and drain recovery wait three seconds for remote Type 4 routes, keeping the local role non-DF. Any recovery started within 30 seconds of daemon start (startup, drain, link, or a newly added segment) also waits until an L2VPN/EVPN session is established, every established one has sent End-of-RIB, and graceful-restart selection deferral no longer holds L2VPN/EVPN, at most until those 30 seconds pass. If the preferred remote PE advertises DP=1 and the local administrative preference would preempt it, advertise that remote preference with DP=0. Restore configured preference/DP on becoming the reference PE. Explicit DF configuration changes override inheritance. Mixed DP is allowed but cannot guarantee non-preemption; reference routes arriving after the wait can also allow preemption. |
 | `redundancy_mode` | string | no       | `"all-active"` | `"all-active"` sets the ESI Label extcomm Single-Active flag to 0 and allows receiver-side aliasing ECMP. `"single-active"` sets the flag to 1, suppresses all-active aliasing ECMP for remote single-active ES reachability, and enables the receive-side backup-path pre-install path from ADR-0083 |
-| `originator_ip` | string   | yes      | --            | Originating Router IP of the Type 4 ES route, which identifies this VTEP in the DF election. Usually equals a member VNI's `local_vtep_ip`, which is the next hop of the Type 1/4 routes |
-| `interface`     | string   | no       | --            | ADR-0085 attachment-circuit link binding: name of the local link whose carrier drives this ES's link drain. Carrier loss drains the segment automatically. If the link is a port of the member VNI's bridge, a non-DF or drained segment targets only that port for BUM suppression. Otherwise it targets all CE-facing ports carrying the service. [Shared trunks have limits](#bum-flooding-on-vlan-aware-bridges). Before changing `interface`, disconnect the CE from the old port: it floods again as soon as the change applies, and the CE could receive BUM frames twice ([ADR-0084](../adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames)) |
+| `originator_ip` | string   | yes      | --            | Originating Router IP of the Type 4 ES route, which identifies this VTEP in the DF election. Usually equals a member VNI's `local_vtep_ip`, which is the next hop of the Type 1/4 routes. `0.0.0.0` and `::` are refused |
+| `interface`     | string   | no       | --            | ADR-0085 attachment-circuit link binding: name of the local link whose carrier drives this ES's link drain (a valid Linux interface name: 1–15 bytes, not `.` or `..`, without `/`, `:` or whitespace). Carrier loss drains the segment automatically. If the link is a port of the member VNI's bridge, a non-DF or drained segment targets only that port for BUM suppression. Otherwise it targets all CE-facing ports carrying the service. [Shared trunks have limits](#bum-flooding-on-vlan-aware-bridges). Before changing `interface`, disconnect the CE from the old port: it floods again as soon as the change applies, and the CE could receive BUM frames twice ([ADR-0084](../adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames)) |
 | `recovery_delay_seconds` | u64 | no     | `30`          | ADR-0085 hold-off (seconds, `0..=3600`) to wait after carrier returns before releasing the link drain. Only valid with `interface` — rejected without it. |
 
 ### BUM flooding on VLAN-aware bridges
@@ -7747,7 +7755,7 @@ the transition once per state change rather than every pass.
 - `auto_derive_route_target = true` requires `[global].asn <= 65535`; 4-octet
   ASNs must configure `route_targets` manually.
 - `local_vtep_ip` is a valid unicast IP (rejects unspecified / multicast /
-  loopback).
+  loopback / `255.255.255.255`).
 - `router_mac` is a unicast non-zero MAC.
 - `vrf_device` and `l3vxlan_device` are valid Linux interface names: 1–15 bytes,
   not `.` or `..`, without `/`, `:` or whitespace.
@@ -8177,8 +8185,9 @@ Sending `SIGHUP` to the rustbgpd process re-reads the config file and its
 and classifies the whole candidate into one of three routes before any
 credential, listener, session, or catalog effect.
 `rustbgpd --diff` and `rbgp config diff` print that route as `SIGHUP reload
-route`, unless a reload would apply nothing; `--json` always has it in
-`sighup_reload`. The
+route`, unless the reload would be accepted and apply nothing; `--json` always
+has it in `sighup_reload`. For a `rejected` route they list no applied changes.
+Writing out a default value of a key in a non-neighbor table is no change. The
 [reload matrix](reload-matrix.md#sighup-reload-routes) has the full table and
 the [operations guide](operations.md#configuration-reload-sighup) the
 settlement detail. `rbgp reload` sends the signal and waits for that reload's

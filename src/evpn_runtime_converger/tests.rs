@@ -13106,3 +13106,145 @@ async fn failed_multi_step_add_restores_the_seed_marks() {
     );
     rig.shutdown.cancel();
 }
+
+/// A converger with the actors that a daemon starts for `config`.
+/// The second value keeps the dataplane's inputs open.
+fn converger_started_for(config: &Config) -> (EvpnRuntimeActorConverger, impl Sized) {
+    let shutdown = tokio_util::sync::CancellationToken::new;
+    let instances = Arc::new(config.resolve_evpn_instances().unwrap());
+    let ip_vrfs = Arc::new(config.resolve_evpn_ip_vrfs().unwrap());
+    let (rib_tx, _) = mpsc::channel(1);
+    let (report_tx, reports) = broadcast::channel(1);
+    let dataplane = evpn_dataplane::EvpnDataplaneHandle {
+        supervisor_progress: WorkerProgress::default().subscribe(),
+        reconciler_progress: WorkerProgress::default().subscribe(),
+        shutdown: shutdown(),
+        supervisor_join: tokio::spawn(async {}),
+        actor_join: tokio::spawn(async {}),
+        local_mac_rx: None,
+        local_host_reader: None,
+        _report_tx: report_tx,
+        status_reports: None,
+        svi_reports: None,
+        bum_enforcement_tx: watch::channel(Arc::new(rustbgpd_evpn::BumEnforcementTable::new())).0,
+        same_esi_bias_tx: watch::channel(Arc::new(rustbgpd_evpn::SameEsiBiasTable::new())).0,
+        evpn_instances_tx: watch::channel(instances.clone()).0,
+        ip_vrfs_tx: watch::channel(ip_vrfs.clone()).0,
+        remote_prefix_drop_counts_rx: watch::channel(Arc::default()).1,
+        l2_remote_route_drop_counts_rx: watch::channel(Arc::default()).1,
+    };
+    let inputs = (
+        dataplane.evpn_instances_tx.subscribe(),
+        dataplane.ip_vrfs_tx.subscribe(),
+    );
+    let (_, local_rx) = mpsc::channel(1);
+    let originator = evpn_originator::spawn(
+        evpn_originator::OriginatorConfig::default(),
+        &instances,
+        rib_tx.clone(),
+        Some(local_rx),
+        BgpMetrics::new(),
+        evpn_originator::OriginatedLocalMacCounts::default(),
+        shutdown(),
+        Arc::default(),
+    );
+    let svi = evpn_svi::spawn(
+        &instances,
+        rib_tx.clone(),
+        reports,
+        BgpMetrics::new(),
+        evpn_originator::OriginatedLocalMacCounts::default(),
+        shutdown(),
+    );
+    let l3_originator = evpn_l3_originator::spawn(evpn_l3_originator::SpawnConfig {
+        ip_vrfs: ip_vrfs.clone(),
+        rib_tx: rib_tx.clone(),
+        route_observations_rx: watch::channel(Arc::default()).1,
+        ip_vrf_status_rx: watch::channel(Vec::new()).1,
+        metrics: BgpMetrics::new(),
+        originated_counts: evpn_l3_originator::OriginatedIpVrfRouteCounts::default(),
+        shutdown: shutdown(),
+    });
+    let converger = EvpnRuntimeActorConverger {
+        rib_tx,
+        imet_controller: Arc::new(tokio::sync::Mutex::new(evpn_imet::EvpnImetController::new())),
+        dataplane: (!instances.is_empty() || !ip_vrfs.is_empty())
+            .then(|| dataplane.runtime_control()),
+        originator: originator.map(|handle| handle.runtime_control()),
+        svi: svi.map(|handle| handle.runtime_control()),
+        l3_originator: l3_originator.map(|handle| handle.runtime_control()),
+        segment: None,
+        es_drain: crate::evpn_es_drain::EvpnEsDrainState::default(),
+    };
+    (converger, inputs)
+}
+
+/// For every pair of these configs, the config diff calls the EVPN edit
+/// reload-applied exactly when the coordinator of a daemon started with the
+/// first one accepts the second one.
+#[tokio::test]
+async fn config_diff_agrees_with_the_coordinator_of_the_started_daemon() {
+    let three_ip_vrfs = format!(
+        "{}\n[[evpn_ip_vrfs]]\nname = \"tenant-third\"\nvni = 7000\nrd = \"65001:7000\"\n\
+         route_targets = [\"65001:7000\"]\nlocal_vtep_ip = \"10.0.0.1\"\n\
+         router_mac = \"02:00:00:00:00:07\"\nvrf_device = \"vrf-third\"\n\
+         l3vxlan_device = \"vni7000\"\ntable_id = 7000\n",
+        two_ip_vrf_runtime_candidate_toml()
+    );
+    let configs: Vec<Config> = [
+        minimal_runtime_candidate_toml(),
+        l2vni_runtime_candidate_toml(),
+        two_l2vni_runtime_candidate_toml(),
+        l2vni_swap_runtime_candidate_toml(),
+        two_l2vni_one_svi_runtime_candidate_toml(),
+        two_l2vni_one_redefined_l2vni_runtime_candidate_toml(),
+        l2vni_one_ip_vrf_runtime_candidate_toml(),
+        two_l2vni_one_ip_vrf_runtime_candidate_toml(),
+        l2vni_linked_ip_vrf_runtime_candidate_toml(),
+        two_l2vni_linked_ip_vrf_runtime_candidate_toml(),
+        ip_vrf_runtime_candidate_toml(),
+        ip_vrf_redefined_runtime_candidate_toml(),
+        two_ip_vrf_runtime_candidate_toml(),
+        three_ip_vrfs.as_str(),
+    ]
+    .into_iter()
+    .map(|toml| load_runtime_test_config(toml, "started or candidate config"))
+    .collect();
+    let (mut applied, mut missing) = (0, 0);
+    for (from, started) in configs.iter().enumerate() {
+        let (converger, _inputs) = converger_started_for(started);
+        let esis = crate::config::AutoLacpEsis::default();
+        let model = evpn_runtime_candidate_from_config(started, &esis).unwrap();
+        let coordinator = Mutex::new(rustbgpd_evpn::EvpnRuntimeCoordinator::new(
+            model.instances().clone(),
+            model.ip_vrfs().clone(),
+            model.ethernet_segments().to_vec(),
+        ));
+        for (to, candidate) in configs.iter().enumerate() {
+            if from == to {
+                continue;
+            }
+            let verdict = apply_evpn_runtime_candidate_locked(
+                evpn_runtime_candidate_from_config(candidate, &esis).unwrap(),
+                true,
+                &coordinator,
+                &converger,
+                &BTreeSet::new(),
+                &BgpMetrics::new(),
+                || {},
+                None,
+            )
+            .await;
+            let diff = crate::config::diff_config(started, candidate);
+            assert_eq!(
+                diff.evpn_runtime_change_class.is_restart_required(),
+                verdict.is_err(),
+                "{from} -> {to}: {:?}, {verdict:?}",
+                diff.evpn_runtime_change_class
+            );
+            applied += usize::from(verdict.is_ok());
+            missing += usize::from(diff.evpn_actor_missing);
+        }
+    }
+    assert!(applied > 20 && missing > 20, "{applied} {missing}");
+}

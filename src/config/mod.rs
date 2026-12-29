@@ -1,4 +1,5 @@
 mod canonical;
+mod defaults;
 pub mod diagnostic;
 mod parse;
 pub(crate) mod policy_equivalence;
@@ -7,6 +8,7 @@ pub mod profiles;
 mod resolution;
 pub(crate) use resolution::{ChunkedSetStore, transport_tcp_ao_keyring};
 mod restart_fields;
+pub(crate) use defaults::keep_running_form;
 mod schema;
 pub(crate) mod source_provenance;
 pub(crate) use source_provenance::AcceptedConfigSnapshot;
@@ -3644,6 +3646,9 @@ pub struct ConfigDiff {
     /// `[evpn_core_isolation]` changed (ADR-0140). Hot-applied through the
     /// EVPN runtime commit, which republishes the hold's configuration.
     pub evpn_core_isolation_changed: bool,
+    /// The EVPN edit is restart-required because it needs an actor that the
+    /// daemon starts only for its startup config; see [`EvpnActors`].
+    pub evpn_actor_missing: bool,
     /// `[managed_netdevs]` changed. ADR-0091 resolves this table at
     /// startup and reconciles it through the Linux dataplane actor; live
     /// lifecycle changes are restart-required.
@@ -3838,6 +3843,41 @@ impl EvpnRuntimeChangeClass {
 
     pub(crate) const fn is_restart_required(self) -> bool {
         matches!(self, Self::RestartRequired)
+    }
+}
+
+/// The EVPN actors that a daemon starts for its startup config. None of them
+/// starts later, so the runtime coordinator refuses a candidate that needs a
+/// missing one, and the edit waits for a restart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EvpnActors {
+    l2vni: bool,
+    svi_mac: bool,
+    ip_vrf: bool,
+}
+
+impl EvpnActors {
+    /// The actors that `config` needs, which are those it starts.
+    #[must_use]
+    pub fn of(config: &Config) -> Self {
+        Self {
+            l2vni: !config.evpn_instances.is_empty(),
+            svi_mac: config.evpn_instances.iter().any(|i| i.advertise_svi_mac),
+            ip_vrf: !config.evpn_ip_vrfs.is_empty(),
+        }
+    }
+
+    /// Whether the coordinator finds every actor that it needs to change the
+    /// EVPN tables from `old` to `new`. It removes several IP-VRFs at once as a
+    /// tenant teardown, which also takes the L2VNI actors.
+    fn cover(self, old: &Config, new: &Config) -> bool {
+        let needed = Self::of(new);
+        let removed_ip_vrfs = (old.evpn_ip_vrfs.iter())
+            .filter(|old| new.evpn_ip_vrfs.iter().all(|new| new.name != old.name))
+            .count();
+        (self.l2vni || !(needed.l2vni || removed_ip_vrfs > 1))
+            && (self.svi_mac || !needed.svi_mac)
+            && (self.ip_vrf || !needed.ip_vrf)
     }
 }
 
@@ -4046,13 +4086,20 @@ impl ConfigDiff {
         }
     }
 
+    /// SIGHUP refuses this candidate before any effect. A transaction can
+    /// apply what SIGHUP refuses, and has its own verdict.
+    fn reload_refused(&self) -> bool {
+        self.reload_validation_error.is_some()
+            || (!self.applied_by_transaction
+                && matches!(self.sighup_route, SighupReloadRoute::Rejected { .. }))
+    }
+
     /// Changes that SIGHUP will actually reconcile: neighbor
     /// add/remove/modify, plus policy / peer-group / neighbor-set /
     /// global-chain edits that flow down through inheritance.
     pub fn has_reload_applied_changes(&self) -> bool {
-        // SIGHUP refuses the post-pin candidate before any effect; a refused
-        // diff must not report its edits as applied.
-        if self.reload_validation_error.is_some() {
+        // A refused diff must not report its edits as applied.
+        if self.reload_refused() {
             return false;
         }
         !self.neighbors.added.is_empty()
@@ -4151,9 +4198,12 @@ impl ConfigDiff {
         false
     }
 
-    /// Whether SIGHUP would take any action (reload-applied or restart-required).
+    /// Whether the candidate changes anything: live, after a restart, or in a
+    /// way that SIGHUP refuses.
     pub fn has_actionable_changes(&self) -> bool {
-        self.has_reload_applied_changes() || self.has_restart_required_changes()
+        self.reload_refused()
+            || self.has_reload_applied_changes()
+            || self.has_restart_required_changes()
     }
 
     /// Whether any difference exists at all.
@@ -4266,6 +4316,13 @@ pub(crate) fn policy_definition_plan_note(
 pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     use std::fmt::Write as _;
 
+    if diff.reload_refused() {
+        let mut line = "Plan: the reload is rejected and applies nothing".to_string();
+        if diff.has_restart_required_changes() {
+            line.push_str(" · daemon restart required for some changes");
+        }
+        return line;
+    }
     let mut counts = Vec::new();
     let [added, changed, removed] = diff.neighbor_counts();
     if added > 0 {
@@ -4277,7 +4334,7 @@ pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     if removed > 0 {
         counts.push(format!("{removed} to remove"));
     }
-    if diff.live_tcp_ao_rotation() && diff.reload_validation_error.is_none() {
+    if diff.live_tcp_ao_rotation() {
         counts.push("TCP-AO rotation".to_string());
     }
     if counts.is_empty() {
@@ -6014,7 +6071,7 @@ fn push_transaction_external_policy_inputs_reason(
 pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
     // A refused candidate applies nothing: keep the rejection reason but
     // report no applied neighbors/policy or their counts.
-    let suppressed = diff.reload_validation_error.is_some();
+    let suppressed = diff.reload_refused();
     let applied_counts = if suppressed {
         (0, 0, 0, 0)
     } else {
@@ -6189,7 +6246,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         || p.rpol_changed
         || p.datasets_changed;
 
-    if diff.has_reload_applied_changes() && diff.reload_validation_error.is_none() {
+    if diff.has_reload_applied_changes() {
         let _ = writeln!(out, "{}\n", style.reload_header);
         let raw_neighbor_changes = !diff.neighbors.added.is_empty()
             || !diff.neighbors.removed.is_empty()
@@ -6498,6 +6555,14 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                     let _ = writeln!(out, "      {change}");
                 }
             }
+            if diff.evpn_actor_missing
+                && matches!(*section, "[[evpn_instances]]" | "[[evpn_ip_vrfs]]")
+            {
+                out.push_str(
+                    "      the first L2VNI, the first advertise_svi_mac and the first IP-VRF \
+                     need a restart; without an L2VNI, remove IP-VRFs one per reload\n",
+                );
+            }
             let fields: &[FieldChange] = match *section {
                 "[global]" => &diff.global_changes,
                 "[rpki]" => &diff.rpki_changes,
@@ -6519,7 +6584,10 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         out.push('\n');
     }
 
-    if diff.has_reload_applied_changes() || diff.reload_validation_error.is_some() {
+    // Beside changes that a transaction applies, a rejection by SIGHUP would
+    // read as the verdict on them.
+    let sighup_would_reject = matches!(diff.sighup_route, SighupReloadRoute::Rejected { .. });
+    if diff.reload_refused() || (diff.has_reload_applied_changes() && !sighup_would_reject) {
         let _ = writeln!(
             out,
             "SIGHUP reload route: {}\n",
@@ -6616,15 +6684,28 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
 
 /// Compare two full configurations and return a structured diff, with a
 /// caller-supplied TCP-AO live-rotation eligibility check.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one flag computation per config section, kept together with the struct literal"
-)]
 pub fn diff_config_with(
     old: &Config,
     new: &Config,
     live_rotation: impl Fn(&Config, &Config) -> bool,
 ) -> ConfigDiff {
+    diff_config_running(old, new, EvpnActors::of(old), live_rotation)
+}
+
+/// [`diff_config_with`] for a running daemon, whose EVPN actors come from its
+/// startup config and not from `old`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flag computation per config section, kept together with the struct literal"
+)]
+pub fn diff_config_running(
+    old: &Config,
+    new: &Config,
+    evpn_actors: EvpnActors,
+    live_rotation: impl Fn(&Config, &Config) -> bool,
+) -> ConfigDiff {
+    let new = keep_running_form(new, old);
+    let new = new.as_ref();
     let old_rfc8212 = old.rfc8212_posture();
     let new_rfc8212 = new.rfc8212_posture();
     let old_epoch = Rfc8212EpochState {
@@ -6696,7 +6777,7 @@ pub fn diff_config_with(
     // Profiles stay startup-owned; member attachments remain reload-applied.
     pin_bfd_startup_only_runtime(&mut reload_new, old);
     let managed_svd_binding_changes = managed_svd_binding_changes(old, new);
-    let evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
+    let mut evpn_runtime_change_class = if managed_svd_binding_changes.is_empty() {
         // With the pinned ASN, from which a reload derives route targets.
         classify_evpn_runtime_change(old, &reload_new)
     } else {
@@ -6718,6 +6799,17 @@ pub fn diff_config_with(
                 .map(|e| pinned_config_error(&e))
         })
         .or_else(|| fib_table_handoff_error(&reload_new, old));
+    // The coordinator refuses the edit only after the checks above, and the
+    // reload then checks the rest of the file with the running EVPN tables.
+    let evpn_actor_missing =
+        evpn_runtime_change_class.is_reload_applied() && !evpn_actors.cover(old, &reload_new);
+    let reload_validation_error = if evpn_actor_missing && reload_validation_error.is_none() {
+        evpn_runtime_change_class = EvpnRuntimeChangeClass::RestartRequired;
+        copy_evpn_runtime_fields(&mut reload_new, old);
+        (reload_new.validate_structure().err()).map(|error| pinned_config_error(&error))
+    } else {
+        reload_validation_error
+    };
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
     let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
@@ -6855,6 +6947,7 @@ pub fn diff_config_with(
         evpn_ip_vrfs_changed: evpn_ip_vrfs_changed(old, new),
         ethernet_segments_changed: old.ethernet_segments != new.ethernet_segments,
         evpn_core_isolation_changed: old.evpn_core_isolation != new.evpn_core_isolation,
+        evpn_actor_missing,
         managed_netdevs_changed: old.managed_netdevs != new.managed_netdevs,
         security_grpc_changed: old.security != new.security,
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
@@ -9788,8 +9881,6 @@ fn parse_ethernet_segment(
     esi: Option<EthernetSegmentIdentifier>,
     known_vnis: &BTreeSet<EvpnInstanceId>,
 ) -> Result<Option<EthernetSegment>, ConfigError> {
-    // IFNAMSIZ-1 — the longest interface name the kernel can hold.
-    const IFNAMSIZ_MAX: usize = 15;
     if esi.is_some_and(|esi| esi.is_zero()) {
         return Err(ConfigError::InvalidEthernetSegment {
             reason: format!(
@@ -9908,6 +9999,15 @@ fn parse_ethernet_segment(
             .map_err(|e| ConfigError::InvalidEthernetSegment {
                 reason: format!("originator_ip {:?}: {e}", cfg.originator_ip),
             })?;
+    if originator_ip.is_unspecified() {
+        return Err(ConfigError::InvalidEthernetSegment {
+            reason: format!(
+                "esi {:?}: originator_ip {originator_ip} does not identify a router; use an \
+                 address of this VTEP",
+                cfg.esi
+            ),
+        });
+    }
 
     // ADR-0085 decision 1: the attachment-circuit binding. Validated
     // here so EVERY config path (startup, SIGHUP, runtime apply)
@@ -9915,21 +10015,11 @@ fn parse_ethernet_segment(
     // built separately by `Config::resolve_es_link_bindings` so the
     // domain type the segment actor diffs stays binding-free.
     if let Some(interface) = cfg.interface.as_deref() {
-        if interface.is_empty() {
+        // No kernel link can match such a name: the binding would silently
+        // fail closed into a permanent drain.
+        if let Err(reason) = rustbgpd_evpn::validate_kernel_ifname(interface) {
             return Err(ConfigError::InvalidEthernetSegment {
-                reason: format!("esi {:?}: interface must not be empty", cfg.esi),
-            });
-        }
-        // IFNAMSIZ-1: a longer name can never exist in the kernel, so
-        // the binding would silently fail closed into a permanent
-        // drain — reject the typo at config load instead.
-        if interface.len() > IFNAMSIZ_MAX {
-            return Err(ConfigError::InvalidEthernetSegment {
-                reason: format!(
-                    "esi {:?}: interface {interface:?} exceeds the Linux IFNAMSIZ limit \
-                     of {IFNAMSIZ_MAX} characters; no kernel link can ever match it",
-                    cfg.esi
-                ),
+                reason: format!("esi {:?}: interface {interface:?} {reason}", cfg.esi),
             });
         }
     }

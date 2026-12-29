@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn evpn_ip_vrf_add_diff_marks_reload_applied() {
+fn evpn_ip_vrf_add_diff_needs_a_restart_only_without_its_actors() {
     let old = parse(&evpn_toml_with("")).unwrap();
     let new_toml = evpn_toml_with(
         r#"
@@ -18,7 +18,15 @@ table_id = 5000
 "#,
     );
     let new = parse(&new_toml).unwrap();
-    let diff = diff_config(&old, &new);
+    let first = diff_config(&old, &new);
+    assert_eq!(
+        first.evpn_runtime_change_class,
+        EvpnRuntimeChangeClass::RestartRequired
+    );
+    assert!(!first.has_reload_applied_changes());
+    assert!(format_config_diff(&first).contains("the first IP-VRF"));
+
+    let diff = diff_config_running(&old, &new, EvpnActors::of(&new), |_, _| false);
     assert!(diff.evpn_ip_vrfs_changed);
     assert_eq!(
         diff.evpn_runtime_change_class,

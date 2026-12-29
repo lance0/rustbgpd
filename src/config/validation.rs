@@ -1903,7 +1903,7 @@ impl Config {
                     return Err(ConfigError::InvalidBmpCollector {
                         reason: format!(
                             "collectors[{i}]: monitor must not be empty \
-                             (use [\"rib_in_pre\"] and/or [\"rib_out_post\"])"
+                             (use \"rib_in_pre\", \"rib_out_post\" or \"loc_rib\")"
                         ),
                     });
                 }
@@ -3280,8 +3280,6 @@ fn validate_reserved_policy_names(config: &Config) -> Result<(), ConfigError> {
 /// unique bindings while enabled, and no uplink that names a bound
 /// interface (rustbgpd's own admin-down of it would latch isolation).
 fn validate_evpn_core_isolation(config: &Config) -> Result<(), ConfigError> {
-    // IFNAMSIZ-1, as for `[[ethernet_segments]].interface`.
-    const IFNAMSIZ_MAX: usize = 15;
     let Some(table) = config.evpn_core_isolation.as_ref() else {
         return Ok(());
     };
@@ -3331,11 +3329,8 @@ fn validate_evpn_core_isolation(config: &Config) -> Result<(), ConfigError> {
     }
     let mut uplinks = HashSet::new();
     for uplink in &table.uplinks {
-        if uplink.is_empty() || uplink.len() > IFNAMSIZ_MAX {
-            return Err(invalid(format!(
-                "uplink {uplink:?} is not a Linux interface name (1..={IFNAMSIZ_MAX} \
-                 characters)"
-            )));
+        if let Err(reason) = rustbgpd_evpn::validate_kernel_ifname(uplink) {
+            return Err(invalid(format!("uplink {uplink:?} {reason}")));
         }
         if !uplinks.insert(uplink.as_str()) {
             return Err(invalid(format!("duplicate uplink {uplink:?}")));
