@@ -857,12 +857,7 @@ pub async fn status(
         output::print_text(&resp.human_text)?;
         print_confirmation(resp.confirmation.as_ref(), "")?;
     }
-    // No deadline yet means that the change is still being applied.
-    let window = resp
-        .confirmation
-        .as_ref()
-        .filter(|confirmation| confirmation.deadline_unix_seconds > 0);
-    if let Some(footer) = confirm_window_footer(window, connection_options) {
+    if let Some(footer) = confirm_window_footer(resp.confirmation.as_ref(), connection_options) {
         crate::output::print_next_step(json, &footer);
     }
     Ok(())
@@ -1228,7 +1223,11 @@ fn last_reload_to_json(record: &SighupReloadRecord) -> serde_json::Value {
 /// List bounded mixed config history: index, timestamp, content hash, provenance
 /// status, and a one-line summary per retained row (never document contents).
 /// Retired TOML rows are ignored and retained.
-pub async fn history(connection: Connection, json: bool) -> Result<(), CliError> {
+pub async fn history(
+    connection: Connection,
+    json: bool,
+    connection_options: &str,
+) -> Result<(), CliError> {
     let mut client =
         ConfigServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     let resp = read_rpc(
@@ -1241,7 +1240,7 @@ pub async fn history(connection: Connection, json: bool) -> Result<(), CliError>
     if json {
         print_json(history_to_json(&resp))?;
     } else {
-        print_history_human(&resp)?;
+        print_history_human(&resp, connection_options)?;
     }
     Ok(())
 }
@@ -1325,14 +1324,17 @@ fn history_to_json(resp: &ListConfigHistoryResponse) -> serde_json::Value {
     })
 }
 
-fn print_history_human(resp: &ListConfigHistoryResponse) -> Result<(), CliError> {
+fn print_history_human(
+    resp: &ListConfigHistoryResponse,
+    connection_options: &str,
+) -> Result<(), CliError> {
     for entry in &resp.entries {
         outln!("{}", history_human_line(entry))?;
     }
     output::print_text(&resp.human_text)?;
     if resp.entries.iter().any(rollback_eligible) {
         outln!(
-            "Row 1 is not necessarily the previous running config. Preview the intended row N with `rbgp config diff --history N`."
+            "Row 1 is not necessarily the previous running config. Preview the intended row N with `rbgp{connection_options} config diff --history N`."
         )?;
     }
     Ok(())
@@ -3607,6 +3609,14 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             "{footer}"
         );
 
+        // Pending with no deadline is still applying; neither action is valid yet.
+        let mut applying = pending.clone();
+        applying.deadline_unix_seconds = 0;
+        assert_eq!(
+            confirm_window_footer(Some(&applying), " -s addr").as_deref(),
+            Some("still applying; check rbgp -s addr config status")
+        );
+
         let mut confirmed = pending.clone();
         confirmed.status = ConfigTransactionConfirmationStatus::Confirmed as i32;
         assert!(confirm_window_footer(Some(&confirmed), "").is_none());
@@ -3926,7 +3936,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();
 
-        history(connection, true).await.unwrap();
+        history(connection, true, "").await.unwrap();
 
         assert_eq!(server.state.config_history_calls.load(Ordering::SeqCst), 1);
     }
