@@ -365,6 +365,8 @@ def lab(root, name, folder, images):
         if name.startswith("exchange-"):
             run(root / f"{name}-build.log", ["cargo", "build", "--locked", "-p", "rs-config-render"])
         command, marker = LABS[name]
+        if name == "flowspec-histories":
+            command = [*command, "--bin-dir", str(folder)]
         log = root / f"{name}.log"
         if name == "documented-limits":
             # The key-cap case must fill 16,384 leases before the first expires.

@@ -57,6 +57,27 @@
   diff: false
   when: rustbgpd_file.rc != 0
 
+- name: Compare the retained backup with the daemon when the installed file is already the new config
+  ansible.builtin.command: rbgp -j config plan {{ rustbgpd_config }}.before-ansible
+  register: rustbgpd_running_backup
+  failed_when: false
+  changed_when: false
+  when:
+    - rustbgpd_file.rc == 0
+    - rustbgpd_action in ['reload', 'restart']
+
+- name: Stop if the retained backup does not match the daemon
+  ansible.builtin.assert:
+    that: rustbgpd_running_backup.rc | default(1) == 0
+    fail_msg: >-
+      {{ rustbgpd_config }} already equals the new config, so
+      {{ rustbgpd_config }}.before-ansible must hold the running config before reload or
+      restart. The backup is missing or differs from the daemon. Reconcile it on this
+      host before the rollout.
+  when:
+    - rustbgpd_file.rc == 0
+    - rustbgpd_action in ['reload', 'restart']
+
 - name: Change, check, and undo on failure
   vars:
     activate:

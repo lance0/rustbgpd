@@ -318,8 +318,18 @@ log "tenant=$TENANT_CIDR dev=$TENANT_DEV vrf=$VRF_NAME l3vni=$L3VNI"
 log "warmup: waiting ${WARMUP_SEC}s for initial BGP + IP-VRF discovery"
 sleep "$WARMUP_SEC"
 
+next_sample_unix=$((START_UNIX + WARMUP_SEC))
 while [ "$(date +%s)" -lt "$END_UNIX" ]; do
     NOW="$(date +%s)"
+    if [ "$NOW" -lt "$next_sample_unix" ]; then
+        delay=$((next_sample_unix - NOW))
+        if [ "$delay" -gt 1 ]; then
+            sleep $((delay - 1))
+        else
+            sleep 0.2
+        fi
+        continue
+    fi
     ELAPSED="$((NOW - START_UNIX))"
 
     # Sample. A failed scrape or extraction leaves NaN evidence in the CSV;
@@ -369,7 +379,11 @@ while [ "$(date +%s)" -lt "$END_UNIX" ]; do
         NEXT_CHURN_UNIX="$((NOW + CHURN_INTERVAL_SEC))"
     fi
 
-    sleep "$SAMPLE_INTERVAL"
+    next_sample_unix=$((next_sample_unix + SAMPLE_INTERVAL))
+    NOW="$(date +%s)"
+    if [ "$next_sample_unix" -le "$NOW" ]; then
+        next_sample_unix=$((NOW + 1))
+    fi
 done
 
 log "soak loop completed; final samples in $SAMPLES_CSV"

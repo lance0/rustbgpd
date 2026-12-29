@@ -87,6 +87,24 @@ class ConfirmationTest(unittest.TestCase):
         self.assertTrue(when(rustbgpd_file={'rc': 1}))
         self.assertFalse(when(rustbgpd_file={'rc': 0}))
 
+    def test_retained_backup_must_match_daemon_before_reload_or_restart(self):
+        tasks = load_tasks('change.yml')
+        compare = next(task for task in tasks if task.get('name') ==
+                       'Compare the retained backup with the daemon when the installed file is already the new config')
+        self.assertEqual(compare['when'], [
+            'rustbgpd_file.rc == 0',
+            "rustbgpd_action in ['reload', 'restart']",
+        ])
+        self.assertEqual(compare['register'], 'rustbgpd_running_backup')
+        stop = next(task for task in tasks if task.get('name') ==
+                    'Stop if the retained backup does not match the daemon')
+        self.assertEqual(stop['when'], compare['when'])
+        check = expression(stop['ansible.builtin.assert']['that'])
+        for rc, allowed in [(0, True), (1, False), (2, False), (3, False)]:
+            with self.subTest(rc=rc):
+                self.assertEqual(bool(check(rustbgpd_running_backup={'rc': rc})), allowed)
+        self.assertFalse(bool(check(rustbgpd_running_backup={'skipped': True})))
+
     def test_routes_count_only_neighbors_seen_before(self):
         tasks = load_tasks('wait-healthy.yml')
         task = next(task for task in tasks if task.get('register') == 'rustbgpd_now')

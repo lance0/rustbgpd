@@ -126,6 +126,21 @@ hold_time = 0
     def last_reload(self):
         return self.rbgp_json(["config", "last-reload"])
 
+    def unrelated_valid(self):
+        try:
+            result = subprocess.run(
+                [str(self.args.rbgp), "--addr", f"unix://{self.grpc}", "--json",
+                 "rpki", "validate", f"{UNRELATED[0]}/{UNRELATED[1]}", str(UNRELATED[3])],
+                capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            return False
+        if result.returncode != 0:
+            return False
+        try:
+            return json.loads(result.stdout).get("validation") == "valid"
+        except ValueError:
+            return False
+
     def start(self, generation):
         log_path = self.out / ("daemon.log" if generation == 1 else f"daemon-{generation}.log")
         log = log_path.open("w")
@@ -133,6 +148,11 @@ hold_time = 0
         log.close()
         try:
             port = bound_bgp_port(log_path, daemon)
+            deadline = time.monotonic() + 30
+            while not self.unrelated_valid():
+                assert daemon.poll() is None, "daemon exited before RPKI cache data"
+                assert time.monotonic() < deadline, "RPKI cache data did not load"
+                time.sleep(.05)
         except BaseException:
             stop_daemon(daemon, [])
             raise

@@ -255,6 +255,11 @@ def main() -> int:
             print("ERROR: duration and sample interval must be positive",
                   file=sys.stderr)
             return 2
+        first_uptime = min(uptime_values)
+        if first_uptime > args.sample_interval_sec:
+            coverage_failures.append(
+                f"first sample at {first_uptime:.0f}s is later than one sample "
+                f"interval ({args.sample_interval_sec:.0f}s) from the start")
         last_uptime = max(uptime_values)
         if last_uptime + args.sample_interval_sec < args.duration_sec:
             coverage_failures.append(

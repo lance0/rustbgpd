@@ -92,6 +92,10 @@ hand before you run the playbook again. If the config file already equals the
 new config from an interrupted run, the previous file
 `/etc/rustbgpd/config.toml.before-ansible` is kept.
 
+If the config file already equals the new config and the daemon needs a reload
+or restart, the playbook requires the retained `.before-ansible` file to match
+the running daemon and stops if it is missing or stale.
+
 If step 2, 3 or 4 fails, the playbook tries to undo the change and stops
 before the next router. For `apply`, it checks for `aborted` or `auto_reverted`
 with its own confirmation ID before it reports that the change was undone.

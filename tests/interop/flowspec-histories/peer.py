@@ -68,17 +68,12 @@ def parse_attrs(block):
     if 1 in raw:
         decoded["origin"] = raw[1][0]
     if 2 in raw:
+        reader = wire._Reader(raw[2])
         segments = []
-        pos = 0
-        data = raw[2]
-        while pos < len(data):
-            kind, count = data[pos], data[pos + 1]
-            pos += 2
-            width = 4 if len(data[pos:]) >= count * 4 else 2
-            values = []
-            for _ in range(count):
-                values.append(int.from_bytes(data[pos : pos + width], "big"))
-                pos += width
+        while reader:
+            kind, count = noun(reader), noun(reader)
+            assert kind in (1, 2) and count, ("invalid AS_PATH segment", kind, count)
+            values = list(unpack(f"!{count}I", reader.take(count * 4)))
             segments.append((kind, values))
         decoded["as_path"] = segments
     if 3 in raw:
@@ -334,8 +329,7 @@ class Peer:
             mp.take(nh_len)
             assert noun(mp) == 0
             nlr = parse_nlri(mp, family)
-            if not nlr:
-                self.eor.add(family)
+            assert nlr, ("empty MP_REACH", reach)
             for raw in nlr:
                 self.table[update_key(family, raw)] = attrs
         if tail:

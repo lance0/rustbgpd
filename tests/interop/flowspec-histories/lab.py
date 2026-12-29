@@ -50,10 +50,10 @@ TIER = {
 INFO_ON_SUCCESS = {"RenewLease", "RenewGuardedLease", "IssueMutationWindow"}
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def reserve_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    return sock, sock.getsockname()[1]
 
 
 def eventually(probe, seconds=6, interval=0.002):
@@ -112,11 +112,19 @@ class Lab:
         self.peers_spec = {p.address: p for p in spec["peers"]}
         self.log = log
         self.policy_on = policy_on
-        self.port = free_port()
-        self.metrics_port = free_port()
+        reserved = []
+        while len(reserved) < 2:
+            sock, port = reserve_port()
+            if any(port == other for _, other in reserved):
+                sock.close()
+                continue
+            reserved.append((sock, port))
+        self.reserved_ports = [sock for sock, _ in reserved]
+        self.port = reserved[0][1]
+        self.metrics_port = reserved[1][1]
         self.config_path = self.directory / "config.toml"
         self.config_path.write_text(self.config_text())
-        self.env = dict(os.environ, TOKIO_WORKER_THREADS="2")
+        self.env = dict(os.environ, TOKIO_WORKER_THREADS="2", RUST_LOG="info")
         self.peers = {}
         self.process = None
         self.channels = []
@@ -202,12 +210,23 @@ families = {json.dumps(fams)}
         self.ctrl = rpc.ControlServiceStub(ch)
         self.admin = rpc.NeighborServiceStub(ch)
 
+    def close_controller_channel(self, index):
+        old = self.channels[index]
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        self.channels[index] = None
+        self.controllers[index] = None
+
     def restart_controller_channel(self, index):
         old = self.channels[index]
-        try:
-            old.close()
-        except Exception:
-            pass
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
         ch = grpc.insecure_channel(
             f"unix://{self.directory}/grpc.sock",
             options=[("grpc.default_authority", "localhost"),
@@ -218,6 +237,9 @@ families = {json.dumps(fams)}
         self.controllers[index] = rpc.InjectionServiceStub(ch)
 
     def start(self, *, connect_peers=True, eor=True):
+        for sock in self.reserved_ports:
+            sock.close()
+        self.reserved_ports = []
         self.pending_audit = []
         self.unverified_audit = []
         self.audit_counts = Counter()
@@ -258,6 +280,8 @@ families = {json.dumps(fams)}
         if self.http:
             self.http.close()
         for ch in self.channels:
+            if ch is None:
+                continue
             try:
                 ch.close()
             except Exception:
@@ -293,6 +317,8 @@ families = {json.dumps(fams)}
             for peer in self.peers.values():
                 peer.close()
             for ch in self.channels:
+                if ch is None:
+                    continue
                 try:
                     ch.close()
                 except Exception:
@@ -586,7 +612,7 @@ families = {json.dumps(fams)}
     # -------------------------------------------------------------- API views
     def check_flow_routes(self, world):
         selected, local, advertised = world.flow_views(self.spec["peers"])
-        rotation = self.check_count % 6
+        rotation = self.check_count % 12
         # Every step: all three views with UNSPECIFIED selecting both SAFI 133
         # families, plus a rotating paged walk and rotating explicit family.
         for mode, wanted, extra in (("selected", selected, None),
@@ -601,9 +627,9 @@ families = {json.dumps(fams)}
             req = pb.ListFlowSpecRequest(afi_safi=0, advertised_peer_address=peer.address)
             rows = self._walk_flow(req, 0)
             self._compare_flow_rows(rows, wanted, "advertised", world)
-        # Rotate a paged family-specific walk over selected, local and peers.
+        # Rotate a paged family-specific walk over every view, peer and family.
         family = (IPV4_FLOWSPEC, IPV6_FLOWSPEC)[rotation % 2]
-        slot = (rotation // 2) % 6
+        slot = rotation // 2
         if slot == 0:
             req = pb.ListFlowSpecRequest(afi_safi=family)
             wanted = [r for r in selected if r.req.afi_safi == family]
@@ -651,6 +677,10 @@ families = {json.dumps(fams)}
             page = self.call_ok("ListFlowSpecRoutes", self.rib.ListFlowSpecRoutes, req)
             if page.received_view:
                 assert not page.routes
+                assert all(x.selected for x in page.received_routes), (
+                    "received rule not selected",
+                    [(x.route.afi_safi, x.route.components, x.selected)
+                     for x in page.received_routes if not x.selected])
                 chunk = [x.route for x in page.received_routes]
             else:
                 assert not page.received_routes
@@ -665,6 +695,7 @@ families = {json.dumps(fams)}
                 assert page.next_page_token == "" and not page.HasField("page_version")
                 assert page.total_count == 0
             else:
+                assert len(chunk) <= page_size, ("page exceeds page_size", len(chunk), page_size)
                 assert page.HasField("page_version"), page
                 if total is None:
                     total = page.total_count
@@ -673,6 +704,8 @@ families = {json.dumps(fams)}
                 if version is not None:
                     assert version == page.page_version, (version, page.page_version)
                 version = page.page_version
+            if page.next_page_token:
+                assert chunk, ("continuation token on empty page", page)
             rows.extend(chunk)
             if not page.next_page_token:
                 break
@@ -788,6 +821,14 @@ families = {json.dumps(fams)}
             req = pb.ListLeasedKeysRequest(owner=display, page_size=1)
             while True:
                 page = self.call_ok("ListLeasedKeys", self.inj.ListLeasedKeys, req)
+                assert page.HasField("generation") == resp.HasField("generation"), (
+                    display, "paged generation presence differs", page, resp)
+                if resp.HasField("generation"):
+                    assert page.generation == resp.generation, (
+                        display, "paged generation differs", page.generation, resp.generation)
+                assert len(page.keys) <= 1, (display, "page exceeds page_size", len(page.keys))
+                if page.next_page_token:
+                    assert page.keys, (display, "continuation token on empty page")
                 walked.extend(page.keys)
                 if not page.next_page_token:
                     break

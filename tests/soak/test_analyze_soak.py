@@ -363,6 +363,21 @@ class M33AnalyzerContracts(unittest.TestCase):
             payload["failures"],
         )
 
+    def test_late_fragment_with_tail_coverage_fails(self):
+        def mutate(rows):
+            for row, uptime in zip(rows, ("80000", "83000", "86400")):
+                row["uptime_sec"] = uptime
+
+        result, payload = run_analyzer(
+            ["1", "1", "1"], row_mutator=mutate,
+            extra_args=("--duration-sec", "86400",
+                        "--sample-interval-sec", "60"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(
+            any("first sample" in failure for failure in payload["failures"]),
+            payload["failures"],
+        )
+
     def test_duplicate_header_and_chronology_are_input_errors(self):
         def mutate(rows):
             rows[1]["uptime_sec"] = rows[0]["uptime_sec"]
@@ -411,6 +426,8 @@ class M33AnalyzerContracts(unittest.TestCase):
         self.assertIn('--sample-interval-sec "$SAMPLE_INTERVAL"', runner)
         self.assertIn('"monitor_observe_sec"', runner)
         self.assertIn('"soak_seconds"', runner)
+        self.assertIn("next_sample=$SOAK_START", runner)
+        self.assertNotIn('sleep "$SAMPLE_INTERVAL"', runner)
 
 
 if __name__ == "__main__":

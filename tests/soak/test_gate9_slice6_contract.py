@@ -287,6 +287,8 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         self.assertIn('"soak_seconds": $REQUESTED_DURATION_SEC', runner)
         self.assertIn('--duration-sec "$REQUESTED_DURATION_SEC"', runner)
         self.assertIn('--sample-interval-sec "$SAMPLE_INTERVAL"', runner)
+        self.assertIn("next_sample_unix=$((START_UNIX + WARMUP_SEC))", runner)
+        self.assertNotIn('sleep "$SAMPLE_INTERVAL"', runner)
 
 
 if __name__ == "__main__":
