@@ -1182,6 +1182,23 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_in_separate_optional_parameters_are_combined() {
+        // RFC 5492 §4 permits multiple type-2 parameters in the same OPEN.
+        let mut buf = bytes::Bytes::from_static(&[
+            2, 2, 2, 0, // Route Refresh
+            2, 6, 65, 4, 0, 0, 0xfd, 0xe9, // Four-Octet AS
+        ]);
+        let caps = decode_optional_parameters(&mut buf, 12).unwrap();
+        assert_eq!(
+            caps,
+            [
+                Capability::RouteRefresh,
+                Capability::FourOctetAs { asn: 65001 }
+            ]
+        );
+    }
+
+    #[test]
     fn decode_optional_params_multiple_caps() {
         // Parameter type=2, length=12, containing two capabilities
         let mut data = bytes::BytesMut::new();

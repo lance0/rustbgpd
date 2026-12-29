@@ -16,9 +16,10 @@ out of alpha.
 
 ## Routing role
 
-- Linux FIB integration is opt-in and scoped. RFC 7999 BLACKHOLE discard routes
-  and configured `[[fib_tables]]` unicast route installation are available, with
-  per-peer / peer-group allow-lists and per-table route-count caps. ECMP,
+- Linux FIB integration is opt-in. Use import policy to authorize RFC 7999
+  BLACKHOLE requests from eBGP peers. The source neighbor and peer-group
+  allow-lists and per-table route limits apply to `[[fib_tables]]` unicast
+  installation, not to the separate BLACKHOLE discard installer. ECMP,
   per-class ECMP caps, `multipath_relax`, and Link Bandwidth weighted multipath
   are opt-in. Full router parity still needs broader redistribution policy and
   non-BGP route-manager scope.
@@ -240,15 +241,21 @@ full gate ladder.
   observation-gate predecessor deprecation, and later delete deprecated MKTs
   that are neither Current nor RNext. Key edits/reordering, selected or
   non-deprecated-key deletion, and protected-owner CRUD require a daemon restart.
-- TCP MD5 and GTSM are supported.
+  TCP-AO key strings supply literal UTF-8 bytes, not hexadecimal input.
+  Linux manages connection traffic keys. rustbgpd does not restore those
+  keys across reboots or require Graceful Restart for TCP-AO peers.
+- BGP sockets inherit the system traffic class. rustbgpd does not set
+  the high three DSCP bits to `110` as RFC 4271 recommends.
+- TCP MD5 and GTSM are supported. Choose TCP-AO when both endpoints support
+  it (RFC 5925 §8). The peers do not negotiate between TCP-AO and MD5.
 - BFD supports IPv4, IPv6 global, and interface-scoped IPv6 link-local
   single-hop asynchronous sessions, and IPv4 / IPv6 global multihop (RFC 5883)
-  asynchronous sessions, for static neighbors. Sessions accepted through a
+  asynchronous sessions, for static neighbors. Interface-only neighbors
+  support single-hop BFD on the discovered link-local address. Sessions accepted through a
   `[[dynamic_neighbors]]` range run IPv4 and IPv6 global single-hop
   non-strict sessions configured on the range; strict and multihop range
   BFD are not supported. Multihop sessions apply no
-  receive TTL bound (RFC 5883 leaves a GTSM-style check optional; none is
-  configurable) and cannot target an IPv6 link-local neighbor. Echo, demand
+  receive TTL bound and cannot target an IPv6 link-local neighbor. Echo, demand
   mode and authentication remain follow-up work. BGP
   sessions to non-adjacent peers require no separate enablement and can be
   distance-bounded with `ttl_security_hops`.

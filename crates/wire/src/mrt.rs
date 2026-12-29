@@ -43,7 +43,8 @@ fn malformed(detail: String) -> DecodeError {
 /// truncated next hop; a full-form AFI other than 1 (IPv4) or 2 (IPv6), or an
 /// AFI that disagrees with the next-hop length (AFI 1 requires 4, AFI 2
 /// requires 16 or 32); and any octets past the next hop beyond that one
-/// reserved octet.
+/// reserved octet. IPv4 routes with IPv6 next hops (RFC 8950) are supported
+/// only in the reduced form.
 ///
 /// # Errors
 ///

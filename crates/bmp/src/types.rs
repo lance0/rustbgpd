@@ -300,7 +300,7 @@ pub struct BmpLocRibConfig {
     /// Local BGP router ID → Peer BGP ID field (global instance).
     pub router_id: Ipv4Addr,
     /// Fabricated BGP OPEN PDU (including 19-byte header) carrying the
-    /// capabilities for the Loc-RIB view (RFC 9069 §5.2.1). Used verbatim as
+    /// capabilities for the Loc-RIB view (RFC 9069 §5.2). Used verbatim as
     /// both the sent and received OPEN in the Peer Up notification.
     pub open_pdu: Bytes,
 }

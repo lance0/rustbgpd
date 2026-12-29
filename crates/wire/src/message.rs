@@ -285,6 +285,13 @@ mod tests {
         let at_ext = big_notification(usize::from(EXTENDED_MAX_MESSAGE_LEN) - HEADER_LEN - 2);
         let encoded = encode_message_with_limit(&at_ext, EXTENDED_MAX_MESSAGE_LEN).unwrap();
         assert_eq!(encoded.len(), usize::from(EXTENDED_MAX_MESSAGE_LEN));
+        let mut frame = encoded.freeze();
+        assert!(decode_message(&mut frame.clone(), MAX_MESSAGE_LEN).is_err());
+        assert_eq!(
+            decode_message(&mut frame, EXTENDED_MAX_MESSAGE_LEN).unwrap(),
+            at_ext
+        );
+        assert!(frame.is_empty());
         let over_ext = big_notification(usize::from(EXTENDED_MAX_MESSAGE_LEN) - HEADER_LEN - 1);
         assert!(encode_message_with_limit(&over_ext, EXTENDED_MAX_MESSAGE_LEN).is_err());
     }

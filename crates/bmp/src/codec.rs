@@ -45,7 +45,7 @@ const BMP_TLV_STRING_MAX_LEN: usize = u16::MAX as usize;
 const BMP_TERM_TLV_STRING: u16 = 0;
 const BMP_TERM_TLV_REASON: u16 = 1;
 
-// BMP Peer Up Information TLV: VRF/Table Name (RFC 9069 §5.2.2)
+// BMP Peer Up Information TLV: VRF/Table Name (RFC 9069 §5.2.1)
 const BMP_PEER_UP_TLV_VRF_TABLE_NAME: u16 = 3;
 
 // Peer Down reason: Local system closed, TLV data follows (RFC 9069 §5.3)
@@ -1241,15 +1241,19 @@ mod tests {
         let mut info = sample_peer_info();
         info.is_rib_out = true;
         info.is_post_policy = true;
+        // Distinguish the recipient's BGP ID from its TCP address (RFC 8671 §4).
+        info.peer_bgp_id = Ipv4Addr::new(192, 0, 2, 9);
+        info.timestamp += std::time::Duration::from_micros(123_456);
         let pdu = [0xAB; 23];
         let msg = encode_route_monitoring(&info, &pdu, None, BmpVersion::V3);
         verify_common_header(&msg, BMP_MSG_ROUTE_MONITORING);
         assert_eq!(msg[0], 3, "BMP version 3");
-        assert_eq!(
-            msg[BMP_COMMON_HEADER_LEN + 1],
-            PEER_FLAG_O | PEER_FLAG_L,
-            "flags must be exactly O|L for post-policy Adj-RIB-Out"
-        );
+        let header = &msg[BMP_COMMON_HEADER_LEN..][..PER_PEER_HEADER_LEN];
+        verify_per_peer_header(header, &info);
+        assert_eq!(&header[10..22], &[0; 12]);
+        assert_eq!(&header[22..26], &[10, 0, 0, 2]);
+        assert_eq!(&header[34..38], &1_700_000_000_u32.to_be_bytes());
+        assert_eq!(&header[38..42], &123_456_u32.to_be_bytes());
         assert_eq!(&msg[BMP_COMMON_HEADER_LEN + PER_PEER_HEADER_LEN..], &pdu);
     }
 

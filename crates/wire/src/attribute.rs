@@ -6769,6 +6769,7 @@ mod tests {
     fn large_community_display() {
         let lc = LargeCommunity::new(65001, 100, 200);
         assert_eq!(lc.to_string(), "65001:100:200");
+        assert_eq!(LargeCommunity::new(64496, 0, 0).to_string(), "64496:0:0");
     }
     #[test]
     fn large_community_type_code_and_flags() {

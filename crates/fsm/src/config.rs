@@ -677,6 +677,13 @@ mod tests {
             .map(|f| (f.afi, f.safi))
             .collect();
         assert_eq!(llgr_families, cfg.families);
+
+        // RFC 9494 §4.1: a stale time alone cannot enable LLGR.
+        cfg.graceful_restart = false;
+        assert!(!cfg.local_capabilities().iter().any(|cap| matches!(
+            cap,
+            Capability::GracefulRestart { .. } | Capability::LongLivedGracefulRestart(_)
+        )));
     }
 
     #[test]

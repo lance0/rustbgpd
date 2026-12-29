@@ -7462,7 +7462,7 @@ not advertise that MAC itself.
   for the family, restart handling marks retained EVPN routes stale.
   Ordinary GR-stale routes keep their normal best-path rank, including
   Type 2 sticky selection; LLGR-stale routes and routes carrying
-  `LLGR_STALE` are least preferred (RFC 4724 §4.2 / RFC 9494 §4.7).
+  `LLGR_STALE` are least preferred (RFC 4724 §4.2 / RFC 9494 §§4.3–4.4).
   Unit and integration tests cover the transitions; the
   [live FRR VTEP restart evidence](../interop.md#p15--evpn-route-reflector-validation-depth)
   remains pending.

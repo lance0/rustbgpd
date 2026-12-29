@@ -7749,7 +7749,7 @@ mod tests {
         let affected =
             rib.promote_to_llgr_stale_vpn(VPN_V4, &mut crate::attr_intern::AttrInternTable::new());
 
-        // NO_LLGR route removed entirely (RFC 9494 §4.3)
+        // NO_LLGR route removed entirely (RFC 9494 §4.2)
         assert!(rib.get_vpn(&no_llgr_key).is_none());
         // Other v4 route promoted, community injected, local tag recorded
         assert!(rib.get_vpn(&keep_key).unwrap().is_llgr_stale);
@@ -8167,7 +8167,7 @@ mod tests {
         let affected = rib
             .promote_to_llgr_stale_labeled(LU_V4, &mut crate::attr_intern::AttrInternTable::new());
 
-        // NO_LLGR route removed entirely (RFC 9494 §4.3)
+        // NO_LLGR route removed entirely (RFC 9494 §4.2)
         assert!(rib.get_labeled(&no_llgr_key).is_none());
         // Other v4 route promoted, community injected, local tag recorded
         assert!(rib.get_labeled(&keep_key).unwrap().is_llgr_stale);
