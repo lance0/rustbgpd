@@ -542,8 +542,10 @@ TCP-AO lifecycle, and the update-group diagnostics (`update_group`,
 deferral `waiter_session_id` and `ExplainAdvertisedRouteResponse.update_group_id`)
 expose process-local identifiers and reasons; all of them are explicitly
 unstable. So is
-`DiffRuntimeConfigResponse.diff_json`, an unversioned document; automation
-should read that response's boolean summary fields. A method set may also name
+`DiffRuntimeConfigResponse.diff_json`, an unversioned document (including its
+live `policy_files.datasets`, `policy_files.rpol_files` and
+`token_certificate_and_key_files` entries); automation should read that
+response's boolean summary fields. A method set may also name
 `excluded_message_fields`; those explicitly unstable fields are removed before
 its own digest is computed, as the
 [EVPN reflector boundary](#evpn-route-reflector-boundary) does for Type 6 and
@@ -559,7 +561,9 @@ usage errors, such as an unknown flag or a missing argument. Validation
 after parsing, such as checking a combination of `rib` filters, uses the
 [command's error code](../../crates/cli/README.md#exit-codes) instead.
 `config diff CANDIDATE` and `diff advertised` follow `diff`(1):
-0 no differences, 1 differences, 2 an error. `config diff --history N`
+0 no differences, 1 differences, 2 an error. For `config diff CANDIDATE`, a
+content-only compiled dataset or `.rpol` edit is a difference, and a missing or
+invalid declared file is an error. `config diff --history N`
 returns 0 for no change, 1 for a committable rollback, 2 for an error and
 3 for a rejected plan. Its `PreviewConfigRollback` RPC is outside v1.
 For `rbgp-json/2.1` (`-j --json-version 2`), v1 covers `neighbor` lists

@@ -53,10 +53,10 @@ and [Validation-only constraints](#validation-only-constraints).
 The classes above say what happens to one field. `classify_sighup_reload()`
 in `src/config/mod.rs` says how a whole candidate is executed, and
 `reject_unappliable_sequential_reload()` then rejects a sequential candidate
-that carries changes that route cannot apply (below). `rustbgpd --diff` prints
-the result as `SIGHUP reload route`, unless the reload would be accepted and
-apply nothing; `--json` always has it in `sighup_reload`. For a rejected route,
-the text and `reload_applied` list no applied changes:
+that carries changes that route cannot apply (below). `rustbgpd --diff` and
+`rbgp config diff` print the result as `SIGHUP reload route`, unless the reload
+would be accepted and apply nothing; `--json` always has it in `sighup_reload`.
+For a rejected route, the text and `reload_applied` list no applied changes:
 
 | Route | Candidate | Guarantee |
 |---|---|---|
@@ -1372,13 +1372,20 @@ during a reload. It re-reads the file after the running reload settles; see
 [Configuration reload](operations.md#configuration-reload-sighup).
 
 `rustbgpd --diff` calls into the same `ConfigDiff` machinery and route
-classifier the reload path uses. Previews evaluate configuration and bindings,
-not dataset file contents: when datasets are declared, `rustbgpd --diff` and
-`rbgp config diff` report `datasets: contents not compared (N declared); a reload re-reads them`
-rather than claiming `No changes.` SIGHUP re-reads the staged dataset files and
-evaluates loader errors when it executes the generation route. `rbgp config diff`
-resolves relative `.rpol` and dataset paths from the candidate file's directory
-before sending the configuration to the daemon. Below `operator_only`, a
+classifier the reload path uses. Offline `rustbgpd --diff` evaluates
+configuration and bindings, not dataset file contents: when datasets are
+declared it reports `datasets: contents not compared (N declared); a reload re-reads them`
+rather than claiming `No changes.`
+
+`rbgp config diff` compares compiled entries with the live datasets. Changing
+only a dataset takes the generation route. Combining that change with, for
+example, `honor_graceful_shutdown` makes SIGHUP reject the whole candidate.
+The diff still names the dataset and reports the counts. SIGHUP reads the
+files again, so the result can change if a file changes after the diff.
+
+`rbgp config diff` resolves relative `.rpol` and dataset paths from the
+candidate file's directory before sending the configuration to the daemon.
+Below `operator_only`, a
 candidate sent over the API (diff, plan, or EVPN apply) may name only `.rpol`
 files, `rpol_roots` and dataset files that resolve under the running config's
 policy directories: its `[policy] rpol_roots` and the directories of its

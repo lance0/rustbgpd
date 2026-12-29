@@ -926,8 +926,9 @@ pub struct PeerManager {
     /// `DiffRuntimeConfig` / `PlanConfigTransaction` candidates loading on
     /// the blocking pool. Loading reads the candidate's external policy
     /// sources, so it never runs on this actor; the diff or plan resumes
-    /// here when the load completes. At most [`MAX_CANDIDATE_LOADS`].
-    candidate_loads: JoinSet<LoadedCandidate>,
+    /// here when the load completes. Keep the admission slot through diff
+    /// rendering and candidate destruction; those workers return `None`.
+    candidate_loads: JoinSet<Option<LoadedCandidate>>,
     /// The outbound refresher, which replays graceful-shutdown toggles'
     /// outbound inventories one peer per RIB turn, off this actor. Started
     /// on first use.
@@ -2308,15 +2309,16 @@ impl PeerManager {
             return;
         }
         let limits = (!operator_sources).then(|| self.candidate_source_limits());
-        self.candidate_loads
-            .spawn_blocking(move || LoadedCandidate {
+        self.candidate_loads.spawn_blocking(move || {
+            Some(LoadedCandidate {
                 candidate: reconcile::load_runtime_candidate(
                     &candidate_toml,
                     capture_external_inputs,
                     limits.as_ref(),
                 ),
                 pending,
-            });
+            })
+        });
     }
 
     async fn finish_candidate_load(&mut self, loaded: LoadedCandidate) {
@@ -2327,7 +2329,15 @@ impl PeerManager {
         match pending {
             PendingCandidate::Diff { reply } => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.diff_loaded_runtime_config(&candidate));
+                    let work = candidate.map(|config| self.prepare_runtime_diff(config));
+                    self.candidate_loads.spawn_blocking(move || {
+                        if !reply.is_closed() {
+                            let result = work.map_err(Into::into).and_then(|render| render());
+                            let _ = reply.send(result);
+                        }
+                        None
+                    });
+                    return;
                 }
             }
             PendingCandidate::Plan {
@@ -4140,7 +4150,8 @@ impl PeerManager {
                 }
                 Some(loaded) = self.candidate_loads.join_next(), if !self.candidate_loads.is_empty() => {
                     match loaded {
-                        Ok(loaded) => boxed(|| self.finish_candidate_load(loaded)).await,
+                        Ok(Some(loaded)) => boxed(|| self.finish_candidate_load(loaded)).await,
+                        Ok(None) => {}
                         // A panicking load drops its reply; the caller sees
                         // the dropped-reply error.
                         Err(error) => warn!(%error, "config candidate load task failed"),

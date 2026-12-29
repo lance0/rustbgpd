@@ -39,6 +39,25 @@ pub(super) fn load_runtime_candidate(
     )
 }
 
+/// Several named policies can share one graph. Compare it once per configured
+/// path, including paths without a policy in the registry.
+fn rpol_graphs(
+    policy: &crate::config::PolicyConfig,
+) -> HashMap<String, Option<std::sync::Arc<rustbgpd_policy::rpol::RpolFile>>> {
+    let mut graphs: HashMap<_, _> = policy
+        .rpol_files
+        .iter()
+        .cloned()
+        .map(|p| (p, None))
+        .collect();
+    for entry in policy.rpol.policies.values() {
+        if let Some(graph) = graphs.get_mut(&entry.path) {
+            graph.get_or_insert_with(|| std::sync::Arc::clone(&entry.file));
+        }
+    }
+    graphs
+}
+
 impl PeerManager {
     /// Reconcile the peer set as one operation: one import-roster
     /// publication however many peers it adds, removes or replaces.
@@ -256,11 +275,9 @@ impl PeerManager {
         &self,
         candidate_toml: &str,
     ) -> Result<RuntimeConfigDiff, RuntimeConfigDiffError> {
-        self.diff_loaded_runtime_config(&load_runtime_candidate(
-            candidate_toml,
-            false,
-            Some(&self.candidate_source_limits()),
-        ))
+        let candidate =
+            load_runtime_candidate(candidate_toml, false, Some(&self.candidate_source_limits()))?;
+        self.prepare_runtime_diff(candidate)()
     }
 
     /// A config diff with the reload's TCP-AO live-rotation eligibility. An
@@ -276,16 +293,75 @@ impl PeerManager {
         diff
     }
 
-    /// Diff a candidate loaded off the actor by [`load_runtime_candidate`].
-    pub(super) fn diff_loaded_runtime_config(
+    /// Pin the running datasets in the same turn as the config diff. The
+    /// blocking pool walks the records, renders the reply and frees both sides.
+    pub(super) fn prepare_runtime_diff(
         &self,
-        candidate: &Result<Config, crate::config::CandidateLoadError>,
-    ) -> Result<RuntimeConfigDiff, RuntimeConfigDiffError> {
-        let candidate = candidate.as_ref().map_err(Clone::clone)?;
-        let mut diff = self.live_rotation_diff(candidate);
+        candidate: Config,
+    ) -> impl FnOnce() -> Result<RuntimeConfigDiff, RuntimeConfigDiffError> + use<> {
+        use crate::config::{
+            DatasetChange, PolicyFileDiff, SighupReloadFamilies, classify_sighup_reload,
+        };
+
+        let mut diff = self.live_rotation_diff(&candidate);
         diff.normalize_running_cluster_id(self.cluster_id);
         diff.normalize_running_fib(self.fib_reconciler_running);
-        runtime_config_diff_from_config_diff(&diff, None).map_err(RuntimeConfigDiffError::Internal)
+        let current = &self.current_config.policy;
+        let live = current.dataset_bindings.pin_all();
+        let mut files = PolicyFileDiff::default();
+        for (name, old) in &live {
+            if !candidate.policy.datasets.contains_key(name.as_ref()) {
+                files.datasets.push(DatasetChange {
+                    name: name.to_string(),
+                    path: current.datasets[name.as_ref()].path.clone(),
+                    added: 0,
+                    removed: old.data.records(),
+                });
+            }
+        }
+        let prior = diff.policy.rpol_changed.then(|| rpol_graphs(current));
+        move || {
+            let policy = &candidate.policy;
+            if let Some(mut prior) = prior {
+                for (path, new) in rpol_graphs(policy) {
+                    let same = match (prior.remove(&path), new) {
+                        (Some(Some(old)), Some(new)) => old.content_eq(&new),
+                        (Some(None), None) => true,
+                        _ => false,
+                    };
+                    if !same {
+                        files.rpol_files.insert(path);
+                    }
+                }
+                files.rpol_files.extend(prior.into_keys());
+            }
+            for handle in policy.dataset_bindings.handles() {
+                let name = handle.name();
+                let next = handle.pin();
+                let old = live.get(name);
+                if old.is_some_and(|old| old.data == next.data) {
+                    continue;
+                }
+                let common = old.map_or(0, |old| old.data.common_records(&next.data));
+                files.datasets.push(DatasetChange {
+                    name: name.to_string(),
+                    path: policy.datasets[name.as_ref()].path.clone(),
+                    added: next.data.records() - common,
+                    removed: old.map_or(0, |old| old.data.records()) - common,
+                });
+            }
+            // Capture the whole config, not just its policy field.
+            drop(candidate);
+            files.datasets.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            let changed = !files.datasets.is_empty();
+            diff.policy.files = Some(files);
+            if changed && diff.reload_validation_error.is_none() {
+                // A dataset change can only take the generation or rejected route.
+                diff.sighup_route = classify_sighup_reload(SighupReloadFamilies::from_diff(&diff));
+            }
+            runtime_config_diff_from_config_diff(&diff, None)
+                .map_err(RuntimeConfigDiffError::Internal)
+        }
     }
 
     #[cfg(test)]

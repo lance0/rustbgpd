@@ -1075,7 +1075,7 @@ or abort response. These receive limits do not raise the request limits.
 
 | RPC | Description |
 |-----|-------------|
-| `DiffRuntimeConfig` | `operator_only` tier. Validate candidate TOML and compare it against the daemon's live runtime config snapshot |
+| `DiffRuntimeConfig` | `operator_only` tier. Validate candidate TOML and compare it against the daemon's live runtime config snapshot, including compiled dataset contents and changed `.rpol` files (`rbgp config diff`); a missing or invalid dataset or `.rpol` file fails as in a reload |
 | `PlanConfigTransaction` | `operator_only` tier. Validate candidate TOML, return a runtime snapshot token, and classify v1 transaction support without mutating daemon state |
 | `StreamPlanConfigTransaction` | Outside-v1 authenticated operator stream for plan-only candidates larger than the unary ceiling; returns the unchanged plan plus an optional ephemeral plan token |
 | `StreamApplyConfigTransaction` | Outside-v1 authenticated operator stream that consumes an exact streamed-plan binding and invokes the existing transaction executor |
@@ -1173,13 +1173,25 @@ The corresponding `grpc_authz` request summaries never log `candidate_toml`
 content; they record only redacted metadata such as request body size and token
 presence.
 
+`DiffRuntimeConfig` compares the candidate's compiled dataset entries with
+those in use, even if the TOML is identical. `diff_json.policy_files.datasets`
+lists each difference as `{name, path, added, removed}`. Counts exclude
+duplicates and comments. A range counts as one record, not one per ASN.
+Adding or removing a binding counts all its records. A path change alone
+does not change the entries. `policy_files.rpol_files` names the configured
+top-level files for changed `.rpol` graphs, including edits to imports.
+These details remain visible when SIGHUP would refuse the combination.
+The diff shows no dataset entries. `token_certificate_and_key_files` says
+`"not compared"`: validation can read these files, but the diff does not
+compare their contents.
+
 | `DiffRuntimeConfigResponse` field | When true |
 |---|---|
 | `has_reload_applied_changes` | SIGHUP would reconcile at least one classified change. False if SIGHUP would refuse the reload; `sighup_reload` in `diff_json` has the reason. No reload is performed by the diff. |
 | `has_restart_required_changes` | At least one classified change needs a daemon restart; other changes in the same diff may be reloadable. |
 | `has_actionable_changes` | Either the reload-applied or restart-required flag is true, or SIGHUP would refuse the candidate. This does not mean a config transaction can commit the candidate. |
 | `has_informational_changes` | A transaction plan makes the RFC 8212 `config_epoch` and `ebgp_requires_policy` settings explicit without changing their effective values. Always false for `DiffRuntimeConfig` itself. |
-| `has_any_changes` | The underlying runtime diff has a reload-applied, restart-required or informational change, or SIGHUP would refuse the candidate. This is not a comparison of TOML bytes and does not count a file-only transaction edit. |
+| `has_any_changes` | The underlying runtime diff has a reload-applied, restart-required or informational change, or SIGHUP would refuse the candidate. This is not a comparison of TOML bytes and does not count a file-only transaction edit; a content-only edit to a compiled dataset or `.rpol` file counts for `DiffRuntimeConfig`. |
 
 `rbgp config plan` and `apply` stream candidates by default. Plan prints
 its ephemeral plan token, when there is one, as part of the `next:` apply
@@ -1277,11 +1289,10 @@ with a `confirm_id` needs the accepted files even then, and otherwise returns
 `FAILED_PRECONDITION`. A pure `[[fib_tables]]` transaction with unchanged
 external inputs remains committable because that executor substitutes only the
 targeted table set rather than adopting the full candidate config.
-`diff_json.reload_applied.datasets_changed` reports dataset binding/path edits.
+`diff_json.reload_applied.datasets_changed` reports only dataset binding/path edits.
 `diff_json.summary.declared_datasets_count` and
 `diff_json.reload_applied.declared_datasets_count` report how many datasets
-the candidate declares; the diff never compares their file contents, so a
-non-zero count means a reload re-reads files the preview did not evaluate.
+the candidate declares. Plans and rollback previews do not report entry counts.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

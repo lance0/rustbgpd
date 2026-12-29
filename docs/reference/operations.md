@@ -1045,6 +1045,13 @@ Exit codes: `rustbgpd --diff` returns 0 = no actionable changes,
 including `--json` output, and changes nothing; the `status` field tells a
 noop from a commit.
 
+`rbgp config diff <candidate>` exits 1 for changed dataset entries even
+when the paths and TOML match. For example, `dataset "customers"
+("/etc/rustbgpd/customers.list"): 2 added, 1 removed` compares the file
+with the dataset in use, not with a previous file on disk. A missing or
+invalid dataset is an error (exit 2). The diff names changed `.rpol` files
+and marks token, certificate and key file contents as `not compared`.
+
 ## Configuration reload (SIGHUP)
 
 ```bash
@@ -1097,10 +1104,10 @@ What happens:
    classifies the candidate before any credential, listener, session, or
    catalog effect. A live edit that conflicts with a pinned field refuses the
    reload: make both changes with a restart. `rustbgpd --diff` and
-   `rbgp config diff` print the route
-   for changes visible to the config diff as `SIGHUP reload route`. The diff
-   reports dataset bindings; SIGHUP also checks staged dataset contents and
-   loader errors when choosing the actual route.
+   `rbgp config diff` print the route for changes visible to the config diff
+   as `SIGHUP reload route`. The live diff includes dataset contents;
+   `rustbgpd --diff` checks only their bindings. SIGHUP reads the files
+   again and checks for load errors before applying changes.
 2. **Generation route** — a candidate whose reload-applied changes are
    static or interface-only `[[neighbors]]`, `[peer_groups]`, BFD member
    attachments, inline policy definitions,
