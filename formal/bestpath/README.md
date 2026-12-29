@@ -1,6 +1,6 @@
 # Best-path model
 
-Run `just check-bestpath` from the repository root to check the proofs about the [decision order](BestPath/Spec.lean) in Lean and replay its generated cases through `rustbgpd-rib`. This is a local check, not a CI gate. It takes about a minute once the Rust tests are built.
+Run `just check-bestpath` from the repository root to check the proofs about the [decision order](BestPath/Spec.lean) in Lean and replay its generated cases through `rustbgpd-rib`. CI runs it weekly, not on pull requests. It takes about a minute once the Rust tests are built.
 
 Use [elan](https://github.com/leanprover/elan), Bash, GNU coreutils, awk and the workspace Rust toolchain. `lean-toolchain` pins Lean 4.36.0, which elan downloads once. The project uses only the core library. Set `BESTPATH_SEED` to a number to replay another set of cases.
 

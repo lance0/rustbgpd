@@ -98,6 +98,20 @@ This table covers what a sent route carries. Whether a well-known community
 stops the route is a separate rule; see
 [RFC 1997](rfc-notes.md#rfc-1997--well-known-community-export-coverage).
 
+### Unicast injection and advertised routes
+
+The inventory includes `InjectionService.AddPath`, `DeletePath` and
+`ListPathExportDispositions`. [Injected paths](api.md#inject-an-ipv4-route)
+are local to the process. Restore desired paths after a restart. A successful
+add does not prove selection or receipt by any peer. Before injecting a
+route whose next hop is an iBGP peer or route-server client, [exclude that
+client from export](known-issues.md#open-issues).
+
+The [advertised view](api.md#list-advertised-routes-adj-rib-out) is not a
+wire capture. In particular, during a partial update-group move a single-best
+row can show the validation verdict of a newer path from the same source.
+Do not use that verdict as evidence of validation at send time.
+
 ### FlowSpec controller boundary
 
 The `flowspec-controller` role uses the existing stable classification and
@@ -112,7 +126,7 @@ The exact API boundary is:
 | `InjectionService.AddFlowSpec` | Upsert a local rule identified by `(afi_safi, components)`; report `CREATED`, `REPLACED`, or `UNCHANGED` against the previous local payload, even when a received candidate wins selection. |
 | `InjectionService.DeleteFlowSpec` | Delete only local intent; report `DELETED`, or `NOT_FOUND` for an absent key unless `allow_missing` requests `NOT_PRESENT`. |
 | `RibService.ListFlowSpecRoutes`, both peer selectors empty | Return selected Loc-RIB entries in `routes`; both view acknowledgements are false. |
-| `RibService.ListFlowSpecRoutes`, `received_peer_address = "0.0.0.0"`, advertised selector empty | Return all retained local intent in `received_routes`, including outselected rules, with `received_view = true` even when empty. The stable row projection is `route` and `selected`. |
+| `RibService.ListFlowSpecRoutes`, `received_peer_address = "0.0.0.0"`, advertised selector empty | Return all retained local intent in `received_routes`, including outselected rules, with `received_view = true` even when empty. The stable fields are `route`, `selected` and the lease and admission fields listed below. |
 | `RibService.ListFlowSpecRoutes`, `advertised_peer_address` names a destination peer, received selector empty | Return committed post-export-policy entries in `routes`, with `advertised_view = true` even when empty. Each row retains its source `peer_address`, not the destination. |
 | `RibService.ListFlowSpecRoutes`, `page_size > 0`, any mode above | Return at most `page_size` rows of that mode (larger values clamp to 1000) ordered by AFI, RD (global rules first), rule, source and path ID, with `next_page_token`, `total_count` and `page_version`. A token binds the mode, peer, family and the mode's table version: a malformed, tampered or foreign token returns `INVALID_ARGUMENT`, and any change in the version class returns `ABORTED`. `page_size = 0` returns the whole mode in one response in unspecified order, as before. |
 
@@ -224,8 +238,13 @@ prefix carrying standard BLACKHOLE `65535:666`, leased or unleased and with
 any local `path_id`. A host route qualifies without BLACKHOLE; the
 classification promises no remote discard. Other injected unicast, including
 untagged defaults and aggregates, waits like received candidates. While
-selection is deferred, only eligible local candidates compete in every
-selection mode; received candidates remain retained and ineligible.
+selection is deferred, only eligible local candidates can win a new
+selection. Received candidates remain retained but do not compete. That does
+not clear earlier winners. A [unicast route selected
+before the wait](known-issues.md#open-issues) can stay best even after
+withdrawal. A [previously advertised FlowSpec rule](api.md#flowspec-injection-contract)
+can stay with a client while its source retains it and validation and export
+still allow it. Check the selected and advertised views again after release.
 `ListPathExportDispositions` reports local outbound-channel admission as
 `COMMITTED`, never remote acceptance or enforcement. Other eligible local
 candidates, policy and admission can still
@@ -320,8 +339,8 @@ the API shape only. The following semantics are part of the promise:
 |---|---|
 | A guarded add or renewal commits only inside a live window issued to its owner by this process. An expired, unknown, foreign or previous-process window is `FAILED_PRECONDITION` with `ErrorInfo` reason `WINDOW_NOT_LIVE` and changes nothing, including when the call waited before its handler or in the RIB queue. | `a_guarded_add_stalled_past_its_window_starts_no_lease`, `only_a_live_window_of_the_same_owner_admits`, `a_call_queued_past_the_client_deadline_commits_only_inside_its_window`, `a_call_held_before_its_handler_past_its_window_is_refused` |
 | A guarded add sets the owner's deadline to `max(current, min(now + lease_seconds, window expiry))`: never shorter, never extended past its own window. A guarded renewal sets exactly `min(now + lease_seconds, window expiry)`. The lease never outlives the latest-expiring window its owner used. | `the_window_caps_the_deadline`, `a_guarded_add_never_shortens_and_never_passes_its_window`, `delayed_renewals_and_retries_never_outlive_the_latest_window`, `a_shortened_guarded_lease_expires_at_the_new_deadline` |
-| A present rule held at another revision, or at the same revision with another payload, refuses a guarded add with `REVISION_MISMATCH`; the same revision and payload is `UNCHANGED`. A guarded delete removes the rule only at its revision, reports `NOT_PRESENT` for an absent rule, and a late delete cannot remove a newer admission. | `a_present_key_refuses_another_revision_or_payload`, `a_delayed_delete_spares_a_newer_admission`, `a_delayed_guarded_delete_spares_a_newer_admission`, `foreign_and_stale_mutations_are_refused_while_a_sibling_lives` |
-| Guarded owners live in their own namespace. The leased and unleased methods cannot add, renew or delete a guarded owner's state, apart from `DeleteFlowSpec` with `override_owner`. | `legacy_entry_points_cannot_reach_a_guarded_owner`, `legacy_rpcs_cannot_reach_a_guarded_owner`, `guarded_names_are_unreachable_by_legacy_names` |
+| A present rule held at another revision, or at the same revision with another payload, refuses a guarded add with `REVISION_MISMATCH`; the same revision and payload is `UNCHANGED`. A guarded delete removes the rule only at its revision and reports `NOT_PRESENT` for an absent rule. Never reuse a revision for the same key: the daemon forgets it on deletion, so a late delete could remove a new admission at that revision. | `a_present_key_refuses_another_revision_or_payload`, `a_delayed_delete_spares_a_newer_admission`, `a_delayed_guarded_delete_spares_a_newer_admission`, `foreign_and_stale_mutations_are_refused_while_a_sibling_lives` |
+| Guarded owners live in their own namespace. `X` and `guarded:X` count separately toward the same 64 live owners. The leased and unleased methods cannot add, renew or delete a guarded owner's state, apart from `DeleteFlowSpec` with `override_owner`. | `legacy_entry_points_cannot_reach_a_guarded_owner`, `legacy_rpcs_cannot_reach_a_guarded_owner`, `guarded_names_are_unreachable_by_legacy_names` |
 | `admission_revision` is set with `injection_owner` on guarded local intent and nowhere else; `ListLeasedKeys` walks a guarded owner by its `guarded:<owner>` name. | `admission_revision_reads_back_only_on_guarded_local_intent`, `guarded_read_back_reports_owner_and_revision` |
 | Every refusal is definitive and changes nothing: `INVALID_ARGUMENT`; `FAILED_PRECONDITION` with reason `WINDOW_NOT_LIVE`, `REVISION_MISMATCH`, `OWNER_MISMATCH`, `KEY_UNOWNED` or `GENERATION_NOT_LIVE`; and `RESOURCE_EXHAUSTED` with reason `OWNER_WINDOW_LIMIT` once an owner holds 64 live windows or `GLOBAL_WINDOW_LIMIT` once the daemon holds 4,096. | `guarded_rpcs_map_every_definitive_refusal`, `mutation_windows_report_the_global_limit`, `window_caps_refuse_and_change_nothing`, `the_window_cap_is_resource_exhausted_and_changes_nothing` |
 | A server without the guarded methods answers `UNIMPLEMENTED` and changes nothing. | `an_older_daemon_refuses_every_guarded_method_and_changes_nothing` |
@@ -425,8 +444,8 @@ the `BgpEvent.evpn` payload) remain alpha.
 The checker computes this method set's message-graph digest after removing
 the two excluded `EvpnRouteEntry` fields and the explicitly unstable
 `ListPeerEvpnRoutesRequest.mac_filter`, `esi_filter` and `vni_filter` fields.
-A change to entry fields 1–16, the inventoried request fields, the page or
-`RoutePageVersion` fails it; a change confined to the excluded fields does
+A change to entry fields 1–16 or 19–21, the inventoried request fields, the
+page or `RoutePageVersion` fails it; a change confined to the excluded fields does
 not. An excluded entry-field change still trips the stable event
 graph's review tripwire, which reaches `EvpnRouteEntry` through the alpha
 `BgpEvent.evpn` payload; that does not promote the event. Each EVPN method
@@ -658,6 +677,15 @@ surface if no compatible change can remove the vulnerability. The break is then
 limited to what the fix needs, and the security advisory and the CHANGELOG give
 the migration steps. Every other breaking change waits for a new major version,
 also when it corrects a fault.
+
+What a router sends to its neighbors follows the RFCs, apart from documented
+deviations (for example in [RFC notes](rfc-notes.md), [known issues](known-issues.md),
+and [ASPA conformance](aspa-conformance.md)). A minor 1.x release may correct
+such a deviation; that is not a breaking change to an inventoried surface. Its
+CHANGELOG entry and upgrade note then say which routes change and for whom.
+Except under the security exception above, the
+[route-server attribute table](#route-server-attribute-handling) and the
+defaults of stable configuration fields stay as they are for all of 1.x.
 
 Migration compatibility covers the current and immediately previous minor
 release. Security fixes support the latest 1.x release; that is a separate

@@ -15,8 +15,9 @@ collector.
 
 **Proven by:** [M24](../receipts.md#interop-labs--pr-gated-interopyml)
 (BMP Initiation / PeerUp / RouteMonitoring ordering vs a BMP receiver)
-and M81 (the trio plus BMPv4, validated against three independent
-decoders at once: pmacct, gobmp, and tshark). Config shape derived
+and M81 (the three v3 views checked with pmacct and gobmp, plus
+raw v3/v4 messages checked under tshark capture). pmacct does not decode
+the draft v4 stream. Config shape derived
 from
 [`tests/interop/configs/rustbgpd-m81-bmp-rr.toml`](../../tests/interop/configs/rustbgpd-m81-bmp-rr.toml)
 and [`examples/route-collector/`](../../examples/route-collector/).
@@ -225,12 +226,12 @@ fresh snapshot and `sync_response`, then streams changes. Neither replays the
 disconnected window. rustbgpd deliberately is not an event bus: the BMP feed
 above, Prometheus, and the JSON logs are the durable record.
 
-**MRT:** force a dump and inspect it with your usual tooling (the dump
-contains accepted paths from the post-policy Adj-RIB-In per peer, including
-paths that did not win best-path selection, not a Loc-RIB view, and
-`output_dir` must satisfy the
-[output-directory rules](../reference/configuration.md#output-files),
-including the symlink, ownership and mode checks):
+**MRT:** the dump walks each peer's post-policy Adj-RIB-In in steps, not
+at one instant. It includes losing paths, but only for IPv4/IPv6 unicast
+and L2VPN/EVPN. A unicast prefix has Add-Path IDs in the dump only when
+at least one path has a nonzero ID. See [what one dump shows](../reference/configuration.md#what-one-dump-shows).
+Check the [output-directory rules](../reference/configuration.md#output-files)
+for symlinks, ownership and permissions before forcing a dump:
 
 ```console
 $ rbgp mrt-dump

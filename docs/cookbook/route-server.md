@@ -493,9 +493,10 @@ and reload the saved configuration.
 ## Shadow trial
 
 Run rustbgpd beside the incumbent to prove import hygiene and per-member
-export views before any member session moves. Whatever the goal, give the
-shadow a non-production listener or `listen_port = 0` so nothing can
-collide with the incumbent's TCP/179.
+export views before any member session moves. Give the shadow its own IP
+address. A non-production listener or `listen_port = 0` avoids a local bind
+conflict, but rustbgpd still connects to each member's TCP/179. With a
+shared source address those connections can displace the incumbent's.
 
 - **Replacing the incumbent:** follow the
   [cutover checklist](route-server-migration.md#cutover-checklist) — the

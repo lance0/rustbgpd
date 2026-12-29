@@ -379,9 +379,9 @@ production unnoticed.
 unit, whether or not `[policy] require_passing_tests` is set, so the check
 matches what a daemon with that setting enforces. A failing test is a
 rejection, not a warning: the check exits 1 and names the file, each failed
-test, and its expected and actual outcome. Note that (2) fires on the omission alone, however well
-policed the config is — with no expiry window configured, a `--strict` gate
-on an otherwise clean epoch-less config exits 1 for that reason and no other.
+test, and its expected and actual outcome. Condition (2) applies even when
+every peer has policy: omitting `ebgp_requires_policy` with epoch 1
+(explicit or implicit) is enough for `--check --strict` to exit 1.
 
 Add `--strict` to make any warning exit 1 instead of 0
 (`rustbgpd --check --strict /etc/rustbgpd/config.toml`) — for CI and
@@ -422,8 +422,9 @@ does not touch `runtime_state_dir`. It takes no other option.
   gone. A route that is not, for example a path withheld by the Add-Path limit
   per prefix, or one of a family the entry does not configure, makes the result
   `partial`.
-- **Limits:** one record in memory at a time, and at most 2,000,000 routes plus
-  unmatched peers per run.
+- **Limits:** one record in memory at a time. Retained accepted and rejected
+  routes across evaluated neighbors, together with distinct unmatched peers,
+  must not exceed 2,000,000 at any point in a run.
 
 JSON fields (`schema` is `rustbgpd-check-mrt/1`):
 
@@ -2754,8 +2755,9 @@ remaining headroom;
 an absent limit is rendered as `unlimited` and remains absent (never zero) in
 JSON and gRPC. The aggregate includes all max-prefix-counted NLRI, while the
 family counts cover unicast only. If the session query times out, the snapshot
-is marked stale: configured limits remain visible, but headroom is withheld
-rather than derived from placeholder zero counts.
+is marked stale. The configured scalar limits remain visible, but
+`inbound_prefix_limits` has no rows and `rejected_routes_retained` is absent.
+Retry before computing headroom: the zero counts are placeholders.
 
 Prometheus exposes the same live actor authority as
 `bgp_max_prefix_usage`, `bgp_max_prefix_limit`, and
@@ -3427,7 +3429,8 @@ Prometheus alert-rule pack covering the high-signal `bgp_*` metrics ships
 at [`examples/prometheus/rustbgpd-alerts.yml`](../../examples/prometheus/rustbgpd-alerts.yml).
 
 For route-server and route-reflector deployments, the series to build on are
-listed under `metrics.stable_series` in the
+listed under `metrics.stable_series` and, for scoped reflector families,
+`metrics.scoped_rr_only_series` in the
 [v1 inventory](v1-stable-surface.json). Each entry gives the series' type,
 label set and meaning. Series matching a `metrics.diagnostic_series` pattern
 expose RIB actor, scheduler, update-group and recovery internals. They are
@@ -3869,7 +3872,7 @@ name it.
 | `bgp_update_group_recovery_peak_bytes` | Highest recovery capacity reservation charge, including full overlapping replacement allocations and reservations rolled back after allocation refusal. This is a conservative accounting high-water mark, not a cgroup-memory measurement |
 | `bgp_update_group_recovery_limit_bytes{scope}` | The fixed recovery capacity caps the charge is compared against: `scope="peer"` (64 MiB, one peer's proof) and `scope="daemon"` (512 MiB, all retained proofs). Compiled-in constants, not configuration |
 | `bgp_update_group_recovery_fallback_total{cause}` | Recoveries entering conservative unicast/VPN withdrawal fallback because complete admitted proof is unavailable. Fixed causes: `peer_limit`, `daemon_limit`, `allocation_failure`, `missing_proof`. The peer and, if different, the limiting peer appear in diagnostics rather than metric labels |
-| `bgp_peer_slow{peer}` | 1 while the peer is flagged slow: Established and alive (keepalives flowing, so the RFC 9687 send-hold teardown never fires) but persistently not draining its outbound queue — backlog at or above `slow_peer_threshold_pct` of the writer buffer for `slow_peer_duration` seconds. See "Slow peers" below for interpretation and actions. Refreshed on both transitions and on session teardown; series reaped on peer delete |
+| `bgp_peer_slow{peer}` | 1 when the writer's frame or byte backlog stays at or above `slow_peer_threshold_pct` for `slow_peer_duration` seconds. See [Slow peers](#slow-peers-detection-and-isolation). Clears when both fall below threshold or the session ends. Deleting the peer removes the series |
 | `bgp_route_refresh_in_progress{peer,family}` | Active inbound Enhanced Route Refresh window for a peer/family (1 = active, 0 = inactive) |
 | `bgp_route_refresh_stale_entries{peer,family}` | Routes still awaiting replacement before EoRR or timeout during an inbound Enhanced Route Refresh window |
 | `bgp_rib_route_refresh_actor_duration_seconds{operation}` | Wall-clock RIB-actor time for accepted inbound Enhanced Route Refresh work. The closed `operation` label is `begin` (BoRR's full stale snapshot/count/gauge update), `eorr` (an active EoRR's complete stale sweep, recompute, distribution, and cleanup), or `timeout` (the same active finisher after expiry). Duplicate accepted BoRRs are counted; stale-session markers and EoRR/timeout markers without an active family are not. Uses the standard RIB actor duration buckets. |
@@ -4084,12 +4087,12 @@ Mechanisms that block routes for protocol-correctness reasons: most
 reject at the session boundary before the route reaches the RIB. Egress OTC
 and exact-export checks instead reject an outbound advertisement after policy
 but before Adj-RIB-Out commit. If a previously advertised route becomes
-blocked, the RIB withdraws it and removes the logical advertised entry. Where a metric
-carries a `reason` label, its values are the canonical contract
-pinned in `crates/telemetry/src/reason_labels.rs` — stable across
-releases and shared verbatim by the metric label, the log-line
-`reason` token, so alert expressions can key on them safely. Metrics
-without a `reason` label encode the mechanism in the metric name.
+blocked, the RIB withdraws it and removes the logical advertised entry. Where a
+metric's `reason` values come from `crates/telemetry/src/reason_labels.rs`, they
+match the log's `reason` token. Other metrics define their own bounded `reason`
+values. Check the [v1 inventory](v1-stable-surface.json) before relying on a
+series across upgrades. Metrics without a `reason` label encode the mechanism
+in the metric name.
 
 | Metric | What it tells you |
 |--------|-------------------|
@@ -4312,10 +4315,9 @@ an unlabeled total.
 
 ## Slow peers (detection and isolation)
 
-A **slow peer** is a client that is Established and alive — keepalives
-flow in both directions, so neither the hold timer nor the RFC 9687
-send-hold timer fires — but persistently fails to keep up with the
-update stream we send it. On a route reflector or route server with
+A **slow peer** has a persistent outbound backlog. Receiving KEEPALIVEs
+does not rule out a stalled write or prevent send-hold expiry.
+On a route reflector or route server with
 shared update-groups, one such client can drag the shared staging pass
 for its whole group. Typical causes: an undersized control plane on the
 client, a congested or lossy path (small effective TCP window), or a
@@ -4324,7 +4326,7 @@ client busy with its own convergence.
 Detection is on by default and purely observational: once a peer's
 outbound backlog stays at or above `slow_peer_threshold_pct` (default
 50%) of the writer's frame queue, or of its byte admission ceiling (the
-byte budget less one maximum-size UPDATE; see the
+byte budget less one maximum-size UPDATE, plus one byte; see the
 [neighbor reference](configuration.md#neighbors)), for `slow_peer_duration`
 seconds (default 30), the daemon
 
@@ -4335,15 +4337,17 @@ seconds (default 30), the daemon
 - logs a warn (`peer flagged slow: session alive but outbound queue
   persistently backlogged`).
 
-All three clear as soon as the backlog drains below the threshold —
-the flag can never latch — and on session teardown. Set
+The flag and gauge clear when both backlogs fall below their thresholds
+or the session ends. Look for `slow-peer flag cleared` in the log after
+the queue drains. Set
 `slow_peer_duration = 0` on a neighbor or peer group to disable
 detection.
 
 What to do when it fires:
 
-1. Confirm with `bgp_peer_outbound_queue_depth{peer}` — a persistent
-   plateau (rather than sawtooth bursts) matches the flag.
+1. Check both `bgp_peer_outbound_queue_depth{peer}` and
+   `bgp_peer_outbound_writer_bytes{peer}`. Large frames can fill the
+   byte budget while the frame count stays low.
 2. Check whether the whole group is slow (many peers flagged →
    suspect the local box or an upstream burst) or one client lags its
    group-mates (→ suspect that client / its path).
@@ -4364,13 +4368,15 @@ What to do when it fires:
    peers wait for that turn, so on a large table each such move delays them.
    Leave isolation off to keep detection without these moves.
 4. A peer that stops draining *entirely* is handled by the existing
-   guards, not this feature: the RFC 9687 send-hold timer tears down a
-   wedged socket with local error `8/0`, without a NOTIFICATION. Large
-   outbound envelopes pause at the bounded writer queue while the session
-   continues serving timers, input, and operator snapshots. If no writer
-   capacity becomes available before the resource-admission deadline, the
-   session sends `Cease/Out of Resources` (`6/8`). Admission progress resets
-   this deadline. The same Cease closes a session whose peer input has
+   guards, not this feature. A write that exceeds `send_hold_time` closes
+   the socket with local error `8/0`, without a NOTIFICATION. A full frame
+   queue has a separate admission deadline. Each completed bulk write restarts
+   it. Expiry triggers `Cease/Out of Resources` (`6/8`). The interval is
+   `send_hold_time` or, if zero, `max(480, 2 × hold_time)` seconds. When
+   the next frame lacks byte capacity, even if the frame queue is also
+   full, only the write deadline applies. With send hold disabled, the
+   admission deadline covers both kinds of wait instead.
+   The same Cease closes a session whose peer input has
    waited for the RIB for about three hold times since its last processed
    message, logged as `RIB admission stalled past local budget` (ADR-0078).
    Input waits for the RIB while its channel is full. A session also leaves
@@ -4388,10 +4394,7 @@ What to do when it fires:
    a full RIB channel; that wait ends with the Cease below. After eight consecutive such expiries without the RIB returning
    the budget, no further message is processed and the same three-hold-time
    bound applies, so that wait closes the session with this Cease after
-   about ten hold times. Its
-   interval is the configured nonzero `send_hold_time`,
-   or `max(480, 2 × hold_time)` seconds when `send_hold_time = 0`; disabling
-   the RFC timer does not disable the resource bound.
+   about ten hold times.
 
 ## Native gRPC certificate expiry
 
@@ -4971,7 +4974,21 @@ batches run between messages.
 | `bgp_rpki_cache_resync_pending{cache}` | `1` while the VRP manager waits for a full table from that cache after losing one of its updates to a recovered panic, `0` otherwise and from startup. While `1`, until its expire, validation uses the cache's last applied VRPs and ASPAs, unrefreshed (`bgp_rpki_cache_end_of_data_age_seconds{cache}` is their age); after it the cache contributes nothing and the gauge stays `1` until the full table is applied. `RpkiCacheResyncPending` fires after 15 minutes |
 | `bgp_rpki_cache_end_of_data_age_seconds{cache}` | Seconds since the cache's last accepted End of Data, computed at scrape time from a monotonic clock (the age `rbgp rpki caches` shows). Absent until the first End of Data and after a flush or expiry; advances through an ordinary disconnect. Subtract this age from the effective expire interval only when both refer to the same transaction |
 | `bgp_aspa_records` | ASPA customer records loaded in the merged table. Renamed from `bgp_aspa_records_total` (a gauge must not carry the counter `_total` suffix) |
-| `bgp_validation_import_refreshes_total{dependency, outcome}` | Import re-evaluation work triggered by VRP / ASPA cache updates for peers whose import policy matches validation state. `dependency` is `rpki` or `aspa`; `outcome` is `eligible`, `refreshed` (an inbound Route Refresh was sent), `skipped_not_established`, `skipped_state_unknown`, or `failed`. With `[rpki] local_revalidation`, `revalidated_locally` counts peers re-evaluated from retained input and `fallback_refresh` counts peers whose retained input was incomplete and that were refreshed instead. A state-query or re-evaluation-request timeout increments both `skipped_state_unknown` and `failed`; a Route Refresh request that times out increments `failed`. In each case the busy session keeps one request, however many updates find it busy, and runs it when it next has time: a local re-evaluation with `[rpki] local_revalidation`, otherwise a Route Refresh for every negotiated family. It does both if a policy or dataset change still owes that peer a Route Refresh. It logs that request and does not count it again here. A session that reconnects first drops it, because the peer sends every route again. |
+| `bgp_validation_import_refreshes_total{dependency, outcome}` | Import re-evaluation after an `rpki` or `aspa` change for peers whose import policy matches that validation state. Outcomes count peers, not packets: `eligible` (those peers), `refreshed` (the session accepted the refresh request), `skipped_not_established`, `skipped_state_unknown` or `failed`. `revalidated_locally` counts peers re-evaluated from retained input; `fallback_refresh` counts attempts to refresh instead, including failed attempts. |
+
+`refreshed` does not prove a ROUTE-REFRESH went out or replay finished.
+With [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy),
+the session can replay unicast routes from memory even when
+`local_revalidation` is off. A peer can count under both `revalidated_locally`
+and `refreshed` if another family needs a refresh.
+
+A state-query or re-evaluation-request timeout increments both
+`skipped_state_unknown` and `failed`. A refresh request timeout increments
+`failed`. A busy session keeps one request across repeated changes. It
+rechecks retained input or requests replay when it can, including any
+outstanding policy or dataset refresh. It logs that work without counting
+it again here. Reconnecting first drops the request because the peer
+sends its routes again.
 
 A sudden drop in VRP count likely means a cache connection was lost or the
 cache itself has stale data. A non-zero `failed` outcome on
@@ -5986,9 +6003,9 @@ for example `external (session 65009)`.
 
 An interface-only neighbor is selected by its interface name, as in
 `rbgp neighbor swp1` or `rbgp neighbor swp1 delete`; the table lists it as
-`swp1 (fe80::2)`, or `swp1 (-)` until its peer's address is learned. The name
-follows the kernel's rules (1 to 15 bytes, no `/`, `:` or whitespace) and must
-contain a letter. A token that is, or is one typo away from, a `neighbor`
+`swp1 (fe80::2)`, or `swp1 (-)` until its peer's address is learned. A selector
+token must be 1 to 15 bytes, contain an ASCII letter and have no `/`, `:`, `%`
+or whitespace. A token that is, or is one typo away from, a `neighbor`
 command word (`list`, `show`, `delete`, `reset` and the other actions) is a
 usage error rather than an interface name, so `rbgp neighbor lst` exits 64
 without contacting the daemon.
@@ -6199,7 +6216,8 @@ under the same verb (identical to `rbgp rib --prefix <cidr> advertised <peer>
 updates (a configured peer that is down or not yet registered returns
 `NOT_FOUND`).
 
-The address family is inferred from the prefix (IPv4 / IPv6 unicast).
+The CLI infers the family from the prefix. `ExplainImportPolicy` accepts
+only IPv4 and IPv6 unicast and returns `INVALID_ARGUMENT` for other families.
 Each result reports an outcome:
 
 | Outcome | Meaning |
@@ -6235,8 +6253,9 @@ unconditional statement) and attribute edits render as
 statement does not match, the row lists each tried statement as
 `statement <N>: <condition> does not match route <value>` — the first
 failing condition with its configured and route values — before the
-matched row or under `default-action`. At most 32 statements are listed
-per policy; the rest appear as `... N more statement(s) not shown`.
+matched row or under `default-action`. Each policy shows up to 32 unmatched
+statements in addition to any match. The rest appear as
+`... N more statement(s) not shown`.
 Long values are cut at 96 bytes on a UTF-8 boundary with a trailing `…`.
 `.rpol` members list every tried term in `term_traces` instead. JSON
 carries `unmatched_statements` and `unmatched_statements_omitted` on
@@ -6279,8 +6298,8 @@ there is no per-peer or per-group override.
   Eviction memory is about 19 B per evicted key (27–34 B with a nonzero
   Add-Path identifier), capped at 2,097,152 keys per session (about 38 MB,
   or up to about 72 MB for nonzero Add-Path identifiers). The index grows
-  with entries. `cache_size` limits decisions, not bytes. It is capped
-  at 2,097,152 and zero acts as one. See
+  with entries. `cache_size` limits decisions, not bytes. Values above
+  2,097,152 are rejected. Zero acts as one. See
   [`CONFIGURATION.md`](configuration.md#import-decision-explain-policyexplain).
 
 ### Answer a member's "why is my route filtered?"

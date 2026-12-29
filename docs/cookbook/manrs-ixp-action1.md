@@ -143,9 +143,11 @@ explicit policy — `--strict` turns those warnings into a failing exit. See
 ## Per-member prefix limits
 
 Contain a member that de-aggregates or leaks past its registered
-ceiling. Limits are per family, enforced on accepted routes, and latch
-the session off on breach until explicit re-enable (optionally with
-one timed restart attempt). The IPv6 bound below is for a dual-stack
+ceiling. These per-family limits count accepted routes. The default
+`shutdown` action latches the session off on breach until explicit
+re-enable (optionally with one timed restart attempt). `block` withholds
+new prefixes and `warning` keeps accepting them. Both keep the session up.
+The IPv6 bound below is for a dual-stack
 member; the full example is IPv4-only:
 
 ```toml

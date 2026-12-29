@@ -816,11 +816,11 @@ capacity for thousands of VTEPs. See the
 **EVPN route-reflector behavior** (see the
 [EVPN enablement plan](../project/evpn-enablement.md) and ADR-0050):
 
-- **EVPN Type 1–6 route reflection (RFC 7432, RFC 9136, and RFC 9251)** — EAD per-ES,
-  EAD per-EVI, MAC/IP, IMET, Ethernet Segment, IP Prefix, and SMET —
+- **EVPN Types 1–5 route reflection (RFC 7432 and RFC 9136)** — EAD per-ES,
+  EAD per-EVI, MAC/IP, IMET, Ethernet Segment and IP Prefix routes
   reflected between VTEPs per RFC 4456 with the
   [EVPN best-path ordering](../reference/rfc-notes.md)
-  and source-peer split horizon.
+  and source-peer split horizon. Type 6 SMET relay (RFC 9251) is alpha.
 - **MAC Mobility handling** — Type 2 best-path honors the MAC Mobility
   sequence number and the sticky flag per RFC 7432 §15.1, so a MAC
   move converges deterministically and sticky MACs aren't displaced.
@@ -829,8 +829,9 @@ capacity for thousands of VTEPs. See the
 - **Multi-homing Type 4 ES reflection** — reflected unchanged with
   RFC 4456 ORIGINATOR_ID + CLUSTER_LIST so downstream VTEPs run DF
   election independently over the same inputs. Validated via M32
-  (two FRR VTEPs sharing an ESI + observer). Type 1 EAD-per-EVI
-  reflection is validated via M32 and the synthetic M32b sibling.
+  (two FRR VTEPs sharing an ESI + observer). The separate M32b exercises
+  Type 1 EAD-per-EVI with synthetic routes, not a third-party peer.
+  Both tests are manual.
   As a local VTEP, EVPN multi-homing now originates Type 1/4 routes, runs DF
   election, and can opt into BUM enforcement; the RR role still only
   reflects these routes.

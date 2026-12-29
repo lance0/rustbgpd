@@ -52,9 +52,10 @@ resolved.
   unicast, rustbgpd can report an unconfirmed withdrawal rather than remove
   a newer session's routes. Check the affected routes after replay or
   retention expiry. An ordinary policy edit retries at the next import
-  commit. If the withdrawal is still unconfirmed when a reload commits, after a
-  configuration transaction has persisted, or on its rollback, restart the
-  daemon before another change. See
+  commit. An unconfirmed withdrawal at generation commit, during final
+  SIGHUP snapshot adoption, after a configuration transaction has persisted
+  or during its rollback stops the daemon for recovery. Restart it before
+  another change. See
   [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart).
 
 - **Reloads can produce transient readiness failures.** `/readyz` and
@@ -1521,11 +1522,11 @@ resolved.
   free-running timer.** The RFC models a `SendHoldTimer` restarted on
   every sent message; rustbgpd instead bounds each individual
   `write_all + flush` in the writer task by the configured
-  `send_hold_time`. Detection starts only once the kernel stops accepting
-  bytes; it cannot detect an idle, unreachable peer. For a negotiated
+  `send_hold_time`. The deadline starts when the write starts, even if the
+  kernel accepts some bytes. It cannot detect an idle, unreachable peer. For a negotiated
   `hold_time` of zero on Linux, [TCP keepalive](rfc-notes.md#hold-time-floor)
-  checks the idle connection separately. Changing `send_hold_time` affects new
-  sessions, not the running writer. Send-hold expiry closes the socket
+  checks the idle connection separately. Changing the effective `send_hold_time`
+  on reload resets the session. Send-hold expiry closes the socket
   without a NOTIFICATION (optional under §4.3).
 
   On an ordinary close, the writer stops taking bulk frames after 250 ms
@@ -1856,9 +1857,9 @@ resolved.
   is no label allocation, rewrite, or MPLS FIB install; a
   multi-label stack is stored but withheld from every peer, since
   rustbgpd does not advertise the Multiple Labels Capability
-  ([RFC notes](rfc-notes.md#rfc-8277--label-stacks-on-labeled-unicast-and-vpn-routes)); Add-Path
-  per RFC 7911 is supported — completing the ADR-0077 quartet
-  (BGP-LS, VPNv4/v6, RT-Constrain, labeled-unicast); M79 is the GoBGP
+  ([RFC notes](rfc-notes.md#rfc-8277--label-stacks-on-labeled-unicast-and-vpn-routes)).
+  Add-Path supports labeled unicast, VPNv4/v6 and ordinary IPv4/IPv6
+  unicast, not BGP-LS, RT-Constrain, EVPN or FlowSpec. M79 is the GoBGP
   real-peer receipt (single-label reflection incl. a v6 next-hop over a
   v4 session, multi-label stack stored and withheld, relabel implicit
   replace, label-stack withdraw with zero session flap, GR window + EoR
@@ -1921,30 +1922,20 @@ resolved.
   negotiation and sends Add-Path-encoded NLRI for a family where Add-Path
   was not negotiated, the wire format is ambiguous — the 4-byte path ID
   can be misparsed as normal NLRI prefix encoding. Compliant peers will
-  never do this. Fixing it would require a deeper parser redesign.
-- **Unknown FlowSpec component types are rejected — and must be.**
-  A component type outside 1–13 makes the whole NLRI a decode error.
-  This is RFC 8955 §4.2 conformance, not a gap: "an NLRI that contains
-  an unknown component type[] is considered malformed". Skip-unknown is
-  not implementable for this encoding — only the *rule* is
-  length-prefixed, and each component's value grammar is selected by its
-  type code (types 1–2 are `<length, prefix>`, with an extra offset
-  octet under RFC 8956; types 3–13 are numeric- or bitmask-operator
-  lists whose width comes from the operator octet). A decoder cannot
-  measure a component it does not recognize, so it cannot resynchronize
-  on the next one, and dropping a component would widen the rule's match
-  set beyond what the sender asked for. Consequently a future type 14+
-  requires a rustbgpd upgrade to interoperate — as it does for every
-  RFC 8955 implementation. Disposition follows RFC 7606 §7.11
-  (session reset for malformed `MP_REACH_NLRI`), since the remaining
-  NLRI cannot be located.
-- **FlowSpec NLRI rule-length cap is enforced at encode time.** Rules
-  exceeding the on-wire 12-bit limit (`MAX_FLOWSPEC_NLRI_RULE_LEN = 4095`)
-  return `EncodeError::ValueOutOfRange` from
-  `try_encode_flowspec_nlri`; callers building rules locally are expected
-  to invoke `FlowSpecRule::validate_encoded_len` first. The prior
-  silent-truncation behavior is fixed in `rustbgpd-wire` 0.9.2; this
-  note is retained as documentation of the resulting hard cap.
+  never do this. Check Add-Path negotiation in both directions for the
+  affected family and correct the sender.
+- **FlowSpec component types depend on the address family.** Use types
+  1–12 for IPv4. IPv6 also accepts type 13 (Flow Label). A controller
+  that submits an unsupported type gets `INVALID_ARGUMENT`. On the wire,
+  an unknown type makes the rule malformed (RFC 8955 §4.2). Only the rule
+  carries a length, so the decoder cannot skip to the next component.
+  Dropping the constraint could widen the match. An unknown component
+  in `MP_REACH_NLRI` resets the session. Check both peers' support before
+  sending a new type.
+- **A FlowSpec NLRI payload cannot exceed 4095 bytes.** The controller
+  API rejects a longer rule with `INVALID_ARGUMENT` on add or delete.
+  Check the encoded size, not the length of the request text. See the
+  [component limits](api.md#withdraw-a-flowspec-rule).
 - **MRT `originated_time` silently clamps to `u32::MAX`.** The MRT
   `TABLE_DUMP_V2` encoder clamps `originated_time` to `u32::MAX`
   instead of returning an error when the timestamp exceeds the 32-bit

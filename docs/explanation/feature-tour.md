@@ -115,8 +115,9 @@ dump + End-of-RIB when they connect; Adj-RIB-In/Out are live streams by
 design. Optional per-collector BMPv4 framing follows
 draft-ietf-grow-bmp-tlv-21 (pre-IANA; default stays BMP v3). Path Marking is
 temporarily unavailable because its draft type 5 collides with the base
-draft's Sequence Number assignment. Validated against pmacct, gobmp, and
-tshark at once (M81). The experimental `rbgp neighbor PEER replay-out`
+draft's Sequence Number assignment. Validated with pmacct and gobmp for the
+three v3 views; v4 framing was checked with tshark and a raw sink (M81).
+The experimental `rbgp neighbor PEER replay-out`
 reannounces one Established peer's current exportable unicast routes with
 terminal End-of-RIB markers, so eligible `rib_out_post` collectors can rebuild
 that peer's outbound view without a session reset; see the

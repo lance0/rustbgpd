@@ -569,7 +569,7 @@ walk the ordered Type 4 keys only.
 
 **Best-path: type-specific head + shared BGP body.** `evpn_tiebreak_simple` runs the least-preferred stale tier (local LLGR-stale or received `LLGR_STALE`; ordinary GR-stale keeps normal rank), then a Type-2-specific MAC Mobility head (sticky flag + sequence per RFC 7432 §15.1), then falls through to the same chain as unicast (LocalPref → AS_PATH → ORIGIN → MED → eBGP>iBGP → effective BGP Identifier → CLUSTER_LIST length → peer address, with a locally originated route ranked ahead of every received route at the identifier step). Type 1/4 DF-election tiebreaks are not implemented — the RR reflects, downstream VTEPs elect. Types 3/5 have no type-specific head.
 
-**Policy uses placeholder prefix.** EVPN `RouteContext` carries a synthesized `0.0.0.0/0` prefix — the existing context fields (extended communities, communities, AS_PATH, peer metadata) are what operators actually filter on. RT-based filtering works through the existing `match_community` clause. A dedicated `match_evpn_route_type` clause shipped in v0.11.0 and matches the RFC 7432 §7 / RFC 9136 route type directly.
+**Only Type 5 supplies a policy prefix.** Import and export policy see its actual IPv4 or IPv6 prefix. Types 1–4 have no prefix, so even a catch-all prefix list does not match them. Filter by route target (via `match_community`), community or `match_evpn_route_type` instead.
 
 **Next-hop preserved across reflection.** Outbound EVPN MP_REACH_NLRI carries the originating VTEP's loopback IP as next-hop, not the RR's address. This is what lets downstream VTEPs build VXLAN tunnels correctly — the RR is a control-plane waypoint, not a data-plane middlebox.
 
@@ -578,11 +578,10 @@ walk the ordered Type 4 keys only.
 ### What's deferred to future phases
 
 Phase 1 hardening (the RR enablement ladder in [evpn-enablement.md](../project/evpn-enablement.md))
-covers reflection of all five RFC 7432 route types, GR + LLGR + Enhanced
+covers reflection of all five route types (RFC 7432 Types 1–4 and RFC 9136 Type 5), GR + LLGR + Enhanced
 Route Refresh, MAC mobility / sticky preservation, multi-homing Type 4
-ES reflection (Type 1 EAD-per-EVI is wire-codec-tested but not gated
-end-to-end — FRR origination requires VLAN-aware bridge + SVI which is
-Phase 3 scope), scale validation (50k Type 2 + churn), and
+ES reflection (the separate M32b Type 1 EAD-per-EVI test uses synthetic
+routes, not FRR origination), scale validation (50k Type 2 + churn), and
 controller-driven injection for Type 2 / Type 3. What remains:
 
 - **VTEP mode:** local EVI / VRF / VNI state and kernel FDB MAC learning are
