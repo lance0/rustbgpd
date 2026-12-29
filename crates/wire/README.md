@@ -156,6 +156,50 @@ From the repository root, run the captured UPDATE decoder in
 `examples/decode_update.rs` with
 `cargo run -p rustbgpd-wire --example decode_update`.
 
+For RFC 7606 revised UPDATE handling, call `UpdateMessage::parse_revised`
+(a fatal `Err` is a session reset), take the strongest disposition from
+`revised.malformed`, and run
+`rustbgpd_wire::validate::validate_update_attributes` when the disposition is
+`None` or `AttributeDiscard`. Note the opposite boolean parameter polarity:
+`parse_revised` takes `is_ibgp`, while `validate_update_attributes` takes
+`is_ebgp`:
+
+```rust
+use rustbgpd_wire::validate::{ErrorDisposition, validate_update_attributes};
+use rustbgpd_wire::{PathAttribute, UpdateMessage};
+
+fn classify_update(update: &UpdateMessage, is_ibgp: bool) -> Option<ErrorDisposition> {
+    let revised = match update.parse_revised(true, is_ibgp, false, &[]) {
+        Ok(r) => r,
+        Err(_) => return Some(ErrorDisposition::SessionReset),
+    };
+    let mut disposition = revised.malformed.iter().map(|m| m.disposition).max();
+    if disposition < Some(ErrorDisposition::TreatAsWithdraw) {
+        let has_body_nlri = !revised.update.announced.is_empty();
+        let has_nlri = has_body_nlri
+            || revised
+                .update
+                .attributes
+                .iter()
+                .any(|a| matches!(a, PathAttribute::MpReachNlri(_)));
+        if let Err(err) = validate_update_attributes(
+            &revised.update.attributes,
+            has_nlri,
+            has_body_nlri,
+            !is_ibgp,
+        ) {
+            disposition = Some(disposition.map_or(err.disposition, |d| d.max(err.disposition)));
+        }
+    }
+    disposition
+}
+```
+
+`UpdateMessage::try_build` does not split large prefix slices against the
+session's maximum message size; check `UpdateMessage::encoded_len` and split
+prefixes into multiple messages before calling `encode_with_limit` or
+`BgpCodec`.
+
 Build and encode an OPEN message:
 
 ```rust
@@ -186,7 +230,9 @@ network, or I/O-util features; the application continues to own its socket
 and runtime.
 
 The example imports the framing traits directly, so declare `tokio-util`
-alongside the codec:
+alongside the codec (driving `tokio_util::codec::Framed` over a `TcpStream`
+with `StreamExt::next` and `SinkExt::send` also requires `futures-util` with
+`features = ["sink"]`):
 
 ```toml
 [dependencies]
@@ -194,6 +240,15 @@ rustbgpd-wire = { version = "0.31.0", features = ["tokio-codec"] }
 bytes = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
 ```
+
+### Cargo features
+
+- `tokio-codec` (default off) — enables `BgpCodec` and `BgpCodecError` for
+  `tokio_util::codec`.
+- `strict-encode-invariants` (default off) — adds debug-build assertions that
+  an encoded attribute list contains each attribute type code at most once.
+- `codec-allocation-diagnostics` (default off) — internal workspace diagnostic
+  feature; not part of the codec API.
 
 Extended Messages negotiation is directional. The capability this side
 advertises controls the inbound ceiling, while the peer's capability controls

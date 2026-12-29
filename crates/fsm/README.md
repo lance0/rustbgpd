@@ -23,6 +23,19 @@ without opening a socket. An embedding application owns I/O and timers: it turns
 transport and timer outcomes into `Event` values, handles each returned `Action`,
 and feeds the resulting outcomes back into the `Session`.
 
+Two lifecycle details matter for embedders:
+
+- **Reconnecting after teardown:** `Event::TcpConnectionFails` in `OpenConfirm`
+  or `Established` stops `TimerType::ConnectRetry` and returns to `Idle`
+  without arming a retry timer (RFC 4271 §8.2.2). To reconnect automatically,
+  schedule a delay when the session enters `Idle` and feed `Event::ManualStart`.
+- **Connection collision (RFC 4271 §6.8):** `Event` has no dedicated collision
+  variant. Keep inbound and outbound `Session` instances separate until OPEN
+  exchange, send `NotificationMessage::new(NotificationCode::Cease,
+  cease_subcode::CONNECTION_COLLISION_RESOLUTION, Bytes::new())` on the losing
+  socket, and drop the losing `Session` without feeding its close into the
+  surviving session.
+
 ## Design
 
 The FSM is intentionally isolated from all I/O concerns. The transport
@@ -93,7 +106,9 @@ wire decode results to its callers, so also read the
   and `connect_retry_secs`. The FSM does not validate local timer settings:
   it sends `hold_time` in OPEN as configured, and the embedding application
   enforces the RFC 4271 and RFC 9687 ranges, including a non-zero
-  `send_hold_time` greater than `hold_time`
+  `send_hold_time` greater than `hold_time`. `send_hold_time` is stored as
+  configuration metadata only; `rustbgpd-fsm` does not emit timer actions for
+  it, and the embedding transport enforces the RFC 9687 send-hold timer.
 - **`DEFAULT_HOLD_TIME`** / **`default_send_hold_time`** — the 90-second
   default hold time and the RFC 9687 §6 send-hold-time derivation (the
   greater of 8 minutes or twice the configured hold time), so embedders and

@@ -76,8 +76,10 @@ best-path selection and `rustbgpd-policy` exposes validation match conditions;
 those are workspace integrations, not capabilities supplied by this package.
 
 The crate's direct dependency set is `rustbgpd-wire`, `smallvec`, `socket2`, `thiserror`,
-`tokio`, `tracing`, and `rustc-hash`. Table construction and validation are
-synchronous. `RtrClient` and `VrpManager` require a Tokio runtime.
+`tokio`, `tracing`, and `rustc-hash`. `VrpTable` and `AspaTable` construction
+and lookups are synchronous and do not require starting a runtime, though
+`Cargo.toml` currently depends on `tokio` (with `full` features) and `socket2`
+unconditionally for `RtrClient` and `VrpManager`.
 
 ## Usage
 
@@ -126,9 +128,11 @@ Run the same example from the repository root:
 cargo run -p rustbgpd-rpki --example origin_validation
 ```
 
-Applications that run `RtrClient` or `VrpManager` also need Tokio features for
-their chosen runtime and for `tokio::sync::mpsc`. The client owns no runtime; it
-runs inside the task the application supplies.
+Applications that run `RtrClient` or `VrpManager` run them inside Tokio tasks
+the application spawns. `RtrClient::run` loops until aborted, and
+`VrpManager::run` consumes `self` and exits once every `CacheUpdateHandle`
+clone is dropped. Query live per-cache status through
+`CacheQueryHandle::list()`.
 
 ## Protocol support
 

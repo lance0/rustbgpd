@@ -649,6 +649,11 @@ impl VrpManager {
 
     /// Main event loop.
     ///
+    /// Consumes `self` and runs until every [`CacheUpdateHandle`] clone is
+    /// dropped (active [`CacheQueryHandle`] clones alone do not keep the actor
+    /// alive). Use [`CacheQueryHandle::list`] to inspect per-cache state while
+    /// the manager is running.
+    ///
     /// A panic while handling one of the [`CacheInventoryAttachment`]'s
     /// messages does not end the manager. Every update is built before
     /// any of it is installed, so the per-cache sets and the published
