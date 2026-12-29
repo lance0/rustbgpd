@@ -213,11 +213,16 @@ impl Reporter {
             status,
             detail: detail.into(),
         };
-        if !self.json && self.lost_output.is_none() {
-            self.lost_output = outln!("{}", check.human_text()).err();
-        }
+        self.line(&check.human_text());
         self.checks.push(check);
         Ok(())
+    }
+
+    /// Print one line of the live report.
+    fn line(&mut self, text: &str) {
+        if !self.json && self.lost_output.is_none() {
+            self.lost_output = output::print_line(text).err();
+        }
     }
 
     fn any_fail(&self) -> bool {
@@ -7043,17 +7048,12 @@ async fn run_with_deadlines(
     }
     .join("crash");
     if let Some(Err(reason)) = &local_dir {
-        if !opts.json {
-            outln!("skip  state-dir and crash checks: {reason}")?;
-        }
+        reporter.line(&format!("skip  state-dir and crash checks: {reason}"));
         sections.insert("crashes", format!("skipped: {reason}"));
     } else if !daemon_local {
-        if !opts.json {
-            outln!(
-                "skip  state-dir and crash checks: the daemon is remote; run doctor on the \
-                 daemon host"
-            )?;
-        }
+        reporter.line(
+            "skip  state-dir and crash checks: the daemon is remote; run doctor on the daemon host",
+        );
         sections.insert(
             "crashes",
             "skipped: remote daemon; run doctor on the daemon host for state-dir and crash \

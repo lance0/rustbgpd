@@ -16,7 +16,12 @@
   `FAILED_PRECONDITION`.
 - `RefreshOutbound`: a RIB that does not answer was `INTERNAL` and is now
   `UNAVAILABLE`. `ReplayOutbound`: a busy RIB, BMP queue or earlier replay was
-  `FAILED_PRECONDITION` and is now `UNAVAILABLE`.
+  `FAILED_PRECONDITION` and is now `UNAVAILABLE`. A replay that is not
+  scheduled within 5 seconds was `INTERNAL` and is now also `UNAVAILABLE`; the
+  collector's view may already be empty, so repeat the replay.
+- `SetGracefulShutdown`: a session that does not take the setting in time was
+  `INTERNAL` and is now `UNAVAILABLE`. The setting is stored as before, and
+  repeating the call is safe.
 - Policy, neighbor-set, chain and peer-group changes: a busy session or RIB was
   `FAILED_PRECONDITION` with `policy_preflight_rejected` or another `policy_*`
   code and is now `UNAVAILABLE`, with `policy_preflight_busy` for a busy

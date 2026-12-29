@@ -2297,7 +2297,8 @@ async fn replay_failure_before_reset_preserves_the_view() {
         );
     }
 
-    // A late answer is not a refusal: the peer manager reports it as INTERNAL.
+    // A late answer is not a refusal: the peer manager adds that the view
+    // may be empty.
     let (error, types) = fail_replay(ReplayFailure::RibSilent).await;
     assert_eq!(types, [0_u8; 0]);
     assert!(matches!(
@@ -2310,7 +2311,7 @@ async fn replay_failure_before_reset_preserves_the_view() {
 }
 
 /// However a replay ends once its budget is spent, the operator gets the
-/// timeout and its internal status, not a refusal.
+/// timeout, not a refusal or a session failure.
 #[tokio::test]
 async fn replay_ending_after_its_budget_reports_a_timeout() {
     let refusal = PeerCommandError::ReplayUnavailable("the operation expired".into());
@@ -2329,14 +2330,71 @@ async fn replay_ending_after_its_budget_reports_a_timeout() {
         }
         assert!(session.pending_replay.is_none(), "{case}");
         let error = response.await.unwrap().unwrap_err();
-        let PeerCommandError::CommandFailed(message) = error else {
-            panic!("{case}: a timeout is not a refusal: {error:?}");
-        };
-        assert_eq!(
-            message,
-            format!("replay_outbound timed out after 5s{EMPTY_VIEW}"),
-            "{case}"
+        assert!(
+            matches!(error, PeerCommandError::TimedOut { .. }),
+            "{case}: {error:?}"
         );
+        assert_eq!(error.to_string(), "replay_outbound timed out after 5s");
+    }
+}
+
+/// The advice to repeat a late replay holds: its own late answers change
+/// nothing, and the next replay resets the view and is scheduled.
+#[tokio::test(start_paused = true)]
+async fn a_replay_can_be_repeated_after_a_timeout() {
+    for late_reset in [false, true] {
+        let (mut session, _server) = established_rib_out_session().await;
+        let mut collector = ReplayCollector::attach(&mut session, 8).await;
+        let (bmp_tx, mut bmp_rx) = mpsc::channel(8);
+        session.bmp_tx = Some(bmp_tx);
+        let (rib_tx, mut rib_rx) = mpsc::channel(8);
+        session.rib_tx = rib_tx;
+        let (commands, receiver) = mpsc::channel(8);
+        session.commands = receiver;
+        let run = tokio::spawn(async move { session.run().await });
+
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let (reply, answer) = oneshot::channel();
+            commands
+                .try_send(PeerCommand::ReplayOutbound { reply })
+                .unwrap();
+            let begin = bmp_rx.recv().await.unwrap();
+            assert!(matches!(begin, BmpEvent::OutboundReplayBegin { .. }));
+            collector.events.send(begin).await.unwrap();
+            let Some(RibUpdate::ReplayPeerOutbound { reply, .. }) = rib_rx.recv().await else {
+                panic!("expected ReplayPeerOutbound");
+            };
+            if answers.is_empty() {
+                // The first replay runs out of time.
+                let mut reply = Some(reply);
+                let mut reset = None;
+                if late_reset {
+                    reply.take().unwrap().send(Ok(())).unwrap();
+                    reset = bmp_rx.recv().await;
+                }
+                let error = answer.await.unwrap().unwrap_err();
+                assert!(matches!(error, PeerCommandError::TimedOut { .. }));
+                if let Some(reply) = reply {
+                    assert!(reply.send(Ok(())).is_err(), "nobody waits for it");
+                }
+                if let Some(reset) = reset {
+                    collector.events.send(reset).await.unwrap();
+                }
+                assert_eq!(collector.message_types().await, [0_u8; 0]);
+                answers.push(Err(()));
+            } else {
+                reply.send(Ok(())).unwrap();
+                let reset = bmp_rx.recv().await.unwrap();
+                assert!(matches!(reset, BmpEvent::OutboundReplayReset { .. }));
+                collector.events.send(reset).await.unwrap();
+                answers.push(answer.await.unwrap().map_err(|_| ()));
+            }
+        }
+        assert_eq!(answers, [Err(()), Ok(())], "late_reset={late_reset}");
+        assert_eq!(collector.message_types().await, [2, 3]);
+        run.abort();
+        let _ = run.await;
     }
 }
 

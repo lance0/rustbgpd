@@ -2335,7 +2335,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             crate::peer_types::SetGshutError::PeerNotFound(peer) => {
                 Status::not_found(format!("peer {peer} not found"))
             }
-            crate::peer_types::SetGshutError::Internal(msg) => Status::internal(msg),
+            crate::peer_types::SetGshutError::Unavailable(msg) => Status::unavailable(msg),
         })?;
 
         Ok(Response::new(proto::SetGracefulShutdownResponse {}))
@@ -3796,10 +3796,10 @@ mod tests {
                 "peer 10.0.0.2 not found",
             ),
             (
-                crate::peer_types::SetGshutError::Internal(
+                crate::peer_types::SetGshutError::Unavailable(
                     "graceful-shutdown dispatch failed".to_owned(),
                 ),
-                tonic::Code::Internal,
+                tonic::Code::Unavailable,
                 "graceful-shutdown dispatch failed",
             ),
         ] {

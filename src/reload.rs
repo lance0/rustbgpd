@@ -13478,6 +13478,70 @@ tcp_ao = [
             }
         );
         assert!(diff.has_reload_applied_changes(), "hold_time applies");
+        // The neighbor's own entry agrees with the summary.
+        let impact = |diff: &config::ConfigDiff| {
+            let json = config::config_diff_json_value(diff);
+            let changes = &json["reload_applied"]["neighbors"]["changed"][0]["changes"];
+            let ao = (changes.as_array().unwrap().iter()).find(|c| c["field"] == "tcp_ao");
+            (
+                json["summary"]["restart_required"].clone(),
+                ao.unwrap()["impact"].clone(),
+            )
+        };
+        assert_eq!(impact(&diff), (false.into(), "hot_applied".into()));
+        let text = config::format_config_diff(&diff);
+        assert!(
+            text.contains("tcp_ao: <changed>  [live key rotation]"),
+            "{text}"
+        );
+        let mut transaction = diff;
+        transaction.expect_transaction_resets();
+        assert_eq!(
+            impact(&transaction),
+            (true.into(), "restart_required".into())
+        );
+    }
+
+    /// The `tcp_mss` pin keeps a protected neighbor that the file removes or
+    /// withholds one that it adds, so the planner has no rotation left to
+    /// run. A second neighbor's rotation still runs.
+    #[test]
+    fn diff_preview_plans_tcp_ao_after_the_tcp_mss_pin() {
+        let key = |id: u8| {
+            format!(
+                r#"{{ key = "k{id}", send_id = {id}, recv_id = {id}, algorithm = "hmac(sha256)" }}"#
+            )
+        };
+        let owner = format!(
+            "\n[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\ntcp_mss = 1200\ntcp_ao = {}\n",
+            key(1)
+        );
+        let base = |keys: &str| {
+            baseline_toml().replace(
+                "hold_time = 90",
+                &format!("hold_time = 90\ntcp_ao = {keys}"),
+            )
+        };
+        let (one, two) = (key(1), format!("[{}, {}]", key(1), key(2)));
+        let with_owner = |keys: &str| base(keys) + &owner;
+        for (old, new, rotates) in [
+            (with_owner(&one), base(&one), false),
+            (base(&one), with_owner(&one), false),
+            (with_owner(&one), base(&two), true),
+        ] {
+            let old = load_config_from_toml("ao-mss-old", &old);
+            let mut new = load_config_from_toml("ao-mss-new", &new);
+            let diff = config::diff_config_with(&old, &new, tcp_ao_live_rotation_candidate);
+            assert!(diff.neighbor_tcp_ao_changed && diff.tcp_mss_changed);
+            let families = config::SighupReloadFamilies::from_diff(&diff);
+            assert_eq!(families.tcp_ao, rotates);
+            let text = config::format_config_diff(&diff);
+            assert_eq!(text.contains("tcp_ao rotation"), rotates, "{text}");
+            // The same order as the reload itself.
+            config::pin_reload_tcp_mss(&mut new, &old);
+            let plan = prepare_tcp_ao_rotation_plan(&old, &new, &TcpAoRotationStatus::default());
+            assert_eq!(matches!(plan, Ok(TcpAoReloadPlan::Rotation(_))), rotates);
+        }
     }
 
     #[test]

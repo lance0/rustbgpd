@@ -3260,7 +3260,7 @@ impl BgpMetrics {
         let selection_deferral_active = IntGaugeVec::new(
             Opts::new(
                 "bgp_selection_deferral_active",
-                "Whether a planned restart still holds an address family (1 = held), until no peer blocks it and the release of its routes has finished.",
+                "Whether a planned restart still holds an address family (1 = held). It ends once no peer blocks it and the pages of the last source are done, or at the selection-deferral deadline.",
             ),
             &["family"],
         )

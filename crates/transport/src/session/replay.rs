@@ -24,16 +24,16 @@ fn timed_out() -> PeerCommandError {
 }
 
 /// Cancel the failed `replay`, then name the collector consequence if BMP may
-/// have cleared a view for it. Both arms keep the gRPC status the bare error
-/// maps to. Whatever ends a replay after its budget is spent is a timeout:
+/// have cleared a view for it. The peer manager adds that text to a timeout,
+/// so that its own deadline and this one read the same. Whatever ends a replay after its budget is spent is a timeout:
 /// BMP and the RIB refuse an expired token as if it had been canceled.
 fn cancel_and_explain(replay: &BmpReplay, error: PeerCommandError) -> PeerCommandError {
-    let error = if replay.is_expired() {
-        timed_out()
-    } else {
-        error
-    };
-    if !replay.cancel_and_check_view_reset() {
+    let expired = replay.is_expired();
+    let view_reset = replay.cancel_and_check_view_reset();
+    if expired || matches!(error, PeerCommandError::TimedOut { .. }) {
+        return timed_out();
+    }
+    if !view_reset {
         return error;
     }
     let message = format!(

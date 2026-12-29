@@ -925,7 +925,9 @@ return the members in this order, so that they always have a path:
    member receives the incumbent's routes before you change `rustbgpd`.
 2. **Stop advertising from `rustbgpd`.** There are two ways:
    - **Keep the session, send nothing.** Both BGP sessions stay up, so diffs and
-     `rbgp doctor` remain available:
+     `rbgp doctor` remain available. If the neighbor has
+     `[[neighbors.export_policy]]` entries, copy them first: this command deletes
+     them from the config.
 
      ```bash
      rbgp policy chain set-export --neighbor <member> shadow-receive-only
@@ -951,7 +953,11 @@ Once the cause is fixed, undo the step you chose:
 - After `set-export`, run `rbgp policy chain clear-export --neighbor <member>`
   if the member inherited its chain from a peer group or the global chain. If
   it had its own chain, set that one again with `set-export`: clearing it can
-  leave the export unfiltered.
+  leave the export unfiltered. If it had `[[neighbors.export_policy]]` entries,
+  do not clear the chain either. In the config, delete the neighbor's
+  `export_policy_chain` and `export_policy = []` lines, put your copy of the
+  entries at the end of that neighbor, run `rustbgpd --check`, then
+  `rbgp reload`. The session stays up.
 - After `disable`, remove `admin_down`, reload, and run
   `rbgp neighbor <member> enable` if it is still disabled.
 

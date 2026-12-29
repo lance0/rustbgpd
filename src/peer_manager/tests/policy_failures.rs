@@ -2331,8 +2331,8 @@ async fn replay_outbound_scheduling_reply_is_bounded() {
     let error = replay_outbound_result(&mut mgr, key(address))
         .await
         .unwrap_err();
-    let rustbgpd_api::peer_types::OutboundRefreshError::Internal(message) = error else {
-        panic!("a timeout is not a refusal: {error:?}");
+    let rustbgpd_api::peer_types::OutboundRefreshError::Unavailable(message) = error else {
+        panic!("a timeout asks for a repeat: {error:?}");
     };
     assert!(message.contains("timed out after 5s"), "{message}");
     assert!(

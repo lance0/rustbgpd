@@ -28,12 +28,12 @@ or a combination of `rib` filters. Those errors use the command's error code,
 
 With `--json`, a failed request leaves stdout empty and prints the error on
 stderr. A result document can still come with a nonzero exit code: the codes
-`2` and `3` above except a refused `config import`, `4` from `policy check`
-when a lint is denied, `1` from the diff commands, `1` from `policy check`,
-`policy test` or `policy compare` when the policy does not compile, and `1`
-from `policy explain --direction import` without an answer
-(`cache_disabled` or `no_session`). A closed stdout, as in `rbgp rib | head`, ends the command with
-its error code and no message.
+`2`, `3` and `4` above except a refused `config import`, `1` from the diff
+commands, `1` from `policy check`, `policy test` or `policy compare` when the
+policy does not compile, and `1` from `policy explain --direction import`
+without an answer (`cache_disabled` or `no_session`). A closed stdout, as in
+`rbgp rib | head`, ends the command with its error code and no message;
+`doctor` still saves its bundle and prints the path on stderr.
 
 `rbgp shutdown`, a global policy-chain change, and an all-peers `rbgp gshut`
 change every session at once. When stdin and stdout are both terminals, they

@@ -84,7 +84,8 @@ def reads(lab):
             except grpc.RpcError as e:
                 # Absent keys and disabled optional services still have to answer.
                 # So does a check whose cache has not delivered its first table.
-                waiting = "no authoritative" in (e.details() or "")
+                waiting = (e.code() == grpc.StatusCode.UNAVAILABLE
+                           and "no authoritative" in (e.details() or ""))
                 if not waiting and e.code() not in (
                         grpc.StatusCode.NOT_FOUND, grpc.StatusCode.FAILED_PRECONDITION,
                         grpc.StatusCode.UNIMPLEMENTED):

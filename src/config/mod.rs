@@ -3596,8 +3596,8 @@ pub struct ConfigDiff {
     pub neighbor_tcp_ao_pinned: bool,
     /// Changed fields and definitions held by the static pin, never their values.
     pub neighbor_tcp_ao_held: Vec<String>,
-    /// As [`Self::neighbor_tcp_ao_pinned`], for protected dynamic ranges.
-    pub dynamic_tcp_ao_pinned: bool,
+    /// The reload planner accepts the TCP-AO edits as one live rotation.
+    pub tcp_ao_live_rotation: bool,
     /// The post-pin candidate SIGHUP would validate failed; the reload refuses
     /// it with this message, so `--diff` must not report the edit as applied.
     pub reload_validation_error: Option<String>,
@@ -4027,10 +4027,23 @@ impl ConfigDiff {
     /// The planner accepts one ordered generation across all owners or pins
     /// the changed keyrings. Only SIGHUP can execute a live generation.
     fn live_tcp_ao_rotation(&self) -> bool {
-        !self.applied_by_transaction
-            && !self.neighbor_tcp_ao_pinned
-            && !self.dynamic_tcp_ao_pinned
-            && (self.neighbor_tcp_ao_changed || self.dynamic_neighbor_tcp_ao_changed)
+        self.tcp_ao_live_rotation && !self.applied_by_transaction
+    }
+
+    /// Give the `tcp_ao` change of every neighbor the impact it has here.
+    fn set_tcp_ao_impact(&mut self) {
+        let (impact, annotation) = if self.live_tcp_ao_rotation() {
+            (ConfigFieldImpact::HotApplied, "live key rotation")
+        } else {
+            (ConfigFieldImpact::RestartRequired, "restart required")
+        };
+        for change in (self.neighbors.changed.iter_mut())
+            .flat_map(|neighbor| &mut neighbor.changes)
+            .filter(|change| change.field == "tcp_ao")
+        {
+            change.impact = Some(impact);
+            change.annotation = Some(annotation);
+        }
     }
 
     /// Changes that SIGHUP will actually reconcile: neighbor
@@ -4207,6 +4220,7 @@ impl ConfigDiff {
     /// policy move.
     pub fn expect_transaction_resets(&mut self) {
         self.applied_by_transaction = true;
+        self.set_tcp_ao_impact();
     }
 }
 
@@ -6649,24 +6663,23 @@ pub fn diff_config_with(
     // successfully committed ordered live rotation is the one TCP-AO shape
     // SIGHUP does not pin; share that eligibility check so `--diff` routes and
     // reports the edit instead of a startup pin.
-    let tcp_ao_live_rotation = live_rotation(old, new);
+    // The planner sees the candidate after the tcp_mss pins, so a protected
+    // neighbor that they keep is no longer added or removed.
+    let mut reload_new = new.clone();
+    pin_unreconciled_daemon_runtime_fields(&mut reload_new, old);
+    // `tcp_mss_changed` keeps the raw difference.
+    pin_reload_tcp_mss(&mut reload_new, old);
+    let tcp_ao_live_rotation = live_rotation(old, &reload_new);
     let mut dynamic_reload_new = new.clone();
-    let dynamic_tcp_ao_pinned = if tcp_ao_live_rotation {
-        false
-    } else {
-        pin_dynamic_tcp_ao_startup_only(&mut dynamic_reload_new, old) != Ok(0)
-    };
+    if !tcp_ao_live_rotation {
+        // `dynamic_pin_error` below reports a refusal.
+        let _ = pin_dynamic_tcp_ao_startup_only(&mut dynamic_reload_new, old);
+    }
     let dynamic_neighbors_reload_applied_changed =
         dynamic_ranges_changed_apart_from_bfd(old, &dynamic_reload_new);
     let tcp_mss_changed = tcp_mss_restart_required_changed(old, new);
     let bfd_changed = !bfd_profiles_equal(&old.bfd_profiles, &new.bfd_profiles);
     let bfd_members_changed = bfd_member_attachments_changed(old, new);
-    let mut reload_new = new.clone();
-    pin_unreconciled_daemon_runtime_fields(&mut reload_new, old);
-    // The same tcp_mss pins as SIGHUP, before the TCP-AO passes, so the route
-    // and the reset summary follow execution; `tcp_mss_changed` keeps the raw
-    // difference.
-    pin_reload_tcp_mss(&mut reload_new, old);
     let neighbor_tcp_ao_held = if tcp_ao_live_rotation {
         Vec::new()
     } else {
@@ -6825,7 +6838,7 @@ pub fn diff_config_with(
         global_changes,
         neighbor_tcp_ao_pinned: !neighbor_tcp_ao_held.is_empty(),
         neighbor_tcp_ao_held,
-        dynamic_tcp_ao_pinned,
+        tcp_ao_live_rotation,
         reload_validation_error,
         config_epoch_changed: old_epoch.effective != new_epoch.effective,
         config_epoch,
@@ -6875,6 +6888,7 @@ pub fn diff_config_with(
         applied_by_transaction: false,
         listener_auth_roster_changed,
     };
+    diff.set_tcp_ao_impact();
     diff.sighup_route = match &diff.reload_validation_error {
         Some(error) => SighupReloadRoute::Rejected {
             reasons: vec![format!("reload.validate: {error}")],
