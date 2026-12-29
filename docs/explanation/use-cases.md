@@ -759,8 +759,9 @@ capacity for thousands of VTEPs. See the
 - **GR / LLGR for EVPN** — VTEP restart no longer flaps the rest of
   the fabric: routes are marked stale on `PeerGracefulRestart`,
   promoted to `LLGR_STALE` on GR timer expiry per RFC 9494, and
-  swept on EoR. Enhanced Route Refresh tracks unreplaced EVPN keys
-  in `refresh_stale_evpn` and withdraws them on BoRR/EoRR.
+  swept on EoR. Enhanced Route Refresh marks EVPN routes stale at the
+  start of a refresh (BoRR). It withdraws routes the peer has not replaced
+  at the end of the refresh (EoRR) or after five minutes.
 - **VXLAN encapsulation via RFC 8365** — the BGP Encapsulation extended
   community is decoded and preserved across reflection; `rbgp evpn`
   surfaces `encap=vxlan` for operator visibility.
@@ -823,8 +824,9 @@ than reflected; see the
   MAC-churn soak and the M37 local-origination 24 h MAC-churn soak
   passed clean), RFC 7432 §14 aliasing receive-side projection, and
   RFC 7432 §8.4 receive-side EAD-per-ES mass-withdraw filtering.
-- **VXLAN data plane** — kernel VXLAN interfaces + bridge setup is the
-  VTEP's job.
+- **VXLAN data plane** — create the Linux bridge and VXLAN interfaces
+  yourself or configure [managed devices](../reference/configuration.md#managed_netdevs)
+  to have rustbgpd create them.
 - **IRB / L3VNI / Type 5 dataplane** — EVPN symmetric IRB
   (Type-5 / L3VNI), Interface-less, shipped end-to-end in v0.18.0 (ADR-0058):
   `[[evpn_ip_vrfs]]` config schema, `IpVrfStatus` readiness probe,

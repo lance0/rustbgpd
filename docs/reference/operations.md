@@ -332,19 +332,45 @@ these are things to look at, not failures. These conditions are counted today:
    sets one: `ipv6_disabled`, `link_local_missing`, `link_local_tentative`,
    `link_local_dad_failed`, `ra_default_route` (Router Advertisements can
    install a default route outside BGP), or `ipv6_state_unavailable`;
-10. a peer group or `[[neighbors]]` entry that sets `gr_peer_restart_time_max`,
-    `gr_stale_routes_time` or a non-zero `llgr_stale_time` while its
-    `graceful_restart` is `false` (for a neighbor, the value after peer-group
-    inheritance), so the timers have no effect;
+10. a peer group or `[[neighbors]]` entry with a non-default setting that its
+    sessions ignore:
+    - `gr_restart_time`, `gr_peer_restart_time_max`, `gr_stale_routes_time`
+      or `llgr_stale_time` while `graceful_restart` is `false`;
+    - `max_prefix_action` or `max_prefix_restart_seconds` with no inbound
+      prefix limit and no enabled Add-Path receive limit, or
+      `max_prefix_warning_percent` with no inbound prefix limit;
+    - `add_path.send_max` or `receive_max` without the matching `send` or
+      `receive` mode;
+    - `send_non_transitive_extended_communities`,
+      `accept_origin_validation_state`, `interpret_rfc1997` or
+      `fast_external_failover` where they have no effect: on an iBGP session
+      (the first two also on a route-server client).
+
+    A peer-group key is reported only when every inheriting neighbor and
+    dynamic range ignores it; default-equal values are not reported;
 11. a certificate in `tls_client_ca_file` whose issuer and subject differ,
     when `tls_client_crl_file` is set. The daemon treats it as a trust anchor,
-    which a CRL cannot revoke.
+    which a CRL cannot revoke;
+12. an EVPN IP-VRF with `overlay_index_mode = "esi"`: its Type 5 routes use an
+    Ethernet Segment index that no tested or documented receiver forwards;
+13. settings that have no effect in the current configuration:
+    `install_blackhole_discard` and the blackhole discard tuning keys unless
+    `honor_blackhole` and `install_blackhole_discard` are both `true`;
+    `multipath_relax` or `link_bandwidth_weighted` with no `[[fib_tables]]`
+    entry installing more than one path; non-default `[inbound_admission]`
+    tuning with `enabled = false`; non-default `[rpki] max_records_*` with no
+    cache server; positive `tls_expiry_warning_seconds` without an enabled
+    gRPC TCP listener that has a `tls_cert_file`;
+14. a TOML export policy that sets next-hop self on IPv6 unicast routes toward
+    a neighbor on IPv4 transport with no `local_ipv6_nexthop`, when the
+    session otherwise keeps the received next hop.
 
 `<n>` counts one warning per eBGP boundary in condition 1, per expiry kind in
 condition 4, per file in condition 5, per interface finding in condition 9,
-per peer group or neighbor in condition 10 and per certificate in condition 11.
+per peer group or neighbor and category in condition 10, per certificate in
+condition 11 and per category in condition 13. Conditions 2, 3, 6, 7, 8, 12
+and 14 count once each, however many neighbors or VRFs they name.
 A single server certificate can trigger both `server_leaf` and `server_bundle_min`.
-Conditions 2, 3, 6, 7 and 8 count once each, however many neighbors they name.
 
 All are legitimate configurations and none is rejected; none should reach
 production unnoticed.
@@ -5917,11 +5943,21 @@ rbgp dynamic-neighbor delete 10.0.0.0/24
 
 Adds or removes `[[dynamic_neighbors]]` accept-prefix ranges without a
 restart (`AddDynamicNeighbor` / `DeleteDynamicNeighbor`, tier `mutating`).
-`add` validates exactly like config load: the peer group must exist and must
-not enable BFD, the prefix must be valid, and the effective prefix must not
-duplicate an existing range. `delete` stops *future* accepts only —
-already-established dynamic peers keep running and drain when they next
-return to Idle. Omitting `--remote-asn` uses the accept-any sentinel (`remote_asn = 0`);
+`add` checks the peer group, prefix, duplicates, peer modes, families and
+route-flap dampening. It also refuses:
+
+- a group with `tcp_mss`, `md5_password`, `ttl_security = true` or BFD enabled.
+  Dynamic ranges do not inherit BFD. Set `bfd` on the range in the config file;
+- a range overlapping a TCP-AO or MD5-protected range or containing a static
+  TCP-AO neighbor;
+- a range that would enable route reflection by deriving a cluster ID.
+
+`delete` stops future accepts. Established peers stay up until they return to
+Idle. To remove a range with BFD, MD5 or TTL security, edit the config file
+and reload. Removing a TCP-AO range or one with `tcp_mss` requires a restart.
+
+Omitting `--remote-asn` uses the accept-any
+sentinel (`remote_asn = 0`);
 once a peer is accepted, operational state surfaces the ASN learned from the
 peer's OPEN. Changes persist to the TOML file (atomic write) before the RPC
 returns and survive a restart.
@@ -6052,7 +6088,7 @@ Each result reports an outcome:
 |---|---|
 | `permit` / `deny` | The chain admitted / rejected the prefix; a `deny` is explainable even though it never reached the RIB. |
 | `withdrawn` | Was permitted, then withdrawn by the peer (tombstone; policy context dropped). |
-| `evicted` | Was cached but pushed out by the per-peer cap — raise `cache_size`. Every evicted key is remembered until session reset, so an evicted prefix never answers `not_seen`. |
+| `evicted` | Was cached but pushed out by the per-peer cap — raise `cache_size`. Evicted keys are remembered up to 2,097,152 per session; past that cap every unknown key answers `evicted`, so it does not claim `not_seen` for a key that may have been evicted. |
 | `stale` | A decision exists but the peer's import policy has changed since; the historical decision is shown with its original generation. |
 | `not_seen` | The peer hasn't advertised this prefix on the current session (cache resets on flap / restart). This is an evaluated answer: the session is live and the cache is enabled. |
 | `cache_disabled` | The session records no decisions (`[policy.explain] enabled = false`). The CLI renders this as an error with a config hint and exits nonzero — it is never folded into `not_seen`. |

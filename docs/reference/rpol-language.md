@@ -739,7 +739,7 @@ policy customer-in(lp: u32, pfx: prefix-set, tag: community, nh: ip) {
 |---|---|---|
 | `u32` | an integer | anywhere a u32 is expected: `set local-pref lp`, `route.local-pref >= lp`, `route.as-path contains asn`, a `prepend` operand or count |
 | `prefix-set` | a prefix-set or prefix dataset name | `route.prefix in pfx` |
-| `community-set` | a community-set or community dataset name | `route.communities in tags` (and the large/extended lists, and `route.any-community in tags`), `<binding> in tags`, and `remove community in tags` / `not in tags` and `remove any-community in tags` (a community-set argument gets the member checks a named set gets; a dataset argument is read at runtime, as in [Removing by set membership](#removing-by-set-membership)) |
+| `community-set` | a community-set or community dataset name | `route.communities in tags` (and the large/extended lists, and `route.any-community in tags`), `<binding> in tags`, and `remove community in tags` / `not in tags` and `remove any-community in tags` (a community-set parameter passed to a kind-specific `remove community in` / `not in` gets the member checks a named set gets; a community-set parameter in a probe, or a dataset argument, filters by kind at runtime, as in [Removing by set membership](#removing-by-set-membership)) |
 | `asn-set` | an asn-set or ASN dataset name | `route.origin-as in origins`, `peer.asn in origins`, `<binding> in origins` |
 | `community` | a standard community, `65000:100` or a well-known name such as `NO_EXPORT` | `route.communities has tag`, `add community tag`, `remove community tag`, `tag in tags`, and as a community value (`let t = tag`, `c == tag`) |
 | `ip` | an IPv4 or IPv6 address | `set next-hop nh`, `route.next-hop == nh`, `peer.address == nh` |
@@ -1138,11 +1138,10 @@ frame): slot assignment is a pure function of the source
 still diff as no-ops), sibling scopes reuse slots, and the frame is a
 lazily-materialized stack array — policies without bindings pay
 nothing, and no evaluation ever heap-allocates for bindings. The
-**65th `let` in one scope is a compile error** at its span. The cost
-DP charges each binding its initializer cost plus one slot step; each
-read costs one step, so factoring a repeated subexpression through a
-`let` is never more expensive than inlining it (and evaluates
-identically — pinned by test).
+**65th `let` in one scope is a compile error** at its span. A binding costs
+the initializer plus one step to store the value and one per read. Reusing
+a complex expression can save steps. Reading a field twice costs two steps
+inline but four with a binding.
 
 **`apply` restriction.** A policy that declares `let` bindings cannot
 be a target of `apply` this slice: `apply` inlines its target as a
@@ -1173,10 +1172,11 @@ policy pad-med {
 ```
 
 **Update-group note.** A binding whose initializer reads `peer.asn`
-reads peer identity — even if the value is never used, an unknown
-peer ASN already denies — so it keeps its peers out of shared update
-groups, exactly like a `peer.asn` guard operand. Bindings over route
-fields alone never disqualify grouping.
+reads peer identity, even if the value is never used, so it keeps its
+peers out of shared update groups, exactly like a `peer.asn` guard
+operand. Bindings over route fields alone never disqualify grouping.
+When the peer ASN is unknown, a condition on the binding is false and
+an action that needs it denies the route.
 
 ### Loops — `for`
 
@@ -1682,7 +1682,7 @@ to the loop term, like any loop body.
 | `remove community in scrub` / `remove community not in allow` | every arrived community of that kind that is (or, with `not in`, is not) a member of the community-set; `large-community` and `ext-community` likewise (see below) |
 | `remove any-community in twins` | every arrived community, of any kind, that is a member of a set that mixes kinds (`in` only) |
 | `add ext-community RT:65001:100` / `remove ...` | extended communities (`RT:`, `RO:`, `OV_*`, `LB:`, `COLOR:` or eight raw octets in hex) |
-| `prepend as <asn> <count>` | prepend `<count>` copies of `<asn>` (ASN: 1–4294967295; count: literal 1–255); prepends accumulate, each later one to the left, up to 255 ASNs per route (see below) |
+| `prepend as <asn> <count>` | prepend `<count>` copies of `<asn>` (ASN: 1–4294967295; count: 1–255, literal or u32 parameter); prepends accumulate, each later one to the left, up to 255 ASNs per route (see below) |
 | `prepend as self\|peer\|origin\|path-first <count>` | prepend a computed ASN (see below) |
 
 Literal AS 0 is a compile error. A parameter that resolves to AS 0 in a
@@ -2110,7 +2110,7 @@ The supported kinds are also the closed `kind` vocabulary of
 
 | Kind | Runtime cause |
 |---|---|
-| `absent-operand` | An action needs a missing origin AS or peer ASN. |
+| `absent-operand` | An action needs a missing `route.origin-as`, `route.as-path.first`, `route.as-path.unique-len`, or `peer.asn`. |
 | `absent-prepend-operand` | A computed prepend operand is missing or zero. |
 | `loop-limit-exceeded` | A loop exceeds the per-loop iteration cap. |
 | `fuel-exhausted` | Evaluation exhausts its work budget. |
@@ -2660,8 +2660,9 @@ Attributes changed (showing 1 of 1):
   `--all`, `--family` and `--dataset` work as for `policy test`, and the
   two commands share its concurrency limit and 60 s walk deadline.
 - Only policy chains are compared. Native egress steps (split horizon, iBGP
-  and route-reflector rules, RS control communities, OTC, NO_EXPORT, ORF,
-  family negotiation) apply to neither side, so a count can include routes
+  and route-reflector rules, RS control communities, OTC, NO_EXPORT and
+  NO_ADVERTISE, ORF, family negotiation, LLGR restrictions, and conditional
+  advertisements) apply to neither side, so a count can include routes
   those steps withhold from the peer anyway. Use
   `rbgp rib --prefix P advertised PEER --explain` for the full export ladder
   of one route.
@@ -2715,6 +2716,7 @@ surfaces (ADR-0073 / ADR-0096 Decision 3.3):
   import policy explain — peer 10.0.0.2 prefix 10.10.1.0/24 (policy generation 3)
     permit
       decision: no policy rejected; chain default permit
+      ...
       statements:
         [0] policy customer-in(200) term customer-routes permit  match: guard route.prefix in customers  set: local_pref 100 -> 200
           term rpki-guard: route.rpki == invalid => reject [not matched]
@@ -3848,10 +3850,9 @@ settles these cases:
 No `while` and no unbounded iteration of any kind — `for`
 iterates finite sources only, capped and fuel-metered. No
 user-defined types, no maps (safety is total by construction —
-ADR-0096 Decision 2). `if` nests at most four levels
-deep (use `else if` or split the term; joining conditions with `&&` works
-only where no operand can fail closed, since `&&` operands may evaluate in
-either order). No
+ADR-0096 Decision 2). `if` nests at most four levels deep (use `else if`
+or split the term). `&&`, `||` and `!` combine conditions normally; see
+[Conditions never fail](#conditions-never-fail). No
 mutable state of any kind — `let` bindings are immutable, and reads never
 observe staged `set` writes (read-back would break memoization and
 needs its own ADR). EVPN route type takes only an integer literal

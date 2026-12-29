@@ -317,11 +317,10 @@ JSON includes `trace_superseded_by_dataset: true` in this case.
 
 `cache_size` (default 4096) is **per session**, and both settings are
 global — there is no per-peer or per-group override. At the default
-size retention is **partial-table**: a peer announcing more than 4096
-distinct prefixes keeps the cache saturated, so a query for an
-arbitrary prefix of theirs answers `evicted` rather than a decision
-(never `not_seen`: every evicted key is remembered until session reset). The
-answer ends with the session's eviction count and `cache_size`.
+size retention is **partial-table**: if a peer announces more than 4096
+distinct prefixes, a query for an older prefix may return `evicted`
+instead of a decision. The answer ends with the session's eviction count
+and `cache_size`.
 `cache_size` is not a byte limit. The default cache measured about 370 B
 per entry including the index with one prefix, four ASNs, four communities
 and no edits per UPDATE. With one prefix per near-full UPDATE, community

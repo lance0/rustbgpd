@@ -17,13 +17,13 @@ newer. Release-by-release crate changes are recorded in the
   leaves the query unanswered until the transaction deadline before accepting
   v2. Before a cache accepts v2, or after a prior fallback cleared the v2
   epoch, those failures can trigger that fallback; while a v2 epoch is held,
-  only error code 4 does. After a fallback it tries v2 again at the first refresh
-  at least one hour later; a refused probe returns to v1 and keeps the held
-  data. Version 2 rejects IPv4 and IPv6 Prefix PDUs with
-  nonzero host bits as corrupt data; RFC 8210 v1 continues to accept those
-  host bits. Prefix PDUs with a wrong PDU length (the fixed 20- or 32-octet
-  sizes) or an invalid prefix-length or max-length share the same fatal code-0
-  flush disposition on either version.
+  only error code 4 does. After a fallback it tries v2 again at the first
+  refresh at least one hour later, or sooner if held data expires first; a
+  refused probe returns to v1 and keeps the held data. Version 2 rejects IPv4
+  and IPv6 Prefix PDUs with nonzero host bits as corrupt data; RFC 8210 v1
+  continues to accept those host bits. Prefix PDUs with a wrong PDU length
+  (the fixed 20- or 32-octet sizes) or an invalid prefix-length or max-length
+  share the same fatal code-0 flush disposition on either version.
   `RtrClientConfig::max_expire_interval` adds an
   optional operator freshness ceiling: it clamps both the configured
   `expire_interval` and a cache-advertised End of Data expire down, never raises

@@ -328,26 +328,38 @@ Neighbor add/delete mutations made via gRPC are persisted back to the config fil
 
 ### Error and Event Philosophy
 
-Every operationally significant event emits a structured log entry with typed fields:
+With `log_format = "json"`, look under `fields` for the message and its
+details. These excerpts show a session coming up and a later shutdown:
 
 ```json
 {
-  "event": "notification_sent",
-  "peer": "198.51.100.1",
-  "code": 3,
-  "subcode": 1,
-  "description": "UPDATE Message Error / Malformed Attribute List",
-  "timestamp": "2026-02-27T14:30:00Z"
+  "timestamp": "2026-12-28T14:30:00.000000Z",
+  "level": "INFO",
+  "fields": {
+    "message": "session state changed",
+    "peer": "198.51.100.1",
+    "session_id": 2,
+    "from": "open_confirm",
+    "to": "established"
+  },
+  "target": "rustbgpd_transport::session::fsm"
 }
 ```
 
 ```json
 {
-  "event": "session_state_change",
-  "peer": "198.51.100.1",
-  "from": "OpenConfirm",
-  "to": "Established",
-  "timestamp": "2026-02-27T14:30:01Z"
+  "timestamp": "2026-12-28T14:30:01.000000Z",
+  "level": "INFO",
+  "fields": {
+    "message": "BGP NOTIFICATION",
+    "peer": "198.51.100.1",
+    "session_id": 2,
+    "direction": "sent",
+    "code": 6,
+    "subcode": 2,
+    "description": "Administrative Shutdown"
+  },
+  "target": "rustbgpd_transport::session::fsm"
 }
 ```
 
@@ -674,10 +686,10 @@ containerlab is the test harness — not "where feasible," but the default. Ever
 
 Run them per crate — `cd` into the owning crate and use `cargo fuzz list` /
 `cargo fuzz run <target>` on the pinned nightly. Tracked seed corpora live
-under each crate's `fuzz/seeds/<target>/`; `evpn` `parse_rt`, `mrt`
-`snapshot_reader_drain`, and `policy` `compile_chain` and `explain_walk` have
-none and start from an empty corpus. The repo-root `fuzz/` directory is
-OSS-Fuzz build scaffolding, not a runnable target set.
+under each crate's `fuzz/seeds/<target>/`; `evpn` `parse_rt` and `policy`
+`compile_chain` and `explain_walk` have none and start from an empty corpus.
+The repo-root `fuzz/` directory is OSS-Fuzz build scaffolding, not a runnable
+target set.
 
 All 13 wire targets have tracked roots. The scheduled workflow can reuse one
 versioned `main`-lineage corpus, but cached bytes are staged outside the

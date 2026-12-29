@@ -177,18 +177,24 @@ runs both routers in containers.
 
 ## 3. Validate and run
 
-`rustbgpd` refuses to start when its BGP listener cannot bind on either address
-family. With the `lab` profile's `listen_port = 179`, an unprivileged run exits
-immediately with `Permission denied`. Before starting the daemon, choose one:
+`rustbgpd` refuses to start when it cannot bind a BGP listener: neither default
+wildcard address family binds, or any explicitly configured endpoint fails.
+With the `lab` profile's `listen_port = 179`, an unprivileged run exits
+immediately with `Permission denied` unless the host's
+`net.ipv4.ip_unprivileged_port_start` allows that port or the binary has
+`CAP_NET_BIND_SERVICE`.
 
-- Run as root, or grant the binary `cap_net_bind_service`
-  (`sudo setcap cap_net_bind_service=+ep $(command -v rustbgpd)`).
-- For an unprivileged lab run, switch `listen_port` to a port >= 1024 (the test
-  peer still connects because `rustbgpd` dials it on TCP/179):
+For a non-root lab, switch `listen_port` to a port >= 1024. The test peer still
+connects because `rustbgpd` dials it on TCP/179:
 
 ```bash
 sed -i 's/^listen_port = 179/listen_port = 1179/' config.toml
 ```
+
+Alternatively, grant the binary `cap_net_bind_service`
+(`sudo setcap cap_net_bind_service=+ep $(command -v rustbgpd)`). Run the daemon
+and `rbgp` as the same user: a daemon started as root creates a root-owned
+socket that a normal user cannot open.
 
 Then validate, preview a reload diff, and start the daemon:
 
@@ -431,7 +437,7 @@ descriptors at scale.
 
 Verify from the host over the published metrics port, and drive `rbgp` with
 `docker exec` — the gRPC socket is a Unix socket inside the container, and the
-runtime image is the only place an `rbgp` binary exists:
+container's `rbgp` reaches it directly:
 
 ```bash
 curl -fsS http://127.0.0.1:9179/livez    # ok

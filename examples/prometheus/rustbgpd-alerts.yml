@@ -441,7 +441,8 @@ groups:
             The inbound max-prefix blocking gauge for {{ $labels.peer }}
             ({{ $labels.family }}, {{ $labels.stage }}) on {{ $labels.instance }} has remained 1
             for 5 minutes; net-new prefixes from this peer are withheld until
-            its usage falls back under the bound.
+            its usage falls back under the bound (with retain_pre_policy, until
+            no kept route is withheld by an accepted-prefix bound).
 
       - alert: BgpMaxPrefixNearLimit
         # Limit series exist only for finite configured bounds. Unlimited
@@ -669,9 +670,10 @@ groups:
             {{ $labels.cache }} for 15 minutes. While this cache's
             bgp_rpki_cache_end_of_data_ready is 1, its last accepted
             contribution is still used for validation until its original
-            deadline unless replaced or flushed first. At 0 it
-            was flushed or expired and no longer contributes. Run rbgp rpki
-            caches for its state and age, and check the cache and the path to it.
+            deadline unless replaced or flushed first. At 0 it has no usable
+            retained contribution: the cache has not yet delivered one, or it
+            was flushed or expired. Run rbgp rpki caches for its state and age,
+            and check the cache and the path to it.
 
       - alert: RpkiCacheDataNearExpiry
         # Freshness, not connectivity: the retained contribution has gone
@@ -991,8 +993,9 @@ groups:
 
       - alert: BgpOutboundRouteDrops
         # Every family counts here when the peer writer channel is full or
-        # closed. The RIB marks the peer dirty and resyncs it, so this is a
-        # warning. Fail-closed refusals use bgp_outbound_commit_refusals_total.
+        # closed, or the peer has no registered writer. Updates and initial
+        # dumps enter dirty-peer resync; other work has its own retry path.
+        # Fail-closed refusals use bgp_outbound_commit_refusals_total.
         expr: increase(bgp_outbound_route_drops_total[10m]) > 0
         for: 0m
         labels:
@@ -1003,11 +1006,12 @@ groups:
             bgp_outbound_route_drops_total for peer {{ $labels.peer }} on
             {{ $labels.instance }} increased by
             {{ $value | printf "%.0f" }} in the last 10 minutes. The peer
-            writer channel was full or closed, so outbound work was not
-            handed to it. The daemon marked the peer dirty and resyncs it
-            automatically; a closed channel means the session is going down,
-            and its next session receives a full initial advertisement. No
-            manual refresh is needed. Check bgp_peer_slow and
+            writer channel was full or closed, or the peer had no registered
+            writer, so outbound work was not handed to it. Ordinary updates and
+            initial dumps are retried by dirty-peer resync, a peer-refresh
+            response stays owed, prefix-limit recovery stays queued, and a
+            closed channel's next session receives a full initial
+            advertisement. No manual refresh is needed. Check bgp_peer_slow and
             bgp_peer_outbound_queue_depth for a slow receiver.
 
       - alert: BgpOutboundCommitRefused
@@ -1133,8 +1137,8 @@ groups:
             {{ $value | printf "%.0f" }} in the last 15 minutes
             (family={{ $labels.family }}, reason={{ $labels.reason }}).
             The rejected announcement was not committed to Adj-RIB-Out;
-            inspect the corresponding daemon warning and advertised-route
-            explain output.
+            inspect the corresponding daemon exact-export log line and
+            advertised-route explain output.
 
       - alert: BgpMalformedUpdate
         # Every increment is one malformed UPDATE after its strongest
@@ -1371,5 +1375,6 @@ groups:
             The {{ $labels.family }} ({{ $labels.stage }}) max-prefix limit of
             {{ $labels.peer }} on {{ $labels.instance }} is {{ $value }}, more
             than 10 times the highest usage of the last 30 days. A large route
-            leak could stay under it. Compare the peak with current usage
-            in rbgp neighbor prefix-limits before lowering the limit.
+            leak could stay under it. Use `rbgp neighbor prefix-limits` to
+            compare the limit with current usage, and check the peak in
+            `bgp_max_prefix_usage` before lowering it.

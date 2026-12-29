@@ -77,10 +77,9 @@ same generated-file hashes and immutable activation generation as
 and send it `SIGHUP` after successful activation. The renderer and activation
 helper deliberately do not discover or signal adapter processes.
 
-Each client also has deterministic, sorted dataset artifacts for its enabled
-checks: `datasets/client-<id>-origins.list` for origin enforcement,
-`datasets/client-<id>-prefixes.list` for prefix enforcement, and an additional
-`datasets/client-<id>-blackhole-cover.list` when blackhole filtering is active.
+Each client with IRR filtering enabled also has deterministic, sorted dataset
+artifacts: `datasets/client-<id>-origins.list` for origin enforcement and
+`datasets/client-<id>-prefixes.list` for prefix enforcement.
 The generated policy declares only those external datasets and `config.toml`
 binds them with safe paths relative to the candidate root. IRR members
 therefore stay out of `.rpol` source while the receipt hashes the dataset files
@@ -215,7 +214,8 @@ therefore be absent or stale after exit 5. The helper does not deploy services,
 retry indefinitely, or call IXP Manager, and the activation path never removes a
 generation; retention is the separate, operator-run
 [`prune`](#pruning-retained-generations) command. These examples use
-package paths; release archives install the three binaries under `/usr/local/bin`.
+package paths. If you installed the release archive in `/usr/local/bin`,
+use that directory instead of `/usr/bin`.
 
 ### Authenticated IXP Manager lifecycle
 
@@ -354,9 +354,9 @@ suppress:
 ```
 
 Sizing: a generation is the rendered candidate copied verbatim — `config.toml`,
-the shared hygiene policy, one `.rpol` plus the dataset files required by each
-member's enabled IRR and blackhole checks, the alias and reject maps, and the
-receipt. Dataset bytes scale with the actual IRR roster. Use `du` on
+the shared hygiene policy, one client `.rpol` per member plus the dataset files
+required by its enabled IRR checks, the protocol-alias map, and the receipt.
+Dataset bytes scale with the actual IRR roster. Use `du` on
 representative retained generations when selecting `--keep`; pruning bounds
 generation count, not bytes.
 
@@ -385,7 +385,7 @@ sudo -u rustbgpd /usr/bin/rs-config-render status \
 | `fence` | `absent`, `present` (this binding's; automation may not resume), `foreign` (another handle's), `unreadable` |
 | `journal` | `absent`, `present`, `unreadable` |
 | `phase`, `callback`, `callback_attempts`, `activation_outcome`, `error_class` | the journal's own values; `none`/`0` without a journal |
-| `lock` | the upstream update lock as the journal proves it: `none` (no journal), `retained`, `unknown` (the lock request itself was ambiguous) |
+| `lock` | the upstream update lock as the journal proves it: `none` (no journal), `released` (a delivered callback cleared the owed lock), `retained`, `unknown` (the lock request itself was ambiguous) |
 | `current` | the `current` target, `none`, or `invalid (<reason>)` |
 | `candidate` | the generation the journal's render receipt names; without a journal, `current` when the receipt describes it; `none` when the journal proves no candidate was rendered; else `unknown` |
 | `current_is_candidate` | `yes`, `no`, `unknown` |
@@ -430,10 +430,11 @@ verb changed nothing, so it exits 2. The
 [manual-recovery runbook](../../docs/cookbook/activation-manual-recovery.md)
 shows each verb's exact output and keeps the hand procedures as an appendix.
 
-Release tarballs (`rustbgpd-<arch>.tar.gz` on the [releases
-page](https://github.com/lance0/rustbgpd/releases)) ship the
-`rs-config-render` binary alongside `rustbgpd` and `rbgp`; from
-source, `cargo build --release -p rs-config-render`.
+Release tarballs (`rustbgpd-linux-amd64.tar.gz` and
+`rustbgpd-linux-arm64.tar.gz` on the [releases
+page](https://github.com/lance0/rustbgpd/releases)) ship
+`rs-config-render` and `birdwatcher-adapter` alongside `rustbgpd` and `rbgp`;
+from source, `cargo build --release -p rs-config-render`.
 
 The end-to-end operator walkthrough — arouteserver through the
 Alice-LG looking glass — is

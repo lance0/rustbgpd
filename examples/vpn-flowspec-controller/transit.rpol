@@ -3,14 +3,10 @@
 
 policy transit-vpn-flowspec {
     term ipv4 {
-        if route.family == vpnv4-flowspec && route.ext-communities has RT:64500:777 {
-            accept
-        }
+        if route.family == vpnv4-flowspec && route.ext-communities has RT:64500:777 { accept }
     }
     term ipv6 {
-        if route.family == vpnv6-flowspec && route.ext-communities has RT:64500:777 {
-            accept
-        }
+        if route.family == vpnv6-flowspec && route.ext-communities has RT:64500:777 { accept }
     }
     term rest { reject }
 }

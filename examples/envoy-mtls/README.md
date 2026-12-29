@@ -84,8 +84,9 @@ not a socket directly in `/tmp`. See
 
 ## Example client call
 
-Run this on the operator host. Replace `envoy.example.net` with the name of the
-Envoy host. It must match a name in the server certificate.
+From a rustbgpd checkout on the operator host, run this. Replace
+`envoy.example.net` with the name of the Envoy host. It must match a name in
+the server certificate.
 
 ```bash
 grpcurl \

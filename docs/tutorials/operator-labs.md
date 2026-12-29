@@ -64,6 +64,10 @@ The cache authorizes that origin; member B (AS65003) receives the route with
 AS_PATH `65002` and next hop `10.98.0.20`, preserved by the route server.
 It uses the same host prerequisites as the quickstart lab.
 
+The lab uses the dedicated Compose project `rustbgpd-lab-ixp` and subnet
+`10.98.0.0/24`, with no published host ports. Run one instance at a time and
+avoid an overlapping local Docker network.
+
 ```bash
 just lab ixp up
 just lab ixp verify
@@ -96,11 +100,8 @@ just lab ixp verify
 just lab ixp down
 ```
 
-The lab uses the dedicated Compose project `rustbgpd-lab-ixp` and subnet
-`10.98.0.0/24`, with no published host ports. Run one instance at a time and
-avoid an overlapping local Docker network. `down` removes its containers and
-network, including the temporary FRR changes; repeating it is safe. Run it
-after a failed or interrupted exercise too.
+`down` removes its containers and network, including the temporary FRR changes;
+repeating it is safe. Run it after a failed or interrupted exercise too.
 
 The [configuration](../../labs/ixp/rustbgpd.toml) deliberately reduces IXP
 policy to two teaching examples. The VRP file is a static, synthetic fixture
@@ -113,6 +114,10 @@ For the production configuration shape, see the
 This lab runs a route reflector and two FRR 10.7.1 clients in AS65001.
 Client A is the intended sole origin of `198.51.100.0/24`; client B receives
 its reflected route. It uses the same host prerequisites as the quickstart.
+
+The lab uses the dedicated Compose project `rustbgpd-lab-rr` and subnet
+`10.97.0.0/24`, with no published host ports. Run one instance at a time and
+avoid overlapping local networks.
 
 ```bash
 just lab rr up
@@ -139,10 +144,8 @@ just lab rr verify
 just lab rr down
 ```
 
-The lab uses the dedicated Compose project `rustbgpd-lab-rr` and subnet
-`10.97.0.0/24`, with no published host ports. Run one instance at a time
-and avoid overlapping local networks. Repeating `up` restores the intended
-origin; repeating `down` safely removes the lab's containers and network.
+Repeating `up` restores the intended origin; repeating `down` safely removes the
+lab's containers and network.
 
 ## Monitoring: BGP stays up while the collector is down
 
@@ -150,6 +153,10 @@ This lab runs rustbgpd, an FRR 10.7.1 peer, and a small Python BMP receiver.
 The peer announces `198.51.100.0/24`. Explicit Loc-RIB monitoring lets the
 collector receive a snapshot of selected routes when it connects, including
 after an outage. It uses the same host prerequisites as the quickstart.
+
+The lab uses the dedicated Compose project `rustbgpd-lab-monitoring` and subnet
+`10.96.0.0/24`, with no published host ports. Run one instance at a time and
+avoid overlapping local networks.
 
 ```bash
 just lab monitoring up
@@ -184,11 +191,9 @@ just lab monitoring verify
 just lab monitoring down
 ```
 
-The lab uses the dedicated Compose project `rustbgpd-lab-monitoring` and
-subnet `10.96.0.0/24`, with no published host ports. Run one instance at a
-time and avoid overlapping local networks. `down` removes its containers,
-network, and temporary captures; repeating it is safe. This is a focused
-collector exercise, without a Prometheus or Grafana installation.
+`down` removes its containers, network, and temporary captures; repeating it is
+safe. This is a focused collector exercise, without a Prometheus or Grafana
+installation.
 
 ## SONiC: an RTBH route that needs a discard route
 

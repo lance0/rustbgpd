@@ -96,24 +96,33 @@ host — section 5.
 
 ## 2. Fetch and render a candidate
 
-Fetch the document with authenticated `curl` into a regular, non-symlink,
-mode-0600 file owned by the `rustbgpd` service identity; the renderer has
-no HTTP client and never sees the API key in this mode:
+Create a private directory for the service account:
 
 ```console
-umask 077
-sudo -u rustbgpd sh -c 'printf "X-IXP-Manager-API-Key: %s\n" \
-  "$(cat /var/lib/rustbgpd/ixp-manager/api-key)" \
-  > /var/lib/rustbgpd/ixp-manager/api-key-header'
-sudo -u rustbgpd curl --fail --silent --show-error \
-  -H @/var/lib/rustbgpd/ixp-manager/api-key-header \
-  -o /var/lib/rustbgpd/ixp-manager/router.json \
-  https://ixp.example.net/admin/api/v4/router/gen-config/rs1-ipv4
+sudo install -d -m 0700 -o rustbgpd -g rustbgpd /var/lib/rustbgpd/ixp-manager
 ```
 
-The mode-0600 header file keeps the key off `curl`'s command line, where `ps`
-would show it to every local user; `printf` is a shell builtin, so the key
-never reaches an argument vector either.
+Store the API key there as `api-key`, owned by `rustbgpd` with mode `0600`.
+The renderer requires a regular, non-symlink capture with the same owner
+and mode. Fetch into a new file and replace `router.json` only on success:
+
+```console
+sudo -u rustbgpd sh -ec '
+  cd /var/lib/rustbgpd/ixp-manager
+  key=$(cat api-key)
+  : "${key:?empty API key}"
+  capture=$(mktemp ./router.json.XXXXXX)
+  trap "rm -f -- $capture" EXIT
+  printf "X-IXP-Manager-API-Key: %s\n" "$key" |
+    curl --fail --silent --show-error -H @- -o "$capture" \
+      https://ixp.example.net/admin/api/v4/router/gen-config/rs1-ipv4
+  mv -T "$capture" router.json
+'
+```
+
+The shell passes the header through standard input, keeping the key off
+`curl`'s command line. Stop if the fetch fails: `router.json` may still
+contain the previous capture.
 
 Render into an absent (or empty, mode-0700) candidate directory. IXP
 Manager mode runs the selected binary as `rustbgpd --version` and then
@@ -393,8 +402,10 @@ sudo systemctl enable "rustbgpd@$handle"
 
 Authorize the `rustbgpd` account in sudoers for exactly
 `/usr/bin/systemctl reload-or-restart rustbgpd@rs1-ipv4` — the literal
-instance, never a wildcard. Then activate the reviewed candidate with an
-exact executable and literal arguments (nothing is shell-evaluated):
+instance, never a wildcard. Add `--initial` only for the very first
+publication, when no `current` generation and no reachable daemon exist. Then
+activate the reviewed candidate with an exact executable and literal arguments
+(nothing is shell-evaluated):
 
 ```console
 sudo -u rustbgpd /usr/bin/rs-config-render activate \
@@ -410,13 +421,12 @@ sudo -u rustbgpd /usr/bin/rs-config-render activate \
   --activation-arg reload-or-restart --activation-arg rustbgpd@rs1-ipv4
 ```
 
-Add `--initial` only for the very first publication, when no `current`
-generation and no reachable daemon exist. The helper rechecks the candidate
-against its receipt, copies it into an immutable content-addressed
-generation, atomically renames the relative `current` symlink, runs the one
-synchronous activation command, and requires both `rbgp health` and
-`rbgp config diff` against the live daemon to settle. Equal content is a
-no-op. Routes that members announced before a reload meet the new import rules
+The helper rechecks the candidate against its receipt, copies it into an
+immutable content-addressed generation, atomically renames the relative
+`current` symlink, runs the one synchronous activation command, and requires
+both `rbgp health` and `rbgp config diff` against the live daemon to settle.
+Equal content is a no-op. Routes that members announced before a reload meet
+the new import rules
 [a little later](ixp-filter-pipeline.md#when-new-rules-reach-existing-routes).
 
 Expected output — initial activation, the settled state, and a second run

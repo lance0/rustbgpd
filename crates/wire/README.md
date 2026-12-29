@@ -44,7 +44,7 @@ release's API, decode-acceptance and encode-behavior changes are in the
 | 4364 / 4659 | VPNv4/VPNv6 labeled NLRI substrate: label-stack + RD + IPv4/IPv6 prefix encode/decode. No daemon AFI/SAFI negotiation or RIB support by itself |
 | 4456 | Route reflector: ORIGINATOR_ID, CLUSTER_LIST |
 | 4486 | NOTIFICATION subcodes: Cease subcode constants, and `notification::description` labels for registered and deprecated code/subcode pairs, with explicit fallbacks for reserved or unassigned values |
-| 4684 | Route Target Constrain (RTC) NLRI codec (SAFI 132): `RtcNlri` encode/decode inside `MP_REACH_NLRI` / `MP_UNREACH_NLRI` with default-route and prefix-bit bounds, plus `RtcNlri::matches` membership matching over the Route Target bits after the origin-AS field (§4, §6; a /32 membership covers every Route Target). Capability negotiation and RT-filtered distribution live in the daemon |
+| 4684 | Route Target Constrain (RTC) NLRI codec (SAFI 132): `RtcNlri` encode/decode inside `MP_REACH_NLRI` / `MP_UNREACH_NLRI` with default-route and prefix-bit bounds, plus `RtcNlri::matches` membership matching over the Route Target bits after the origin-AS field (§4, §6; a /32 membership covers every two-part Route Target extended community). Capability negotiation and RT-filtered distribution live in the daemon, which also applies membership to EVPN ES-Import RTs (RFC 7432 §7.6) |
 | 4724 | Graceful restart capability |
 | 4760 | MP-BGP: `MP_REACH_NLRI` / `MP_UNREACH_NLRI` |
 | 5291 | Outbound Route Filtering (ORF) capability (code 3) + ORF-carrying Route Refresh |
@@ -280,7 +280,8 @@ cargo run -p rustbgpd-wire --features tokio-codec --example tokio_codec
   `RtcNlri` / `RTC_SAFI` / `RTC_MAX_PREFIX_BITS` /
   `RTC_MIN_NON_DEFAULT_PREFIX_BITS`, `decode_rtc_nlri` / `encode_rtc_nlri`
   with default-route and prefix-bit bounds, and `RtcNlri::matches` for
-  RFC 4684 §6 membership matching
+  RFC 4684 §6 membership matching over two-part Route Target extended
+  communities (the daemon adds RFC 7432 §7.6 ES-Import RT handling)
 - **`mrt` module** — `decode_table_dump_v2_mp_reach_next_hop`, the RFC 6396
   §4.3.4 `TABLE_DUMP_V2` RIB-entry `MP_REACH_NLRI` next-hop decoder (reduced
   and full RFC 4760 forms; returns the next hop plus the RFC 2545 link-local
@@ -311,12 +312,16 @@ cargo run -p rustbgpd-wire --features tokio-codec --example tokio_codec
   attribute validation also exposes the disposition a revised-error-handling
   caller should apply
 - **`UpdateValidationOptions`** (`#[non_exhaustive]`; start from `default()`) —
-  opt-in relaxations for `validate_update_attributes_with_options`, e.g.
-  accepting a link-local-primary IPv4 `MP_REACH_NLRI` next-hop on a scoped
-  unnumbered session (RFC 8950), with `link_local_next_hop`, a link-local
-  unicast next hop after capability 77 negotiation, or, with
-  `allow_scoped_unspecified_link_local_next_hop`, the 32-octet
-  `[::, link-local]` unicast next hop on a scoped link-local session
+  opt-in relaxations for `validate_update_attributes_with_options`:
+  `allow_ipv4_link_local_mp_reach_next_hop` accepts a link-local-primary IPv4
+  `MP_REACH_NLRI` next-hop on a scoped unnumbered session (RFC 8950);
+  `link_local_next_hop` accepts a link-local unicast next hop after capability
+  77 negotiation (IPv4 also requires
+  `allow_ipv4_link_local_mp_reach_next_hop` and Extended Next Hop); and
+  `allow_scoped_unspecified_link_local_next_hop` accepts the 32-octet
+  `[::, link-local]` unicast next hop (or the 48-octet VPNv6 form) on a scoped
+  link-local session (IPv4 also requires
+  `allow_ipv4_link_local_mp_reach_next_hop`)
 - **`DecodeError`** / **`EncodeError`** — structured error types via `thiserror`
 - **`UpdateMessage::build`** / **`UpdateMessage::try_build`** — build a wire
   UPDATE from typed components; `try_build` is the fallible counterpart that

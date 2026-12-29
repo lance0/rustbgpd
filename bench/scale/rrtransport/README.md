@@ -274,7 +274,7 @@ never from the daemon's Adj-RIB-Out.
 | 1 | `credit-paused` | 150 private EVPN receivers, all socket reads paused; one source re-announces 37,500 routes every 2 s with alternating `LOCAL_PREF` for 240 s | cgroup `memory.peak`, VmRSS/VmHWM, jemalloc allocated, credit-rows and (when present) credit-bytes peaks |
 | 2 | `credit-exhaust unicast\|evpn` | ordinary announce burst: 150 private receivers, already past their End-of-RIB, paused for 80 s while an established source sends 150,000 fresh routes, one 1,024-route UPDATE every 500 ms | exhaustion witness, exact final wire state, End-of-RIB order, session resets, recovery time |
 | 3 | same run as cell 2 | one more receiver that gets none of the burst, only a separate source's single route replaced every 20 ms | max delivery gap and latency quantiles at that receiver |
-| 7 | `credit-restart unicast\|evpn` | the cell 2 fixture behind an RFC 4724 restart: selection deferred, 150 private receivers paused for 30 s while the restarting source sends 150,000 routes at once and its End-of-RIB | exact final wire state, End-of-RIB order, session resets, recovery time, the same unaffected receiver, longest actor poll, turn and owed-drain step, live-operation and credit gauges; no witness |
+| 7 | `credit-restart unicast\|evpn` | the cell 2 fixture behind an RFC 4724 restart: selection deferred, 150 private receivers paused for 30 s while the restarting source sends 150,000 routes at once and its End-of-RIB | exact final wire state, End-of-RIB order, session resets, recovery time, the same unaffected receiver, longest actor poll, turn and owed-drain step, live-operation and credit gauges; no exhaustion witness |
 | 7 | `credit-restart-churn unicast\|evpn` | the same release, with every 100th burst route withdrawn and every other one of those re-announced at a new MED while the release drains | the cell 7 record, against the post-churn reference, and when the churn was sent |
 | 4 | `credit-probe` | in-process healthy-lag cells (unicast and EVPN, 150 and 1,000 peers, 0.5 s and 2 s stalls) and the 150-peer restart-during-dump probe, whose receivers join through the production `PeerUp` path and keep their 150,000-row initial tables queued while the 50,000-row tail arrives | dirty episodes and queued rows per receiver |
 | 6 | `credit-fill unicast\|evpn\|vpn\|flowspec` | 150 paused private receivers (unicast and VPN through the same peer-context policy); one source sends 150,000 fresh routes of the family; FlowSpec rules carry a prefix, 16 ports and 8 length ranges | bytes per queued row (report-only) |
@@ -302,7 +302,7 @@ retention unless it is compared with the RSS of the same sample.
 Cell 5 (Criterion) is not part of this harness.
 
 **Cell 2.** The burst routes carry distinct attributes (one UPDATE a route,
-about 180 bytes on the wire) and the receivers' sockets have a 16 KiB receive
+about 200 bytes on the wire) and the receivers' sockets have a 16 KiB receive
 buffer, so a paused receiver's kernel buffers and writer budget absorb only a
 small part of the burst; the rest stays queued against the credit. The source
 is established and not restarting, so every burst route reaches each receiver

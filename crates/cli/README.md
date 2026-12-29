@@ -28,9 +28,10 @@ or a combination of `rib` filters. Those errors use the command's error code,
 
 With `--json`, a failed request leaves stdout empty and prints the error on
 stderr. A result document can still come with a nonzero exit code: the codes
-`2` and `3` above except a refused `config import`, `1` from the diff commands,
-`1` from `policy check`, `policy test` or `policy compare` when the policy does
-not compile, and `1` from `policy explain --direction import` without an answer
+`2` and `3` above except a refused `config import`, `4` from `policy check`
+when a lint is denied, `1` from the diff commands, `1` from `policy check`,
+`policy test` or `policy compare` when the policy does not compile, and `1`
+from `policy explain --direction import` without an answer
 (`cache_disabled` or `no_session`). A closed stdout, as in `rbgp rib | head`, ends the command with
 its error code and no message.
 
@@ -800,8 +801,9 @@ advertised view; it is not the age of the advertisement. Unknown timestamps
 render as `-`, and future timestamps clamp to `00:00:00`. Because the daemon
 supplies an epoch timestamp and the CLI reads its local clock, running the CLI
 on another host can expose clock skew. `--age` cannot be combined with
-`--count`, rejected-route output, or either explain view. JSON is unchanged by
-the flag and always includes the raw `received_at_epoch_seconds` field.
+`--count`, rejected-route or pre-policy output, or either explain view. JSON
+is unchanged by the flag and always includes the raw
+`received_at_epoch_seconds` field.
 
 ### Policy check as a CI and editor gate
 

@@ -192,7 +192,7 @@ site's own data, runnable offline:
 
 ```console
 $ rbgp policy check tools/rs-config-render/tests/golden/rs-hygiene.rpol
-tools/rs-config-render/tests/golden/rs-hygiene.rpol: 8 passed, 0 failed
+tools/rs-config-render/tests/golden/rs-hygiene.rpol: 9 passed, 0 failed
 ```
 
 ## 3. Validate, swap, reload

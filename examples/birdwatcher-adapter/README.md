@@ -22,8 +22,9 @@ The `birdwatcher-adapter` binary is included in release tarballs and also in:
 - native `.deb`/`.rpm` packages; and
 - the production container image.
 
-It remains excluded from the default source-checkout `cargo build`; build it
-with `--workspace` or an explicit `-p birdwatcher-adapter`.
+It is included in the default source-checkout `cargo build` as a workspace
+default member. Build only the adapter with an explicit `-p birdwatcher-adapter`
+(or build everything with `--workspace`).
 <!-- release-install-contract:birdwatcher-boundary:end -->
 
 ## Build + run
@@ -88,7 +89,7 @@ listener on loopback. The adapter cannot connect to a native mTLS listener.
 | REST endpoint (birdwatcher)  | Backing gRPC RPC(s)                                            |
 |------------------------------|----------------------------------------------------------------|
 | `GET /status`                | `GlobalService.GetGlobal` + `ControlService.GetHealth`         |
-| `GET /protocols/bgp`         | One `NeighborService.ListNeighbors` request, including actor-authoritative per-neighbor `routes.filtered` counts |
+| `GET /protocols/bgp`         | Paged `NeighborService.ListNeighbors` calls forming one inventory snapshot, including actor-authoritative per-neighbor `routes.filtered` counts |
 | `GET /protocol/{id}`         | Same live neighbor object exposed by `GET /protocols/bgp`              |
 | `GET /symbols`               | Sorted live protocol and routing-table identities from `NeighborService.ListNeighbors` |
 | `GET /routes/protocol/{id}`  | `RibService.ListReceivedRoutes` (paged, all unicast families) + `ListBestRoutes` identity join for truthful `primary` |
@@ -124,17 +125,18 @@ views to see both families in that case. This is not VRF discovery.
 Every received-route view that joins `ListReceivedRoutes` with
 `ListBestRoutes` requires one matching `RoutePageVersion` across every page of
 both captures. A generation change or upstream `ABORTED` response discards the
-entire partial capture and retries at most three times; missing versions and a
+entire partial capture and makes at most three attempts; missing versions and a
 third mismatch fail with sanitized HTTP 502. Advertised-route generations are
 independent and are not compared with the best-route generation.
 
 Protocol inventory never fans out rejected-route queries. It fails HTTP 502
-when a stale or older daemon omits the retained count instead of presenting a
-false zero. Each row carries `route_limit_at` from the same accepted-prefix
-count as `routes.imported`; finite limits add canonical `import_limit` and
-`limit_action` fields. `routes.imported` and `routes.exported` count every
-address family. With a daemon that does not report sent counts by family,
-`routes.exported` counts IPv4 and IPv6 unicast only.
+when a neighbor row is stale, or an older daemon omits the retained count,
+instead of presenting a false zero. Each row carries `route_limit_at` from the
+same accepted-prefix count as `routes.imported`; finite limits add canonical
+`import_limit` and `limit_action` fields. `routes.imported` and
+`routes.exported` count every address family. With a daemon that does not
+report sent counts by family, `routes.exported` counts IPv4 and IPv6 unicast
+only.
 
 If the RIB is slow, `GET /protocols/bgp` still returns addressed sessions.
 On a partial list, a top-level `rib_status` of `timeout` or `unavailable`
@@ -147,10 +149,11 @@ The same one-`ListNeighbors` snapshot supplies protocol-detail transport
 state. Established rows expose `source_address` only from the daemon's cached
 local IP address and `keepalive` only from its negotiated cadence,
 including zero. `connection` is empty for Idle or unknown state and otherwise
-uses Bird's Eye's leading-space FSM spelling, such as ` Established`. A
-validated route-server client adds `bgp_session` values `external` and
-`route-server`, plus `AS4` only when negotiated. Down, stale, and old-daemon
-rows do not fabricate the optional transport or session fields. Live
+uses Bird's Eye's leading-space FSM spelling, such as ` Established`. An
+established route-server client (`route_server_client = true`) adds
+`bgp_session` values `external` and `route-server`, plus `AS4` only when
+negotiated. Down and old-daemon rows do not fabricate the optional transport or
+session fields; a stale row fails the whole inventory with HTTP 502. Live
 `hold_timer_now` and `keepalive_now` countdowns remain unsupported.
 
 ## IXP Manager / Bird's Eye slice
@@ -166,8 +169,9 @@ with a letter or underscore; the `bgp_` prefix is reserved for generated legacy
 identities. Duplicate names or peers and malformed mappings fail before the
 HTTP listener starts. Aliases apply consistently to inventory,
 protocol detail, received/exported/filtered/noexport lookups, and route
-`from_protocol`; unmapped peers retain `bgp_<address>` and table `master`, and
-bare peer-IP lookup remains accepted. A received, exported, or noexport lookup
+`from_protocol`; unmapped IPv4 peers retain `bgp_<address>`, IPv6 peers replace
+`:` with `_` (for example `bgp_2001_db8__1`), and the table stays `master`.
+Bare peer-IP lookup remains accepted. A received, exported, or noexport lookup
 for an address the daemon does not know as a peer returns 404; a known peer
 with no routes still returns 200 with an empty route array.
 
@@ -193,8 +197,10 @@ Every successful response retains Alice-LG's `api.Version` and
 `api.result_from_cache` keys while also exposing Bird's Eye's lowercase
 `version`, `from_cache`, and enforced `max_routes`. Both version keys contain
 `rustbgpd <package-version>` as product identity; they are not a claim to
-implement Bird's Eye API version 2.1.0. A RIB-derived route-array request whose
-actual size exceeds that maximum returns HTTP 403 instead of truncating.
+implement Bird's Eye API version 2.1.0. A RIB-derived route-array request
+returns HTTP 403 instead of truncating when its rows would exceed that maximum.
+The full-table view also applies the cap to each upstream received and
+best-route total before deduplication.
 
 `--max-scan-routes` limits the upstream view's declared matching-row count
 and the rows consumed by each adapter scan, including the Loc-RIB
@@ -353,11 +359,14 @@ every peer aliased to the table, rendered exactly as the peer's own filtered
 view (the alias as `from_protocol`, the ARouteServer presentation when
 configured, the synthesized reason community), in peer order, using the
 same family scope as the accepted table. The envelope is the per-peer one
-aggregated over the table's live sessions: `retention.capacity` and
-`api.max_routes` are the summed capacities (the most rows the view can
-hold), `evictions_since_reset` is the summed loss and `may_be_incomplete`
-its warning, `enabled` is true when any live session retains, and every
-field is `null` when no session in the table is live. A session with
+aggregated over the table's live sessions: while at least one session store
+is present, `retention.capacity` and `api.max_routes` are the summed
+capacities (the most rows the view can hold), `evictions_since_reset` is the
+summed loss, `may_be_incomplete` is its warning, and `enabled` is true when
+any live session retains. When no session in the table is live, the four
+`retention` fields (`enabled`, `capacity`, `evictions_since_reset`,
+`may_be_incomplete`) are `null` and `api.max_routes` falls back to the
+configured `--max-routes` value. A session with
 retention disabled contributes no rows, a peer whose session store the
 daemon reports as gone (`NOT_FOUND`) contributes nothing, an unknown table
 is 404, and the rendered `--max-routes` cap does not apply. The separate
@@ -414,29 +423,24 @@ route also carries human-readable `reject_reason` / `reject_reason_detail`
 fields (plus `rpki_validation` / `aspa_validation`) as extra JSON keys —
 visible to curl users, ignored by parsers that don't know them.
 
-When the renderer artifact is configured, ordinary `/routes/filtered/{id}`
-responses for peers named in it use the site's ARouteServer namespaces: the
-adapter removes every received value in each configured dynamic namespace and
-every exact configured cause-map value, then adds generic cause `0`, a known
-cause when the structured daemon reason is unambiguous, and its configured map
-value. Unknown reasons remain generic; AS_SET paths and BLACKHOLE requests
-cannot receive the guarded late causes. Order is stable and duplicates are
-removed. The artifact is parsed once at
+When the renderer artifact is configured, filtered responses for peers named
+in it (`/routes/filtered/{id}` and `/routes/table/{table}/filtered`) use the
+site's ARouteServer namespaces: the adapter removes every received value in
+each configured dynamic namespace and every exact configured cause-map value,
+then adds generic cause `0`, a known cause when the structured daemon reason
+is unambiguous, and its configured map value. Unknown reasons remain generic;
+AS_SET paths and BLACKHOLE requests cannot receive the guarded late causes.
+Order is stable and duplicates are removed. The artifact is parsed once at
 startup; changing it requires an adapter restart. A malformed, oversized, or
 over-4096-peer artifact refuses startup without echoing its contents.
 Only long-AS-path (`1`) and next-hop (`5`) causes are unconditional. Black-list
 (`3`) and IRR origin/prefix (`9`/`12`) causes require a valid IPv4 prefix or an
 IPv6 prefix provably inside `2000::/3`; malformed or outside-range prefixes stay
-generic. Causes `2`, `6`, `7`, `8`, `10`, `13`, `14`, and `15` also stay generic
-because the retained rustbgpd reason cannot prove ARouteServer's first cause.
+generic. All other causes also stay generic because the retained rustbgpd reason
+cannot prove ARouteServer's first cause.
 
-This presentation applies only to the ordinary filtered endpoint. The IXP
-Manager `{daemon ASN}:1101:*` wildcard keeps its separate scrub and mapping
-rules, so configuring ARouteServer data does not change that consumer surface.
-This remains an adapter presentation feature inside the documented
-compatibility boundary; it adds no claim of its own.
-
-The IXP Manager wildcard uses its separate `{daemon ASN}:1101:<id>` namespace.
+The IXP Manager wildcard keeps its own `{daemon ASN}:1101:<id>` namespace
+and mapping rules even when you configure ARouteServer data.
 For the pinned v7.4 route-server templates the adapter maps the ten active IDs
 `1,3,5,6,7,8,9,10,13,14`: prefix length, bogon, AS-path length/first-AS,
 NEXT_HOP, IRRDB prefix/origin, RPKI-invalid, and transit-free-AS rejects.
@@ -549,7 +553,7 @@ load_on_demand = true
 | filtered route `bgp.origin` | `""` | ORIGIN is not retained for rejected routes. |
 | accepted route `bgp.med` | number when present | The adapter follows Bird's Eye 2.1.0. [Alice-LG 6.2.0](https://github.com/alice-lg/alice-lg/blob/e9fa175d00eb192cb09fe1b460bb53a54398fc34/pkg/sources/birdwatcher/parsers.go#L286) reads a decimal string instead, so even a nonzero MED displays as `0` there. Check `rbgp rib received PEER --json` for the value and whether the attribute was present. |
 | filtered route `bgp.local_pref`, `bgp.med` | `"100"`, omitted | Not retained for rejected routes: `local_pref` renders the effective default (the same rule the accepted views apply to a route without the attribute) and `med` is omitted. An explicit wire value on the rejected announcement is lost. |
-| route `bgp.ext_communities` | rendered | Accepted, exact, and noexport routes carry every extended community as birdwatcher's `[kind, key, value]` string triple parsed from BIRD 2.0.12 text: `rt` / `ro` for the transitive two-octet-AS, IPv4-address, and four-octet-AS families (key and value split per family), `unknown 0x<type>` for other subtypes of those families, and `generic` with the two 32-bit halves in hex for every other type (opaque, EVPN, RFC 8097 origin validation state). Alice-LG converts the two values with `Atoi`, so an IPv4 key or a hex half reads as `0` there, exactly as behind a real birdwatcher. Filtered routes carry none (rejects retain no extended communities). |
+| route `bgp.ext_communities` | rendered | Accepted, exact, and noexport routes carry every extended community as birdwatcher's `[kind, key, value]` string triple parsed from BIRD 2.0.12 text: `rt` / `ro` for the transitive two-octet-AS, IPv4-address, and four-octet-AS families (key and value split per family), `unknown 0x<type><subtype>` (the 16-bit type and subtype field) for other subtypes or non-transitive variants of those families, and `generic` with the two 32-bit halves in hex for every other type (opaque, EVPN, RFC 8097 origin validation state). Alice-LG converts the two values with `Atoi`, so an IPv4 key or a hex half reads as `0` there, exactly as behind a real birdwatcher. Filtered routes carry none (rejects retain no extended communities). |
 
 Error behavior differs only on failure: when the daemon is unreachable
 the adapter returns `502 Bad Gateway` (the in-daemon server returned

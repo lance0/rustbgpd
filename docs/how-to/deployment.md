@@ -922,8 +922,8 @@ daemons can't collide on `NLM_F_REPLACE`):
 |---|---|
 | `0x3000_0000`–`0x3FFF_FFFF` | L2 per-VTEP FDB nexthop members (ADR-0059 aliasing ECMP) |
 | `0x4000_0000`–`0x4FFF_FFFF` | L2 FDB nexthop groups (ADR-0059) |
-| `0x5000_0000`–`0x5FFF_FFFF` | L3VXLAN per-VTEP nexthop members (all-active Type 5) |
-| `0x6000_0000`–`0x6FFF_FFFF` | L3VXLAN FDB nexthop groups (all-active Type 5) |
+| `0x5000_0000`–`0x5FFF_FFFF` | L3VXLAN per-VTEP nexthop members (legacy all-active Type 5 cleanup) |
+| `0x6000_0000`–`0x6FFF_FFFF` | L3VXLAN FDB nexthop groups (legacy all-active Type 5 cleanup) |
 
 This is a deployment contract: **no co-resident netlink writer may
 create nexthop objects with IDs in these ranges** (`ip nexthop add
@@ -1761,16 +1761,15 @@ scaling out.
    rustbgpd --check /etc/rustbgpd/config.toml
    ```
 
-   Validation errors name the file to fix and, when the failure maps to a
-   source span, show it rustc-style with line and carets; expect `config OK`
-   on success. Run this **every time** before swapping the live config.
+   Run this **every time** before swapping the live config. Validation errors
+   name the file and, when possible, mark the problem with carets.
 
-   A check that finds nothing to flag prints `config OK`. A check that
-   flags something still exits 0, but the summary reads
-   `config VALID, <n> WARNING(S) — NOT a clean check` and the warnings are
-   framed on stderr above it. Common warnings are: a configured eBGP neighbor
-   or dynamic range with no explicit policy in a direction (unfiltered when
-   `[global] ebgp_requires_policy` is off, carrying no routes in that
+   A check that finds nothing to flag prints `config OK: <file>`. A check
+   that flags something still exits 0, but the summary reads
+   `config VALID, <n> WARNING(S) — NOT a clean check: <file>` and the
+   warnings are framed on stderr above it. Common warnings are: a configured
+   eBGP neighbor or dynamic range with no explicit policy in a direction
+   (unfiltered when `[global] ebgp_requires_policy` is off, carrying no routes in that
    direction when it is on); an RFC 8212 posture still inherited from legacy
    omission (`rfc8212_secure_default_ready` — set an explicit root
    `config_epoch` plus `[global] ebgp_requires_policy`); an `orr_vantage`
@@ -1886,7 +1885,7 @@ These cover the config lifecycle, from bootstrap to reload:
 | Command | What it does |
 |---|---|
 | `rustbgpd --init-config <lab\|edge\|route-server>` | Print a curated, commented starter TOML to stdout and exit (file output is not yet supported). `lab` is a minimal single-box profile; `edge` is an eBGP edge skeleton; `route-server` is a self-contained IPv4 two-member skeleton with fail-closed import policy and transparent export. Every profile uses a mode-`0600` local UDS whose filesystem permissions authenticate access as the implicit `local-operator`, sets `[global] ebgp_requires_policy = true`, and passes `--check --strict` as emitted. Cannot be combined with `--check` / `--diff`. |
-| `rustbgpd --check <file>` | Parse + validate; print `config OK`, `config VALID, <n> WARNING(S) — NOT a clean check` (warnings framed on stderr; still exit 0), or a validation diagnostic naming the file to fix — with line and carets when a source span is known — and exit 1. Does not start the daemon. The running daemon logs the same config advisories as WARN lines: all of them at startup, and after a SIGHUP reload or API config change is adopted, each advisory that the previous config did not raise. |
+| `rustbgpd --check <file>` | Parse + validate; print `config OK: <file>`, `config VALID, <n> WARNING(S) — NOT a clean check: <file>` (warnings framed on stderr; still exit 0), or a validation diagnostic naming the file to fix — with line and carets when a source span is known — and exit 1. Does not start the daemon. The running daemon logs the same config advisories as WARN lines: all of them at startup, and after a SIGHUP reload or API config change is adopted, each advisory that the previous config did not raise. |
 | `rustbgpd --check --strict <file>` | The same check, but any warning exits 1 instead of 0 — for CI and deployment gates that must not accept a valid-but-risky config. A clean check still exits 0. `--strict` without `--check` is an error (exit 2). |
 | `rbgp policy check [--fail-on-empty] [--deny-lints[=LINT,...]] [-j] <file.rpol>` | Compile a `.rpol` file and run its `test` blocks offline, without a daemon — a CI or editor gate for policy files. Exit 0 = clean, 1 = compile error, 2 = failing test (or no tests under `--fail-on-empty`), 3 = coverage below a requested threshold, 4 = a lint denied by `--deny-lints`. `-j` prints one `rbgp-policy-check/2.0` document with located findings. See [policy check as a CI and editor gate](../../crates/cli/README.md#policy-check-as-a-ci-and-editor-gate). |
 | `rustbgpd --migrate-config <pin-legacy\|prepare-secure> --offline [--dry-run] <file>` | Rewrite the RFC 8212 posture representation in place, offline (Linux only). `pin-legacy` writes epoch 1 + explicit `false`. `prepare-secure` writes epoch 2 + explicit `true`. `--dry-run` performs the same validation proof and discards the stage. `--offline` is an operator assertion, not a daemon probe — stop or quiesce the daemon first. |
@@ -2026,8 +2025,9 @@ The gNMI adapter (ADR-0070) exposes `Capabilities` / `Get` / `Subscribe`
 telemetry plus the static numbered-neighbor `Set` subset over the same
 sockets as the native API. Native gNMI is registered on
 `[global.telemetry.grpc_tcp]` only when native mTLS is configured; the
-`[global.telemetry.grpc_uds]` listener serves gNMI unconditionally as a
-local-only extension. RFC 7951 JSON encoding. See [`GNMI.md`](../reference/gnmi.md)
+UDS listener, including the implicit default at
+`<runtime_state_dir>/grpc.sock`, serves gNMI unconditionally as a local-only
+extension. RFC 7951 JSON encoding. See [`GNMI.md`](../reference/gnmi.md)
 for the path namespace and supported mutation leaves.
 
 ### CLI introspection
@@ -2502,7 +2502,7 @@ processes is unsupported even when their configuration files differ.
 | `evpn-core-isolation-owned.json.lock` | Empty lock that keeps the daemon and `rustbgpd --release-core-isolation` apart; that command, which the host systemd units run after every stop, also creates it. Created again when needed. Delete it only while neither the daemon nor that command runs; otherwise two of them can change the links at the same time. | Yes |
 | `events.db`, `events.db-wal`, `events.db-shm`, `events.last_id`, `events.db.stale*` | Left behind by the removed durable event history. Current releases never open them; delete them after upgrading. Settle any pending commit-confirm with the previous release first (`rbgp config confirm` or `rbgp config abort`): a retained prior that still holds `[event_history]` stops the upgraded daemon at startup with "v3 commit-confirm boot authority is invalid or unavailable". To recover, reinstall the previous release and start it (its boot recovery restores the prior and ends the transaction), remove the section, then upgrade again. | Not used |
 | `crash/panic-*.toml` | Panic reports (message, location, thread, binary version, timestamp; never environment or arguments), written through a temporary file and renamed into place. Write-only; the newest 10 are kept, and `rbgp doctor` includes them in support bundles. An interrupted write can leave a `panic-*.toml.tmp` file, which retention and `rbgp doctor` ignore. | Yes |
-| `grpc.sock` | gRPC UDS endpoint (if `[global.telemetry.grpc_uds]` configured). | Recreated on start |
+| `grpc.sock` | Default gRPC UDS endpoint at `<runtime_state_dir>/grpc.sock`; enabled unless `[global.telemetry.grpc_uds]` overrides the path or sets `enabled = false`. | Recreated on start |
 
 Stop the daemon before deleting `blackhole-owned.json`; deletion intentionally
 preserves all surviving marker rows as foreign. Never share `runtime_state_dir`
@@ -2572,9 +2572,7 @@ must also verify the documented response acknowledgement before using rows.
 
 ## Sample profiles
 
-The repo ships eleven config profiles, plus a Docker Compose quick-start, under
-[`examples/`](../../examples) covering the standard deployment
-shapes. Pick the closest match, copy, edit:
+Copy the closest match from [`examples/`](../../examples) and adapt it to your network.
 
 | Profile | File | Use case |
 |---|---|---|
@@ -2587,12 +2585,14 @@ shapes. Pick the closest match, copy, edit:
 | EVPN RR fabric | [`examples/rr-evpn-fabric/config.toml`](../../examples/rr-evpn-fabric/config.toml) | Route Reflector mode, stateless EVI (no `[[evpn_instances]]`). |
 | Route collector | [`examples/route-collector/config.toml`](../../examples/route-collector/config.toml) | Passive listener, MRT dumps, BMP export. |
 | FlowSpec controller | [`examples/flowspec-controller/config.toml`](../../examples/flowspec-controller/config.toml) | gRPC-driven IPv4/IPv6 FlowSpec origination to border routers over FlowSpec-only iBGP sessions. |
+| VPN FlowSpec controller | [`examples/vpn-flowspec-controller/config.toml`](../../examples/vpn-flowspec-controller/config.toml) | gRPC-driven IPv4/IPv6 VPN FlowSpec origination; RD and RT are supplied per rule. |
 | DDoS mitigation | [`examples/ddos-mitigation/config.toml`](../../examples/ddos-mitigation/config.toml) | FlowSpec injection + RTBH (RFC 7999 BLACKHOLE). |
 | Hosting provider | [`examples/hosting-provider/config.toml`](../../examples/hosting-provider/config.toml) | iBGP injector for customer-prefix automation. |
 | Docker Compose | [`examples/docker-compose/`](../../examples/docker-compose/docker-compose.yml) | Quick-start with an FRR peer (gRPC on TCP). |
 
-Each profile validates with `rustbgpd --check` out of the box; edit
-the AS, addresses, and TLS material before deploying.
+Each config profile validates with `rustbgpd --check` out of the box; the
+Docker Compose quick-start validates inside its container after copying the
+test-only token. Edit the AS, addresses, and TLS material before deploying.
 
 ## Security checklist
 
