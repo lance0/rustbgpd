@@ -53,7 +53,14 @@ fn seed(m: &mut RibManager, afi: Afi, source: Ipv4Addr, range: std::ops::Range<u
     );
 }
 
-async fn connect(run: &mut Run, addr: Ipv4Addr, id: u64, afi: Afi, enhanced: bool, tag: u32) {
+async fn connect(
+    run: &mut Run,
+    addr: Ipv4Addr,
+    id: u64,
+    afi: Afi,
+    enhanced: impl Into<Option<bool>>,
+    tag: u32,
+) {
     let mut peer = PeerConfig::new(LOCAL_ASN, 65_002, CLUSTER_ID);
     // The trailing fence is always IPv4, even for an IPv6 answer.
     peer.families = vec![(Afi::Ipv4, Safi::Unicast)];
@@ -67,7 +74,7 @@ async fn connect(run: &mut Run, addr: Ipv4Addr, id: u64, afi: Afi, enhanced: boo
         config,
         policy(tag),
         SessionIdentity::primary(id),
-        Some(enhanced),
+        enhanced.into(),
     )
     .await;
 }
@@ -81,6 +88,23 @@ async fn request(r: &mut Receiver, afi: Afi) {
     );
     r.session.process_read_buffer().await;
     assert!(r.session.route_refresh_queued[&(afi, Safi::Unicast)].load(Ordering::Acquire));
+}
+
+/// `rbgp neighbor ADDRESS refresh-out`, or a resend of our own.
+async fn refresh_out(
+    run: &Run,
+    operator: bool,
+) -> oneshot::Receiver<Result<(), rustbgpd_rib::RibCommandError>> {
+    let (reply, accepted) = oneshot::channel();
+    let peer = PeerId::from_ipv4(A);
+    let command = if operator {
+        RibUpdate::OperatorRefreshOutbound { peer, reply }
+    } else {
+        let done = None;
+        RibUpdate::RefreshPeerOutbound { peer, reply, done }
+    };
+    run.rib_tx.send(command).await.unwrap();
+    accepted
 }
 
 // As in the session loop, do not take the next envelope until the cursor
@@ -302,7 +326,7 @@ async fn reference(afi: Afi, range: std::ops::Range<usize>, src: Ipv4Addr, tag: 
     Capture::read(&mut run.receivers[0]).await.trace
 }
 
-async fn during(job: &str, afi: Afi, enhanced: bool, rows: usize) {
+async fn during(job: &str, afi: Afi, enhanced: bool, operator: bool, rows: usize) {
     let (mut run, mut m) = Run::unstarted(true);
     let peer = PeerId::from_ipv4(A);
     let waiter = PeerId::from_ipv4(B);
@@ -366,7 +390,12 @@ async fn during(job: &str, afi: Afi, enhanced: bool, rows: usize) {
         _ => unreachable!(),
     }
     assert_eq!(m.bench_refresh_job(peer, afi), Some(job));
-    request(&mut run.receivers[0], afi).await;
+    let mut accepted = None;
+    if operator {
+        accepted = Some(refresh_out(&run, true).await);
+    } else {
+        request(&mut run.receivers[0], afi).await;
+    }
     if matches!(job, "departure" | "reload" | "clean") {
         // A FIFO fence: do not dispatch straight to the refresh handler.
         m = Box::pin(m.bench_finish_refresh_fence()).await;
@@ -384,8 +413,15 @@ async fn during(job: &str, afi: Afi, enhanced: bool, rows: usize) {
             "early answer during {job}"
         );
     }
+    if let Some(mut accepted) = accepted {
+        accepted.try_recv().unwrap().unwrap();
+    }
     settle(&mut run, &mut m).await;
     let wire = Capture::read(&mut run.receivers[0]).await;
+    if operator && afi == Afi::Ipv6 {
+        // The command covers every family, also an empty one.
+        wire.check(Afi::Ipv4, &[EOR, BORR, EORR]);
+    }
     check_answer(wire, job, afi, enhanced, rows).await;
 }
 
@@ -448,7 +484,28 @@ async fn normal_refresh_across_paced_jobs() {
     ] {
         tokio::time::timeout(
             Duration::from_secs(60),
-            Box::pin(during(job, afi, enhanced, rows)),
+            Box::pin(during(job, afi, enhanced, false, rows)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{job} never settled"));
+    }
+}
+
+/// An operator's refresh gets the place that the peer's own request gets.
+/// Before registration ("founder") the command is refused instead.
+#[tokio::test]
+async fn operator_refresh_across_paced_jobs() {
+    for (job, afi, rows) in [
+        ("replay", Afi::Ipv6, LARGE),
+        ("reload", Afi::Ipv4, LARGE),
+        ("clean", Afi::Ipv6, 64),
+        ("release", Afi::Ipv4, 2048),
+        ("departure", Afi::Ipv6, 2048),
+        ("resync", Afi::Ipv4, LARGE),
+    ] {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            Box::pin(during(job, afi, true, true, rows)),
         )
         .await
         .unwrap_or_else(|_| panic!("{job} never settled"));
@@ -458,7 +515,7 @@ async fn normal_refresh_across_paced_jobs() {
 #[tokio::test]
 async fn replacing_a_requester_drops_the_queued_answer_and_the_unsent_tail() {
     const BORR_BYTES: u64 = 19 + 4;
-    for started in [false, true] {
+    for (started, operator) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut run, mut m) = Run::unstarted(true);
         let peer = PeerId::from_ipv4(A);
         let afi = Afi::Ipv4;
@@ -472,9 +529,16 @@ async fn replacing_a_requester_drops_the_queued_answer_and_the_unsent_tail() {
             .check(afi, &[(Announce, 0..LARGE), EOR]);
         let sender = old.session.outbound_tx.clone();
         let held = (!started).then(|| sender.try_reserve_many(sender.max_capacity()).unwrap());
-        request(&mut old, afi).await;
+        if operator {
+            refresh_out(&run, true).await;
+        } else {
+            request(&mut old, afi).await;
+        }
         m.bench_drain_primary_updates();
         if started {
+            if operator {
+                m.bench_step_refresh_work();
+            }
             let s = &mut old.session;
             let answer = s.outbound_rx.try_recv().unwrap();
             let before = s.writer_bulk_admitted;
@@ -588,6 +652,123 @@ async fn full_channel_withdrawal_is_not_repeated_after_the_refresh() {
     );
 }
 
+// RFC 7313 §4 brackets locally initiated full re-advertisements too.
+#[tokio::test]
+async fn rfc7313_operator_refresh_brackets_the_table_for_an_enhanced_peer() {
+    let (mut run, mut m) = Run::unstarted(true);
+    let afi = Afi::Ipv4;
+    seed(&mut m, afi, C, 0..1);
+    connect(&mut run, A, 1, afi, true, OLD).await;
+    m.bench_drain_primary_updates();
+    settle(&mut run, &mut m).await;
+    Capture::read(&mut run.receivers[0])
+        .await
+        .check(afi, &[(Announce, 0..1), EOR]);
+
+    let mut accepted = refresh_out(&run, true).await;
+    m.bench_drain_primary_updates();
+    accepted.try_recv().unwrap().unwrap();
+    settle(&mut run, &mut m).await;
+    Capture::read(&mut run.receivers[0])
+        .await
+        .check(afi, &[BORR, (Announce, 0..1), EORR]);
+}
+
+/// `EoRR` makes the peer delete what we did not send since `BoRR`, so it may
+/// not pass a route that still waits for the writer.
+#[tokio::test]
+async fn operator_refresh_ends_behind_its_last_route() {
+    let (mut run, mut m) = Run::unstarted(true);
+    let afi = Afi::Ipv4;
+    let peer = PeerId::from_ipv4(A);
+    seed(&mut m, afi, C, 0..LARGE);
+    connect(&mut run, A, 1, Afi::Ipv6, true, OLD).await;
+    m.bench_drain_primary_updates();
+    settle(&mut run, &mut m).await;
+
+    // Two commands and a request of the peer itself meet a full channel.
+    let tx = run.receivers[0].session.outbound_tx.clone();
+    let full = tx.try_reserve_many(tx.max_capacity()).unwrap();
+    let mut first = refresh_out(&run, true).await;
+    let mut second = refresh_out(&run, true).await;
+    request(&mut run.receivers[0], afi).await;
+    m.bench_drain_primary_updates();
+    first.try_recv().unwrap().unwrap();
+    second.try_recv().unwrap().unwrap();
+    m.bench_retry_refreshes();
+    for afi in AFIS {
+        assert!(m.bench_refresh_owed(peer, afi));
+    }
+    assert!(run.receivers[0].session.outbound_rx.is_empty());
+    drop(full);
+    assert!(m.bench_step_refresh_work());
+
+    // A route leaves while the writer holds only a part of the answer.
+    let s = &mut run.receivers[0].session;
+    let mut answers = 0;
+    while let Ok(update) = s.outbound_rx.try_recv() {
+        answers += 1;
+        let ipv4 = update.refresh_markers.iter().any(|m| m.0 == afi);
+        s.handle_outbound_route_update(update).await;
+        if ipv4 {
+            break;
+        }
+        while let Some(pending) = &s.pending_outbound {
+            pending.ready(s.writer_bulk_tx.as_ref()).await;
+            s.advance_pending_outbound();
+        }
+    }
+    assert!(answers > 0);
+    assert!(
+        s.pending_outbound.as_ref().is_some_and(|p| !p.retiring()),
+        "the table must need more than one writer turn"
+    );
+    m.bench_withdraw_loc_rib(PeerId::from_ipv4(C), vec![(key(afi, 0), 0)]);
+    settle(&mut run, &mut m).await;
+    let wire = Capture::read(&mut run.receivers[0]).await;
+    wire.check(
+        afi,
+        &[
+            (Announce, 0..LARGE),
+            EOR,
+            BORR,
+            (Announce, 0..LARGE),
+            EORR,
+            (Withdraw, 0..1),
+        ],
+    );
+    wire.check(Afi::Ipv6, &[EOR, BORR, EORR]);
+}
+
+/// Without Enhanced Route Refresh, or for a resend of our own, the table goes
+/// out once, with no marker of any kind.
+#[tokio::test]
+async fn other_resends_carry_no_refresh_markers() {
+    for (enhanced, operator) in [(Some(true), false), (Some(false), true), (None, true)] {
+        for rows in [3, LARGE] {
+            let (mut run, mut m) = Run::unstarted(true);
+            let afi = Afi::Ipv4;
+            seed(&mut m, afi, C, 0..rows);
+            connect(&mut run, A, 1, afi, enhanced, OLD).await;
+            m.bench_drain_primary_updates();
+            settle(&mut run, &mut m).await;
+            Capture::read(&mut run.receivers[0])
+                .await
+                .check(afi, &[(Announce, 0..rows), EOR]);
+            let mut accepted = refresh_out(&run, operator).await;
+            m.bench_drain_primary_updates();
+            accepted.try_recv().unwrap().unwrap();
+            // A large table still goes out in pages.
+            let paged = (rows == LARGE).then_some("resync");
+            assert_eq!(m.bench_refresh_job(PeerId::from_ipv4(A), afi), paged);
+            settle(&mut run, &mut m).await;
+            Capture::read(&mut run.receivers[0])
+                .await
+                .check(afi, &[(Announce, 0..rows)]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn operator_replay_neither_preempts_initial_pages_nor_spends_the_peer_request() {
     Box::pin(replay_and_refresh(false)).await;
@@ -611,13 +792,7 @@ async fn replay_and_refresh(forced: bool) {
         Capture::read(&mut run.receivers[0])
             .await
             .check(afi, &[(Announce, 0..LARGE), EOR]);
-        let (reply, mut accepted) = oneshot::channel();
-        run.send(RibUpdate::RefreshPeerOutbound {
-            peer,
-            reply,
-            done: None,
-        })
-        .await;
+        let mut accepted = refresh_out(&run, false).await;
         m.bench_drain_primary_updates();
         accepted.try_recv().unwrap().unwrap();
         assert_eq!(m.bench_refresh_job(peer, afi), Some("resync"));

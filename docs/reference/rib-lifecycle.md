@@ -1343,8 +1343,11 @@ against what it holds.
   falls back after it starts counts once. A selection hold is not counted.
 
 **Graceful shutdown and `refresh-out`.** A graceful shutdown toggle or
-`rbgp neighbor PEER refresh-out` resends even unchanged routes. For a
-settled, writable unicast group member eligible for the paged resync
+`rbgp neighbor PEER refresh-out` resends even unchanged routes. A peer with
+Enhanced Route Refresh gets `refresh-out` as the answer to a
+[ROUTE-REFRESH](#refresh-orf-and-rt-constrain) for every negotiated family. The
+rest of this section is about the toggle, and about `refresh-out` to any other
+peer. For a settled, writable unicast group member eligible for the paged resync
 above, the RIB first records the keys the member holds, then resends in
 pages. The first step can still walk the whole group table. Other peers'
 updates can run between pages. A route that no longer fits after adding
@@ -1369,7 +1372,7 @@ run out, the refresh uses the whole-table path and increments
 `replay_cap` or `proof_budget`.
 
 A mixed-family session or one with an outbound prefix limit still uses the whole-table path.
-Peer ROUTE-REFRESH and `replay-out` are separate operations.
+`replay-out` is a separate operation.
 
 Before an ordinary pass changes a group's unicast table, it records the
 previously admitted keys for clean members whose writers are full. For one
@@ -1494,6 +1497,16 @@ the deferrals below applies (`handle_route_refresh_request` in
   §4 allows no BoRR before it). Otherwise the answer is queued, nothing
   is built for it, and the resync tick retries it once the channel
   drains or the operation ends (`retry_deferred_refreshes`, same file).
+
+`refresh-out` to a peer with Enhanced Route Refresh queues an answer for
+every negotiated family, for the next resync tick, 10 ms later if nothing
+else is due. The tick answers them all in one turn, unless the writer has too
+few free slots. Several peers that wait for an answer are served in turn, and
+other input is taken between the ticks. Unlike requests that arrive together,
+they do not share one read of the group's table. An unanswered request of the
+peer and a repeated command share one answer
+(`owe_operator_refresh` in
+[`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
 
 **ORF.** A session that negotiated receiving an Address-Prefix ORF is kept
 private for the life of the session, even before any filter is installed or

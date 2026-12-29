@@ -2011,9 +2011,13 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.NeighborService/RefreshOutbound
 ```
 
-`scheduled: true` means the RIB accepted the refresh pass. For an eligible
-[unicast group member](rib-lifecycle.md#receiver-falls-behind), the RIB
-replies when it schedules the paged resend. Success does not confirm
+`scheduled: true` means the RIB accepted the refresh pass. For a peer with
+Enhanced Route Refresh, and for an eligible
+[unicast group member](rib-lifecycle.md#receiver-falls-behind) without it, the
+RIB replies when it schedules the resend. A peer with Enhanced Route Refresh
+gets its routes between refresh markers and drops the routes that were not
+sent again ([details](operations.md#refresh-outbound-re-send-a-peers-adj-rib-out)).
+Success does not confirm
 that the resend finished, the writer drained or the peer received it.
 Unknown peers return `NOT_FOUND`; managed peers without an active outbound RIB
 registration return `FAILED_PRECONDITION`.

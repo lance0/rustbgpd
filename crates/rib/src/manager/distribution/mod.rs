@@ -13395,6 +13395,42 @@ impl RibManager {
         }
     }
 
+    /// Owe `peer` the answer to an operator's refresh, as if it had asked for
+    /// every negotiated family itself. RFC 7313 section 4 wants the markers
+    /// around a table that we send again unasked, too. `false` for a peer that
+    /// did not negotiate Enhanced Route Refresh: it cannot use them, and its
+    /// resend can go out in pages.
+    ///
+    /// The command does not open a family that waits for the peer's first
+    /// request or prefix filter (RFC 5291 section 6). Its table is still to
+    /// come.
+    pub(super) fn owe_operator_refresh(&mut self, peer: PeerId) -> bool {
+        let enhanced = self
+            .outbound_session_ids
+            .get(&peer)
+            .zip(self.live_sessions.get(&peer))
+            .and_then(|(id, sessions)| sessions.iter().find(|s| s.session_id == *id))
+            .and_then(|session| session.gr_context.as_ref())
+            .is_some_and(|open| open.peer_enhanced_refresh);
+        if !enhanced {
+            return false;
+        }
+        let withheld = self.registered_withheld_families(peer).iter();
+        let sendable = self.peer_sendable_families.get(&peer).into_iter().flatten();
+        let gated = self.peer_orf_pending.get(&peer);
+        let families: Vec<_> = sendable
+            .chain(withheld.map(|(family, _)| family))
+            .filter(|family| gated.is_none_or(|gated| !gated.contains(*family)))
+            .copied()
+            .collect();
+        for family in families {
+            self.defer_refresh_answer(peer, family, false);
+        }
+        // The resync tick answers it. Do not wait a whole interval for it.
+        self.outbound_latch_released.notify_one();
+        true
+    }
+
     /// Force re-emission of all currently-advertised routes to a peer
     /// without changing policy. The export-policy path already does
     /// the same thing as a side-effect of policy replacement; this

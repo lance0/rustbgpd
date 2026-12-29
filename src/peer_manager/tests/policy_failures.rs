@@ -220,10 +220,9 @@ async fn refresh_outbound_forwards_exact_peer_and_classifies_failures() {
     insert_test_managed_peer(&mut mgr, address.addr(), closed_peer_handle(), false);
     let success = mgr.refresh_outbound(peer.clone());
     let respond = async {
-        let RibUpdate::RefreshPeerOutbound {
+        let RibUpdate::OperatorRefreshOutbound {
             peer: target,
             reply,
-            ..
         } = rib_rx.recv().await.expect("refresh command")
         else {
             panic!("expected outbound refresh");
@@ -236,7 +235,7 @@ async fn refresh_outbound_forwards_exact_peer_and_classifies_failures() {
 
     let unavailable = mgr.refresh_outbound(peer.clone());
     let respond = async {
-        let RibUpdate::RefreshPeerOutbound { reply, .. } =
+        let RibUpdate::OperatorRefreshOutbound { reply, .. } =
             rib_rx.recv().await.expect("refresh command")
         else {
             panic!("expected outbound refresh");

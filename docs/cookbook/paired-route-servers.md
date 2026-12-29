@@ -117,10 +117,10 @@ A collector that connects later gets the Peer Ups and live updates only
 (`rib_out_post` has no automatic reconnect dump), and `from-bmp` refuses
 such a capture (exit 2, `End-of-RIB not seen`) rather than emit an incomplete
 peer. `rbgp neighbor <member> refresh-out` reports scheduling and re-sends
-routes without an End-of-RIB. A member's own ROUTE-REFRESH is answered
-with an End-of-RIB-Refresh marker instead when it negotiated enhanced
-route refresh (FRR 10.7.1 does) — a ROUTE-REFRESH message, which BMP route
-monitoring never carries.
+routes without an End-of-RIB. A member that negotiated enhanced route
+refresh (FRR 10.7.1 does) gets an End-of-RIB-Refresh marker instead, also
+when it asks for its routes itself. That marker is a ROUTE-REFRESH message,
+which BMP route monitoring never carries.
 
 For automatic capture, start the listener before RS2's member sessions
 establish — before RS2 starts (in practice its maintenance-window restart)

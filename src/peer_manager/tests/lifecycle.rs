@@ -817,12 +817,12 @@ async fn same_address_neighbors_reach_their_own_rib_handles() {
     );
     let rib = tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
+            if let RibUpdate::OperatorRefreshOutbound { peer, reply } = update {
                 let _ = reply.send(Ok(()));
                 return peer;
             }
         }
-        panic!("RefreshPeerOutbound never arrived");
+        panic!("OperatorRefreshOutbound never arrived");
     });
     mgr.refresh_outbound(eth1).await.unwrap();
     assert_eq!(rib.await.unwrap(), expected);

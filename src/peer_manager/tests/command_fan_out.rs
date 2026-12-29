@@ -580,14 +580,13 @@ async fn refresh_out_returns_on_acceptance_without_waiting_for_replay() {
     let (mut mgr, mut rx, _tx) = gshut_manager_with_rib_queue();
     let start = tokio::time::Instant::now();
     let respond = async {
-        let Some(RibUpdate::RefreshPeerOutbound { reply, done, .. }) = rx.recv().await else {
+        let Some(RibUpdate::OperatorRefreshOutbound { reply, .. }) = rx.recv().await else {
             panic!("refresh missing");
         };
         reply.send(Ok(())).unwrap();
-        done
     };
     let peer = key(GSHUT_HEALTHY[0]);
-    let (result, _replay_still_running) = tokio::join!(mgr.refresh_outbound(peer), respond);
+    let (result, ()) = tokio::join!(mgr.refresh_outbound(peer), respond);
     result.unwrap();
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
