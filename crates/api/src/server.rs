@@ -72,8 +72,8 @@ use crate::runtime_config_settlement::{
 };
 use rustbgpd_rib::{RibReadinessQuery, RibSummaryQuery, RibUpdate};
 use rustbgpd_rpki::CacheQueryHandle;
-use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_telemetry::reason_labels::GrpcTlsHandshakeFailureReason;
+use rustbgpd_telemetry::{BgpMetrics, LogThrottles};
 
 const MAX_CONCURRENT_GRPC_TLS_HANDSHAKES: usize = 64;
 const GRPC_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -338,6 +338,7 @@ async fn admit_tcp(
     accepted_at: tokio::time::Instant,
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     metrics: &BgpMetrics,
+    failure_logs: &LogThrottles,
     warning_seconds: u32,
 ) -> Option<RustbgpdTcpStream> {
     // tonic applies its `tcp_nodelay` setting only to sockets it accepts
@@ -348,7 +349,7 @@ async fn admit_tcp(
     }
     let (stream, start) = match tls {
         Some(tls) => {
-            let stream = accept_tls(stream, tls, metrics, warning_seconds).await?;
+            let stream = accept_tls(stream, tls, metrics, failure_logs, warning_seconds).await?;
             (stream, tokio::time::Instant::now())
         }
         None => (RustbgpdTcpStream::new(stream), accepted_at),
@@ -360,6 +361,7 @@ async fn accept_tls(
     stream: tokio::net::TcpStream,
     tls: Arc<tokio_rustls::rustls::ServerConfig>,
     metrics: &BgpMetrics,
+    failure_logs: &LogThrottles,
     warning_seconds: u32,
 ) -> Option<RustbgpdTcpStream> {
     match tokio::time::timeout(
@@ -375,16 +377,22 @@ async fn accept_tls(
         Ok(Err(error)) => {
             let reason = tls_handshake_failure_reason(&error);
             metrics.record_grpc_tls_handshake_failure(reason);
-            warn!(%error, reason = reason.as_str(), "rejected gRPC mTLS handshake");
+            if let Some(suppressed) = failure_logs.should_log(reason.as_str()) {
+                warn!(%error, reason = reason.as_str(), suppressed, "rejected gRPC mTLS handshake");
+            }
             None
         }
         Err(_) => {
-            metrics.record_grpc_tls_handshake_failure(GrpcTlsHandshakeFailureReason::Timeout);
-            warn!(
-                timeout_seconds = GRPC_TLS_HANDSHAKE_TIMEOUT.as_secs(),
-                reason = GrpcTlsHandshakeFailureReason::Timeout.as_str(),
-                "timed out gRPC mTLS handshake"
-            );
+            let reason = GrpcTlsHandshakeFailureReason::Timeout;
+            metrics.record_grpc_tls_handshake_failure(reason);
+            if let Some(suppressed) = failure_logs.should_log(reason.as_str()) {
+                warn!(
+                    timeout_seconds = GRPC_TLS_HANDSHAKE_TIMEOUT.as_secs(),
+                    reason = reason.as_str(),
+                    suppressed,
+                    "timed out gRPC mTLS handshake"
+                );
+            }
             None
         }
     }
@@ -2252,6 +2260,7 @@ async fn run_tcp_listener(
         GrpcAuthzLayer::new(audit_context, metrics.clone()).with_startup_gate(daemon_gate.clone()),
     );
     let handshake_metrics = metrics.clone();
+    let handshake_failure_logs = Arc::new(LogThrottles::default());
     let unusable_after = resolve_test_grpc_tcp_listener_unusable_after();
     let listener_fd = std::os::fd::AsRawFd::as_raw_fd(&tcp_listener);
     let mut accepted_count = 0_usize;
@@ -2276,6 +2285,7 @@ async fn run_tcp_listener(
         let accepted_at = tokio::time::Instant::now();
         let generation = credential_store.load();
         let metrics = handshake_metrics.clone();
+        let failure_logs = Arc::clone(&handshake_failure_logs);
         async move {
             let stream = match accepted {
                 Ok(stream) => stream,
@@ -2287,6 +2297,7 @@ async fn run_tcp_listener(
                 accepted_at,
                 tls,
                 &metrics,
+                &failure_logs,
                 tls_expiry_warning_seconds,
             )
             .await
@@ -4509,9 +4520,16 @@ mod tests {
             let accepted = Instant::now();
             // Time queued before admission already counts on plain TCP.
             advance(Duration::from_secs(2)).await;
-            let server = admit_tcp(server, accepted, None, &BgpMetrics::new(), 0)
-                .await
-                .unwrap();
+            let server = admit_tcp(
+                server,
+                accepted,
+                None,
+                &BgpMetrics::new(),
+                &LogThrottles::default(),
+                0,
+            )
+            .await
+            .unwrap();
             (client, server)
         }
 
@@ -4867,9 +4885,10 @@ mod tests {
                 .unwrap();
             let (server, _) = listener.accept().await.unwrap();
             let metrics = BgpMetrics::new();
+            let logs = LogThrottles::default();
             let (server, client) = tokio::join!(
                 biased;
-                admit_tcp(server, tokio::time::Instant::now(), Some(tls), &metrics, 0),
+                admit_tcp(server, tokio::time::Instant::now(), Some(tls), &metrics, &logs, 0),
                 async {
                     tokio::time::advance(Duration::from_secs(3)).await;
                     TlsConnector::from(config)
@@ -4879,6 +4898,35 @@ mod tests {
                 }
             );
             preface::expect_close(client, server.unwrap(), Duration::ZERO, clock).await;
+        }
+
+        /// A client without a certificate repeats a handshake at will: each
+        /// failure is counted, and one line per reason and second is due.
+        #[tokio::test]
+        async fn repeated_handshake_failures_log_once_per_reason() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let (ca_cert, issuer) = ca("trusted CA");
+            let tls = server_config(&ca_cert, &issuer);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let metrics = BgpMetrics::new();
+            let logs = LogThrottles::default();
+            for _ in 0..5 {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut client, b"not a TLS record")
+                    .await
+                    .unwrap();
+                let server = listener.accept().await.unwrap().0;
+                assert!(
+                    accept_tls(server, tls.clone(), &metrics, &logs, 0)
+                        .await
+                        .is_none()
+                );
+            }
+            tokio::time::pause();
+            tokio::time::advance(rustbgpd_telemetry::LOG_THROTTLE_INTERVAL).await;
+            assert!(matches!(logs.should_log("tls_error"), Some(1..=4)));
+            assert_eq!(logs.should_log("timeout"), Some(0));
         }
 
         #[tokio::test]
@@ -4900,14 +4948,29 @@ mod tests {
             let stream = accepted.unwrap().0;
             // The kernel default, so the assertions below see our setting.
             assert!(!stream.nodelay().unwrap());
-            let plain = admit_tcp(stream, tokio::time::Instant::now(), None, &metrics, 0)
-                .await
-                .unwrap();
+            let plain = admit_tcp(
+                stream,
+                tokio::time::Instant::now(),
+                None,
+                &metrics,
+                &LogThrottles::default(),
+                0,
+            )
+            .await
+            .unwrap();
             assert!(plain.nodelay().unwrap());
 
             let (tls_client, encrypted) = tokio::join!(connect(addr, config), async {
                 let stream = listener.accept().await.unwrap().0;
-                admit_tcp(stream, tokio::time::Instant::now(), Some(tls), &metrics, 0).await
+                admit_tcp(
+                    stream,
+                    tokio::time::Instant::now(),
+                    Some(tls),
+                    &metrics,
+                    &LogThrottles::default(),
+                    0,
+                )
+                .await
             });
             let _tls_client = tls_client.unwrap();
             assert!(encrypted.unwrap().nodelay().unwrap());
@@ -4948,7 +5011,11 @@ mod tests {
                     let metrics = incoming_metrics.clone();
                     async move {
                         match accepted {
-                            Ok(stream) => accept_tls(stream, tls, &metrics, 0).await.map(Ok),
+                            Ok(stream) => {
+                                accept_tls(stream, tls, &metrics, &LogThrottles::default(), 0)
+                                    .await
+                                    .map(Ok)
+                            }
                             Err(error) => Some(Err(error)),
                         }
                     }

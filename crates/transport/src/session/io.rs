@@ -1,9 +1,9 @@
-use super::inbound::InboundWarningClass;
+use super::inbound::{InboundWarningClass, MarkerLog};
 use super::{
     BmpEvent, Bytes, ConnectFailureEpisode, ConnectFailureSource, Event, Message, NotificationCode,
     OwnedReadHalf, PeerDownReason, PeerSession, RibUpdate, RouteRefreshSubtype,
     SessionNotificationDirection, SessionState, TcpStream, TransportError, cease_subcode, debug,
-    error, info, warn,
+    info, warn,
 };
 use crate::config::TransportConfig;
 use rustbgpd_wire::{AddressPrefixOrf, OrfAction, OrfEntries, OrfMatch, OrfType, WhenToRefresh};
@@ -509,6 +509,8 @@ impl PeerSession {
         // old writer exits late (and is discarded) or its join is replaced unseen.
         self.pending_outbound_teardown_cause = None;
         self.writer_superseded = true;
+        // No longer the accepted connection.
+        self.config.quiet_connection = false;
         // A scoped link-local peer dials its interface's *current* index, so
         // an interface deleted and recreated under the same name is followed.
         // An absent or not yet BFD-permitted scope cannot be dialed: the attempt
@@ -713,6 +715,7 @@ impl PeerSession {
         self.reset_slow_peer_state();
         self.evpn_discard_warned.fill(false);
         self.inbound_warning_updates.fill(0);
+        self.marker_logs.clear();
     }
 
     /// Wake a stalled write before dropping the channels. A pre-close drain
@@ -770,6 +773,7 @@ impl PeerSession {
         self.reset_slow_peer_state();
         self.evpn_discard_warned.fill(false);
         self.inbound_warning_updates.fill(0);
+        self.marker_logs.clear();
     }
 
     /// Disarm on successful repair or teardown. A pending Up that never
@@ -915,7 +919,13 @@ impl PeerSession {
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    error!(peer = %self.peer_label, %error, "BGP decode error");
+                    connection_log!(
+                        self,
+                        error,
+                        peer = %self.peer_label,
+                        %error,
+                        "BGP decode error"
+                    );
                     self.drive_fsm(Event::DecodeError(error)).await;
                     break;
                 }
@@ -1010,7 +1020,9 @@ impl PeerSession {
                                 })
                                 .count();
                             if gr_cap_count > 1 {
-                                warn!(
+                                connection_log!(
+                                    self,
+                                    warn,
                                     peer = %self.peer_label,
                                     count = gr_cap_count,
                                     "peer sent multiple Graceful Restart capabilities, using the last"
@@ -1030,7 +1042,9 @@ impl PeerSession {
                                 ) {
                                     Ok(reason) => reason.map(str::to_owned),
                                     Err(error) => {
-                                        warn!(
+                                        connection_log!(
+                                            self,
+                                            warn,
                                             peer = %self.peer_label,
                                             direction = "received",
                                             code = notif.code.as_u8(),
@@ -1080,7 +1094,9 @@ impl PeerSession {
                         Message::Update(_) if !established => {
                             self.metrics
                                 .record_message_received(&self.peer_label, "update");
-                            warn!(
+                            connection_log!(
+                                self,
+                                warn,
                                 peer = %self.peer_label,
                                 state = %self.fsm.state(),
                                 "UPDATE received before Established"
@@ -1090,7 +1106,9 @@ impl PeerSession {
                         Message::RouteRefresh(rr) if !established => {
                             self.metrics
                                 .record_message_received(&self.peer_label, "route_refresh");
-                            warn!(
+                            connection_log!(
+                                self,
+                                warn,
                                 peer = %self.peer_label,
                                 state = %self.fsm.state(),
                                 afi_raw = rr.afi_raw,
@@ -1152,12 +1170,17 @@ impl PeerSession {
                             }
                             match rr.subtype() {
                                 RouteRefreshSubtype::Normal => {
-                                    info!(
-                                        peer = %self.peer_label,
-                                        ?afi, ?safi,
-                                        has_orf = rr.orf.is_some(),
-                                        "received ROUTE-REFRESH"
-                                    );
+                                    if let Some(suppressed) =
+                                        self.marker_log_due(afi, safi, MarkerLog::RefreshReceived)
+                                    {
+                                        info!(
+                                            peer = %self.peer_label,
+                                            ?afi, ?safi,
+                                            has_orf = rr.orf.is_some(),
+                                            suppressed,
+                                            "received ROUTE-REFRESH"
+                                        );
+                                    }
                                     if !self.process_inbound_orf(afi, safi, &rr) {
                                         self.queue_route_refresh_request(afi, safi);
                                     }
@@ -1224,10 +1247,13 @@ impl PeerSession {
                                             peer = %self.peer_label,
                                             "RIB manager unavailable — BeginRouteRefresh dropped"
                                         );
-                                    } else {
+                                    } else if let Some(suppressed) =
+                                        self.marker_log_due(afi, safi, MarkerLog::BorrReceived)
+                                    {
                                         info!(
                                             peer = %self.peer_label,
                                             ?afi, ?safi,
+                                            suppressed,
                                             "received Beginning-of-RIB-Refresh"
                                         );
                                     }
@@ -1268,10 +1294,13 @@ impl PeerSession {
                                             peer = %self.peer_label,
                                             "RIB manager unavailable — EndRouteRefresh dropped"
                                         );
-                                    } else {
+                                    } else if let Some(suppressed) =
+                                        self.marker_log_due(afi, safi, MarkerLog::EorrReceived)
+                                    {
                                         info!(
                                             peer = %self.peer_label,
                                             ?afi, ?safi,
+                                            suppressed,
                                             "received End-of-RIB-Refresh"
                                         );
                                     }
@@ -1327,7 +1356,9 @@ impl PeerSession {
                     self.drive_fsm(event).await;
                 }
                 Err(e) => {
-                    error!(
+                    connection_log!(
+                        self,
+                        error,
                         peer = %self.peer_label,
                         error = %e,
                         "decode error"

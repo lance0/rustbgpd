@@ -840,12 +840,25 @@ fn reused_session_id_with_a_new_writer_rearms_the_next_hop_warning() {
     }
 }
 
-#[test]
-fn individual_export_errors_still_warn_per_route() {
+#[tokio::test]
+async fn individual_export_errors_warn_at_powers_of_two() {
     let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
     let mut manager = test_manager();
     let encoder = MockExactExportEncoder::accepting(1);
-    let _rx = register_exact_target(&mut manager, peer, encoder.clone());
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id: 7,
+        encoder: encoder.clone(),
+    });
+    let (tx, _rx) = mpsc::channel(16);
+    let mut up = registration_with_sender(peer, 7, tx);
+    if let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut up
+    {
+        sendable_families.push((Afi::Ipv6, Safi::Unicast));
+    }
+    manager.handle_update(up);
     let events = Arc::new(Mutex::new(Vec::new()));
     let _guard = CaptureSubscriber {
         level: tracing::Level::WARN,
@@ -878,6 +891,22 @@ fn individual_export_errors_still_warn_per_route() {
         }
         assert_ne!(warnings[0].0["identity"], warnings[1].0["identity"]);
     }
+    // One receiver of a neighbor's table: far fewer lines than routes.
+    refused_rows(
+        &mut manager,
+        peer,
+        &encoder,
+        ExactExportError::new(ExactExportErrorCode::MessageTooLong, "bad route"),
+        Afi::Ipv6,
+        4..104,
+    );
+    let counts: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|warning| warning.0["refused_routes"].clone())
+        .collect();
+    assert_eq!(counts, ["4", "8", "16", "32", "64"]);
 }
 
 #[test]

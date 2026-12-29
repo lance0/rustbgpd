@@ -10,8 +10,8 @@ use rustbgpd_api::health_probe::{
 use rustbgpd_api::metrics_render::render_text;
 use rustbgpd_api::restart::RestartBackoff;
 use rustbgpd_evpn_linux::worker_progress::WorkerProgressState;
-use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_telemetry::reason_labels::ReadinessProbeFailureReason;
+use rustbgpd_telemetry::{BgpMetrics, LogThrottles};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -309,7 +309,7 @@ impl Drop for MetricsServerThread {
             && thread.join().is_err()
         {
             // The panic hook has already recorded the payload.
-            warn!("metrics/readiness thread panicked");
+            error!("metrics/readiness thread panicked");
         }
     }
 }
@@ -375,7 +375,7 @@ async fn supervise_with_runtime(
         // Last before the run starts, so shutdown that began during a backoff
         // or a bind cancels the restart.
         if gate.is_shutting_down() {
-            warn!(%addr, "metrics/readiness server not restarted: the daemon is shutting down");
+            info!(%addr, "metrics/readiness server not restarted: the daemon is shutting down");
             return;
         }
         let started = Instant::now();
@@ -457,7 +457,7 @@ async fn serve_incoming<S>(
     // rate-limited; a bare retry would spin on a still-readable listener.
     let mut incoming = AcceptBackoff::new(incoming, name);
     let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let scrape_slots = Arc::new(Semaphore::new(MAX_SCRAPES));
+    let shared = Arc::new(SharedConnectionState::new(MAX_SCRAPES));
     // Connections still waiting for their request line, oldest first, with
     // their accept time. A connection drops its receiver once the line is
     // read, closing the sender; dropping a live sender requests its eviction.
@@ -509,7 +509,7 @@ async fn serve_incoming<S>(
         let metrics = metrics.clone();
         let readiness_probe = readiness_probe.clone();
         let dataplane_probe = dataplane_probe.clone();
-        let scrape_slots = scrape_slots.clone();
+        let shared = shared.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_connection(
                 stream,
@@ -518,7 +518,7 @@ async fn serve_incoming<S>(
                 &metrics,
                 &readiness_probe,
                 dataplane_probe.as_deref(),
-                &scrape_slots,
+                &shared,
             )
             .await
             {
@@ -526,6 +526,23 @@ async fn serve_incoming<S>(
             }
             drop(permit);
         });
+    }
+}
+
+/// What the connections of one listener share.
+struct SharedConnectionState {
+    scrape_slots: Semaphore,
+    /// Throttle the readiness lines, one per line and failure reason: a
+    /// client can repeat a request at will.
+    logs: LogThrottles,
+}
+
+impl SharedConnectionState {
+    fn new(scrapes: usize) -> Self {
+        Self {
+            scrape_slots: Semaphore::new(scrapes),
+            logs: LogThrottles::default(),
+        }
     }
 }
 
@@ -543,7 +560,7 @@ async fn handle_connection(
     metrics: &BgpMetrics,
     readiness_probe: &CoreReadinessProbe,
     dataplane_probe: Option<&[DataplaneWorkerProbe]>,
-    scrape_slots: &Semaphore,
+    shared: &SharedConnectionState,
 ) -> std::io::Result<()> {
     let handler_started = Instant::now();
     let (reader, mut writer) = stream.into_split();
@@ -586,6 +603,7 @@ async fn handle_connection(
     let path = request_line.split_whitespace().nth(1).unwrap_or("");
     if path == "/readyz"
         && request_line_completed.duration_since(accepted) > READINESS_WARNING_THRESHOLD
+        && let Some(suppressed) = shared.logs.should_log("request line delayed")
     {
         warn!(
             accept_to_handler_ms = handler_started.duration_since(accepted).as_millis(),
@@ -593,6 +611,7 @@ async fn handle_connection(
                 .duration_since(handler_started)
                 .as_millis(),
             accept_to_request_line_ms = request_line_completed.duration_since(accepted).as_millis(),
+            suppressed,
             "readiness HTTP request line delayed"
         );
     }
@@ -602,7 +621,7 @@ async fn handle_connection(
     let mut scrape_slot = None;
     let mut readiness_timing = None;
     let response = match path {
-        "/metrics" => match scrape_slots.try_acquire() {
+        "/metrics" => match shared.scrape_slots.try_acquire() {
             Ok(slot) => {
                 scrape_slot = Some(slot);
                 metrics_response(render_text(metrics).await)
@@ -630,33 +649,42 @@ async fn handle_connection(
                     text_response("200 OK", "ready\n")
                 }
                 Ok(Err(error)) => {
-                    metrics.record_readiness_probe_failure(readiness_failure_reason(error));
-                    warn!(
-                        %error,
-                        accept_to_handler_ms = handler_started.duration_since(accepted).as_millis(),
-                        handler_to_request_line_ms = request_line_completed
-                            .duration_since(handler_started)
-                            .as_millis(),
-                        accept_to_request_line_ms = request_line_completed
-                            .duration_since(accepted)
-                            .as_millis(),
-                        probe_ms = probe_elapsed.as_millis(),
-                        "readiness probe failed"
-                    );
+                    let reason = readiness_failure_reason(error);
+                    metrics.record_readiness_probe_failure(reason);
+                    if let Some(suppressed) = shared.logs.should_log(reason.as_str()) {
+                        warn!(
+                            %error,
+                            accept_to_handler_ms = handler_started.duration_since(accepted).as_millis(),
+                            handler_to_request_line_ms = request_line_completed
+                                .duration_since(handler_started)
+                                .as_millis(),
+                            accept_to_request_line_ms = request_line_completed
+                                .duration_since(accepted)
+                                .as_millis(),
+                            probe_ms = probe_elapsed.as_millis(),
+                            suppressed,
+                            "readiness probe failed"
+                        );
+                    }
                     text_response("503 Service Unavailable", &format!("not ready: {error}\n"))
                 }
                 Ok(Ok(())) | Err(_) => {
-                    metrics.record_readiness_probe_failure(ReadinessProbeFailureReason::Deadline);
-                    warn!(
-                        accept_to_handler_ms = handler_started.duration_since(accepted).as_millis(),
-                        handler_to_request_line_ms = request_line_completed
-                            .duration_since(handler_started)
-                            .as_millis(),
-                        accept_to_request_line_ms =
-                            request_line_completed.duration_since(accepted).as_millis(),
-                        probe_ms = probe_elapsed.as_millis(),
-                        "readiness probe deadline exceeded"
-                    );
+                    let reason = ReadinessProbeFailureReason::Deadline;
+                    metrics.record_readiness_probe_failure(reason);
+                    if let Some(suppressed) = shared.logs.should_log(reason.as_str()) {
+                        warn!(
+                            accept_to_handler_ms =
+                                handler_started.duration_since(accepted).as_millis(),
+                            handler_to_request_line_ms = request_line_completed
+                                .duration_since(handler_started)
+                                .as_millis(),
+                            accept_to_request_line_ms =
+                                request_line_completed.duration_since(accepted).as_millis(),
+                            probe_ms = probe_elapsed.as_millis(),
+                            suppressed,
+                            "readiness probe deadline exceeded"
+                        );
+                    }
                     text_response(
                         "503 Service Unavailable",
                         "not ready: readiness probe deadline exceeded\n",
@@ -672,7 +700,9 @@ async fn handle_connection(
     let written = tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(response.as_bytes())).await;
     if let Some((probe_started, probe_elapsed)) = readiness_timing {
         let write_completed = Instant::now();
-        if write_completed.duration_since(probe_started) > READINESS_WARNING_THRESHOLD {
+        if write_completed.duration_since(probe_started) > READINESS_WARNING_THRESHOLD
+            && let Some(suppressed) = shared.logs.should_log("response delayed")
+        {
             warn!(
                 accept_to_handler_ms = handler_started.duration_since(accepted).as_millis(),
                 handler_to_request_line_ms = request_line_completed
@@ -685,6 +715,7 @@ async fn handle_connection(
                 probe_to_write_ms = write_completed.duration_since(probe_started).as_millis(),
                 accept_to_write_ms = write_completed.duration_since(accepted).as_millis(),
                 write_succeeded = matches!(&written, Ok(Ok(()))),
+                suppressed,
                 "readiness HTTP response delayed"
             );
         }
@@ -1823,7 +1854,7 @@ pub(crate) mod tests {
                 &BgpMetrics::new(),
                 &CoreReadinessProbe::new(peer_tx, rib_tx),
                 None,
-                &Semaphore::new(1),
+                &SharedConnectionState::new(1),
             )
             .await
         });
@@ -1869,6 +1900,22 @@ pub(crate) mod tests {
         assert!(elapsed_ms(response, "probe_to_write_ms") >= 150);
         assert!(elapsed_ms(response, "accept_to_write_ms") >= 300);
         assert_eq!(response["write_succeeded"], true);
+    }
+
+    #[tokio::test]
+    async fn repeated_failed_readiness_requests_log_once() {
+        let (log, _guard) = crate::test_support::capture_json_log();
+        let addr = start_server(unused_probe()).await;
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            assert!(request(addr, "/readyz").await.starts_with("HTTP/1.1 503"));
+        }
+        let failed = crate::test_support::json_log_rows(&log)
+            .into_iter()
+            .filter(|row| row["fields"]["message"] == "readiness probe failed")
+            .count();
+        let seconds = usize::try_from(started.elapsed().as_secs()).unwrap();
+        assert!((1..=1 + seconds).contains(&failed), "{failed} lines");
     }
 
     #[tokio::test]
@@ -2209,7 +2256,7 @@ pub(crate) mod tests {
                     &metrics,
                     &probe,
                     None,
-                    &Semaphore::new(MAX_SCRAPES),
+                    &SharedConnectionState::new(MAX_SCRAPES),
                 )
                 .await;
             });
@@ -2375,7 +2422,7 @@ pub(crate) mod tests {
                         &m,
                         &probe,
                         None,
-                        &Semaphore::new(1),
+                        &SharedConnectionState::new(1),
                     )
                     .await;
                     drop(permit);

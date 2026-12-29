@@ -439,7 +439,7 @@ Evidence is functional, on small topologies:
 [M122](../artifacts/interop/m122-evpn-rr-gr-20261012/README.md) retains,
 sweeps, marks and expires Types 1–5 through graceful restart and LLGR against
 GoBGP 4.10.0; the [EVPN fabric RR recipe](../cookbook/evpn-fabric-rr.md) lists
-the FRR, GoBGP and SR Linux 25.10.1 reflection legs; and the
+the FRR (M29) and SR Linux 25.10 (M82) reflection legs; and the
 [fanout baseline](../perf/evpn-fanout-2026-09-05.md) covers 8–480 receivers of
 a synthetic Type 2 workload; and the
 [24 h soak](../soaks/soak-evpn-rr-24h-2026-10-12.md) on the v0.77.0 tag holds

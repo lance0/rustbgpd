@@ -51,7 +51,10 @@ resolved.
   session.** If an import change requires separating those routes outside
   unicast, rustbgpd can report an unconfirmed withdrawal rather than remove
   a newer session's routes. Check the affected routes after replay or
-  retention expiry. See
+  retention expiry. An ordinary policy edit retries at the next import
+  commit. If the withdrawal is still unconfirmed when a reload commits, after a
+  configuration transaction has persisted, or on its rollback, restart the
+  daemon before another change. See
   [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart).
 
 - **Reloads can produce transient readiness failures.** `/readyz` and
@@ -135,7 +138,8 @@ resolved.
     entries, not messages: at roughly 1,000 routes per UPDATE it is about
     two messages and two distribution passes, while a source sending
     one-route UPDATEs can have 1,536 messages queued, which the RIB's
-    distribution window (256 messages, 1,024 distinct prefixes or 5 ms)
+    distribution window (256 messages, 4,096 routes, 1,024 distinct
+    prefixes or 5 ms)
     works through in six or more smaller passes for unicast and one message
     at a time for other families. The evidence is a count in unit-level
     tests (at most two 1,200-route burst messages queued ahead of another
@@ -719,7 +723,7 @@ resolved.
   Newer versions send these tables in pages.
 
 - **Clients with Add-Path or ORR that joined during a planned restart could
-  hold the RIB for a long time (affected: v0.90.2 and earlier versions).** This
+  hold the RIB for a long time (affected: v0.90.3 and earlier versions).** This
   concerns clients that are sent several paths per prefix or have an
   `orr_vantage`, and use both IPv4 and IPv6, from 10,000 routes, while one
   family still waits. Each first table then goes out in one step, and other
@@ -1387,15 +1391,17 @@ resolved.
   returns `FAILED_PRECONDITION` and the CLI exits 1. Use
   `rbgp rib vpn advertised PEER` or `rbgp rib labeled advertised PEER`.
 
-- **An outgoing connection can still delay a reconnect.** A new inbound
-  OPEN can replace an outgoing OPEN unanswered for five seconds. If both
-  connections are live but slow, each speaker can keep a different one
-  and both connections can close.
-  If the neighbor already sent its OPEN but not its KEEPALIVE and our BGP
+- **An outgoing connection can still delay a reconnect.** A neighbor that
+  opened the old connection itself can replace it as soon as its new OPEN is
+  valid. When rustbgpd opened the old connection, a new inbound OPEN can
+  replace it once our OPEN has had no answer for five seconds. If the
+  neighbor already sent its OPEN there but not its KEEPALIVE and our BGP
   identifier is the higher one, its new connection gets Cease 6/7 until
   the negotiated hold timer of the old one ends. With zero negotiated hold
   time, only TCP ends that wait: [keepalive probes](rfc-notes.md#hold-time-floor)
   take about two minutes on Linux, and unacknowledged data takes longer.
+  If both connections are live but slow, each speaker can keep a different
+  one and both connections can close.
   Check the TCP connection before resetting the peer.
 
 - **The first TCP-AO key on an existing unauthenticated dynamic range
@@ -1491,6 +1497,16 @@ resolved.
   `BgpOutboundPrefixBlocking` alert stays on. The client has every route. It ends
   when the client loses a route or the limit is raised; in versions after
   v0.90.0, `rbgp neighbor ADDRESS refresh-out` ends it too.
+
+- **After a failed neighbor add, live sessions can keep the outbound prefix
+  maxima of the failed reload.** This needs a reload that changes TCP MD5,
+  TCP-AO or `ttl_security` and cannot add or replace a neighbor, while a
+  dynamic neighbor at that address already advertises more than its own
+  `max_prefixes_out_*` value allows. rustbgpd does not withdraw routes to
+  lower a maximum, so all live sessions keep the maxima from the file until
+  they restart; new sessions get the right ones. Otherwise the previous maxima
+  return at once. Look for `bucket="prefix_limit.activate"` in the log, fix
+  the neighbor entry, and restart the affected sessions.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric
@@ -1885,6 +1901,12 @@ resolved.
   capability 2. A peer can request a refresh for a negotiated family even
   if it did not advertise that capability. To request a refresh from the
   peer, rustbgpd requires the peer to have advertised it.
+- **A peer that repeats Begin-of-RIB-Refresh can still cost a whole-table
+  read.** Without an End-of-RIB-Refresh between them, a repeated marker costs
+  only the routes announced since the previous one, up to 1,024 per family,
+  repeats included. After more, the next marker reads all of the peer's routes
+  in that family again. Like the read at the first marker, this is one step of
+  the RIB, not divided into pages.
 - **RTR over TLS or SSH is not supported.** RPKI cache (RTR) sessions are
   authenticated at the TCP layer only: per-cache `md5_password` (RFC 2385)
   or `tcp_ao` (RFC 5925) installed before connect. TCP-AO on RTR sockets is

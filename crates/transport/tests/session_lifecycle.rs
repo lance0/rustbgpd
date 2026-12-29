@@ -83,6 +83,7 @@ async fn send_bgp_message(stream: &mut tokio::net::TcpStream, msg: &Message) {
 fn transport_config(addr: SocketAddr) -> TransportConfig {
     TransportConfig {
         supersedes_session: None,
+        quiet_connection: false,
         peer: test_peer_config(),
         remote_addr: addr,
         local_address: None,

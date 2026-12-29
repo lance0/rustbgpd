@@ -582,11 +582,22 @@ async fn lost_loc_rib_withdrawal_fences_only_collectors_using_that_view() {
 
     // Lose the change during bootstrap, without a subsequent route to trigger repair.
     let _full = tx.reserve_many(tx.max_capacity()).await.unwrap();
-    manager.emit_bmp_loc_rib(
-        crate::bmp_sync::synthesize_unicast_withdraw(route.prefix),
-        None,
-        SystemTime::now(),
-    );
+    let warnings = Arc::default();
+    let guard = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: Arc::clone(&warnings),
+    }
+    .scoped();
+    tracing::callsite::rebuild_interest_cache();
+    for _ in 0..5 {
+        manager.emit_bmp_loc_rib(
+            crate::bmp_sync::synthesize_unicast_withdraw(route.prefix),
+            None,
+            SystemTime::now(),
+        );
+    }
+    drop(guard);
+    assert_eq!(warnings.lock().unwrap().len(), 1, "one line for five drops");
     assert!(
         tokio::time::timeout(Duration::from_secs(1), monitored.recv())
             .await

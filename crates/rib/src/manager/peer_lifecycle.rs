@@ -3071,9 +3071,9 @@ impl RibManager {
             });
         let record = LiveSessionRecord {
             session_id,
-            next_hop_warned: previous_session
+            export_refusals: previous_session
                 .filter(|record| record.outbound_tx.same_channel(&outbound_tx))
-                .map_or_else(Vec::new, |record| record.next_hop_warned.clone()),
+                .map_or_else(Vec::new, |record| record.export_refusals.clone()),
             registration_wait_since: None,
             registration_policy_fallback: false,
             registration_overflows: 0,

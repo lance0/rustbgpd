@@ -1140,6 +1140,11 @@ pub struct TransportConfig {
     /// manager can inherit the joined actor's final registration through
     /// [`crate::PeerHandle::inherit_rib_registration`]. `None` for a first session.
     pub supersedes_session: Option<u64>,
+    /// The neighbor connects so often that the peer manager stopped reporting
+    /// its connections: this accepted connection's own lines are debug until
+    /// it reaches Established. Set for one session, never on the neighbor's
+    /// retained configuration.
+    pub quiet_connection: bool,
 }
 
 /// Default slow-peer backlog threshold: half the writer's outbound
@@ -1282,6 +1287,7 @@ impl TransportConfig {
             neighbor_counters: NeighborCounters::default(),
             rib_peer: RibPeerSlot::default(),
             supersedes_session: None,
+            quiet_connection: false,
         }
     }
 }

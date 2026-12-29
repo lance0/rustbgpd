@@ -1,3 +1,4 @@
+use super::super::inbound::MarkerLog;
 use super::*;
 
 type SessionLogFields = std::collections::BTreeMap<String, String>;
@@ -110,6 +111,8 @@ fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
             && ["peer", "reason", "waiting"]
                 .iter()
                 .all(|field| metadata.fields().field(field).is_some()))
+        || (*metadata.level() == tracing::Level::INFO
+            && metadata.fields().field("suppressed").is_some())
         || notification_log_metadata(metadata)
         || connect_failure_log_metadata(metadata)
         || writer_failure_log_metadata(metadata)
@@ -3227,6 +3230,7 @@ impl PeerWarningFixture {
                         .all(|&count| count == 0),
                     "handle_tcp_disconnect re-arms inbound warnings"
                 );
+                assert!(self.session.marker_logs.is_empty());
                 self.session.drive_fsm(Event::TcpConnectionFails).await;
             } else {
                 self.session
@@ -3900,6 +3904,12 @@ fn ignored_refresh_events(
     fixture: &mut PeerWarningFixture,
     frame: &Bytes,
 ) -> Vec<SessionLogFields> {
+    let mut events = refresh_events(fixture, frame);
+    events.retain(|event| !event.contains_key("suppressed"));
+    events
+}
+
+fn refresh_events(fixture: &mut PeerWarningFixture, frame: &Bytes) -> Vec<SessionLogFields> {
     fixture.session.read_buf.buf.extend_from_slice(frame);
     let events = capture_session_logs(|| {
         fixture
@@ -3976,6 +3986,98 @@ fn ignored_refresh_warnings_follow_schedule_and_reconnect_reset() {
             }
         }
     }
+}
+
+/// A peer repeats 23-byte markers at will: each kind logs once per second,
+/// and one kind does not hide another.
+#[test]
+fn repeated_refresh_and_eor_markers_log_once_each() {
+    let mut fixture = PeerWarningFixture::new();
+    let family = (Afi::Ipv4, Safi::Unicast);
+    install_enhanced_refresh_session(&mut fixture.session, vec![family], false);
+    for _ in 0..5 {
+        for subtype in [
+            RouteRefreshSubtype::Normal,
+            RouteRefreshSubtype::BoRR,
+            RouteRefreshSubtype::EoRR,
+        ] {
+            buffer_route_refresh(&mut fixture.session, family.0, family.1, subtype);
+        }
+        let end_of_rib = rustbgpd_wire::encode_message(&Message::Update(UpdateMessage::build(
+            &[],
+            &[],
+            &[],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )))
+        .unwrap();
+        fixture.session.read_buf.buf.extend_from_slice(&end_of_rib);
+    }
+    let events = refresh_events(&mut fixture, &Bytes::new());
+    let mut messages: Vec<_> = events
+        .iter()
+        .map(|event| event["message"].as_str())
+        .collect();
+    messages.sort_unstable();
+    assert_eq!(
+        messages,
+        [
+            "received Beginning-of-RIB-Refresh",
+            "received End-of-RIB",
+            "received End-of-RIB-Refresh",
+            "received ROUTE-REFRESH",
+        ]
+    );
+
+    // The markers of the next connection are new, however soon it follows.
+    for tcp_failure in [false, true] {
+        fixture.reconnect(tcp_failure);
+        let marker = MarkerLog::EorReceived;
+        let due = fixture.session.marker_log_due(family.0, family.1, marker);
+        assert_eq!(due, Some(0));
+    }
+}
+
+/// The lines of one accepted connection drop to debug when the peer manager
+/// asks for it, until the session is Established.
+#[test]
+fn a_quiet_connection_logs_at_debug_until_established() {
+    let notification = NotificationMessage::new(NotificationCode::MessageHeader, 1, Bytes::new());
+    let mut fixture = PeerWarningFixture::new();
+    for (quiet, expected) in [(true, 0), (false, 1)] {
+        fixture.session.config.quiet_connection = quiet;
+        let events = capture_session_logs(|| {
+            fixture.session.log_notification(
+                SessionNotificationDirection::Sent,
+                &notification,
+                None,
+            );
+        });
+        assert_eq!(events.len(), expected, "quiet {quiet}");
+
+        fixture.runtime.block_on(async {
+            fixture
+                .session
+                .drive_fsm(Event::ManualStop { reason: None })
+                .await;
+        });
+        let update = UpdateMessage::build(&[], &[], &[], true, false, Ipv4UnicastMode::Body);
+        let update = rustbgpd_wire::encode_message(&Message::Update(update)).unwrap();
+        fixture.session.config.quiet_connection = quiet;
+        fixture.session.read_buf.buf.extend_from_slice(&update);
+        let mut events = capture_session_logs(|| {
+            fixture
+                .runtime
+                .block_on(fixture.session.process_read_buffer());
+        });
+        events.retain(|event| event["message"] == "UPDATE received before Established");
+        assert_eq!(events.len(), expected, "quiet {quiet}");
+    }
+    fixture.session.config.quiet_connection = true;
+    fixture.reconnect(false);
+    assert_eq!(fixture.session.fsm.state(), SessionState::Established);
+    assert!(!fixture.session.config.quiet_connection);
 }
 
 /// RFC 5291 §5 via RFC 5492: a structurally malformed ORF capability in an

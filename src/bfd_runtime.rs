@@ -874,7 +874,7 @@ mod linux {
     use tokio::sync::{broadcast, mpsc, oneshot, watch};
     use tokio::time::Instant;
     use tokio_util::sync::CancellationToken;
-    use tracing::{debug, info, warn};
+    use tracing::{debug, error, info, warn};
 
     use super::{
         BfdRuntimeConfig, BfdRuntimeEvent, BfdSessionParams, BfdStateChange, BfdStateChangeSender,
@@ -918,7 +918,7 @@ mod linux {
             self.shutdown.cancel();
             match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.task).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => warn!(error = %e, "BFD actor task panicked on shutdown"),
+                Ok(Err(e)) => error!(error = %e, "BFD actor task panicked on shutdown"),
                 Err(_) => warn!("BFD actor shutdown timed out"),
             }
         }

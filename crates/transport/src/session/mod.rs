@@ -1,3 +1,15 @@
+/// A line about this accepted connection: at debug while the peer manager has
+/// stopped reporting this neighbor's connections, else at `$level`.
+macro_rules! connection_log {
+    ($session:expr, $level:ident, $($line:tt)*) => {
+        if $session.config.quiet_connection {
+            tracing::debug!($($line)*);
+        } else {
+            tracing::$level!($($line)*);
+        }
+    };
+}
+
 #[cfg(feature = "bench-internals")]
 pub(crate) mod bench_outbound;
 mod commands;
@@ -36,7 +48,7 @@ use rustbgpd_rib::{
     LabeledRibRoute, LabeledRibRouteKey, NextHopScope, OutboundRouteUpdate, PeerId, RibUpdate,
     Route, RtcRibRoute, RtcRibRouteKey, VpnRibRoute, VpnRibRouteKey,
 };
-use rustbgpd_telemetry::{BgpMetrics, reason_labels::SessionDownReason};
+use rustbgpd_telemetry::{BgpMetrics, LogThrottle, reason_labels::SessionDownReason};
 use rustbgpd_wire::notification::{NotificationCode, cease_subcode};
 use rustbgpd_wire::{
     AddPathMode, Afi, AsPath, AsPathSegment, BgpRole, Capability, EvpnRoute, EvpnRouteKey,
@@ -764,6 +776,9 @@ pub(crate) struct PeerSession {
     /// Peer-repeatable inbound warnings on this TCP connection; each class
     /// logs independently at its powers of two.
     inbound_warning_updates: [u64; inbound::InboundWarningClass::COUNT],
+    /// Throttle the lines about refresh and End-of-RIB markers, per
+    /// negotiated family and kind: a peer repeats a 23-byte marker at will.
+    marker_logs: HashMap<(Afi, Safi, inbound::MarkerLog), LogThrottle>,
     /// Accepted RFC 9552 keys split by `BgpLsFamily` so each SAFI's
     /// max-prefix usage is the size of its own set.
     known_bgpls: [HashSet<BgpLsRouteKey>; 2],
@@ -3363,6 +3378,7 @@ impl PeerSession {
             known_evpn: HashSet::new(),
             evpn_discard_warned: [false; 256],
             inbound_warning_updates: [0; inbound::InboundWarningClass::COUNT],
+            marker_logs: HashMap::new(),
             known_bgpls: Default::default(),
             known_vpn: HashSet::new(),
             known_labeled: HashSet::new(),
@@ -3955,7 +3971,7 @@ impl PeerSession {
         join_result: &Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
     ) {
         if matches!(join_result, Err(error) if error.is_panic()) {
-            warn!(
+            error!(
                 peer = %self.peer_label,
                 "an ended connection's writer task panicked"
             );

@@ -16,14 +16,11 @@ use std::time::Duration;
 
 use futures::Stream;
 use rustbgpd_transport::listener::{
-    ACCEPT_BACKOFF_CAP, ACCEPT_BACKOFF_INITIAL, AcceptErrorClass, accept_error_class,
+    ACCEPT_BACKOFF_CAP, ACCEPT_BACKOFF_INITIAL, ACCEPT_LOG_EVERY_FAILURES, AcceptErrorClass,
+    accept_error_class,
 };
 use tokio::time::Sleep;
 use tracing::{debug, error, info};
-
-/// Consecutive failures between repeated error logs once the backoff sits
-/// at its cap: about one line per minute while exhaustion persists.
-const LOG_EVERY_FAILURES: u64 = 60;
 
 /// Stream adapter that backs off after resource-exhaustion accept errors.
 ///
@@ -98,7 +95,8 @@ where
                 }
                 AcceptErrorClass::ResourceExhausted => {
                     this.failures += 1;
-                    if this.failures == 1 || this.failures.is_multiple_of(LOG_EVERY_FAILURES) {
+                    if this.failures == 1 || this.failures.is_multiple_of(ACCEPT_LOG_EVERY_FAILURES)
+                    {
                         error!(
                             listener = %this.listener,
                             error = %e,

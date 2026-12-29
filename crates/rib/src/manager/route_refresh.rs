@@ -324,7 +324,7 @@ impl RibManager {
     }
 
     pub(super) fn handle_end_of_rib(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
-        info!(%peer, ?afi, ?safi, "received End-of-RIB");
+        debug!(%peer, ?afi, ?safi, "received End-of-RIB");
         self.remove_unrefreshed_stale_family_with(peer, afi, safi, false, true);
     }
 
@@ -785,7 +785,7 @@ impl RibManager {
     }
 
     pub(super) fn handle_route_refresh_request(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
-        info!(%peer, ?afi, ?safi, "handling route refresh request");
+        debug!(%peer, ?afi, ?safi, "handling route refresh request");
         let family = (afi, safi);
         if !self.outbound_peers.contains_key(&peer)
             && matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
@@ -914,7 +914,7 @@ impl RibManager {
             if !self.stale_session_message(peer, session_id, "RouteRefreshRequest", super::Refresh)
             {
                 self.advance_advertised_pages();
-                info!(%peer, afi = ?family.0, safi = ?family.1, "handling route refresh request");
+                debug!(%peer, afi = ?family.0, safi = ?family.1, "handling route refresh request");
                 peers.push(peer);
             }
         }
@@ -934,7 +934,7 @@ impl RibManager {
         reason = "snapshot dispatch keeps all seven family exclusions and retirement checkpoints together"
     )]
     fn begin_route_refresh_with_readiness(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
-        info!(%peer, ?afi, ?safi, "beginning enhanced route refresh");
+        debug!(%peer, ?afi, ?safi, "beginning enhanced route refresh");
         let family = (afi, safi);
         let opened = (self.refresh_in_progress.entry(peer).or_default()).insert(family);
         let before = self.refresh_stale_counts.get(&(peer, afi, safi));

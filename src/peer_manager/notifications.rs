@@ -4,6 +4,7 @@ use rustbgpd_transport::{
 };
 use tracing::{debug, info, warn};
 
+use super::connection_log::connection_log;
 use super::{ManagedPeer, ManagedPeerState, PeerManager};
 use futures::{FutureExt as _, StreamExt as _};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1404,7 +1405,14 @@ impl PeerManager {
                             })
                             .is_some()
                     {
-                        info!(peer = %peer_key, peer_asn, "a connection from another AS shares the retained identity: closing it");
+                        connection_log!(
+                            self,
+                            &peer_key,
+                            info,
+                            peer = %peer_key,
+                            peer_asn,
+                            "a connection from another AS shares the retained identity: closing it"
+                        );
                         // If it never established, the last session's
                         // retention waits on.
                         retirements
@@ -1836,7 +1844,13 @@ impl PeerManager {
         for session in &sessions {
             self.retiring_sessions.insert(session.id, peer.clone());
         }
-        info!(peer = %peer, "dynamic peer session went idle, retiring producers");
+        connection_log!(
+            self,
+            peer,
+            info,
+            peer = %peer,
+            "dynamic peer session went idle, retiring producers"
+        );
         Some(NotificationRetirement {
             peer: peer.clone(),
             sessions,

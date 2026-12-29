@@ -1,4 +1,4 @@
-reviewed: e357bcfd3133183e
+reviewed: eced080eb8fac432
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for addae8aa4b8ba163
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
@@ -42,7 +42,7 @@ crates/rib/src/manager/route_refresh.rs RefreshStale::resent 9b9f833e8162e8c7
 crates/rib/src/manager/route_refresh.rs RefreshStale::begin 4ec4da88907781f4
 crates/rib/src/manager/route_refresh.rs RefreshStale::add bd181afaf9234152
 crates/rib/src/manager/route_refresh.rs take_refresh_stale 2a4ef916a68f4fc2
-crates/rib/src/manager/route_refresh.rs RibManager::begin_route_refresh_with_readiness d5fc012a4c657bfc
+crates/rib/src/manager/route_refresh.rs RibManager::begin_route_refresh_with_readiness 781ca640b7b6073e
 crates/rib/src/manager/route_refresh.rs RibManager::finish_route_refresh_with_readiness 920566b2cea22591
 crates/rib/src/manager/distribution/unicast.rs RibManager::process_withdraw_chunk 34367f4be89e8089
 crates/rib/src/manager/distribution/unicast.rs RibManager::process_announce_chunk fb1262952b69c2f2

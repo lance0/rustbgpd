@@ -44,6 +44,7 @@ mod admission;
 mod bfd;
 mod conditional;
 mod configured_owners;
+mod connection_log;
 mod dampening_control;
 mod dynamic;
 mod events;
@@ -1130,6 +1131,11 @@ pub struct PeerManager {
     own_host_log: LogThrottle,
     link_local_unmatched_log: LogThrottle,
     dynamic_limit_log: LogThrottle,
+    /// The same for unmatched sources while the configuration is staged or
+    /// fenced: after a failed undo the fence stays until a restart.
+    unmatched_fenced_log: LogThrottle,
+    /// Bounds the lines about the connections of one neighbor.
+    connection_log: connection_log::ConnectionLog,
     /// Dead-lettered hot-apply / Route Refresh / `GShut` intent from dynamic
     /// peers auto-removed by `BackToIdle`. Restored on the next inbound
     /// from the same address. Bounded at `dynamic_neighbor_limit` so a
@@ -2479,6 +2485,8 @@ impl PeerManager {
             own_host_log: LogThrottle::default(),
             link_local_unmatched_log: LogThrottle::default(),
             dynamic_limit_log: LogThrottle::default(),
+            unmatched_fenced_log: LogThrottle::default(),
+            connection_log: connection_log::ConnectionLog::default(),
             dead_lettered_pending: HashMap::new(),
             dead_lettered_pending_order: VecDeque::new(),
             next_session_id: 1,
@@ -4048,6 +4056,7 @@ impl PeerManager {
                 .filter(|_| !self.conditional_reconcile_fenced && !self.config_snapshot_staged)
                 .map(|(at, _)| at);
             let unnumbered_retry_at = self.unnumbered_retry_at();
+            let connection_report_at = self.connection_log.report_at;
             if self.retention.admission_dirty && !self.config_snapshot_staged {
                 self.release_unadmitted_idle_dynamic().await;
             }
@@ -4409,6 +4418,13 @@ impl PeerManager {
                         std::future::pending::<()>().await;
                     }
                 } => self.conditional_reconcile_pending = true,
+                () = async move {
+                    if let Some(deadline) = connection_report_at {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => self.connection_log.report_ended(),
             }
         }
     }

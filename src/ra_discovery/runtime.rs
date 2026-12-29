@@ -15,7 +15,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::engine::{DiscoveryConfig, DiscoveryEvent, Engine, LinkEvent, Transmit};
 use super::packet::{self, DropReason, NdMessage};
@@ -385,7 +385,7 @@ impl RaDiscovery {
         drop(self.commands);
         match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.task).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!(%error, "RA discovery actor panicked"),
+            Ok(Err(error)) => error!(%error, "RA discovery actor panicked"),
             Err(_) => warn!("RA discovery actor shutdown timed out"),
         }
     }
