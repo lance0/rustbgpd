@@ -522,20 +522,29 @@ struct PeerSession<'a> {
 }
 
 /// A key of a neighbor or peer group that another setting can make useless.
-/// The readers return `None` when the record leaves the key out, and
-/// otherwise whether its value differs from the default.
+/// The readers return `None` when the record leaves the key out or repeats
+/// the value of its group, and otherwise whether the value differs from the
+/// default. `rbgp config effective` repeats inherited values.
 struct InertPeerKey {
     name: &'static str,
-    neighbor: fn(&Neighbor) -> Option<bool>,
+    neighbor: fn(&Neighbor, Option<&PeerGroupConfig>) -> Option<bool>,
     group: fn(&PeerGroupConfig) -> Option<bool>,
     works: fn(&PeerSession<'_>) -> bool,
+}
+
+/// A neighbor's value, if the neighbor does not have the same from its group.
+fn own<'a, T: PartialEq>(value: Option<&'a T>, inherited: Option<&T>) -> Option<&'a T> {
+    value.filter(|value| inherited != Some(*value))
 }
 
 macro_rules! inert_peer_key {
     ($field:ident, $works:ident $(, default $default:expr)?) => {
         InertPeerKey {
             name: stringify!($field),
-            neighbor: |record| record.$field.as_ref().map(|_value| true $(&& *_value != $default)?),
+            neighbor: |record, group| {
+                own(record.$field.as_ref(), group.and_then(|g| g.$field.as_ref()))
+                    .map(|_value| true $(&& *_value != $default)?)
+            },
             group: |record| record.$field.as_ref().map(|_value| true $(&& *_value != $default)?),
             works: |session| session.$works(),
         }
@@ -636,8 +645,9 @@ const INERT_PEER_KEYS: [(&str, &str, &[InertPeerKey]); 4] = [
             // A neighbor's add_path table replaces its group's as a whole.
             InertPeerKey {
                 name: "send_max",
-                neighbor: |n| {
-                    (n.add_path.as_ref()).map(|path| path.send_max.is_some_and(|max| max > 0))
+                neighbor: |n, group| {
+                    own(n.add_path.as_ref(), group.and_then(|g| g.add_path.as_ref()))
+                        .map(|path| path.send_max.is_some_and(|max| max > 0))
                 },
                 group: |g| {
                     (g.add_path.as_ref()).map(|path| path.send_max.is_some_and(|max| max > 0))
@@ -646,8 +656,9 @@ const INERT_PEER_KEYS: [(&str, &str, &[InertPeerKey]); 4] = [
             },
             InertPeerKey {
                 name: "receive_max",
-                neighbor: |n| {
-                    (n.add_path.as_ref()).map(|path| path.receive_max.is_some_and(|max| max > 0))
+                neighbor: |n, group| {
+                    own(n.add_path.as_ref(), group.and_then(|g| g.add_path.as_ref()))
+                        .map(|path| path.receive_max.is_some_and(|max| max > 0))
                 },
                 group: |g| {
                     (g.add_path.as_ref()).map(|path| path.receive_max.is_some_and(|max| max > 0))
@@ -2655,7 +2666,9 @@ impl Config {
                 let inert = keys.iter().filter(|key| {
                     let mut inheriting = (sessions.iter())
                         .filter(|session| {
-                            session.neighbor.is_none_or(|n| (key.neighbor)(n).is_none())
+                            session
+                                .neighbor
+                                .is_none_or(|n| (key.neighbor)(n, Some(group)).is_none())
                         })
                         .peekable();
                     (key.group)(group) == Some(true)
@@ -2669,9 +2682,9 @@ impl Config {
             }
             for neighbor in self.neighbors.all() {
                 let session = self.peer_session(neighbor);
-                let inert = keys
-                    .iter()
-                    .filter(|key| (key.neighbor)(neighbor) == Some(true) && !(key.works)(&session));
+                let inert = keys.iter().filter(|key| {
+                    (key.neighbor)(neighbor, session.group) == Some(true) && !(key.works)(&session)
+                });
                 report(
                     format!("Neighbor {}", neighbor.label()),
                     inert.map(|key| key.name).collect(),
@@ -2704,22 +2717,14 @@ impl Config {
                 advisories.push(ConfigAdvisory { headline, detail });
             }
         };
-        if !global.honor_blackhole {
+        if !global.honor_blackhole || !global.install_blackhole_discard {
             report(
-                "install_blackhole_discard has no effect while honor_blackhole is false.",
-                &[(
-                    "install_blackhole_discard",
-                    global.install_blackhole_discard,
-                )],
-                "Kernel discard routes are installed only for routes honored as blackhole\n\
-                 requests. Set honor_blackhole = true in [global], or remove\n\
-                 install_blackhole_discard.",
-            );
-        }
-        if !global.install_blackhole_discard {
-            report(
-                "Blackhole discard settings have no effect while install_blackhole_discard is false.",
+                "Blackhole discard settings have no effect unless honor_blackhole and install_blackhole_discard are true.",
                 &[
+                    (
+                        "install_blackhole_discard",
+                        global.install_blackhole_discard,
+                    ),
                     (
                         "allow_blackhole_broad_prefixes",
                         global.allow_blackhole_broad_prefixes,
@@ -2737,18 +2742,15 @@ impl Config {
                         global.blackhole_discard_install_burst.is_some(),
                     ),
                 ],
-                "They select and limit the kernel discard routes, and none are installed. Set\n\
-                 honor_blackhole = true and install_blackhole_discard = true in [global], or\n\
-                 remove these keys.",
+                "The daemon installs kernel discard routes only with both, for routes that it\n\
+                 honors as blackhole requests. Set both to true in [global], or remove these\n\
+                 keys.",
             );
         }
         let ecmp = (self.fib_tables.iter())
             .flat_map(|table| {
-                [
-                    table.maximum_paths,
-                    table.maximum_paths_ebgp,
-                    table.maximum_paths_ibgp,
-                ]
+                [table.maximum_paths_ebgp, table.maximum_paths_ibgp]
+                    .map(|paths| paths.or(table.maximum_paths))
             })
             .any(|paths| paths.is_some_and(|paths| paths > 1));
         if !ecmp {
@@ -2760,7 +2762,8 @@ impl Config {
                 ],
                 "They choose and weight the next hops that a [[fib_tables]] entry installs in the\n\
                  kernel, not the paths advertised to peers. Set maximum_paths above 1 on a FIB\n\
-                 table, or remove these keys.",
+                 table, and each maximum_paths_ebgp or maximum_paths_ibgp that overrides it,\n\
+                 or remove these keys.",
             );
         }
         let admission = &self.inbound_admission;
@@ -2797,31 +2800,34 @@ impl Config {
             .filter(|rpki| rpki.cache_servers.is_empty())
         {
             report(
-                "[rpki] settings have no effect without a cache server.",
+                "[rpki] record limits have no effect without a cache server.",
                 &[
-                    ("local_revalidation", rpki.local_revalidation),
                     (
                         "max_records_per_cache",
-                        rpki.max_records_per_cache.is_some(),
+                        rpki.max_records_per_cache()
+                            != rustbgpd_rpki::DEFAULT_MAX_CACHE_RECORDS as u64,
                     ),
-                    ("max_records_total", rpki.max_records_total.is_some()),
+                    (
+                        "max_records_total",
+                        rpki.max_records_total() != rustbgpd_rpki::DEFAULT_MAX_TOTAL_RECORDS as u64,
+                    ),
                 ],
-                "No RPKI data is loaded, so no route is validated. Add an\n\
+                "No RPKI data is loaded, so there is nothing to limit. Add an\n\
                  [[rpki.cache_servers]] entry, or remove these keys.",
             );
         }
-        if let Some(tcp) =
-            (global.telemetry.grpc_tcp.as_ref()).filter(|tcp| tcp.tls_cert_file.is_none())
+        if let Some(tcp) = (global.telemetry.grpc_tcp.as_ref())
+            .filter(|tcp| !tcp.enabled || tcp.tls_cert_file.is_none())
         {
             report(
-                "tls_expiry_warning_seconds has no effect without tls_cert_file.",
+                "tls_expiry_warning_seconds has no effect without a gRPC TCP listener that uses TLS.",
                 &[(
                     "tls_expiry_warning_seconds",
                     tcp.tls_expiry_warning_seconds > 0,
                 )],
-                "The gRPC TCP listener has no certificate whose expiry could be checked. Set\n\
-                 tls_cert_file, tls_key_file, and tls_client_ca_file in\n\
-                 [global.telemetry.grpc_tcp], or remove tls_expiry_warning_seconds.",
+                "No certificate is in use whose expiry could be checked. In\n\
+                 [global.telemetry.grpc_tcp], set enabled = true with tls_cert_file, tls_key_file,\n\
+                 and tls_client_ca_file, or remove tls_expiry_warning_seconds.",
             );
         }
     }

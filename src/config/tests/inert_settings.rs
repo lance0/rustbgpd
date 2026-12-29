@@ -7,7 +7,7 @@ fn config(global: &str, tables: &str) -> Config {
          [global.telemetry]\nlog_format = \"json\"\n\n{tables}\n"
     );
     let parsed = if source.contains("[global.telemetry.grpc_tcp]") {
-        parse_strict(&source)
+        parse_schema_only(&source)
     } else {
         parse(&source)
     };
@@ -82,7 +82,7 @@ fn a_neighbor_key_without_its_other_half_is_reported() {
             neighbor(
                 2,
                 "65002",
-                &format!("max_prefixes_received_ipv6_unicast = 9\n{limits}"),
+                &format!("max_prefixes_received_ipv4_unicast = 9\n{limits}"),
             ),
             &[],
         ),
@@ -128,9 +128,25 @@ fn a_value_equal_to_the_default_is_not_reported() {
     let defaults = "graceful_restart = false\ngr_restart_time = 120\ngr_peer_restart_time_max = 4095\ngr_stale_routes_time = 360\nllgr_stale_time = 0\nmax_prefix_action = \"shutdown\"\nadd_path = { send_max = 0, receive_max = 0 }\nsend_non_transitive_extended_communities = false\naccept_origin_validation_state = false\ninterpret_rfc1997 = true\nfast_external_failover = true";
     let written = config("", &neighbor(2, "65001", defaults));
     assert_eq!(reports(&written), [""; 0]);
-    // `rbgp config effective` writes every default out.
-    let effective = config("", &neighbor(2, "65001", "")).effective_redacted();
-    assert_eq!(reports(&effective), [""; 0]);
+}
+
+/// `rbgp config effective` writes defaults and inherited values out on every
+/// neighbor.
+#[test]
+fn the_effective_form_of_a_clean_file_is_clean() {
+    let group = "[peer_groups.g]\ngr_restart_time = 60\ngr_peer_restart_time_max = 100\ngr_stale_routes_time = 200\nllgr_stale_time = 300\nmax_prefix_action = \"warning\"\nmax_prefix_warning_percent = 90\nsend_non_transitive_extended_communities = true\naccept_origin_validation_state = true\ninterpret_rfc1997 = false\n\n[peer_groups.r]\nmax_prefix_restart_seconds = 300\n\n";
+    let tables = [
+        group.to_string(),
+        neighbor(2, "65001", "peer_group = \"g\"\ngraceful_restart = false"),
+        neighbor(3, "65002", "peer_group = \"g\"\nmax_prefixes = 9"),
+        neighbor(4, "65002", "peer_group = \"r\"\nmax_prefixes = 9"),
+        neighbor(5, "65001", "peer_group = \"r\""),
+        neighbor(6, "65001", ""),
+    ];
+    let mut source = config("", &tables.concat());
+    assert_eq!(reports(&source), [""; 0]);
+    let effective = source.effective_redacted_toml().unwrap();
+    assert_eq!(reports(&parse_strict(&effective).unwrap()), [""; 0]);
 }
 
 #[test]
@@ -254,12 +270,13 @@ fn a_global_key_without_its_other_half_is_reported() {
     let admission = "rate_per_minute = 30\nburst = 6\nv4_aggregation_len = 24\nv6_aggregation_len = 48\ntable_capacity = 100";
     let rpki =
         "[rpki]\nlocal_revalidation = true\nmax_records_per_cache = 100\nmax_records_total = 200\n";
-    let expiry =
-        "[global.telemetry.grpc_tcp]\nenabled = false\ntls_expiry_warning_seconds = 3600\n";
-    let cases: [(&str, &str, String, &[&str]); 14] = [
+    let expiry = "[global.telemetry.grpc_tcp]\nenabled = true\ntls_expiry_warning_seconds = 3600\n";
+    let cases: [(&str, &str, String, &[&str]); 18] = [
         ("discard alone", "install_blackhole_discard = true", String::new(),
             &["The file sets install_blackhole_discard."]),
         ("discard honored", "honor_blackhole = true\ninstall_blackhole_discard = true", String::new(), &[]),
+        ("discard and its limits, not honored", &format!("install_blackhole_discard = true\n{discard}"), String::new(),
+            &["The file sets install_blackhole_discard, allow_blackhole_broad_prefixes, blackhole_discard_max_active, blackhole_discard_install_rate_per_minute, blackhole_discard_install_burst."]),
         ("discard limits alone", &format!("honor_blackhole = true\n{discard}"), String::new(),
             &["The file sets allow_blackhole_broad_prefixes, blackhole_discard_max_active, blackhole_discard_install_rate_per_minute, blackhole_discard_install_burst."]),
         ("discard limits used",
@@ -268,6 +285,8 @@ fn a_global_key_without_its_other_half_is_reported() {
             &["The file sets multipath_relax, link_bandwidth_weighted."]),
         ("one path per table", multipath, table("maximum_paths = 1"),
             &["The file sets multipath_relax, link_bandwidth_weighted."]),
+        ("both classes capped", multipath, table("maximum_paths = 4\nmaximum_paths_ebgp = 1\nmaximum_paths_ibgp = 1"),
+            &["The file sets multipath_relax, link_bandwidth_weighted."]),
         ("two iBGP paths", multipath, table("maximum_paths_ibgp = 2"), &[]),
         ("admission off", "", format!("[inbound_admission]\n{admission}"),
             &["The file sets rate_per_minute, burst, v4_aggregation_len, v6_aggregation_len, table_capacity."]),
@@ -275,13 +294,20 @@ fn a_global_key_without_its_other_half_is_reported() {
             "[inbound_admission]\nrate_per_minute = 12\nburst = 5\nv4_aggregation_len = 32\nv6_aggregation_len = 64\ntable_capacity = 4096".into(), &[]),
         ("admission on", "", format!("[inbound_admission]\nenabled = true\n{admission}"), &[]),
         ("RPKI without a cache", "", rpki.into(),
-            &["The file sets local_revalidation, max_records_per_cache, max_records_total."]),
+            &["The file sets max_records_per_cache, max_records_total."]),
+        ("RPKI defaults", "",
+            "[rpki]\nmax_records_per_cache = 4000000\nmax_records_total = 10000000\n".into(), &[]),
         ("RPKI with a cache", "",
             format!("{rpki}\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n"), &[]),
         ("no certificate", "", expiry.into(), &["The file sets tls_expiry_warning_seconds."]),
         ("certificate", "", format!("{expiry}tls_cert_file = \"/tmp/cert.pem\"\n"), &[]),
+        ("certificate, listener off", "",
+            format!("{expiry}tls_cert_file = \"/tmp/cert.pem\"\n").replace("= true", "= false"),
+            &["The file sets tls_expiry_warning_seconds."]),
     ];
-    for (name, global, tables, expected) in cases {
-        assert_eq!(reports(&config(global, &tables)), expected, "{name}");
-    }
+    let wrong: Vec<_> = (cases.iter())
+        .map(|(name, global, tables, expected)| (name, reports(&config(global, tables)), expected))
+        .filter(|(_, reported, expected)| reported != *expected)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

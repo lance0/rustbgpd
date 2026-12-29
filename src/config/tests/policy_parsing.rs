@@ -1239,7 +1239,7 @@ fn unusable_policy_conditions_and_actions_are_refused() {
         ),
         (
             statement("action = \"permit\"\nmatch_neighbor_set = \"missing\""),
-            "undefined neighbor set \"missing\"",
+            "policy \"bad\": statements[0]: undefined neighbor set \"missing\"",
         ),
         (
             statement("action = \"deny\"\nprefix = \"10.0.0.0/8\"\nset_local_pref = 100"),

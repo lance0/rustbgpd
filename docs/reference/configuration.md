@@ -8332,16 +8332,18 @@ because another setting is missing or off:
 | `send_non_transitive_extended_communities`, `accept_origin_validation_state` | on iBGP sessions and route-server clients |
 | `interpret_rfc1997`, `fast_external_failover` | on iBGP sessions |
 | `install_blackhole_discard` | without `honor_blackhole` |
-| `allow_blackhole_broad_prefixes`, `blackhole_discard_*` | without `install_blackhole_discard` |
+| `allow_blackhole_broad_prefixes`, `blackhole_discard_*` | without both `honor_blackhole` and `install_blackhole_discard` |
 | `multipath_relax`, `link_bandwidth_weighted` | unless a `[[fib_tables]]` entry allows more than one path |
 | `[inbound_admission]` limits | while `enabled = false` |
-| `[rpki]` `local_revalidation`, `max_records_*` | without `cache_servers` |
-| `[global.telemetry.grpc_tcp]` `tls_expiry_warning_seconds` | without `tls_cert_file` |
+| `[rpki]` `max_records_*` | without `cache_servers` |
+| `[global.telemetry.grpc_tcp]` `tls_expiry_warning_seconds` | without `tls_cert_file`, or while `enabled = false` |
 
 Values inherited from a peer group count. A key in a peer group is reported
 only when every neighbor and dynamic range that inherits it ignores it, so a
-group shared by different kinds of peers is not reported. A value equal to the
-default and an unused peer group are not reported either.
+group shared by different kinds of peers is not reported. An unused peer group
+is not reported either, nor is a value that equals the default or repeats the
+value of the peer group. The output of `rbgp config effective` therefore raises
+only the warnings of the file it came from.
 
 `--check` still exits 0 with these warnings; `--check --strict` exits 1.
 

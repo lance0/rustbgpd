@@ -67,6 +67,13 @@ pub(super) fn policy_entry_context(error: ConfigError, context: &str) -> ConfigE
         ConfigError::InvalidPolicyEntry { reason } => ConfigError::InvalidPolicyEntry {
             reason: format!("{context}: {reason}"),
         },
+        ConfigError::UndefinedNeighborSet {
+            name,
+            context: inner,
+        } => ConfigError::UndefinedNeighborSet {
+            name,
+            context: format!("{context}: {inner}"),
+        },
         other => other,
     }
 }
@@ -537,6 +544,7 @@ fn resolve_neighbor_set(
         .get(name)
         .ok_or_else(|| ConfigError::UndefinedNeighborSet {
             name: name.to_owned(),
+            context: String::new(),
         })?;
     parse_neighbor_set(name, set, peer_groups).map(NeighborSet::shared)
 }

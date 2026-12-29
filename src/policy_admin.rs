@@ -486,7 +486,7 @@ pub(crate) fn catalog_config_error(error: ConfigError) -> CatalogMutationError {
         ConfigError::UndefinedPolicy { name } => {
             CatalogMutationError::not_found(format!("policy {name} not found"))
         }
-        ConfigError::UndefinedNeighborSet { name } => {
+        ConfigError::UndefinedNeighborSet { name, .. } => {
             CatalogMutationError::not_found(format!("neighbor set {name} not found"))
         }
         ConfigError::UndefinedPeerGroup { name, context } => {
