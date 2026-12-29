@@ -48,6 +48,7 @@
 //! silently dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
@@ -66,6 +67,9 @@ use crate::ribsnap::{
     Cursor, EXIT_REFUSED, MAX_OUTPUT_BYTES, SNAPSHOT_SCHEMA, SnapRoute, read_full,
     route_record_json_with, trailer_line, write_streamed,
 };
+
+mod session;
+pub use session::from_bgp;
 
 // BMP message types (RFC 7854 §4.1).
 const BMP_MSG_ROUTE_MONITORING: u8 = 0;
@@ -478,9 +482,8 @@ struct PeerState {
     /// Families whose End-of-RIB has been seen in this generation.
     eor: BTreeSet<Fam>,
     routes: BTreeMap<RouteKey, BmpRoute>,
-    /// Non-unicast NLRI carriers skipped for this peer (not expressible
-    /// in `rbgp-ribsnap/2`).
-    non_unicast_skipped: u64,
+    /// The session also carries a family `rbgp-ribsnap/2` cannot express.
+    unsupported_family: bool,
 }
 
 /// Decoded RFC 7854 §4.2 per-peer header (fields the adapter uses).
@@ -636,10 +639,14 @@ impl Importer {
             PeerState {
                 asn: pph.asn,
                 addpath,
-                expected,
                 eor: BTreeSet::new(),
                 routes: BTreeMap::new(),
-                non_unicast_skipped: 0,
+                unsupported_family: sent_open.capabilities.iter().any(|cap| {
+                    matches!(cap, Capability::MultiProtocol { afi, safi }
+                        if Fam::from_afi_safi(*afi, *safi).is_none())
+                        && received_open.capabilities.contains(cap)
+                }),
+                expected,
             },
         );
         Ok(())
@@ -785,7 +792,7 @@ impl Importer {
                     if !selected {
                         continue; // excluded peers do not gate the snapshot
                     }
-                    if state.non_unicast_skipped > 0
+                    if state.unsupported_family
                         || !state.expected.iter().all(|f| state.eor.contains(f))
                     {
                         continue;
@@ -843,6 +850,12 @@ impl Importer {
             ));
         }
         for (addr, state) in &selected {
+            if state.expected.is_empty() {
+                return Err(format!(
+                    "{display}: incomparable: peer {addr} negotiated no unicast family; \
+                     use from-bgp for VPN or EVPN"
+                ));
+            }
             for fam in &state.expected {
                 if !state.eor.contains(fam) {
                     return Err(format!(
@@ -862,6 +875,11 @@ impl Importer {
             source.push(' ');
             source.push_str(label);
         }
+        // The report prints the source, so equality states what it leaves out.
+        let unicast_only = unicast_only_label(&selected);
+        if let Some(label) = &unicast_only {
+            let _ = write!(source, " ({label})");
+        }
         let header = serde_json::json!({
             "record": "header",
             "schema": SNAPSHOT_SCHEMA,
@@ -880,6 +898,11 @@ impl Importer {
             .map_err(|e| format!("{display}: {e}"))?;
 
         let mut notes = Vec::new();
+        if let Some(label) = unicast_only {
+            notes.push(format!(
+                "{label}: rbgp-ribsnap/2 does not carry their other families"
+            ));
+        }
         if self.rib_in_skipped > 0 {
             notes.push(format!(
                 "{} pre-policy Adj-RIB-In Route Monitoring messages (O=0) ignored — \
@@ -899,18 +922,19 @@ impl Importer {
                  rbgp-ribsnap/2 carries the global unicast view only)"
             ));
         }
-        for (addr, state) in &snapshot.peers {
-            if state.non_unicast_skipped > 0 {
-                notes.push(format!(
-                    "peer {addr}: {} non-unicast NLRI carriers skipped \
-                     (rbgp-ribsnap/2 carries IPv4/IPv6 unicast only)",
-                    state.non_unicast_skipped
-                ));
-            }
-        }
         snapshot.notes = notes;
         Ok(snapshot)
     }
+}
+
+/// Name the peers whose sessions also carry other families.
+fn unicast_only_label(peers: &[(IpAddr, PeerState)]) -> Option<String> {
+    let mixed: Vec<String> = peers
+        .iter()
+        .filter(|(_, state)| state.unsupported_family)
+        .map(|(addr, _)| addr.to_string())
+        .collect();
+    (!mixed.is_empty()).then(|| format!("unicast only for {}", mixed.join(", ")))
 }
 
 /// Decode one full BGP OPEN PDU (with 19-byte header) from the cursor
@@ -1024,7 +1048,7 @@ fn fold_update(
                 state.expected.insert(fam);
                 state.eor.insert(fam);
             }
-            None => state.non_unicast_skipped += 1,
+            None => state.unsupported_family = true,
         }
         return Ok(());
     }
@@ -1035,6 +1059,10 @@ fn fold_update(
     for attribute in &parsed.attributes {
         convert_attribute(attribute, &mut base, &mut mp_reach, &mut mp_unreach)?;
     }
+    base.unknown_attrs.extend(ignored_attributes(
+        &update.path_attributes,
+        &parsed.attributes,
+    ));
     let base = Arc::new(base);
 
     // Body IPv4-unicast withdrawals and announcements.
@@ -1073,7 +1101,7 @@ fn fold_update(
                     remove_route(state, total_routes, fam, addr, len, entry.path_id);
                 }
             }
-            None => state.non_unicast_skipped += 1,
+            None => state.unsupported_family = true,
         }
     }
     if let Some(mp) = mp_reach {
@@ -1093,7 +1121,7 @@ fn fold_update(
                     )?;
                 }
             }
-            None => state.non_unicast_skipped += 1,
+            None => state.unsupported_family = true,
         }
     }
     Ok(())
@@ -1117,6 +1145,43 @@ fn mp_unreach_nlri_count(mp: &MpUnreachNlri) -> usize {
         + mp.labeled_withdrawn.len()
         + mp.rtc_withdrawn.len()
         + mp.vpn_flowspec_withdrawn.len()
+}
+
+/// Split an attribute section that the wire decoder already accepted.
+fn raw_attributes(mut bytes: &[u8]) -> impl Iterator<Item = (u8, u8, &[u8])> {
+    std::iter::from_fn(move || {
+        let (&[flags, type_code], rest) = bytes.split_first_chunk()?;
+        let (len, rest) = if flags & attr_flags::EXTENDED_LENGTH == 0 {
+            let (len, rest) = rest.split_first()?;
+            (usize::from(*len), rest)
+        } else {
+            let (len, rest) = rest.split_first_chunk()?;
+            (usize::from(u16::from_be_bytes(*len)), rest)
+        };
+        let (value, rest) = rest.split_at_checked(len)?;
+        bytes = rest;
+        Some((flags, type_code, value))
+    })
+}
+
+/// Optional non-transitive attributes, such as AIGP, that the wire decoder
+/// ignores (RFC 4271 section 5). A client may act on them.
+fn ignored_attributes<'a>(
+    bytes: &'a [u8],
+    decoded: &'a [PathAttribute],
+) -> impl Iterator<Item = (u8, u8, Vec<u8>)> + 'a {
+    raw_attributes(bytes)
+        .filter(|(flags, type_code, _)| {
+            flags & (attr_flags::OPTIONAL | attr_flags::TRANSITIVE) == attr_flags::OPTIONAL
+                && decoded.iter().all(|attr| attr.type_code() != *type_code)
+        })
+        .map(|(flags, type_code, value)| {
+            (
+                flags & !attr_flags::EXTENDED_LENGTH,
+                type_code,
+                value.to_vec(),
+            )
+        })
 }
 
 /// Fold one decoded path attribute into the shared `SnapRoute` template.
@@ -1748,6 +1813,52 @@ mod tests {
             &[192, 0, 2, 254],
         ));
         update_pdu(&[], &attrs, &v4_nlri(prefix, len, None))
+    }
+
+    #[test]
+    fn a_peer_without_unicast_cannot_certify_an_empty_dump() {
+        let info = rib_out_info("192.0.2.1", 65001);
+        let open = open_pdu(65001, vec![mp(Afi::Ipv4, Safi::MplsVpn)]);
+        let mut capture = initiation();
+        capture.extend(peer_up(&info, &open, &open));
+        assert!(run_capture(&capture).unwrap_err().contains("incomparable"));
+    }
+
+    #[test]
+    fn a_mixed_peer_names_the_families_left_out() {
+        let info = rib_out_info("192.0.2.1", 65001);
+        let families = vec![mp(Afi::Ipv4, Safi::Unicast), mp(Afi::L2Vpn, Safi::Evpn)];
+        let open = open_pdu(65001, families);
+        let mut capture = initiation();
+        capture.extend(peer_up(&info, &open, &open));
+        capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 8)));
+        capture.extend(route_monitoring(&info, &eor_v4()));
+        let (snapshot, notes) = run_capture(&capture).unwrap();
+        assert_eq!(snapshot.lines().count(), 3, "{snapshot}");
+        let header = snapshot.lines().next().unwrap();
+        assert!(header.contains("unicast only for 192.0.2.1"), "{header}");
+        assert!(notes.iter().any(|note| note.contains("192.0.2.1")));
+    }
+
+    #[test]
+    fn optional_non_transitive_attributes_are_kept() {
+        let info = rib_out_info("192.0.2.1", 65001);
+        let open = open_pdu(65001, vec![mp(Afi::Ipv4, Safi::Unicast)]);
+        let aigp = [0x80, 26, 11, 1, 0, 11, 0, 0, 0, 0, 0, 0, 0, 10];
+        let mut attrs = attr(rustbgpd_wire::constants::attr_type::ORIGIN, &[0]);
+        attrs.extend(as_path_attr(&[65500]));
+        attrs.extend(attr(
+            rustbgpd_wire::constants::attr_type::NEXT_HOP,
+            &[192, 0, 2, 254],
+        ));
+        attrs.extend(aigp);
+        let update = update_pdu(&[], &attrs, &v4_nlri([10, 0, 0, 0], 8, None));
+        let mut capture = initiation();
+        capture.extend(peer_up(&info, &open, &open));
+        capture.extend(route_monitoring(&info, &update));
+        capture.extend(route_monitoring(&info, &eor_v4()));
+        let (snapshot, _) = run_capture(&capture).unwrap();
+        assert!(snapshot.contains("01000b000000000000000a"), "{snapshot}");
     }
 
     #[test]

@@ -9,7 +9,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::IpAddr;
 use std::path::Path;
 
-use serde::Deserialize;
+use rustbgpd_wire::evpn::{self, EvpnRoute};
+use rustbgpd_wire::vpn::{self, VpnAddressFamily, VpnPrefix};
+use rustbgpd_wire::{Afi, Safi};
+use serde::{Deserialize, Serialize};
 
 use crate::extcomm;
 use crate::ribdiff::{
@@ -81,7 +84,7 @@ pub fn parse_prefix(prefix: &str) -> Result<(IpAddr, u8, FamilyId), String> {
 
 /// Decode a lowercase/uppercase hex string into bytes (`unknown_attrs`
 /// values). Odd length or non-hex digits are malformed.
-fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return Err(format!(
             "invalid hex value {s:?} (expected an even number of hex digits)"
@@ -154,8 +157,105 @@ pub struct PeerBucket {
     pub records: Vec<(FamilyId, Nlri, RoutePath)>,
 }
 
-/// Parsed complete `rbgp-ribsnap/1` or `/2` snapshot.
+pub(crate) const SESSION_SCHEMA: &str = "rbgp-ribsnap/3";
+
+/// A single family explicitly requested from a reflector session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureFamily {
+    Vpnv4,
+    Vpnv6,
+    Evpn,
+}
+
+impl std::fmt::Display for CaptureFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Vpnv4 => "vpnv4",
+            Self::Vpnv6 => "vpnv6",
+            Self::Evpn => "evpn",
+        })
+    }
+}
+
+impl CaptureFamily {
+    pub(crate) fn wire(self) -> (Afi, Safi) {
+        match self {
+            Self::Vpnv4 => (Afi::Ipv4, Safi::MplsVpn),
+            Self::Vpnv6 => (Afi::Ipv6, Safi::MplsVpn),
+            Self::Evpn => (Afi::L2Vpn, Safi::Evpn),
+        }
+    }
+
+    fn decode(self, bytes: &[u8], attrs: &mut PathAttrs) -> Result<Nlri, String> {
+        let invalid = || format!("expected exactly one {self} NLRI");
+        if self == Self::Evpn {
+            let (routes, skipped) =
+                evpn::decode_evpn_nlri_counted(bytes).map_err(|e| e.to_string())?;
+            let [route] = routes.as_slice() else {
+                return Err(invalid());
+            };
+            if !skipped.is_empty() {
+                return Err(invalid());
+            }
+            evpn::validate_evpn_announcements(&routes).map_err(|e| e.to_string())?;
+            match route {
+                EvpnRoute::EadPerEs(r) => attrs.labels.push(r.label.value()),
+                EvpnRoute::EadPerEvi(r) => attrs.labels.push(r.label.value()),
+                EvpnRoute::MacIp(r) => {
+                    attrs.esi = Some(r.esi.to_string());
+                    attrs.labels.push(r.label1.value());
+                    attrs.labels.extend(r.label2.map(|l| l.value()));
+                }
+                EvpnRoute::Imet(_) | EvpnRoute::Es(_) => {}
+                EvpnRoute::IpPrefix(r) => {
+                    attrs.esi = Some(r.esi.to_string());
+                    attrs.gateway = Some(r.gateway);
+                    attrs.labels.push(r.label.value());
+                }
+                _ => return Err("only EVPN types 1–5 are comparable".into()),
+            }
+            return Ok(Nlri::Evpn {
+                route_type: route.route_type(),
+                key: route.key(),
+            });
+        }
+        let family = if self == Self::Vpnv4 {
+            VpnAddressFamily::V4
+        } else {
+            VpnAddressFamily::V6
+        };
+        let routes = vpn::decode_vpn_nlri(bytes, family).map_err(|e| e.to_string())?;
+        let [route] = routes.as_slice() else {
+            return Err(invalid());
+        };
+        attrs.labels = route.labels.iter().map(|l| l.label).collect();
+        let addr = match route.prefix {
+            VpnPrefix::V4 { addr, .. } => IpAddr::V4(addr),
+            VpnPrefix::V6 { addr, .. } => IpAddr::V6(addr),
+        };
+        Ok(Nlri::VpnPrefix {
+            rd: crate::ribdiff::Rd(route.route_distinguisher.octets()),
+            addr,
+            len: route.prefix.len(),
+        })
+    }
+}
+
+/// Capture scope survives even when every route was withdrawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    pub peer: IpAddr,
+    pub peer_asn: u32,
+    pub family: CaptureFamily,
+    pub eor: bool,
+}
+
+/// Parsed complete snapshot.
 pub struct SnapshotData {
+    /// Required for session snapshots; absent on legacy unicast inputs.
+    pub capture: Option<Capture>,
     /// Header source label.
     pub source: String,
     /// Header generation.
@@ -167,6 +267,7 @@ pub struct SnapshotData {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HeaderRecord {
+    capture: Option<Capture>,
     schema: String,
     source: String,
     generation: u64,
@@ -187,7 +288,8 @@ enum CommunityIn<N> {
 struct RouteRecord {
     peer: IpAddr,
     peer_asn: u32,
-    prefix: String,
+    prefix: Option<String>,
+    nlri: Option<String>,
     #[serde(default)]
     path_id: Option<u32>,
     #[serde(default)]
@@ -229,7 +331,7 @@ struct TrailerRecord {
 
 /// Parse and validate one NDJSON snapshot, fail-closed:
 ///
-/// - the first line must be a `rbgp-ribsnap/2` (or `/1`) header;
+/// - the first line must be a supported snapshot header;
 /// - the last line must be a trailer whose `routes` count matches the
 ///   number of route records read (EOF without a trailer is incomplete);
 /// - unknown fields, blank lines, records after the trailer, duplicate
@@ -289,15 +391,25 @@ pub fn parse_snapshot(
         .map_err(|msg| malformed(line_no, msg))?
         .ok_or_else(|| malformed(line_no, "first record must be a header".to_string()))?;
     let integer_ext_communities = header.schema == SNAPSHOT_SCHEMA_V1;
-    if header.schema != SNAPSHOT_SCHEMA && !integer_ext_communities {
-        return Err(malformed(
-            line_no,
-            format!(
-                "unsupported snapshot schema {:?} (expected {SNAPSHOT_SCHEMA:?} or \
-                 {SNAPSHOT_SCHEMA_V1:?})",
-                header.schema
-            ),
-        ));
+    match (header.schema.as_str(), header.capture) {
+        (SESSION_SCHEMA, Some(Capture { eor: true, .. }))
+        | (SNAPSHOT_SCHEMA | SNAPSHOT_SCHEMA_V1, None) => {}
+        (SESSION_SCHEMA, _) => {
+            return Err(malformed(
+                line_no,
+                "incomparable: missing capture or End-of-RIB".into(),
+            ));
+        }
+        _ => {
+            return Err(malformed(
+                line_no,
+                format!(
+                    "unsupported snapshot schema {:?} (expected {SESSION_SCHEMA:?}, \
+                     {SNAPSHOT_SCHEMA:?} or {SNAPSHOT_SCHEMA_V1:?})",
+                    header.schema
+                ),
+            ));
+        }
     }
 
     let mut peers: BTreeMap<IpAddr, PeerBucket> = BTreeMap::new();
@@ -342,11 +454,25 @@ pub fn parse_snapshot(
                 ),
             ));
         }
+        if let Some(scope) = header.capture {
+            if (route.peer, route.peer_asn) != (scope.peer, scope.peer_asn)
+                || route.prefix.is_some()
+                || route.nlri.is_none()
+                || route.next_hop.is_none()
+            {
+                return Err(malformed(
+                    line_no,
+                    "route does not match capture scope or lacks NLRI or next hop".into(),
+                ));
+            }
+        } else if route.nlri.is_some() || route.prefix.is_none() {
+            return Err(malformed(line_no, "expected unicast prefix".into()));
+        }
         if !peer_filter.is_empty() && !peer_filter.contains(&route.peer) {
             continue;
         }
         let (family, nlri, peer, asn, mut route_path) =
-            convert_snapshot_route(route).map_err(|msg| malformed(line_no, msg))?;
+            convert_snapshot_route(route, header.capture).map_err(|msg| malformed(line_no, msg))?;
         // The bucket is created even when the family filter drops the
         // record, so a snapshot peer stays a requested peer (its
         // availability is still checked) rather than silently vanishing.
@@ -391,6 +517,7 @@ pub fn parse_snapshot(
         ));
     }
     Ok(SnapshotData {
+        capture: header.capture,
         source: header.source,
         generation: header.generation,
         peers,
@@ -421,8 +548,10 @@ fn decode_record<T: serde::de::DeserializeOwned>(
 
 type SnapshotRoute = (FamilyId, Nlri, IpAddr, u32, RoutePath);
 
-fn convert_snapshot_route(route: RouteRecord) -> Result<SnapshotRoute, String> {
-    let (addr, len, family) = parse_prefix(&route.prefix)?;
+fn convert_snapshot_route(
+    route: RouteRecord,
+    capture: Option<Capture>,
+) -> Result<SnapshotRoute, String> {
     if let Some(origin) = route.origin
         && origin > 2
     {
@@ -460,7 +589,7 @@ fn convert_snapshot_route(route: RouteRecord) -> Result<SnapshotRoute, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let attrs = PathAttrs {
+    let mut attrs = PathAttrs {
         origin: route.origin,
         as_path: as_path_segment(&route.as_path),
         next_hop: route.next_hop,
@@ -470,10 +599,27 @@ fn convert_snapshot_route(route: RouteRecord) -> Result<SnapshotRoute, String> {
         extended_communities,
         large_communities,
         unknown,
+        ..PathAttrs::default()
+    };
+    let (family, nlri) = if let Some(scope) = capture {
+        let (afi, safi) = scope.family.wire();
+        let bytes = parse_hex(route.nlri.as_deref().expect("checked session NLRI"))?;
+        let nlri = scope.family.decode(&bytes, &mut attrs)?;
+        (
+            FamilyId {
+                afi: afi as u16,
+                safi: safi as u8,
+            },
+            nlri,
+        )
+    } else {
+        let (addr, len, family) =
+            parse_prefix(route.prefix.as_deref().expect("checked unicast prefix"))?;
+        (family, Nlri::Prefix { addr, len })
     };
     Ok((
         family,
-        Nlri::Prefix { addr, len },
+        nlri,
         route.peer,
         route.peer_asn,
         RoutePath {
@@ -506,6 +652,64 @@ mod tests {
     impl Read for FailingReader {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
             Err(std::io::Error::other("read failed"))
+        }
+    }
+
+    #[test]
+    fn session_snapshots_need_a_complete_scope_and_one_matching_nlri() {
+        use serde_json::json;
+        for (family, nlri) in [
+            (
+                "vpnv4",
+                vec![112, 0, 6, 65, 0, 0, 253, 232, 0, 0, 0, 1, 192, 0, 2],
+            ),
+            (
+                "vpnv6",
+                vec![120, 0, 6, 65, 0, 0, 253, 232, 0, 0, 0, 1, 32, 1, 13, 184],
+            ),
+            (
+                "evpn",
+                vec![
+                    3, 17, 0, 0, 253, 232, 0, 0, 0, 1, 0, 0, 0, 0, 32, 192, 0, 2, 5,
+                ],
+            ),
+        ] {
+            let header = json!({"record":"header","schema":"rbgp-ribsnap/3","generation":7,
+                "source":"rr","capture":{"family":family,"peer":"192.0.2.1","peer_asn":65000,"eor":true}});
+            let route = json!({"record":"route","peer":"192.0.2.1","peer_asn":65000,
+                "nlri":crate::ribsnap::hex(&nlri),"next_hop":"192.0.2.5"});
+            let parse = |h: &serde_json::Value, r: &serde_json::Value| {
+                let input = format!("{h}\n{r}\n{{\"record\":\"trailer\",\"routes\":1}}\n");
+                parse_snapshot(
+                    input.as_bytes(),
+                    Path::new("rr"),
+                    1,
+                    4096,
+                    &[],
+                    &BTreeSet::new(),
+                    &[],
+                )
+            };
+            let snapshot = parse(&header, &route).unwrap();
+            let (id, _, path) = &snapshot.peers.values().next().unwrap().records[0];
+            assert_eq!(id.safi, if family == "evpn" { 70 } else { 128 });
+            if family != "evpn" {
+                assert_eq!(path.attrs.labels, [100]);
+            }
+            let pair = nlri.repeat(2);
+            for invalid in ["", "0363", &crate::ribsnap::hex(&pair)] {
+                let mut bad = route.clone();
+                bad["nlri"] = json!(invalid);
+                assert!(parse(&header, &bad).is_err());
+            }
+            let mut bad = header.clone();
+            bad["capture"]["peer"] = json!("192.0.2.2");
+            assert!(parse(&bad, &route).is_err());
+            bad["capture"] = header["capture"].clone();
+            bad["capture"]["eor"] = json!(false);
+            assert!(parse(&bad, &route).is_err());
+            bad["capture"] = json!(null);
+            assert!(parse(&bad, &route).is_err());
         }
     }
 

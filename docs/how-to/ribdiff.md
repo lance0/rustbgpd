@@ -26,7 +26,8 @@ $ echo $?
 
 Use `rbgp diff snapshots INCUMBENT RUSTBGPD` when both sides must include
 encode-time attributes, especially reflection's ORIGINATOR_ID, CLUSTER_LIST,
-and unchanged NEXT_HOP. The supported producer for both inputs is
+and unchanged NEXT_HOP. For VPN or EVPN, use the
+[client session](#compare-vpn-and-evpn-reflection) instead. For unicast, use
 `diff snapshot from-bmp` with **post-policy Adj-RIB-Out** captures toward the
 same observer address and ASN. Capture the same settled routing scenario on
 both daemons and stamp the same capture-round generation:
@@ -53,7 +54,9 @@ All attributes are compared using the existing `rbgp-ribdiff/1` rules.
 Reflection attributes appear as `unknown` deltas: type code **9** is
 ORIGINATOR_ID, **10** is CLUSTER_LIST. Reports show their flags and complete
 value bytes; order within CLUSTER_LIST is significant. NEXT_HOP is compared
-as its IP address. No attribute-ignore option is offered for this command.
+as its IP address. A new cluster ID, originator or next-hop policy may
+explain a difference. Check it against the design before cutover.
+`diff snapshots` never ignores those differences.
 The report omits the live gRPC source notes because neither input uses gRPC.
 
 For an eBGP route sent to an iBGP reflector client, GoBGP 4.12.0 and
@@ -71,9 +74,90 @@ explain cluster-ID alignment and complete capture boundaries. Comparisons agains
 [vJunos-router 25.4R1.12](../artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
 and [cJunos Evolved 25.2R1.8-EVO](../artifacts/interop/rr-evo-bmp-20261206T012938Z/README.md)
 are recorded, each scoped to its route set. The pinned FRR 10.7.1 and GoBGP 4.12.0
-exporters lack the required Adj-RIB-Out BMP view, so they cannot act as the
-incumbent; see the linked prerequisites for the source inspection and
-capture requirements.
+exporters lack the required Adj-RIB-Out BMP view.
+
+## Compare VPN and EVPN reflection
+
+For FRR, GoBGP or rustbgpd, compare what each reflector sends to the same
+client. Do not reset a working client for this. Add a temporary iBGP
+client to both reflectors, with the export policy of the clients you will
+move, and let it announce nothing. The two reflectors need the same
+sources and cluster ID.
+
+1. Enable graceful restart between the temporary client and each
+   reflector. The comparison needs End-of-RIB for every family. GoBGP
+   sends it only with graceful restart enabled for the neighbor and for
+   each family.
+2. Start one capture per reflector, then start the client's sessions. The
+   capture can run on the client or on the reflector. It must include both
+   OPENs:
+
+   ```bash
+   tcpdump -i eth0 -s 0 -w old.pcap 'host 192.0.2.10 and tcp port 179'
+   ```
+
+3. Wait until the routes settle, then stop both captures.
+4. Save this as `compare.sh`. Set `client` to the client's address, keep
+   the families you use, and run it with `bash compare.sh` next to
+   `old.pcap` and `new.pcap`:
+
+   ```bash
+   set -euo pipefail
+   client=192.0.2.30
+   for side in old new; do
+       tshark -r "$side.pcap" -Y 'tcp.len > 0' -T fields \
+           -e tcp.stream -e ip.src -e ip.dst -e tcp.seq -e tcp.payload |
+           sort -t $'\t' -k 4,4n > "$side.tsv"
+   done
+   status=0
+   for family in vpnv4 vpnv6 evpn; do
+       for side in old new; do
+           rbgp diff snapshot from-bgp "$side.tsv" --neighbor "$client" \
+               --family "$family" --generation 7 > "$side.$family.ndjson"
+       done
+       rbgp diff snapshots "old.$family.ndjson" "new.$family.ndjson" \
+           --family "$family" || status=$?
+   done
+   exit "$status"
+   ```
+
+Exit 0 means that every family matched. Exit 1 lists differences. Exit 2
+refuses the comparison. Each report names the reflector and the number of
+routes on both sides. Check that they are the two reflectors and the
+table size you expect: two empty tables also match.
+
+For a session over IPv6, use `ipv6.src` and `ipv6.dst`. If the capture
+holds more than one connection, for example after a connection collision,
+add `&& tcp.stream == N` to the filter. The sort puts reordered segments
+in place and identical retransmissions are accepted. Capture again after
+a gap, a NOTIFICATION or a route refresh.
+
+VPN routes match on RD and prefix, EVPN types 1–5 on the EVPN route key.
+A `labels` change means a new VPN label stack or different raw 24-bit
+EVPN label or VNI fields. Route targets are under `extended_communities`.
+The reflection rules above apply. Attributes without a name of their own,
+such as PMSI tunnel (22), AIGP (26) and Prefix-SID (40), appear under
+`unknown` with their type code. rustbgpd does not pass on AIGP, so an
+old reflector that does shows a difference.
+
+FRR's advertised-routes view can list a path learned from the client even
+when it sends only a competing best path. Only sent UPDATEs count. If the
+reflector sends a route back with the client's own ORIGINATOR_ID, the
+report says so. The client should discard that route, but it still counts
+as a difference.
+
+The converter refuses EVPN Add-Path, other EVPN route types, AS_SET, dual
+next hops, malformed UPDATEs and input over 1 GiB. It cannot see UPDATEs
+sent after the capture ends. The live command, vendor JSON helpers and
+labeled unicast cannot supply this comparison. A table of one million
+VPNv4 routes took about 400 MB to convert and 3.3 GB to compare.
+
+`from-bgp` writes `rbgp-ribsnap/3`: a `capture` in the header names
+`peer`, `peer_asn`, `family` and `eor: true`. Each route carries one
+`nlri` as hex digits instead of `prefix`, without a path ID in those
+bytes. The remaining fields and counted trailer follow version 2. Both
+files must cover the same client, ASN and family. `--family` also rejects
+two unicast files, which carry no evidence of that family.
 
 ## Exit codes
 
@@ -183,7 +267,7 @@ Live-source limitations (also printed in every `diff advertised` report):
   a down session or a daemon that does not report negotiated families also
   gives exit 2. Configuring a family does not prove it negotiated.
   Without `--family`, two empty tables count as equal only if the daemon
-  reports at least one negotiated family for that peer.
+  reports at least one negotiated unicast family for that peer.
 
 The client reads the snapshot before fetching live routes. It builds one
 peer's live route set at a time and releases that peer's input after the
@@ -350,7 +434,7 @@ feed and convert it with `rbgp diff snapshot from-bmp`.
 
 ## Snapshot adapters
 
-Five adapters turn an incumbent's own output into `rbgp-ribsnap/2`
+The unicast adapters turn an incumbent's own output into `rbgp-ribsnap/2`
 NDJSON. Each is a versioned contract: the header's `source` field is
 `<adapter>/<contract-version> view=adj-rib-out-capture [label]`, with
 `view=adj-rib-out-post-policy` for `from-bmp`, so a report always names which
@@ -413,6 +497,9 @@ the dump actually is:
   report every export-policy effect as divergence — or worse, mask a
   real divergence as an expected one. The adapter labels the input
   non-comparable instead of pretending.
+
+Use a unicast-only dump. An unsupported RIB subtype, including
+`RIB_GENERIC`, refuses the entire conversion.
 
 Wire handling: AS_PATH is decoded as 4-octet (mandatory in
 `TABLE_DUMP_V2`). A RIB entry's `MP_REACH_NLRI` is decoded by the same
@@ -490,11 +577,14 @@ messages are still refused. Completeness never requires them.
 
 Scope and bounds: BMP version 3 streams; global-instance peers
 (RD/local-instance peers are skipped with a note); IPv4/IPv6 unicast
-NLRI (other families are skipped with a note). The per-peer-header A flag
-selects the ordinary AS width. On an A=0 legacy stream, type 2/17 and type
+NLRI only. A selected peer without a common unicast family makes the
+conversion fail. If a peer also carries other families, the header's
+`source`, a note and the comparison report say `unicast only for` that
+peer: equality there covers its unicast routes and nothing else. The
+per-peer-header A flag selects the ordinary AS width. On an A=0 legacy stream, type 2/17 and type
 7/18 pairs normalize to one four-octet logical path and one canonical
 eight-byte type 7 record in `unknown_attrs`; compatibility types 17/18 are
-not re-emitted. ORIGINATOR_ID, CLUSTER_LIST, OTC, and other attributes the
+not re-emitted. ORIGINATOR_ID, CLUSTER_LIST, OTC, AIGP and other attributes the
 decoder leaves untyped retain their value bytes and semantic flags in
 `unknown_attrs`; the Extended Length bit is cleared because it is an encoding
 artifact. Use `diff snapshots` to compare these values on both sides. A live

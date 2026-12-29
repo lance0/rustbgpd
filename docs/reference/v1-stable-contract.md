@@ -560,7 +560,8 @@ compatible. The ribsnap parser is intentionally closed and rejects unknown
 fields; changing its record schema requires a new format version rather than an
 in-place additive change. Version 2 writes extended communities as strings, and
 the parser still accepts version 1 snapshots, whose extended communities are
-integers. Each format inventory names the CLI paths that expose
+integers. Version 3, for VPN and EVPN session captures, is not inventoried yet.
+Each format inventory names the CLI paths that expose
 it. Every pinned ribsnap golden is also linked to the exact BIRD, FRR, GoBGP,
 MRT, or BMP producer test that creates it; the executable floor checks every
 record in those real goldens and then passes each complete artifact through the

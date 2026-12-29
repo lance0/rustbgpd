@@ -502,3 +502,315 @@ async fn malformed_snapshot_header_and_trailer_process_exit_two() {
         "{output:?}"
     );
 }
+
+// Both OPENs and KEEPALIVEs, one UPDATE per family, then all three EORs.
+// The EVPN UPDATE carries types 1–5 together. Mutate fields in place so
+// TCP sequence numbers and BGP length fields stay valid.
+const SESSION: &str = include_str!("fixtures/ribsnap/reflector.tsv");
+
+fn from_bgp(dir: &Path, input: &str, family: &str) -> Output {
+    let file = dir.join("session.tsv");
+    std::fs::write(&file, input).unwrap();
+    run(&[
+        "diff",
+        "snapshot",
+        "from-bgp",
+        file.to_str().unwrap(),
+        "--neighbor",
+        "192.0.2.30",
+        "--family",
+        family,
+    ])
+}
+
+#[test]
+fn reflected_routes_compare_by_key_not_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (family, count, label, changed) in [
+        ("vpnv4", 1, "70000641", "70000651"),
+        ("vpnv6", 1, "98000641", "98000651"),
+        ("evpn", 5, "000abc", "000abd"),
+    ] {
+        let snap = |input: &str| {
+            let out = from_bgp(d, input, family);
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            out.stdout
+        };
+        let left = snap(SESSION);
+        let check = |right: &[u8], code| {
+            let out = compare(d, &left, right, &["--family", family, "--json"]);
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        assert_eq!(check(&left, 0)["summaries"][0]["matched"], count);
+        let hop = match family {
+            "vpnv4" => ("c00002140070", "c00002160070"),
+            "vpnv6" => ("0000200098", "0000220098"),
+            _ => ("c0000214000119", "c0000216000119"),
+        };
+        for (before, after, field) in [
+            (label, changed, "labels"),
+            (hop.0, hop.1, "next_hop"),
+            (
+                "0002fde800000064",
+                "0002fde800000065",
+                "extended_communities",
+            ),
+            ("800904c0000214", "800904c0000216", "unknown"),
+            ("800a04c0000215", "800a04c0000216", "unknown"),
+            ("80040400000037", "80040400000000", "med"),
+            ("40050400000064", "40050400000065", "local_pref"),
+            ("02010000fde9", "02010000fdea", "as_path"),
+            ("c00804fde8000b", "c00804fde8000c", "communities"),
+            ("c0200c0000fde8", "c0200c0000fde9", "large_communities"),
+        ] {
+            let right = snap(&SESSION.replace(before, after));
+            let report = check(&right, 1);
+            let entries = report["entries"].as_array().unwrap();
+            assert_eq!(
+                entries.len(),
+                if family == "evpn" && field == "labels" {
+                    3
+                } else {
+                    count
+                }
+            );
+            for e in entries {
+                assert_eq!(e["class"], "attribute_changed");
+                assert_eq!(e["attribute_deltas"][0]["attribute"], field);
+            }
+            if family == "evpn" && field == "med" {
+                let types: Vec<_> = entries.iter().map(|e| &e["nlri"]["route_type"]).collect();
+                assert_eq!(json!(types), json!([1, 2, 3, 4, 5]));
+            }
+        }
+    }
+}
+
+#[test]
+fn actual_self_reflection_is_named_not_filtered() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = SESSION.replace("800904c0000214", "800904c000021e");
+    let own = from_bgp(dir.path(), &session, "vpnv4").stdout;
+    let other = from_bgp(dir.path(), SESSION, "vpnv4").stdout;
+    let out = compare(dir.path(), &own, &other, &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("own ORIGINATOR_ID 192.0.2.30"));
+}
+
+#[test]
+fn post_eor_withdrawal_uses_rd_and_prefix_even_with_a_different_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let withdrawal =
+        "ffffffffffffffffffffffffffffffff002c0200000015800f12000180708000000000fde8000000010a0100";
+    let full = from_bgp(d, SESSION, "vpnv4").stdout;
+    let empty = from_bgp(d, &format!("{}{withdrawal}\n", SESSION.trim_end()), "vpnv4").stdout;
+    for (a, b, class) in [
+        (&full, &empty, "incumbent_only"),
+        (&empty, &full, "rustbgpd_only"),
+    ] {
+        let output = compare(d, a, b, &["--json"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["entries"][0]["class"], class);
+        assert_eq!(report["entries"][0]["nlri"]["rd"], "65000:1");
+    }
+    assert_eq!(
+        compare(d, &empty, &empty, &["--family", "evpn"])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn session_refuses_incomplete_or_unsupported_families() {
+    let dir = tempfile::tempdir().unwrap();
+    for (family, cap, afi_safi) in [
+        ("vpnv4", "010400010080", "000180"),
+        ("vpnv6", "010400020080", "000280"),
+        ("evpn", "010400190046", "001946"),
+    ] {
+        let eor = format!("ffffffffffffffffffffffffffffffff001d0200000006800f03{afi_safi}");
+        for input in [
+            SESSION.replacen(cap, "010400010001", 1),
+            SESSION.replace(&eor, ""),
+            SESSION.replace("\t56\t", "\t57\t"),
+            SESSION.lines().skip(1).collect::<Vec<_>>().join("\n") + "\n",
+        ] {
+            let out = from_bgp(dir.path(), &input, family);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("incomparable"));
+        }
+    }
+    let old = baseline(dir.path());
+    let vpn = from_bgp(dir.path(), SESSION, "vpnv4").stdout;
+    let evpn = from_bgp(dir.path(), SESSION, "evpn").stdout;
+    for (a, b) in [(&old, &old), (&vpn, &old), (&vpn, &evpn)] {
+        let out = compare(dir.path(), a, b, &["--family", "vpnv4"]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("incomparable"));
+    }
+    let unknown = SESSION.replace("01190000fde8", "09190000fde8");
+    assert_eq!(
+        from_bgp(dir.path(), &unknown, "evpn").status.code(),
+        Some(2)
+    );
+}
+
+/// Append one UPDATE sent by the reflector.
+fn append(session: &str, attrs: &str) -> String {
+    let len = attrs.len() / 2;
+    format!(
+        "{}{}{:04x}020000{len:04x}{attrs}\n",
+        session.trim_end(),
+        "f".repeat(32),
+        23 + len
+    )
+}
+
+#[test]
+fn optional_non_transitive_attributes_are_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = |metric: &str| {
+        let attrs = format!(
+            "4001010040020602010000fde940050400000064801a0b01000b00000000000000{metric}\
+             800e200001800c0000000000000000c000021400700006410000fde8000000010a0100"
+        );
+        from_bgp(dir.path(), &append(SESSION, &attrs), "vpnv4").stdout
+    };
+    let out = compare(dir.path(), &snap("0a"), &snap("14"), &["--json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let delta = &report["entries"][0]["attribute_deltas"][0];
+    assert_eq!(delta["attribute"], "unknown");
+    assert_eq!(delta["incumbent"][0]["type_code"], 26);
+}
+
+#[test]
+fn ignored_evpn_withdrawal_is_not_end_of_rib() {
+    let dir = tempfile::tempdir().unwrap();
+    let eor = "ffffffffffffffffffffffffffffffff001d0200000006800f03001946";
+    // Type 2 with MAC length 0: the decoder drops it (RFC 9135 section 9.1.1).
+    let attrs = format!("800f260019460221{}", "00".repeat(33));
+    let out = from_bgp(
+        dir.path(),
+        &append(&SESSION.replace(eor, ""), &attrs),
+        "evpn",
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("End-of-RIB"));
+}
+
+#[test]
+fn identical_retransmissions_are_accepted_and_conflicts_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = SESSION.lines().nth(1).unwrap();
+    let repeated = SESSION.replacen(open, &format!("{open}\n{open}"), 1);
+    let clean = from_bgp(dir.path(), SESSION, "evpn");
+    let out = from_bgp(dir.path(), &repeated, "evpn");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, clean.stdout);
+    let changed = open.replace("c0000201", "c0000202");
+    let conflict = SESSION.replacen(open, &format!("{open}\n{changed}"), 1);
+    let out = from_bgp(dir.path(), &conflict, "evpn");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[test]
+fn report_names_each_reflector_and_route_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = from_bgp(dir.path(), SESSION, "evpn").stdout;
+    let out = compare(dir.path(), &snap, &snap, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(
+            "family=evpn reflector=192.0.2.1 router_id=192.0.2.1 client=192.0.2.30 routes=5"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn evpn_segment_change_is_reported_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = from_bgp(dir.path(), SESSION, "evpn").stdout;
+    let type2 = "00000001000000000000000000000000006430";
+    assert!(SESSION.contains(type2));
+    let session = SESSION.replace(type2, "00000001030000000000000000070000006430");
+    let right = from_bgp(dir.path(), &session, "evpn").stdout;
+    let out = compare(dir.path(), &left, &right, &["--json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["entries"][0]["attribute_deltas"][0],
+        json!({"attribute": "esi", "incumbent": "00:00:00:00:00:00:00:00:00:00",
+            "rustbgpd": "03:00:00:00:00:00:00:00:00:07"})
+    );
+}
+
+#[test]
+fn session_framing_does_not_change_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let clean = from_bgp(dir.path(), SESSION, "vpnv4").stdout;
+    // Cut the last row in the middle of an UPDATE.
+    let rows = SESSION.trim_end();
+    let (head, payload) = rows.rsplit_once('\t').unwrap();
+    let (first, second) = payload.split_at(200);
+    let split = format!("{head}\t{first}\n0\t192.0.2.1\t192.0.2.30\t156\t{second}\n");
+    assert_eq!(from_bgp(dir.path(), &split, "vpnv4").stdout, clean);
+
+    let notification = format!("{rows}{}0015030602\n", "f".repeat(32));
+    let second_session = format!("{SESSION}1{}\n", &SESSION.lines().next().unwrap()[1..]);
+    for (input, reason) in [
+        (notification, "unexpected NOTIFICATION"),
+        (second_session, "multiple TCP sessions"),
+    ] {
+        let out = from_bgp(dir.path(), &input, "vpnv4");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+}
+
+#[test]
+fn vpn_add_path_compares_paths_not_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    // Both OPENs gain Add-Path send and receive for VPNv4.
+    let session = SESSION
+        .replace("00370104", "003d0104")
+        .replace("1a0218", "20021e")
+        .replace("010400190046", "010400190046450400018003")
+        .replace("\t56\t", "\t62\t");
+    let path = |id: u8, hop: &str| {
+        format!(
+            "4001010040020602010000fde94005040000006480\
+             0e240001800c0000000000000000{hop}00\
+             {id:08x}700006410000fde8000000010a0200"
+        )
+    };
+    // Give the route in the fixture a path identifier too.
+    let session = session
+        .replacen("0084020000006d", "00880200000071", 1)
+        .replacen("800e200001800c", "800e240001800c", 1)
+        .replacen("00700006410000fde8", "0000000007700006410000fde8", 1);
+    let snap = |a: u8, b: u8| {
+        let session = append(&session, &path(a, "c0000214"));
+        let session = append(&session, &path(b, "c0000215"));
+        let out = from_bgp(dir.path(), &session, "vpnv4");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        out.stdout
+    };
+    let both = snap(1, 2);
+    let swapped = snap(9, 3);
+    assert_ne!(both, swapped);
+    let out = compare(dir.path(), &both, &swapped, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // The same identifier replaces the first path instead of adding one.
+    let out = compare(dir.path(), &both, &snap(1, 1), &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}

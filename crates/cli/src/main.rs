@@ -1672,9 +1672,9 @@ enum DiffAction {
         deadline: u64,
     },
 
-    /// Compare two complete `rbgp-ribsnap/2` snapshots without a daemon
+    /// Compare two complete route snapshots without a daemon
     ///
-    /// Use from-bmp post-policy Adj-RIB-Out captures toward the same observer.
+    /// Use from-bmp or from-bgp captures toward the same observer.
     /// Both snapshots must have the same capture-round generation. All peers
     /// and attributes are compared, including ORIGINATOR_ID and CLUSTER_LIST
     /// as byte-exact unknown attributes (type codes 9 and 10).
@@ -1688,6 +1688,9 @@ enum DiffAction {
         /// Rustbgpd post-policy Adj-RIB-Out snapshot
         #[arg(value_hint = clap::ValueHint::FilePath)]
         rustbgpd: PathBuf,
+        /// Require both captures to cover this family, even for empty tables
+        #[arg(long, value_enum)]
+        family: Option<rustbgpctl::ribdiff_snapshot::CaptureFamily>,
         /// Maximum retained routes per input; exceeding it exits 2
         #[arg(long, default_value_t = 4_000_000)]
         max_routes: usize,
@@ -1699,7 +1702,7 @@ enum DiffAction {
         detail: usize,
     },
 
-    /// Produce an `rbgp-ribsnap/2` snapshot from an incumbent's own output
+    /// Produce a route snapshot from an incumbent's own output
     /// (offline; no daemon connection)
     Snapshot {
         #[command(subcommand)]
@@ -1709,6 +1712,26 @@ enum DiffAction {
 
 #[derive(Subcommand)]
 enum SnapshotAction {
+    /// Convert one BGP session to a VPN or EVPN snapshot
+    ///
+    /// Capture both OPENs through End-of-RIB. See docs/how-to/ribdiff.md
+    /// for the five tab-separated TCP fields and capture command.
+    #[command(name = "from-bgp")]
+    Session {
+        /// Ordered TCP payload rows for one session
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        file: PathBuf,
+        /// Client address (compare only routes sent to this endpoint)
+        #[arg(long = "neighbor")]
+        peer: std::net::IpAddr,
+        /// Require negotiation and End-of-RIB for this family
+        #[arg(long, value_enum)]
+        family: rustbgpctl::ribdiff_snapshot::CaptureFamily,
+        /// Capture round shared by both reflectors
+        #[arg(long, default_value_t = 1)]
+        generation: u64,
+    },
+
     /// Convert an RFC 6396 TABLE_DUMP_V2 MRT dump into a snapshot
     ///
     /// TABLE_DUMP_V2 is, by default, a collector RIB view — not a
@@ -4918,6 +4941,12 @@ fn json_no_effect(command: &Command) -> Option<&'static str> {
                     action: SnapshotAction::FromBmp { .. },
                 },
         } => Some("`diff snapshot from-bmp`; output is always an NDJSON snapshot"),
+        Command::Diff {
+            action:
+                DiffAction::Snapshot {
+                    action: SnapshotAction::Session { .. },
+                },
+        } => Some("`diff snapshot from-bgp`; output is always an NDJSON snapshot"),
         _ => None,
     }
 }
@@ -6563,6 +6592,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             DiffAction::Snapshots {
                 incumbent,
                 rustbgpd,
+                family,
                 max_routes,
                 max_input_bytes,
                 detail,
@@ -6573,6 +6603,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             &commands::diff::SnapshotDiffOpts {
                 incumbent,
                 rustbgpd,
+                family: *family,
                 max_routes: *max_routes,
                 max_input_bytes: *max_input_bytes,
                 detail: *detail,
@@ -6607,6 +6638,27 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             generation: *generation,
         };
         std::process::exit(rustbgpctl::ribsnap::from_mrt(&opts));
+    }
+
+    if let Command::Diff {
+        action:
+            DiffAction::Snapshot {
+                action:
+                    SnapshotAction::Session {
+                        file,
+                        peer,
+                        family,
+                        generation,
+                    },
+            },
+    } = &cli.command
+    {
+        std::process::exit(rustbgpctl::ribsnap_bmp::from_bgp(
+            file,
+            *peer,
+            *family,
+            *generation,
+        ));
     }
 
     // `diff snapshot from-bmp` is likewise a pure offline adapter.
@@ -7929,7 +7981,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         paths.sort();
         assert_eq!(
             paths.join("|"),
-            "config apply|config diff|config import|config plan|diff snapshot from-bmp|diff snapshot from-mrt|diff snapshots|diff snapshots|policy check|policy compare|policy fmt|policy test"
+            "config apply|config diff|config import|config plan|diff snapshot from-bgp|diff snapshot from-bmp|diff snapshot from-mrt|diff snapshots|diff snapshots|policy check|policy compare|policy fmt|policy test"
         );
         assert!(
             found

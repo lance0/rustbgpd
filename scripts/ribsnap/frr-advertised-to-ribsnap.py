@@ -42,6 +42,7 @@ unexpected structure, or malformed JSON), nothing on stdout.
 """
 
 import argparse
+import ipaddress
 import json
 import sys
 
@@ -57,6 +58,15 @@ def fail(msg):
 
 def note(msg):
     print(f"note: {msg}", file=sys.stderr)
+
+
+def require_unicast_prefix(prefix):
+    try:
+        if not isinstance(prefix, str) or "/" not in prefix:
+            raise ValueError
+        ipaddress.ip_network(prefix, strict=True)
+    except ValueError:
+        fail(f"{prefix!r}: not plain IPv4/IPv6 unicast prefix; refusing VPN/EVPN/labeled")
 
 
 def convert_path(prefix, path, args):
@@ -116,17 +126,24 @@ def convert_path(prefix, path, args):
 
 
 def convert(doc, args):
-    if not isinstance(doc, dict) or "advertisedRoutes" not in doc:
+    if not isinstance(doc, dict) or not isinstance(doc.get("advertisedRoutes"), dict):
         fail("no advertisedRoutes object: is this "
              "'show ip bgp neighbor <X> advertised-routes detail json' output?")
     routes = []
     for prefix, entry in doc["advertisedRoutes"].items():
-        if "paths" not in entry:
+        require_unicast_prefix(prefix)
+        if not isinstance(entry, dict) or not isinstance(entry.get("paths"), list):
             fail(
                 f"{prefix}: no paths array — this looks like the summary "
                 "form, which omits communities; re-capture with "
                 "'advertised-routes detail json'"
             )
+        for item in (entry, *entry["paths"]):
+            if not isinstance(item, dict) or any(
+                item.get(k) is not None
+                for k in ("rd", "labels", "label", "remoteLabel", "remoteLabels", "vni")
+            ):
+                fail(f"{prefix}: expected unicast without a route distinguisher or label")
         best = [p for p in entry["paths"]
                 if p.get("bestpath", {}).get("overall") is True]
         if not best:

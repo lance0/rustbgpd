@@ -288,12 +288,10 @@ generations and preserve ORIGINATOR_ID, CLUSTER_LIST, and NEXT_HOP.
 Follow the [wire-snapshot comparison workflow](../how-to/ribdiff.md#compare-two-wire-captures)
 and [RR capture prerequisites](route-server-migration.md#route-reflector-snapshot-comparison).
 
-FRR 10.7.1 cannot export this BMP view. If either RR lacks it, compare
-the UPDATEs received by each client in the lab. Start recording before
-the OPENs so you know which families and Add-Path directions were
-negotiated. Compare the paths, not the numeric path IDs assigned by
-different speakers. Check VPN route distinguishers, labels and route
-targets separately, then check the active routes in each customer VRF.
+For VPNv4, VPNv6 and EVPN types 1–5, [compare the client sessions](../how-to/ribdiff.md#compare-vpn-and-evpn-reflection)
+with `rbgp diff snapshot from-bgp` and `diff snapshots`. This works
+without outbound BMP on FRR or GoBGP. Start before the OPENs and
+require End-of-RIB for each family. Check the active routes in each customer VRF.
 A live `rbgp diff advertised` comparison alone cannot verify the
 reflection attributes or the client's choice. It covers unicast only.
 With FRR it can also report a client's own routes: FRR sends them back to
