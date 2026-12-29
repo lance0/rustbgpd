@@ -1,0 +1,21 @@
+rustbgpd_config: /etc/rustbgpd/config.toml
+
+# The lock, and the folder for the new config until it is installed.
+# /run is in memory: a reboot removes both.
+rustbgpd_work_dir: /run/rustbgpd-ansible
+
+# How long to wait for sessions and routes: 40 tries, 3 seconds apart.
+rustbgpd_wait_tries: 40
+rustbgpd_wait_delay: 3
+
+# Routes that must be back, in percent of the number before the change.
+# Lower it for a change that rejects routes on purpose.
+rustbgpd_min_routes_percent: 90
+
+# The daemon undoes a live change by itself after this many seconds if the
+# playbook does not confirm it. Keep it longer than the wait above.
+rustbgpd_confirm_timeout: 300
+
+# A restart ends every BGP session of the host. Leave this false and allow it
+# for one run: -e rustbgpd_allow_restart=true
+rustbgpd_allow_restart: false

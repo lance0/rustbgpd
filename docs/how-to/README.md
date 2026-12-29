@@ -8,6 +8,7 @@ Follow a procedure for a specific task.
 
 - [Common tasks](common-tasks.md) — Manage exchange members, reflector clients, and FlowSpec rules.
 - [Deployment](deployment.md) — Install, validate, reload, and upgrade a daemon.
+- [Manage pairs of routers with Ansible](manage-with-ansible.md) — Keep configs in Git, change one router at a time, and undo a failed change.
 - [Explain route decisions](explain.md) — Find why a route was selected, rejected, or advertised.
 - [Check a config against recorded routes](offline-import-check.md) — See what the import side accepts before a member connects.
 - [Compare advertised routes](ribdiff.md) — Compare a shadow route server with the incumbent.

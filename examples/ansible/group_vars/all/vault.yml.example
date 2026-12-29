@@ -1,0 +1,2 @@
+# Copy to vault.yml, set the real value, then: ansible-vault encrypt group_vars/all/vault.yml
+vault_md5_member_a: "change-me"
