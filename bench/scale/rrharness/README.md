@@ -373,9 +373,10 @@ The default `--phase pilot` uses **four full-table receivers** for feasibility
 only; it makes no 100-member qualification claim. An explicit
 `--phase qualified` selects the qualified cohort sizes. `--profile PROFILE`
 can limit a fresh VM to one profile. The dispatch-only job runs on a fresh
-hosted `ubuntu-24.04` VM, only on `fix/update-group-recovery-memory`. Its reviewed
-`RECOVERY_MEMORY_PHASE` and `RECOVERY_MEMORY_PROFILE` values select the campaign;
-manual main/release CI does not run it. For example, on that hosted VM:
+hosted `ubuntu-24.04` VM. Dispatch with `recovery_memory_receipt=true` and
+`recovery_receipt_mode` set to `memory`, `scan` or `retirement`; the workflow
+fixes `RECOVERY_MEMORY_PHASE` to `qualified` and supplies the profile from its
+matrix. Push and pull-request CI do not run it. For example, on that hosted VM:
 
 ```sh
 bash bench/scale/compare-recovery-memory.sh --head "$GITHUB_SHA" \

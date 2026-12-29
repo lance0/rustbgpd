@@ -2,9 +2,9 @@
 #
 #   promtool test rules rustbgpd-alerts_test.yml
 #
-# Every rule has a firing and a non-firing case (the exp_alerts list is
-# exhaustive per alertname at each eval_time, so healthy series double
-# as the negative case).
+# Every rule has a firing case; each firing expectation exhausts the
+# alert's series at that eval_time, so healthy series double as the
+# negative case.
 
 rule_files:
   - rustbgpd-alerts.yml
@@ -492,8 +492,9 @@ tests:
         exp_alerts: []
 
   # Session rules.
-  # Every series carries the bare neighbor address in `peer`, matching
-  # the daemon's real export, so the session/RIB join needs no rewrite.
+  # Every series carries the canonical neighbor identity in `peer`
+  # (bare address, scoped link-local address, or `interface:<name>`),
+  # matching the daemon's export, so session/RIB joins need no rewrite.
   # 192.0.2.1 — flapped down and stayed down (stale counters say up)
   # 192.0.2.2 — Established, empty Adj-RIB-In
   # 192.0.2.3 — flapping continuously
@@ -548,10 +549,10 @@ tests:
         values: "1x30"
       - series: 'bgp_rib_prefixes{peer="fe80::1%eth1", family="ipv4_unicast", instance="edge1:9179"}'
         values: "0x30"
-      # The daemon zeroes only family="ipv4_unicast" at session up; the "evpn"
-      # and "flowspec" series appear once that family is updated. So
-      # 192.0.2.2 and 2001:db8::2 above (no such series) are the empty
-      # unicast-only peers that must still fire.
+      # A peer's tracked family rows can be missing from a scrape:
+      # 192.0.2.2 and 2001:db8::2 above have only ipv4_unicast=0, so an
+      # empty unicast-only peer must still fire when the EVPN and FlowSpec
+      # rows are absent.
       # EVPN-only peer (an EVPN route-reflector client): paths are held
       # outside the unicast table, so it must not fire.
       - series: 'bgp_peer_session_established{peer="192.0.2.5", interface="", instance="edge1:9179"}'
@@ -1008,7 +1009,8 @@ tests:
                 The inbound max-prefix blocking gauge for 192.0.2.50
                 (ipv4_unicast, accepted) on edge1:9179 has remained 1 for 5 minutes;
                 net-new prefixes from this peer are withheld until its usage
-                falls back under the bound.
+                falls back under the bound (with retain_pre_policy, until no
+                kept route is withheld by an accepted-prefix bound).
 
   # ── BgpMaxPrefixNearLimit ─────────────────────────────────────
   # Load-bearing: deleting the usage/limit ratio, changing the 80% boundary,
@@ -1615,9 +1617,10 @@ tests:
                 192.0.2.10:3323 for 15 minutes. While this cache's
                 bgp_rpki_cache_end_of_data_ready is 1, its last accepted
                 contribution is still used for validation until its original
-                deadline unless replaced or flushed first. At 0 it
-                was flushed or expired and no longer contributes. Run rbgp rpki
-                caches for its state and age, and check the cache and the path to it.
+                deadline unless replaced or flushed first. At 0 it has no usable
+                retained contribution: the cache has not yet delivered one, or it
+                was flushed or expired. Run rbgp rpki caches for its state and age,
+                and check the cache and the path to it.
           - exp_labels:
               severity: warning
               cache: "192.0.2.12:3323"
@@ -1629,9 +1632,10 @@ tests:
                 192.0.2.12:3323 for 15 minutes. While this cache's
                 bgp_rpki_cache_end_of_data_ready is 1, its last accepted
                 contribution is still used for validation until its original
-                deadline unless replaced or flushed first. At 0 it
-                was flushed or expired and no longer contributes. Run rbgp rpki
-                caches for its state and age, and check the cache and the path to it.
+                deadline unless replaced or flushed first. At 0 it has no usable
+                retained contribution: the cache has not yet delivered one, or it
+                was flushed or expired. Run rbgp rpki caches for its state and age,
+                and check the cache and the path to it.
       - eval_time: 16m
         alertname: RpkiCacheEndOfDataNotReady
         exp_alerts:
@@ -2164,8 +2168,8 @@ tests:
                 edge1:9179 increased by 1 in the last 15 minutes
                 (family=ipv4_unicast, reason=message_too_long). The rejected
                 announcement was not committed to Adj-RIB-Out; inspect the
-                corresponding daemon warning and advertised-route explain
-                output.
+                corresponding daemon exact-export log line and advertised-route
+                explain output.
           - exp_labels:
               severity: warning
               peer: "2001:db8::10"
@@ -2180,8 +2184,8 @@ tests:
                 edge1:9179 increased by 1 in the last 15 minutes
                 (family=ipv6_unicast, reason=missing_ipv6_next_hop). The
                 rejected announcement was not committed to Adj-RIB-Out;
-                inspect the corresponding daemon warning and advertised-route
-                explain output.
+                inspect the corresponding daemon exact-export log line and
+                advertised-route explain output.
           - exp_labels:
               severity: warning
               peer: 192.0.2.12
@@ -2197,8 +2201,8 @@ tests:
                 (family=ipv4_unicast,
                 reason=ipv4_requires_extended_next_hop). The rejected
                 announcement was not committed to Adj-RIB-Out; inspect the
-                corresponding daemon warning and advertised-route explain
-                output.
+                corresponding daemon exact-export log line and advertised-route
+                explain output.
           - exp_labels:
               severity: warning
               peer: 192.0.2.13
@@ -2213,7 +2217,8 @@ tests:
                 edge2:9179 increased by 1 in the last 15 minutes
                 (family=l2vpn_evpn, reason=encoding). The rejected announcement
                 was not committed to Adj-RIB-Out; inspect the corresponding
-                daemon warning and advertised-route explain output.
+                daemon exact-export log line and advertised-route explain
+                output.
 
   # ── BgpMalformedUpdate ───────────────────────────────────
   # Load-bearing: the same old-event and flat-counter controls pin increase,
@@ -2498,11 +2503,12 @@ tests:
               description: >-
                 bgp_outbound_route_drops_total for peer 192.0.2.40 on
                 edge1:9179 increased by 1 in the last 10 minutes. The peer
-                writer channel was full or closed, so outbound work was not
-                handed to it. The daemon marked the peer dirty and resyncs it
-                automatically; a closed channel means the session is going
-                down, and its next session receives a full initial
-                advertisement. No manual refresh is needed. Check
+                writer channel was full or closed, or the peer had no registered
+                writer, so outbound work was not handed to it. Ordinary updates
+                and initial dumps are retried by dirty-peer resync, a
+                peer-refresh response stays owed, prefix-limit recovery stays
+                queued, and a closed channel's next session receives a full
+                initial advertisement. No manual refresh is needed. Check
                 bgp_peer_slow and bgp_peer_outbound_queue_depth for a slow
                 receiver.
           - exp_labels:
@@ -2514,11 +2520,12 @@ tests:
               description: >-
                 bgp_outbound_route_drops_total for peer 192.0.2.41 on
                 edge1:9179 increased by 1 in the last 10 minutes. The peer
-                writer channel was full or closed, so outbound work was not
-                handed to it. The daemon marked the peer dirty and resyncs it
-                automatically; a closed channel means the session is going
-                down, and its next session receives a full initial
-                advertisement. No manual refresh is needed. Check
+                writer channel was full or closed, or the peer had no registered
+                writer, so outbound work was not handed to it. Ordinary updates
+                and initial dumps are retried by dirty-peer resync, a
+                peer-refresh response stays owed, prefix-limit recovery stays
+                queued, and a closed channel's next session receives a full
+                initial advertisement. No manual refresh is needed. Check
                 bgp_peer_slow and bgp_peer_outbound_queue_depth for a slow
                 receiver.
           - exp_labels:
@@ -2530,11 +2537,12 @@ tests:
               description: >-
                 bgp_outbound_route_drops_total for peer 192.0.2.42 on
                 edge1:9179 increased by 1 in the last 10 minutes. The peer
-                writer channel was full or closed, so outbound work was not
-                handed to it. The daemon marked the peer dirty and resyncs it
-                automatically; a closed channel means the session is going
-                down, and its next session receives a full initial
-                advertisement. No manual refresh is needed. Check
+                writer channel was full or closed, or the peer had no registered
+                writer, so outbound work was not handed to it. Ordinary updates
+                and initial dumps are retried by dirty-peer resync, a
+                peer-refresh response stays owed, prefix-limit recovery stays
+                queued, and a closed channel's next session receives a full
+                initial advertisement. No manual refresh is needed. Check
                 bgp_peer_slow and bgp_peer_outbound_queue_depth for a slow
                 receiver.
       - eval_time: 21m
@@ -3621,6 +3629,7 @@ tests:
               description: >-
                 The ipv4_unicast (received) max-prefix limit of 192.0.2.1 on
                 rs1:9179 is 50000, more than 10 times the highest usage of the
-                last 30 days. A large route leak could stay under it. Compare
-                the peak with current usage in rbgp neighbor prefix-limits
-                before lowering the limit.
+                last 30 days. A large route leak could stay under it. Use
+                `rbgp neighbor prefix-limits` to compare the limit with
+                current usage, and check the peak in `bgp_max_prefix_usage`
+                before lowering it.

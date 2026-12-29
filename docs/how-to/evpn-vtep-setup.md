@@ -439,7 +439,7 @@ member's VLAN SVI, tenant gateway address, and Linux VRF attachment yourself;
 IP-VRF/L3VNI devices using the recipe below. Type 5 routes use Ethernet Tag
 `0` with the IP-VRF's own RD, route targets, L3VNI, and Router MAC
 (RFC 9136 §4.4.1); Type 2/3 routes retain the member tag and L2VNI.
-Incoming GW-IP/ESI overlay-index resolution through bundle members and
+Incoming GW-IP overlay-index resolution through bundle members and
 non-zero-tag Type 5 remain unsupported. The
 [M120 local receipt](../artifacts/interop/m120-evpn-bundle-irb-20261011T045852Z/README.md)
 qualifies routed bundle members against SR Linux 25.10.1, including Type 5
@@ -496,8 +496,9 @@ predicate table below is the contract rustbgpd checks.
 Two PEs can advertise the same prefix with different RDs. Both routes are then
 best in the Loc-RIB, because the RD is part of the EVPN route key. In each
 IP-VRF, rustbgpd installs only one of them, so the prefix has one next hop.
-There is no ECMP between two such PEs. A route with a non-zero ESI is the
-exception: it can use all PEs of an all-active Ethernet Segment.
+There is no ECMP between two such PEs. A Type 5 route with a non-zero ESI is
+not installed (reason `unsupported_esi_overlay_index`). An eligible route
+without an ESI can still supply the next hop for that prefix.
 
 Among the routes that can be installed in the IP-VRF, the EVPN best-path order
 decides:

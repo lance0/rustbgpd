@@ -422,9 +422,10 @@ All paths hang under the default network instance and BGP protocol:
 /network-instances/network-instance[name=DEFAULT]/protocols/protocol[identifier=BGP][name=BGP]/bgp
 ```
 
-The default network-instance key is `DEFAULT`. The BGP protocol identifier uses
-the bare identity value `BGP`, not `oc-pol-types:BGP`. The protocol name is the
-operator-assigned instance name; `BGP` is the normal rustbgpd value.
+The default network-instance key is `DEFAULT` (`default` is also accepted). The
+protocol identifier accepts `BGP`, `openconfig-policy-types:BGP`, or
+`oc-pol-types:BGP`. The protocol name must be `BGP`; any other name returns
+`NOT_FOUND`.
 
 Supported global state:
 

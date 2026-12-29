@@ -258,8 +258,8 @@ instead.
 
 The fence and the journal are the helper's own proof that a human has not yet
 decided. `keep-current` and `rollback` remove both as their last steps; `clear`
-does only that, for when you released the lock with `release-lock` or did
-step 2 by hand:
+does only that, for a plain activation exit 5 or after `release-lock` has
+marked the journal's upstream lock released:
 
 ```bash
 rs-config-render recover clear $BIND

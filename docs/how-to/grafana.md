@@ -121,9 +121,13 @@ The EVPN dashboard intentionally offers only **Instance** and configured
 **VRF** selectors. Both support multiple values and All through simple regex
 matching. It does not expose MAC, ESI, netdevice name, peer, or IP selectors;
 panels aggregate those dimensions away from rendered output and navigation.
-The underlying per-MAC move, first-move timestamp, and quarantine series persist
-for the daemon lifetime, however, so their Prometheus storage cardinality and
-the query scan can grow even though the displayed result is aggregated.
+At most 256 MACs per daemon have their own `mac` label in the
+`evpn_duplicate_mac_*` series; other MACs share the `mac="_other"` value, and a
+MAC with neither a recent move nor an active quarantine loses its own series to
+a new MAC when all 256 values are in use. Deleting or redefining a VNI removes
+its series. Prometheus keeps each label value it has scraped until retention,
+so storage and query scans can still grow over time even though the displayed
+result is aggregated.
 
 ## Alert rules
 
@@ -224,7 +228,7 @@ For a dedicated mitigation controller, set only the labels that describe
 See [automation alerts](../reference/operations.md#automation-alerts) for
 the trigger windows, expected alerts during maintenance and checks to run.
 
-`BgpPeerOutboundUnregistered` warns when an Established peer address has no
+`BgpPeerOutboundUnregistered` warns when an Established peer has no
 update-group series for five continuous minutes. Values `0` and `-1` both mean
 registered. The hold is an investigation policy: queued imports can defer
 some registrations without a fixed maximum, and the warning is not proof of lost
@@ -250,13 +254,16 @@ The loss alerts use a 10-minute counter-increase window and clear after
 the last increment ages out:
 
 - `BgpOutboundRouteDrops` is warning severity because the daemon recovers
-  automatically. A full or closed peer writer channel kept outbound work of
-  some address family from reaching the writer; the RIB marked the peer dirty
-  and its resync timer resends the current advertised view, and a closed
-  channel's next session receives a full initial advertisement. No manual
-  refresh is needed. Look for a slow receiver with `bgp_peer_slow` and
-  `bgp_peer_outbound_queue_depth`. Temporary collision-failback ROUTE-REFRESH
-  saturation is retained and retried, so it does not increment this counter.
+  automatically. The peer writer channel was full or closed, or the peer had
+  no registered writer, so outbound work of some address family did not reach
+  the writer. Ordinary updates and initial dumps enter dirty-peer resync; a
+  peer-refresh response stays owed and is sent once the channel has room; and
+  prefix-limit recovery stays queued for automatic family-scoped retry. A
+  closed channel belongs to a session that is going down, and its next session
+  receives a full initial advertisement. No manual refresh is needed. Look for
+  a slow receiver with `bgp_peer_slow` and `bgp_peer_outbound_queue_depth`.
+  Temporary collision-failback ROUTE-REFRESH saturation is retained and
+  retried, so it does not increment this counter.
 - `BgpOutboundCommitRefused` is warning severity and fires only for
   `reason="missing_encoder"`: the peer registered without an exact export
   encoder, so route-bearing updates fail closed until a new session registers.
@@ -265,10 +272,12 @@ the last increment ages out:
   `outbound_credit` refusals mean the queued updates hold the peer's whole
   outbound row credit or a whole-table update is in flight; they resync when
   the condition clears.
-- `BgpSendHoldExpired` is critical because RFC 9687 expiry has already torn
-  down the session without a NOTIFICATION after the remote endpoint stopped
-  draining TCP. Inspect the writer and peer before allowing the session to
-  recover; repeated increments indicate the receiver or path is still wedged.
+- `BgpSendHoldExpired` is critical because an RFC 9687 expiry on the current
+  connection closes it locally without a NOTIFICATION after the remote
+  endpoint stopped draining TCP. A late report from an older connection can
+  arrive after the session ended for another reason; check
+  `bgp_session_down_total` for the actual cause. Repeated increments indicate
+  a persistent problem with the receiver or path. Inspect the writer and peer.
 - `BgpEventStreamLagged` is warning severity because the daemon and routing
   sessions remain live, but the named `service`/`source` lost incremental
   events. Treat that consumer's local view as desynchronized: take a fresh
@@ -299,25 +308,27 @@ the last increment ages out:
   pressure, session responsiveness, `bmp_collector_drops_total`, and the
   `bmp_loc_rib_dump_live_buffer_*` gauges.
 
-The rules intentionally alert on the exported loss counters, not adjacent
-queue-depth, subscriber-count, or slow-peer gauges. A flat non-zero counter is
-historical evidence and does not keep an alert firing; only a new increment
-inside the bounded window does.
+These loss rules intentionally alert on the exported loss counters, not
+adjacent queue-depth, subscriber-count, or slow-peer gauges. A flat non-zero
+counter is historical evidence and does not keep them firing; only a new
+increment inside the bounded window does.
 
 ## Reading notes
 
-- Counters are plotted with `rate(...[$__rate_interval])`; gauges are
-  plotted raw. Single-stats use last-not-null.
+- Counters usually use `rate(...[$__rate_interval])`; a few use `increase`
+  with a fixed window. Gauges are plotted raw. Single-stats use last-not-null.
 - **Peer administrative / session truth** plots
   `bgp_peer_admin_enabled{peer,interface}` and
-  `bgp_peer_session_established{peer,interface}` as 0/1 steps. Its interface
-  legends distinguish scoped link-local siblings; unscoped peers carry an
-  empty `interface`. The shipped session-down alert joins these exact labels,
-  so enabled peers that never Established are visible while disabled peers do
-  not page. The admin series is the effective administrative state, so a
-  max-prefix latched peer also reads 0 there; `BgpMaxPrefixLatched` covers it,
-  and `BgpSessionCrashLatched` covers a peer held off by repeated
-  session-task crashes.
+  `bgp_peer_session_established{peer,interface}` as 0/1 steps. Its legends
+  show both `peer` and `interface`; scoped link-local peers carry the scope in
+  `peer` (for example `fe80::1%eth0`), and unscoped peers carry an empty
+  `interface`. The shipped session-down alert joins these exact labels, so
+  enabled peers that never reached Established are visible while disabled peers do not
+  page. The admin series is the effective administrative state, so a peer held
+  by a max-prefix latch, a session-crash latch, or a dampening capacity block
+  also reads 0. `BgpMaxPrefixLatched` and `BgpSessionCrashLatched` cover the
+  two latches; a capacity block has no shipped alert, so check peer status and
+  logs and use an explicit `rbgp neighbor <addr> enable` to clear it.
 - Query `bgp_peer_session_state` directly, keeping `interface` to distinguish
   scoped peers. Between transitions, the six rows sum to one per peer:
   `sum by (instance,peer,interface) (bgp_peer_session_state) == 1`.
@@ -438,9 +449,10 @@ inside the bounded window does.
   only inside the aggregate EVPN Loc-RIB count; the dashboard does not infer
   unsupported per-route-type or installed-object totals.
 - **Time since first recorded move for active quarantines** joins current
-  quarantine state to a process-lifetime first-move timestamp. Clearing or
-  re-quarantining the same key does not reset that timestamp, so the panel is
-  not the age of the current quarantine interval.
+  quarantine state to the first move recorded for that series. Clearing and
+  re-quarantining a MAC does not reset the timestamp. The daemon can reuse
+  an idle label, and all MACs in `mac="_other"` share one timestamp per VNI.
+  Do not read this panel as the age of the current quarantine.
 
 ## Validation and load-bearing proofs
 

@@ -24,7 +24,7 @@ go get google.golang.org/grpc@v1.86.0 google.golang.org/protobuf@v1.36.12
 go build -o api-go .
 ```
 
-For v0.88.0 and v0.90.0, the schema lacks `go_package`. Add both
+For releases before v0.90.4, the schema lacks `go_package`. Add both
 `--go_opt=Mrustbgpd.proto=example.com/rustbgpd-client/rustbgpdv1` and
 `--go-grpc_opt=Mrustbgpd.proto=example.com/rustbgpd-client/rustbgpdv1`.
 

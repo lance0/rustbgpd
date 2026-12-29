@@ -788,7 +788,7 @@ also exercises a successful statistics RPC while the real session is held.
 
 ## Mutation and reload model
 
-The canonical live-mutation path is:
+The canonical live-mutation path in the v1 inventory is:
 
 1. `PlanConfigTransaction` against the current runtime snapshot token.
 2. `ApplyConfigTransaction` with that token.
@@ -796,8 +796,11 @@ The canonical live-mutation path is:
    `AbortConfigTransaction` before the deadline.
 
 `rbgp config plan/apply/confirm/abort/status` is the operator CLI for this
-lifecycle. Mutation-specific RPCs may remain for focused automation, but they
-do not bypass validation, persistence, or the daemon's single-writer planning
+lifecycle. `rbgp config plan` and `apply` stream candidates by default.
+They fall back to unary RPCs only when an older daemon lacks the streaming
+methods. An apply with `--plan-token` never falls back.
+Mutation-specific RPCs may remain for focused automation, but they do
+not bypass validation, persistence, or the daemon's single-writer planning
 boundary.
 
 A service error of these RPCs carries one `google.rpc.ErrorInfo`

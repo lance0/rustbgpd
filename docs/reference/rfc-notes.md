@@ -835,12 +835,13 @@ in v1.
   RFC 4271 §4.3 binds senders. The pinning test is
   `well_known_attributes_accept_partial_and_clear_on_reencode`. Optional
   non-transitive attributes MUST carry Partial clear (RFC 4271 §4.3); rustbgpd
-  enforces that on receipt
-  for MP_REACH_NLRI, MP_UNREACH_NLRI, the BGP-LS Attribute, and the four
-  assigned optional non-transitive types (Traffic Engineering 24, AIGP 26,
-  BGPsec_PATH 33, Edge Metadata 42). Unrecognized optional non-transitive
-  attributes are ignored on receipt and omitted by the defensive encoder
-  (RFC 4271 §5), so they have no egress form to mark.
+  enforces that on receipt for every recognized optional non-transitive
+  attribute: MED, ORIGINATOR_ID, CLUSTER_LIST, MP_REACH_NLRI, MP_UNREACH_NLRI,
+  the BGP-LS Attribute, and the four assigned optional non-transitive types
+  (Traffic Engineering 24, AIGP 26, BGPsec_PATH 33, Edge Metadata 42).
+  Unrecognized optional non-transitive attributes are ignored on receipt and
+  omitted by the defensive encoder (RFC 4271 §5), so they have no egress form
+  to mark.
 
 **Rationale:** Partial states that a speaker on the path did not fully
 process the attribute. Setting it on anything rustbgpd only reflected

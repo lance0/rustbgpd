@@ -85,7 +85,7 @@ caches across runs.
 | `fdb_nhg`    | `netns_fdb_nhg`                                         | ADR-0059 FDB nexthop group install / update / teardown            |
 | `fdb_nhg_roundtrip` | `round_trip_install_and_remove_fdb_nhg`          | FDB-NHG member + group + FDB-row install, dump, and teardown      |
 | `fdb_nhg_cve` | `cve_guard_blocks_install_when_learning_enabled`        | CVE-2025-39851 nolearning readiness guard for FDB-NHG installs   |
-| `fib_runtime` | `fib_runtime::tests::netns_general_unicast_fib_runtime_round_trip` | ADR-0061 route install / foreign preservation / withdraw / drain |
+| `fib_runtime` | `fib_runtime::tests::netns_general_unicast_fib_*` | ADR-0061 route ownership, multipath, and next-hop recovery |
 | `link_carrier` | `link_carrier_monitor_tracks_veth_carrier_transitions` | RTNLGRP_LINK carrier transitions |
 | `ac_gate` | `linux_dataplane_set_ac_port_state_round_trip` | AC-gate port state and flood-flag preservation |
 | `nexthop_raw` | `netns_nexthop_raw` | all five raw nexthop socket tests |
@@ -116,13 +116,14 @@ asserts that the netlink-attribute encoding actually lands the
 expected `flood off / mcast_flood off / bcast_flood off` triplet on
 the kernel-side bridge port.
 
-The ADR-0061 FIB runtime selector runs a same-module daemon test from
-the `rustbgpd` crate. It creates a Linux netns, installs routes only
-into the configured non-reserved table, asserts table / metric /
-gateway / `proto bgp` shape, preserves an existing foreign route,
-withdraws only daemon-owned rows, drains owned rows on shutdown, and
-treats a route that was externally deleted before withdraw as
-idempotent.
+The ADR-0061 FIB runtime tests in the `rustbgpd` crate create Linux
+network namespaces, install routes only into
+the configured non-reserved table, assert table / metric / gateway /
+`proto bgp` shape, preserve existing foreign routes, withdraw only
+daemon-owned rows, drain owned rows on shutdown, and treat a route that
+was externally deleted before withdraw as idempotent. The tests also cover
+multipath and weighted ECMP, unresolved retry on a covering route event,
+address aliases, and link-local recovery.
 
 ## Kernel requirements
 

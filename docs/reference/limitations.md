@@ -96,8 +96,10 @@ out of alpha.
   can prevent export to another interface.
   Operators can opt into fail-closed pre-policy ownership validation with
   `next_hop_ownership = "strict_peer"`, which accepts unicast announcements
-  only when the next hop is the advertising session's own address, and drops
-  a link-local companion of a global next hop. Same-AS alternate next hops and
+  only when the next hop is the advertising session's own address; on a
+  non-link-local session it drops a link-local companion of a global next hop,
+  while an IPv6 link-local session rejects such a pair as
+  `unverified_link_local_companion`. Same-AS alternate next hops and
   explicit authorization remain deferred; see [ADR-0107](../adr/0107-route-server-next-hop-ownership.md).
   SLAT-driven translation for mixed RFC 8950 client fleets is not implemented;
   [ADR-0128](../adr/0128-route-server-next-hop-translation.md) keeps it
@@ -136,8 +138,8 @@ Shipped and interop-tested:
 - IPv6 VXLAN underlay: IPv6 VTEP addresses, IPv6 BGP transport, 16-octet EVPN
   next hops, and remote-VTEP FDB rows with an IPv6 `dst`.
 - Active-active multi-homing building blocks: DF election, Type 1/4, BUM
-  suppression, aliasing ECMP via FDB nexthop groups, and all-active Type 5
-  receive. Preference-based DF election can opt into RFC 9785 Don't-Preempt
+  suppression, and Layer 2 aliasing ECMP via FDB nexthop groups.
+  Preference-based DF election can opt into RFC 9785 Don't-Preempt
   (`df_dont_preempt`); the [M123 receipt](../artifacts/interop/m123-evpn-dont-preempt-20261013/README.md)
   qualifies Highest-Preference Don't-Preempt restart, recovery and
   reference-withdrawal behavior against SR Linux 25.10.1 on one two-PE
