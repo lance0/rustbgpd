@@ -407,6 +407,40 @@ fn check_model_properties(
                 ),
                 None => {}
             }
+            // The daemon applies the group's value where the neighbor has none.
+            let applied = |field: &str| {
+                let group = emitted?.get("peer_group").and_then(toml::Value::as_str);
+                let group = group.and_then(|name| config_value.get("peer_groups")?.get(name));
+                emitted?.get(field).or_else(|| group?.get(field))?.as_bool()
+            };
+            let group = (model.groups.iter())
+                .find(|group| neighbor.peer_group.as_ref() == Some(&group.name));
+            for (field, own, inherited, default) in [
+                (
+                    "route_reflector_client",
+                    neighbor.route_reflector_client,
+                    group.and_then(|group| group.route_reflector_client),
+                    false,
+                ),
+                (
+                    "graceful_restart",
+                    neighbor.graceful_restart,
+                    group.and_then(|group| group.graceful_restart),
+                    true,
+                ),
+            ] {
+                let Some(value) = own.or(inherited) else {
+                    continue;
+                };
+                assert!(
+                    applied(field).unwrap_or(default) == value
+                        || (report.warnings.iter()).any(|warning| {
+                            warning.contains(&neighbor.address) && warning.contains(field)
+                        }),
+                    "{field} {value} of {neighbor:?} became {:?}",
+                    applied(field)
+                );
+            }
             for (field, value, words) in [
                 ("hold_time", neighbor.hold_time.map(u32::from), "hold time "),
                 (

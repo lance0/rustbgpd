@@ -64,6 +64,7 @@ class FuzzTargetInventoryTests(unittest.TestCase):
                 "render_exchange",
                 "ribdiff_snapshot",
                 "ribsnap_convert",
+                "session_capture",
                 "state_file",
             ),
         )

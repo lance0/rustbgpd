@@ -1,0 +1,74 @@
+[global]
+asn = 65001
+router_id = "192.0.2.10"
+listen_port = 179
+ebgp_requires_policy = true
+allow_blackhole_broad_prefixes = true
+blackhole_discard_max_active = 10
+multipath_relax = true
+
+[global.telemetry]
+log_format = "json"
+
+[global.telemetry.grpc_tcp]
+enabled = false
+address = "127.0.0.1:50051"
+tls_expiry_warning_seconds = 60
+
+[inbound_admission]
+enabled = false
+burst = 5
+
+[rpki]
+max_records_per_cache = 1000
+
+[mrt]
+output_dir = "/var/lib/rustbgpd/mrt"
+dump_interval = 3600
+file_prefix = "rib"
+
+[policy.definitions.all]
+default_action = "permit"
+
+[policy.definitions.self]
+default_action = "permit"
+[[policy.definitions.self.statements]]
+action = "permit"
+prefix = "2001:db8::/32"
+le = 48
+set_next_hop = "self"
+
+[peer_groups.clients]
+route_server_client = true
+discard_path_attributes = [4]
+accept_origin_validation_state = true
+max_prefix_restart_seconds = 30
+gr_restart_time = 200
+graceful_restart = false
+
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+peer_group = "clients"
+families = ["ipv4_unicast", "ipv6_unicast"]
+import_policy_chain = ["all"]
+export_policy_chain = ["self"]
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65001
+interpret_rfc1997 = false
+fast_external_failover = false
+gr_restart_time = 400
+gr_eor_grace_time = 300
+import_policy = [{ action = "permit", prefix = "0.0.0.0/0", le = 24 }]
+export_policy = [{ action = "deny", prefix = "0.0.0.0/0", ge = 25, le = 32 }]
+[neighbors.add_path]
+receive_max = 4
+
+[[neighbors]]
+address = "2001:db8::1"
+remote_asn = 65003
+families = ["ipv4_unicast", "ipv6_unicast"]
+import_policy_chain = ["all"]
+export_policy_chain = ["all"]

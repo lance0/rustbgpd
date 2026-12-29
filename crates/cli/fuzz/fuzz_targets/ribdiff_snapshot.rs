@@ -18,6 +18,8 @@ const FROM_MRT: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/from-mrt.ndjso
 const FROM_BMP: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/from-bmp.ndjson");
 const RR_FROM_BMP: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/rr-from-bmp.ndjson");
 const BIRD_M83: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/bird-m83.ndjson");
+const SESSION_VPNV4: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/session-vpnv4.ndjson");
+const SESSION_EVPN: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/session-evpn.ndjson");
 const EMPTY: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/empty.ndjson");
 const V1_MINIMAL: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/v1-minimal.ndjson");
 const MANY_ROUTES: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/many-routes.ndjson");
@@ -42,7 +44,17 @@ fuzz_target!(|data: &[u8]| {
     );
     let Ok(snapshot) = unfiltered else {
         assert!(
-            ![FROM_MRT, FROM_BMP, RR_FROM_BMP, BIRD_M83, EMPTY, V1_MINIMAL].contains(&data),
+            ![
+                FROM_MRT,
+                FROM_BMP,
+                RR_FROM_BMP,
+                BIRD_M83,
+                SESSION_VPNV4,
+                SESSION_EVPN,
+                EMPTY,
+                V1_MINIMAL
+            ]
+            .contains(&data),
             "the parser refused a valid seed"
         );
         // A refusal under one filter set must still exercise the filtered path
@@ -75,6 +87,10 @@ fuzz_target!(|data: &[u8]| {
         Some(1)
     } else if data == BIRD_M83 {
         Some(4)
+    } else if data == SESSION_VPNV4 {
+        Some(1)
+    } else if data == SESSION_EVPN {
+        Some(5)
     } else if data == EMPTY {
         Some(0)
     } else if data == V1_MINIMAL {
@@ -84,6 +100,17 @@ fuzz_target!(|data: &[u8]| {
     };
     if let Some(expected) = seed_count {
         assert_eq!(retained, expected, "producer golden route count changed");
+    }
+
+    if let Some(scope) = snapshot.capture {
+        assert!(scope.eor, "accepted a session without End-of-RIB");
+        assert!(
+            snapshot
+                .peers
+                .iter()
+                .all(|(peer, bucket)| (*peer, bucket.asn) == (scope.peer, scope.peer_asn)),
+            "accepted a route outside the capture scope"
+        );
     }
 
     if retained > 0 {

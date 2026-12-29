@@ -72,7 +72,7 @@ use crate::ribsnap::{
 };
 
 mod session;
-pub use session::from_bgp;
+pub use session::{convert_session, from_bgp};
 
 // BMP message types (RFC 7854 §4.1).
 const BMP_MSG_ROUTE_MONITORING: u8 = 0;

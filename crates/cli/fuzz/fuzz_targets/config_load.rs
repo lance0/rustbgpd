@@ -1,6 +1,6 @@
 #![no_main]
 //! Fuzz the daemon's TOML configuration loader: diagnostics, validation,
-//! canonical persistence, and reload of the persisted document.
+//! advisories, canonical persistence, and reload of the persisted document.
 //!
 //! Raw inputs are TOML text. Inputs starting with `RSFG1` are recipes that
 //! mutate checked-in example configurations at the TOML field level, so most
@@ -19,6 +19,7 @@ mod support;
 
 use libfuzzer_sys::fuzz_target;
 use rustbgpd::config::Config;
+use rustbgpd::state_fuzz::config_advisories;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > support::MAX_INPUT {
@@ -45,6 +46,13 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(
                 first, second,
                 "config load result changed between identical calls"
+            );
+            // A reload logs only advisories that the running config lacks, so
+            // equal configs must give equal ones.
+            assert_eq!(
+                config_advisories(first),
+                config_advisories(second),
+                "config advisories changed between identical calls"
             );
             support::check_roundtrip(first);
         }

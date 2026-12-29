@@ -3,7 +3,7 @@
 use std::io::Write as _;
 
 use libfuzzer_sys::fuzz_target;
-use rustbgpd_mrt::{MessageReader, SnapshotReader};
+use rustbgpd_mrt::{MessageReader, RecordedEvent, SnapshotReader};
 
 const MAX_INPUT_BYTES: usize = 65_536;
 
@@ -35,7 +35,24 @@ fn drain_recorded_messages(bytes: &[u8]) {
     let Ok(mut reader) = MessageReader::open(file.path()) else {
         return;
     };
-    while let Ok(Some(_)) = reader.next_message() {}
+    let mut returned = 0;
+    while let Ok(Some(message)) = reader.next_message() {
+        returned += 1;
+        assert_eq!(reader.records(), returned + reader.other_records());
+        // Each message is whole, and only one that changes routes is returned.
+        let (message, kind, subtypes) = match message.event {
+            RecordedEvent::Update { message, .. } => (message, 2, 0..=u8::MAX),
+            RecordedEvent::RefreshMarker { message, .. } => (message, 5, 1..=2),
+            RecordedEvent::Open { message } => (message, 1, 0..=u8::MAX),
+            RecordedEvent::SessionBoundary => continue,
+        };
+        assert_eq!(
+            usize::from(u16::from_be_bytes([message[16], message[17]])),
+            message.len()
+        );
+        assert_eq!(message[18], kind);
+        assert!(subtypes.contains(message.get(21).unwrap_or(&0)));
+    }
 }
 
 fuzz_target!(|data: &[u8]| {

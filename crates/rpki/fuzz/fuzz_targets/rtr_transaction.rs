@@ -358,9 +358,10 @@ impl Cache<'_> {
             bytes.extend(pdu(version, 7, end_session, &end));
 
             let truncated = op % 16 == 8;
+            let accepted = !truncated && !wrong_session && !spoiled && regressed.is_none();
             if truncated {
                 bytes.truncate(usize::from(cut) * bytes.len() / 256);
-            } else if !wrong_session && !spoiled && regressed.is_none() {
+            } else if accepted {
                 let mut data = self.data.clone();
                 if version == 1 {
                     data.aspas.clear();
@@ -385,10 +386,38 @@ impl Cache<'_> {
                 return Some(());
             }
             self.check().await;
+            let mut idle = Vec::new();
+            let mut conflict = false;
             if shape & 4 != 0 {
                 let session = self.session ^ u16::from(shape & 8 != 0);
-                let notify = pdu(version, 0, session, &self.serial.to_be_bytes());
-                let _ = stream.write_all(&notify).await;
+                idle.extend(pdu(version, 0, session, &self.serial.to_be_bytes()));
+            }
+            // A Serial Notify within the response has already brought the next
+            // query forward, and these PDUs would answer it.
+            if accepted && shape & 1 == 0 {
+                if shape & 16 != 0 {
+                    // The serial is void, so only a Reset Query may follow.
+                    idle.extend(pdu(version, 8, 0, &[]));
+                    self.refused = true;
+                }
+                if shape & 32 != 0 {
+                    // Ignored for the accepted session. Another session ID
+                    // makes the data invalid (RFC 8210 section 5.1), unless a
+                    // Cache Reset has already ended that session.
+                    let session = self.session ^ u16::from(shape & 64 != 0);
+                    conflict = shape & (16 | 64) == 64;
+                    idle.extend(if shape & 128 != 0 {
+                        pdu(version, 3, session, &[])
+                    } else {
+                        pdu(version, 7, session, &end)
+                    });
+                }
+            }
+            let _ = stream.write_all(&idle).await;
+            if conflict {
+                self.may_flush = true;
+                self.check().await;
+                assert!(self.held.is_none(), "kept data of a conflicting session");
             }
         }
     }

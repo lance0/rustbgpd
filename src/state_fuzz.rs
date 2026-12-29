@@ -10,7 +10,7 @@ use std::time::UNIX_EPOCH;
 use sha2::{Digest as _, Sha256};
 
 use crate::blackhole_owned_state::{OwnedStateStore, decode, encode};
-use crate::config::FibTableConfig;
+use crate::config::{Config, FibTableConfig};
 use crate::config_history::{self, HistoryStatus, RollbackPayload, v2};
 use crate::fib_runtime::FibRuntimeConfig;
 use crate::fib_runtime::{encode_owned_state, load_owned_state};
@@ -19,6 +19,13 @@ use crate::gr_restart_marker::{
     read_gr_restart_marker_file,
 };
 use crate::{PinnedRuntimeStateDirectory, confirm_journal::v3};
+
+/// The advisories of `config`, each as the daemon logs it.
+#[must_use]
+pub fn config_advisories(config: &Config) -> Vec<String> {
+    let advisories = config.advisories();
+    advisories.iter().map(|item| item.one_line()).collect()
+}
 
 /// Result of probing one state file or structured v3 object.
 #[derive(Debug, Clone, PartialEq, Eq)]

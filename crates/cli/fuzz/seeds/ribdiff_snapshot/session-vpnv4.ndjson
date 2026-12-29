@@ -1,0 +1,3 @@
+{"capture":{"eor":true,"family":"vpnv4","peer":"192.0.2.30","peer_asn":65001},"generation":1,"record":"header","schema":"rbgp-ribsnap/3","source":"from-bgp/1 family=vpnv4 reflector=192.0.2.1 router_id=192.0.2.1 client=192.0.2.30 routes=1"}
+{"as_path":[65001],"communities":[4259840011],"extended_communities":["RT:65000:100"],"large_communities":["65000:1:9"],"local_pref":100,"med":55,"next_hop":"192.0.2.20","nlri":"700006410000fde8000000010a0100","origin":0,"peer":"192.0.2.30","peer_asn":65001,"record":"route","unknown_attrs":[{"flags":128,"type_code":9,"value":"c0000214"},{"flags":128,"type_code":10,"value":"c0000215"}]}
+{"record":"trailer","routes":1}
