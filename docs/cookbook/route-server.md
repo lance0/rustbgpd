@@ -692,6 +692,10 @@ does not acknowledge acceptance.
   was insufficient on FRR 10.3.1. Run `rbgp neighbor <member> refresh-out`
   on the server to resend the dropped routes, then check `PfxRcd`.
 - On BIRD, check that `enforce first as` is off for this neighbor.
+- Nokia SR Linux 26.7.2 and Juniper cJunos Evolved 25.2R1.8-EVO accepted
+  transparent route-server paths by default. If `enforce-first-as` was enabled
+  on cJunos Evolved, remove it with
+  `delete protocols bgp group <group> enforce-first-as`.
 
 **An advertised IPv6 route is missing or hidden on the member.** Check
 the next hop in `rbgp rib received <source>`. Over IPv4 transport,
@@ -711,6 +715,11 @@ role guards this: with `role = "route_server"` the route server attaches
 OTC on egress and a conforming member drops OTC-marked routes it would
 otherwise re-advertise. A member that ignores roles still needs its own
 outbound filter — roles are defense in depth, not a substitute for it.
+On Juniper cJunos Evolved 25.2R1.8-EVO, negotiate the client role with
+`set protocols bgp group <group> otc-local-role route-server-client` (it also
+displays received `Only-to-customer` attributes without that setting). Nokia
+SR Linux 26.7.2 has no RFC 9234 role setting and retains attribute 35 as an
+optional transitive unknown attribute.
 
 **A member's routes vanish after enabling `next_hop_ownership`.** The
 strict-peer gate (ADR-0107) rejected them pre-policy: the announced
