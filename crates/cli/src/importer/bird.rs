@@ -228,6 +228,8 @@ struct BgpAcc {
     communities: Communities,
     address: Option<String>,
     remote_asn: Option<u32>,
+    route_reflector_client: Option<bool>,
+    cluster_id: Option<String>,
     graceful_restart: Option<bool>,
     description: Option<String>,
     hold_time: Option<u16>,
@@ -583,12 +585,15 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, constants: &Constants, line: us
         // BIRD switch syntax: a bare `disabled` means yes.
         ["disabled"] | ["disabled", "yes" | "on" | "true"] => acc.admin_down = Some(true),
         ["disabled", "no" | "off" | "false"] => acc.admin_down = Some(false),
-        ["rr", "client"] | ["rr", "client", "on"] => skip(
-            model,
-            line,
-            &format!("{}: {text}", scope(acc)),
-            "set route_reflector_client = true on the neighbor by hand (iBGP only)",
-        ),
+        ["rr", "client"] | ["rr", "client", "on" | "yes" | "true"] => {
+            acc.route_reflector_client = Some(true);
+        }
+        ["rr", "client", "off" | "no" | "false"] => {
+            acc.route_reflector_client = Some(false);
+        }
+        ["rr", "cluster", "id", value] => {
+            acc.cluster_id = Some(constants.resolve(value).to_owned());
+        }
         ["rs", "client", ..] | ["interpret", "communities", ..] => {
             community_switch(model, acc, line, &words);
         }
@@ -723,6 +728,8 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             parent_group: acc.from,
             bird_communities: acc.communities,
             remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
+            route_reflector_client: acc.route_reflector_client,
+            cluster_id: acc.cluster_id,
             graceful_restart: acc.graceful_restart,
             hold_time: acc.hold_time,
             keepalive: acc.keepalive.map(u32::from),
@@ -751,6 +758,8 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         address,
         source_line: acc.line,
         remote_asn: acc.remote_asn.map(super::RemoteAsn::Number),
+        route_reflector_client: acc.route_reflector_client,
+        cluster_id: acc.cluster_id,
         graceful_restart: acc.graceful_restart,
         description: acc.description,
         peer_group: acc.from,

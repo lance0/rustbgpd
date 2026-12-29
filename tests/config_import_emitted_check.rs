@@ -78,21 +78,55 @@ fn bird_empty_channels_emit_a_daemon_valid_config() {
             .config_toml
             .contains("families = [\"ipv4_unicast\", \"ipv6_unicast\"]")
     );
-    assert!(!imported.config_toml.contains("route_reflector_client"));
     assert!(
-        imported.report.skipped.iter().any(|skip| {
-            skip.stanza.ends_with("rr client on")
-                && skip.guidance.contains("route_reflector_client = true")
-        }),
-        "{:?}",
-        imported.report.skipped
+        imported
+            .config_toml
+            .contains("route_reflector_client = true")
     );
+    assert_eq!(imported.report.exit_code, 0);
 
     let (code, stdout, stderr) = run_check(&imported.config_toml);
     assert_eq!(
         code,
         Some(0),
         "rustbgpd --check rejected the import\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn frr_reflector_import_passes_rustbgpd_check() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 10.0.0.1\n\
+                  bgp cluster-id 10.0.0.100\n\
+                  bgp graceful-restart\n\
+                  bgp graceful-restart restart-time 180\n\
+                  bgp graceful-restart stalepath-time 420\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor RR-CLIENTS peer-group\n\
+                  neighbor RR-CLIENTS remote-as internal\n\
+                  neighbor 10.0.0.11 peer-group RR-CLIENTS\n\
+                  address-family ipv4 unicast\n\
+                   neighbor RR-CLIENTS activate\n\
+                   neighbor RR-CLIENTS route-reflector-client\n\
+                  exit-address-family\n\
+                  address-family ipv4 vpn\n\
+                   neighbor RR-CLIENTS activate\n\
+                   neighbor RR-CLIENTS route-reflector-client\n\
+                   bgp retain route-target all\n\
+                  exit-address-family\n\
+                  address-family l2vpn evpn\n\
+                   neighbor RR-CLIENTS activate\n\
+                   neighbor RR-CLIENTS route-reflector-client\n\
+                  exit-address-family\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-rr.conf", source).expect("reflector import");
+    assert_eq!(imported.report.exit_code, 0, "{:?}", imported.report);
+    let (code, stdout, stderr) = run_check(&imported.config_toml);
+    assert_eq!(
+        code,
+        Some(0),
+        "rustbgpd --check rejected imported FRR RR\nstdout:\n{stdout}\nstderr:\n{stderr}\nconfig:\n{}",
+        imported.config_toml
     );
 }
 

@@ -17,6 +17,8 @@ use super::{
 
 /// Top-level daemon boilerplate with no BGP-structural content.
 const BENIGN_TOP: &[&str] = &[
+    "Building configuration...",
+    "Current configuration:",
     "frr version",
     "hostname",
     "domainname",
@@ -52,6 +54,11 @@ const POLICY_LINE_TOP: &[&str] = &[
 enum Af {
     V4,
     V6,
+    V4Vpn,
+    V6Vpn,
+    V4Labeled,
+    V6Labeled,
+    Evpn,
     Unsupported,
 }
 
@@ -60,6 +67,11 @@ impl Af {
         match self {
             Self::V4 => Some("ipv4_unicast"),
             Self::V6 => Some("ipv6_unicast"),
+            Self::V4Vpn => Some("l3vpn_ipv4_unicast"),
+            Self::V6Vpn => Some("l3vpn_ipv6_unicast"),
+            Self::V4Labeled => Some("ipv4_labeled_unicast"),
+            Self::V6Labeled => Some("ipv6_labeled_unicast"),
+            Self::Evpn => Some("l2vpn_evpn"),
             Self::Unsupported => None,
         }
     }
@@ -71,71 +83,49 @@ enum Block {
     Nested,
 }
 
-/// Per-group metadata carried into neighbor finalization.
-type GroupInfo = (bool, Vec<String>, Option<RemoteAsn>, Option<u16>);
-
-/// One peer or group's active address families and source ordering.
+/// One peer or group's active address families in source order.
 #[derive(Clone, Default)]
 struct ActiveFamilies {
-    v4: bool,
-    v6: bool,
-    /// Families activated in source order; an implicit default IPv4 is
-    /// emitted last, matching the old default post-pass order.
-    order: Vec<&'static str>,
+    explicit: Vec<&'static str>,
+    /// IPv4 unicast is active only by FRR's default, and is emitted last.
+    implicit_v4: bool,
 }
 
 impl ActiveFamilies {
     fn new(default_ipv4: bool) -> Self {
         Self {
-            v4: default_ipv4,
-            v6: false,
-            order: Vec::new(),
+            explicit: Vec::new(),
+            implicit_v4: default_ipv4,
         }
     }
 
     fn contains(&self, family: &str) -> bool {
-        match family {
-            "ipv4_unicast" => self.v4,
-            "ipv6_unicast" => self.v6,
-            _ => false,
-        }
+        self.explicit.contains(&family) || (self.implicit_v4 && family == "ipv4_unicast")
     }
 
-    fn set_raw(&mut self, family: &'static str, active: bool) {
-        match family {
-            "ipv4_unicast" => self.v4 = active,
-            "ipv6_unicast" => self.v6 = active,
-            _ => {}
+    fn activate(&mut self, family: &'static str) {
+        if family == "ipv4_unicast" {
+            self.implicit_v4 = false;
         }
-    }
-
-    fn activate(&mut self, family: &'static str, add_order: bool) {
-        let was_active = self.contains(family);
-        self.set_raw(family, true);
-        if (add_order || !was_active) && !self.order.contains(&family) {
-            self.order.push(family);
+        if !self.contains(family) {
+            self.explicit.push(family);
         }
     }
 
     fn deactivate(&mut self, family: &'static str) {
-        self.set_raw(family, false);
-        self.order.retain(|candidate| *candidate != family);
+        if family == "ipv4_unicast" {
+            self.implicit_v4 = false;
+        }
+        self.explicit.retain(|candidate| *candidate != family);
     }
 
     fn members(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .order
+        self.explicit
             .iter()
-            .filter(|family| self.contains(family))
-            .map(|family| (*family).to_owned())
-            .collect();
-        if self.v4 && !out.iter().any(|family| family == "ipv4_unicast") {
-            out.push("ipv4_unicast".to_owned());
-        }
-        if self.v6 && !out.iter().any(|family| family == "ipv6_unicast") {
-            out.push("ipv6_unicast".to_owned());
-        }
-        out
+            .copied()
+            .chain(self.implicit_v4.then_some("ipv4_unicast"))
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -144,9 +134,21 @@ struct ParseState {
     default_hold: u16,
     groups: HashMap<String, ActiveFamilies>,
     peers: HashMap<String, ActiveFamilies>,
+    /// Neighbors and groups with their own `route-reflector-client`. A member
+    /// is a client if it or its group has the flag: FRR's `no` form on a
+    /// member restores the group's setting.
+    rr_clients: HashSet<(String, &'static str)>,
     /// Neighbor keys whose family state was changed by a member-level command
     /// since the last bind.
     touched: HashSet<String>,
+}
+
+impl ParseState {
+    fn is_rr_client(&self, peer: &str, group: Option<&str>, family: &str) -> bool {
+        self.rr_clients
+            .iter()
+            .any(|(name, set)| *set == family && (name == peer || Some(name.as_str()) == group))
+    }
 }
 
 #[must_use]
@@ -168,6 +170,7 @@ pub fn parse(input: &str) -> Model {
         default_hold: 180,
         groups: HashMap::new(),
         peers: HashMap::new(),
+        rr_clients: HashSet::new(),
         touched: HashSet::new(),
     };
 
@@ -219,13 +222,17 @@ pub fn parse(input: &str) -> Model {
                     let af = match rest.trim() {
                         "ipv4 unicast" | "ipv4" => Af::V4,
                         "ipv6 unicast" | "ipv6" => Af::V6,
+                        "ipv4 vpn" => Af::V4Vpn,
+                        "ipv6 vpn" => Af::V6Vpn,
+                        "ipv4 labeled-unicast" => Af::V4Labeled,
+                        "ipv6 labeled-unicast" => Af::V6Labeled,
+                        "l2vpn evpn" => Af::Evpn,
                         other => {
                             skip(
                                 &mut model,
                                 line,
                                 format!("address-family {other}"),
-                                "address family outside the structural subset (ipv4/ipv6 \
-                                 unicast only)",
+                                "address family outside the structural subset",
                             );
                             Af::Unsupported
                         }
@@ -351,7 +358,7 @@ pub fn parse(input: &str) -> Model {
         skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
     }
 
-    finalize_families(&mut model, &mut state);
+    finalize_families(&mut model, &state);
     model
 }
 
@@ -399,17 +406,11 @@ fn opens_bgp_nested_block(text: &str) -> bool {
     text.starts_with("bmp targets") || text.starts_with("segment-routing ")
 }
 
-fn finalize_families(model: &mut Model, state: &mut ParseState) {
-    let mut neighbor_active: HashMap<String, Vec<String>> = HashMap::new();
-    for neighbor in &model.neighbors {
-        let active = state
-            .peers
-            .get(&neighbor.address)
-            .map(ActiveFamilies::members)
-            .unwrap_or_default();
-        neighbor_active.insert(neighbor.address.clone(), active);
-    }
-
+fn finalize_groups(
+    model: &mut Model,
+    state: &ParseState,
+    neighbor_active: &HashMap<String, Vec<String>>,
+) {
     for group in &mut model.groups {
         group.families = state
             .groups
@@ -421,6 +422,14 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
         } else {
             FamilySource::Supported
         };
+        group.graceful_restart = group.graceful_restart.or(model.frr_gr_mode);
+        // A mixed group stays off; each member then reports its own families.
+        let client = !group.families.is_empty()
+            && group
+                .families
+                .iter()
+                .all(|family| state.is_rr_client(&group.name, None, family));
+        group.route_reflector_client = client.then_some(true);
     }
     for idx in 0..model.groups.len() {
         let group_name = model.groups[idx].name.clone();
@@ -439,23 +448,23 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
             });
         model.groups[idx].omit_families = omit;
     }
+}
 
-    let group_info: HashMap<String, GroupInfo> = model
-        .groups
-        .iter()
-        .map(|group| {
-            (
-                group.name.clone(),
-                (
-                    group.omit_families,
-                    group.families.clone(),
-                    group.remote_asn,
-                    group.hold_time,
-                ),
-            )
-        })
-        .collect();
+fn finalize_families(model: &mut Model, state: &ParseState) {
+    let mut neighbor_active: HashMap<String, Vec<String>> = HashMap::new();
+    for neighbor in &model.neighbors {
+        let active = state
+            .peers
+            .get(&neighbor.address)
+            .map(ActiveFamilies::members)
+            .unwrap_or_default();
+        neighbor_active.insert(neighbor.address.clone(), active);
+    }
+
+    finalize_groups(model, state, &neighbor_active);
     let mut warnings = Vec::new();
+    warn_labeled_table(&neighbor_active, &mut warnings);
+    let local_asn = model.local_asn.map(RemoteAsn::Number);
     for neighbor in &mut model.neighbors {
         let active = neighbor_active
             .remove(&neighbor.address)
@@ -464,20 +473,17 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
         let group = neighbor
             .peer_group
             .as_ref()
-            .and_then(|name| group_info.get(name));
+            .and_then(|name| model.groups.iter().find(|group| group.name == *name));
         let emit_families = match group {
-            Some((false, group_families, _, _)) if !touched && active == *group_families => {
+            Some(group) if !group.omit_families && !touched && active == group.families => {
                 Vec::new()
             }
             _ => active.clone(),
         };
-        if active.is_empty()
-            && neighbor.address.parse::<IpAddr>().is_ok()
-            && (neighbor.remote_asn.is_some()
-                || group
-                    .and_then(|(_, _, remote_asn, _)| *remote_asn)
-                    .is_some())
-        {
+        let remote_asn = neighbor
+            .remote_asn
+            .or_else(|| group.and_then(|group| group.remote_asn));
+        if active.is_empty() && neighbor.address.parse::<IpAddr>().is_ok() && remote_asn.is_some() {
             warnings.push(format!(
                 "neighbor {}: source leaves no address family active in FRR, but rustbgpd enables \
                  default families when `families` is omitted — activate the intended families or \
@@ -488,8 +494,25 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
         // FRR applies `timers bgp` as the instance default when neither the
         // neighbor nor its peer group carries a hold time. It is independent
         // of source order: the parse pass records it before this post-pass.
-        if neighbor.hold_time.is_none() && group.and_then(|(_, _, _, hold)| *hold).is_none() {
+        if neighbor.hold_time.is_none() && group.and_then(|group| group.hold_time).is_none() {
             neighbor.hold_time = Some(state.default_hold);
+        }
+        if group.is_none() {
+            neighbor.graceful_restart = neighbor.graceful_restart.or(model.frr_gr_mode);
+        }
+        resolve_neighbor_rr(neighbor, &active, state, &mut warnings);
+        let labeled = active
+            .iter()
+            .filter(|family| family.contains("l3vpn") || family.contains("labeled"))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if remote_asn.is_some() && remote_asn != local_asn && !labeled.is_empty() {
+            warnings.push(format!(
+                "neighbor {}: over eBGP, FRR normally sends its own next hop in {}; rustbgpd \
+                 keeps the received one. Check that the peer can reach it",
+                neighbor.address,
+                labeled.join(", ")
+            ));
         }
         neighbor.families = emit_families;
         neighbor.family_source = if active.is_empty() {
@@ -501,6 +524,55 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
     model.warnings.extend(warnings);
 }
 
+/// FRR stores labeled unicast in the unicast table.
+fn warn_labeled_table(active: &HashMap<String, Vec<String>>, warnings: &mut Vec<String>) {
+    let used = |family: &str| active.values().flatten().any(|name| name == family);
+    for afi in ["ipv4", "ipv6"] {
+        if used(&format!("{afi}_unicast")) && used(&format!("{afi}_labeled_unicast")) {
+            warnings.push(format!(
+                "FRR keeps {afi} unicast and labeled-unicast routes in one table and can send \
+                 them to neighbors of either family; rustbgpd keeps the families apart. Check \
+                 which neighbors need both"
+            ));
+        }
+    }
+}
+
+fn resolve_neighbor_rr(
+    neighbor: &mut Neighbor,
+    active: &[String],
+    state: &ParseState,
+    warnings: &mut Vec<String>,
+) {
+    let group = neighbor.peer_group.as_deref();
+    let (yes, no): (Vec<&str>, Vec<&str>) = active
+        .iter()
+        .map(String::as_str)
+        .partition(|family| state.is_rr_client(&neighbor.address, group, family));
+    neighbor.route_reflector_client = Some(!yes.is_empty() && no.is_empty());
+    if !yes.is_empty() && !no.is_empty() {
+        return warnings.push(format!(
+            "neighbor {}: route-reflector-client is set for {} but not for {}; rustbgpd has one \
+             setting per neighbor, left off. Set route_reflector_client = true if every family \
+             may be reflected",
+            neighbor.address,
+            yes.join(", "),
+            no.join(", ")
+        ));
+    }
+    if yes.is_empty()
+        && state
+            .rr_clients
+            .iter()
+            .any(|(peer, _)| *peer == neighbor.address)
+    {
+        warnings.push(format!(
+            "neighbor {}: route-reflector-client is set only in inactive families and has no effect",
+            neighbor.address
+        ));
+    }
+}
+
 fn skip(model: &mut Model, line: usize, mut stanza: String, guidance: impl Into<String>) {
     super::redact_secret_line(&mut stanza);
     model.skips.push(Skip {
@@ -510,6 +582,46 @@ fn skip(model: &mut Model, line: usize, mut stanza: String, guidance: impl Into<
     });
 }
 
+/// Reflection and graceful restart settings of the instance.
+fn reflector_line(model: &mut Model, line: usize, text: &str, words: &[&str]) -> bool {
+    match words {
+        ["bgp", "cluster-id", id] => model.cluster_id = Some((*id).to_owned()),
+        ["no", "bgp", "cluster-id", ..] => model.cluster_id = None,
+        // The same as rustbgpd's fixed behavior. The report explains the eBGP gate.
+        ["bgp", "client-to-client", "reflection"]
+        | ["bgp", "retain", "route-target", "all"]
+        | ["bgp", "graceful-restart", "notification"]
+        | ["bgp", "log-neighbor-changes"]
+        | ["no", "bgp", "ebgp-requires-policy"] => {}
+        ["no", "bgp", "client-to-client", "reflection"] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd always reflects between clients and cannot turn this off",
+        ),
+        ["no", "bgp", "retain", "route-target", "all"] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd keeps and reflects VPN routes with any route target; restrict them with \
+             import policy",
+        ),
+        ["bgp", "graceful-restart"] => model.frr_gr_mode = Some(true),
+        ["bgp", "graceful-restart-disable"] => model.frr_gr_mode = Some(false),
+        ["no", "bgp", "graceful-restart" | "graceful-restart-disable"] => model.frr_gr_mode = None,
+        ["bgp", "graceful-restart", "restart-time", secs] => match secs.parse() {
+            Ok(secs) => model.gr_restart_time = Some(secs),
+            Err(_) => return false,
+        },
+        ["bgp", "graceful-restart", "stalepath-time", secs] => match secs.parse() {
+            Ok(secs) => model.gr_stale_routes_time = Some(secs),
+            Err(_) => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
 /// One line inside `router bgp` (global part or a supported
 /// address-family block).
 fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: &mut ParseState) {
@@ -517,6 +629,9 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
 
     if let Some(rest) = text.strip_prefix("neighbor ") {
         neighbor_line(model, line, text, rest, af, state);
+        return;
+    }
+    if reflector_line(model, line, text, &words) {
         return;
     }
     match words.as_slice() {
@@ -529,6 +644,21 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
                 deactivate_family(model, state, peer, family, line, text);
                 return;
             }
+        }
+        ["no", "neighbor", peer, "route-reflector-client"] => {
+            if let Some(family) = af.copied().unwrap_or(Af::V4).family() {
+                state.rr_clients.remove(&(canonical_peer_key(peer), family));
+                return;
+            }
+        }
+        [
+            "no",
+            "neighbor",
+            peer,
+            "graceful-restart" | "graceful-restart-disable",
+        ] => {
+            entry(model, state, peer, line).graceful_restart(None);
+            return;
         }
         ["no", "bgp", "default", "ipv4-unicast"] => {
             state.default_ipv4 = false;
@@ -559,12 +689,6 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
             );
             return;
         }
-        ["bgp", "cluster-id", ..] => {
-            skip(model, line, text.to_owned(), super::RR_GUIDANCE);
-            return;
-        }
-        // Session changes are logged by default. The report explains the eBGP gate.
-        ["bgp", "log-neighbor-changes"] | ["no", "bgp", "ebgp-requires-policy"] => return,
         ["timers", "bgp", keepalive, hold] => {
             if let Ok(hold) = hold.parse::<u16>() {
                 warn_keepalive(model, "instance default", keepalive, hold);
@@ -654,7 +778,7 @@ fn activate_family(
             .peers
             .entry(key.clone())
             .or_insert_with(|| ActiveFamilies::new(state.default_ipv4));
-        peer_state.activate(family, true);
+        peer_state.activate(family);
         state.touched.insert(key);
         return;
     }
@@ -672,13 +796,15 @@ fn activate_family(
             .groups
             .entry(group_name.clone())
             .or_insert_with(|| ActiveFamilies::new(default_ipv4));
-        group_state.activate(family, true);
+        group_state.activate(family);
         for member in group_members(model, &group_name) {
             let member_state = state
                 .peers
                 .entry(member)
                 .or_insert_with(|| ActiveFamilies::new(default_ipv4));
-            member_state.activate(family, false);
+            if !member_state.contains(family) {
+                member_state.activate(family);
+            }
         }
         return;
     }
@@ -789,16 +915,11 @@ fn bind_peer_group(
         .or_insert_with(|| ActiveFamilies::new(default_ipv4))
         .clone();
     if let Some(member_state) = state.peers.get(&key) {
-        let cleared: Vec<&'static str> = match (member_state.v4, group_state.v4) {
-            (true, false) => vec!["ipv4_unicast"],
-            _ => Vec::new(),
-        }
-        .into_iter()
-        .chain(match (member_state.v6, group_state.v6) {
-            (true, false) => vec!["ipv6_unicast"],
-            _ => Vec::new(),
-        })
-        .collect();
+        let cleared: Vec<String> = member_state
+            .members()
+            .into_iter()
+            .filter(|family| !group_state.contains(family))
+            .collect();
         for family in cleared {
             model.warnings.push(format!(
                 "neighbor {key}: line {line}: source activates {family} and joins peer group \
@@ -811,6 +932,10 @@ fn bind_peer_group(
     state.touched.remove(&key);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single dispatch table keeps all FRR neighbor attributes together"
+)]
 fn neighbor_line(
     model: &mut Model,
     line: usize,
@@ -896,13 +1021,42 @@ fn neighbor_line(
             text.to_owned(),
             "no per-peer source binding; [global] listen_addresses also changes inbound listeners",
         ),
+        ["next-hop-self", ..] if !matches!(af, None | Some(Af::V4 | Af::V6)) => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd cannot change the next hop in this family; clients must reach the one it \
+             received",
+        ),
+        ["next-hop-self", "force"] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "review `set next-hop self` in export policy; like `force`, it includes reflected routes",
+        ),
         ["next-hop-self", ..] => skip(
             model,
             line,
             text.to_owned(),
-            "review `set next-hop self` in export policy; ordinary eBGP already rewrites the next hop",
+            "review `set next-hop self` in export policy; ordinary eBGP already rewrites the next hop, \
+             and FRR leaves reflected routes unchanged without `force`",
         ),
-        ["route-reflector-client"] => skip(model, line, text.to_owned(), super::RR_GUIDANCE),
+        ["route-reflector-client"] => {
+            entry(model, state, &peer, line);
+            if let Some(family) = af.copied().unwrap_or(Af::V4).family() {
+                state.rr_clients.insert((canonical_peer_key(&peer), family));
+            }
+        }
+        ["graceful-restart"] => entry(model, state, &peer, line).graceful_restart(Some(true)),
+        ["graceful-restart-disable"] => {
+            entry(model, state, &peer, line).graceful_restart(Some(false));
+        }
+        ["graceful-restart-helper"] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd has no helper-only mode; set graceful_restart by hand",
+        ),
         ["route-server-client"] => skip(model, line, text.to_owned(), RS_CLIENT),
         ["local-role", "rs-server", "strict-mode"] => {
             skip(model, line, text.to_owned(), RS_STRICT);
@@ -1039,6 +1193,12 @@ impl Entry<'_> {
         match self {
             Entry::Group(g) => g.hold_time = Some(hold),
             Entry::Neighbor(n) => n.hold_time = Some(hold),
+        }
+    }
+    fn graceful_restart(self, enabled: Option<bool>) {
+        match self {
+            Entry::Group(g) => g.graceful_restart = enabled,
+            Entry::Neighbor(n) => n.graceful_restart = enabled,
         }
     }
     fn admin_down(self, reason: Option<String>) {

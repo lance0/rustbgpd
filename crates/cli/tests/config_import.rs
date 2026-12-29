@@ -134,9 +134,13 @@ fn bird_empty_channels_and_rr_client_on_are_recognized() {
         "{}",
         imported.config_toml
     );
-    assert_eq!(imported.report.skipped.len(), 1);
-    assert_eq!(imported.report.exit_code, 2);
-    assert!(!imported.config_toml.contains("route_reflector_client"));
+    assert_eq!(imported.report.skipped.len(), 0);
+    assert_eq!(imported.report.exit_code, 0);
+    assert!(
+        imported
+            .config_toml
+            .contains("route_reflector_client = true")
+    );
     assert!(
         imported
             .report
@@ -144,12 +148,6 @@ fn bird_empty_channels_and_rr_client_on_are_recognized() {
             .iter()
             .all(|skip| !skip.stanza.ends_with("ipv4") && !skip.stanza.ends_with("ipv6"))
     );
-    let skip = &imported.report.skipped[0];
-    assert_eq!(skip.line, Some(2));
-    assert_eq!(skip.stanza, "protocol edge: rr client on");
-    assert!(skip.guidance.contains("route_reflector_client = true"));
-    assert!(skip.guidance.contains("by hand"));
-    assert!(skip.guidance.contains("iBGP only"));
 }
 
 #[test]
@@ -171,19 +169,23 @@ fn skipped_peer_roles_and_dynamic_ranges_identify_the_target_settings() {
               [[dynamic-neighbors]]\n[dynamic-neighbors.config]\nprefix = \"192.0.2.0/25\"\npeer-group = \"DYN\"\n";
     for (format, source, range_line) in [(SourceFormat::Frr, frr, 5), (SourceFormat::Gobgp, go, 15)]
     {
-        let report = import_source(format, "roles", source).unwrap().report;
-        let guidance = |line| {
-            &report
-                .skipped
-                .iter()
-                .find(|s| s.line == Some(line))
-                .unwrap()
-                .guidance
-        };
-        assert!(guidance(8).contains("route_reflector_client"));
-        assert!(guidance(8).contains("cluster_id"));
-        assert!(guidance(range_line).contains("remote_asn"));
-        assert!(guidance(range_line).contains("wildcard"));
+        let imported = import_source(format, "roles", source).unwrap();
+        assert!(
+            imported
+                .config_toml
+                .contains("route_reflector_client = true"),
+            "{format:?}: {}",
+            imported.config_toml
+        );
+        let guidance = &imported
+            .report
+            .skipped
+            .iter()
+            .find(|s| s.line == Some(range_line))
+            .unwrap()
+            .guidance;
+        assert!(guidance.contains("remote_asn"));
+        assert!(guidance.contains("wildcard"));
     }
 }
 
@@ -3544,7 +3546,7 @@ fn frr_unknown_address_family_header_stops_the_previous_family() {
                   neighbor 192.0.2.1 remote-as 65000\n\
                   address-family ipv4 unicast\n\
                    no neighbor 192.0.2.1 activate\n\
-                  address-family l2vpn evpn\n\
+                  address-family ipv4 multicast\n\
                    neighbor 192.0.2.1 activate\n\
                   exit-address-family\n";
     let imported =
@@ -3555,7 +3557,7 @@ fn frr_unknown_address_family_header_stops_the_previous_family() {
             .report
             .skipped
             .iter()
-            .any(|s| s.stanza.contains("address-family l2vpn evpn")),
+            .any(|s| s.stanza.contains("address-family ipv4 multicast")),
         "{:?}",
         imported.report.skipped
     );
@@ -5363,5 +5365,598 @@ fn bird_template_self_cycle_and_inheritance_edge_merges() {
         }),
         "{:?}",
         imported.report.warnings
+    );
+}
+
+#[test]
+fn frr_reflector_cluster_id_and_families_table() {
+    let cases = [
+        (
+            "dotted cluster-id + all reflected families",
+            "router bgp 65000\n\
+             bgp router-id 10.0.0.1\n\
+             bgp cluster-id 10.0.0.100\n\
+             no bgp default ipv4-unicast\n\
+             neighbor 10.0.0.2 remote-as internal\n\
+             address-family ipv4 vpn\n\
+              neighbor 10.0.0.2 activate\n\
+              neighbor 10.0.0.2 route-reflector-client\n\
+              bgp retain route-target all\n\
+             exit-address-family\n\
+             address-family ipv6 vpn\n\
+              neighbor 10.0.0.2 activate\n\
+              neighbor 10.0.0.2 route-reflector-client\n\
+             exit-address-family\n\
+             address-family ipv4 labeled-unicast\n\
+              neighbor 10.0.0.2 activate\n\
+              neighbor 10.0.0.2 route-reflector-client\n\
+             exit-address-family\n\
+             address-family ipv6 labeled-unicast\n\
+              neighbor 10.0.0.2 activate\n\
+              neighbor 10.0.0.2 route-reflector-client\n\
+             exit-address-family\n\
+             address-family l2vpn evpn\n\
+              neighbor 10.0.0.2 activate\n\
+              neighbor 10.0.0.2 route-reflector-client\n\
+             exit-address-family\n",
+            0,
+            Some("10.0.0.100"),
+            vec![
+                "l3vpn_ipv4_unicast",
+                "l3vpn_ipv6_unicast",
+                "ipv4_labeled_unicast",
+                "ipv6_labeled_unicast",
+                "l2vpn_evpn",
+            ],
+            Some(true),
+        ),
+        (
+            "numeric cluster-id converted to ipv4",
+            "router bgp 65000\n\
+             bgp router-id 10.0.0.1\n\
+             bgp cluster-id 167772260\n\
+             neighbor 10.0.0.2 remote-as 65000\n\
+             address-family ipv4 unicast\n\
+              neighbor 10.0.0.2 route-reflector-client\n\
+             exit-address-family\n",
+            0,
+            Some("10.0.0.100"),
+            vec!["ipv4_unicast"],
+            Some(true),
+        ),
+        (
+            "invalid cluster-id warns",
+            "router bgp 65000\n\
+             bgp router-id 10.0.0.1\n\
+             bgp cluster-id not-an-ip\n\
+             neighbor 10.0.0.2 remote-as 65000\n",
+            2,
+            Some("not-an-ip"),
+            vec!["ipv4_unicast"],
+            None,
+        ),
+    ];
+
+    for (name, source, expected_exit, expected_cid, expected_fams, expected_rr) in cases {
+        let imported = import_source(SourceFormat::Frr, name, source).expect("translates");
+        assert_eq!(
+            imported.report.exit_code, expected_exit,
+            "{name}: report={:?}",
+            imported.report
+        );
+        let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+        assert_eq!(
+            doc["global"]
+                .get("cluster_id")
+                .and_then(toml::Value::as_str),
+            expected_cid,
+            "{name}"
+        );
+        let n = &doc["neighbors"][0];
+        let fams: Vec<&str> = n["families"]
+            .as_array()
+            .expect("families")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(fams, expected_fams, "{name}");
+        assert_eq!(
+            n.get("route_reflector_client")
+                .and_then(toml::Value::as_bool),
+            expected_rr,
+            "{name}"
+        );
+        if expected_fams.contains(&"l3vpn_ipv4_unicast") {
+            assert_eq!(
+                n.get("disable_ipv4_unicast").and_then(toml::Value::as_bool),
+                Some(true),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frr_route_reflector_client_inheritance_order_and_mismatch_table() {
+    // 1. Peer-group inheritance in both line orders (clean exit 0).
+    let order_normal = "router bgp 65000\n\
+                        bgp router-id 10.0.0.1\n\
+                        bgp cluster-id 10.0.0.100\n\
+                        neighbor RR peer-group\n\
+                        neighbor RR remote-as internal\n\
+                        neighbor 10.0.0.2 peer-group RR\n\
+                        address-family ipv4 unicast\n\
+                         neighbor RR route-reflector-client\n\
+                        exit-address-family\n\
+                        address-family ipv4 vpn\n\
+                         neighbor RR activate\n\
+                         neighbor RR route-reflector-client\n\
+                        exit-address-family\n";
+    let order_reversed = "router bgp 65000\n\
+                          bgp router-id 10.0.0.1\n\
+                          bgp cluster-id 10.0.0.100\n\
+                          neighbor RR peer-group\n\
+                          neighbor RR remote-as internal\n\
+                          address-family ipv4 vpn\n\
+                           neighbor RR route-reflector-client\n\
+                           neighbor RR activate\n\
+                          exit-address-family\n\
+                          address-family ipv4 unicast\n\
+                           neighbor RR route-reflector-client\n\
+                          exit-address-family\n\
+                          neighbor 10.0.0.2 peer-group RR\n";
+    for (name, src) in [("normal", order_normal), ("reversed", order_reversed)] {
+        let imported = import_source(SourceFormat::Frr, name, src).unwrap();
+        assert_eq!(
+            imported.report.exit_code, 0,
+            "{name}: {:?}",
+            imported.report
+        );
+        let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+        assert_eq!(
+            doc["peer_groups"]["RR"]["route_reflector_client"].as_bool(),
+            Some(true),
+            "{name}"
+        );
+        assert!(
+            doc["neighbors"][0].get("route_reflector_client").is_none(),
+            "{name}: should inherit"
+        );
+    }
+
+    // 2. Single-family activation only (clean exit 0).
+    let single_af = "router bgp 65000\n\
+                     bgp router-id 10.0.0.1\n\
+                     no bgp default ipv4-unicast\n\
+                     neighbor 10.0.0.2 remote-as 65000\n\
+                     address-family ipv4 vpn\n\
+                      neighbor 10.0.0.2 activate\n\
+                      neighbor 10.0.0.2 route-reflector-client\n\
+                     exit-address-family\n";
+    let imported = import_source(SourceFormat::Frr, "single-af", single_af).unwrap();
+    assert_eq!(imported.report.exit_code, 0, "{:?}", imported.report);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(
+        doc["neighbors"][0]["route_reflector_client"].as_bool(),
+        Some(true)
+    );
+    assert!(
+        imported
+            .report
+            .defaults
+            .iter()
+            .any(|d| d.contains("unreachable next hop"))
+    );
+
+    // 3. Mixed per-AF client flag on one neighbor -> never widened silently!
+    let mixed_neighbor = "router bgp 65000\n\
+                          bgp router-id 10.0.0.1\n\
+                          neighbor 10.0.0.2 remote-as 65000\n\
+                          address-family ipv4 unicast\n\
+                           neighbor 10.0.0.2 route-reflector-client\n\
+                          exit-address-family\n\
+                          address-family ipv4 vpn\n\
+                           neighbor 10.0.0.2 activate\n\
+                          exit-address-family\n";
+    let imported = import_source(SourceFormat::Frr, "mixed-neighbor", mixed_neighbor).unwrap();
+    assert_eq!(imported.report.exit_code, 2);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert!(doc["neighbors"][0].get("route_reflector_client").is_none());
+    assert!(
+        imported.report.warnings.iter().any(|w| {
+            w.contains("10.0.0.2") && w.contains("ipv4_unicast") && w.contains("l3vpn_ipv4_unicast")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+
+    // 4. Member of RR group activates an extra family without route-reflector-client ->
+    //    explicitly emits route_reflector_client = false so it does not inherit true!
+    let mixed_group_member = "router bgp 65000\n\
+                              bgp router-id 10.0.0.1\n\
+                              neighbor RR peer-group\n\
+                              neighbor RR remote-as 65000\n\
+                              neighbor 10.0.0.2 peer-group RR\n\
+                              neighbor 10.0.0.3 peer-group RR\n\
+                              address-family ipv4 unicast\n\
+                               neighbor RR route-reflector-client\n\
+                              exit-address-family\n\
+                              address-family ipv6 unicast\n\
+                               neighbor 10.0.0.3 activate\n\
+                              exit-address-family\n";
+    let imported = import_source(SourceFormat::Frr, "mixed-member", mixed_group_member).unwrap();
+    assert_eq!(imported.report.exit_code, 2);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(
+        doc["peer_groups"]["RR"]["route_reflector_client"].as_bool(),
+        Some(true)
+    );
+    assert!(doc["neighbors"][0].get("route_reflector_client").is_none());
+    assert_eq!(
+        doc["neighbors"][1]["route_reflector_client"].as_bool(),
+        Some(false)
+    );
+
+    // 5. Mistakes: eBGP route-reflector-client and inactive-AF route-reflector-client.
+    let mistakes = "router bgp 65000\n\
+                    bgp router-id 10.0.0.1\n\
+                    no bgp default ipv4-unicast\n\
+                    neighbor 10.0.0.2 remote-as 65001\n\
+                    neighbor 10.0.0.3 remote-as 65000\n\
+                    address-family ipv4 unicast\n\
+                     neighbor 10.0.0.2 activate\n\
+                     neighbor 10.0.0.2 route-reflector-client\n\
+                     neighbor 10.0.0.3 route-reflector-client\n\
+                    exit-address-family\n\
+                    address-family ipv6 unicast\n\
+                     neighbor 10.0.0.3 activate\n\
+                    exit-address-family\n";
+    let imported = import_source(SourceFormat::Frr, "mistakes", mistakes).unwrap();
+    assert_eq!(imported.report.exit_code, 2);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert!(doc["neighbors"][0].get("route_reflector_client").is_none());
+    assert!(doc["neighbors"][1].get("route_reflector_client").is_none());
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("10.0.0.2") && w.contains("iBGP"))
+    );
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("10.0.0.3") && w.contains("inactive"))
+    );
+}
+
+#[test]
+fn frr_graceful_restart_and_no_client_to_client_table() {
+    let gr_on = "router bgp 65000\n\
+                 bgp router-id 10.0.0.1\n\
+                 bgp graceful-restart\n\
+                 bgp graceful-restart restart-time 180\n\
+                 bgp graceful-restart stalepath-time 420\n\
+                 neighbor RR peer-group\n\
+                 neighbor RR remote-as 65000\n\
+                 neighbor 10.0.0.2 peer-group RR\n\
+                 neighbor 10.0.0.3 remote-as 65000\n\
+                 neighbor 10.0.0.3 graceful-restart-disable\n";
+    let imported = import_source(SourceFormat::Frr, "gr-on", gr_on).unwrap();
+    assert_eq!(imported.report.exit_code, 0, "{:?}", imported.report);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(
+        doc["peer_groups"]["RR"]["graceful_restart"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        doc["peer_groups"]["RR"]["gr_restart_time"].as_integer(),
+        Some(180)
+    );
+    assert_eq!(
+        doc["peer_groups"]["RR"]["gr_stale_routes_time"].as_integer(),
+        Some(420)
+    );
+    assert_eq!(
+        doc["neighbors"][1]["graceful_restart"].as_bool(),
+        Some(false)
+    );
+
+    let gr_off = "router bgp 65000\n\
+                  bgp router-id 10.0.0.1\n\
+                  bgp graceful-restart-disable\n\
+                  neighbor 10.0.0.2 remote-as 65000\n\
+                  neighbor 10.0.0.3 remote-as 65000\n\
+                  neighbor 10.0.0.3 graceful-restart\n";
+    let imported = import_source(SourceFormat::Frr, "gr-off", gr_off).unwrap();
+    assert_eq!(imported.report.exit_code, 0, "{:?}", imported.report);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(
+        doc["neighbors"][0]["graceful_restart"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        doc["neighbors"][1]["graceful_restart"].as_bool(),
+        Some(true)
+    );
+
+    let bad_gr_and_no_c2c = "router bgp 65000\n\
+                             bgp router-id 10.0.0.1\n\
+                             bgp graceful-restart\n\
+                             bgp graceful-restart stalepath-time 4000\n\
+                             no bgp client-to-client reflection\n\
+                             neighbor 10.0.0.2 remote-as 65000\n\
+                             address-family ipv4 unicast\n\
+                              neighbor 10.0.0.2 route-reflector-client\n\
+                             exit-address-family\n";
+    let imported = import_source(SourceFormat::Frr, "no-c2c", bad_gr_and_no_c2c).unwrap();
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported.report.skipped.iter().any(|s| {
+            s.stanza.contains("no bgp client-to-client reflection")
+                && s.guidance.contains("between clients")
+        }),
+        "{:?}",
+        imported.report.skipped
+    );
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("gr_stale_routes_time") && w.contains("3600")),
+        "{:?}",
+        imported.report.warnings
+    );
+}
+
+#[test]
+fn bird_and_gobgp_route_reflector_table() {
+    let bird = "router id 10.0.0.1;\n\
+                template bgp rr_clients {\n\
+                  local as 65000;\n\
+                  rr client;\n\
+                  rr cluster id 10.0.0.100;\n\
+                  ipv4;\n\
+                }\n\
+                protocol bgp c1 from rr_clients { neighbor 10.0.0.2 as 65000; }\n\
+                protocol bgp c2 from rr_clients { neighbor 10.0.0.3 as 65000; rr client off; }\n";
+    let imported = import_source(SourceFormat::Bird, "bird-rr.conf", bird).unwrap();
+    assert_eq!(imported.report.exit_code, 0, "{:?}", imported.report);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(doc["global"]["cluster_id"].as_str(), Some("10.0.0.100"));
+    assert_eq!(
+        doc["peer_groups"]["rr_clients"]["route_reflector_client"].as_bool(),
+        Some(true)
+    );
+    assert!(doc["neighbors"][0].get("route_reflector_client").is_none());
+    assert_eq!(
+        doc["neighbors"][1]["route_reflector_client"].as_bool(),
+        Some(false)
+    );
+
+    let gobgp = "[global.config]\nas = 65000\nrouter-id = \"10.0.0.1\"\n\
+                 [[peer-groups]]\n\
+                 [peer-groups.config]\npeer-group-name = \"rr\"\npeer-as = 65000\n\
+                 [peer-groups.route-reflector.config]\n\
+                 route-reflector-client = true\n\
+                 route-reflector-cluster-id = \"10.0.0.100\"\n\
+                 [[neighbors]]\n\
+                 [neighbors.config]\nneighbor-address = \"10.0.0.2\"\npeer-group = \"rr\"\n";
+    let imported = import_source(SourceFormat::Gobgp, "gobgp-rr.toml", gobgp).unwrap();
+    assert_eq!(imported.report.exit_code, 0, "{:?}", imported.report);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    assert_eq!(doc["global"]["cluster_id"].as_str(), Some("10.0.0.100"));
+    assert_eq!(
+        doc["peer_groups"]["rr"]["route_reflector_client"].as_bool(),
+        Some(true)
+    );
+    assert!(doc["neighbors"][0].get("route_reflector_client").is_none());
+
+    let gobgp_conflict = "[global.config]\nas = 65000\nrouter-id = \"10.0.0.1\"\n\
+                          [[neighbors]]\n\
+                          [neighbors.config]\nneighbor-address = \"10.0.0.2\"\npeer-as = 65000\n\
+                          [neighbors.route-reflector.config]\n\
+                          route-reflector-client = true\n\
+                          route-reflector-cluster-id = \"10.0.0.100\"\n\
+                          [[neighbors]]\n\
+                          [neighbors.config]\nneighbor-address = \"10.0.0.3\"\npeer-as = 65000\n\
+                          [neighbors.route-reflector.config]\n\
+                          route-reflector-client = true\n\
+                          route-reflector-cluster-id = \"10.0.0.200\"\n";
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-conflict.toml", gobgp_conflict).unwrap();
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("cluster ID") && w.contains("10.0.0.200"))
+    );
+}
+
+/// Each of these used to import as clean, or could, although the two daemons differ.
+#[test]
+fn frr_reflector_differences_are_reported_table() {
+    let import = |peers: &str, family: &str, lines: &str| {
+        let source = format!(
+            "router bgp 65000\n bgp router-id 10.0.0.1\n no bgp default ipv4-unicast\n{peers}\
+              address-family {family}\n{lines} exit-address-family\n"
+        );
+        import_source(SourceFormat::Frr, "frr.conf", &source)
+            .unwrap()
+            .report
+    };
+    let ibgp = " neighbor 10.0.0.2 remote-as 65000\n";
+    let ebgp = " neighbor 10.0.0.2 remote-as 65001\n";
+    let activate = "  neighbor 10.0.0.2 activate\n";
+    let families = [
+        ("ipv4 vpn", true),
+        ("ipv6 vpn", true),
+        ("ipv4 labeled-unicast", true),
+        ("ipv6 labeled-unicast", true),
+        ("l2vpn evpn", false),
+    ];
+    for (family, rewrites) in families {
+        assert_eq!(import(ibgp, family, activate).exit_code, 0, "{family}");
+        // FRR replaces the next hop over eBGP, except for EVPN.
+        let report = import(ebgp, family, activate);
+        assert_eq!(
+            report.warnings.iter().any(|w| w.contains("own next hop")),
+            rewrites,
+            "{family}: {:?}",
+            report.warnings
+        );
+        for line in [
+            "neighbor 10.0.0.2 maximum-prefix 100",
+            "neighbor 10.0.0.2 allowas-in",
+            "neighbor 10.0.0.2 soft-reconfiguration inbound",
+            "neighbor 10.0.0.2 addpath-tx-all-paths",
+            "neighbor 10.0.0.2 default-originate",
+            "no neighbor 10.0.0.2 send-community",
+            "neighbor 10.0.0.2 next-hop-self",
+            "neighbor 10.0.0.2 next-hop-self force",
+            "neighbor 10.0.0.2 route-map RM out",
+            "no bgp retain route-target all",
+            "advertise-all-vni",
+            "network 10.1.0.0/16 rd 65000:1 label 100",
+            "some-new-command",
+        ] {
+            let report = import(ibgp, family, &format!("{activate}  {line}\n"));
+            assert_eq!(report.skipped.len(), 1, "{family}: {line}");
+            assert_eq!(report.skipped[0].stanza, line, "{family}");
+            assert!(
+                !line.contains("next-hop-self")
+                    || report.skipped[0].guidance.contains("cannot change"),
+                "{family}: {:?}",
+                report.skipped
+            );
+        }
+    }
+    // FRR 10.7.1 has no route-target constraint family.
+    assert_eq!(import(ibgp, "rtfilter unicast", activate).exit_code, 2);
+
+    // FRR sends routes between the two families; rustbgpd does not.
+    for (afi, exit) in [("ipv4", 2), ("ipv6", 0)] {
+        let report = import(
+            &format!("{ibgp} neighbor 10.0.0.3 remote-as 65000\n"),
+            &format!("{afi} labeled-unicast"),
+            &format!(
+                "{activate} exit-address-family\n address-family ipv4 unicast\n  \
+                  neighbor 10.0.0.3 activate\n"
+            ),
+        );
+        assert_eq!(report.exit_code, exit, "{afi}: {:?}", report.warnings);
+        assert_eq!(
+            report.warnings.iter().any(|w| w.contains("one table")),
+            exit == 2
+        );
+    }
+}
+
+/// The `no` form on a group member restores the group's setting in FRR.
+#[test]
+fn frr_group_member_cannot_cancel_the_reflector_client_flag_table() {
+    let member = "no neighbor 10.0.0.2 route-reflector-client";
+    let group = "neighbor RR route-reflector-client";
+    let own = "neighbor 10.0.0.2 route-reflector-client";
+    for (lines, client) in [
+        (vec![group, member], true),
+        (vec![member, group], true),
+        (vec![own, group, member], true),
+        (vec![own, "no neighbor RR route-reflector-client"], true),
+        (vec![own, member], false),
+        (vec![group, "no neighbor RR route-reflector-client"], false),
+    ] {
+        let source = format!(
+            "router bgp 65000\n bgp router-id 10.0.0.1\n neighbor RR peer-group\n \
+             neighbor RR remote-as 65000\n neighbor 10.0.0.2 peer-group RR\n \
+             address-family ipv4 unicast\n  {}\n exit-address-family\n",
+            lines.join("\n  ")
+        );
+        let imported = import_source(SourceFormat::Frr, "frr.conf", &source).unwrap();
+        assert_eq!(imported.report.exit_code, 0, "{lines:?}");
+        let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+        let flag = |table: &toml::Value| {
+            table
+                .get("route_reflector_client")
+                .and_then(toml::Value::as_bool)
+        };
+        assert_eq!(
+            flag(&doc["neighbors"][0]).or(flag(&doc["peer_groups"]["RR"])),
+            client.then_some(true),
+            "{lines:?}"
+        );
+    }
+}
+
+/// BIRD and `GoBGP` clients without a cluster ID use the router ID, and a
+/// cluster ID on a neighbor that is not a client has no effect.
+#[test]
+fn cluster_ids_that_one_daemon_setting_cannot_express_are_reported_table() {
+    let own = Some("10.0.0.100");
+    for (first, second, cluster_id, exit) in [
+        ((true, own), (true, own), own, 0),
+        ((true, own), (true, None), own, 2),
+        ((true, None), (true, own), own, 2),
+        ((true, own), (true, Some("10.0.0.200")), own, 2),
+        ((true, Some("10.0.0.1")), (true, None), Some("10.0.0.1"), 0),
+        ((true, None), (false, own), None, 0),
+        ((true, own), (false, Some("10.0.0.200")), own, 0),
+        ((true, Some("167772260")), (true, own), own, 0),
+    ] {
+        let mut bird = "router id 10.0.0.1;\n".to_owned();
+        let mut gobgp = "[global.config]\nas = 65000\nrouter-id = \"10.0.0.1\"\n".to_owned();
+        for (peer, (client, id)) in [(2, first), (3, second)] {
+            let id_line = id.map_or(String::new(), |id| format!("rr cluster id {id};"));
+            bird += &format!(
+                "protocol bgp p{peer} {{ local as 65000; neighbor 10.0.0.{peer} as 65000; \
+                 ipv4; rr client {}; {id_line} }}\n",
+                if client { "on" } else { "off" }
+            );
+            let id_line = id.map_or(String::new(), |id| {
+                format!("route-reflector-cluster-id = \"{id}\"\n")
+            });
+            gobgp += &format!(
+                "[[neighbors]]\n[neighbors.config]\nneighbor-address = \"10.0.0.{peer}\"\n\
+                 peer-as = 65000\n[neighbors.route-reflector.config]\n\
+                 route-reflector-client = {client}\n{id_line}"
+            );
+        }
+        for (format, source) in [(SourceFormat::Bird, bird), (SourceFormat::Gobgp, gobgp)] {
+            let imported = import_source(format, "rr", &source).unwrap();
+            let case = format!("{format:?} {first:?} {second:?}: {:?}", imported.report);
+            assert_eq!(imported.report.exit_code, exit, "{case}");
+            let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+            assert_eq!(
+                doc["global"]
+                    .get("cluster_id")
+                    .and_then(toml::Value::as_str),
+                cluster_id,
+                "{case}"
+            );
+        }
+    }
+}
+
+/// FRR has instance-wide timers, also when only one member restarts gracefully.
+#[test]
+fn frr_restart_timers_reach_a_member_that_overrides_a_disabled_group() {
+    let source = "router bgp 65000\n bgp router-id 10.0.0.1\n bgp graceful-restart-disable\n \
+                  bgp graceful-restart restart-time 200\n bgp graceful-restart notification\n \
+                  neighbor RR peer-group\n neighbor RR remote-as 65000\n \
+                  neighbor 10.0.0.2 peer-group RR\n neighbor 10.0.0.2 graceful-restart\n";
+    let imported = import_source(SourceFormat::Frr, "frr.conf", source).unwrap();
+    assert_eq!(imported.report.exit_code, 0, "{:?}", imported.report);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    let group = &doc["peer_groups"]["RR"];
+    assert_eq!(group["graceful_restart"].as_bool(), Some(false));
+    assert_eq!(group["gr_restart_time"].as_integer(), Some(200));
+    assert_eq!(
+        doc["neighbors"][0]["graceful_restart"].as_bool(),
+        Some(true)
     );
 }
