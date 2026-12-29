@@ -6,5 +6,6 @@
   inbound-admission, and policy statement errors include their record and key.
   Neighbor and peer group errors name the record if only one holds the refused
   value. TCP-AO shape errors report the missing or invalid field instead of
-  an internal enum name. See
+  an internal enum name, and do not repeat an unknown key, which can be a
+  misplaced secret. See
   [configuration validation](../docs/reference/configuration.md#validation-rules).

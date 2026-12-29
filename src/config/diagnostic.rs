@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -31,7 +32,7 @@ pub(super) fn render_location(source: &str, path: &str, error: &ConfigError) -> 
     let spanned = error_span_and_label(source, error);
     let message = match (error, &spanned) {
         (ConfigError::Parse(_), Some((_, label))) => hide_quoted(&redact_label(label)),
-        (ConfigError::Parse(error), None) => hide_quoted(&redact_label(error.message())),
+        (ConfigError::Parse(error), None) => hide_quoted(&redact_label(&parse_message(error))),
         // The path is the entry in `rpol_files`; the reason names positions.
         (ConfigError::InvalidRpolFile { path, reason }, _) => {
             format!("rpol policy file {path}: {}", hide_quoted(reason))
@@ -77,6 +78,18 @@ fn hide_quoted(message: &str) -> String {
         }
     }
     out
+}
+
+/// serde's message. An unknown key of a TCP-AO key table loses its name: a
+/// misplaced secret can stand there. The expected keys identify the table.
+fn parse_message(error: &toml::de::Error) -> Cow<'_, str> {
+    let message = error.message();
+    match message.rsplit_once("`, expected one of `key`, `send_id`") {
+        Some((_, rest)) if message.starts_with("unknown field `") => {
+            format!("unknown field, expected one of `key`, `send_id`{rest}").into()
+        }
+        _ => message.into(),
+    }
 }
 
 /// Every key of the config schema.
@@ -142,11 +155,12 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
     match error {
         ConfigError::Parse(e) => {
             let span = e.span()?;
-            let label = unknown_field_label(source, span.start, e.message())
-                .or_else(|| empty_list_label(source, span.clone(), e.message()))
-                .or_else(|| missing_field_label(source, span.clone(), e.message()))
-                .or_else(|| duplicate_key_label(source, span.clone(), e.message()))
-                .unwrap_or_else(|| with_table_context(source, span.start, e.message()));
+            let message = parse_message(e);
+            let label = unknown_field_label(source, span.start, &message)
+                .or_else(|| empty_list_label(source, span.clone(), &message))
+                .or_else(|| missing_field_label(source, span.clone(), &message))
+                .or_else(|| duplicate_key_label(source, span.clone(), &message))
+                .unwrap_or_else(|| with_table_context(source, span.start, &message));
             Some((span, label))
         }
         ConfigError::InvalidLocalAsn { .. } => {
@@ -247,15 +261,15 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             "must be between 1 and 100 (percent of the outbound writer buffer)",
         ),
         ConfigError::InvalidRouteServerConfig { reason } => {
-            let field = [
-                "discard_path_attributes",
-                "per_client_best",
-                "next_hop_ownership",
-                "route_server_client",
+            let (field, value) = [
+                ("discard_path_attributes", ""),
+                ("per_client_best", "true"),
+                ("next_hop_ownership", ""),
+                ("route_server_client", "true"),
             ]
             .into_iter()
-            .find(|field| reason.contains(field))?;
-            find_value_anywhere(source, field, "", reason)
+            .find(|(field, _)| reason.contains(field))?;
+            find_value_anywhere(source, field, value, reason)
         }
         ConfigError::InvalidMrtConfig { reason } => {
             let field = reason
@@ -443,7 +457,9 @@ fn with_table_context(source: &str, offset: usize, message: &str) -> String {
 /// The table that owns `offset`, such as `[global]`. An offset in the value of
 /// a setting adds its key: `[global].asn` or `[[neighbors]].tcp_ao`.
 fn owner_at(source: &str, offset: usize) -> Option<String> {
-    let (line_start, line) = line_at(source, offset);
+    // The value can start on an earlier line, such as an array of tables.
+    let setting = parse_im(source).and_then(|doc| setting_start(doc.as_table(), offset));
+    let (line_start, line) = line_at(source, setting.unwrap_or(offset));
     let header = header_on_line(source, line_start, line)
         .or_else(|| enclosing_header(source, line_start))
         .filter(|header| !header.contains(['"', '\'']))?;
@@ -451,6 +467,18 @@ fn owner_at(source: &str, offset: usize) -> Option<String> {
     Some(match schema_key_on_line(source, line_start, line) {
         Some(key) if in_value => format!("{header}.{key}"),
         _ => header.to_string(),
+    })
+}
+
+/// The start of the setting whose value holds `offset`.
+fn setting_start(table: &dyn TableLike, offset: usize) -> Option<usize> {
+    table.iter().find_map(|(name, item)| match item {
+        Item::Table(table) => setting_start(table, offset),
+        Item::ArrayOfTables(tables) => tables.iter().find_map(|t| setting_start(t, offset)),
+        Item::Value(value) if value.span()?.contains(&offset) => {
+            Some(table.get_key_value(name)?.0.span()?.start)
+        }
+        _ => None,
     })
 }
 
@@ -536,7 +564,7 @@ fn redact_label(label: &str) -> String {
 /// value removed. `toml::de::Error`'s `Display` echoes the source line,
 /// which may hold a secret.
 pub(super) fn toml_error_summary(content: &str, error: &toml::de::Error) -> String {
-    let message = redact_label(error.message());
+    let message = redact_label(&parse_message(error));
     match error.span() {
         Some(span) => {
             let line = content[..span.start.min(content.len())]
@@ -1852,6 +1880,11 @@ log_format = \"json\"
             format!("{{ key = \"S3CR3T\", key = \"S3CR3T\", {ao} }}"),
             format!("{{ key = {{ v = \"S3CR3T\" }}, {ao} }}"),
             "{ key = \"S3CR3T\" }".to_string(),
+            format!("{{ S3CR3T = 1, {ao} }}"),
+            format!("{{ \"S3CR3T\" = 1, {ao} }}"),
+            format!("{{ S3CR3T.x = 1, {ao} }}"),
+            format!("[{{ key = \"x\", {ao} }}, {{ S3CR3T = 1 }}]"),
+            format!("[\n{{ key = \"x\", {ao} }},\n{{ S3CR3T = 1 }},\n]"),
             "{ key = \"x\", send_id = \"S3CR3T\" }".to_string(),
             format!("[{{ key = \"x\", {ao}, preferred = \"S3CR3T\" }}]"),
         ] {
@@ -1863,10 +1896,13 @@ log_format = \"json\"
                 "S3CR3T==",
                 "send_id = \"S3CR3T\"",
                 "kye = \"S3CR3T\"",
+                "S3CR3T = 1",
             ] {
                 bodies.push(format!("{header}\n{line}\n"));
             }
         }
+        bodies.push("[neighbors.tcp_ao.S3CR3T]\nx = 1\n".to_string());
+        bodies.push("tcp_ao.S3CR3T = 1\n".to_string());
         for body in bodies {
             let source = format!("{SECRET_TEST_HEAD}{body}");
             for form in [ErrorText::Source, ErrorText::Summary, ErrorText::Located] {
@@ -1891,6 +1927,7 @@ log_format = \"json\"
 
     #[test]
     fn a_parse_error_names_only_the_table_at_fault() {
+        let mut wrong = Vec::new();
         for (source, expected) in [
             (
                 "[security.grpc]\nenforcement = \"tier\"\n",
@@ -1911,7 +1948,17 @@ log_format = \"json\"
             ),
             (
                 "[[neighbors]]\ntcp_ao = { kye = \"a\" }\n",
-                "^ unknown field `kye` in [[neighbors]].tcp_ao; did you mean `key`?",
+                "^ unknown field, expected one of `key`, `send_id`, `recv_id`, `algorithm`, \
+                 `preferred`, `deprecated` (in [[neighbors]].tcp_ao)",
+            ),
+            (
+                "[[neighbors]]\ntcp_ao = [\n  { key = \"a\", send_id = 1, recv_id = 1 },\n]\n",
+                "^ missing field `algorithm` in [[neighbors]].tcp_ao",
+            ),
+            (
+                "[policy.definitions.p]\nstatements = [\n  { action = \"permit\" },\n  \
+                 { prefix = \"10.0.0.0/8\" },\n]\n",
+                "^ missing field `action` in [policy.definitions.p].statements",
             ),
             (
                 "[[neighbors]]\ntcp_ao = [1]\n",
@@ -1921,8 +1968,11 @@ log_format = \"json\"
             let error =
                 ConfigError::Parse(toml::from_str::<super::super::Config>(source).unwrap_err());
             let rendered = render_diagnostic(source, "config.toml", &error).unwrap();
-            assert!(rendered.ends_with(expected), "{source}: {rendered}");
+            if !rendered.ends_with(expected) {
+                wrong.push(rendered);
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -1946,6 +1996,7 @@ log_format = \"json\"
                 "slow_peer_threshold_pct = 0",
             ],
             ["min_hold_time = 20", "min_hold_time = 2"],
+            ["per_client_best = false", "per_client_best = true"],
         ] {
             let error = render(neighbors);
             assert!(error.contains("(set in neighbor 10.0.0.2)"), "{error}");
