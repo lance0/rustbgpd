@@ -17,7 +17,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from replay import PROMETHEUS, RULES, replay
+import images
+from replay import RULES, replay
 
 ROOT = RULES.parents[1]
 CONSUMERS = runpy.run_path(str(ROOT / "scripts/check-metric-consumers.py"))
@@ -203,8 +204,7 @@ scrape_configs:
     password = secrets.token_hex(16)
     auth = "Basic " + base64.b64encode(f"admin:{password}".encode()).decode()
     launch(7, "-e", f"GF_SECURITY_ADMIN_PASSWORD={password}", "-e", "GF_PLUGINS_PREINSTALL_DISABLED=true",
-           "grafana/grafana:13.4.1@"
-           "sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7")
+           images.GRAFANA)
     frr = f"""router bgp 65004
  bgp router-id {ip(4)}
  no bgp ebgp-requires-policy
@@ -218,7 +218,7 @@ scrape_configs:
   network 192.0.2.0/24
  exit-address-family
 """
-    launch(4, "-v", config("bgpd.conf", frr), "quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2",
+    launch(4, "-v", config("bgpd.conf", frr), images.FRR,
            "/usr/lib/frr/bgpd", "-S", "-Z", "-n", "-f", "/bgpd.conf")
     bird_conf = f"""router id {ip(5)};
 protocol device {{}}
@@ -242,9 +242,9 @@ protocol static excess {{ disabled; ipv4;
             for i in range(1_000_000):
                 table.write(f"route 10.{i >> 16}.{(i >> 8) & 255}.{i & 255}/32 blackhole;\n")
             table.write("}\n")
-    bird = launch(5, "-v", bird_mount, "bird:v2.20.1-m104", "bird", "-d", "-c", "/bird.conf")
+    bird = launch(5, "-v", bird_mount, images.BIRD, "bird", "-d", "-c", "/bird.conf")
     launch(6, "-v", config("prometheus.yml", scrape), "-v", config("alerts.yml", rules),
-           PROMETHEUS, "--config.file=/prometheus.yml")
+           images.PROMETHEUS, "--config.file=/prometheus.yml")
     nodes = {}
     for node in (2, 3):
         state = work / str(node)
@@ -281,7 +281,7 @@ max_prefixes = {2000000 if args.full_table else 2}
 """
         (state / "config.toml").write_text(cfg)
         nodes[node] = launch(node, "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{state}:/state",
-                             "-v", f"{args.bin_dir}/rustbgpd:/rustbgpd:ro", "ubuntu:26.04",
+                             "-v", f"{args.bin_dir}/rustbgpd:/rustbgpd:ro", images.UBUNTU,
                              "/rustbgpd", "/state/config.toml")
 
     def converged():

@@ -132,8 +132,11 @@ fi
         else:
             result = run(*self.control, 'configure')
             assert 'Reconfigured' in result or 'Reconfiguration in progress' in result, result
-            # Static ROA changes alone do not reapply unchanged import filters.
+            # Static validation data can change without changing the route.
+            # ASPA also gates export of paths accepted on permissive sessions.
             run(*self.control, 'reload in all')
+            if hasattr(c, 'aspas'):
+                run(*self.control, 'reload out all')
 
     def serial(self):
         try:

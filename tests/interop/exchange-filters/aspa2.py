@@ -50,14 +50,9 @@ def export(c, target, route, out, prefix):
     return None if verdict(c, route) == 'invalid' else out
 
 
-def rank(c, member, route, state):
-    return state, verdict(c, route) == 'invalid', len(route['path']), route['med'], c.members.index(member)
-
-
 def bird(c, member):
-    invalid = 'aspa_check_upstream(ASPA) = ASPA_INVALID'
-    action = 'preference = preference - 1' if member.ip == c.permissive else 'reject'
-    return f'if {invalid} then {action};', f'if {invalid} then reject;'
+    reject = 'if aspa_check_upstream(ASPA) = ASPA_INVALID then reject;'
+    return ('' if member.ip == c.permissive else reject), reject
 
 
 def history(c, rng):

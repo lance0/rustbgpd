@@ -938,9 +938,10 @@ per-cycle events recorded in `churn.log`.
 ## Gates
 
 - **Memory slope** (PE1, PE2) < 1 MB/h over the post-warmup
-  window. RSS in steady state should plateau within the first
-  few hours; sustained growth signals a leak in the L3 ownership
-  model or the wake path.
+  window for runs scheduled for at least one hour. Shorter runs
+  report both slopes as **not scored** (`"pass": null`): small
+  startup changes can look large when extrapolated to an hour.
+  The peak and functional gates still apply.
 - **Peak RSS** < 400 MB. The M39 smoke baseline is ~14 MB, so the
   budget is generous; sustained growth toward the cap is the
   failure mode to catch.

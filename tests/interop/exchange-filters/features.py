@@ -41,9 +41,8 @@ def tables(c, rules, port, held):
             if hasattr(rules, 'accept'):
                 state = rules.accept(c, m, p, route, state)
             if state is not None:
-                rank = state, len(route['path']), route['med'], i
-                if hasattr(rules, 'rank'):
-                    rank = rules.rank(c, m, route, state)
+                rank = (rules.rank(c, m, route) if hasattr(rules, 'rank')
+                        else (len(route['path']), route['med'], i))
                 admitted[p] = rank, i, route
         if rules and port == 1179 and c.step == 'free' and m is c.members[0]:
             # BIRD's blocked import limit resets at explicit reload, not withdrawal.

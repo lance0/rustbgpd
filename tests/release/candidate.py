@@ -356,16 +356,18 @@ LABS = {
     "rtr-md5": (["bash", INTEROP / "scripts/test-rtr-tcp-md5.sh"], r"^RTR TCP MD5 receipt: all cases passed$"),
     "library-crates": ([*PY, INTEROP / "library-crates/run.py"], r"^test result: ok\. [1-9]\d* passed;"),
 }
-BIRD_LAB = ("python:3-slim", "bird:v2.19.3-m104")
+# Record the driver pins, not a second set of tags that can drift from them.
+MONITORING = runpy.run_path(str(HERE.parent / "interop/monitoring/images.py"))
+BIRD_LAB = ("python:3-slim", MONITORING["BIRD"])
 LAB_IMAGES = {
     "clear-f": ("ubuntu:24.04", "python:3.12-slim"),
     "write-recovery": ("python:3.12-slim",),
     "policy-reference": ("python:3.12-slim",),
     "documented-limits": ("python:3.12-slim",),
     "reload-matrix": ("python:3.12-slim",),
-    "monitoring": ("prom/prometheus:v3.15.0", "grafana/grafana:13.4.0", "ubuntu:26.04",
-                   "quay.io/frrouting/frr:10.7.1", "bird:v2.19.3-m104"),
-    "session-options": ("gobgp:v4.11.0-m104", "bird:v3.3.3-m101", "quay.io/frrouting/frr:10.7.1"),
+    "monitoring": MONITORING["IMAGES"],
+    "session-options": tuple(runpy.run_path(str(HERE.parent / "interop/session-options" / adapter))["IMAGE"]
+                             for adapter in ("gopeer.py", "bird.py", "frr.py")),
     "reflector-features": BIRD_LAB,
     "exchange-filters": BIRD_LAB,
     "exchange-features": BIRD_LAB,
