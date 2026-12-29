@@ -6,7 +6,11 @@
 //! `run_walk` checks the settings of a neighbor that stays. Here neighbors
 //! come and go: by reload, config transaction and API call, failed, undone,
 //! confirmed or not, and by a restart of the daemon.
+mod groups;
+mod owed;
 mod reference;
+mod retained;
+mod scoped;
 
 use super::*;
 use reference::{Event, Fixed, Range, Shape, View, World};
@@ -44,7 +48,8 @@ fn event(random: &mut Random) -> Event {
     match random.below(14) {
         0..=3 => Event::Connect,
         4 => Event::Exceed,
-        5 | 6 => Event::Close,
+        5 => Event::Close,
+        6 => Event::Reset,
         7 | 8 => Event::Drain(random.below(4) > 0),
         9 => Event::DrainAll(random.below(3) > 0),
         10 => Event::Enable,
@@ -169,7 +174,16 @@ impl Intent {
         progress: Arc<AtomicUsize>,
         settles: Duration,
     ) -> Self {
-        let initial = config(shape, false);
+        Self::with_config(config(shape, false), shape, now, progress, settles).await
+    }
+
+    async fn with_config(
+        initial: Config,
+        shape: Shape,
+        now: Seconds,
+        progress: Arc<AtomicUsize>,
+        settles: Duration,
+    ) -> Self {
         let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(initial.clone());
         let calls = take_calls(&mut mgr);
         add_neighbors(&mut mgr, &initial).await;
@@ -274,6 +288,28 @@ impl Intent {
                 self.link = Some(Link::connect(peers, &self.metrics, router(), routes));
             }
             Event::Close if up => self.link = None,
+            Event::Reset => {
+                use rustbgpd_api::peer_types::PeerLifecycleError;
+
+                let before = self.view().await?;
+                let reset = self
+                    .ask(|reply| PeerManagerCommand::ResetPeer {
+                        peer,
+                        reason: None,
+                        reply,
+                    })
+                    .await;
+                match (before, reset) {
+                    (None, Err(PeerLifecycleError::NotFound(_))) => return self.settle().await,
+                    (Some(view), Err(PeerLifecycleError::RestartRequired(_)))
+                        if view.held.is_some() =>
+                    {
+                        return self.settle().await;
+                    }
+                    (Some(view), Ok(())) if view.held.is_none() => {}
+                    (view, result) => return Err(format!("reset of {view:?}: {result:?}")),
+                }
+            }
             Event::Crash if up => {
                 self.call(move |mgr| {
                     mgr.test_record_session_crashes(&peer, 2);
@@ -575,6 +611,43 @@ fn an_address_keeps_what_the_operator_set_as_documented() {
     });
 }
 
+/// Only disabled dampening settings can be installed. Editing them must
+/// neither reset a session nor release a prefix-limit shutdown.
+#[test]
+fn disabled_dampening_edits_leave_the_operator_in_control() {
+    for event in [Event::Connect, Event::Exceed] {
+        on_paused_clock(SETTLE, async |progress, stuck| {
+            let mut walk = Box::pin(Intent::new(START, 0, progress, SETTLE)).await;
+            let mut next = config(START, false);
+            next.policy.route_flap_dampening =
+                Some(crate::config::RouteFlapDampeningConfig::default());
+            let history = async {
+                walk.event(event).await.unwrap();
+                walk.event(Event::Drain(true)).await.unwrap();
+                let daemon = &walk.daemon;
+                assert!(
+                    Box::pin(reload(
+                        &daemon.peers,
+                        &daemon.internal,
+                        &daemon.rib_tx,
+                        next
+                    ))
+                    .await
+                    .unwrap()
+                );
+                walk.settle().await.unwrap();
+                walk.event(Event::Enable).await.unwrap();
+                walk.event(Event::Connect).await.unwrap();
+            };
+            tokio::select! {
+                () = history => {}
+                () = stuck.notified() => panic!("dampening edit stuck after {event:?}"),
+            }
+            walk.daemon.rib_task.abort();
+        });
+    }
+}
+
 /// A change that succeeds.
 fn change(how: How, edit: Edit) -> Step {
     Step::Change {
@@ -591,6 +664,23 @@ fn replay(events: &[Event], rest: &[Step]) {
     let history: Vec<_> = events.chain(rest.iter().cloned()).collect();
     if let Err((at, error)) = walk(&history, SETTLE) {
         panic!("step {at} of {history:?}: {error}");
+    }
+}
+
+#[test]
+fn reset_preserves_a_drain_and_cannot_release_a_limit_hold() {
+    for event in [Event::Connect, Event::Exceed] {
+        replay(
+            &[event, Event::Drain(true)],
+            &[
+                change(How::Transaction, Edit::Range(Range::Narrow, true)),
+                Step::Event(Event::Reset),
+                Step::End(End::Abort),
+                Step::Event(Event::Connect),
+                Step::Event(Event::Enable),
+                Step::Event(Event::Connect),
+            ],
+        );
     }
 }
 

@@ -1622,6 +1622,49 @@ async fn range_setting_reload_keeps_dead_lettered_intent() {
     drop(next_client_stream);
 }
 
+/// Admission reopens at snapshot commit. The first reconnect cannot wait
+/// for the controller to finish publishing owners and settling limits.
+#[tokio::test]
+async fn reconnect_as_soon_as_rollback_reopens_the_wide_range() {
+    use crate::peer_manager::TransactionConfigScope::{Full, FullRestore};
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    let mut mgr = dynamic_test_manager();
+    let (addr, client) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, addr).await;
+    drop(client);
+
+    let wide = mgr.current_config.clone();
+    let mut candidate = wide.clone();
+    let mut narrow = wide.dynamic_neighbors[0].clone();
+    narrow.prefix = "127.0.0.0/24".into();
+    candidate.dynamic_neighbors.push(narrow);
+    let trial = mgr
+        .configured_owner_publication(Publication::Begin)
+        .await
+        .unwrap();
+    mgr.stage_transaction_config(candidate, Full).await.unwrap();
+    mgr.finish_snapshot_stage();
+    let (_, client) = accept_loopback_dynamic(&mut mgr).await;
+    assert_no_dead_lettered_intent(&mgr, addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, addr).await;
+    drop(client);
+
+    mgr.stage_transaction_config(wide, FullRestore)
+        .await
+        .unwrap();
+    let (reply, committed) = oneshot::channel();
+    let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::CommitConfigSnapshotStage { reply }))
+        .await;
+    committed.await.unwrap().unwrap();
+    let (_, _client) = accept_loopback_dynamic(&mut mgr).await;
+    assert_all_dead_lettered_intent(&mgr, addr);
+    Box::pin(mgr.finish_limit_trial(trial, true)).await;
+    assert_all_dead_lettered_intent(&mgr, addr);
+    assert!(mgr.dead_lettered_pending.is_empty());
+}
+
 #[tokio::test]
 async fn nested_range_does_not_inherit_dead_lettered_intent() {
     let mut mgr = dynamic_test_manager();

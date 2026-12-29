@@ -869,7 +869,11 @@ impl PeerManager {
                     .get(&peer_ip)
                     .is_some_and(|pending| {
                         pending.graceful_shutdown
-                            && pending.applies_to(Some(&accepted_dynamic_range), remote_asn)
+                            && pending.applies_to(
+                                Some(&accepted_dynamic_range),
+                                remote_asn,
+                                self.undoing_trial().is_some(),
+                            )
                     });
                 let tcp_ao_protected = tcp_ao_info.is_some();
                 if tcp_ao_protected != accepted_tcp_ao_keyring.is_some() {
