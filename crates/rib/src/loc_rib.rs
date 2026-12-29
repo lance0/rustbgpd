@@ -14,7 +14,9 @@ use rustbgpd_wire::{Origin, PathAttribute};
 // Aliased to the std name so the storage types read unchanged.
 
 use crate::PeerId;
-use crate::best_path::{best_path_cmp, best_path_cmp_ranked, compare_bgp_identifier, stale_rank};
+use crate::best_path::{
+    ValidationRanking, best_path_cmp, best_path_cmp_ranked, compare_bgp_identifier, selection_rank,
+};
 use crate::fast_hash::evpn::{Fingerprint, RouteIndex};
 use crate::fast_hash::{FastMap as HashMap, FastSet, ShardedMap};
 use crate::prefix_map::FamilyPrefixMap;
@@ -443,6 +445,9 @@ pub struct LocRib {
     /// insert/remove so per-family gauges never walk a table: IPv6 unicast,
     /// IPv6 `FlowSpec`, VPN-IPv6, IPv6 labeled unicast, and BGP-LS VPN.
     second_family: SecondFamilyCounts,
+    /// The one copy of `[rpki] rank_by_validation` in the RIB; every other
+    /// unicast ranking reads it from here.
+    validation_ranking: ValidationRanking,
 }
 
 /// Per-family-pair table sizes; see [`LocRib::family_lens`] and
@@ -520,7 +525,25 @@ impl LocRib {
             labeled_routes: ShardedMap::default(),
             rtc_routes: HashMap::default(),
             second_family: SecondFamilyCounts::default(),
+            validation_ranking: ValidationRanking::Off,
         }
+    }
+
+    /// Whether validation states take part in unicast selection.
+    #[must_use]
+    pub fn validation_ranking(&self) -> ValidationRanking {
+        self.validation_ranking
+    }
+
+    /// Set [`Self::validation_ranking`] before the first route: nothing
+    /// re-ranks prefixes that are already selected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a unicast route is already installed.
+    pub fn set_validation_ranking(&mut self, ranking: ValidationRanking) {
+        assert!(self.routes.is_empty(), "ranking is fixed at startup");
+        self.validation_ranking = ranking;
     }
 
     /// Recompute the best route for `prefix` from the given candidates.
@@ -531,11 +554,11 @@ impl LocRib {
         prefix: Prefix,
         candidates: impl Iterator<Item = &'a Route>,
     ) -> bool {
-        // Rank each candidate once, so the LLGR_STALE community scan runs
-        // N times rather than twice per comparison.
+        // Rank each candidate once rather than twice per comparison.
+        let ranking = self.validation_ranking;
         let best = candidates
             .filter(|route| crate::srv6::unicast_eligible(route))
-            .map(|route| (route, stale_rank(route)))
+            .map(|route| (route, selection_rank(route, ranking)))
             .min_by(|&(a, rank_a), &(b, rank_b)| best_path_cmp_ranked(a, rank_a, b, rank_b))
             .map(|(route, _)| route.clone());
 
@@ -551,11 +574,12 @@ impl LocRib {
             // `recompute_evpn` payload comparison below.
             let previous = self.routes.get(&prefix);
             let changed = previous.is_none_or(|(old, _)| {
-                best_path_cmp(old, &new_best) != std::cmp::Ordering::Equal
+                best_path_cmp(old, &new_best, ranking) != std::cmp::Ordering::Equal
                     // A full pass also publishes retention status (BMP and hold release).
                     || old.is_stale != new_best.is_stale
                     || old.is_llgr_stale != new_best.is_llgr_stale
-                    // Valid and Unknown tie, but export policy can distinguish them.
+                    // Export policy can tell apart states that tie in selection.
+                    || old.validation_state != new_best.validation_state
                     || old.aspa_state != new_best.aspa_state
                     || old.next_hop != new_best.next_hop
                     || old.link_local_next_hop != new_best.link_local_next_hop
@@ -5672,7 +5696,10 @@ mod tests {
             for replacement in [community, as_path] {
                 assert_ne!(baseline.attributes, replacement.attributes);
                 assert_eq!(baseline.next_hop, replacement.next_hop);
-                assert_eq!(best_path_cmp(&baseline, &replacement), Ordering::Equal);
+                assert_eq!(
+                    best_path_cmp(&baseline, &replacement, ValidationRanking::Off),
+                    Ordering::Equal
+                );
                 let mut loc = LocRib::new();
                 assert!(loc.recompute(baseline.prefix, [&baseline].into_iter()));
                 assert!(

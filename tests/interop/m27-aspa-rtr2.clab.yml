@@ -7,7 +7,7 @@
 # Two FRR peers advertise routes with different AS_PATHs to exercise
 # all three ASPA states.  Both advertise 172.16.0.0/24 — one with
 # ASPA-valid path, the other ASPA-invalid — to prove best-path prefers
-# Valid over Invalid at step 0.7.
+# Valid over Invalid at step 0.7, which rank_by_validation enables.
 #
 # Usage:
 #   containerlab deploy -t tests/interop/m27-aspa-rtr2.clab.yml

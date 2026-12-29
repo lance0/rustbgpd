@@ -13,6 +13,7 @@ pub(super) struct Input {
     pub export: bool,
     pub draining: bool,
     pub long_stale: Option<u8>,
+    pub ranking: ValidationRanking,
 }
 
 fn attributes(source: u8, id: u8, stale: bool, mut tags: Vec<u32>) -> Vec<PathAttribute> {
@@ -50,15 +51,12 @@ fn attributes(source: u8, id: u8, stale: bool, mut tags: Vec<u32>) -> Vec<PathAt
 impl Input {
     pub fn expected(&self, id: u8) -> Table {
         let mut rows = Table::new();
-        if id >= 8 {
-            if id == 9 {
-                insert(
-                    &mut rows,
-                    backbone(),
-                    &canonical(attributes(8, id, false, vec![0xfc00_0001])),
-                );
-            }
-            return rows;
+        if id == 9 {
+            insert(
+                &mut rows,
+                backbone(),
+                &canonical(attributes(8, id, false, vec![0xfc00_0001])),
+            );
         }
         if (3..=5).contains(&id) {
             // RFC 4684: local /0 wins over any learned /0. Interest is
@@ -95,19 +93,30 @@ impl Input {
                 insert(&mut rows, mp, &canonical(attrs));
             }
         }
-        // All paths tie through interior cost. Ordinary GR does not change
-        // rank. RFC 9494 puts long-lived stale paths behind every fresh one.
+        // Ordinary GR does not change rank. RFC 9494 puts long-lived stale
+        // paths behind every fresh one. For unicast, RPKI precedes LOCAL_PREF
+        // only with ranking on; LOCAL_PREF always counts.
         let mut winners = BTreeMap::new();
         for (&(kind, rd, source), &version) in &self.paths {
-            let candidate = (self.long_stale == Some(source), source, version);
+            let stale = self.long_stale == Some(source);
+            let (rpki, rest) = if kind == validation::KIND {
+                validation::preference(rd, source, version, self.ranking)
+            } else {
+                (0, 0)
+            };
+            let candidate = (stale, rpki, rest, source, version);
             let best = winners.entry((kind, rd)).or_insert(candidate);
             *best = (*best).min(candidate);
         }
-        for ((kind, rd), (stale, source, version)) in winners {
-            if source == id {
+        for ((kind, rd), (stale, _, _, source, version)) in winners {
+            if source == id || (id == 3 && kind == validation::KIND) {
                 continue;
             }
             let mp = fixtures::reach(kind, rd, source, version);
+            let family = (mp.afi, mp.safi);
+            if !families(id).contains(&family) {
+                continue;
+            }
             let targeted = matches!(mp.safi, Safi::MplsVpn | Safi::Evpn);
             if targeted
                 && (3..=5).contains(&id)
@@ -126,7 +135,11 @@ impl Input {
             if self.draining && id == 6 {
                 tags.push(rustbgpd_wire::COMMUNITY_GRACEFUL_SHUTDOWN);
             }
-            let mut attrs = attributes(source, id, stale, tags);
+            let mut attrs = if kind == validation::KIND {
+                validation::attributes(source, id, stale, tags, version)
+            } else {
+                attributes(source, id, stale, tags)
+            };
             if targeted {
                 attrs.push(PathAttribute::ExtendedCommunities(vec![
                     ExtendedCommunity::new(0x0002_fde8_0000_0000 | u64::from(version)),

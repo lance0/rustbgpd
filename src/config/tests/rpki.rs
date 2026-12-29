@@ -412,6 +412,108 @@ fn rpki_limits_toml(rpki_fields: &str) -> String {
 }
 
 #[test]
+fn rank_by_validation_is_off_unless_set() {
+    use rustbgpd_rib::ValidationRanking;
+    let ranking = |toml: &str| parse(toml).unwrap().validation_ranking();
+    assert_eq!(ranking(valid_toml()), ValidationRanking::Off, "no [rpki]");
+    assert_eq!(ranking(&rpki_toml("")), ValidationRanking::Off);
+    assert_eq!(
+        ranking(&rpki_limits_toml("rank_by_validation = true")),
+        ValidationRanking::On
+    );
+}
+
+/// Validation state that nothing uses is reported, and each thing that would
+/// use it, or a daemon that passes nothing on, silences the report.
+#[test]
+fn unused_validation_state_is_noticed() {
+    let unused = |toml: &str| parse(toml).unwrap().validation_state_is_unused();
+    let neighbor = |chain: &str| {
+        format!("\n[[neighbors]]\naddress = \"10.9.0.2\"\nremote_asn = 65009\n{chain}\n")
+    };
+    let definitions = |matcher: &str| {
+        format!(
+            "\n[policy.definitions.check]\n[[policy.definitions.check.statements]]\n\
+             action = \"deny\"\n{matcher}\n\
+             [policy.definitions.none]\ndefault_action = \"deny\"\n"
+        )
+    };
+    let invalid = "match_rpki_validation = \"invalid\"";
+    let import = "import_policy_chain = [\"check\"]";
+    let export = "export_policy_chain = [\"check\"]";
+    let silent = "export_policy_chain = [\"none\"]";
+    let with = |rpki: &str, matcher: &str, chain: &str| {
+        unused(&(rpki_limits_toml(rpki) + &neighbor(chain) + &definitions(matcher)))
+    };
+    assert!(with("", invalid, ""), "defined, not attached");
+    assert!(with("", "match_local_pref_ge = 5", import));
+    assert!(!with("rank_by_validation = true", invalid, ""));
+    assert!(!with("", invalid, import));
+    assert!(!with("", invalid, export));
+    assert!(!with("", "match_aspa_validation = \"invalid\"", import));
+    assert!(!with("", invalid, silent), "a collector");
+    let collector = include_str!("../../../examples/route-collector/config.toml");
+    let collector: Config = toml::from_str(collector).unwrap();
+    assert!(!collector.validation_state_is_unused());
+    assert!(!unused(&rpki_toml("")), "no neighbor");
+    assert!(!unused(valid_toml()), "no cache");
+
+    let two = |second: &str| {
+        let second = neighbor(second).replace("10.9.0.2", "10.9.0.3");
+        unused(&(rpki_toml("") + &neighbor(silent) + &second + &definitions(invalid)))
+    };
+    assert!(two(""), "one of them exports");
+    assert!(!two(import), "one of them checks");
+
+    let range = |chain: &str| {
+        let range = format!(
+            "\n[peer_groups.members]\n{chain}\n[[dynamic_neighbors]]\n\
+             prefix = \"10.8.0.0/24\"\npeer_group = \"members\"\nremote_asn = 0\n"
+        );
+        unused(&(rpki_toml("") + &range + &definitions(invalid)))
+    };
+    assert!(range(""));
+    assert!(!range(import), "a range's group imports it");
+}
+
+/// The hosting-provider example has a cache and rejects Invalid routes by
+/// origin and path in its effective import policy, so the cache is not unused.
+#[test]
+fn hosting_provider_example_rejects_invalid_origin_and_path() {
+    use rustbgpd_policy::ir::{ValidationDimension, ValidationDisposition};
+    let config: Config = toml::from_str(include_str!(
+        "../../../examples/hosting-provider/config.toml"
+    ))
+    .unwrap();
+    assert!(!config.validation_state_is_unused());
+    let mut checked = 0;
+    for neighbor in &config.neighbors {
+        let chains = config
+            .effective_policy_for_neighbor(neighbor, false)
+            .unwrap();
+        let import = chains
+            .import
+            .as_ref()
+            .expect("hosting-provider import chain");
+        for dimension in [ValidationDimension::Rpki, ValidationDimension::Aspa] {
+            assert_eq!(
+                import
+                    .compiled()
+                    .invalid_validation_disposition(dimension, &mut 0, 100_000),
+                ValidationDisposition::Enforced,
+                "{} does not reject every {dimension:?} Invalid route",
+                neighbor.label()
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(
+        checked, 2,
+        "the example's two edge sessions were not checked"
+    );
+}
+
+#[test]
 fn rpki_record_limits_default_and_parse() {
     let config = parse(&rpki_toml("")).unwrap();
     let rpki = config.rpki.as_ref().unwrap();

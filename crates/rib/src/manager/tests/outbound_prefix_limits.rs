@@ -4250,3 +4250,99 @@ fn staged_limit_before_a_late_session_aborts_to_the_full_table() {
         assert_eq!(ipv4_row(&manager, peer).usage, 4, "{mode:?}");
     }
 }
+
+/// The outbound limit is reported on `prefix_admission` whichever route is
+/// the best path. With ranking off the policy-denied Invalid path is best;
+/// with ranking on the Valid path is best and the limit is the only stop.
+#[test]
+fn export_explain_prefix_admission_follows_validation_ranking() {
+    use crate::update::{ExplainDecision, OUTBOUND_PREFIX_LIMIT_REACHED};
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32);
+    let denied = Ipv4Addr::new(192, 0, 2, 114);
+    let permitted = Ipv4Addr::new(192, 0, 2, 115);
+    let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+    for (ranking, winner) in [
+        (crate::ValidationRanking::Off, denied),
+        (crate::ValidationRanking::On, permitted),
+    ] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_validation_ranking(ranking);
+        let mut policy = deny_default_prefix_chain();
+        let entry = &mut policy.policies[0].policy.entries[0];
+        entry.prefix = None;
+        entry.match_rpki_validation = Some(RpkiValidation::Invalid);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            peer,
+            session_id: 0,
+            peer_asn: 65_000,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx,
+            export_policy: Some(policy),
+            sendable_families: ipv4_sendable(),
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: add_path_limits(ipv4_sendable(), 2),
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        });
+        let eor = outbound_rx
+            .try_recv()
+            .map(delivered)
+            .expect("registration end-of-rib");
+        assert_eq!(eor.end_of_rib, ipv4_sendable());
+        set_ipv4_limit(&mut manager, peer, 1);
+        manager.handle_rpki_cache_update(
+            Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: prefix.addr.into(),
+                prefix_len: prefix.len,
+                max_len: prefix.len,
+                origin_asn: 65005,
+            }])),
+            None,
+        );
+        announce(
+            &mut manager,
+            peer_v4(Ipv4Addr::new(192, 0, 2, 113)),
+            source_routes(Ipv4Addr::new(192, 0, 2, 113), &[9]),
+        );
+        let denied_route = make_multipath_route(prefix, denied, vec![65001, 65003], 200);
+        let permitted_route = make_multipath_route(prefix, permitted, vec![65001, 65005], 100);
+        announce(&mut manager, peer_v4(denied), vec![denied_route]);
+        announce(&mut manager, peer_v4(permitted), vec![permitted_route]);
+        let explanation = explain_export(&mut manager, peer, Prefix::V4(prefix));
+        assert_eq!(explanation.route_peer, Some(peer_v4(winner)), "{ranking:?}");
+        assert_eq!(explanation.decision, ExplainDecision::Deny, "{ranking:?}");
+        let admission = explanation
+            .prefix_admission
+            .as_ref()
+            .expect("the full limit is reported separately");
+        assert_eq!(admission.code, OUTBOUND_PREFIX_LIMIT_REACHED, "{ranking:?}");
+        if ranking == crate::ValidationRanking::Off {
+            assert_eq!(explanation.reasons[0].code, "policy_denied", "{ranking:?}");
+            assert_eq!(explanation.deny_validation, ["rpki_invalid"], "{ranking:?}");
+        } else {
+            assert_eq!(
+                explanation.reasons[0].code, OUTBOUND_PREFIX_LIMIT_REACHED,
+                "{ranking:?}"
+            );
+            assert_eq!(
+                explanation.gates.last().unwrap().gate,
+                "outbound_prefix_limit",
+                "{ranking:?}"
+            );
+            assert_eq!(
+                explanation.deny_validation,
+                Vec::<String>::new(),
+                "{ranking:?}"
+            );
+        }
+    }
+}

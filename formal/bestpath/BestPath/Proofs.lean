@@ -29,13 +29,13 @@ instance cmp_total_preorder (ss : List Step) : TransCmp (cmp ss) where
       · exact .inr ⟨TransCmp.eq_trans h₁ h₂, ih k₁ k₂⟩
 
 /-- The same statement without the type class, for the real decision order. -/
-theorem order_total_preorder (f : Family) (orr : Bool) (a b c : Route) :
-    let le a b := (cmp (order f orr) a b).isLE
+theorem order_total_preorder (f : Family) (validation orr : Bool) (a b c : Route) :
+    let le a b := (cmp (order f validation orr) a b).isLE
     le a a ∧ (le a b ∨ le b a) ∧ (le a b → le b c → le a c) := by
   refine ⟨ReflCmp.isLE_rfl, ?_, TransCmp.isLE_trans⟩
-  have h : cmp (order f orr) b a = (cmp (order f orr) a b).swap := OrientedCmp.eq_swap
+  have h : cmp (order f validation orr) b a = (cmp (order f validation orr) a b).swap := OrientedCmp.eq_swap
   simp only [h]
-  cases cmp (order f orr) a b <;> simp
+  cases cmp (order f validation orr) a b <;> simp
 
 /-! ## The final tie-break -/
 
@@ -65,8 +65,8 @@ theorem cmp_order_append (ss ts : List Step) (a b : Route) :
   | cons s ss ih => simp [cmp, ih, Ordering.then_assoc]
 
 /-- Only two paths with one endpoint, path identifier and handle can tie. -/
-theorem tie_same_identity {f : Family} {orr : Bool} {a b : Route}
-    (h : cmp (order f orr) a b = .eq) :
+theorem tie_same_identity {f : Family} {validation orr : Bool} {a b : Route}
+    (h : cmp (order f validation orr) a b = .eq) :
     a.endpoint = b.endpoint ∧ a.pathId = b.pathId ∧ a.handle = b.handle := by
   rw [cmp_eq_iff] at h
   have hp := h .peer (by simp [order])
@@ -77,15 +77,15 @@ theorem tie_same_identity {f : Family} {orr : Bool} {a b : Route}
 
 /-- When every earlier step ties, the endpoint decides, then the path
 identifier, then the stable handle of two live neighbors on one endpoint. -/
-theorem final_tie_break {f : Family} {orr : Bool} {a b : Route}
-    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s) :
-    cmp (order f orr) a b =
+theorem final_tie_break {f : Family} {validation orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f validation orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s) :
+    cmp (order f validation orr) a b =
       (compare a.endpoint.key b.endpoint.key).then
         ((compare (a.pathId : Int) b.pathId).then (compare (a.handle : Int) b.handle)) := by
-  have split : ∃ ss, order f orr = ss ++ [.peer, .pathId, .handle] ∧
+  have split : ∃ ss, order f validation orr = ss ++ [.peer, .pathId, .handle] ∧
       .peer ∉ ss ∧ .pathId ∉ ss ∧ .handle ∉ ss := by
-    refine ⟨(order f orr).dropLast.dropLast.dropLast, ?_⟩
-    cases f <;> cases orr <;> decide
+    refine ⟨(order f validation orr).dropLast.dropLast.dropLast, ?_⟩
+    cases f <;> cases validation <;> cases orr <;> decide
   obtain ⟨ss, hs, hp, hi, hh⟩ := split
   have hss : cmp ss a b = .eq := (cmp_eq_iff ..).mpr fun s hm =>
     h s (by simp [hs, hm]) (fun e => hp (e ▸ hm)) (fun e => hi (e ▸ hm))
@@ -97,20 +97,20 @@ theorem final_tie_break {f : Family} {orr : Bool} {a b : Route}
   simp [cmp, Route.key, single]
 
 /-- For two IPv4 neighbors that is the numerically lower address. -/
-theorem lower_address_wins {f : Family} {orr : Bool} {a b : Route}
-    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
+theorem lower_address_wins {f : Family} {validation orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f validation orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
     (ha : a.endpoint.v6 = b.endpoint.v6) (hlt : a.endpoint.addr < b.endpoint.addr) :
-    cmp (order f orr) a b = .lt := by
+    cmp (order f validation orr) a b = .lt := by
   rw [final_tie_break h]
   have : compare (a.endpoint.addr : Int) (b.endpoint.addr : Int) = .lt :=
     Int.compare_eq_lt.mpr (by omega)
   simp [Endpoint.key, List.compare_eq_compareLex, ha, this]
 
 /-- For two paths of one neighbor it is the lower path identifier. -/
-theorem lower_path_id_wins {f : Family} {orr : Bool} {a b : Route}
-    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
+theorem lower_path_id_wins {f : Family} {validation orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f validation orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
     (he : a.endpoint = b.endpoint) (hlt : a.pathId < b.pathId) :
-    cmp (order f orr) a b = .lt := by
+    cmp (order f validation orr) a b = .lt := by
   rw [final_tie_break h, he]
   have hp : compare (a.pathId : Int) (b.pathId : Int) = .lt :=
     Int.compare_eq_lt.mpr (by omega)
@@ -118,10 +118,10 @@ theorem lower_path_id_wins {f : Family} {orr : Bool} {a b : Route}
 
 /-- Two handles of one endpoint with the same path identifier order by the
 lower stable handle. -/
-theorem lower_handle_wins {f : Family} {orr : Bool} {a b : Route}
-    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
+theorem lower_handle_wins {f : Family} {validation orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f validation orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
     (he : a.endpoint = b.endpoint) (hi : a.pathId = b.pathId) (hlt : a.handle < b.handle) :
-    cmp (order f orr) a b = .lt := by
+    cmp (order f validation orr) a b = .lt := by
   rw [final_tie_break h, he, hi]
   have hh : compare (a.handle : Int) (b.handle : Int) = .lt :=
     Int.compare_eq_lt.mpr (by omega)
@@ -146,21 +146,21 @@ theorem cmp_key_eq {a a' b b' : Route} (ss : List Step)
 
 /-- Changing either route's ordinary GR-stale flag leaves every comparison
 unchanged, including when the flag is set on only one side. -/
-theorem cmp_stale_neutral (f : Family) (orr : Bool) (a b : Route) (sa sb : Bool) :
-    cmp (order f orr) { a with stale := sa } { b with stale := sb } =
-      cmp (order f orr) a b :=
-  cmp_key_eq (order f orr) (fun s => key_stale_neutral s a sa)
+theorem cmp_stale_neutral (f : Family) (validation orr : Bool) (a b : Route) (sa sb : Bool) :
+    cmp (order f validation orr) { a with stale := sa } { b with stale := sb } =
+      cmp (order f validation orr) a b :=
+  cmp_key_eq (order f validation orr) (fun s => key_stale_neutral s a sa)
     (fun s => key_stale_neutral s b sb)
 
-theorem best_stale_neutral (f : Family) (orr : Bool) (l : List Route) (b : Bool) :
-    best (order f orr) (l.map fun r => { r with stale := b }) =
-      (best (order f orr) l).map fun r => { r with stale := b } := by
+theorem best_stale_neutral (f : Family) (validation orr : Bool) (l : List Route) (b : Bool) :
+    best (order f validation orr) (l.map fun r => { r with stale := b }) =
+      (best (order f validation orr) l).map fun r => { r with stale := b } := by
   have fold : ∀ (rs : List Route) (x : Route),
       (rs.map fun r => { r with stale := b }).foldl
-          (fun acc r => if cmp (order f orr) r acc = .lt then r else acc)
+          (fun acc r => if cmp (order f validation orr) r acc = .lt then r else acc)
           { x with stale := b } =
         { (rs.foldl
-          (fun acc r => if cmp (order f orr) r acc = .lt then r else acc) x)
+          (fun acc r => if cmp (order f validation orr) r acc = .lt then r else acc) x)
           with stale := b } := by
     intro rs
     induction rs with
@@ -168,11 +168,11 @@ theorem best_stale_neutral (f : Family) (orr : Bool) (l : List Route) (b : Bool)
     | cons y rs ih =>
       intro x
       simp only [List.map_cons, List.foldl_cons]
-      have hcmp : cmp (order f orr) { y with stale := b } { x with stale := b } =
-          cmp (order f orr) y x :=
-        cmp_stale_neutral f orr y x b b
+      have hcmp : cmp (order f validation orr) { y with stale := b } { x with stale := b } =
+          cmp (order f validation orr) y x :=
+        cmp_stale_neutral f validation orr y x b b
       rw [hcmp]
-      by_cases h : cmp (order f orr) y x = .lt
+      by_cases h : cmp (order f validation orr) y x = .lt
       · simp only [h, ite_true]
         exact ih y
       · simp only [h, ite_false]
@@ -193,11 +193,11 @@ theorem not_least_preferred_key_eq {a b : Route} (ha : ¬ a.leastPreferred)
 
 /-- A GR-stale route and a fresh route that tie on every earlier step reach the
 same endpoint, path identifier and handle tie-break as two fresh routes. -/
-theorem stale_tie_break_matches_fresh {f : Family} {orr : Bool} {a b : Route}
+theorem stale_tie_break_matches_fresh {f : Family} {validation orr : Bool} {a b : Route}
     (ha : ¬ a.leastPreferred) (hb : ¬ b.leastPreferred)
-    (h : ∀ s ∈ order f orr, s ≠ .leastPreferred → s ≠ .peer → s ≠ .pathId →
+    (h : ∀ s ∈ order f validation orr, s ≠ .leastPreferred → s ≠ .peer → s ≠ .pathId →
       s ≠ .handle → a.key s = b.key s) :
-    cmp (order f orr) a b =
+    cmp (order f validation orr) a b =
       (compare a.endpoint.key b.endpoint.key).then
         ((compare (a.pathId : Int) b.pathId).then (compare (a.handle : Int) b.handle)) := by
   apply final_tie_break
@@ -206,6 +206,56 @@ theorem stale_tie_break_matches_fresh {f : Family} {orr : Bool} {a b : Route}
   · subst hl
     exact not_least_preferred_key_eq ha hb
   · exact h s hs hl hp hi hh
+
+private def sample : Route where
+  handle := 1; endpoint := ⟨false, 0x0a000001, none⟩; pathId := 0; kind := .ebgp; routerId := 1
+  stale := false; llgrStale := false; llgrCommunity := false; rpki := .notFound; aspa := .unknown
+  localPref := none; asPath := none; origin := none; med := none; originatorId := none
+  clusterList := none; cost := none; srv6Usable := true
+
+/-! ## Validation states do not affect rank unless the operator asks -/
+
+/-- What an RPKI cache can change about a route: only its two verdicts. -/
+def Route.revalidated (r : Route) (rpki : Route → Rpki) (aspa : Route → Aspa) : Route :=
+  { r with rpki := rpki r, aspa := aspa r }
+
+/-- With `rank_by_validation` off, any change of any candidate's verdicts leaves
+the selected route in place: a cache that connects, changes or disappears moves
+no best path. -/
+theorem best_validation_neutral (f : Family) (orr : Bool) (l : List Route)
+    (rpki : Route → Rpki) (aspa : Route → Aspa) :
+    best (order f false orr) (l.map (·.revalidated rpki aspa)) =
+      (best (order f false orr) l).map (·.revalidated rpki aspa) := by
+  have hcmp : ∀ a b : Route,
+      cmp (order f false orr) (a.revalidated rpki aspa) (b.revalidated rpki aspa) =
+        cmp (order f false orr) a b := by
+    intro a b
+    simp [order, cmp, cmp_order_append, Route.revalidated, Route.key, Route.leastPreferredTier,
+      Route.leastPreferred, Route.asPathLen, Route.identifier]
+    cases orr <;> rfl
+  have fold : ∀ (rs : List Route) (x : Route),
+      (rs.map (·.revalidated rpki aspa)).foldl
+          (fun acc r => if cmp (order f false orr) r acc = .lt then r else acc)
+          (x.revalidated rpki aspa) =
+        (rs.foldl (fun acc r => if cmp (order f false orr) r acc = .lt then r else acc)
+          x).revalidated rpki aspa := by
+    intro rs
+    induction rs with
+    | nil => intro x; rfl
+    | cons y rs ih =>
+      intro x
+      simp only [List.map_cons, List.foldl_cons, hcmp]
+      split <;> exact ih _
+  cases l with
+  | nil => rfl
+  | cons x rs => simp only [best, List.map_cons, Option.map_some, fold rs x]
+
+/-- With it on, a proven difference decides before `LOCAL_PREF`. -/
+theorem validation_ranks_before_local_pref : ∃ a b : Route,
+    a.rpki = .valid ∧ b.rpki = .invalid ∧ ∀ orr,
+      cmp (order .unicast true orr) a b = .lt ∧ cmp (order .unicast false orr) a b = .gt :=
+  ⟨{ sample with rpki := .valid }, { sample with handle := 2, rpki := .invalid, localPref := some 200 }, rfl, rfl, by
+    intro orr; cases orr <;> decide⟩
 
 /-! ## LLGR stale paths remain least preferred -/
 
@@ -220,33 +270,33 @@ theorem llgr_community_least_preferred (r : Route) (h : r.llgrCommunity) :
 
 /-- A least-preferred path loses at the first comparison step to a path that is
 not least preferred. -/
-theorem least_preferred_loses {f : Family} {orr : Bool} {a b : Route}
+theorem least_preferred_loses {f : Family} {validation orr : Bool} {a b : Route}
     (ha : a.leastPreferred) (hb : ¬ b.leastPreferred) :
-    cmp (order f orr) b a = .lt := by
+    cmp (order f validation orr) b a = .lt := by
   have h01 : compare (0 : Int) 1 = .lt := by decide
   simp [order, cmp, Route.key, Route.leastPreferredTier, ha, hb, h01]
 
 /-- A locally LLGR-stale path loses at the first comparison step to a path that
 is neither locally LLGR-stale nor carrying `LLGR_STALE`. -/
-theorem llgr_stale_loses {f : Family} {orr : Bool} {a b : Route}
+theorem llgr_stale_loses {f : Family} {validation orr : Bool} {a b : Route}
     (ha : a.llgrStale) (hb : ¬ b.llgrStale) (hc : ¬ b.llgrCommunity) :
-    cmp (order f orr) b a = .lt :=
+    cmp (order f validation orr) b a = .lt :=
   least_preferred_loses (llgr_stale_least_preferred a ha)
     (by simp [Route.leastPreferred, hb, hc])
 
 /-- A path carrying only the received `LLGR_STALE` community loses at the first
 comparison step to a path without least-preferred state. -/
-theorem llgr_community_loses {f : Family} {orr : Bool} {a b : Route}
+theorem llgr_community_loses {f : Family} {validation orr : Bool} {a b : Route}
     (ha : a.llgrCommunity) (hb : ¬ b.llgrStale) (hc : ¬ b.llgrCommunity) :
-    cmp (order f orr) b a = .lt :=
+    cmp (order f validation orr) b a = .lt :=
   least_preferred_loses (llgr_community_least_preferred a ha)
     (by simp [Route.leastPreferred, hb, hc])
 
 /-- When both paths are least preferred, normal tie-breaking decides between
 them. -/
-theorem least_preferred_tie_falls_through {f : Family} {orr : Bool} {a b : Route}
+theorem least_preferred_tie_falls_through {f : Family} {validation orr : Bool} {a b : Route}
     (ha : a.leastPreferred) (hb : b.leastPreferred) :
-    cmp (order f orr) a b = cmp ((order f orr).tail) a b := by
+    cmp (order f validation orr) a b = cmp ((order f validation orr).tail) a b := by
   simp [order, cmp, Route.key, Route.leastPreferredTier, ha, hb]
 
 /-! ## Selection returns a minimum, whatever the arrival order -/
@@ -299,18 +349,18 @@ theorem isBest_tie {ss : List Step} {l l' : List Route} {a b : Route}
 def Distinct (l : List Route) : Prop :=
   ∀ a ∈ l, ∀ b ∈ l, a.id = b.id → a = b
 
-theorem isBest_unique {f : Family} {orr : Bool} {l : List Route} {a b : Route}
-    (hd : Distinct l) (ha : IsBest (order f orr) l a) (hb : IsBest (order f orr) l b) : a = b :=
+theorem isBest_unique {f : Family} {validation orr : Bool} {l : List Route} {a b : Route}
+    (hd : Distinct l) (ha : IsBest (order f validation orr) l a) (hb : IsBest (order f validation orr) l b) : a = b :=
   have ⟨_, hi, hh⟩ := tie_same_identity (isBest_tie (fun _ => Iff.rfl) ha hb)
   hd a ha.1 b hb.1 (Prod.ext hh hi)
 
 /-- Permuting the candidates selects the same route. -/
-theorem best_order_independent {f : Family} {orr : Bool} {l l' : List Route}
-    (hd : Distinct l) (hp : l.Perm l') : best (order f orr) l = best (order f orr) l' := by
-  cases ha : best (order f orr) l with
+theorem best_order_independent {f : Family} {validation orr : Bool} {l l' : List Route}
+    (hd : Distinct l) (hp : l.Perm l') : best (order f validation orr) l = best (order f validation orr) l' := by
+  cases ha : best (order f validation orr) l with
   | none => rw [best_eq_none] at ha; subst ha; simp [List.nil_perm.mp hp, best]
   | some a =>
-    cases hb : best (order f orr) l' with
+    cases hb : best (order f validation orr) l' with
     | none => rw [best_eq_none] at hb; subst hb; simp [List.perm_nil.mp hp, best] at ha
     | some b =>
       have hb := best_isBest hb
@@ -323,12 +373,12 @@ theorem best_order_independent {f : Family} {orr : Bool} {l l' : List Route}
 least the paths it announced, at most the paths now held. Unicast passes every
 path of the sending neighbor, VPN and labeled unicast the changed paths, and a
 withdraw-only UPDATE passes none. -/
-theorem challenge_isBest {f : Family} {orr : Bool} {l ch : List Route} {u : Update} {stored : Route}
-    (hs : IsBest (order f orr) (l.filter (eligible f)) stored)
+theorem challenge_isBest {f : Family} {validation orr : Bool} {l ch : List Route} {u : Update} {stored : Route}
+    (hs : IsBest (order f validation orr) (l.filter (eligible f)) stored)
     (hu : ¬ u.touches stored.id)
     (hlow : ∀ r ∈ u.announce, eligible f r → r ∈ ch)
     (hhigh : ∀ r ∈ ch, r ∈ (u.apply l).filter (eligible f)) :
-    IsBest (order f orr) ((u.apply l).filter (eligible f)) (challenge (order f orr) stored ch) := by
+    IsBest (order f validation orr) ((u.apply l).filter (eligible f)) (challenge (order f validation orr) stored ch) := by
   have hm : stored ∈ (u.apply l).filter (eligible f) := by
     have := hs.1
     simp only [Update.apply, List.mem_filter, List.mem_append] at this ⊢
@@ -340,14 +390,14 @@ theorem challenge_isBest {f : Family} {orr : Bool} {l ch : List Route} {u : Upda
     · exact .inl ⟨hr.1, he⟩
     · exact .inr (hlow r hr he)
   unfold challenge
-  cases hb : best (order f orr) ch with
+  cases hb : best (order f validation orr) ch with
   | none =>
     rw [best_eq_none] at hb
     subst hb
     exact ⟨hm, fun r hr => hs.2 r ((hc r hr).resolve_right (by simp))⟩
   | some c =>
     have hb := best_isBest hb
-    by_cases hlt : cmp (order f orr) c stored = .lt
+    by_cases hlt : cmp (order f validation orr) c stored = .lt
     · simp only [hlt, ite_true]
       refine ⟨hhigh c hb.1, fun r hr => ?_⟩
       rcases hc r hr with hr | hr
@@ -358,21 +408,21 @@ theorem challenge_isBest {f : Family} {orr : Bool} {l ch : List Route} {u : Upda
       rcases hc r hr with hr | hr
       · exact hs.2 r hr
       · refine TransCmp.isLE_trans ?_ (hb.2 r hr)
-        have : cmp (order f orr) stored c = (cmp (order f orr) c stored).swap := OrientedCmp.eq_swap
+        have : cmp (order f validation orr) stored c = (cmp (order f validation orr) c stored).swap := OrientedCmp.eq_swap
         rw [this]
-        cases hc : cmp (order f orr) c stored <;> simp_all
+        cases hc : cmp (order f validation orr) c stored <;> simp_all
 
 /-- So the shortcut selects what a full scan selects. -/
-theorem challenge_eq_full_scan {f : Family} {orr : Bool} {l ch : List Route} {u : Update}
+theorem challenge_eq_full_scan {f : Family} {validation orr : Bool} {l ch : List Route} {u : Update}
     {stored : Route} (hd : Distinct (u.apply l))
-    (hs : best (order f orr) (l.filter (eligible f)) = some stored)
+    (hs : best (order f validation orr) (l.filter (eligible f)) = some stored)
     (hu : ¬ u.touches stored.id)
     (hlow : ∀ r ∈ u.announce, eligible f r → r ∈ ch)
     (hhigh : ∀ r ∈ ch, r ∈ (u.apply l).filter (eligible f)) :
-    best (order f orr) ((u.apply l).filter (eligible f)) =
-      some (challenge (order f orr) stored ch) := by
+    best (order f validation orr) ((u.apply l).filter (eligible f)) =
+      some (challenge (order f validation orr) stored ch) := by
   have h := challenge_isBest (best_isBest hs) hu hlow hhigh
-  cases hb : best (order f orr) ((u.apply l).filter (eligible f)) with
+  cases hb : best (order f validation orr) ((u.apply l).filter (eligible f)) with
   | none => rw [best_eq_none] at hb; rw [hb] at h; exact absurd h.1 (by simp)
   | some b =>
     refine congrArg some (isBest_unique ?_ (best_isBest hb) h)
@@ -421,21 +471,15 @@ theorem run_distinct {us : List Update}
 
 /-! ## What does not hold -/
 
-private def sample : Route where
-  handle := 1; endpoint := ⟨false, 0x0a000001, none⟩; pathId := 0; kind := .ebgp; routerId := 1
-  stale := false; llgrStale := false; llgrCommunity := false; rpki := .notFound; aspa := .unknown
-  localPref := none; asPath := none; origin := none; med := none; originatorId := none
-  clusterList := none; cost := none; srv6Usable := true
-
 /-- Two live handles on one endpoint (a superseded session and its successor)
 are ordered by the immutable handle after the path identifier: the lower
 handle wins in either arrival order. -/
 theorem superseded_handles_order : ∃ a b : Route,
-    a.handle ≠ b.handle ∧ a.endpoint = b.endpoint ∧ a.pathId = b.pathId ∧ ∀ f orr,
-      cmp (order f orr) a b = .lt ∧ cmp (order f orr) b a = .gt ∧
-      best (order f orr) [a, b] = some a ∧ best (order f orr) [b, a] = some a :=
+    a.handle ≠ b.handle ∧ a.endpoint = b.endpoint ∧ a.pathId = b.pathId ∧ ∀ f validation orr,
+      cmp (order f validation orr) a b = .lt ∧ cmp (order f validation orr) b a = .gt ∧
+      best (order f validation orr) [a, b] = some a ∧ best (order f validation orr) [b, a] = some a :=
   ⟨sample, { sample with handle := 2 }, by decide, rfl, rfl, by
-    intro f orr; cases f <;> cases orr <;> decide⟩
+    intro f validation orr; cases f <;> cases validation <;> cases orr <;> decide⟩
 
 /-- The rule rustbgpd does not implement: MED compared only between routes from
 one neighboring AS. -/
@@ -449,7 +493,7 @@ def sameAsMedCmp (neighborAs : Route → Nat) : List Step → Route → Route �
 selection exists. Comparing MED between all routes is what makes
 `cmp_total_preorder` true. -/
 theorem same_as_med_is_cyclic : ∃ (neighborAs : Route → Nat) (a b c : Route),
-    let lt x y := sameAsMedCmp neighborAs (order .unicast false) x y = .lt
+    let lt x y := sameAsMedCmp neighborAs (order .unicast true false) x y = .lt
     lt a b ∧ lt b c ∧ lt c a :=
   ⟨fun r => if r.handle = 2 then 65002 else 65001,
     { sample with handle := 1, routerId := 1, med := some 10 },

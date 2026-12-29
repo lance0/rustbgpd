@@ -11,7 +11,7 @@ use rustbgpd_rib::AttrSet;
 use rustbgpd_rib::adj_rib_in::AdjRibIn;
 use rustbgpd_rib::adj_rib_out::AdjRibOut;
 use rustbgpd_rib::attr_intern::AttrInternTable;
-use rustbgpd_rib::best_path::best_path_cmp;
+use rustbgpd_rib::best_path::{ValidationRanking::Off, best_path_cmp};
 use rustbgpd_rib::loc_rib::LocRib;
 use rustbgpd_rib::route::{Route, RouteOrigin};
 use rustbgpd_wire::{
@@ -978,7 +978,7 @@ fn bench_best_path_cmp(c: &mut Criterion) {
     group.bench_function("equal", |bench| {
         bench.iter(|| {
             for _ in 0..1000 {
-                std::hint::black_box(best_path_cmp(&a, &b));
+                std::hint::black_box(best_path_cmp(&a, &b, Off));
             }
         });
     });
@@ -996,7 +996,7 @@ fn bench_best_path_cmp(c: &mut Criterion) {
     group.bench_function("local_pref_diff", |bench| {
         bench.iter(|| {
             for _ in 0..1000 {
-                std::hint::black_box(best_path_cmp(&a, &b_lp));
+                std::hint::black_box(best_path_cmp(&a, &b_lp, Off));
             }
         });
     });
@@ -1007,7 +1007,7 @@ fn bench_best_path_cmp(c: &mut Criterion) {
     group.bench_function("full_tiebreak", |bench| {
         bench.iter(|| {
             for _ in 0..1000 {
-                std::hint::black_box(best_path_cmp(&a2, &b2));
+                std::hint::black_box(best_path_cmp(&a2, &b2, Off));
             }
         });
     });
@@ -1019,11 +1019,11 @@ fn bench_best_path_cmp(c: &mut Criterion) {
     a_v6.peer = PeerId::from_addr("2001:db8::1".parse().unwrap());
     let mut b_v6 = make_route(prefix, 1);
     b_v6.peer = PeerId::from_addr("2001:db8::2".parse().unwrap());
-    assert_eq!(best_path_cmp(&a_v6, &b_v6), std::cmp::Ordering::Less);
+    assert_eq!(best_path_cmp(&a_v6, &b_v6, Off), std::cmp::Ordering::Less);
     group.bench_function("peer_tiebreak_v6", |bench| {
         bench.iter(|| {
             for _ in 0..1000 {
-                std::hint::black_box(best_path_cmp(&a_v6, &b_v6));
+                std::hint::black_box(best_path_cmp(&a_v6, &b_v6, Off));
             }
         });
     });
@@ -1035,7 +1035,7 @@ fn bench_best_path_cmp(c: &mut Criterion) {
     group.bench_function("rich_full_tiebreak", |bench| {
         bench.iter(|| {
             for _ in 0..1000 {
-                std::hint::black_box(best_path_cmp(&a3, &b3));
+                std::hint::black_box(best_path_cmp(&a3, &b3, Off));
             }
         });
     });

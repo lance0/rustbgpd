@@ -1520,7 +1520,9 @@ async fn internal_neighbor_reflection_loop_is_still_detected() {
 /// peer must not move the identifier / cluster-list tie-break against another.
 #[tokio::test]
 async fn external_neighbor_rr_attributes_do_not_change_best_path() {
-    use rustbgpd_rib::{BestPathReason, best_path::best_path_cmp_with_reason};
+    use rustbgpd_rib::{
+        BestPathReason, ValidationRanking::Off, best_path::best_path_cmp_with_reason,
+    };
     use std::cmp::Ordering;
 
     async fn learned(peer_asn: u32, router_id: Ipv4Addr, rr_attrs: Vec<PathAttribute>) -> Route {
@@ -1559,8 +1561,8 @@ async fn external_neighbor_rr_attributes_do_not_change_best_path() {
     // down to the final path-id step.
     assert_eq!(
         (
-            best_path_cmp_with_reason(&honest, &forger),
-            best_path_cmp_with_reason(&plain, &padded),
+            best_path_cmp_with_reason(&honest, &forger, Off),
+            best_path_cmp_with_reason(&plain, &padded, Off),
         ),
         (
             (Ordering::Less, BestPathReason::LowerBgpIdentifier),

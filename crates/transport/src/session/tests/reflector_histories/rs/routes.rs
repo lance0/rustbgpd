@@ -20,7 +20,8 @@
 //! validation states `VALID`, `NOT_FOUND`, and `INVALID`. Versions 19 and 20 carry
 //! transitive and non-transitive route-target extended communities; extended
 //! control forms are deliberately not implemented, so both pass unaltered
-//! and do not steer. Every member route path is
+//! and do not steer. Version 21 carries origin AS 65096, which no VRP or ASPA
+//! record covers, for the ranking histories. Other member route paths are
 //! `[asn(source); source] ++ [65099]` (version 2 repeats the member ASN once
 //! more), so the origin AS is 65099 and the leftmost AS is `asn(source)`.
 
@@ -63,9 +64,17 @@ fn member_repeats(source: u8, version: u8) -> usize {
     usize::from(source) + usize::from(version == 2)
 }
 
+fn origin_asn(version: u8) -> u32 {
+    if version == 21 {
+        UNLISTED_ORIGIN
+    } else {
+        ORIGIN_SUFFIX
+    }
+}
+
 fn as_path(source: u8, version: u8) -> AsPath {
     let mut asns = vec![asn(source); member_repeats(source, version)];
-    asns.push(ORIGIN_SUFFIX);
+    asns.push(origin_asn(version));
     AsPath {
         segments: vec![AsPathSegment::AsSequence(asns)],
     }
@@ -150,7 +159,7 @@ fn prepend_count(version: u8, id: u8) -> usize {
 
 fn expected_as_path(source: u8, version: u8, id: u8) -> AsPath {
     let mut asns = vec![asn(source); prepend_count(version, id) + member_repeats(source, version)];
-    asns.push(ORIGIN_SUFFIX);
+    asns.push(origin_asn(version));
     AsPath {
         segments: vec![AsPathSegment::AsSequence(asns)],
     }

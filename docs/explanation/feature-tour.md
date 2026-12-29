@@ -51,9 +51,11 @@ Per-RFC conformance notes: [RFC implementation notes](../reference/rfc-notes.md)
 
 An RTR client (RFC 8210) feeds RPKI origin validation (RFC 6811) and ASPA
 AS_PATH validation (draft-ietf-sidrops-aspa-verification-34, role-aware).
-Validation states rank paths in best-path selection (for ASPA, Valid and
-Unknown tie and only Invalid ranks lower) and are policy match inputs;
-rejecting an Invalid route is an explicit policy decision.
+Validation states are policy match inputs and change nothing by themselves:
+rejecting an Invalid route is an explicit policy decision. An opt-in setting
+also ranks paths by state in best-path selection. In practice only Invalid
+ranks lower: RPKI NotFound is the same for every path of a prefix, and ASPA
+Valid and Unknown tie.
 Configuration: [`[rpki]`](../reference/configuration.md#rpki); ASPA
 procedure-by-procedure status: [ASPA conformance](../reference/aspa-conformance.md).
 

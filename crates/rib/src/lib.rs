@@ -69,8 +69,8 @@ pub mod update;
 pub use attr_intern::AttrInternTable;
 pub use attr_set::{AttrSet, SelectionSummary};
 pub use best_path::{
-    BestPathReason, MultipathEligibility, best_path_cmp, best_path_reason_detail,
-    multipath_eligibility, multipath_equal,
+    BestPathReason, MultipathEligibility, ValidationRanking, best_path_cmp,
+    best_path_reason_detail, multipath_eligibility, multipath_equal,
 };
 pub use event::{EvpnRouteEvent, EvpnRouteEventHistoryPage, RouteEvent, RouteEventType};
 /// Shared with transport's address-keyed outbound maps.

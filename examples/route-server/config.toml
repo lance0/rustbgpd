@@ -5,7 +5,7 @@
 # - local BGP role "route_server" (RFC 9234: OTC attached on egress,
 #   role capability negotiated when the member also sets its role)
 # - dual-stack (IPv4 + IPv6 unicast)
-# - RPKI origin validation (drop invalid, prefer valid) and import
+# - RPKI origin validation (policy drops invalid, prefers valid) and import
 #   hygiene (reject ASPA-invalid paths and a dated dual-stack
 #   special-purpose prefix snapshot — see hygiene.rpol)
 #

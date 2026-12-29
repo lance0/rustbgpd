@@ -2,6 +2,8 @@ use super::*;
 use crate::PeerId;
 use crate::test_support::peer_v4;
 
+mod validation_ranking;
+
 /// Advance paused time by `ticks` backlog resync intervals and synchronize with
 /// the actor after each tick so paced ORR resyncs run deterministically.
 async fn advance_orr_resync_ticks(tx: &mpsc::Sender<RibUpdate>, ticks: usize) {

@@ -371,6 +371,9 @@ pub(super) async fn connect(tx: &Tx, id: u8, generation: u64, forwarding: bool) 
     session.config.cluster_id = Some(CLUSTER);
     session.config.route_reflector_client = id != 7;
     session.config.llgr_stale_time = llgr_stale_time;
+    if id == 3 {
+        session.export_policy = Some(validation::add_path_denied_policy());
+    }
     establish(
         session,
         tx,

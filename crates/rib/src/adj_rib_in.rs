@@ -5359,7 +5359,9 @@ mod tests {
         );
         let best = rib
             .iter_prefix(&base.prefix)
-            .min_by(|a, b| crate::best_path::best_path_cmp(a, b))
+            .min_by(|a, b| {
+                crate::best_path::best_path_cmp(a, b, crate::best_path::ValidationRanking::Off)
+            })
             .unwrap();
         assert_eq!(best.path_id, 3);
         let mut replacement = base;
@@ -5367,7 +5369,11 @@ mod tests {
         rib.insert(replacement);
         assert_eq!(
             rib.iter_prefix(&expected[0].0)
-                .min_by(|a, b| crate::best_path::best_path_cmp(a, b))
+                .min_by(|a, b| crate::best_path::best_path_cmp(
+                    a,
+                    b,
+                    crate::best_path::ValidationRanking::Off
+                ))
                 .unwrap()
                 .path_id,
             3

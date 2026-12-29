@@ -1164,7 +1164,7 @@ reload.
 
 | Section | Class | Notes |
 |---|---|---|
-| `[rpki]` | restart-required | RPKI VRP tables + cache connections stand up once at startup. |
+| `[rpki]` | restart-required | RPKI VRP tables + cache connections stand up once at startup, and `rank_by_validation` is read once. |
 | `[bmp]` | restart-required | BMP exporter binds once. |
 | `[mrt]` | restart-required | The MRT manager takes its writer settings, including `max_files`, at startup; the output directory is prepared and checked before each dump. |
 

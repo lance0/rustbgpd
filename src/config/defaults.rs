@@ -20,6 +20,7 @@ pub(super) fn keep_empty_tables(next: &mut Cow<'_, Config>, prior: &Config) {
     if let Some(rpki) = next.rpki.as_ref().xor(prior.rpki.as_ref())
         && rpki.cache_servers.is_empty()
         && !rpki.local_revalidation
+        && !rpki.rank_by_validation
         && rpki.max_records_per_cache() == rustbgpd_rpki::DEFAULT_MAX_CACHE_RECORDS as u64
         && rpki.max_records_total() == rustbgpd_rpki::DEFAULT_MAX_TOTAL_RECORDS as u64
     {

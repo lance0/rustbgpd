@@ -204,7 +204,9 @@ impl Lab {
         let mut table = BTreeMap::new();
         for (prefix, paths) in &self.sent.0 {
             let mut ranked: Vec<_> = paths.iter().collect();
-            ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b));
+            ranked.sort_by(|a, b| {
+                crate::best_path::best_path_cmp(a, b, crate::best_path::ValidationRanking::Off)
+            });
             let hidden = |route: &Route| {
                 let has = |c: u32| route.communities().contains(&c);
                 self.rs[n] && (has(asn) || (has(NONE_TO_ANY) && !has(only_to(asn))))
@@ -224,7 +226,9 @@ impl Lab {
         let mut denied = BTreeSet::new();
         for (prefix, paths) in &self.sent.0 {
             let mut ranked: Vec<_> = paths.iter().collect();
-            ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b));
+            ranked.sort_by(|a, b| {
+                crate::best_path::best_path_cmp(a, b, crate::best_path::ValidationRanking::Off)
+            });
             let mut clean: Vec<PeerId> = Vec::new();
             let mut winner = false;
             for route in ranked {

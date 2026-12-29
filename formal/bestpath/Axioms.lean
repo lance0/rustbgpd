@@ -7,6 +7,8 @@ import BestPath.Proofs
 #print axioms BestPath.key_stale_neutral
 #print axioms BestPath.cmp_stale_neutral
 #print axioms BestPath.best_stale_neutral
+#print axioms BestPath.best_validation_neutral
+#print axioms BestPath.validation_ranks_before_local_pref
 #print axioms BestPath.not_least_preferred_key_eq
 #print axioms BestPath.stale_tie_break_matches_fresh
 #print axioms BestPath.llgr_stale_least_preferred

@@ -3,7 +3,8 @@
 //! Only member 4 receives the validation export policy; every other member
 //! keeps the explicit permit chain that RFC 8212 requires. The reference judge
 //! reads the plain table description and the route's fixed
-//! `[asn(source); source] ++ [65099]` path, never the daemon's tables.
+//! `[asn(source); source] ++ [65099]` path (version 21 ends in 65096), never
+//! the daemon's tables.
 
 use super::super::ledger::{Event, Key};
 use super::*;
@@ -65,14 +66,14 @@ pub(super) struct State {
 }
 
 impl State {
-    /// Whether the export policy in force permits `(source, slot)` toward `id`.
+    /// Whether the export policy in force permits `(source, slot, version)` toward `id`.
     #[must_use]
-    pub(super) fn allows(&self, source: u8, slot: u8, id: u8) -> bool {
+    pub(super) fn allows(&self, source: u8, slot: u8, version: u8, id: u8) -> bool {
         if self.policy == PolicyKind::Permit || self.target != Some(id) {
             return true;
         }
-        let rpki = self.rpki(slot);
-        let aspa = self.aspa(source);
+        let rpki = self.rpki(slot, version);
+        let aspa = self.aspa(source, version);
         match self.policy {
             PolicyKind::Permit => true,
             PolicyKind::DenyInvalid => {
@@ -84,17 +85,43 @@ impl State {
         }
     }
 
-    /// RFC 6811 origin validation for a route ending in the fixed suffix ASN.
-    fn rpki(&self, slot: u8) -> RpkiValidation {
+    /// RPKI and ASPA ranks of a history path when ranking is on; otherwise
+    /// both tie and the ordinary BGP order decides.
+    pub(super) fn preference(
+        &self,
+        source: u8,
+        slot: u8,
+        version: u8,
+        ranking: ValidationRanking,
+    ) -> (u8, u8) {
+        if ranking != ValidationRanking::On {
+            return (0, 0);
+        }
+        let rpki = match self.rpki(slot, version) {
+            RpkiValidation::Valid => 0,
+            RpkiValidation::NotFound => 1,
+            RpkiValidation::Invalid => 2,
+        };
+        let aspa = u8::from(self.aspa(source, version) == AspaValidation::Invalid);
+        (rpki, aspa)
+    }
+
+    /// RFC 6811 origin validation for the path's origin ASN.
+    fn rpki(&self, slot: u8, version: u8) -> RpkiValidation {
         let route = prefix(slot);
         let route_len = route.prefix_len();
+        let origin = if version == 21 {
+            UNLISTED_ORIGIN
+        } else {
+            SUFFIX_ASN
+        };
         let mut covered = false;
         for vrp in &self.vrps {
             if !vrp_covers(vrp.prefix, route) {
                 continue;
             }
             covered = true;
-            if vrp.origin_asn == SUFFIX_ASN && route_len <= vrp.max_len {
+            if vrp.origin_asn == origin && route_len <= vrp.max_len {
                 return RpkiValidation::Valid;
             }
         }
@@ -105,8 +132,13 @@ impl State {
         }
     }
 
-    /// Upstream ASPA for the compressed path `[asn(source), 65099]`.
-    pub(super) fn aspa(&self, source: u8) -> AspaValidation {
+    /// Upstream ASPA for the compressed path `[asn(source), origin]`.
+    pub(super) fn aspa(&self, source: u8, version: u8) -> AspaValidation {
+        if version == 21 {
+            // No ASPA record covers UNLISTED_ORIGIN, so the pair has no
+            // attestation rather than a proven non-provider.
+            return AspaValidation::Unknown;
+        }
         let Some(providers) = self.aspas.get(&SUFFIX_ASN) else {
             return AspaValidation::Unknown;
         };
@@ -384,6 +416,12 @@ impl Day {
         let vrps_b = table_vrps(true);
         let aspas_a = BTreeMap::from([(SUFFIX_ASN, providers(parity))]);
         let aspas_b = BTreeMap::from([(SUFFIX_ASN, providers(1 - parity))]);
+        let original = self.input.paths.get(&(1, 0)).copied().unwrap_or(1);
+        // Version 21 ends in UNLISTED_ORIGIN: RPKI Invalid under every
+        // covering VRP here, and ASPA Unknown. It is otherwise source 1's
+        // best path (shorter AS path than source 2), so the two settings
+        // choose different paths while the tables are present.
+        self.put(1, 0, 21).await;
 
         self.set_export_policy(4, Some(policy_chain(first))).await;
         self.input.validation = State {
@@ -443,6 +481,7 @@ impl Day {
 
         self.set_export_policy(4, Some(explicit_permit())).await;
         self.input.validation = State::default();
+        self.put(1, 0, original).await;
         self.check("validation restored").await;
     }
 }

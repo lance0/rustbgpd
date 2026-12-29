@@ -137,8 +137,8 @@ Unlike the defaults in FRR, BIRD, OpenBGPD and GoBGP, rustbgpd always
 compares MED across neighboring ASes, so use import policy to set
 `LOCAL_PREF` when one member should win regardless of MED.
 A missing MED counts as zero, with no equivalent of FRR's `missing-as-worst`.
-With an RPKI cache, rustbgpd ranks Valid above NotFound above Invalid
-before `LOCAL_PREF` even without a validation policy.
+As with those daemons, an RPKI cache alone does not change the winner;
+translate the policies that match validation state.
 The [remaining tie-breaks](../reference/limitations.md#routing-role) can
 also change the winner.
 On a shared link, BIRD and FRR can keep a
@@ -491,10 +491,12 @@ workflow — the end-to-end walkthrough is
 translated when `cfg.rpki_aspas.source` is `rtr` (the daemon reads ASPAs over
 RTR version 2); JSON-sourced ASPA, not-performed tagging, and a per-client
 `enabled` flag with the general switch off stay refused. With several
-candidates for one prefix, rustbgpd's ASPA best-path preference ranks Valid
-and Unknown equally, above Invalid; ARouteServer's BIRD templates add no
-equivalent preference, so the advertised best path can differ even when the
-filters agree. Blackhole requests are
+candidates for one prefix, validation state does not affect which one is
+advertised, as with ARouteServer's BIRD templates. Leave `[rpki]
+rank_by_validation` unset during the comparison: it adds a preference that those
+templates do not have, and it is for deployments that depend on the order from
+earlier releases. An AS that sets it sets it on every router, with equivalent
+caches. Blackhole requests are
 [checked more strictly](../../tools/rs-config-render/README.md#blackhole-requests)
 than by ARouteServer when a client's prefix enforcement is off. The renderer
 refuses other knobs it cannot map faithfully (see its

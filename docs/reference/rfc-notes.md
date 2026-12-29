@@ -1948,7 +1948,7 @@ RFC 4724 defines no rank for routes kept during the normal restart window,
 and RFC 9494 §4.2 has the helper leave route preference unchanged while the
 GR procedures are in effect. rustbgpd keeps every ordinary GR-stale route at
 its normal best-path rank. It applies the RFC 9494 least-preferred tier at
-step 0, before RPKI validation and `LOCAL_PREF`, to a route this speaker
+step 0, before `LOCAL_PREF`, to a route this speaker
 holds LLGR-stale or that carries `LLGR_STALE`. A GR-stale and a fresh route
 compare by the remaining steps; the GR flag does not break a tie, so two
 otherwise equal routes use the same peer, path-ID and handle tie-breakers as
@@ -2638,10 +2638,16 @@ or finite.
   Failure (code 10) is not fatal since 8210bis-32. A received code
   0 is handled as a Cache Reset, because StayRTR reports a restarted session
   that way.
-- Best-path step 0.5: Valid > NotFound > Invalid (between the least-preferred
-  stale tier and LOCAL_PREF). This preference applies without an explicit
-  policy rule, unlike the default in RFC 8481 §5. An Invalid route can
-  still win if it is the only candidate.
+- RFC 8481 §5: "Absent specific operator configuration, policy MUST NOT be
+  applied." Validation state alone changes no selection, import or export
+  decision. `[rpki] rank_by_validation = true` opts in to best-path steps 0.5
+  and 0.7, between the least-preferred stale tier and LOCAL_PREF, and ranks
+  Invalid origins last, then Invalid paths last
+  ([ADR-0149](../adr/0149-opt-in-validation-ranking.md)). With one VRP table,
+  NotFound applies to all paths of a prefix or none. ASPA Valid and Unknown
+  tie. RFC 6811 §5 discusses the risk of basing selection on local state.
+  If you depend on the old order, set the key on all routers in the AS and
+  use the same caches.
 - `match_rpki_validation` in policy.
 - draft-ietf-sidrops-avoid-rpki-state-in-bgp-12 (BCP, RFC Editor queue):
   the daemon does not automatically encode RPKI- or ASPA-derived validation

@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use rustbgpd_fsm::PeerConfig;
+use rustbgpd_policy::ir::{ValidationDimension, ValidationDisposition};
 use rustbgpd_policy::sets::SetStore;
 use rustbgpd_policy::{
     CommunityMatch, NamedPolicy, Policy, PolicyAction, PolicyChain, PolicyStatement,
@@ -485,6 +486,58 @@ impl Config {
             true,
         )
         .map(|chains| chains.import)
+    }
+
+    /// Whether validation state may affect best-path selection
+    /// (`[rpki] rank_by_validation`, read once at startup).
+    pub(crate) fn validation_ranking(&self) -> rustbgpd_rib::ValidationRanking {
+        if (self.rpki.as_ref()).is_some_and(|rpki| rpki.rank_by_validation) {
+            rustbgpd_rib::ValidationRanking::On
+        } else {
+            rustbgpd_rib::ValidationRanking::Off
+        }
+    }
+
+    /// An RPKI cache is configured, nothing acts on what it says, and routes
+    /// are passed on: no neighbor's or range's policy matches validation state,
+    /// selection does not rank by it, and some export policy may permit a
+    /// route. A collector that exports nothing is not reported.
+    pub(crate) fn validation_state_is_unused(&self) -> bool {
+        if (self.rpki.as_ref()).is_none_or(|r| r.cache_servers.is_empty() || r.rank_by_validation) {
+            return false;
+        }
+        let ranges = self.dynamic_neighbors.iter().filter_map(|range| {
+            let addr = super::dynamic_range_representative_addr(&range.prefix)?;
+            let group = &range.peer_group;
+            Some(Self::synthetic_dynamic_neighbor(
+                addr,
+                range.remote_asn,
+                "",
+                group,
+            ))
+        });
+        let neighbors = self.neighbors.all().map(std::borrow::Cow::Borrowed);
+        let mut stores = ChunkedSetStore::default();
+        let mut exports = false;
+        for neighbor in neighbors.chain(ranges.map(std::borrow::Cow::Owned)) {
+            let Ok(chains) =
+                self.effective_policy_for_neighbor_in(&neighbor, false, stores.next_store())
+            else {
+                continue;
+            };
+            let policies = [&chains.import, &chains.export];
+            if (policies.into_iter().flatten()).any(PolicyChain::requires_validation_state) {
+                return false;
+            }
+            // A chain that ignores the state denies every Invalid route only
+            // if it denies every route.
+            exports |= chains.export.is_none_or(|chain| {
+                let compiled = chain.compiled();
+                compiled.invalid_validation_disposition(ValidationDimension::Rpki, &mut 0, 100_000)
+                    != ValidationDisposition::Enforced
+            });
+        }
+        exports
     }
 
     /// Check only structural chain budgets for a candidate snapshot. Registry

@@ -3456,3 +3456,246 @@ fn add_path_source_explain_stops_walk_only_for_the_queried_source() {
         Some(("add_path_send_max", "beyond_send_max"))
     );
 }
+
+/// A per-client-best explanation whose candidates are all suppressed before
+/// ranking names the best suppressed candidate under the setting. Without
+/// validation ranking that is the higher `LOCAL_PREF` path; with it, the
+/// Valid path wins.
+#[test]
+fn per_client_export_explain_best_suppressed_route_follows_ranking() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 7), 32);
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 31));
+    let source_a = Ipv4Addr::new(198, 51, 100, 41);
+    let source_b = Ipv4Addr::new(198, 51, 100, 42);
+    for (ranking, expected_gate, expected_code) in [
+        (
+            crate::ValidationRanking::Off,
+            "no_advertise",
+            "no_advertise_suppressed",
+        ),
+        (
+            crate::ValidationRanking::On,
+            "no_export",
+            "no_export_suppressed",
+        ),
+    ] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_validation_ranking(ranking);
+        let (out_tx, _out_rx) = mpsc::channel(32);
+        let mut up = super::lifecycle::test_peer_up(target, 0, out_tx);
+        if let RibUpdate::PeerUp {
+            per_client_best, ..
+        } = &mut up
+        {
+            *per_client_best = true;
+        }
+        manager.handle_update(up);
+        for source in [source_a, source_b] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        manager.handle_rpki_cache_update(
+            Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: prefix.addr.into(),
+                prefix_len: prefix.len,
+                max_len: prefix.len,
+                origin_asn: 65005,
+            }])),
+            None,
+        );
+        let mut no_advertise = make_multipath_route(prefix, source_a, vec![65001, 65003], 200);
+        AttrSet::edit(&mut no_advertise.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_NO_ADVERTISE,
+            ]));
+        });
+        let mut no_export = make_multipath_route(prefix, source_b, vec![65001, 65005], 100);
+        AttrSet::edit(&mut no_export.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_NO_EXPORT,
+            ]));
+        });
+        for (source, route) in [(source_a, no_advertise), (source_b, no_export)] {
+            manager.handle_update(super::lifecycle::test_routes_received(
+                peer_v4(source),
+                vec![route],
+            ));
+        }
+        drain_route_chunks(&mut manager);
+        let (reply, mut explained) = oneshot::channel();
+        manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+            peer: target,
+            prefix: Prefix::V4(prefix),
+            rd: None,
+            labeled: false,
+            source: None,
+            reply,
+        });
+        let explain = explained.try_recv().unwrap().unwrap();
+        assert_eq!(
+            explain.decision,
+            crate::update::ExplainDecision::Deny,
+            "{ranking:?}"
+        );
+        let stop = stopped_gate(&explain).expect("every candidate is suppressed");
+        assert_eq!(
+            (stop.gate, stop.code),
+            (expected_gate, expected_code),
+            "{ranking:?}"
+        );
+    }
+}
+
+/// A source-scoped Add-Path explanation assigns outbound path IDs in the
+/// ranking order. The queried source's ID flips with the setting.
+#[test]
+fn source_scoped_add_path_explain_rank_follows_validation_ranking() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 8), 32);
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 32));
+    let source_a = Ipv4Addr::new(198, 51, 100, 43);
+    let source_b = Ipv4Addr::new(198, 51, 100, 44);
+    for (ranking, expected_a, expected_b) in [
+        (crate::ValidationRanking::Off, 1, 2),
+        (crate::ValidationRanking::On, 2, 1),
+    ] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_validation_ranking(ranking);
+        manager.test_force_ungrouped = true;
+        let (out_tx, _out_rx) = mpsc::channel(32);
+        let mut up = super::lifecycle::test_peer_up(target, 0, out_tx);
+        if let RibUpdate::PeerUp {
+            add_path_send_families,
+            ..
+        } = &mut up
+        {
+            *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
+        }
+        manager.handle_update(up);
+        for source in [source_a, source_b] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        manager.handle_rpki_cache_update(
+            Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: prefix.addr.into(),
+                prefix_len: prefix.len,
+                max_len: prefix.len,
+                origin_asn: 65005,
+            }])),
+            None,
+        );
+        let a = make_multipath_route(prefix, source_a, vec![65001, 65003], 200);
+        let b = make_multipath_route(prefix, source_b, vec![65001, 65005], 100);
+        manager.handle_update(super::lifecycle::test_routes_received(
+            peer_v4(source_a),
+            vec![a],
+        ));
+        manager.handle_update(super::lifecycle::test_routes_received(
+            peer_v4(source_b),
+            vec![b],
+        ));
+        drain_route_chunks(&mut manager);
+        // Explain must assign keys from the ranked walk, not reuse keys the
+        // earlier live distribution assigned before the query.
+        manager.adj_ribs_out.remove(&target);
+        for (source, expected) in [(source_a, expected_a), (source_b, expected_b)] {
+            let (reply, mut explained) = oneshot::channel();
+            manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+                peer: target,
+                prefix: Prefix::V4(prefix),
+                rd: None,
+                labeled: false,
+                source: Some(crate::update::RouteSourceIdentity {
+                    peer: peer_v4(source),
+                    path_id: 0,
+                }),
+                reply,
+            });
+            let explain = explained.try_recv().unwrap().unwrap();
+            assert_eq!(
+                explain.decision,
+                crate::update::ExplainDecision::Advertise,
+                "{ranking:?} {source}"
+            );
+            assert_eq!(explain.path_id, expected, "{ranking:?} {source}");
+        }
+    }
+}
+
+/// Peer-scoped `ExplainBestPath` Add-Path ranks follow the ranking setting:
+/// the best path and a candidate's assigned outbound path ID both move.
+#[test]
+fn peer_scoped_explain_best_path_ranks_add_path_candidates_by_validation() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 9), 32);
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 33));
+    let source_a = Ipv4Addr::new(198, 51, 100, 45);
+    let source_b = Ipv4Addr::new(198, 51, 100, 46);
+    let source_c = Ipv4Addr::new(198, 51, 100, 47);
+    for (ranking, best, expected_c) in [
+        (crate::ValidationRanking::Off, source_a, 3),
+        (crate::ValidationRanking::On, source_b, 2),
+    ] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_validation_ranking(ranking);
+        manager.test_force_ungrouped = true;
+        let (out_tx, _out_rx) = mpsc::channel(32);
+        let mut up = super::lifecycle::test_peer_up(target, 0, out_tx);
+        if let RibUpdate::PeerUp {
+            add_path_send_families,
+            ..
+        } = &mut up
+        {
+            *add_path_send_families = add_path_limits(ipv4_sendable(), 3);
+        }
+        manager.handle_update(up);
+        for source in [source_a, source_b, source_c] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        manager.handle_rpki_cache_update(
+            Arc::new(VrpTable::new(vec![VrpEntry {
+                prefix: prefix.addr.into(),
+                prefix_len: prefix.len,
+                max_len: prefix.len,
+                origin_asn: 65005,
+            }])),
+            None,
+        );
+        let a = make_multipath_route(prefix, source_a, vec![65001, 65003], 300);
+        let b = make_multipath_route(prefix, source_b, vec![65001, 65005], 200);
+        let c = make_multipath_route(prefix, source_c, vec![65001, 65005], 100);
+        for (source, route) in [(source_a, a), (source_b, b), (source_c, c)] {
+            manager.handle_update(super::lifecycle::test_routes_received(
+                peer_v4(source),
+                vec![route],
+            ));
+        }
+        drain_route_chunks(&mut manager);
+        // Explain must plan ranks from its own sorted walk.
+        manager.adj_ribs_out.remove(&target);
+        let (reply, mut explained) = oneshot::channel();
+        manager.handle_update(RibUpdate::ExplainBestPath {
+            prefix: Prefix::V4(prefix),
+            peer: Some(target),
+            reply,
+        });
+        let explain = explained.try_recv().unwrap().unwrap();
+        assert_eq!(
+            explain.best.as_ref().map(|route| route.peer),
+            Some(peer_v4(best)),
+            "{ranking:?}"
+        );
+        let candidate_c = explain
+            .candidates
+            .iter()
+            .find(|candidate| candidate.route.peer == peer_v4(source_c))
+            .expect("source C is a candidate");
+        assert_eq!(candidate_c.advertised_path_id, expected_c, "{ranking:?}");
+    }
+}

@@ -591,7 +591,9 @@ async fn explain_best_path_single_path_has_no_best_reason() {
 /// explain calls best must be the `best_path_cmp` minimum.
 #[tokio::test]
 async fn explain_best_path_attributes_each_loss_and_the_winning_step() {
-    use crate::best_path::{BestPathReason, MultipathEligibility, best_path_cmp};
+    use crate::best_path::{
+        BestPathReason, MultipathEligibility, ValidationRanking, best_path_cmp,
+    };
 
     let (tx, rx) = mpsc::channel(64);
     let metrics = BgpMetrics::new();
@@ -645,7 +647,10 @@ async fn explain_best_path_attributes_each_loss_and_the_winning_step() {
 
     // Agreement: explain's winner == the comparator's minimum over the
     // same input set.
-    let expected_best = all.iter().min_by(|a, b| best_path_cmp(a, b)).unwrap();
+    let expected_best = all
+        .iter()
+        .min_by(|a, b| best_path_cmp(a, b, ValidationRanking::Off))
+        .unwrap();
     let best = explain.best.as_ref().expect("best route");
     assert_eq!(best.peer, expected_best.peer);
     assert_eq!(best.peer, peer_v4(winner_peer));

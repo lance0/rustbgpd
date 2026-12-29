@@ -2222,9 +2222,10 @@ sessions, the other caches and their RTR sessions are not touched. What
 follows depends on the message that was lost:
 
 - **A full table or a serial delta.** The cache's last applied data stays in
-  the tables, so import policy that matches on the validation state, best-path
-  selection and what is advertised see no change: existing routes keep their
-  states, and a route received now is validated against that same data.
+  the tables, so import policy that matches on the validation state, export
+  policy, best-path selection when `[rpki] rank_by_validation` is on, and what
+  is advertised see no change: existing routes keep their states, and a route
+  received now is validated against that same data.
   Nothing becomes NotFound because of the panic. The cache is marked
   `bgp_rpki_cache_resync_pending{cache}` `1`: the manager asks its client for a
   full table, and the client sends a Reset Query on the same RTR session
@@ -2377,8 +2378,9 @@ its readiness.
 
 Origin validation can still return `Valid` or `Invalid` during an outage.
 Once no retained VRP covers a prefix, the result is `NotFound`. A policy
-that denies `NotFound` can then drop routes. Prefer `Valid`, deny `Invalid`
-and leave `NotFound` as a neutral fallback. Watch the session itself:
+that denies `NotFound` can then drop routes. Prefer `Valid` through policy,
+deny `Invalid` and leave `NotFound` as a neutral fallback; the built-in
+ranking step needs `[rpki] rank_by_validation`. Watch the session itself:
 
 - `bgp_rpki_cache_connected{cache}` is `1` while the daemon has an RTR session
   to that configured cache and `0` otherwise, including at startup and while
@@ -4955,6 +4957,12 @@ cache itself has stale data. A non-zero `failed` outcome on
 or more validation-dependent peers could not be refreshed immediately; check the
 daemon log for the peer-specific reason. A peer that only timed out is refreshed
 once its session has time again.
+
+These counters cover import-policy re-evaluation. With
+`[rpki] rank_by_validation` and no import policy that matches validation state,
+a cache change re-selects affected paths in the RIB and sends no Route Refresh,
+so `bgp_validation_import_refreshes_total` does not move.
+
 `NotFound` includes startup/no validated data and after all applicable retained
 cache contributions flush or expire. The readiness gauge cannot be matched in
 policy.
@@ -6841,6 +6849,8 @@ one `[[fib_tables]]` entry at startup, on Linux); otherwise they fail
 # the runner-up ("only_path" for a single-path prefix), and each loser
 # is classified against the equal-cost multipath cut
 # (eligible / relax_only / none). A prefix with no paths is NOT_FOUND.
+# A "Validation:" line appears when paths differ in RPKI state or ASPA Invalid
+# and selection ignores it because [rpki] rank_by_validation is off.
 rbgp rib --prefix 203.0.113.0/24 --explain
 
 # Peer-scoped view: same shape, but every candidate the named Add-Path peer
@@ -7253,9 +7263,9 @@ traffic ahead of a planned EBGP session shutdown by tagging outbound
 paths with the well-known `GRACEFUL_SHUTDOWN` community
 (`65535:0` / `0xFFFF_0000`). A rustbgpd receiver that honors the community
 sets `LOCAL_PREF` to `0` on accepted eBGP routes carrying it. The draining
-route can still win: unicast selection compares staleness and RPKI and ASPA
-validation before `LOCAL_PREF`, and another path at zero can lose on AS path
-length. Verify that traffic has moved before you close the session.
+route can still win: unicast selection compares staleness, and with `[rpki]
+rank_by_validation` RPKI and ASPA validation, before `LOCAL_PREF`, and another
+path at zero can lose on AS path length. Verify that traffic has moved before you close the session.
 
 **Initiator (the side going down for maintenance):**
 

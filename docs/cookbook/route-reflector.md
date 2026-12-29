@@ -146,6 +146,17 @@ peer_group = "dynamic-rr-clients"
 remote_asn = 65000
 ```
 
+### RPKI and ASPA on a reflector
+
+Reject invalid routes at the edge routers, where they enter the AS. On the
+reflector, a cache alone changes no choice. If you depend on the order from
+earlier releases, set `[rpki] rank_by_validation` on every router of the AS,
+with the same caches. The reflector then ranks by its own RPKI view ahead of
+the LOCAL_PREF that the edges set, and can reflect another exit than they would
+choose. Otherwise leave it unset. ASPA state is always Unknown for iBGP routes,
+so its step decides nothing between them. See [validation
+states](../reference/configuration.md#validation-states).
+
 ## Run
 
 Save the inline block or the fuller example as `rr.toml`. Run the daemon in

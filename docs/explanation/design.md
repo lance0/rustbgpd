@@ -445,8 +445,8 @@ Best-path rules (implemented), applied in order:
 | Step | Rule |
 |------|------|
 | 0 | Least-preferred stale tier: local LLGR-stale, or any route carrying `LLGR_STALE`. Ordinary GR-stale routes keep normal rank and compare by the remaining steps |
-| 0.5 | RPKI validation: Valid > NotFound > Invalid |
-| 0.7 | ASPA path verification: Valid = Unknown > Invalid ([ADR-0148](../adr/0148-aspa-preference-parity.md)) |
+| 0.5 | Only with `[rpki] rank_by_validation`: RPKI validation, Valid, then NotFound, then Invalid; for one prefix NotFound holds for every path or none, so only Invalid moves down |
+| 0.7 | Only with `[rpki] rank_by_validation`: ASPA path verification, Invalid below Valid and Unknown ([ADR-0148](../adr/0148-aspa-preference-parity.md)); only Invalid moves down |
 | 1 | Highest LOCAL_PREF (default 100 if absent) |
 | 2 | Shortest AS_PATH (AS_SET counts as 1, per RFC 4271 §9.1.2.2) |
 | 3 | Lowest ORIGIN (IGP < EGP < INCOMPLETE) |
@@ -461,10 +461,19 @@ Best-path rules (implemented), applied in order:
 
 Without RPKI/ASPA cache data, routes have the neutral NotFound and Unknown states. Local LLGR retention requires negotiated LLGR and a nonzero `llgr_stale_time`; a received `LLGR_STALE` community still puts a route in the least-preferred tier without local LLGR retention. Ordinary GR-stale routes keep normal rank, including ECMP grouping and EVPN Type 2 sticky selection. A GR-stale route and a fresh route that tie through the decision steps use the same final peer, path-ID and handle tie-breakers. Step 5.3 is absent from global Loc-RIB selection. A client without a resolved ORR vantage uses the standard best path.
 
+Steps 0.5 and 0.7 are off by default: validation state affects routes only
+through policy, as RFC 8481 section 5 requires absent operator configuration
+([ADR-0149](../adr/0149-opt-in-validation-ranking.md)). A cache that connects,
+changes or disappears then moves no best path by itself. When the steps are on,
+RPKI NotFound is a property of the prefix and holds for every path or none, and
+ASPA Valid and Unknown tie, so in practice both steps move only Invalid paths
+below the rest.
+
 ASPA verification applies at eBGP ingress. An iBGP or local path is
 Unknown, so a Valid eBGP path cannot override its higher LOCAL_PREF at
 step 0.7. The same tie applies to otherwise equal ECMP candidates.
-`--explain` reports `aspa_preference` only when Invalid loses at this step.
+With `rank_by_validation`, `--explain` reports `aspa_preference` only when
+Invalid loses at this step.
 
 **Implementation choices (ADR-0014):**
 - `best_path_cmp()` is a standalone function, not `Ord` on `Route`. Domain-specific ordering doesn't belong as a trait impl — multiple orderings may be needed.

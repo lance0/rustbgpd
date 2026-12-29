@@ -3,14 +3,17 @@
 //! Kinds 0..=10: `VPNv4`, `VPNv6`, labeled-unicast v4, labeled-unicast v6,
 //! EVPN types 1..=5, BGP-LS, BGP-LS VPN. `rd` scopes RD-bearing routes;
 //! `source` only changes the next hop; `version` only changes labels.
+//! Kind 11 is IPv4 unicast for the validation-rank histories; its `rd` is
+//! the prefix slot and its attributes come from `validation.rs`.
 
 use bytes::Bytes;
 use rustbgpd_wire::{
     Afi, AsPath, BgpLsNlri, BgpLsNlriType, EthernetSegmentIdentifier, EthernetTagId, EvpnEadPerEvi,
     EvpnEs, EvpnImet, EvpnIpPrefixRoute, EvpnIpPrefixValue, EvpnMacIp, EvpnRoute,
     ExtendedCommunity, Ipv4Prefix, Ipv4UnicastMode, Ipv6Prefix, LabeledNlri, LabeledNlriEntry,
-    MacAddress, MpReachNlri, MpUnreachNlri, MplsLabel, MplsLabelEntry, Origin, PathAttribute,
-    Prefix, RouteDistinguisher, RtcNlri, Safi, UpdateMessage, VpnNlri, VpnNlriEntry, VpnPrefix,
+    MacAddress, MpReachNlri, MpUnreachNlri, MplsLabel, MplsLabelEntry, NlriEntry, Origin,
+    PathAttribute, Prefix, RouteDistinguisher, RtcNlri, Safi, UpdateMessage, VpnNlri, VpnNlriEntry,
+    VpnPrefix,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -199,6 +202,14 @@ fn evpn_or_link_state(kind: u8, rd: u8, source: u8, version: u8) -> MpReachNlri 
                 )
                 .expect("valid BGP-LS VPN NLRI"),
             );
+            mp
+        }
+        11 => {
+            let mut mp = empty_reach(Afi::Ipv4, Safi::Unicast, v4_hop(source));
+            mp.announced.push(NlriEntry {
+                path_id: 0,
+                prefix: super::validation::prefix(rd),
+            });
             mp
         }
         _ => panic!("unknown fixture kind {kind}"),

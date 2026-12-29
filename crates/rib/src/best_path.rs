@@ -12,19 +12,36 @@ use rustbgpd_wire::{AsPath, AspaValidation, COMMUNITY_LLGR_STALE, RpkiValidation
 use crate::route::{Route, RouteOrigin};
 use crate::{PeerEndpoint, PeerId};
 
-/// Numeric preference for RPKI validation state: higher = more preferred.
-fn rpki_preference(v: RpkiValidation) -> u8 {
-    match v {
-        RpkiValidation::Valid => 2,
-        RpkiValidation::NotFound => 1,
-        RpkiValidation::Invalid => 0,
-    }
+/// Whether RPKI and ASPA validation states rank unicast paths before
+/// `LOCAL_PREF` (steps 0.5 and 0.7, `[rpki] rank_by_validation`).
+///
+/// Off by default: RFC 8481 §5 leaves every use of the validation state to
+/// operator configuration (ADR-0149). Every comparator takes the choice, so
+/// no selection can miss it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ValidationRanking {
+    /// Validation states do not take part in selection.
+    #[default]
+    Off = 0,
+    /// Steps 0.5 and 0.7 apply. The value keeps the validation bits of
+    /// `selection_rank`.
+    On = 0b111,
 }
 
-/// Only a proven Invalid loses preference. Unknown includes iBGP and local
-/// routes, where edge verification does not apply (ADR-0148).
-fn aspa_preference(v: AspaValidation) -> bool {
-    v != AspaValidation::Invalid
+/// Steps 0, 0.5 and 0.7 as one number, lower preferred: the stale tier, then
+/// the RPKI state (two bits), then a proven ASPA Invalid (one bit). ASPA
+/// Unknown ties with Valid because it includes iBGP and local routes, where
+/// edge verification does not apply (ADR-0148).
+#[inline]
+pub(crate) fn selection_rank(route: &Route, ranking: ValidationRanking) -> u8 {
+    let rpki = match route.validation_state {
+        RpkiValidation::Valid => 0,
+        RpkiValidation::NotFound => 1,
+        RpkiValidation::Invalid => 2,
+    };
+    let aspa = u8::from(route.aspa_state == AspaValidation::Invalid);
+    (stale_rank(route) << 3) | (((rpki << 1) | aspa) & ranking as u8)
 }
 
 /// RFC 9494 §4.2: ordinary GR does not change preference. Keep the
@@ -152,9 +169,11 @@ pub enum BestPathReason {
     /// Step 0: the less preferred route carries an `LLGR_STALE` community
     /// it was received with, so it is least preferred (RFC 9494 §4.3/§4.4).
     LlgrStaleCommunity,
-    /// Step 0.5: RPKI validation preference (`Valid` > `NotFound` > `Invalid`).
+    /// Step 0.5, only with [`ValidationRanking::On`]: prefer a Valid
+    /// origin to an Invalid one.
     RpkiPreference,
-    /// Step 0.7: Valid and Unknown both outrank Invalid.
+    /// Step 0.7, only with [`ValidationRanking::On`]: Valid and Unknown both
+    /// outrank Invalid.
     AspaPreference,
     /// Step 1: higher `LOCAL_PREF` wins.
     HigherLocalPref,
@@ -231,22 +250,24 @@ impl std::fmt::Display for BestPathReason {
 ///
 /// Same logic as [`best_path_cmp`] but also returns which step broke the tie.
 #[must_use]
-pub fn best_path_cmp_with_reason(a: &Route, b: &Route) -> (Ordering, BestPathReason) {
-    let (tier_a, tier_b) = (stale_rank(a), stale_rank(b));
-    let cmp = tier_a.cmp(&tier_b);
+pub fn best_path_cmp_with_reason(
+    a: &Route,
+    b: &Route,
+    ranking: ValidationRanking,
+) -> (Ordering, BestPathReason) {
+    let (rank_a, rank_b) = (selection_rank(a, ranking), selection_rank(b, ranking));
+    let cmp = rank_a.cmp(&rank_b);
     if cmp != Ordering::Equal {
-        let loser = if cmp == Ordering::Less { b } else { a };
-        return (cmp, stale_tier_reason(loser.is_llgr_stale));
-    }
-
-    let cmp = rpki_preference(b.validation_state).cmp(&rpki_preference(a.validation_state));
-    if cmp != Ordering::Equal {
-        return (cmp, BestPathReason::RpkiPreference);
-    }
-
-    let cmp = aspa_preference(b.aspa_state).cmp(&aspa_preference(a.aspa_state));
-    if cmp != Ordering::Equal {
-        return (cmp, BestPathReason::AspaPreference);
+        // The highest differing bits decided: tier, RPKI, then ASPA.
+        let reason = match rank_a ^ rank_b {
+            0b1000.. => {
+                let loser = if cmp == Ordering::Less { b } else { a };
+                stale_tier_reason(loser.is_llgr_stale)
+            }
+            0b010.. => BestPathReason::RpkiPreference,
+            _ => BestPathReason::AspaPreference,
+        };
+        return (cmp, reason);
     }
 
     let (sa, sb) = (a.attributes.summary(), b.attributes.summary());
@@ -338,8 +359,9 @@ pub fn best_path_cmp_orr_with_reason(
     b: &Route,
     cost_a: Option<u64>,
     cost_b: Option<u64>,
+    ranking: ValidationRanking,
 ) -> (Ordering, BestPathReason) {
-    let (ord, reason) = best_path_cmp_with_reason(a, b);
+    let (ord, reason) = best_path_cmp_with_reason(a, b, ranking);
     let below_orr_step = matches!(
         reason,
         BestPathReason::LowerOriginatorId
@@ -561,10 +583,14 @@ impl std::fmt::Display for MultipathEligibility {
 /// because the explain query does not know which knob a given FIB table
 /// uses.
 #[must_use]
-pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibility {
-    if multipath_equal(best, other, false) {
+pub fn multipath_eligibility(
+    best: &Route,
+    other: &Route,
+    ranking: ValidationRanking,
+) -> MultipathEligibility {
+    if multipath_equal(best, other, false, ranking) {
         MultipathEligibility::Eligible
-    } else if multipath_equal(best, other, true) {
+    } else if multipath_equal(best, other, true, ranking) {
         MultipathEligibility::RelaxOnly
     } else {
         MultipathEligibility::None
@@ -576,8 +602,11 @@ pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibilit
 /// The preferred route sorts `Less`. Decision steps (RFC 4271 §9.1.2):
 /// 0. Locally LLGR-stale routes and routes carrying `LLGR_STALE` rank last
 ///    (RFC 9494 §4.2–4.4). Ordinary GR does not break ties.
-/// 0.5. RPKI validation: Valid > `NotFound` > Invalid (RFC 6811)
-/// 0.7. ASPA path verification: Valid = Unknown > Invalid
+/// 0.5. RPKI origin validation: Invalid last, only with [`ValidationRanking::On`].
+///    For a single VRP table, either all paths for the prefix are `NotFound`
+///    or none are.
+/// 0.7. ASPA path verification: Valid = Unknown > Invalid, only with
+///    [`ValidationRanking::On`]
 /// 1. Highest `LOCAL_PREF` (default 100)
 /// 2. Shortest `AS_PATH` length (default 0)
 /// 3. Lowest ORIGIN — IGP < EGP < INCOMPLETE
@@ -596,13 +625,19 @@ pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibilit
 ///    (deterministic same-peer route identity only; RFC 7911 assigns no
 ///    preference semantics).
 #[must_use]
-pub fn best_path_cmp(a: &Route, b: &Route) -> Ordering {
-    cmp_chain(a, stale_rank(a), b, stale_rank(b), None)
+pub fn best_path_cmp(a: &Route, b: &Route, ranking: ValidationRanking) -> Ordering {
+    cmp_chain(
+        a,
+        selection_rank(a, ranking),
+        b,
+        selection_rank(b, ranking),
+        None,
+    )
 }
 
-/// [`best_path_cmp`] with each route's [`stale_rank`] computed by the
-/// caller. A selection over N candidates can then read each attribute list
-/// for the `LLGR_STALE` community once, not on every comparison.
+/// [`best_path_cmp`] with each route's [`selection_rank`] computed by the
+/// caller. A selection over N candidates can then rank each route once, not
+/// on every comparison.
 pub(crate) fn best_path_cmp_ranked(a: &Route, rank_a: u8, b: &Route, rank_b: u8) -> Ordering {
     cmp_chain(a, rank_a, b, rank_b, None)
 }
@@ -621,8 +656,15 @@ pub fn best_path_cmp_orr(
     b: &Route,
     cost_a: Option<u64>,
     cost_b: Option<u64>,
+    ranking: ValidationRanking,
 ) -> Ordering {
-    cmp_chain(a, stale_rank(a), b, stale_rank(b), Some((cost_a, cost_b)))
+    cmp_chain(
+        a,
+        selection_rank(a, ranking),
+        b,
+        selection_rank(b, ranking),
+        Some((cost_a, cost_b)),
+    )
 }
 
 /// The shared decision chain behind [`best_path_cmp`] (`orr_costs =
@@ -634,20 +676,9 @@ fn cmp_chain(
     rank_b: u8,
     orr_costs: Option<(Option<u64>, Option<u64>)>,
 ) -> Ordering {
-    // 0. LLGR only (RFC 9494 §4.2–4.4).
+    // 0, 0.5 and 0.7: LLGR (RFC 9494 §4.2–4.4), then the validation states
+    // when they rank paths. See `selection_rank`.
     let cmp = rank_a.cmp(&rank_b);
-    if cmp != Ordering::Equal {
-        return cmp;
-    }
-
-    // 0.5. RPKI validation: Valid > NotFound > Invalid (higher preference wins)
-    let cmp = rpki_preference(b.validation_state).cmp(&rpki_preference(a.validation_state));
-    if cmp != Ordering::Equal {
-        return cmp;
-    }
-
-    // 0.7. ASPA path verification: Valid = Unknown > Invalid
-    let cmp = aspa_preference(b.aspa_state).cmp(&aspa_preference(a.aspa_state));
     if cmp != Ordering::Equal {
         return cmp;
     }
@@ -736,8 +767,8 @@ fn route_peer_tiebreak(a: &Route, b: &Route) -> Ordering {
 /// equal-cost (ECMP) sibling.
 ///
 /// Two paths group together iff they tie on every decision step *above* the
-/// next-hop-distinguishing tiebreakers — stale tier, RPKI, ASPA, `LOCAL_PREF`,
-/// `AS_PATH`, `ORIGIN`, `MED` — **and** are the same eBGP/iBGP class (a group is
+/// next-hop-distinguishing tiebreakers — stale tier, RPKI and ASPA (when they
+/// rank paths), `LOCAL_PREF`, `AS_PATH`, `ORIGIN`, `MED` — **and** are the same eBGP/iBGP class (a group is
 /// never mixed; forwarding across an eBGP and an iBGP path at once is not a
 /// thing operators expect). The tiebreakers `best_path_cmp` applies below this
 /// point (BGP Identifier, `CLUSTER_LIST` length, peer address, inbound Add-Path
@@ -761,7 +792,12 @@ fn route_peer_tiebreak(a: &Route, b: &Route) -> Ordering {
 /// install as the single best path — so a `RouteOrigin::Local` on either side
 /// disqualifies grouping (see `same_multipath_class`).
 #[must_use]
-pub fn multipath_equal(best: &Route, other: &Route, relax: bool) -> bool {
+pub fn multipath_equal(
+    best: &Route,
+    other: &Route,
+    relax: bool,
+    ranking: ValidationRanking,
+) -> bool {
     if !crate::srv6::unicast_eligible(best) || !crate::srv6::unicast_eligible(other) {
         return false;
     }
@@ -774,9 +810,7 @@ pub fn multipath_equal(best: &Route, other: &Route, relax: bool) -> bool {
     } else {
         best.as_path() == other.as_path()
     };
-    stale_rank(best) == stale_rank(other)
-        && rpki_preference(best.validation_state) == rpki_preference(other.validation_state)
-        && aspa_preference(best.aspa_state) == aspa_preference(other.aspa_state)
+    selection_rank(best, ranking) == selection_rank(other, ranking)
         && best.local_pref() == other.local_pref()
         && as_path_equal
         && best.origin() == other.origin()
@@ -834,6 +868,48 @@ fn same_multipath_class(a: &Route, b: &Route) -> bool {
     )
 }
 
+/// The comparators with [`ValidationRanking::On`], for the tests of the
+/// complete ladder. `off_ranks_like_paths_without_a_validation_state` covers
+/// the default.
+#[cfg(test)]
+mod with_validation {
+    use super::{BestPathReason, MultipathEligibility, Ordering, Route, ValidationRanking::On};
+
+    pub(super) fn best_path_cmp(a: &Route, b: &Route) -> Ordering {
+        super::best_path_cmp(a, b, On)
+    }
+
+    pub(super) fn best_path_cmp_with_reason(a: &Route, b: &Route) -> (Ordering, BestPathReason) {
+        super::best_path_cmp_with_reason(a, b, On)
+    }
+
+    pub(super) fn best_path_cmp_orr(
+        a: &Route,
+        b: &Route,
+        cost_a: Option<u64>,
+        cost_b: Option<u64>,
+    ) -> Ordering {
+        super::best_path_cmp_orr(a, b, cost_a, cost_b, On)
+    }
+
+    pub(super) fn best_path_cmp_orr_with_reason(
+        a: &Route,
+        b: &Route,
+        cost_a: Option<u64>,
+        cost_b: Option<u64>,
+    ) -> (Ordering, BestPathReason) {
+        super::best_path_cmp_orr_with_reason(a, b, cost_a, cost_b, On)
+    }
+
+    pub(super) fn multipath_equal(best: &Route, other: &Route, relax: bool) -> bool {
+        super::multipath_equal(best, other, relax, On)
+    }
+
+    pub(super) fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibility {
+        super::multipath_eligibility(best, other, On)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::PeerId;
@@ -841,6 +917,10 @@ mod tests {
 
     use rustbgpd_wire::{AsPath, AsPathSegment, Ipv4Prefix, Origin, PathAttribute, Prefix};
 
+    use super::with_validation::{
+        best_path_cmp, best_path_cmp_orr, best_path_cmp_orr_with_reason, best_path_cmp_with_reason,
+        multipath_eligibility, multipath_equal,
+    };
     use super::*;
     use crate::attr_set::AttrSet;
     use crate::route::{Route, RouteOrigin};
@@ -1512,6 +1592,8 @@ mod tests {
         }
     }
 
+    // Synthetic mixed snapshots: these pairs cannot result from validating
+    // one prefix against one VRP table. Preserve the legacy total order.
     #[test]
     fn rpki_valid_beats_not_found() {
         let mut a = base_route(Ipv4Addr::new(1, 0, 0, 1));
@@ -1550,11 +1632,10 @@ mod tests {
 
     #[test]
     fn rpki_beats_local_pref() {
-        // Valid with lower LOCAL_PREF beats NotFound with higher LOCAL_PREF
         let mut a = with_local_pref(base_route(Ipv4Addr::new(1, 0, 0, 1)), 50);
         a.validation_state = RpkiValidation::Valid;
-        let b = with_local_pref(base_route(Ipv4Addr::new(1, 0, 0, 2)), 200);
-        // a is Valid, b is NotFound → a wins despite lower LP
+        let mut b = with_local_pref(base_route(Ipv4Addr::new(1, 0, 0, 2)), 200);
+        b.validation_state = RpkiValidation::Invalid;
         assert_eq!(best_path_cmp(&a, &b), Ordering::Less);
     }
 
@@ -2420,6 +2501,7 @@ mod proptests {
     use proptest::prelude::*;
     use rustbgpd_wire::{AsPath, AsPathSegment, Ipv4Prefix, Origin, PathAttribute, Prefix};
 
+    use super::with_validation::{best_path_cmp, best_path_cmp_orr, best_path_cmp_with_reason};
     use super::*;
     use crate::attr_set::AttrSet;
     use crate::route::{Route, RouteOrigin};
@@ -2691,6 +2773,20 @@ mod proptests {
         route.communities().contains(&COMMUNITY_LLGR_STALE)
     }
 
+    /// Part of the frozen oracle.
+    fn rpki_preference(v: RpkiValidation) -> u8 {
+        match v {
+            RpkiValidation::Valid => 2,
+            RpkiValidation::NotFound => 1,
+            RpkiValidation::Invalid => 0,
+        }
+    }
+
+    /// Part of the frozen oracle.
+    fn aspa_preference(v: AspaValidation) -> bool {
+        v != AspaValidation::Invalid
+    }
+
     fn legacy_best_path_cmp(a: &Route, b: &Route) -> Ordering {
         let cmp = legacy_stale_rank(a).cmp(&legacy_stale_rank(b));
         if cmp != Ordering::Equal {
@@ -2903,6 +2999,51 @@ mod proptests {
                         prop_assert_eq!(xz, expected, "{:?} {:?}", xy, yz);
                     }
                 }
+            }
+
+            /// The default ranks two paths exactly as the full ladder ranks them
+            /// when no cache said anything about either: same order, same
+            /// reason, same multipath group.
+            #[test]
+            fn off_ranks_like_paths_without_a_validation_state(
+                (a, b) in prop_oneof![(arb_route(), arb_route()), arb_tie_biased_pair()],
+                states in any::<[u8; 4]>(),
+                costs in any::<[Option<u64>; 2]>(),
+                relax: bool,
+            ) {
+                use ValidationRanking::{Off, On};
+                let unvalidated = |route: &Route| Route {
+                    validation_state: RpkiValidation::NotFound,
+                    aspa_state: AspaValidation::Unknown,
+                    ..route.clone()
+                };
+                let validated = |route: &Route, rpki: u8, aspa: u8| Route {
+                    validation_state: [RpkiValidation::Valid, RpkiValidation::NotFound, RpkiValidation::Invalid]
+                        [usize::from(rpki % 3)],
+                    aspa_state: [AspaValidation::Valid, AspaValidation::Unknown, AspaValidation::Invalid]
+                        [usize::from(aspa % 3)],
+                    ..route.clone()
+                };
+                let (ua, ub) = (unvalidated(&a), unvalidated(&b));
+                let a = validated(&a, states[0], states[1]);
+                let b = validated(&b, states[2], states[3]);
+                prop_assert_eq!(super::best_path_cmp(&a, &b, Off), super::best_path_cmp(&ua, &ub, On));
+                prop_assert_eq!(
+                    super::best_path_cmp_with_reason(&a, &b, Off),
+                    super::best_path_cmp_with_reason(&ua, &ub, On)
+                );
+                prop_assert_eq!(
+                    super::best_path_cmp_orr_with_reason(&a, &b, costs[0], costs[1], Off),
+                    super::best_path_cmp_orr_with_reason(&ua, &ub, costs[0], costs[1], On)
+                );
+                prop_assert_eq!(
+                    super::multipath_eligibility(&a, &b, Off),
+                    super::multipath_eligibility(&ua, &ub, On)
+                );
+                prop_assert_eq!(
+                    super::multipath_equal(&a, &b, relax, Off),
+                    super::multipath_equal(&ua, &ub, relax, On)
+                );
             }
 
             /// Every locally originated route the daemon builds ranks ahead of

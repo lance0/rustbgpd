@@ -238,8 +238,10 @@ bound.
 
 ### Before the first RPKI table arrives
 
-Connecting a cache does not reject invalid routes. This recipe uses an
-[explicit import deny](manrs-ixp-action1.md#rpki-invalid--reject). After a ROA
+Connecting a cache does not reject invalid routes, and does not rank them
+lower either. This recipe uses an
+[explicit import deny](manrs-ixp-action1.md#rpki-invalid--reject), and
+`prefer-rpki-valid` sets the LOCAL_PREF that prefers valid routes. After a ROA
 change, check the [age of each cache's last accepted update](../reference/operations.md#rpki-cache-unreachable)
 with `rbgp rpki caches`, then run `rbgp rpki validate PREFIX ASN` to check the
 [combined result](../reference/configuration.md#multiple-cache-servers-redundancy).

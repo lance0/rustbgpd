@@ -783,6 +783,10 @@ pub struct BestPathCandidateLine {
     pub next_hop: String,
     /// `AS_PATH` rendering.
     pub as_path: String,
+    /// RPKI validation state: `valid`, `invalid`, or `not_found`.
+    pub validation_state: String,
+    /// ASPA path verification state: `valid`, `invalid`, or `unknown`.
+    pub aspa_state: String,
     /// Decisive best-path step against the winner, in the stable `snake_case`
     /// step vocabulary.
     pub vs_best_reason: String,
@@ -817,6 +821,12 @@ pub struct ExplainBestPathResult {
     pub best_next_hop: String,
     /// `AS_PATH` of the winning path; empty when no retained path is eligible.
     pub best_as_path: String,
+    /// RPKI validation state of the winning path: `valid`, `invalid`, or
+    /// `not_found`. Empty when no retained path is eligible.
+    pub best_validation_state: String,
+    /// ASPA path verification state of the winning path: `valid`, `invalid`,
+    /// or `unknown`. Empty when no retained path is eligible.
+    pub best_aspa_state: String,
     /// The step at which the eligible runner-up was eliminated, or `only_path`.
     /// Empty when all retained candidates are ineligible.
     pub best_reason: String,
@@ -833,6 +843,10 @@ pub struct ExplainBestPathResult {
     /// First failing ASPA hop on the winning path when ASPA-invalid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_aspa_invalid_hop: Option<AspaInvalidHopLine>,
+    /// Whether selection ranks by RPKI and ASPA state. `false`: validation
+    /// state affects routes only through policy. Omitted by older daemons.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank_by_validation: Option<bool>,
     /// Every non-best path the RIB knows for the prefix, in the daemon's order.
     pub candidates: Vec<BestPathCandidateLine>,
 }
@@ -2685,6 +2699,8 @@ fn explain_best_path_result(response: proto::ExplainBestPathResponse) -> Explain
         prefix: format!("{}/{}", response.prefix, response.prefix_length),
         peer_address: scoped_peer_address(&response.peer_address, &response.peer_interface),
         best_as_path: render_as_path(&best.as_path),
+        best_validation_state: best.validation_state,
+        best_aspa_state: best.aspa_state,
         best_peer_address: scoped_peer_address(&best.peer_address, &best.peer_interface),
         best_next_hop: best.next_hop,
         best_reason: response.best_reason,
@@ -2692,6 +2708,7 @@ fn explain_best_path_result(response: proto::ExplainBestPathResponse) -> Explain
         orr_vantage: response.orr_vantage,
         add_path_send_max: peer_scoped.then_some(response.add_path_send_max),
         best_aspa_invalid_hop: aspa_invalid_hop_line(response.best_aspa_invalid_hop),
+        rank_by_validation: response.rank_by_validation,
         candidates: response
             .candidates
             .into_iter()
@@ -2699,6 +2716,8 @@ fn explain_best_path_result(response: proto::ExplainBestPathResponse) -> Explain
                 let route = candidate.route.unwrap_or_default();
                 BestPathCandidateLine {
                     as_path: render_as_path(&route.as_path),
+                    validation_state: route.validation_state,
+                    aspa_state: route.aspa_state,
                     peer_address: scoped_peer_address(&route.peer_address, &route.peer_interface),
                     next_hop: route.next_hop,
                     vs_best_reason: candidate.vs_best_reason,
@@ -3854,11 +3873,22 @@ mod tests {
             peer_address: "192.0.2.1".into(),
             orr_vantage: "igp-west".into(),
             add_path_send_max: 4,
+            rank_by_validation: Some(false),
+            best_route: Some(proto::Route {
+                validation_state: "valid".into(),
+                aspa_state: "unknown".into(),
+                ..Default::default()
+            }),
             best_aspa_invalid_hop: Some(proto::AspaInvalidHop {
                 customer_asn: 65002,
                 provider_asn: 65003,
             }),
             candidates: vec![proto::BestPathCandidate {
+                route: Some(proto::Route {
+                    validation_state: "invalid".into(),
+                    aspa_state: "invalid".into(),
+                    ..Default::default()
+                }),
                 vs_best_ordering: "worse".into(),
                 advertised_path_id: 2,
                 aspa_invalid_hop: Some(proto::AspaInvalidHop {
@@ -3872,8 +3902,13 @@ mod tests {
         let best = explain_best_path_result(response.clone());
         assert_eq!(best.orr_vantage, "igp-west");
         assert_eq!(best.add_path_send_max, Some(4));
+        assert_eq!(best.rank_by_validation, Some(false));
+        assert_eq!(best.best_validation_state, "valid");
+        assert_eq!(best.best_aspa_state, "unknown");
         assert_eq!(best.best_aspa_invalid_hop.unwrap().customer_asn, 65002);
         assert_eq!(best.candidates[0].vs_best_ordering, "worse");
+        assert_eq!(best.candidates[0].validation_state, "invalid");
+        assert_eq!(best.candidates[0].aspa_state, "invalid");
         assert_eq!(best.candidates[0].advertised_path_id, Some(2));
         assert_eq!(
             best.candidates[0]

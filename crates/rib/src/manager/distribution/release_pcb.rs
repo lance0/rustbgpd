@@ -130,6 +130,7 @@ impl RibManager {
             stale.set(stale.get() || found.is_none());
             found
         };
+        let ranking = self.loc_rib.validation_ranking();
         let precedes = |a, b, budget: &mut usize| {
             if S::FIRST_GROUP {
                 *budget -= 1;
@@ -137,7 +138,7 @@ impl RibManager {
                 super::super::slice_timing::record_work("first_pcb_comparisons", 1);
             }
             match (route(a), route(b)) {
-                (Some(a), Some(b)) => crate::best_path::best_path_cmp(a, b).is_lt(),
+                (Some(a), Some(b)) => crate::best_path::best_path_cmp(a, b, ranking).is_lt(),
                 _ => false,
             }
         };

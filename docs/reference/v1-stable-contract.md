@@ -62,6 +62,11 @@ Configuring an interface-only neighbor (`Neighbor.interface` in TOML, or
 `NeighborConfig.interface` in an `AddNeighbor` request) and the Router
 Advertisement discovery and binding lifecycle remain alpha.
 
+In both unicast roles, selection ignores RPKI and ASPA state by default.
+Only an explicit [`rank_by_validation`](configuration.md#validation-states)
+setting in `[rpki]` makes selection compare these states before `LOCAL_PREF`.
+Import and export policies can match either state in both modes.
+
 ### Route-server attribute handling
 
 For the `route-server-unicast` role, RFC 7947 transparency means the following

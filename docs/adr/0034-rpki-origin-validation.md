@@ -1,6 +1,6 @@
 # ADR-0034: RPKI Origin Validation (RFC 6811 + RFC 8210)
 
-**Status:** Accepted
+**Status:** Accepted (best-path step 0.5 is opt-in since [ADR-0149](0149-opt-in-validation-ranking.md))
 **Date:** 2026-03-03
 
 ## Context

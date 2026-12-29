@@ -1,6 +1,6 @@
 # ADR-0148: Equal preference for ASPA Valid and Unknown
 
-**Status:** Accepted (supersedes part of ADR-0123)
+**Status:** Accepted (supersedes part of ADR-0123; the step is opt-in since [ADR-0149](0149-opt-in-validation-ranking.md))
 **Date:** 2026-12-21
 
 ## Context

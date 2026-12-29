@@ -41,9 +41,8 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -unix "$SOCKET" rustbgpd.v1.InjectionService/AddPath
 ```
 
-Unlike GoBGP 4.12.0, rustbgpd ranks origin validation results before
-`LOCAL_PREF` when cache data is available, so check the selected path
-as well as the injected entry.
+As in GoBGP 4.12.0, origin validation results change the selected path only
+through policy, unless `[rpki] rank_by_validation` is set.
 
 Both GoBGP `DeletePath` requests have `table_type`, `vrf_id`, `family`,
 `path` and `uuid`. The reply is `google.protobuf.Empty` in v3 and an empty

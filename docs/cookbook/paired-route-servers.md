@@ -218,8 +218,8 @@ semantics and verification in
 Members that ignore `GRACEFUL_SHUTDOWN` may keep selecting RS1 until
 the session closes. Even a rustbgpd receiver with `honor_graceful_shutdown`
 enabled only sets LOCAL_PREF to zero on tagged eBGP routes. It compares
-LLGR staleness and validation first, and another zero-preference path
-can lose on AS_PATH length.
+LLGR staleness first, and validation too if it sets `rank_by_validation`,
+and another zero-preference path can lose on AS_PATH length.
 
 ### Taking a member router offline when Graceful Restart is enabled
 

@@ -87,7 +87,7 @@ pub(crate) fn rpki_restart_required_changes(
     }
     let mut diff = SectionFields::default();
     fields!(diff, "", old, new;
-        value local_revalidation, value max_records_per_cache, value max_records_total);
+        value local_revalidation, value rank_by_validation, value max_records_per_cache, value max_records_total);
     let old_caches = old.map_or(&[][..], |r| r.cache_servers.as_slice());
     let new_caches = new.map_or(&[][..], |r| r.cache_servers.as_slice());
     for (i, old, new) in changed_entries(old_caches, new_caches) {

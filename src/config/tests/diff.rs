@@ -2979,6 +2979,7 @@ fn restart_section_fixture() -> Config {
 max_records_per_cache = 500
 max_records_total = 1000
 local_revalidation = true
+rank_by_validation = true
 
 [[rpki.cache_servers]]
 address = "192.0.2.1:3323"
@@ -3059,7 +3060,7 @@ fn restart_section_diff_prints_classified_values() {
     let additions = super::config_diff_json_value(&super::diff_config(&absent, &present));
     let expected = serde_json::json!({
         "rpki_changes": {
-            "local_revalidation": true, "max_records_per_cache": 500, "max_records_total": 1000,
+            "local_revalidation": true, "rank_by_validation": true, "max_records_per_cache": 500, "max_records_total": 1000,
             "cache_servers[0].address": "192.0.2.1:3323",
             "cache_servers[0].refresh_interval": 3600, "cache_servers[0].retry_interval": 600,
             "cache_servers[0].expire_interval": 7200, "cache_servers[1].max_expire_interval": 9000,
@@ -3941,6 +3942,7 @@ fn empty_optional_tables_are_no_change_in_either_direction() {
         "[bmp]\nsys_descr = 'edge'",
         "[[bmp.collectors]]\naddress = '192.0.2.1:5000'",
         "[rpki]\nlocal_revalidation = true",
+        "[rpki]\nrank_by_validation = true",
         "[rpki]\nmax_records_per_cache = 100",
         "[rpki]\nmax_records_total = 5000000",
         "[[rpki.cache_servers]]\naddress = '192.0.2.1:3323'",

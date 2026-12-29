@@ -123,8 +123,9 @@ deterministic growth checks.
   per-prefix Add-Path support
 - **Loc-RIB** — best-path selection per RFC 4271 section 9.1.2 with
   extensions: least-preferred stale tier at step 0 (LLGR-stale or
-  `LLGR_STALE`; ordinary GR-stale keeps normal rank), RPKI validation
-  (step 0.5), ASPA path verification (step 0.7),
+  `LLGR_STALE`; ordinary GR-stale keeps normal rank), opt-in RPKI
+  validation (step 0.5) and ASPA path verification (step 0.7) under
+  `[rpki] rank_by_validation` (in practice only Invalid ranks lower),
   always-compare MED, route reflector tiebreakers, and a
   deterministic same-peer unicast Add-Path identity tie after all BGP criteria
 - **SRv6 service eligibility** — RFC 9252 service SID structure and

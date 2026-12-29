@@ -15,8 +15,8 @@ asn = 65100
 router_id = "10.255.0.1"
 listen_port = 1179               # Non-standard port — edge routers own 179
 # RFC 8212 governs eBGP sessions only, so the iBGP edge sessions below are
-# unaffected; any eBGP neighbor added later fails closed until it has explicit
-# import and export policy.
+# unaffected; any eBGP neighbor added later fails closed until both directions
+# resolve an explicit policy.
 ebgp_requires_policy = true
 
 [global.telemetry]
@@ -53,11 +53,25 @@ log_format = "json"
 #   rbgp rib fib
 #   rbgp -j rib fib
 
-# RPKI validation: marks each route's origin validation state (route.rpki).
-# It rejects nothing by itself; enforce it with an import or export policy.
+# Reject Invalid routes received from the edges at import. This does not
+# filter local AddPath injections. Check those in the provisioning system.
 [rpki]
 [[rpki.cache_servers]]
 address = "127.0.0.1:3323"
+
+# Reject a route whose RPKI origin or ASPA path validation state is Invalid.
+# iBGP routes carry ASPA state "unknown", so that statement covers any eBGP
+# neighbor added later; RPKI origin state is checked for both edge sessions.
+[policy.definitions.reject-invalid]
+[[policy.definitions.reject-invalid.statements]]
+match_rpki_validation = "invalid"
+action = "deny"
+[[policy.definitions.reject-invalid.statements]]
+match_aspa_validation = "invalid"
+action = "deny"
+
+[policy]
+import_chain = ["reject-invalid"]
 
 # Import-decision explain, on. The edge routers below are iBGP peers that
 # send back only what this AS originates, so the per-session cache stays

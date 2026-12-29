@@ -1,6 +1,6 @@
 # ADR-0049: ASPA Path Verification
 
-**Status:** Accepted
+**Status:** Accepted (Valid and Unknown tie since [ADR-0148](0148-aspa-preference-parity.md); best-path step 0.7 is opt-in since [ADR-0149](0149-opt-in-validation-ranking.md))
 **Date:** 2026-03-13
 
 ## Context

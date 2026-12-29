@@ -16,6 +16,7 @@ use super::{
     validate_route_rpki,
 };
 use crate::PeerId;
+use crate::best_path::ValidationRanking;
 use crate::injection_lease::{InjectedKey, LeaseGeneration};
 use crate::update::InjectOutcome;
 use crate::update::Rfc1997Export;
@@ -177,6 +178,7 @@ impl RibManager {
     pub(in crate::manager) fn distribute_group_per_client_best_prefix(
         ribs: &HashMap<PeerId, AdjRibIn>,
         prefix_peers: &UnicastPrefixPeers,
+        ranking: ValidationRanking,
         rib_out: Option<&AdjRibOut>,
         prior: &crate::adj_rib_out::PrefixLookup<'_>,
         peer_is_rr_client: &HashMap<PeerId, bool>,
@@ -198,6 +200,7 @@ impl RibManager {
         Self::distribute_group_per_client_best_prefix_with_checkpoint(
             ribs,
             prefix_peers,
+            ranking,
             rib_out,
             prior,
             peer_is_rr_client,
@@ -651,6 +654,8 @@ impl RibManager {
         };
         use crate::update::ExportGateVerdict::{NotApplicable, Pass, Stop};
 
+        let ranking = loc_rib.validation_ranking();
+
         let mut explain = ExplainAdvertisedRoute {
             peer_scope: crate::PeerScope::capture(),
             decision: ExplainDecision::NoBestRoute,
@@ -871,6 +876,7 @@ impl RibManager {
                     b,
                     spf.cost_to(topology, a.next_hop),
                     spf.cost_to(topology, b.next_hop),
+                    ranking,
                 )
             });
             explain.orr_candidates = ranked
@@ -924,7 +930,8 @@ impl RibManager {
                     spf.cost_to(topology, winner.next_hop),
                     spf.cost_to(topology, runner_up.next_hop),
                 );
-                let (_, reason) = best_path_cmp_orr_with_reason(winner, runner_up, cost_w, cost_r);
+                let (_, reason) =
+                    best_path_cmp_orr_with_reason(winner, runner_up, cost_w, cost_r, ranking);
                 let detail = if reason == BestPathReason::OrrInteriorCost {
                     orr_interior_cost_detail(cost_w, cost_r)
                 } else {
@@ -992,14 +999,14 @@ impl RibManager {
                     );
                     record_stop(route, rung, code, message.clone(), Vec::new());
                     suppressed += 1;
-                    if best_stop.is_none_or(|(prior, _, _)| crate::best_path::best_path_cmp(route, prior).is_lt()) {
+                    if best_stop.is_none_or(|(prior, _, _)| crate::best_path::best_path_cmp(route, prior, ranking).is_lt()) {
                         best_stop = Some((route, rung, explain.reasons.len()));
                     }
                     explain.reasons.push(ExplainReason { code, message });
                 },
             )
             .collect();
-            ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b));
+            ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking));
             if ranked.is_empty() {
                 if let Some((_, rung, index)) = best_stop {
                     let reason = &explain.reasons[index];
@@ -1686,9 +1693,10 @@ impl RibManager {
                         b,
                         spf.cost_to(topology, a.next_hop),
                         spf.cost_to(topology, b.next_hop),
+                        ranking,
                     )
                 }),
-                None => ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b)),
+                None => ranked.sort_by(|a, b| crate::best_path::best_path_cmp(a, b, ranking)),
             }
 
             let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string)
@@ -2560,6 +2568,7 @@ impl RibManager {
     pub(in crate::manager) fn distribute_multipath_prefix_with_checkpoint(
         ribs: &HashMap<PeerId, AdjRibIn>,
         prefix_peers: &UnicastPrefixPeers,
+        ranking: ValidationRanking,
         rib_out: &AdjRibOut,
         wire: &AdjRibOut,
         exact_export: Option<&dyn crate::update::ExactExportEncoder>,
@@ -2658,11 +2667,12 @@ impl RibManager {
                     b,
                     spf.cost_to(topology, a.next_hop),
                     spf.cost_to(topology, b.next_hop),
+                    ranking,
                 )
             }),
             None => candidates.sort_by(|a, b| {
                 checkpoint();
-                best_path_cmp(a, b)
+                best_path_cmp(a, b, ranking)
             }),
         }
 
@@ -2922,6 +2932,7 @@ impl RibManager {
     pub(in crate::manager) fn distribute_group_per_client_best_prefix_with_checkpoint(
         ribs: &HashMap<PeerId, AdjRibIn>,
         prefix_peers: &UnicastPrefixPeers,
+        ranking: ValidationRanking,
         rib_out: Option<&AdjRibOut>,
         prior: &crate::adj_rib_out::PrefixLookup<'_>,
         peer_is_rr_client: &HashMap<PeerId, bool>,
@@ -2978,7 +2989,7 @@ impl RibManager {
             checkpoint();
             #[cfg(test)]
             crate::manager::slice_timing::record_work("first_pcb_comparisons", 1);
-            best_path_cmp(a, b)
+            best_path_cmp(a, b, ranking)
         });
 
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
@@ -3596,6 +3607,7 @@ impl RibManager {
     pub(in crate::manager) fn distribute_orr_best_prefix_with_checkpoint(
         ribs: &HashMap<PeerId, AdjRibIn>,
         prefix_peers: &UnicastPrefixPeers,
+        ranking: ValidationRanking,
         rib_out: &AdjRibOut,
         peer_is_rr_client: &HashMap<PeerId, bool>,
         orr_topology: &crate::orr::OrrTopology,
@@ -3674,6 +3686,7 @@ impl RibManager {
                 b,
                 orr_spf.cost_to(orr_topology, a.next_hop),
                 orr_spf.cost_to(orr_topology, b.next_hop),
+                ranking,
             )
         }) else {
             for &path_id in &existing_path_ids {

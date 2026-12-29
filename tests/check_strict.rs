@@ -195,6 +195,48 @@ fn run(config_toml: &str, args: &[&str]) -> (Option<i32>, String, String) {
     (code, stdout, stderr)
 }
 
+/// A looking glass may run like this on purpose, so the note is not a warning
+/// that `--strict` counts.
+#[test]
+fn check_notes_validation_state_that_nothing_uses_without_failing_strict() {
+    let cache = "\n[[rpki.cache_servers]]\naddress = \"192.0.2.1:3323\"\n";
+    let note = "note: RPKI caches are configured";
+    let reject = r#"
+[policy.definitions.reject-invalid]
+[[policy.definitions.reject-invalid.statements]]
+match_rpki_validation = "invalid"
+action = "deny"
+"#;
+    let attached = r#"
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65002
+import_policy_chain = ["reject-invalid"]
+export_policy_chain = ["to-peer"]
+"#;
+    for (extra, noted) in [
+        (String::new(), false),
+        (cache.to_owned(), true),
+        (
+            format!("\n[rpki]\nrank_by_validation = true\n{cache}"),
+            false,
+        ),
+        (format!("{cache}{reject}{attached}"), false),
+    ] {
+        for args in [&["--check"][..], &["--check", "--strict"][..]] {
+            let (code, stdout, stderr) = run(&format!("{CLEAN}{extra}"), args);
+            assert_eq!(code, Some(0), "{args:?}: {stdout} {stderr}");
+            assert_eq!(stdout.contains(note), noted, "{args:?}: {stdout}");
+            assert!(
+                stdout.contains("config OK"),
+                "the note must not count as a warning: {args:?}: {stdout}"
+            );
+            assert!(!stderr.contains("WARNING"), "{args:?}: {stderr}");
+            assert!(!stderr.contains("--strict"), "{args:?}: {stderr}");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn assert_socket_path_rejected(path: &str, reason: &str) {
     let config = CLEAN.replace("/tmp/rustbgpd-check-strict/grpc.sock", path);

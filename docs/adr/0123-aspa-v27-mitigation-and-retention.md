@@ -1,6 +1,6 @@
 # ADR-0123: ASPA draft-v27 mitigation requires lossless retention
 
-**Status:** Proposed (behavior activation NO-GO until retention gates pass)
+**Status:** Proposed (behavior activation NO-GO until retention gates pass; equal preference since [ADR-0148](0148-aspa-preference-parity.md) and opt-in ranking since [ADR-0149](0149-opt-in-validation-ranking.md))
 **Date:** 2026-08-03
 
 ## Context

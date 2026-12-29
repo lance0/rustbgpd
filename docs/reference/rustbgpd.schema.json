@@ -3843,6 +3843,11 @@
           "format": "uint64",
           "default": 10000000,
           "minimum": 1
+        },
+        "rank_by_validation": {
+          "description": "Keep the old IPv4/IPv6 unicast order: rank Invalid origins last,\nthen Invalid ASPA paths last, before comparing `LOCAL_PREF`.\nBy default only policy acts on validation state. Requires a restart.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false
