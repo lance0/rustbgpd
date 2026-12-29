@@ -684,11 +684,21 @@ mod tests {
         let mut polled = peer(SessionState::Up, 0x0000_00AA);
         polled.poll = true;
         let actions = s.handle(Event::PacketReceived(polled));
-        let finals: Vec<_> = sent(&actions)
-            .into_iter()
-            .filter(|p| p.final_bit && !p.poll)
-            .collect();
-        assert_eq!(finals.len(), 1, "exactly one Final response");
+        let packets = sent(&actions);
+        let [reply] = packets.as_slice() else {
+            panic!("expected only the immediate Final response");
+        };
+        assert!(reply.final_bit && !reply.poll);
+        assert_eq!(reply.my_discriminator, cfg().local_discriminator);
+        assert_eq!(reply.your_discriminator, 0x0000_00BB);
+        assert_eq!(
+            reply.required_min_rx_interval,
+            cfg().required_min_rx_interval_us
+        );
+        assert_eq!(reply.required_min_echo_rx_interval, 0);
+        assert_eq!(reply.detect_mult, cfg().detect_mult);
+        assert!(!reply.control_plane_independent);
+        assert!(!reply.demand && !reply.multipoint && !reply.auth_present);
     }
 
     #[test]
@@ -969,12 +979,41 @@ mod tests {
             vec![(SessionState::Up, SessionState::Down)]
         );
 
+        assert_eq!(
+            first_state_change_diag(&down),
+            Some(Diagnostic::NeighborSignaledDown)
+        );
+
         // Down: the learned discriminator may be stale, so a peer that
         // restarted with a new one can bootstrap again.
         let restarted = spoof(SessionState::Down);
         let _ = s.handle(Event::PacketReceived(restarted));
         assert_eq!(s.state(), SessionState::Init);
         assert_eq!(s.remote_discriminator(), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn rfc5880_init_accepts_an_up_peer() {
+        let (mut s, _) = Session::new(cfg()).unwrap();
+        let _ = s.handle(Event::PacketReceived(peer(SessionState::Down, 0)));
+        let changes = s.handle(Event::PacketReceived(peer(
+            SessionState::Up,
+            cfg().local_discriminator,
+        )));
+        assert_eq!(
+            state_changes(&changes),
+            [(SessionState::Init, SessionState::Up)]
+        );
+    }
+
+    #[test]
+    fn rfc5880_unconfigured_authentication_does_not_advance_the_session() {
+        let (mut s, _) = Session::new(cfg()).unwrap();
+        let mut packet = peer(SessionState::Down, 0);
+        packet.auth_present = true;
+        assert_eq!(s.handle(Event::PacketReceived(packet)), []);
+        assert_eq!(s.state(), SessionState::Down);
+        assert_eq!(s.remote_discriminator(), 0);
     }
 
     /// Bring a fresh session to Up (Down→Init→Up) and return it.

@@ -384,7 +384,7 @@ pub fn synthesize_end_of_rib(afi: Afi, safi: Safi) -> Option<Bytes> {
     }
 }
 
-/// Fabricate the RFC 9069 §5.2.1 OPEN PDU for the emulated Loc-RIB
+/// Fabricate the RFC 9069 §5.2 OPEN PDU for the emulated Loc-RIB
 /// instance peer. Both OPENs advertise the streamed MP families, AS4,
 /// extended messages and IPv6 next hops for IPv4 unicast and `VPNv4`.
 ///
@@ -945,7 +945,7 @@ mod tests {
         );
     }
 
-    /// The fabricated OPEN (RFC 9069 §5.2.1) carries the 4-octet-ASN
+    /// The fabricated OPEN (RFC 9069 §5.2) carries the 4-octet-ASN
     /// capability and one MP capability per streamed family, with
     /// `AS_TRANS` in the 2-byte field for a >65535 local ASN.
     #[test]

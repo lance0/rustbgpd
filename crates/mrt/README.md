@@ -44,8 +44,10 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
   the RFC 6396 section 4.3.4 reduced form (next-hop length, next hop) and the
   full RFC 4760 form other collectors write (AFI, SAFI, next-hop length, next
   hop, optional reserved octet), told apart by the leading octet; a next-hop
-  length other than 4, 16, or 32, a truncated next hop, an AFI that disagrees
-  with the next-hop length, or trailing octets is a malformed-record error.
+  length other than 4, 16, or 32, a truncated next hop, or extra trailing
+  octets is a malformed-record error. For IPv4 routes with IPv6 next hops
+  (RFC 8950), use the reduced form. The full-form reader accepts only
+  4 octets for AFI 1 and 16 or 32 for AFI 2.
   The decoder is `rustbgpd-wire`'s `decode_table_dump_v2_mp_reach_next_hop`,
   which `rbgp diff snapshot from-mrt` also uses, so both read the same bytes
   the same way. Defensive revised attribute decoding keeps an entry

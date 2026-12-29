@@ -1395,6 +1395,17 @@ mod tests {
     }
 
     #[test]
+    fn peer_index_rejects_a_non_utf8_view_name() {
+        // Collector ID, one-byte view name, zero peers.
+        let data = raw_record(13, 1, &[192, 0, 2, 1, 0, 1, 0xff, 0, 0]);
+        assert!(matches!(
+            SnapshotReader::new(&data),
+            Err(ReadError::Malformed { offset: 18, context })
+                if context == "view name is not valid UTF-8"
+        ));
+    }
+
+    #[test]
     fn unknown_subtypes_and_foreign_types_are_skipped_with_counter() {
         let peer_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let peer = make_peer(peer_addr, 65001);
@@ -1411,6 +1422,9 @@ mod tests {
         data.extend_from_slice(&raw_record(13, 3, &[0xAB; 10]));
         // RFC 8050 subtype 9 is IPv4 multicast Add-Path, never IPv6 unicast.
         data.extend_from_slice(&raw_record(13, 9, &[0xAB; 10]));
+        // RFC 8050 RIB_GENERIC_ADDPATH and obsolete BGP_SYNC.
+        data.extend_from_slice(&raw_record(13, 12, &[0xAB; 10]));
+        data.extend_from_slice(&raw_record(5, 4, &[0xAB; 10]));
         // Foreign MRT type (16 = BGP4MP).
         data.extend_from_slice(&raw_record(16, 4, &[0xCD; 10]));
         // RIB_GENERIC with a non-EVPN AFI/SAFI (IPv4 FlowSpec).
@@ -1424,7 +1438,7 @@ mod tests {
         let (entries, err) = drain(&mut reader);
         assert!(err.is_none(), "skips must not error: {err:?}");
         assert_eq!(entries.len(), 1);
-        assert_eq!(reader.skipped_records(), 4);
+        assert_eq!(reader.skipped_records(), 6);
     }
 
     #[test]

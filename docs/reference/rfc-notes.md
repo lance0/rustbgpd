@@ -30,9 +30,9 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 | Origin / path security | RFC 6811 + RFC 8210 (RPKI/RTR), RFC 9324 (opt-in), ASPA, RFC 9234 (Roles + OTC, ADR-0071) | Origin validation, AS-path verification, leak prevention; `[rpki] local_revalidation` replays retained unicast input locally, with Route Refresh as a fallback |
 | Transport security | RFC 5925 (TCP-AO), TCP MD5, RFC 5082 (GTSM) | TCP-AO: static-neighbor and direct dynamic-prefix keyrings on Linux; add-only successor installation, observation-gated successor selection/deprecation, then deprecated unselected-MKT deletion on separate SIGHUP generations; RPKI cache (RTR) sockets take the same MD5 or TCP-AO material |
 | FlowSpec / blackhole | RFC 8955/8956 (SAFI 133/134), RFC 9117 (global FlowSpec), RFC 7999 (BLACKHOLE) | Global FlowSpec feasibility is opt-in; VPN FlowSpec is controller origination only; opt-in BLACKHOLE Linux FIB discard |
-| Liveness | RFC 5880/5881/5882/5883 (BFD), RFC 9384 (BFD Down Cease subcode), RFC 9687 (Send Hold Timer) | Single-hop and multihop async BFD for static neighbors, single-hop for dynamic-range sessions; typed Cease/10 teardown on a genuine BFD Down |
+| Liveness | RFC 5880/5881/5882/5883 (BFD), RFC 9384 (BFD Down Cease subcode), RFC 9687 (Send Hold Timer) | Single-hop and multihop async BFD for static neighbors, single-hop for interface-only and dynamic-range sessions; typed Cease/10 teardown on a genuine BFD Down |
 | Maintenance | RFC 8326 (Graceful Shutdown), RFC 9003 (Extended Admin Shutdown Communication) | Receiver gating + initiator toggle |
-| Monitoring | RFC 7854/8671/9069 (BMP trio), RFC 9972 (selected BMP statistics), RFC 6396 (MRT TABLE_DUMP_V2), RFC 7951 (gNMI/OpenConfig JSON) | Pre-policy / post-policy / Loc-RIB BMP views |
+| Monitoring | RFC 7854/8671/9069 (BMP trio), RFC 9972 (selected BMP statistics), RFC 6396/8050 (MRT TABLE_DUMP_V2 and Add-Path), RFC 7951 (gNMI/OpenConfig JSON) | Pre-policy / post-policy / Loc-RIB BMP views |
 
 ---
 
@@ -204,6 +204,16 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   that RT.
 
 ---
+
+## RFC 7947 §§2.1–2.2 — route-server import and transparency
+
+- The Adj-RIB-In holds routes that passed import policy. RFC 7947 §2.1
+  describes a pre-policy view of all client routes. Optional rejection
+  retention is bounded and does not turn the accepted table into that view.
+- The decoder drops unknown optional non-transitive attributes even on
+  client sessions. Other clients do not receive them, contrary to the
+  recommendation in §2.2. This is separate from preserving non-transitive
+  Extended Communities inside the recognized type 16 attribute.
 
 ## RFC 7947 §2.3.2 / RFC 8195 — route-server control communities
 
@@ -617,6 +627,8 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   exists only after the TCP connection is accepted. At accept, before any
   candidate exists, the raw TCP connection is closed without a NOTIFICATION,
   and before any BGP message is exchanged, when any of these holds:
+  - no neighbor or dynamic range matches the source, or an admission
+    limit rejects it (rustbgpd does not send RFC 4486 Cease 6/5 here);
   - the neighbor is disabled or BFD-held;
   - the configured session is Established without negotiated Graceful
     Restart, or is in NOTIFICATION backoff;
@@ -632,8 +644,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   An UPDATE decode or validation error before Established also produces
   the matching FSM Error. Header and OPEN decode errors keep their own
   error codes; internal events without a BGP message use subcode 0.
-- All timers modeled as inputs (not spawned internally): ConnectRetry,
-  Hold, Keepalive.
+- The FSM takes timer events as inputs. The transport writer sends periodic
+  KEEPALIVEs independently of the session task so it can keep sending while
+  the session waits for the RIB. Sending an UPDATE does not postpone the
+  next periodic KEEPALIVE as described in RFC 4271 §8.2.2.
 - DelayOpen timer: not implemented in v1 (RFC 4271 §8 optional).
 - TCP failure (`TcpConnection_Fails`, Event 18) in Connect or Active:
   [RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2)
@@ -654,7 +668,9 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - Jitter (RFC 4271 §10): the ConnectRetryTimer and the transport's Idle
   reconnect wait are multiplied by a factor drawn uniformly from 0.75 to 1.0
   each time they are set, the RFC's suggested default. The range is fixed.
-  The Keepalive and MinRouteAdvertisementInterval timers are not jittered.
+  The KEEPALIVE interval has no jitter. The effective minimum intervals for
+  route advertisements and local origination are both zero: rustbgpd does
+  not delay a second change to the same prefix for either timer.
 - DampPeerOscillations (RFC 4271 §8.1.1) is not implemented as the
   optional attribute with its IdleHoldTimer. The transport layer applies a
   fixed policy instead. NOTIFICATION errors count even during the OPEN
@@ -697,8 +713,9 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 
 ### §8.2 — Timers (transport implementation)
 
-- Timers are `Option<Pin<Box<Sleep>>>` in the transport layer. `None`
-  means the timer is stopped; `Some` means it is running.
+- The session task stores its ConnectRetry and Hold timers as
+  `Option<Pin<Box<Sleep>>>`. `None` means stopped. The writer schedules
+  periodic KEEPALIVEs separately.
 - A freestanding `poll_timer` future is used in `tokio::select!` to
   avoid `&mut self` borrow conflicts with other select branches.
 - When a timer fires, the transport clears the slot (`= None`) before
@@ -962,7 +979,7 @@ message (§3 (h)).
   before the discard applies.
 - **Session-reset** is retained only where the NLRI cannot be trusted:
   UPDATE section-length inconsistencies (§3 (b), unchanged), a structurally
-  unparseable or duplicated MP_REACH_NLRI / MP_UNREACH_NLRI (§7.11, §3 (g)),
+  unparseable or duplicated MP_REACH_NLRI / MP_UNREACH_NLRI (§§7.11–7.12, §3 (g), (j)),
   syntactically incorrect NLRI or Withdrawn Routes fields (§5.3), and the
   §5.2 escalation (a treat-as-withdraw-class error in an UPDATE that encodes
   no reachable NLRI). A visible MP attribute with incomplete header/value
@@ -1119,10 +1136,11 @@ Interpretation decisions:
   Invalid NEXT_HOP Attribute (3, 8) and are treat-as-withdraw under
   RFC 7606; the session stays Established unless the UPDATE encodes no
   reachable NLRI, which RFC 7606 §5.2 escalates to a session reset.
-- Mandatory for eBGP with NLRI. An iBGP peer over IPv4 transport may omit
-  it, and the session address is used. Over IPv6 transport there is no IPv4
-  address to stand in, so body NLRI without NEXT_HOP is a missing well-known
-  attribute (3/3) and is treat-as-withdraw under RFC 7606.
+- RFC 4271 §5 requires NEXT_HOP for classic IPv4 announcements on both
+  eBGP and iBGP. On iBGP over IPv4, rustbgpd accepts an omission and uses
+  the peer's session address instead. On eBGP or over IPv6 transport, the
+  same omission triggers treat-as-withdraw under RFC 7606 §3 (d).
+  An MP-only announcement carries its next hop in MP_REACH_NLRI instead.
 - Not implemented: "A route originated by a BGP speaker SHALL NOT be advertised
   to a peer using an address of that peer as NEXT_HOP." rustbgpd does not check
   this for injected unicast routes, nor for injected EVPN routes. See
@@ -1138,8 +1156,9 @@ Interpretation decisions:
 ### §5.1.5 — LOCAL_PREF Attribute
 
 - 4 bytes decoded as u32.
-- Well-known mandatory (iBGP scope). Used in best-path step 1 (highest
-  wins, default 100).
+- Well-known discretionary. RFC 4271 §5 requires senders to include it
+  in iBGP announcements. rustbgpd accepts an iBGP announcement without it
+  and uses 100 by default. Higher values win in best-path step 1.
 
 ### §6.3 — UPDATE Message Error Handling
 
@@ -1149,7 +1168,8 @@ Interpretation decisions:
     occurrence is kept; a duplicate MP_REACH_NLRI / MP_UNREACH_NLRI resets
     the session)
   - (3,2) Unrecognized Well-known Attribute — Optional=0 + unknown type
-  - (3,3) Missing Well-known Attribute — ORIGIN, AS_PATH, NEXT_HOP (eBGP)
+  - (3,3) Missing Well-known Attribute — ORIGIN, AS_PATH, or NEXT_HOP
+    for classic IPv4 announcements on eBGP or over IPv6 transport
   - (3,4) Attribute Flags Error — well-known with wrong Optional/Transitive
   - (3,8) Invalid NEXT_HOP Attribute — reserved/multicast/loopback address
   - (3,11) Malformed AS_PATH — empty segment, refused before an AS4_PATH is
@@ -1159,7 +1179,8 @@ Interpretation decisions:
 
 ### §9.1 — Adj-RIB-In
 
-- Per-peer `AdjRibIn` stores routes keyed by `(Prefix, u32)` (prefix + path_id for Add-Path support).
+- The per-peer `AdjRibIn` stores routes that passed import policy, keyed
+  by prefix and path ID. This also applies to route-server clients.
 - Announcements replace and withdrawals remove the matching prefix and
   path ID. Without Add-Path the ID is zero. A peer can also send ID zero
   with Add-Path, so check the negotiated receive direction for the family.
@@ -1193,6 +1214,9 @@ Interpretation decisions:
   runs after eBGP-over-iBGP (and the RFC 9107 ORR interior-cost step when
   one applies) and before the shorter-CLUSTER_LIST comparison, which in
   turn precedes step (g), lowest peer address.
+  This order supersedes the tie-break sequence in
+  [ADR-0029](../adr/0029-route-reflector.md). Only one of the two routes
+  needs an ORIGINATOR_ID for the substitution to matter.
 - Locally originated routes have no advertising speaker and no BGP
   Identifier. The step ranks every one of them ahead of every
   session-learned route, and two of them tie, so every route has a
@@ -1479,10 +1503,17 @@ every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family
 
 ### Attribute Ordering
 
-RFC 4271 §4.3 states well-known attributes should appear before optional
-attributes. rustbgpd accepts out-of-order attributes but emits a
-structured warning event. A future `strict_attribute_order` config option
-may reject them, but this is not v1 scope.
+RFC 4271 §5 recommends ascending type codes on send and requires receivers
+to accept attributes in any order. rustbgpd accepts out-of-order attributes
+without a warning. It does not sort the entire outgoing list: for example,
+a reflector can append ORIGINATOR_ID (9) and CLUSTER_LIST (10) after Large
+Communities (32). RFC 4271 Appendix F.3 describes sorting as an optional
+optimization.
+
+RFC 7606 §5.1 requires MP_REACH_NLRI or MP_UNREACH_NLRI to come first on
+send. rustbgpd sends each form of reachability or withdrawal in a separate
+UPDATE. On receive, it also accepts older peers that combine these fields
+with IPv4 announcements and withdrawals or put the MP attributes last.
 
 ---
 
@@ -2075,7 +2106,9 @@ separate from control-plane-only families advertising F=1.
   request a refresh.
 - Operator inbound refresh: `SoftResetIn` sends ROUTE-REFRESH to the peer.
 - Operator outbound refresh: `RefreshOutbound` re-emits rustbgpd's current
-  exportable outbound inventory to one peer; it does not send ROUTE-REFRESH.
+  exportable outbound inventory to one peer. It sends neither a request
+  nor the BoRR/EoRR markers RFC 7313 §4 requires for a locally initiated
+  refresh to an Enhanced Route Refresh peer.
 - See ADR-0027.
 
 ---
@@ -2135,7 +2168,9 @@ separate from control-plane-only families advertising F=1.
 - Unknown `When-to-refresh` values are invalid control input: rustbgpd resets
   the negotiated Address-Prefix ORF list for that family/type and forces a safe
   resync instead of treating the value as defer-like state.
-- A well-formed entry whose maximum length is below its own prefix length
+- RFC 5292 §2 specifies `Length < Minlen <= Maxlen` for specified bounds.
+  rustbgpd accepts a nonzero minimum at or below the prefix length and
+  matches from the prefix length. A maximum below the prefix length
   (for example `10.0.0.0/8 le 4`) can never match; it is installed as sent and
   reported with a `warn` log line naming the peer, family, and window, because
   rejecting it would flush the list and fail open to permit-all.
@@ -2162,7 +2197,7 @@ separate from control-plane-only families advertising F=1.
   --rejected` and BMP types 22 and 7/18/19 drop them with the accepted stale
   routes. Until then they stay listed and counted, like the stale accepted
   routes still in the Adj-RIB-In.
-- Outbound: Enhanced peers get BoRR → routes → EoRR for both plain refreshes
+- In response to peer requests, Enhanced peers get BoRR → routes → EoRR for both plain refreshes
   and `IMMEDIATE` ORF refreshes once the family's initial End-of-RIB has been
   sent; legacy peers get routes → EoR on plain refreshes and routes without a
   trailing EoR on `IMMEDIATE` ORF refreshes.
@@ -2204,16 +2239,22 @@ separate from control-plane-only families advertising F=1.
 
 - Type code 16. Two-octet AS (subtypes 0x02 RT, 0x03 RO) and four-octet
   AS (subtypes 0x02 RT, 0x03 RO) encodings.
-- Policy matching uses logical RT/RO equivalence across encodings.
+- RFC 4360 §2 compares all eight octets for equality. The wire codec
+  preserves distinct encodings. Policy matching and removal compare
+  Route Targets and Route Origins by kind and administrator values, so
+  the same RT or RO can match across encodings.
 - See ADR-0025, ADR-0026.
 
 ---
 
 ## RFC 8092 — Large Communities
 
-- Type code 32. 12 bytes: Global Administrator (4) + Local Data Part 1 (4) +
-  Local Data Part 2 (4).
-- Zero-length Large Communities attribute rejected at wire decode.
+- Type code 32. Each value occupies 12 bytes: Global Administrator (4) +
+  Local Data Part 1 (4) + Local Data Part 2 (4). On receive and send,
+  rustbgpd keeps the first occurrence of each value and drops duplicates.
+- An empty attribute or a length that is not a multiple of 12 triggers
+  treat-as-withdraw (RFC 8092 §6), subject to the RFC 7606 §5.2 rule
+  for missing reachable NLRI.
 - Policy: `LC:G:L1:L2` format in `match_community`, `set_community_add`,
   `set_community_remove`.
 - See ADR-0031.
@@ -2266,6 +2307,10 @@ Graceful Restart (not 2 + 4n), Long-Lived Graceful Restart (not a multiple of
 5). A well-sized tuple for an unsupported family is not malformed. It adds
 no negotiated family; for Multiprotocol its presence still disables implicit
 IPv4 unicast.
+
+RFC 7911 §4 recommends ignoring the whole Add-Path capability for an
+undefined Send/Receive value. rustbgpd ignores just that tuple. It keeps
+the other families in the same capability so it can decode their path IDs.
 
 By design the refusal is blanket. It also covers a malformed Graceful Restart
 instance followed by a well-formed one, although RFC 4724 §3 uses only the
@@ -2663,7 +2708,11 @@ or finite.
   always carry both `sysDescr` (type 1) and `sysName` (type 2) Information
   TLVs (§4.3); an explicit `[bmp] sys_name = ""` falls back to `"rustbgpd"`
   the same way an empty `sys_descr` falls back to `"rustbgpd <version>"`.
-- Peer Up replay on collector reconnect.
+- On reconnect, the collector receives Peer Up messages for established
+  sessions, then live Adj-RIB-In updates. Unlike RFC 7854 §§3.3 and 5,
+  rustbgpd does not replay the existing Adj-RIB-In or send an End-of-RIB
+  to mark a completed snapshot. The [Loc-RIB view](#rfc-9069--bmp-local-rib-monitoring)
+  does provide a snapshot.
 - Periodic Stats Report every 60s. Type 7 (routes in Adj-RIB-In, the
   pre-policy table per §2) is sent only when the pre-policy count is exact;
   see the RFC 9972 entry below. It is omitted, not approximated by the
@@ -2724,7 +2773,9 @@ or finite.
 - Loc-RIB Route Monitoring synthesized at the RIB recompute commit
   seams (`crates/rib/src/bmp_sync.rs`); announcement PDUs rebuild
   MP_REACH the same way the MRT exporter does.
-- Emulated instance peer per §5.2.1: peer type 3, peer flags forced to
+- Each live best-route change can produce a separate message. There is
+  no compression interval or throttling as recommended by §5.4.2.
+- Emulated instance peer (§§4.1–4.2, 5.1–5.2): peer type 3, peer flags forced to
   zero (its own registry — never V, even for v6), fabricated sent-OPEN
   advertising MP for the streamed families, four-octet AS numbers, Extended
   Message and IPv6 next hops for IPv4 unicast and VPNv4. It does not advertise
@@ -2835,6 +2886,23 @@ or finite.
 
 ---
 
+## RFC 5880–5883 — BFD for BGP sessions
+
+- The daemon uses asynchronous mode. Without authentication, it requires
+  the 24-byte Control format. On recovery the diagnostic returns to
+  `None`; a previous failure does not remain the current diagnostic.
+- Single-hop bootstrap matches the configured source address, plus the
+  interface for scoped link-local peers. It does not support RFC 5881 §6
+  point-to-point bootstrap from an arbitrary source on the link.
+- Multihop bootstrap selects one session per remote address. It does not
+  distinguish sessions to that address by local destination. A nonzero
+  Your Discriminator identifies an established session.
+- The first packet after a state change can wait for the periodic timer.
+  A received Poll instead prompts an immediate Final. Leaving Up clears
+  the Poll sequence even if the advertised transmit interval increases.
+
+---
+
 ## RFC 9384 — BFD Down Cease subcode
 
 - A BFD-driven teardown sends NOTIFICATION Cease (6) with subcode 10 — BFD
@@ -2862,7 +2930,7 @@ or finite.
   Down and the operator event history both carry the BFD reason.
 - **RFC 8538 interaction.** When the peer negotiated the Notification GR
   N-bit, transport rewrites the outgoing NOTIFICATION as Cease/9 (Hard
-  Reset, RFC 8538 §4) whose data field encapsulates the Cease code and the
+  Reset, RFC 8538 §§3.1 and 5) whose data field encapsulates the Cease code and the
   BFD Down subcode. The reason survives the envelope, and the Hard Reset
   correctly bypasses the receiver's Notification GR handling: a link BFD has
   declared dead must not leave the peer holding our routes as stale. The
@@ -3041,7 +3109,7 @@ or finite.
   `clear_llgr_stale_evpn` on EoR later strip only the
   locally-injected communities (peer-originated ones are preserved).
   Routes carrying `COMMUNITY_NO_LLGR` are dropped on GR expiry rather
-  than promoted, per RFC 9494 §4.7. Enhanced Route Refresh (RFC 7313)
+  than promoted, per RFC 9494 §4.2. Enhanced Route Refresh (RFC 7313)
   tracks unreplaced EVPN keys in `refresh_stale_evpn` and withdraws
   them on BoRR/EoRR completion.
 - **Type 2 MAC/IP Advertisement interop**: validated end-to-end

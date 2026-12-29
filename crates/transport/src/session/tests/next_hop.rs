@@ -1231,8 +1231,8 @@ async fn strict_peer_ipv4_session_rejects_ipv6_mp_replacement() {
     assert_eq!(retained[0].1.next_hop, Some("2001:db8::2".parse().unwrap()));
 }
 
-/// An iBGP peer may omit `NEXT_HOP` for body NLRI because the session's IPv4
-/// address stands in. Over IPv6 transport there is no such address, so the
+/// The current iBGP fallback substitutes the session's IPv4 address for
+/// a missing mandatory `NEXT_HOP`. Over IPv6 there is no such address, so the
 /// announcement is missing a well-known attribute and is treated as withdrawn
 /// (RFC 4271 §5.1.3, RFC 7606 §3(d)) instead of installing 0.0.0.0. Over IPv4
 /// transport the session address is still used.

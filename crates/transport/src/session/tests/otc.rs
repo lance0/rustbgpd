@@ -49,6 +49,37 @@ fn otc_egress_adds_local_asn_for_provider_peer_and_route_server() {
     }
 }
 
+#[tokio::test]
+async fn route_server_adds_otc_to_ipv6_without_changing_the_next_hop() {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    install_dual_stack_session(&mut session, false);
+    session.config.peer.local_role = Some(BgpRole::RouteServer);
+    session.config.route_server_client = true;
+    let hop = "2001:db8::9".parse().unwrap();
+    let route = make_v6_unicast_route(hop);
+    let prefix = route.prefix;
+    let mut update = empty_outbound_update();
+    update.exact_export_snapshot = Some(session.publish_export_profile());
+    update.announce = vec![route].into();
+    update.next_hop_override = vec![None].into();
+    update.end_of_rib = vec![(Afi::Ipv6, Safi::Unicast)];
+    session.send_route_update(update);
+
+    let Message::Update(message) = read_single_bgp_message(&mut server).await else {
+        panic!("expected IPv6 announcement");
+    };
+    let parsed = message.parse(true, false, &[]).unwrap();
+    assert!(parsed.attributes.contains(&otc(65001)));
+    assert!(parsed.attributes.iter().any(|attr| matches!(
+        attr,
+        PathAttribute::MpReachNlri(mp)
+            if mp.next_hop == IpAddr::V6(hop)
+                && mp.announced == [NlriEntry { path_id: 0, prefix }]
+    )));
+}
+
 /// RFC 9234: a route with OTC must not go to a provider, even when the RIB
 /// hands it to this session.
 #[tokio::test]

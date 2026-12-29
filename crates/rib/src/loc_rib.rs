@@ -5036,7 +5036,7 @@ mod tests {
         );
     }
 
-    /// Regression: GR-stale outranks LLGR-stale (RFC 9494 §4.7), and
+    /// Regression: GR-stale outranks LLGR-stale (RFC 9494 §4.4), and
     /// LLGR-stale must not beat fresh — even with higher `LocalPref`.
     /// Mirrors EVPN promotion state: GR-stale carries
     /// `is_stale=true, is_llgr_stale=false`; LLGR-stale carries
@@ -5810,7 +5810,7 @@ mod tests {
         assert_eq!(evpn_tiebreak_simple(&stale, &fresh), Ordering::Less);
     }
 
-    /// Regression: GR-stale outranks LLGR-stale (RFC 9494 §4.7).
+    /// Regression: GR-stale outranks LLGR-stale (RFC 9494 §4.4).
     ///
     /// Mirrors the production state set by
     /// `AdjRibIn::promote_evpn_to_llgr_stale`: GR-stale routes carry

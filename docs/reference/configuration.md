@@ -1242,7 +1242,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefix_restart_seconds` | non-zero u32 | no | unset | Opt in to one timed restart attempt after max-prefix teardown. Without a timer the latch lasts until explicit enable or daemon restart. Failure to deliver the timed session `Start` command consumes the attempt and leaves the latch in place. A dynamic peer is removed instead of dialed (see [`[[dynamic_neighbors]]`](#dynamic_neighbors)) |
 | `md5_password`         | string   | no       | --      | TCP MD5 authentication password (RFC 2385, Linux only; 1..=80 bytes, the kernel `TCP_MD5SIG` key limit). Also accepted on a peer group with the same bound |
 | `tcp_ao`               | table or array | no | -- | Ordered TCP-AO keyring for static neighbors (RFC 5925; Linux; append a non-preferred successor, then select it in a later observation-gated SIGHUP generation) |
-| `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882; `multihop = true` selects RFC 5883; static neighbors only; attachment changes apply on SIGHUP, profile definitions require restart) |
+| `bfd`                  | table    | no       | --      | BFD attachment referencing a `[[bfd_profiles]]` entry (RFC 5880/5881/5882). Static neighbors with global addresses can select RFC 5883 with `multihop = true`. Interface-only neighbors use single-hop BFD. Attachment changes apply on SIGHUP; profile definitions require restart. See also [Dynamic-range BFD](#dynamic-range-bfd) |
 | `tcp_mss`              | u16      | no       | --      | TCP maximum segment size clamp in bytes (`TCP_MAXSEG`, 88..=32767; Linux). Set on the active-open socket before connect; each bound passive listener socket takes the smallest effective value across resolved static neighbors of the same address family before listen, so an IPv4 tunnel constraint does not down-clamp IPv6 sessions. Dynamic-range peer groups cannot set it. Restart-required |
 | `ttl_security`         | bool     | no       | false   | Enable GTSM / TTL security (RFC 5082, Linux >= 4.2). Outbound packets use TTL/Hop-Limit 255. Without `ttl_security_hops`, inbound packets must arrive with exactly 255, preserving the historical one-hop policy. Passive-open sessions gate reads until `TCP_INFO.tcpi_bytes_acked` covers our outbound `OPEN`, preventing pipelined pre-`accept()` flights from bypassing post-accept `IP_MINTTL` / `IPV6_MINHOPCOUNT` |
 | `ttl_security_hops`    | non-zero u8 | no    | 1 when GTSM is enabled | Maximum expected peer distance for GTSM (1--255). Requires effective `ttl_security = true`; inbound packets below `256 - ttl_security_hops` are dropped by `IP_MINTTL` / `IPV6_MINHOPCOUNT` (and passive-open sessions wait for a filtered ACK of our outbound `OPEN` before reading pipelined input). Inherits from peer groups and may be overridden per neighbor |
@@ -2295,6 +2295,9 @@ knob. Set `[global].listen_addresses` when a multihop session must originate
 from a routed loopback. BFD authentication is not supported.
 
 Peers must send from UDP source ports **49152–65535** in both modes.
+rustbgpd shares a transmit socket across sessions of the same address
+family and hop mode. The source port stays stable but is not unique per
+session as RFC 5881 §4 recommends for single-hop BFD.
 BIRD can use the system's ephemeral port range, which may start below
 49152. If BIRD stays in `Init` while rustbgpd stays `Down`, check the
 source port: rustbgpd discards packets from lower ports.
@@ -6206,7 +6209,7 @@ family, Extended Message and IPv6 next hops for IPv4 unicast and VPNv4.
 The received OPEN repeats the same bytes. The VRF/Table Name Information
 TLV has the value `global`; on daemon shutdown the peer goes
 down with reason 6 and the TLV echoed. Periodic stats include type 8
-(Loc-RIB route total) and type 10 (per-AFI/SAFI counts).
+(total across the streamed families) and type 10 (per-AFI/SAFI counts).
 
 Streamed families (v1): IPv4/IPv6 unicast and VPNv4/VPNv6. Other Loc-RIB
 families (EVPN, BGP-LS, labeled-unicast, FlowSpec, RT-Constrain) are not yet

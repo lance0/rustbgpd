@@ -357,6 +357,8 @@ mod tests {
             record(16, 4, &as4(&update())),
             record(16, 9, &as4(&update())),
             record(16, 1, &two_byte),
+            record(16, 8, &two_byte),
+            record(17, 8, &[&[0, 0, 0, 7][..], &two_byte].concat()),
             record(17, 4, &[&[0, 0, 0, 7][..], &as4(&update())].concat()),
             record(16, 4, &as4(&message(message_type::OPEN, &[0; 10]))),
             record(16, 4, &as4(&message(message_type::NOTIFICATION, &[6, 2]))),
@@ -388,6 +390,8 @@ mod tests {
             (v4, event(true, false)),
             (v4, event(true, true)),
             ("::1".parse().unwrap(), event(false, false)),
+            ("::1".parse().unwrap(), event(false, true)),
+            ("::1".parse().unwrap(), event(false, true)),
             (v4, event(true, false)),
             (
                 v4,

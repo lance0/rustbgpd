@@ -10,6 +10,45 @@ const RELEASED_PARTIAL_MP_REACH: [u8; 16] = [
 const RELEASED_PARTIAL_MP_UNREACH: [u8; 10] =
     [0xa0, 0x0f, 0x07, 0x00, 0x01, 0x01, 0x18, 0xc6, 0x33, 0x64];
 
+// RFC 7606 §5.1 restricts senders, but receivers must accept legacy
+// combinations, including both MP attributes after the ordinary attributes.
+#[tokio::test]
+async fn rfc7606_receives_all_four_nlri_fields_with_mp_attributes_last() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    install_dual_stack_session(&mut session, false);
+    let mut extra = vec![0x80, 15, 10, 0, 2, 1, 48, 0x20, 1, 0x0d, 0xb8, 0, 2];
+    extra.extend(rfc7606_mp_reach(&[48, 0x20, 1, 0x0d, 0xb8, 0, 1]));
+    let v4 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let mut update = rfc7606_update(rfc7606_attr_bytes(&extra), &[v4]);
+    update.withdrawn_routes = Bytes::from_static(&[24, 192, 0, 2]);
+    session.process_update(update).await;
+
+    let RibUpdate::RoutesReceived {
+        announced,
+        withdrawn,
+        ..
+    } = rib_rx.try_recv().unwrap()
+    else {
+        panic!("expected both families at the RIB boundary");
+    };
+    assert_eq!(announced.len(), 2);
+    for (prefix, hop) in [
+        (Prefix::V4(v4), "10.0.0.2"),
+        (
+            Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48)),
+            "2001:db8::1",
+        ),
+    ] {
+        let route = announced.iter().find(|r| r.prefix == prefix).unwrap();
+        assert_eq!(route.next_hop, hop.parse::<IpAddr>().unwrap());
+    }
+    assert_eq!(withdrawn.len(), 2);
+    let old_v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
+    let old_v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:2::".parse().unwrap(), 48));
+    assert!(withdrawn.contains(&(old_v4, 0)));
+    assert!(withdrawn.contains(&(old_v6, 0)));
+}
+
 #[tokio::test]
 async fn smet_invalid_flags_withdraw_all_update_siblings_and_recover() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
@@ -791,6 +830,70 @@ async fn rfc_rule_confed_sequence_and_short_originator_withdraw_replacements() {
         assert_eq!(session.fsm.state(), SessionState::Established);
         assert_single_malformed_disposition(&session, "treat_as_withdraw");
     }
+}
+
+#[tokio::test]
+async fn rfc4271_reannouncement_wins_over_a_withdrawal_in_the_same_update() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    install_test_negotiated_session(&mut session, negotiated_session(65002, false));
+    let replaced = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let removed = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let original = rfc7606_update(rfc7606_attr_bytes(&[]), &[replaced, removed]);
+    let mut replacement =
+        rfc7606_update(rfc7606_attr_bytes(&[0x80, 4, 4, 0, 0, 0, 10]), &[replaced]);
+    replacement.withdrawn_routes = original.nlri.clone();
+    session.process_update(original).await;
+    assert!(
+        matches!(rib_rx.try_recv(), Ok(RibUpdate::RoutesReceived { announced, .. })
+        if announced.len() == 2)
+    );
+    session.process_update(replacement).await;
+    let RibUpdate::RoutesReceived {
+        announced,
+        withdrawn,
+        ..
+    } = rib_rx.try_recv().unwrap()
+    else {
+        panic!("expected a replacement and a withdrawal")
+    };
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].prefix, Prefix::V4(replaced));
+    assert_eq!(withdrawn, [(Prefix::V4(removed), 0)]);
+}
+
+#[tokio::test]
+async fn rfc7606_short_next_hop_withdraws_the_previous_route() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    rfc7606_drain(&mut rib_rx);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let mut attrs = rfc7606_attr_bytes(&[]);
+    session
+        .process_update(rfc7606_update(attrs.clone(), &[prefix]))
+        .await;
+    assert!(
+        matches!(rib_rx.try_recv(), Ok(RibUpdate::RoutesReceived { announced, .. })
+        if announced[0].prefix == Prefix::V4(prefix))
+    );
+
+    attrs[15] = 3;
+    attrs.pop();
+    session
+        .process_update(rfc7606_update(attrs, &[prefix]))
+        .await;
+    let RibUpdate::RoutesReceived {
+        announced,
+        withdrawn,
+        ..
+    } = rib_rx.try_recv().unwrap()
+    else {
+        panic!("expected a withdrawal")
+    };
+    assert!(announced.is_empty());
+    assert_eq!(withdrawn, [(Prefix::V4(prefix), 0)]);
+    assert_eq!(session.fsm.state(), SessionState::Established);
 }
 
 /// RFC 7606 §7.4 + §2: a malformed MED treats the UPDATE as though its
