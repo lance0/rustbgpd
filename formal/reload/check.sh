@@ -105,6 +105,7 @@ s/\[\] Deferred(s, c, hotGroup) ->/[] NoDefer ->/'
 fault hold-ends-on-reconnect Paired "/^Reconnect(s)/,/^\$/{s/up = TRUE\\]/&  \\/\\\\ holds' = holds \\\\ {s}/;s/gate, holds, swap/gate, swap/}"
 fault release-before-unwind Paired "/^Fail ==/,/^\$/{s/outcome' = \"undone\"/& \\/\\\\ holds' = {}/;s/plan, holds, swap/plan, swap/}"
 fault unwind-skips-settings RolledBack 's/phase = "undoHot" -> .*/phase = "undoHot" -> FALSE/'
+fault rollback-keeps-new-gate RolledBack 's/IF outcome = "undone" THEN before\[2\]/IF outcome = "undone" THEN gate/'
 fault addition-forgotten Applied 's/old.roster -> "add"$/old.roster -> "none"/'
 fault hold-kept HoldReleased "s/holds' = {}/holds' = holds/"
 fault unwind-stalls Progress 's/^    \/\\ pc \\in Unwinding \/\\ todo = {}/    \/\\ pc \\in Unwinding \\ {"undoAdd"} \/\\ todo = {}/'

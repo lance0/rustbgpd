@@ -6085,6 +6085,38 @@ async fn silent_candidate_gives_way_to_a_newer_inbound() {
     }
 }
 
+/// The session can report Idle before its exit notification reaches the
+/// manager. A fresh inbound must not have to wait for that notification.
+#[tokio::test]
+async fn idle_pending_candidate_gives_way_before_its_exit_notice() {
+    let (mut mgr, _rib_tx, _rib_rx) = replacement_residual_manager(SessionState::OpenSent);
+    let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let old = mgr.allocate_session_id();
+    let candidate = fake_peer_handle(
+        peer.address,
+        SessionState::Idle,
+        None,
+        Arc::new(FakePeerCounters::default()),
+    );
+    attach_test_pending_inbound(&mut mgr, peer.address, candidate, old);
+
+    let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+    mgr.handle_inbound(server, sock(peer.address), None, None)
+        .await;
+    let next = mgr.peers[&peer]
+        .pending_inbound
+        .as_ref()
+        .unwrap()
+        .session_id;
+    assert_ne!(next, old);
+    assert_eq!(mgr.peer_key_for_session(old), None);
+    assert_eq!(mgr.peer_key_for_session(next), Some(peer));
+    assert!(matches!(
+        read_bgp_message(&mut client, &mut BytesMut::new()).await,
+        Message::Open(_)
+    ));
+}
+
 /// A pending candidate whose task already exited cannot hold off the
 /// neighbor's next connection. One that only does not answer in time stays:
 /// it may be about to establish.

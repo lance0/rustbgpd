@@ -1,8 +1,8 @@
 # Config transaction model
 
-Run `just check-config-transaction` from the repository root to check the [transaction model](Transaction.tla). It asks one question: whatever fails during a config transaction, a commit-confirm, or the start that recovers from one, do the running configuration, the config file and the last answer to the client still agree? This is a local check, not a CI gate. The recipe also checks [a second, small model](#files-tables-and-interfaces) of the things outside the configuration that an undo depends on.
+Run `just check-config-transaction` from the repository root to check the [transaction model](Transaction.tla). It asks one question: whatever fails during a config transaction, a commit-confirm, or the start that recovers from one, do the running configuration, the config file and the last answer to the client still agree? This is a local check, not a CI gate. The recipe also checks a [second, small model](#files-tables-and-interfaces) of the things outside the configuration that an undo depends on and a [third, small model](#undo-stopped-partway) of a daemon stop partway through an undo.
 
-Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 2 GiB heap and a 300-second timeout. The whole recipe takes a few minutes on a machine with eight free cores.
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.8.0 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 2 GiB heap and a 300-second timeout; the undo-stop runs follow the others one at a time. The whole recipe takes a few minutes on a machine with eight free cores.
 
 ## What is checked
 
@@ -56,7 +56,7 @@ The daemon has broken `take-back` (the edit stayed in the file), `set-on-file` a
 
 ## Where the rules come from
 
-All ten invariants in these two models rely solely on our documentation.
+All thirteen invariants in these three models rely solely on our documentation.
 
 | Rule | Source |
 |---|---|
@@ -65,6 +65,7 @@ All ten invariants in these two models rely solely on our documentation.
 | An unknown outcome gets no answer, and the process exits | The [settlement contract](../../docs/how-to/settlement-watchdog.md) |
 | `UndoWorks`, `Restored`, `Explained` | [Commit-confirm](../../docs/reference/operations.md#config-diff-dry-run-reload), and the paragraph on a missing interface under [neighbors](../../docs/reference/configuration.md#neighbors) |
 | `TablesServed` | [FIB tables](../../docs/reference/configuration.md#fib_tables) |
+| `Resumed`, `RefusedStart`, `KeptBackup` | [Operations](../../docs/reference/operations.md) under “Edits that wait for a restart” and the boot-revert paragraph; ADR-0076 amendment (2026-12-21) |
 
 ## Action map
 
@@ -72,13 +73,13 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 | Model action | Implementation |
 |---|---|
-| `Apply` | `apply_with_context`, `apply_locked` |
+| `Apply` | `apply_with_context`, `apply_locked`; `rollback_with_context`, `apply_prepared_rollback` (a history rollback runs through the same apply path) |
 | `TakeBack` | `finish_config_transaction_plan` and `file_only_sections` in `src/peer_manager/reconcile.rs` |
 | `Set` | `apply_gnmi_set_with_context`; `apply_transaction_to_config` in `src/gnmi_set_bridge.rs` |
 | `Crud` | `run_config_bridge_accepted` in `src/reload.rs`; `persist` in `src/config_persister.rs` |
 | `Confirmed` | `apply_confirmed_locked`, `refuse_changed_sources`, `accepted_prior_snapshot`, `revertible_document`, `check_revertible` |
 | `Confirm` | `confirm_locked` |
-| `Abort`, `Timeout` | `abort_locked`, `auto_revert`, `rollback_pending_locked`, `revertible_document` |
+| `Abort`, `Timeout` | `abort_locked`, `auto_revert`, `rollback_pending_locked`, `revertible_document`, `PendingFiles::record_undo_document` in `src/confirm_journal/v3.rs` |
 | `Reload`, `Adopt`, `AdoptUnclear` | `run_config_bridge_accepted` in `src/reload.rs`; `ConfigMutation::AdoptReloadSnapshot` in `src/config_persister.rs` acknowledges adoption without rewriting the file |
 | `Tidy`, `WriteJournal`, `SyncJournal`, `WriteLocator`, `SyncLocator`, `JournalFails`, `LocatorUnclear` | `LaunchIdentity::publish_with` and `Entry::publish_with` in `src/confirm_journal/v3.rs` |
 | `Stage`, `StageFails` | `stage_candidate_config`; `stage` in `src/config_persister.rs` |
@@ -89,10 +90,12 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `DropLocator`, `SyncDrop`, `DropUnclear` | `cleanup_uncommitted_authority` |
 | `Refuse`, `Done` | the answers of the functions above; `mark_pending_rollback_failed` |
 | `Exit` | `RuntimeConfigFenceReason`; the [settlement contract](../../docs/how-to/settlement-watchdog.md) |
-| `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; boot restores the journaled prior, which `revertible_document` chose when the transaction started. Outside this model, boot keeps the file of an undo that chose another document, if the journal metadata holds its digest |
+| `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; boot restores the journaled prior, which `revertible_document` chose when the transaction started. The [undo model](#undo-stopped-partway) covers a boot that keeps a document an undo wrote when the metadata holds its digest |
 | `Save`, `SyncSave` | `save_candidate_aside` in `src/confirm_journal/v3.rs` |
 | `Load` | `main` in `src/main.rs` |
 | `Edit`, `Crash`, `CrashAfterApply` | the operator, the kernel; `Edit` also selects the validation outcome when `PendingChecks` is on |
+
+A history rollback with a confirmation window (`rbgp config rollback N --confirm-id undo-1 --confirm-timeout 120`) enters `Confirmed` like any other confirmed apply. `Abort` or `Timeout` restores the configuration that preceded the rollback.
 
 ## Files, tables and interfaces
 
@@ -130,6 +133,32 @@ The daemon has broken `prior-keeps-policy`, `fib-remembers-start`, `confirmed-ch
 
 Left out: refused changes (they have no effect here), edits of the configuration file itself, an edit that waits for a restart, files that exist but do not load, a file that a changed configuration adds or stops naming, dynamic and interface-only neighbors (an interface-only neighbor needs no interface to be configured), kernel routes, and when a waiting neighbor connects.
 
+## Undo stopped partway
+
+[`UndoStop.tla`](UndoStop.tla) follows a confirmed transaction whose accepted file has a restart edit waiting, through an abort or timeout and a daemon stop at any step of that undo. If the accepted document still validates, the undo writes it. If it stopped validating inside the window, or its check does not finish, the undo writes the running config instead and records that document's digest in the journal metadata first. A start keeps the file only when the metadata digest matches; otherwise it restores the journaled prior, saves the replaced file aside, or refuses when the prior no longer validates. The model assumes the policy and dataset files still match the journal: when a start keeps an undo-written document, `verify_retained_sources` compares its compiled policy units and datasets against the journal manifest; when it restores the raw prior, `verify_retained_snapshot` also checks that document's exact TOML and source digest. A fresh backup moves the file even when its bytes already equal the prior; `save_candidate_aside` checks equality only when the backup name already exists.
+
+| Invariant | Meaning |
+|---|---|
+| `Resumed` | When nothing is pending and no locator remains, the file is the accepted prior if it still validates, otherwise the running config that the undo wrote. |
+| `RefusedStart` | A start refuses only an invalid prior without a matching undo digest, and leaves the locator in place. |
+| `KeptBackup` | A start that moves a file away saves it aside. |
+
+The state is finite and small; every action must be taken.
+
+| Rule removed | Violates |
+|---|---|
+| `undo-fallback`: an undo whose accepted document stopped validating writes the running config | `Resumed` |
+| `undo-digest`: a start keeps the file of an undo that wrote another document when the metadata holds its digest | `RefusedStart` |
+| `keep-before-restore`: a start saves the file it replaces aside | `KeptBackup` |
+
+| Model action | Implementation |
+|---|---|
+| `LoseFile` | `check_revertible` and `revertible_document` in `src/config_transaction_control.rs`; the operator or a missing named file |
+| `Abort`, `Timeout`, `StartUndo` | `abort_locked`, `auto_revert`, `rollback_pending_locked`, `revertible_document` |
+| `Write`, `Unlink`, `Finish` | `commit_apply_family` in `src/config_transaction_control.rs`; `commit_staged` in `src/config_persister.rs`; `remove_locator_authority` in `src/confirm_journal/v3.rs`; `remove_pending_after_rollback` |
+| `Stop` | the daemon stopping before the undo answers |
+| `Boot` | `boot_revert_check_io_with`, `Entry::read_config_with_digest`, `PendingFiles::record_undo_document` in `src/confirm_journal/v3.rs`; `verify_retained_sources`, `verify_retained_snapshot` in `src/config_history.rs`; `save_candidate_aside` |
+
 ## Left out
 
 - What a configuration contains and how it is planned. `Half` stands for any partly applied change.
@@ -144,4 +173,4 @@ Left out: refused changes (they have no effect here), edits of the configuration
 - Changes that arrive together. One coordinator serializes transactions, targeted calls and reloads, and the model takes that as given.
 - History entries, a second daemon on the same file, and time. A timeout may happen at any moment while a transaction waits.
 - A policy or dataset file that changed or disappeared since it was accepted. The [second model](#files-tables-and-interfaces) has these.
-- A validation outcome that changes between the check when a confirmed transaction starts and the check at abort or timeout, and in this first model the files named by a config apart from the four outcomes. The model keeps one outcome for a waiting edit until the next edit; boot has only the journal and does not check again.
+- A validation outcome that changes between the check when a confirmed transaction starts and the check at abort or timeout in the first model, and in that model the files named by a config apart from the four outcomes. It keeps one outcome for a waiting edit until the next edit; the [undo model](#undo-stopped-partway) covers a change before an undo, and boot has only the journal and does not check again.

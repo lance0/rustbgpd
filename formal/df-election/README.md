@@ -92,6 +92,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - The other ports of the bridge. A segment whose `interface` is a port of the bridge does not suppress them, and any other segment suppresses all of them. Each VNI has one port, either its own or the shared trunk; a row cannot have both a refused trunk port and a dedicated port that still suppresses.
 - VLANs on the trunk without an EVPN instance or segment row, such as VLAN 1. Both model VLANs vote. In the daemon an unbound port's configured non-EVPN VLAN can veto suppression, while a bound port suppresses it with a warning.
 - Incomplete or stale link and VLAN reads, which keep a port's flags unchanged and leave readiness undecided. The model reads a complete inventory.
+- A BUM row whose instance was deleted or moved to another bridge before the published row is replaced. On a VLAN-aware bridge with no VLAN inventory, `reconcile.rs` clears the row's ports and reports `NotReady` so a stale row cannot cut the other VLANs; the model assumes the published rows and the instance table agree.
 - Several DF Election communities on one route, which the daemon reads as the default algorithm.
 - Bridges whose flood flags cannot be written, or whose port serves several segments.
 - Flood flags that change outside the daemon. Linux turns flooding on when a port joins a bridge. The reconciler writes the flags again if a port that must suppress is found flooding (`bum_ports_to_rewrite` in `crates/evpn-linux/src/reconcile.rs`), but in the model only `Program` changes them.

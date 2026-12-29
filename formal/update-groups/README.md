@@ -128,7 +128,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Hold` | `retain_selection_group_admission` |
 | `Pages` | `paced_shape`, `live_family_beside_hold`; for a prepared move `live_family_beside_empty_hold` |
 | `Inject`, `Passes`; `pass` in `Page` | `unicast_deferral_exempt`; `AdvEntry::held_back` |
-| `Release`, `Freed` | `apply_selection_deferral_transitions`; `admit_missing_release_rows`, `recover_missing_initial_proof`; `protect_old` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
+| `Release`, `Freed` | `apply_selection_deferral_transitions`; `admit_missing_release_rows`, `recover_missing_initial_proof`, and for a plain release page `ReleaseProof::new`, `ReleaseProof::for_member` and the `covers_positions` skip in `release_fanout.rs` with `AdmittedKeyView::unicast_position` and `AdmittedKeyView::covers_positions` in `admitted_recovery.rs`; `protect_old` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `waits`, `old`, `Sweep` | `enroll_held_policy_move`, `held_policy_needs_old`, `advance_held_policy_page` for a move; `mark_release_resync` for a resync |
 | `fresh` | `Replay::current`, which names a whole family, without the keys in `ReplayChanges::coalesced`: `note_replay_release`, `Replay::coalesce_rewind`, `Replay::note_changed_rows`, `record_initial_replay_changes`, `send_initial_member_page` |
 | `first`, `last` | `Replay::first_table`: the pass of the scan, and the changes queued when it ended |
@@ -143,6 +143,21 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 The prepared move owns its shared comparison, and nothing keeps it afterward. It stays valid because both tables wait for the commit; `Validate` refuses the move if a client's session or its way of writing routes changed. If the caller is gone, the move still commits or is refused as usual.
 
+[ReleaseProof.tla](ReleaseProof.tla) checks a plain release page with two prefixes, p and q. Pool A stores them at positions 0 and 1. Linking another family extends the mask without moving those positions. Pool B orders the keys r, p, q. Pool C puts a gap between p and q. Records may also be flat or absent.
+
+`ReleaseProof::for_member` checks the handle and mask length. `fresh_positions` checks the handle again and verifies the payload identity. The model treats the full staged delta as that payload. Skipping the missing-row scan also requires the member's own mask to cover every bit in the span. A partial mask forces a key-by-key check.
+
+A member's record may be replaced once after the page is staged and before its turn, as an actor event can replace a session between release polls; the page keeps the old pool and positions. The code allows that replacement: `poll_unicast_release_distribution` returns after a phase and events arrive before the next poll, while `pass.proof` keeps only the pool handle, word count, positions and span. The guards read the current record, so a replacement with a different pool or partial coverage takes the key-by-key fallback, while one in the same pool with full coverage may reuse the positions safely. The model bounds this to one replacement per member; further replacements repeat the same check.
+
+| Model invariant | Meaning |
+|---|---|
+| `SkippedRowsHeld` | A skipped missing-row scan means the member held the whole page. |
+| `PageRowsReach` | After all member turns, every member outside fallback recovery holds the whole page. |
+| `RecordMatchesSent` | A non-empty record names exactly the page rows sent to the member. |
+| `PositionResolvesRows` | A client whose record used page positions resolves every page row to its own key in its pool. |
+
+The `for-member-pool` control bypasses **both** handle checks. Positions 0 and 1 from A then mark r and p in B, violating `PositionResolvesRows`. `missing-pool` and `positions-cover-page` skip a needed scan (`SkippedRowsHeld`). `proof-needs-full-page` allows a partial page to stand for both rows (`PageRowsReach`). `proof-updates-sent` fails to record a send (`RecordMatchesSent`).
+
 A reload that builds its table in pages also compares the two tables in pages. In the model this is still one step, `MoveTogether`: the move takes the comparison only after the old table has been read once and no change of either table is left to compare, and otherwise compares both tables itself or refuses the shared move if it cannot prove the comparison safe. In the Rust tests, every paged comparison that is used is checked against a comparison in one turn.
 
 `MoveTogether` compares the two tables but not the forms that each client gets, so it may repeat a route that the client has. That is harmless, and no property forbids it.
@@ -150,7 +165,7 @@ A reload that builds its table in pages also compares the two tables in pages. I
 ## Left out
 
 - The numbers of the denied paths in a group's table and what each client was told of them. They decide which denials are new events, not what a client is sent, and no reload waits for those events.
-- The order of jobs, page sizes, budgets and timers. The [paced RIB model](../paced-work/README.md) covers part of that. Here a page is one prefix, and it sends the row as it is now. The ordered log of changes during a first table is not modeled.
+- The order of jobs, page sizes, budgets and timers. The [paced RIB model](../paced-work/README.md) covers part of that. Here a page is one prefix, and it sends the row as it is now. The shared proof walk of a joining cohort, its cursor past the last prefix, and the ordered log of changes during a first table are not modeled. `join_initial_replay_proof_walk` in [one_row_pages.rs](../../crates/rib/src/manager/tests/one_row_pages.rs) covers the proof walk.
 - The paged preparation that `slow_handoff.rs` makes before a slow client moves. Here that client moves at once.
 - Groups with per-client best paths, route server control communities, OTC, ORF, conditional advertisement and routes that do not fit into a message. Outbound prefix limits have a [model of their own](../outbound-limits/README.md).
 - A prepared move that is refused because its clients need two different sets of rows. `Refuse` can happen for any reason.
@@ -168,5 +183,5 @@ A reload that builds its table in pages also compares the two tables in pages. I
 - The first table of a client that keeps its own table, and a move from one reason for that to another, which leaves its pages and what it is owed as they are. `start_first_table` in [outbound_owing.rs](../../crates/rib/src/manager/outbound_owing.rs) sends it in pages by a cursor.
   The [private reload model](../private-reload/README.md) covers the later policy change, including a move into a group.
 - VPN, EVPN, FlowSpec and other families besides IPv4 and IPv6 unicast, which keep records of their own.
-- A client that connects while a release runs. The code gives it the rest of its table in pages behind the release, and treats the routes that it was already sent as current. The RIB tests in [late_clients.rs](../../crates/rib/src/manager/tests/selection_deferral_two_families/random/late_clients.rs) cover it.
+- A client that connects while a release runs, or leaves and returns between its pages. The code gives it the rest of its table in pages behind the release, and treats the routes that it was already sent as current. The RIB tests in [late_clients.rs](../../crates/rib/src/manager/tests/selection_deferral_two_families/random/late_clients.rs) and [late_flaps.rs](../../crates/rib/src/manager/tests/selection_deferral_two_families/random/late_flaps.rs) cover it.
 - A policy that changes while a client is down, and failures between the RIB and the client's socket.

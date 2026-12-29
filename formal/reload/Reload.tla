@@ -347,8 +347,9 @@ Release ==
     /\ plan' = [s \in Sess |-> "none"] /\ before' = <<>> /\ swap' = FALSE
     /\ UNCHANGED <<kind, reads, tries, todo, outcome, sess, gate>>
 
-\* An unconfirmed step anywhere: the owner fences and the daemon exits. A
-\* rollback that left a session behind waits here with every hold and gate.
+\* An unconfirmed step anywhere, or a forced stop during a generation or its
+\* rollback: the owner fences and the daemon exits. A rollback that left a
+\* session behind waits here with every hold and gate.
 FailStop ==
     /\ pc \notin {"idle", "stop"}
     /\ pc' = "stop" /\ todo' = {}

@@ -131,4 +131,5 @@ fault late-stop-never-sent Restarts 's| /\\ WF_vars(LateStop)||' ''
 
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+bash formal/neighbor-run-state/dynamic-undo.sh || failed=1
 exit "$failed"

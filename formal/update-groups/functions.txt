@@ -1,4 +1,10 @@
-reviewed: 7098526153282e39
+reviewed: 71c9a0bd508bfd7e
+crates/rib/src/manager/distribution/release_fanout.rs ReleaseProof::new dc8b4cbcfea893ad
+crates/rib/src/manager/distribution/release_fanout.rs ReleaseProof::for_member 24defc30f19abdef
+crates/rib/src/manager/update_groups/admitted_recovery.rs AdmittedRecovery::record_pool faf086226bc6d398
+crates/rib/src/manager/update_groups/admitted_recovery.rs AdmittedKeyView::unicast_position fd85fe77d536340f
+crates/rib/src/manager/update_groups/admitted_recovery.rs AdmittedKeyView::covers_positions 4b6f0586195f7d32
+crates/rib/src/manager/distribution/mod.rs fresh_positions de524360194c4906
 crates/rib/src/manager/update_groups.rs dataset_generations fce48dca358ce403
 crates/rib/src/manager/update_groups.rs RibManager::handle_reevaluate_peer_export_policies cce6d41fd622758c
 crates/rib/src/manager/update_groups.rs RibManager::group_datasets_current 023a877c1bf94886

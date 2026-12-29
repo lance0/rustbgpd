@@ -271,13 +271,18 @@ Accept ==
            \* A candidate beside an Established session is bound to that session's AS.
            bound == IF Range /\ Pri = "up" THEN [Popped EXCEPT !.m.as = s.ses[p].as] ELSE Popped
            cand(rst) == [bound EXCEPT !.ses[n] = Spawn(bound, "sent", "armed"), !.m.pend = n, !.m.rst = rst]
+           \* A candidate whose connection ended (Idle, or gone) cannot hold off
+           \* the neighbor's next connection.
+           renew == s.ses[s.m.pend].st = "sent" \/
+                    (Rule("renew-ended") /\ s.ses[s.m.pend].st \in {"idle", "gone"})
        IN Step("Accept",
             IF p = 0 THEN (IF s.m.kept = 0 THEN [fresh EXCEPT !.rib = Empty(n)] ELSE Inherit(fresh, n, s.m.kept))
             ELSE IF ~s.m.on THEN Popped
             ELSE IF ~Alive(s, p) \/ Pri = "idle" THEN Do(Popped, <<Task("drain", 0, "", 0), Task("recheck", p, "", 0)>>)
             ELSE IF s.m.pend # 0
-            THEN (IF (Pri = "up" /\ ~Admitted(s)) \/ s.ses[s.m.pend].st \notin {"sent", "gone"} THEN Popped
-                  ELSE IF ~Rule("renew-candidate") \/ (Pri = "up" /\ ~Rule("renew-reconnect")) THEN [Popped EXCEPT !.barred = TRUE]
+            THEN (IF Pri = "up" /\ ~Admitted(s) THEN Popped
+                  ELSE IF ~renew \/ ~Rule("renew-candidate") \/ (Pri = "up" /\ ~Rule("renew-reconnect"))
+                  THEN [Popped EXCEPT !.barred = @ \/ s.ses[s.m.pend].st \in {"sent", "idle", "gone"}]
                   ELSE LET y == DropCand(bound) IN [y EXCEPT !.m.todo = Append(@, Task("beside", 0, Pri, 0))])
             ELSE IF Pri = "up" THEN (IF Admitted(s) THEN cand(TRUE) ELSE Popped)
             ELSE IF Pri = "conf" THEN Do(cand(FALSE), <<Task("resolve", 0, "dump", 0)>>)

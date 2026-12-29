@@ -35,7 +35,8 @@ def subsets : List α → List (List α)
 
 def exhaustive : List Case :=
   let case (received : Tags) : Case :=
-    { rs := 65000, peer := 65001, received, staged := ⟨[64510, 64511], received⟩ }
+    { rs := 65000, peer := 65001, received,
+      staged := ⟨[64510, 64511], received, some 64510⟩ }
   let standard : List Standard := [⟨0, 65001⟩, ⟨0, 65000⟩, ⟨65000, 65001⟩]
   let large : List Large := [⟨65000, 0, 65001⟩, ⟨65000, 0, 0⟩, ⟨65000, 1, 65001⟩]
   -- The largest count is neither first nor last.
@@ -83,8 +84,8 @@ def genCase : Gen Case := do
     let added ← genTags rs peer
     pure ⟨received.standard.drop 1 ++ added.standard, received.large.drop 1 ++ added.large⟩
   let path ← pick [[64510], [64510, 64511], [4200000010, 64511], [64510, 64510, 65536], []]
-  -- No client has AS 0.
-  return { on := ← chance 95, rs, peer := max peer 1, received, staged := ⟨path, tags⟩ }
+  -- Vectors have no policy prepend. `export_prepend_order` checks the combination.
+  return { on := ← chance 95, rs, peer := max peer 1, received, staged := ⟨path, tags, path.head?⟩ }
 
 /-! ## Changed specs -/
 
@@ -118,7 +119,7 @@ def mutate (mutation : Option String) (c : Case) : Option (Nat × Route) :=
   | some "largest-count" => spec.map fun (_, route) =>
     let n := max (prepends rq c.peer) (prepends rq 0)
     let n := ([3, 2, 1].find? (.prependAll · ∈ rq)).elim n (max n ·)
-    (n, { route with path := prependMember n c.staged.path })
+    (n, { route with path := prependMember n c.staged.memberAsn c.staged.path })
   -- The tags after export policy decide.
   | some "staged-tags-decide" => run c.rs c.peer c.staged.tags
   | some "tags-stay" => spec.map fun (n, route) => (n, { route with tags := c.staged.tags })

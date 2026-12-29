@@ -85,6 +85,7 @@ Each run removes one or two rules through `Dropped` and must fail with the named
 | A connection that we opened and that the neighbor does not answer gives way to the neighbor's own | `TakesNewer` |
 | Enabling a disabled range member removes it, since nothing dials it | `Recovers` |
 | A session read as Idle ends at the manager's question, also while its own messages wait for a full RIB mailbox | `KeepsEstablished` |
+| A candidate that has ended gives way when the neighbor connects again | `TakesNewer` |
 | Waiting notices are handled before a session is replaced | `TakesEdit` |
 | A candidate that gets no verdict gives up | `NothingStuck` |
 | The RIB takes routes and End-of-RIB only from the registered session | `RibAgrees` |

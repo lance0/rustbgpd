@@ -1115,6 +1115,67 @@ fn invalid_vpn_nlri<T>(detail: String, data: &[u8], len: usize) -> Result<T, Dec
     })
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Error text is discarded; keep formatting out of the framing proof.
+    fn discard_message(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    // Any non-empty buffer through 17 octets and either VPN family: compare
+    // the splitter with the RFC 8277 one-octet bit length and a value length
+    // rounded up to whole octets.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(18)]
+    fn vpn_nlri_length() {
+        let bytes: [u8; 17] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= bytes.len());
+        let family = if kani::any() {
+            VpnAddressFamily::V4
+        } else {
+            VpnAddressFamily::V6
+        };
+        let buf = &bytes[..len];
+        let total_len_bits = buf[0];
+        let expected = usize::from(total_len_bits) <= (len - 1) * 8;
+        let decoded = split_vpn_nlri_value(buf, family, "NLRI");
+        let accepted = decoded.is_ok();
+        kani::cover!(
+            accepted && total_len_bits == 24 + 64 + 25,
+            "VPN /25 framing"
+        );
+        assert!(accepted == expected, "VPN length framing");
+        if let Ok((value, bits, rest)) = decoded {
+            assert!(bits == total_len_bits);
+            let octets = (usize::from(bits) + 7) / 8;
+            assert!(value.len() == octets && rest.len() == len - 1 - octets);
+            assert!(value.as_ptr() == buf[1..].as_ptr());
+            assert!(rest.as_ptr() == buf[1 + octets..].as_ptr());
+        }
+    }
+
+    // Negative control: round a one-bit length down.
+    fn old_vpn_value_len(buf: &[u8]) -> usize {
+        usize::from(buf[0] / 8)
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(8)]
+    fn old_vpn_length() {
+        let bytes = [1_u8, 0x80];
+        let decoded = split_vpn_nlri_value(&bytes, VpnAddressFamily::V4, "NLRI").unwrap();
+        assert!(
+            old_vpn_value_len(&bytes) == decoded.0.len(),
+            "one-bit length rounded down"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,7 +1398,8 @@ mod tests {
                 nlri: VpnNlri {
                     labels: vec![label(200, true)],
                     route_distinguisher: rd(),
-                    prefix: VpnPrefix::v4(Ipv4Addr::new(10, 0, 1, 0), 24).unwrap(),
+                    // Consume the partial octet before the following path ID.
+                    prefix: VpnPrefix::v4(Ipv4Addr::new(10, 0, 1, 128), 25).unwrap(),
                 },
             },
             VpnNlriEntry {

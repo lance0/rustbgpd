@@ -12,11 +12,16 @@ PROOFS = {
     "srv6::proofs::restore_component_bits": 2,
     "srv6::proofs::compose_argument_total": 3,
     "header::proofs::header_agreement": 1,
+    "attribute::proofs::split_attribute_length": 1,
+    "nlri::proofs::ipv4_nlri_length": 1,
+    "nlri::proofs::ipv6_nlri_length": 1,
     "flowspec::proofs::flowspec_ipv6": 1,
     "flowspec::proofs::flowspec_length": 0,
     "rtc::proofs::rtc_matches": 2,
+    "rtc::proofs::rtc_length": 1,
     "nlri::proofs::ipv4_mask": 0,
     "nlri::proofs::ipv6_mask": 0,
+    "vpn::proofs::vpn_nlri_length": 1,
     "rtr_codec::proofs::rtr_ipv4": 1,
     "rtr_codec::proofs::rtr_ipv6": 1,
     "rtr_codec::proofs::rtr_end_of_data": 1,
@@ -28,11 +33,21 @@ PROOFS = {
     "rtc::proofs::old_rtc_length": 1,
     "flowspec::proofs::old_dscp_width": 0,
     "header::proofs::long_keepalive": 1,
+    "attribute::proofs::old_attribute_length": 0,
+    "nlri::proofs::old_ipv4_length": 0,
+    "nlri::proofs::old_ipv6_length": 0,
+    "rtc::proofs::old_rtc_prefix_length": 0,
+    "vpn::proofs::old_vpn_length": 0,
 }
 CONTROLS = {
     "rtc::proofs::old_rtc_length": "attempt to subtract with overflow",
     "flowspec::proofs::old_dscp_width": '"multi-octet DSCP accepted"',
     "header::proofs::long_keepalive": '"header violates framing rules"',
+    "attribute::proofs::old_attribute_length": '"extended length ignored"',
+    "nlri::proofs::old_ipv4_length": '"full IPv4 prefix rejected"',
+    "nlri::proofs::old_ipv6_length": '"full IPv6 prefix rejected"',
+    "rtc::proofs::old_rtc_prefix_length": '"short RTC prefix accepted"',
+    "vpn::proofs::old_vpn_length": '"one-bit length rounded down"',
 }
 
 

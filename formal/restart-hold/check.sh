@@ -40,3 +40,32 @@ reject lost-table MarkerLast 's/!.queue = delta \\cup remove/!.queue = remove/'
 reject clean-force ForceWoken 's/Focus = "unicast"/Focus = "resend"/;s/Omit = "none"/Omit = "clean-force"/'
 # A held change must not mark a clean peer caught up while it owes another family.
 reject strand-debt DebtOutlivesHold 's/Focus = "unicast"/Focus = "resend"/;s/Omit = "none"/Omit = "strand-debt"/'
+# PrepareRestart: a parameterless small run, sequential with the runs above.
+# Keep its work directory and TLC workers to itself.
+(
+    model=formal/restart-hold/PrepareRestart
+    # shellcheck source=formal/tlc.sh
+    source formal/tlc.sh
+    echo "Prepare restart: marker"
+    check_model 60s 1
+    # Keep routes without a visible final marker after a late failure.
+    reject keep-without-marker LateFailure \
+        's/prepared_at_stop \/\\ written \/\\ renewed/prepared_at_stop/'
+    # Count a postrename directory-sync error as written, and as renewed.
+    reject visible-initial VisibleSuccess \
+        's/written == initial \\in Visible/written == initial = "ok"/'
+    reject visible-renew VisibleSuccess \
+        's/renewed == renew \\in Visible/renewed == renew = "ok"/'
+    # A failed check must leave the earlier preparation cleared.
+    reject failed-check-keeps-old FailedCheckClears \
+        "/^PrepareFail ==/,/^$/s/\\/\\\\ prep' = \"none\"/\\/\\\\ prep' = prep/"
+    reject cancel-keeps-old CancelClears \
+        "/^Cancel ==/,/^$/s/\\/\\\\ prep' = \"none\"/\\/\\\\ prep' = prep/"
+    reject stop-keeps-old StopClears \
+        "/^StopSignal ==/,/^$/s/\\/\\\\ prep' = \"none\"/\\/\\\\ prep' = prep/"
+    # Shutdown RPC and an expired preparation must not keep routes.
+    reject rpc-honors KeptNeedsSignal \
+        "s/prepared_at_stop' = FALSE/prepared_at_stop' = (prep = \"prepared\")/"
+    reject expired-honors PreparedAtStop \
+        "s/prepared_at_stop' = (prep = \"prepared\")/prepared_at_stop' = (prep # \"none\")/"
+)

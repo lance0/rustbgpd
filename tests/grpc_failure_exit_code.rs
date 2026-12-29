@@ -3884,13 +3884,19 @@ fn notified_before_close(stream: &mut TcpStream) -> bool {
 async fn prepare_restart_changes_only_the_next_signal_stop() {
     use nix::sys::signal::Signal::{self, SIGINT, SIGTERM};
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum MarkerFailure {
+        Never,
+        BeforePrepare,
+        AfterPrepare,
+    }
     #[derive(Clone, Copy)]
     struct Stop {
         name: &'static str,
         commands: &'static [&'static [&'static str]],
         signal: Option<Signal>,
         notification_gr: bool,
-        marker_fails: bool,
+        marker_failure: MarkerFailure,
         cease: bool,
     }
     const PREPARE: &[&str] = &["prepare-restart"];
@@ -3899,7 +3905,7 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
         commands: &[PREPARE],
         signal: Some(SIGTERM),
         notification_gr: false,
-        marker_fails: false,
+        marker_failure: MarkerFailure::Never,
         cease: false,
     };
     let stops = [
@@ -3930,7 +3936,13 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
         },
         Stop {
             name: "marker is a directory",
-            marker_fails: true,
+            marker_failure: MarkerFailure::BeforePrepare,
+            cease: true,
+            ..prepared
+        },
+        Stop {
+            name: "marker becomes a directory after preparation",
+            marker_failure: MarkerFailure::AfterPrepare,
             cease: true,
             ..prepared
         },
@@ -3949,13 +3961,15 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
             establish_gr_bgp_as(port, [127, 0, 2, 1], 65003, stop.notification_gr).await;
         // Our End-of-RIB: the session is up in the RIB too.
         while !matches!(read_bgp_message(&mut keeper), Message::Update(_)) {}
-        if stop.marker_fails {
-            std::fs::create_dir(temp.path().join("runtime/gr-restart.toml")).unwrap();
+        let block_marker =
+            || std::fs::create_dir(temp.path().join("runtime/gr-restart.toml")).unwrap();
+        if stop.marker_failure == MarkerFailure::BeforePrepare {
+            block_marker();
         }
         let grpc = format!("unix://{}", temp.path().join("runtime/grpc.sock").display());
         for command in stop.commands {
             let output = rbgp(&grpc, command);
-            if stop.marker_fails && *command == PREPARE {
+            if stop.marker_failure == MarkerFailure::BeforePrepare && *command == PREPARE {
                 assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
                 let text = String::from_utf8(output.stderr).unwrap();
                 for part in [
@@ -3982,6 +3996,9 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
                 assert!(text.contains(&row), "{name}: {text}");
                 assert!(text.contains("must be back within 00:02:00"), "{text}");
             }
+        }
+        if stop.marker_failure == MarkerFailure::AfterPrepare {
+            block_marker();
         }
         if let Some(signal) = stop.signal {
             let pid = nix::unistd::Pid::from_raw(daemon.child.id().cast_signed());

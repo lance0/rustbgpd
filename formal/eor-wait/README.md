@@ -105,6 +105,12 @@ writer at a time: no receiver can read another receiver's outbound markers.
   sender keeps the deletion while the marker is owed and held. Service
   clears the record without checking delivery of a withdrawal.
 
+`SiblingGate` checks that opening or closing the unicast source leaves the
+FlowSpec gate alone and vice versa. With both sources on the roster, open
+unicast first. Dropping all empty gates here loses the dormant FlowSpec
+gate before its source can arm it. The `sibling` control must violate this
+action property (exit 13). `classify_session` skips unrelated waiters.
+
 Within the startup wait, `waiting` tracks source obligations separately
 from the tables the model waits for (`Awaited`). `RoutesFirst` can thus
 detect a table wrongly ignored because of the source's GR family list.
@@ -218,12 +224,6 @@ All Rust paths below are relative to `crates/rib/src/manager/` unless noted.
 | `Limit`, `Deadline`, `ReplayComplete` | `expire_eor_sources`, `expire_eor_holds`, selection expiry and `eor_grace.rs`. Replay completion changes grace only. |
 | `ValidateDone`, `WithdrawFlow`, `WakeFlow` | `flowspec_validation.rs` (`flowspec_validation_pending_for`, `flowspec_validation_eor_held`, `release_settled_flowspec_validation_eor`, `sync_flowspec_validation`, `process_flowspec_validation_chunk`), `eor_hold.rs::flowspec_validation_unicast_family`, `selection_deferral.rs::complete_selection_family`, `selection_deferral/unicast_release.rs::begin_release_markers`, `eor_sources.rs::change_eor_sources`, and `mod.rs::expire_eor_holds`. In `EorFlowSpec`, `Deadline` ends the source and selection holds and `GraceEnd` the validation hold 10 seconds later; `EorWait` has no validation and needs no grace. |
 | `Data`, `Marker` | `peer_lifecycle.rs` flushes carried deletions. `eor_hold.rs` tests the holds on each offer, sends after the data and retires the obligation. |
-
-`EorFlowSpec` differs from Rust when both sources start on the roster.
-`Open("a", "gr")` arms unicast, but `Release` drops the empty FlowSpec
-gate from `DOMAIN selecting`. `Open("b", "gr")` cannot restore it.
-Reversing the order loses the unicast gate instead. `RosterOnly` checks
-changes by non-sources, so it misses both orders.
 
 A service stands for ordered delivery, not one actor turn or TCP write. The
 model covers a collision in one step, only for a source and only for one

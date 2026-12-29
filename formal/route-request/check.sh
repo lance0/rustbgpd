@@ -25,4 +25,5 @@ control late begin SeparateAnswer
 control group sibling Exact
 control group narrow Withdrawn
 control orf eorr Ordered
+control orf operator Gated
 control rtc timeout Completes

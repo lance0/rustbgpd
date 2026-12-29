@@ -167,7 +167,7 @@ Session paths are relative to `crates/transport/src`. The BFD functions the mana
 - The config file of a neighbor that a failed replacement took away. If a settled change leaves it out of the file, its hold ends. Tests cover this.
 - Edits to a neighbor's BFD settings other than strict mode, and the BFD scope of link-local neighbors.
 - Links. A link that goes down stops a neighbor that is enabled and has `fast_external_failover` on. A reload can disable the neighbor or turn that setting off, and is then undone: a link lost in between was not acted on. So the undo asks the session it kept to check its link. `a_link_down_during_an_undone_reload_ends_the_session` in `disable_timeout.rs` tests both.
-- Dynamic and interface-only neighbors, inbound connections and collisions, dampening, and graceful restart.
+- Dynamic neighbors beyond the two cases in [Dynamic members across a transaction](#dynamic-members-across-a-transaction) (one member, one address and one pending request there), interface-only neighbors, inbound collisions, dampening, and graceful restart.
 - Peer-group edits and config transactions. The latter have a [separate check](#config-transactions) because an operator can enable or disable the neighbor while a transaction awaits confirmation.
 - The rest of a reload. See the [reload generation model](../reload/README.md).
 
@@ -233,7 +233,7 @@ One static or interface-only neighbor, initially running, configured down, disab
 
 The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. In the daemon the port takes them shortly after the commit, and a session can start with the old settings in between. That gap is not modeled; `a_restored_admin_down_ends_the_countdown_of_a_late_trial_session` tests it. Events can arrive at any point of an undo except inside one step: replacing the neighbor, putting the trial back, and settling. A notice that the old session sends while its replacement is under way counts as sent before it. An undo can fail and be retried any number of times. A trial whose own save is refused is taken back in one step, and one that cannot be taken back ends in a restart. The model assumes a matching receipt and a notice from the current or retiring primary.
 
-The only deletion case is a trial that deletes a running or operator-disabled static neighbor and then aborts. The neighbor must return with its runtime toggle. The model omits trial additions, dynamic neighbors, BFD, queues and path limits. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
+`TransactionLimits` checks a trial that deletes a running or operator-disabled static neighbor and then aborts. The neighbor must return with its runtime toggle. It omits trial additions, BFD, queues and path limits. See [dynamic members](#dynamic-members-across-a-transaction) for a member at that address and the [transaction model](../config-transaction/README.md) for persistence and recovery.
 
 ### Transaction defects
 
@@ -315,3 +315,63 @@ This hand-written map relates the model to Rust. TLC does not check the mapping 
 | `Reboot` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`, after a stop or a fence |
 | `Enabled`, `Reenables`, `SettleTimer` | `config_admin_enable`, `undo_keeps_disabled`, `replace_max_prefix_restart`, `MaxPrefixLatch::reschedule`, `settle_restored_timers`, `MaxPrefixLatch::settle_deadline` |
 | `Resume`, `Again` | Return to the run loop, then the next `begin_limit_trial` checks `restart_owed` against the surviving deadline |
+
+## Dynamic members across a transaction
+
+The neighbor check ends with [DynamicIntent.tla](DynamicIntent.tla) and [StaticOverMember.tla](StaticOverMember.tla). Each follows one address through a trial and its outcome.
+
+`DynamicIntent` covers a dynamic member's saved pending refresh, export-apply and graceful-shutdown requests (`DeadLetteredPending`) across a configuration transaction: a member drops while outside a trial, a trial removes or narrows the accepting range, admission is closed while the snapshot is staged, another range may claim the address, an abort or timeout stages the undo, and the first matching connection during that undo gets the saved requests before `finish_limit_trial` clears the trial mark. A commit drops entries the trial marked and an undo keeps them with the mark cleared. The model omits remote-ASN and peer-group matching details, request kind (one boolean), eviction at the capacity cap, and retained-identity graceful restart.
+
+`StaticOverMember` covers a transaction that deletes a static neighbor while a router reconnects through the remaining dynamic range at the same address. The operator can disable or drain the member while the trial runs; those commands update the saved static prior. Abort replaces the member with the static neighbor and inherits the saved state. If the replacement cannot start (or another neighbor fails after it), the member is gone and the static neighbor is not restored: the trial's range owns the address again, a fresh member starts enabled, and retry restores the static neighbor with the saved state. Confirmation keeps the static neighbor deleted and discards the saved prior. The model omits BFD, prefix-limit latches, route counts, and other neighbors.
+
+### Dynamic properties
+
+| Property | Meaning |
+|---|---|
+| `Served` | A reconnecting dynamic member gets a saved request exactly when the entry matches its accepting range and either has no trial mark or an undo is staged. |
+| `Taken` | A matching restore consumes the dead-letter entry once. |
+| `OwnerMarked` | A different accepting range ends the old entry, or leaves it marked while a trial can still restore it. |
+| `SettledClearsEnds` | No trial mark survives confirmation or a completed rollback. |
+| `UndoKept` | An entry still owed after a rollback is kept with its wide owner and without a trial mark. |
+| `RestoredHonorsSaved` | A restored static neighbor honors the operator's last disable and drain state. |
+| `SavedClear` | Confirmation and a completed rollback discard the saved static prior. |
+| `FailedNoStatic` | A failed rollback does not leave the static neighbor running. |
+| `FailedMemberGone` | A failed rollback has displaced the live dynamic member. |
+| `FreshMemberEnabled` | After a failed rollback, the next member starts enabled and undrained. |
+| `ConfirmedNoStatic` | Confirmation never restores the static neighbor it deleted. |
+
+### Dynamic bounds and seeded defects
+
+A member leaves a request with its wide range. A narrower range accepts the router and the router leaves again. After the rollback snapshot commits, admission reopens **before** trial settlement. The first connection on the wide range must get the request then, not on a second reconnect.
+
+A trial deletes a static neighbor and a member connects at its address. The operator disables the member. A failed restore displaces the member without putting the static neighbor back. A new member may connect enabled. Retrying the abort must still restore the disabled static neighbor unless a later command changed that choice.
+
+| Run | Defect | Property |
+|---|---|---|
+| `DynamicIntent` | none (clean) | all five invariants |
+| `DynamicIntent` | `ignore-restoring`: an undo does not count as restoring | `Served` |
+| `DynamicIntent` | `ignore-ends-guard`: a trial mark does not block a same-range restore | `Served` |
+| `DynamicIntent` | `take-entry`: a matching restore keeps the entry | `Taken` |
+| `DynamicIntent` | `mismatch-marks`: a different range does not mark the entry during a trial | `OwnerMarked` |
+| `DynamicIntent` | `commit-settles`: confirmation keeps a marked entry | `SettledClearsEnds` |
+| `DynamicIntent` | `undo-clears-ends`: a completed rollback keeps a trial mark | `SettledClearsEnds` |
+| `DynamicIntent` | `undo-keeps`: a completed rollback drops an owed entry | `UndoKept` |
+| `StaticOverMember` | none (clean) | all six invariants |
+| `StaticOverMember` | `success-ignores-saved`: a restored static neighbor forgets the saved state | `RestoredHonorsSaved` |
+| `StaticOverMember` | `operator-saves`: operator disable/drain does not update the saved prior | `RestoredHonorsSaved` |
+| `StaticOverMember` | `confirm-keeps-saved`: confirmation keeps the saved prior | `SavedClear` |
+| `StaticOverMember` | `fail-keeps-static`: a failed rollback leaves the static neighbor running | `FailedNoStatic` |
+| `StaticOverMember` | `fail-keeps-member`: a failed rollback leaves the displaced member running | `FailedMemberGone` |
+| `StaticOverMember` | `reconnect-copies-saved`: a fresh member after a failed rollback inherits the static hold | `FreshMemberEnabled` |
+| `StaticOverMember` | `confirm-restores-static`: confirmation restores the deleted static neighbor | `ConfirmedNoStatic` |
+
+### Dynamic action map
+
+| Model | Action | Implementation |
+|---|---|---|
+| `DynamicIntent` | `Accept`, `Drop`, `SetRequest` | `handle_inbound`, `DeadLetteredPending::applies_to`, `restore_dead_lettered_pending`, `dead_letter_pending_for` in `src/peer_manager/dynamic.rs` and `inbound.rs` |
+| `DynamicIntent` | `Begin`, `Commit`, `Confirm`, `Abort`, `FinishUndo` | `stage_transaction_config`, `commit_static_neighbors_locked`, `finish_transaction_limits`, `finish_limit_trial`, `settle_dead_lettered_pending`, `undoing_trial` |
+| `DynamicIntent` | `DeleteStaticMarks` | `delete_peer_runtime`, `end_dead_lettered_pending` |
+| `StaticOverMember` | `BeginDelete`, `Confirm`, `Abort` | `delete_peer_runtime`, `note_trial_deletion`, `with_trial_deletion`, `finish_limit_trial` |
+| `StaticOverMember` | `Disable`, `Enable`, `Drain`, `Undrain` | `note_trial_admin`, `set_graceful_shutdown` |
+| `StaticOverMember` | `UndoSucceeds`, `UndoFails` | `commit_static_neighbors_locked`'s `add_static_peer`, `rollback_static_and_snapshot`, `restore_reconfigured_peer`, `retried_abort` paths |

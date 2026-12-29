@@ -123,3 +123,46 @@ start reject no-record-no-resync NothingStuck '"resync-without-record"' "$sessio
 start reject resync-forever WorkEnds '"sent-is-settled"' "$sessions"
 
 for pid in "${pids[@]}"; do wait "$pid"; done
+
+# The release proof page model runs only after every other TLC process above
+# has ended, so it never shares the host with another worker.
+rp_model=formal/update-groups/ReleaseProof
+run_rp() {
+    mkdir -p "$work/rp-$1"
+    if [[ -n ${2-} ]]; then
+        sed "$2" "$rp_model.cfg" >"$work/rp-$1/ReleaseProof.cfg"
+    else
+        cp "$rp_model.cfg" "$work/rp-$1/ReleaseProof.cfg"
+    fi
+    cp "$rp_model.tla" "$work/rp-$1/"
+    (cd "$work/rp-$1" && timeout --foreground 300s java -Djava.io.tmpdir="$work/rp-$1" -Xmx1g \
+        -XX:+UseParallelGC -XX:ParallelGCThreads=1 -cp "$jar" tlc2.TLC -workers 1 -cleanup -coverage 60 \
+        -config ReleaseProof.cfg ReleaseProof) >"$work/rp-$1/log" 2>&1
+}
+rp_accept() {
+    local log=$work/rp-$1/log
+    run_rp "$1" "${2-}" || { cat "$log"; echo "release-proof/$1: failed" >&2; exit 1; }
+    for action in "${@:3}"; do
+        grep -Eq "^<$action line .*>: [0-9]+:[1-9][0-9]*$" "$log" || {
+            echo "release-proof/$1: $action is never taken" >&2; exit 1
+        }
+    done
+    echo "Passed: release-proof/$1, $(grep -Eo '[0-9]+ distinct states' "$log" | tail -1), $(grep -Eo 'Finished in .* at' "$log")"
+}
+rp_reject() {
+    local status=0 log=$work/rp-$1/log
+    run_rp "$1" "/^INVARIANT /{/ $2\$/!d};s/Dropped = {}/Dropped = {$3}/" || status=$?
+    if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $2 is violated." "$log"; then
+        cat "$log"
+        echo "release-proof/$1: expected $2 counterexample (exit 12), got exit $status" >&2
+        exit 1
+    fi
+    echo "Counterexample: release-proof/$1 ($2)"
+}
+
+rp_accept base "" Stage Replace Deliver Recover
+rp_reject pool-words PositionResolvesRows '"for-member-pool"'
+rp_reject missing-pool SkippedRowsHeld '"missing-pool"'
+rp_reject uncovered-skip SkippedRowsHeld '"positions-cover-page"'
+rp_reject partial-page PageRowsReach '"proof-needs-full-page"'
+rp_reject proof-not-updated RecordMatchesSent '"proof-updates-sent"'

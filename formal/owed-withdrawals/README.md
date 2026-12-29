@@ -90,7 +90,7 @@ Paths below start at `crates/rib/src/manager/`. The mapping is manual.
 | `Begin`, `Repair`, `Commit` | `first_group_build.rs` `open_first_group_scan`, `stage_first_group_non_pcb_page`, `commit_authoritative_reload`, `finish_first_group_build`; `../loc_rib.rs` `record` and `take_repairs` |
 | Force, `Retry`, `Candidates`, `Reconcile` | `distribution/mod.rs` `handle_refresh_peer_outbound`; `initial_member_replay.rs` `try_paged_refresh` for the clean-only shortcut; `mod.rs` `resync_dirty_peers`; `update_groups/views.rs` `assemble_group_resync` for hidden slots and admitted proof |
 | Peer request, `Answer` | `route_refresh.rs` `handle_route_refresh_request`, `refresh_waits_for_group_withdrawals`, `send_route_refresh_response_with_readiness` for the barrier and admitted withdrawals; `outbound_owing.rs` `absorb_owed_family` |
-| `Arm`, `Partial`, `Release` | `selection_deferral.rs` `classify_session`, `recompute_released_selection_family`; `distribution/mod.rs` `replaced_exempt_rows` and `filter_deferred_unicast_recovery` |
+| `Arm`, `Partial`, `Release` | `selection_deferral.rs` `classify_session`, `recompute_released_selection_family`; `selection_deferral/unicast_release.rs` `advance_unicast_release`; `distribution/mod.rs` `replaced_exempt_rows` and `filter_deferred_unicast_recovery`; `distribution/release_fanout.rs` `ReleaseProof` and `admit_missing_release_rows` |
 
 ## Limits
 
@@ -107,8 +107,11 @@ The [private reload model](../private-reload/README.md) walks that cursor
 alongside discovery and checks when the RIB can report convergence.
 A dirty move keeps candidate keys instead of optimizing equal announcements.
 The build starts after one discovery page and checks its contents before
-switching policy. The model omits multi-member commit planning, cancellation,
-scan overflow, route changes during the hold, and refresh marker encoding.
+switching policy. A selection release may page its fan-out; `ReleaseProof`
+skips a member's missing-row pass only when its admitted proof covers every
+position of the page, so the rows were already sent to that member. The model
+omits multi-member commit planning, cancellation, scan overflow, route changes
+during the hold, and refresh marker encoding.
 It checks the resulting client table, not duplicate messages or withdrawal
 counts. The Rust fixture in `tests/first_group_build/initial_member_replay/per_client_best/owed_withdrawal.rs`
 also checks the withdrawal list.

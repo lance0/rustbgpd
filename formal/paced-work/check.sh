@@ -6,6 +6,7 @@ model=formal/paced-work/PacedWork
 source formal/tlc.sh
 src=$PWD/formal/paced-work
 cp "$src"/Progress.{cfg,tla} "$work/"
+cp "$src"/JoinProof.{cfg,tla} "$src"/CohortRejoin.{cfg,tla} "$work/"
 cd "$work"
 run_tlc() {
     timeout "${TLC_TIMEOUT:-90s}" java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
@@ -44,10 +45,11 @@ reject() {
 # just a failed process, and flag an unexpected proof for model review.
 expect_cycle() {
     local status=0
-    run_tlc "$1" Progress || status=$?
+    local model_name=${2:-Progress}
+    run_tlc "$1" "$model_name" || status=$?
     if [[ $status != 13 ]] ||
         ! grep -Fxq 'Error: Temporal property Completes was violated.' "$1.log" ||
-        ! grep -Eq '^Back to state [0-9]+:' "$1.log"; then
+        ! grep -Eq '^Back to state [0-9]+:|^State [0-9]+: Stuttering' "$1.log"; then
         cat "$1.log"
         echo "FAIL: expected $1 Completes cycle (exit 13), got $status"
         failed=1
@@ -92,4 +94,19 @@ reject RefreshExact 's/LET recorded == .*/LET recorded == FALSE/' Progress refre
 reject RefreshExact 's/LET recorded == .*/LET recorded == refresh.open/' Progress refresh
 # A route the peer sent again keeps its stale mark, so the EoRR removes it.
 reject RefreshExact '/^RefreshAnnounce ==/,/^RefreshEnd ==/s/!.stale = .*/!.stale = refresh.stale,/' Progress refresh
+# Join proof walk: exclusive prefix pages with a one-row limit.
+check JoinProof JoinProof
+reject NoRevisit 's/^NextPrefix(a) == .*/NextPrefix(a) == IF a = 0 THEN 1 ELSE a/' JoinProof
+reject ProofExact 's/after < Rows/after + 1 < Rows/g' JoinProof
+# A walk that reaches the end without marking itself walked cycles.
+sed "s/walked' = TRUE/walked' = FALSE/" "$src/JoinProof.tla" >JoinProof.tla
+cp JoinProof.cfg JoinProofStall.cfg
+expect_cycle JoinProofStall JoinProof
+
+# Cohort rejoin within one page: the shared scan and the staying member stay,
+# and the returning session completes one full lap from the current cursor.
+check CohortRejoin CohortRejoin
+reject NoRepeat "s/b' = NewMember(boundary, boundary + Rows)/b' = [b EXCEPT !.stop = boundary + Rows]/" CohortRejoin
+reject NoRepeat "s/boundary' = boundary/boundary' = 0/" CohortRejoin
+reject ExactJoined "s/NewMember(boundary, boundary + Rows)/NewMember(boundary, boundary)/" CohortRejoin
 exit "$failed"
