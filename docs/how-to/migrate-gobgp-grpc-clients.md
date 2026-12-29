@@ -16,6 +16,10 @@ with `SOCKET` set to the absolute path of your lab daemon's
 replace `-unix "$SOCKET"` with `"unix://$SOCKET"`, or upgrade to 1.9.4.
 The writes can advertise a route or drop traffic.
 
+If you also replace the BGP speaker, check the
+[session and policy defaults](../cookbook/route-server-migration.md)
+before comparing the two tables.
+
 ## Add and withdraw unicast paths
 
 In both versions, `AddPath` takes `table_type`, `vrf_id` and `path` and
@@ -36,6 +40,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{"prefix":"203.0.113.7","prefix_length":32,"next_hop":"192.0.2.1","path_id":7}' \
   -unix "$SOCKET" rustbgpd.v1.InjectionService/AddPath
 ```
+
+Unlike GoBGP 4.12.0, rustbgpd ranks origin validation results before
+`LOCAL_PREF` when cache data is available, so check the selected path
+as well as the injected entry.
 
 Both GoBGP `DeletePath` requests have `table_type`, `vrf_id`, `family`,
 `path` and `uuid`. The reply is `google.protobuf.Empty` in v3 and an empty
@@ -124,6 +132,11 @@ events. There is no `init` snapshot or durable cursor.
 
 ## Add and withdraw FlowSpec rules
 
+Keep IPv6 prefix offsets at zero when exchanging rules with GoBGP 4.12.0
+because the [wire formats differ](../reference/limitations.md#routing-role).
+The optional `[flowspec] validation = "rfc9117"` check applies to received
+rules, not to rules your controller injects.
+
 For GoBGP `AddPath` and `DeletePath`, unpack the
 [v3 FlowSpecNLRI](https://github.com/osrg/gobgp/blob/v3.37.0/api/attribute.proto)
 `rules` from `Any` or read the
@@ -179,6 +192,9 @@ rbgp events watch
 
 ## Handle controller and daemon restarts
 
+- **End-of-RIB.** Unlike GoBGP 4.12.0 with restart disabled, rustbgpd
+  sends End-of-RIB even without Graceful Restart, so track controller
+  replay separately.
 - **Owner leases.** Ordinary injections last until deletion or daemon
   shutdown. For automatic withdrawal, use [leased injection](../reference/api.md#leased-injection)
   and [ADR-0141](../adr/0141-injection-owner-lease.md). Wrap the path or

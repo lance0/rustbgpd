@@ -55,6 +55,11 @@ ORIGINATOR_ID, **10** is CLUSTER_LIST. Reports show their flags and complete
 value bytes; order within CLUSTER_LIST is significant. NEXT_HOP is compared
 as its IP address. No attribute-ignore option is offered for this command.
 The report omits the live gRPC source notes because neither input uses gRPC.
+
+For an eBGP route sent to an iBGP reflector client, GoBGP 4.12.0 and
+OpenBGPD 9.3 can add `ORIGINATOR_ID` and `CLUSTER_LIST` where FRR 10.7.1
+and rustbgpd send neither; check the source session before changing the
+cluster ID.
 The snapshot schema's flat AS_PATH representation remains a limitation;
 this command does not recover AS_SET structure lost by a producer.
 

@@ -30,6 +30,17 @@ with zero policy evaluations. Config shape derived from
 [`tests/interop/configs/rustbgpd-m75-rtc-rr.toml`](../../tests/interop/configs/rustbgpd-m75-rtc-rr.toml)
 and [`rustbgpd-m77-gr-rr.toml`](../../tests/interop/configs/rustbgpd-m77-gr-rr.toml).
 
+## Replacing another reflector
+
+- If FRR used `no bgp retain route-target all`, restrict VPN routes with
+  import policy because rustbgpd keeps routes without a matching local VRF.
+- rustbgpd advertises its own default RTC membership (`/0`), so expect
+  a broader feed than from a GoBGP 4.12.0 reflector that only relayed
+  client memberships.
+- Unlike GoBGP 4.12.0, rustbgpd applies RTC only to VPN and EVPN routes;
+  use export policy if a client without subscriptions should also receive
+  no ordinary unicast routes.
+
 ## Config
 
 If the PEs peer with a reflector loopback, [bind that endpoint](route-reflector.md#config).

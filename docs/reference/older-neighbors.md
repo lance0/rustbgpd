@@ -38,6 +38,38 @@ in the OPEN. OpenBGPD offered GR without restart families. We checked the
 OPENs and session state, not long-lived expiry, maximum message size,
 multiple paths to one prefix or forwarding over an extended next hop.
 
+## Defaults when replacing a speaker
+
+The lab above set timers and capabilities explicitly; these are the defaults
+for FRR 10.7.1 (traditional), BIRD 2.20.1 and 3.4.1, OpenBGPD portable 9.3
+and GoBGP 4.12.0.
+
+- rustbgpd offers a 90-second hold time like OpenBGPD and GoBGP; set
+  `hold_time = 180` for FRR or `240` for BIRD.
+- BIRD can expire the hold timer up to a quarter early, so the same
+  negotiated value can take longer to detect a silent peer in rustbgpd.
+- A Route Refresh request restarts the hold timer in rustbgpd but not in
+  those five releases; keep sending KEEPALIVEs during a replay.
+- On IPv6 transport rustbgpd offers both unicast families; set
+  `families = ["ipv6_unicast"]` and `disable_ipv4_unicast = true` for
+  the IPv6-only default of OpenBGPD and GoBGP.
+- FRR and GoBGP send a hostname in OPEN and GoBGP also sends its software
+  version on iBGP; use the neighbor address for inventory because rustbgpd
+  sends neither.
+- rustbgpd offers Extended Message even when BIRD or OpenBGPD would need
+  it enabled explicitly; keep UPDATEs within 4,096 bytes unless the
+  receiver offers it.
+- Without a Graceful Restart offer from the peer, rustbgpd still sends
+  initial End-of-RIB markers, unlike OpenBGPD and GoBGP in their default
+  configurations.
+- After a basic IPv4 unicast refresh without Graceful Restart, rustbgpd sends another
+  End-of-RIB marker where these releases replay routes without one.
+- Keep outgoing shutdown reasons within 128 UTF-8 bytes when moving from
+  FRR, BIRD or OpenBGPD; rustbgpd accepts up to 255 bytes on receipt.
+
+See the [migration guide](../cookbook/route-server-migration.md) for
+route selection, policy and restart settings.
+
 ## Limits that affect configuration
 
 - BIRD 1.6.8 uses separate IPv4 and IPv6 processes. OpenBGPD 7.5 and 8.1
