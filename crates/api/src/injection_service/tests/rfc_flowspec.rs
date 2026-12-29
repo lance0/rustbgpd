@@ -305,12 +305,20 @@ fn rfc_rule_transport_alternatives_remain_valid() {
     }
 }
 
+// Seed intent below the add check, as if installed before that check existed.
+fn legacy_flowspec() -> (proto::AddFlowSpecRequest, FlowSpecRoute) {
+    let old = rule(Ipv4Flowspec, &[(4, "443"), (7, "3")]);
+    let mut route = build_injected_flowspec(rule(Ipv4Flowspec, &[])).unwrap();
+    route.rule.components = parse_flowspec_components(&old.components, Afi::Ipv4).unwrap();
+    (old, route)
+}
+
 #[tokio::test]
 async fn rfc_rule_impossible_saved_key_still_deletes_local_but_not_received_intent() {
     use prost::Message as _;
 
     let rig = GuardedRig::start();
-    let old = rule(Ipv4Flowspec, &[(4, "443"), (7, "3")]);
+    let (old, local) = legacy_flowspec();
     let saved = proto::DeleteFlowSpecRequest {
         afi_safi: old.afi_safi,
         components: old.components,
@@ -320,11 +328,7 @@ async fn rfc_rule_impossible_saved_key_still_deletes_local_but_not_received_inte
     .encode_to_vec();
     let delete = || Request::new(proto::DeleteFlowSpecRequest::decode(saved.as_slice()).unwrap());
 
-    // Seed old local intent below the new add check. The same NLRI from
-    // a neighbor remains eligible and survives the local withdrawal.
-    let mut local = build_injected_flowspec(rule(Ipv4Flowspec, &[])).unwrap();
-    local.rule.components =
-        parse_flowspec_components(&delete().get_ref().components, Afi::Ipv4).unwrap();
+    // The same NLRI from a neighbor survives the local withdrawal.
     let source = receive_flowspec(&rig.rib_tx, local.rule.clone()).await;
     let (reply, result) = oneshot::channel();
     rig.rib_tx
@@ -353,5 +357,87 @@ async fn rfc_rule_impossible_saved_key_still_deletes_local_but_not_received_inte
     assert_eq!(selected.routes[0].peer_address, source.to_string());
     assert_eq!(selected.routes[0].components[1].r#type, 4);
     assert_eq!(selected.routes[0].components[2].r#type, 7);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn rfc_rule_impossible_saved_key_still_deletes_owner_scoped() {
+    let rig = GuardedRig::start();
+    let (old, route) = legacy_flowspec();
+    let (reply, result) = oneshot::channel();
+    rig.rib_tx
+        .send(RibUpdate::InjectLeasedFlowSpec {
+            route,
+            owner: "legacy".into(),
+            lease_seconds: 60,
+            reply,
+        })
+        .await
+        .unwrap();
+    let (outcome, _generation) = result.await.unwrap().unwrap();
+    assert_eq!(outcome, InjectOutcome::Created);
+
+    for expected in [
+        proto::FlowSpecDeleteOutcome::Deleted,
+        proto::FlowSpecDeleteOutcome::NotPresent,
+    ] {
+        let response = rig
+            .svc
+            .delete_flow_spec(Request::new(proto::DeleteFlowSpecRequest {
+                afi_safi: old.afi_safi,
+                components: old.components.clone(),
+                allow_missing: true,
+                owner: "legacy".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.outcome(), expected);
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn rfc_rule_impossible_saved_key_still_deletes_guarded() {
+    let rig = GuardedRig::start();
+    let (old, route) = legacy_flowspec();
+    let window = rig.window("ctl").await;
+    let revision = NonZeroU64::new(7).unwrap();
+    let (reply, result) = oneshot::channel();
+    rig.rib_tx
+        .send(RibUpdate::InjectGuardedFlowSpec {
+            route,
+            owner: "ctl".into(),
+            lease_seconds: 60,
+            fence: GuardedFence {
+                window: parse_window(Some(window)).unwrap(),
+                revision,
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+    let (outcome, _generation) = result.await.unwrap().unwrap();
+    assert_eq!(outcome, InjectOutcome::Created);
+
+    for expected in [
+        proto::FlowSpecDeleteOutcome::Deleted,
+        proto::FlowSpecDeleteOutcome::NotPresent,
+    ] {
+        let response = rig
+            .svc
+            .delete_guarded_flow_spec(Request::new(proto::DeleteGuardedFlowSpecRequest {
+                afi_safi: old.afi_safi,
+                components: old.components.clone(),
+                owner: "ctl".into(),
+                admission_revision: revision.get(),
+                rd: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.outcome(), expected);
+    }
     rig.stop().await;
 }

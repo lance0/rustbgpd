@@ -745,6 +745,9 @@ def dispatch(stack):
                 print(f"Missing or unavailable: {issue}")
             print(f"Preflight: {len(issues)} problems for {len(selected)} checks")
             return 3 if issues else 0
+        for name in selected:
+            if name in LAB_IMAGES or name in comparisons or name in groups["upgrades"]:
+                print("Docker:", name)
         for ref in sorted(refs):
             print("Image:", ref)
         # A live receipt lookup is an attempt: only do it when recording.
