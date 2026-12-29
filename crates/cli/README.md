@@ -143,6 +143,11 @@ a 30-second limit on the whole doctor command. `rbgp config effective` uses
 the same allowance. For `--pre-upgrade`, the timestamps bracket separate
 observations. A passing result does not prevent a new transaction.
 
+On Linux, if doctor sees that the daemon behind the Unix socket has no free
+file descriptors, it reports that failure before collecting RPC data. If
+`CheckLiveness` times out after two seconds, doctor skips the remaining RPCs
+and saves the local evidence.
+
 `rbgp --json doctor` prints one object with `bundle`, `ok`, `checks[]` (`name`,
 `status`, `detail`) and `sections`; `--pre-upgrade` adds `pre_upgrade`. A closed
 stdout does not stop the bundle: `rbgp doctor | head` still writes it, prints

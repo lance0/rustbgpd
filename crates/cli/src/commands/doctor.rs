@@ -891,6 +891,27 @@ fn local_daemon_limits(connection: Option<&Connection>) -> Option<(u32, String)>
     (connection.local_process() == Some(process)).then_some((process.pid, limits))
 }
 
+/// A Unix connect can succeed while the listener cannot accept another socket.
+/// Only count slots below the current soft limit: a process can lower it while
+/// keeping higher descriptors open.
+fn full_descriptor_table(connection: &Connection) -> Option<(u32, u64)> {
+    let process = connection.local_process()?;
+    let (soft, _) = parse_max_open_files(&process.read_file("limits")?)?;
+    let dir = process_directory(process.pid).join("fd");
+    // Recent Linux kernels report the count here. Avoid walking a large
+    // healthy table; older kernels report zero even with open descriptors.
+    let count = fs::metadata(&dir).ok()?.len();
+    if count != 0 && count < soft {
+        return None;
+    }
+    let mut used = 0;
+    for entry in fs::read_dir(dir).ok()? {
+        let fd = entry.ok()?.file_name().to_str()?.parse::<u64>().ok()?;
+        used += u64::from(fd < soft);
+    }
+    (used == soft && connection.local_process() == Some(process)).then_some((process.pid, soft))
+}
+
 /// Pure rlimit check: red when the soft `nofile` limit is below
 /// [`NOFILE_SOFT_MIN`]. The remediation line is tailored to the detected
 /// run context so "raise the limit" names the file to edit.
@@ -5786,6 +5807,37 @@ async fn run_with_deadlines(
     let daemon_reachable = connection.is_ok();
     let local_connection = connection.as_ref().ok().cloned();
 
+    // A queued UDS connection would otherwise wait through every RPC deadline
+    // before reporting the limit. Doctor itself may have taken the last slot,
+    // so keep collecting if the daemon replies (even with a gRPC error).
+    let mut connection = connection;
+    if let Ok(peer) = &connection
+        && let Some((pid, soft)) = full_descriptor_table(peer)
+    {
+        reporter.record(
+            format!("daemon.open_files.{pid}"),
+            CheckStatus::Fail,
+            format!(
+                "daemon pid {pid} has no free file descriptors below the soft limit of {soft}; \
+                 free connections or raise the nofile limit"
+            ),
+        )?;
+        let mut client = ControlServiceClient::with_interceptor(peer.channel(), peer.interceptor());
+        let budget = read_budget.min(Duration::from_secs(PROBE_TIMEOUT_SECS));
+        if tokio::time::timeout(
+            budget,
+            client.check_liveness(crate::proto::CheckLivenessRequest {}),
+        )
+        .await
+        .is_err()
+        {
+            connection = Err(CliError::Rpc(format!(
+                "CheckLiveness timed out after {budget:?} with no free file descriptors"
+            )));
+        }
+    }
+    let collect_rpcs = connection.is_ok();
+
     // ---- daemon-backed sections -------------------------------------
     match connection {
         Ok(connection) => {
@@ -6911,7 +6963,9 @@ async fn run_with_deadlines(
                         local_state_dir(local_connection.as_ref(), state_dir.as_deref())
                 {
                     let state_checks = state_dir_checks(&dir, daemon_uid);
-                    if let (Some(connection), Some(uid)) = (local_connection.as_ref(), daemon_uid)
+                    if collect_rpcs
+                        && let (Some(connection), Some(uid)) =
+                            (local_connection.as_ref(), daemon_uid)
                         && state_checks.iter().any(|check| {
                             check.name == "state_dir.writable" && check.status == CheckStatus::Ok
                         })
@@ -9903,6 +9957,23 @@ remote_asn = 65003
         };
         fs::write("/proc/self/comm", "rustbgpd").unwrap();
         let path = PathBuf::from(socket);
+        if std::env::var_os("RUSTBGPD_DOCTOR_FULL_TABLE").is_some() {
+            let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let mut files = Vec::new();
+            loop {
+                match fs::File::open("/dev/null") {
+                    Ok(file) => files.push(file),
+                    Err(error) => {
+                        assert_eq!(error.raw_os_error(), Some(nix::libc::EMFILE));
+                        break;
+                    }
+                }
+            }
+            fs::rename(&path, path.with_extension("ready")).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -9926,10 +9997,14 @@ remote_asn = 65003
     }
 
     #[cfg(target_os = "linux")]
-    async fn spawn_identity_fixture(path: &Path, nofile: u64) -> IdentityFixture {
+    async fn spawn_identity_fixture(path: &Path, nofile: u64, full: bool) -> IdentityFixture {
         let _ = fs::remove_file(path.with_extension("ready"));
-        let child = std::process::Command::new("sh")
-            .args(["-c", "ulimit -n \"$1\"; exec \"$2\" --exact commands::doctor::tests::local_identity_fixture --nocapture", "doctor-identity-fixture"])
+        let mut command = std::process::Command::new("sh");
+        if full {
+            command.env("RUSTBGPD_DOCTOR_FULL_TABLE", "1");
+        }
+        let child = command
+            .args(["-c", "ulimit -n \"$1\" || exit 1; exec \"$2\" --exact commands::doctor::tests::local_identity_fixture --nocapture", "doctor-identity-fixture"])
             .arg(nofile.to_string())
             .arg(std::env::current_exe().unwrap())
             .env("RUSTBGPD_DOCTOR_IDENTITY_SOCKET", path)
@@ -10087,12 +10162,50 @@ remote_asn = 65003
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn doctor_reports_a_full_table_even_when_the_listener_cannot_accept() {
+        let dir = private_tempdir();
+        let socket = dir.path().join("full.sock");
+        let fixture = spawn_identity_fixture(&socket, 64, true).await;
+        let addr = format!("unix://{}", socket.with_extension("ready").display());
+        let bundle = dir.path().join("bundle.tar.gz");
+        let code = run_with_deadlines(
+            connect(&addr, None).await,
+            &DoctorOptions {
+                output: Some(&bundle),
+                log_file: None,
+                daemon_address: &addr,
+                token_file_configured: false,
+                json: true,
+                pre_upgrade: None,
+            },
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            Duration::ZERO,
+            now_unix_seconds(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 2);
+        let files = extract_bundle(&bundle);
+        let manifest: serde_json::Value =
+            serde_json::from_str(find(&files, "manifest.json")).unwrap();
+        let name = format!("daemon.open_files.{}", fixture.0.id());
+        assert_eq!(manifest_check(&manifest, &name)["status"], "fail");
+        assert_eq!(
+            manifest_check(&manifest, "daemon.reachable")["status"],
+            "fail"
+        );
+        assert_eq!(manifest["sections"]["rlimits"], "collected");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn connected_process_limits_ignore_other_daemons_and_follow_reconnect() {
         let dir = private_tempdir();
         let selected_path = dir.path().join("selected.sock");
-        let good = spawn_identity_fixture(&selected_path, 4096).await;
+        let good = spawn_identity_fixture(&selected_path, 4096, false).await;
         let bad_path = dir.path().join("other.sock");
-        let bad = spawn_identity_fixture(&bad_path, 1024).await;
+        let bad = spawn_identity_fixture(&bad_path, 1024, false).await;
         let connection = connect(&format!("unix://{}", selected_path.display()), None)
             .await
             .unwrap();
@@ -10118,7 +10231,7 @@ remote_asn = 65003
         drop(good);
         assert!(local_daemon_limits(Some(&connection)).is_none());
         assert!(evidence::local_snapshot(&connection).is_none());
-        let replacement = spawn_identity_fixture(&selected_path, 1024).await;
+        let replacement = spawn_identity_fixture(&selected_path, 1024, false).await;
         let mut client =
             GlobalServiceClient::with_interceptor(connection.channel(), connection.interceptor());
         tokio::time::timeout(Duration::from_secs(5), async {
