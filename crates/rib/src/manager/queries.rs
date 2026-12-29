@@ -290,7 +290,7 @@ pub(super) fn send_flowspec_rows<'a, T: Clone + 'a>(
         debug!("route listing canceled before materialization");
         return;
     }
-    let routes = filter_rows(rows, filter);
+    let routes = filter_rows(until_canceled(rows, || reply.is_closed()), filter);
     let peer_scope = crate::PeerScope::capture();
     if reply
         .send(crate::update::FlowSpecQueryRows { routes, peer_scope })
@@ -488,8 +488,8 @@ fn smallest_keys_after<K: Ord>(
     heap.into_sorted_vec()
 }
 
-// A continuation with a known total stops after one page of matches, but
-// a residual filter may reject every remaining path. Count input rows.
+// Count visits before filtering. A filter can reject every remaining row.
+// Only use this with a dropped reply: the partial result must never escape.
 fn until_canceled<T>(
     rows: impl Iterator<Item = T>,
     mut canceled: impl FnMut() -> bool,
@@ -1365,29 +1365,36 @@ impl RibManager {
                 return Err(RoutePageError::Invalidated);
             }
             let after = after.map(flowspec_page_key_ref);
+            let canceled = || reply.is_closed();
             let mut page = match scope {
                 RouteQueryScope::Best => page_family_rows(
-                    self.loc_rib.iter_flowspec(),
+                    until_canceled(self.loc_rib.iter_flowspec(), canceled),
                     filter,
                     after,
                     page_size,
                     flowspec_page_key,
                 ),
                 RouteQueryScope::Advertised { peer } => page_family_rows(
-                    self.adj_ribs_out
-                        .get(&peer)
-                        .into_iter()
-                        .flat_map(AdjRibOut::iter_flowspec),
+                    until_canceled(
+                        self.adj_ribs_out
+                            .get(&peer)
+                            .into_iter()
+                            .flat_map(AdjRibOut::iter_flowspec),
+                        canceled,
+                    ),
                     filter,
                     after,
                     page_size,
                     flowspec_page_key,
                 ),
                 RouteQueryScope::Received { peer } => page_family_rows(
-                    self.ribs
-                        .iter()
-                        .filter(|(source, _)| peer.is_none_or(|peer| **source == peer))
-                        .flat_map(|(_, rib)| rib.iter_flowspec()),
+                    until_canceled(
+                        self.ribs
+                            .iter()
+                            .filter(|(source, _)| peer.is_none_or(|peer| **source == peer))
+                            .flat_map(|(_, rib)| rib.iter_flowspec()),
+                        canceled,
+                    ),
                     filter,
                     after,
                     page_size,
@@ -1428,10 +1435,13 @@ impl RibManager {
                 return Err(RoutePageError::Invalidated);
             }
             let page = page_family_rows(
-                self.ribs
-                    .get(&peer)
-                    .into_iter()
-                    .flat_map(AdjRibIn::iter_flowspec),
+                until_canceled(
+                    self.ribs
+                        .get(&peer)
+                        .into_iter()
+                        .flat_map(AdjRibIn::iter_flowspec),
+                    || reply.is_closed(),
+                ),
                 filter,
                 after.map(flowspec_page_key_ref),
                 page_size,
