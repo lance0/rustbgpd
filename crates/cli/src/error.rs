@@ -1,10 +1,6 @@
 use std::fmt;
 
-use crate::connection::{CONNECTION_LOST, REPLY_TOO_LARGE, connection_lost, reply_too_large};
-
-/// One sentence for a daemon reply above the client decode ceiling.
-const REPLY_TOO_LARGE_HINT: &str = "the daemon reply exceeds the 64 MiB limit; narrow the \
-     request with a filter or --limit where the command has one";
+use crate::connection::{CONNECTION_LOST, REPLY_TOO_LARGE, connection_lost, reply_size_error};
 
 /// The `Connect` failure class for a socket that this user cannot open.
 pub(crate) const PERMISSION_DENIED: &str = "permission denied";
@@ -122,8 +118,13 @@ impl From<tonic::Status> for CliError {
         if s.message().starts_with(REPLY_TOO_LARGE) {
             return CliError::Rpc(s.message().into());
         }
-        if reply_too_large(&s) {
-            return CliError::Rpc(REPLY_TOO_LARGE_HINT.into());
+        if crate::grpc_size::request_refused(&s) {
+            return CliError::Rpc("the daemon refused the request because it exceeds the 4 MiB limit; no change was made".into());
+        }
+        if let Some(cause) = reply_size_error(&s) {
+            return CliError::Rpc(format!(
+                "{cause}; narrow the request with a filter or --limit where the command has one"
+            ));
         }
         // tonic's `Code` Display strings are full sentences ("The system is
         // not in a state required for the operation's execution: ..."), so
@@ -490,6 +491,20 @@ mod tests {
     fn internal_falls_back_to_daemon_error_prefix() {
         let err = CliError::from(Status::internal("route processor panicked"));
         assert_eq!(err.to_string(), "daemon error: route processor panicked");
+    }
+
+    #[test]
+    fn oversized_effective_config_names_the_document_and_envelope_limit() {
+        let limit = crate::connection::EFFECTIVE_CONFIG_MAX_DECODE_BYTES;
+        let message = CliError::from(Status::out_of_range(format!(
+            "Error, decoded message length too large: found {} bytes, the limit is: {limit} bytes",
+            limit + 1
+        )))
+        .to_string();
+        assert!(
+            message.contains("384 MiB") && message.contains("6 bytes"),
+            "{message}"
+        );
     }
 
     #[test]

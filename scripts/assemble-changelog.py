@@ -136,7 +136,7 @@ def bullets(body: str) -> list[str]:
     for line in body.split("\n"):
         if line.startswith("- "):
             found.append([line])
-        elif found and line.strip() and not line.startswith(("#### ", "##### ")):
+        elif found and line.strip() and line.startswith("  "):
             found[-1].append(line)
     return [" ".join(" ".join(item).split()) for item in found]
 
@@ -169,6 +169,10 @@ def assemble(changelog: str, fragments: list[Fragment]) -> str:
     if not fragments:
         return changelog
     preamble, parts = subsections(body)
+    for index, (existing, _) in enumerate(parts):
+        if existing == CATEGORIES[0] and index:
+            parts.insert(0, parts.pop(index))
+            break
     seen: dict[str, str] = {}
     for category, text in parts:
         for bullet in bullets(text):

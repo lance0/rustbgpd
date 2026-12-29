@@ -101,19 +101,9 @@ fn make_route_request(
     })
 }
 
-pub(crate) type RibClient = RibServiceClient<
-    tonic::service::interceptor::InterceptedService<
-        tonic::transport::Channel,
-        crate::connection::AuthInterceptor,
-    >,
->;
+pub(crate) type RibClient = RibServiceClient<crate::connection::AuthenticatedChannel>;
 
-pub(crate) type PolicyClient = PolicyServiceClient<
-    tonic::service::interceptor::InterceptedService<
-        tonic::transport::Channel,
-        crate::connection::AuthInterceptor,
-    >,
->;
+pub(crate) type PolicyClient = PolicyServiceClient<crate::connection::AuthenticatedChannel>;
 
 /// Page size the interactive TUI explorer requests from every unicast
 /// route-listing RPC.

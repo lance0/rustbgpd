@@ -3022,8 +3022,8 @@ For `ExplainBestPath`, match the `google.rpc.ErrorInfo` reason
 (`domain: "rustbgpd"`) on `NOT_FOUND`. Older daemons send only the code and
 message, which remain unchanged for older clients.
 
-- `PEER_NOT_REGISTERED`: the peer is unknown, the link-local address is on
-  another interface, or the peer has no outbound registration.
+- `PEER_NOT_REGISTERED`: the peer is unknown, the scoped link-local address is
+  on another interface, or the peer has no outbound registration.
 - `NO_PATHS`: the requested view has no candidates. A route can still be in
   Adj-RIB-In while selection is deferred or when split horizon or reflection
   rules exclude it from a peer's ORR view.

@@ -40,7 +40,7 @@ class LocRibOpenScope(unittest.TestCase):
     def test_parse_open_keeps_raw_family_pairs(self):
         pairs = sorted(bmp_feed.LOC_PAIRS) + [(1, 134)]
         details = wire.parse_open(open_frame(pairs)[19:], details=True)[-1]
-        self.assertEqual(details["family_pairs"], set(bmp_feed.LOC_PAIRS) | {(1, 134)})
+        self.assertEqual(set(details["family_pairs"]), set(bmp_feed.LOC_PAIRS) | {(1, 134)})
         self.assertEqual(wire.parse_open(open_frame(pairs)[19:])[2], bmp_feed.LOC_FAMILIES)
 
     def test_loc_rib_compares_raw_family_pairs(self):

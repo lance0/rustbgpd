@@ -216,7 +216,7 @@ def parse_open(body, details=False):
         enhanced=enhanced,
         hold=hold,
         add_path=add_path,
-        family_pairs=family_pairs,
+        family_pairs=sorted(family_pairs),
     )
     if role is not None:
         extra["role"] = role

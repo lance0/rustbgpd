@@ -132,6 +132,34 @@ class AssembleChangelogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bullet already present"):
             assemble.run(duplicate, check=True)
 
+    def test_existing_upgrade_notes_moves_to_front_preserving_other_order(self):
+        notes = "### Upgrade notes\n\n- Existing upgrade note.\n"
+        changelog = CHANGELOG.replace("## [1.0.0]", notes + "\n## [1.0.0]")
+        root = self.tree(changelog, **{"upgrade-new.md": "### Upgrade notes\n\n- New upgrade note.\n"})
+        assemble.run(root, check=False)
+        expected = CHANGELOG.replace(
+            "### Added", notes + "- New upgrade note.\n\n### Added", 1
+        )
+        self.assertEqual((root / "CHANGELOG.md").read_text(), expected)
+
+    def test_upgrade_table_does_not_hide_existing_bullet_duplicate(self):
+        note = "### Upgrade notes\n\n- Existing upgrade note.\n"
+        changelog = CHANGELOG.replace("### Added", note + "\n### Added", 1)
+        table = """### Upgrade notes
+
+| If you use | Before |
+|---|---|
+| Peers | Check |
+
+- New upgrade note.
+"""
+        root = self.tree(changelog, **{"upgrade-table.md": table})
+        assemble.run(root, check=False)
+        self.assertIn("| Peers | Check |", (root / "CHANGELOG.md").read_text())
+        (root / "changelog.d/upgrade-dup.md").write_text(note)
+        with self.assertRaisesRegex(ValueError, "bullet already present"):
+            assemble.run(root, check=True)
+
     def test_multiline_bullet_and_links_survive_byte_for_byte(self):
         root = self.tree(**{"fixed-multi.md": MULTILINE})
         assemble.run(root, check=False)

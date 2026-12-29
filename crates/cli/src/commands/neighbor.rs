@@ -298,12 +298,7 @@ async fn read_neighbor_list(
 }
 
 async fn fetch_dynamic_neighbor_ranges(
-    client: &mut NeighborServiceClient<
-        tonic::service::interceptor::InterceptedService<
-            tonic::transport::Channel,
-            crate::connection::AuthInterceptor,
-        >,
-    >,
+    client: &mut NeighborServiceClient<crate::connection::AuthenticatedChannel>,
 ) -> Result<Vec<crate::proto::DynamicNeighborRange>, tonic::Status> {
     let mut ranges = Vec::new();
     let mut seen_tokens = std::collections::HashSet::new();

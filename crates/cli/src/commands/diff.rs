@@ -95,12 +95,7 @@ const LIVE_SOURCE_NOTES: &[&str] = &[
 /// Requested page size — matches the server's per-page cap.
 const ROUTE_PAGE_SIZE: u32 = 1000;
 
-type RibClient = RibServiceClient<
-    tonic::service::interceptor::InterceptedService<
-        tonic::transport::Channel,
-        crate::connection::AuthInterceptor,
-    >,
->;
+type RibClient = RibServiceClient<crate::connection::AuthenticatedChannel>;
 
 /// Parsed CLI options for `rbgp diff advertised`.
 pub struct AdvertisedDiffOpts {
