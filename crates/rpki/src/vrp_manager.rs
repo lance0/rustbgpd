@@ -199,16 +199,6 @@ pub(crate) enum EnhancedVrpUpdate {
     },
 }
 
-impl EnhancedVrpUpdate {
-    /// Set a data update's expiry instant; a plain assignment, so the client
-    /// can call it between committing its End of Data and sending.
-    pub(crate) fn set_expires_at(&mut self, at: TokioInstant) {
-        if let Self::Full { expires_at, .. } | Self::Incremental { expires_at, .. } = self {
-            *expires_at = at;
-        }
-    }
-}
-
 /// How many times the manager has asked each cache's client for a full
 /// table. A client answers a count above the one it last saw.
 pub(crate) type ResyncRequests = HashMap<SocketAddr, u64>;
@@ -877,12 +867,12 @@ impl VrpManager {
             vrp_v4_count,
             vrp_v6_count,
             aspa_count: self.server_aspa_tables.get(&server).map_or(0, HashMap::len),
-            age_seconds: metadata.accepted_at.elapsed().as_secs(),
-            // The client takes `accepted_at` just before it adds the interval.
-            effective_expire_seconds: table.and_then(|table| table.expires_at).map(|at| {
-                let interval = at.into_std().duration_since(metadata.accepted_at);
-                interval.as_secs()
-            }),
+            age_seconds: TokioInstant::from_std(metadata.accepted_at)
+                .elapsed()
+                .as_secs(),
+            effective_expire_seconds: table
+                .and_then(|table| table.expires_at)
+                .map(|at| at.into_std().duration_since(metadata.accepted_at).as_secs()),
         }
     }
 

@@ -477,7 +477,7 @@ mod tests {
         ]
     }
     #[test]
-    fn valid_ebgp_update() {
+    fn valid_classic_ipv4_update() {
         let attrs = basic_attrs(Ipv4Addr::new(10, 0, 0, 1));
         assert!(validate_update_attributes(&attrs, true, true).is_ok());
     }
@@ -676,11 +676,10 @@ mod tests {
     }
     // --- MP_REACH_NLRI validation tests ---
     #[test]
-    fn mp_reach_nlri_no_body_next_hop_required_for_ebgp() {
+    fn mp_reach_only_requires_origin_and_as_path_but_not_body_next_hop() {
         use crate::attribute::MpReachNlri;
         use crate::capability::Afi;
         use crate::nlri::{Ipv6Prefix, NlriEntry, Prefix};
-        // eBGP UPDATE with MP_REACH_NLRI only (no body NLRI): NEXT_HOP not required
         let attrs = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
@@ -697,6 +696,14 @@ mod tests {
         ];
         // has_nlri=true, has_body_nlri=false (only MP NLRI)
         assert!(validate_update_attributes(&attrs, true, false).is_ok());
+        for (index, code) in [(0, attr_type::ORIGIN), (1, attr_type::AS_PATH)] {
+            let mut missing = attrs.clone();
+            missing.remove(index);
+            let err = validate_update_attributes(&missing, true, false).unwrap_err();
+            assert_eq!(err.subcode, update_subcode::MISSING_WELLKNOWN);
+            assert_eq!(err.data, vec![code]);
+            assert_eq!(err.disposition, ErrorDisposition::TreatAsWithdraw);
+        }
     }
     #[test]
     fn mixed_update_requires_body_next_hop() {

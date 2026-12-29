@@ -32,7 +32,8 @@ Two lifecycle details matter for embedders:
 - **Connection collision (RFC 4271 §6.8):** `Event` has no dedicated collision
   variant. Keep inbound and outbound `Session` instances separate until OPEN
   exchange, send `NotificationMessage::new(NotificationCode::Cease,
-  cease_subcode::CONNECTION_COLLISION_RESOLUTION, Bytes::new())` on the losing
+  rustbgpd_wire::notification::cease_subcode::CONNECTION_COLLISION_RESOLUTION,
+  Bytes::new())` on the losing
   socket, and drop the losing `Session` without feeding its close into the
   surviving session.
 

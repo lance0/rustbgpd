@@ -489,8 +489,9 @@ The RFC 8212 posture pair, `Config.config_epoch` and
 contextual in a different way: omission of the boolean resolves through the
 epoch (effective `false` without an epoch or at epoch 1, effective `true` at
 epoch 2), while an explicit boolean keeps its stated meaning in every epoch.
-The JSON Schema `default` values (`1` and `false`) are serialization
-representations of omission, not that runtime resolution. The pair is pinned
+The JSON Schema gives `config_epoch` a default of `1`. It gives
+`ebgp_requires_policy` no default: filling in `false` on omission would
+change the behavior at epoch 2. The pair is pinned
 under `config.contextual_posture`, which names the existing epoch/omission/
 explicit-value matrix test, the legacy-omission readiness advisory test, and
 the schema-representation test; the checker requires each to be live and to

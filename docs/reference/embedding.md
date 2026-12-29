@@ -302,7 +302,8 @@ The embedding application owns the following work:
 - **Collision:** keep the candidate connections separate until you select
   the survivor under RFC 4271 §6.8. `Event` has no collision variant: send
   `NotificationMessage::new(NotificationCode::Cease,
-  cease_subcode::CONNECTION_COLLISION_RESOLUTION, Bytes::new())` on the losing
+  rustbgpd_wire::notification::cease_subcode::CONNECTION_COLLISION_RESOLUTION,
+  Bytes::new())` on the losing
   socket and close it without sending its failure to the surviving session.
 - **Send hold time (RFC 9687):** `PeerConfig::send_hold_time` is stored as
   configuration metadata only; `rustbgpd-fsm` does not emit timer actions for

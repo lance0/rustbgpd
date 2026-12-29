@@ -13,12 +13,14 @@ python3 -B "$lab/rollout.py" "$out/rollout" "$RELEASE_BINARY"
 python3 -B "$lab/histories.py" --out "$out/histories" --seed 1000 --count 300
 python3 -B "$lab/validation.py" --output "$out/validation"
 python3 -B "$lab/unicast.py" --out "$out/unicast"
+python3 -B "$lab/rr_cutover.py" --out "$out/cutover"
 python3 -B "$lab/flow.py" --output "$out/flow"
 ```
 
-The last three commands need Docker. Leave `10.231.141.0/24`,
-`10.231.142.0/24`, `10.231.144.0/24`, `2001:db8:141::/64` and
-`2001:db8:142::/64` free. The vendor labs use the
+The last four commands need Docker. Leave `10.231.141.0/24`,
+`10.231.142.0/24`, `10.231.144.0/24`, `10.231.146.0/24`,
+`2001:db8:141::/64`, `2001:db8:142::/64` and `2001:db8:146::/64` free. The
+vendor labs use the
 [older-neighbor adapters](../older-neighbors/) for FRR 10.7.1, BIRD 3.4.1,
 GoBGP 4.12.0 and OpenBGPD 9.3. The first run may fetch or build images.
 

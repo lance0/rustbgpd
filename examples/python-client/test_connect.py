@@ -4,9 +4,10 @@ import argparse
 import json
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import explain
 import controller
@@ -218,6 +219,110 @@ class ControllerTests(unittest.TestCase):
             FakeRpcError(grpc.StatusCode.FAILED_PRECONDITION, "GENERATION_NOT_LIVE")))
         self.assertFalse(controller.route_refusal(
             FakeRpcError(grpc.StatusCode.PERMISSION_DENIED)))
+
+    def test_watch_authentication_failure_is_final(self):
+        import grpc
+
+        class Denied(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.UNAUTHENTICATED
+
+            def details(self):
+                return "token mismatch"
+
+            def trailing_metadata(self):
+                return ()
+
+        for before_headers in (True, False):
+            with self.subTest(before_headers=before_headers), patch.object(
+                controller.rustbgpd_pb2_grpc, "EventServiceStub"
+            ) as stub:
+                watch = stub.return_value.WatchEvents
+                if before_headers:
+                    watch.side_effect = Denied()
+                else:
+                    stream = watch.return_value
+                    stream.is_active.return_value = False
+                    stream.code.return_value = grpc.StatusCode.UNAUTHENTICATED
+                    stream.details.return_value = "token mismatch"
+                stop = Mock(is_set=Mock(return_value=False))
+                wakeup = threading.Event()
+                state = {}
+                controller.watch_events(object(), argparse.Namespace(), stop, wakeup, state)
+                stop.wait.assert_not_called()
+                self.assertIn("UNAUTHENTICATED", state["fatal"])
+                self.assertTrue(wakeup.is_set())
+
+    def test_watch_reconnect_does_not_wake_before_stream_is_active(self):
+        with patch.object(controller.rustbgpd_pb2_grpc, "EventServiceStub") as stub:
+            stream = stub.return_value.WatchEvents.return_value
+            stream.is_active.return_value = False
+            stop = Mock(is_set=Mock(return_value=False))
+            stop.wait.return_value = True
+            wakeup = threading.Event()
+            controller.watch_events(object(), argparse.Namespace(), stop, wakeup, {})
+            stop.wait.assert_called_once()
+            self.assertFalse(wakeup.is_set())
+
+    def test_reconcile_withholds_replay_signal_until_refused_route_applies(self):
+        import grpc
+
+        class Refusal(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.FAILED_PRECONDITION
+
+            def details(self):
+                return "key is unowned"
+
+            def trailing_metadata(self):
+                return ()
+
+        first = ("198.51.100.1", 32, 0)
+        second = ("198.51.100.2", 32, 0)
+        item = {"prefix": "198.51.100.0", "next_hop": "192.0.2.1"}
+        changed = {"prefix": "198.51.100.0", "next_hop": "192.0.2.1", "med": 5}
+        args = argparse.Namespace(
+            owner="controller", lease_seconds=60, timeout=1.0,
+            mutations_per_second=0, refused_retry_seconds=300,
+        )
+        stop = threading.Event()
+        injection = Mock()
+        injection.MarkReplayComplete.return_value = types.SimpleNamespace(
+            outcome=controller.rustbgpd_pb2.REPLAY_COMPLETE_OUTCOME_NOT_HOLDING,
+            awaiting=[],
+        )
+        state = {}
+        with patch.object(
+            controller, "load_desired",
+            side_effect=[{first: item, second: item},
+                         {first: changed, second: item}],
+        ), patch.object(
+            controller, "list_leased_keys",
+            return_value=(set(), set(), (1, 1), 60000),
+        ), patch.object(
+            controller, "list_local_routes", return_value={}
+        ), patch.object(
+            controller, "apply_add",
+            side_effect=[controller.RouteRefused("add", Refusal())] + [(None, (1, 2))] * 3,
+        ), patch.object(
+            controller, "pace"
+        ), patch.object(
+            controller, "LeaseRenewer"
+        ), patch.object(
+            controller.rustbgpd_pb2_grpc, "ControlServiceStub"
+        ) as control, patch.object(
+            controller.rustbgpd_pb2_grpc, "InjectionServiceStub",
+            return_value=injection,
+        ), patch("builtins.print"):
+            control.return_value.CheckLiveness.return_value.incarnation = 7
+            refused = controller.reconcile(object(), args, stop, state)
+            self.assertEqual(refused, 1)
+            injection.MarkReplayComplete.assert_not_called()
+            self.assertNotIn("signalled_incarnation", state)
+            refused = controller.reconcile(object(), args, stop, state)
+            self.assertEqual(refused, 0)
+            injection.MarkReplayComplete.assert_called_once()
+            self.assertEqual(state["signalled_incarnation"], 7)
 
 
 if __name__ == "__main__":

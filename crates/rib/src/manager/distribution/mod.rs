@@ -4131,6 +4131,14 @@ impl ExportGateTrace {
         });
     }
 
+    fn stop_policy_deny(&mut self, evaluation: &PolicyEvaluation) {
+        let (code, detail) = unicast::export_deny_attribution(
+            evaluation.matched_policy.as_deref(),
+            self.policy_label.as_deref().unwrap_or_default(),
+        );
+        self.push("export_policy", code, ExportGateVerdict::Stop, detail);
+    }
+
     /// Stop code of the gate that halted the ladder, if any.
     pub(in crate::manager) fn stopped(&self) -> Option<&ExportGateStep> {
         self.gates

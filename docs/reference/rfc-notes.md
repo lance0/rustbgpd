@@ -244,8 +244,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   IXP profile.
 - Acted-on control communities are scrubbed from the wire-bound attribute set
   toward enabled sessions (standard admin `0`/`RS` outside the `0xFFFF____`
-  well-known space; large `RS:{0,1,101,102,103}:*`); disabled sessions keep
-  RFC 7947 §2.2 byte-level transparency. Enabled sessions stay in shared
+  well-known space; large `RS:{0,1,101,102,103}:*`). Disabled sessions do
+  not scrub control communities. Normal decoding still drops unknown optional
+  non-transitive attributes and collapses duplicate Large Communities.
+  Enabled sessions stay in shared
   update-groups: the filter is route-granular at emit (ADR-0101 Decision 3),
   so only routes carrying a control-form community pay per-target divergence
   while untagged routes share staging and encoding fleet-wide.
@@ -1039,7 +1041,8 @@ encoded.
   Tunnel TLV and its sub-TLV stream must frame exactly;
   Community Container (34) walks container headers, its Type 1
   subtypes — which may not repeat — the atom TLV stream, and atom prefix
-  lengths; D-PATH (36) walks non-empty 7-octet domain segments; SFP (37)
+  lengths; each D-PATH (36) segment has a one-octet count followed by
+  that many seven-octet domains (at least one); SFP (37)
   requires a Hop TLV and walks its sub-TLVs; BFD Discriminator (38) requires
   a Source IP TLV of length 4 or 16; NHC (39) walks the next hop and requires
   at least one characteristic; BGP Prefix-SID (40) length-checks the
@@ -1185,8 +1188,8 @@ Interpretation decisions:
     occurrence is kept; a duplicate MP_REACH_NLRI / MP_UNREACH_NLRI resets
     the session)
   - (3,2) Unrecognized Well-known Attribute — Optional=0 + unknown type
-  - (3,3) Missing Well-known Attribute — ORIGIN, AS_PATH, or NEXT_HOP
-    for classic IPv4 announcements
+  - (3,3) Missing Well-known Attribute — ORIGIN and AS_PATH for any
+    announcement, plus NEXT_HOP for classic IPv4 body NLRI
   - (3,4) Attribute Flags Error — well-known with wrong Optional/Transitive
   - (3,8) Invalid NEXT_HOP Attribute — reserved/multicast/loopback address
   - (3,11) Malformed AS_PATH — empty segment, refused before an AS4_PATH is
@@ -2543,10 +2546,13 @@ or finite.
   combines their data rather than waiting for a preferred cache (§11).
 - RFC 8210 and 8210bis §5.1 require a session ID mismatch on an established
   session to end it with code 0 and flush that cache's data. A new ID in
-  the response to a Reset Query is allowed. Deviation: for a Serial Notify
-  with a different ID while idle, rustbgpd instead sends a Reset Query on the
-  same connection. It retains the last complete table during that resync,
-  because a flush would remove validation for longer than the resync takes.
+  the response to a Reset Query is allowed. A conflicting unsolicited or
+  duplicate response causes a flush. For a mismatch in a solicited reply,
+  rustbgpd sends code 0 and closes the connection but retains the last
+  complete table until replacement or expiry. It also retains that table
+  when the cache sends code 0. Both cases require a Reset Query on reconnect.
+  A changed Serial Notify ID while idle triggers a Reset Query on the same
+  connection, without a flush. During a fetch, Serial Notify is ignored.
   See [the reasons](aspa-conformance.md#deliberate-differences).
 - After version negotiation, a PDU with any other version ends the session
   with code 8 and keeps the held data (§7). An Error Report gets no reply.
@@ -2784,8 +2790,9 @@ or finite.
   rustbgpd does not replay the existing Adj-RIB-In or send an End-of-RIB
   to mark a completed snapshot. The [Loc-RIB view](#rfc-9069--bmp-local-rib-monitoring)
   does provide a snapshot.
-- Periodic Stats Report every 60s. Type 7 (routes in Adj-RIB-In, the
-  pre-policy table per §2) is sent only when the pre-policy count is exact;
+- Periodic Stats Report every 60s. Type 7 counts the BMP pre-policy
+  Adj-RIB-In view (§2), not the routes accepted into rustbgpd's `AdjRibIn`.
+  It is sent only when the pre-policy count is exact;
   see the RFC 9972 entry below. It is omitted, not approximated by the
   post-policy count, for any other session. Per §4.8, when zero statistics
   are available for a peer on a tick (for example, the RIB stats query
@@ -3547,7 +3554,7 @@ implemented service procedures.
 | RFC | Status | Relevance |
 |-----|--------|-----------|
 | [RFC 9014](https://www.rfc-editor.org/rfc/rfc9014.html) | Not implemented | EVPN overlay interconnect gateway procedures, including overlay-to-MPLS interworking and Interconnect Ethernet Segments, are not implemented. Reflecting supported EVPN routes does not provide a DCI gateway. |
-| [RFC 9252](https://www.rfc-editor.org/rfc/rfc9252.html) | Partial: service-aware reflection | Recognized malformed L3/L2 Service framing follows §7 treat-as-withdraw; see the [framing contract](path-attribute-registry.md#srv6-service-framing-within-prefix-sid). Structurally valid routes with no semantically valid applicable SID remain retained but are excluded from selection, Add-Path, ORR, and ECMP; see the [service eligibility contract](path-attribute-registry.md#srv6-service-eligibility). Unchanged-next-hop reflection preserves eligible raw attributes; [transport regressions](../../crates/transport/src/session/tests/outbound_attrs.rs) cover raw receive/export. PE import, service origination, next-hop rewriting, and SRv6 forwarding are not implemented; VPN and EVPN views may show an optional display-only [`reconstructed_sid`](api.md#prefix-sid-inspection-on-vpn-and-evpn-routes) from a single route's transposition, unused by selection. This is not full RFC 9252 service support. |
+| [RFC 9252](https://www.rfc-editor.org/rfc/rfc9252.html) | Partial: service-aware reflection | Recognized malformed L3/L2 Service framing follows §7 treat-as-withdraw; see the [framing contract](path-attribute-registry.md#srv6-service-framing-within-prefix-sid). Structurally valid routes with no semantically valid applicable SID remain retained but are excluded from selection, Add-Path, ORR, and ECMP; see the [service eligibility contract](path-attribute-registry.md#srv6-service-eligibility). Unchanged-next-hop reflection preserves eligible raw attributes; [transport regressions](../../crates/transport/src/session/tests/outbound_attrs.rs) cover raw receive/export. PE import, service origination, Service TLV updates when the next hop changes, and SRv6 forwarding are not implemented; VPN and EVPN views may show an optional display-only [`reconstructed_sid`](api.md#prefix-sid-inspection-on-vpn-and-evpn-routes) from a single route's transposition, unused by selection. This is not full RFC 9252 service support. |
 | [RFC 9251](https://www.rfc-editor.org/rfc/rfc9251.html#section-9) | Partial: Type 6 SMET relay, alpha | Typed Type 6 receive/reflect/withdraw and inspection are implemented. The [M113 controlled raw-peer proof](../artifacts/interop/m113-smet-20261001T180815Z/README.md) checks reflected bytes and recovery with an independent TShark decoder; vendor interoperability is unproven. Types 7/8 remain unsupported typed NLRIs, counted and discarded under RFC 7606 §5.4. No SMET origination, IGMP/MLD proxy, or multicast forwarding; see the [SMET boundary](#type-6-smet-reflection). |
 | RFC 9746 (Mar 2025; updates RFC 7432, RFC 8365) | Not implemented | Split Horizon Type (SHT) bits in the ESI Label extended community. §2.2: an egress NVE MUST NOT use an SHT other than 00 with VXLAN (tunnel type 8), so local bias is the only multi-homing split-horizon mechanism for VXLAN. This is the normative backing for the Linux softswitch local-bias limitation in [docs/reference/limitations.md](limitations.md); the ESI Label decoder reads only the single-active flag. |
 | RFC 9785 (Jun 2025; updates RFC 8584) | Partial | Highest-/Lowest-Preference DF election is implemented (`df_algorithm`), under the same unanimous-or-default negotiation restated in §4.1. Don't-Preempt recovery (§4.3) derives operational preference/DP from remote Type 4 routes after a three-second wait; the §4.3(5) boot timer additionally holds any recovery started within 30 seconds of daemon start until an L2VPN/EVPN session is established, every established one has sent End-of-RIB, and graceful-restart selection deferral no longer holds L2VPN/EVPN, bounded by those 30 seconds. DP wins equal-preference ties. Mixed DP does not trigger algorithm fallback. Explicit administrative preference changes override inheritance. No per-Ethernet-Tag algorithm override (§4.2) or guarantee when reference routes arrive after the recovery wait (for example, from a session established after the others have synced, or a peer that sends no End-of-RIB within the 30-second bound). The configured default preference is the RFC's 32767. The [M123 receipt](../artifacts/interop/m123-evpn-dont-preempt-20261013/README.md) qualifies Highest-Preference Don't-Preempt against SR Linux 25.10.1 on one two-PE all-active Ethernet Segment behind a Linux LACP CE: a booting or restarted rustbgpd inherits SR Linux's preference with DP=0 and SR Linux stays DF (with DP off on both, rustbgpd preempts); SR Linux recovering from a CE-link failure inherits rustbgpd's preference; the survivor of a reference-PE withdrawal restores its administrative values. Each side decodes the other's DF Election extended community. That receipt does not cover Lowest-Preference, more than two PEs, an SR Linux node restart, or forwarding. |

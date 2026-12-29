@@ -214,8 +214,10 @@ therefore be absent or stale after exit 5. The helper does not deploy services,
 retry indefinitely, or call IXP Manager, and the activation path never removes a
 generation; retention is the separate, operator-run
 [`prune`](#pruning-retained-generations) command. These examples use
-package paths. If you installed the release archive in `/usr/local/bin`,
-use that directory instead of `/usr/bin`.
+package paths. If you installed the release archive, `rs-config-render`,
+`rustbgpd`, and `rbgp` are in `/usr/local/bin`; use that directory for those
+binaries instead of `/usr/bin`, leaving `/usr/bin/sudo` and
+`/usr/bin/systemctl` as system paths.
 
 ### Authenticated IXP Manager lifecycle
 

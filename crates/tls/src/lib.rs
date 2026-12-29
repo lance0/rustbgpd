@@ -143,8 +143,9 @@ pub async fn connect(
     tcp.set_nodelay(true)?;
     let mut stream = connector.connect(name, tcp).await?;
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-        return Err(io::Error::other(
-            "server did not negotiate HTTP/2 over ALPN",
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            tokio_rustls::rustls::Error::NoApplicationProtocol,
         ));
     }
     let verdict = poll_fn(|cx| {

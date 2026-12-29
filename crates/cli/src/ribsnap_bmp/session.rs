@@ -17,7 +17,8 @@ use rustbgpd_wire::{
 use serde_json::json;
 
 use super::{
-    InputBudget, Limits, attr_type, convert_attribute, ignored_attributes, raw_attributes,
+    InputBudget, Limits, attr_type, convert_attribute, ignored_attributes,
+    validate_decoded_attributes,
 };
 use crate::ribdiff_snapshot::{Capture, CaptureFamily, SESSION_SCHEMA, parse_hex};
 use crate::ribsnap::{EXIT_REFUSED, SnapRoute, hex, route_fields, trailer_line, write_streamed};
@@ -183,18 +184,14 @@ impl Table {
             return Err(format!("unsupported EVPN NLRI: {skipped:?}"));
         }
         let attrs = &parsed.update.attributes;
-        // Use the wire bytes: the decoder can drop a withdrawal it ignores,
-        // which would leave the same empty attribute as End-of-RIB.
-        let mut raw = raw_attributes(&update.path_attributes);
-        let [afi_high, afi_low] = (self.family.0 as u16).to_be_bytes();
-        if let (Some((_, attr_type::MP_UNREACH_NLRI, value)), None) = (raw.next(), raw.next())
-            && *value == [afi_high, afi_low, self.family.1 as u8]
-            && update.nlri.is_empty()
-            && update.withdrawn_routes.is_empty()
-        {
+        // The wire predicate uses the received bytes: an ignored withdrawal
+        // or malformed attribute never turns into a marker, while attributes
+        // the decoder skips (optional non-transitive) do not hide one.
+        if parsed.update.end_of_rib_family() == Some(self.family) {
             self.eor = true;
             return Ok(());
         }
+        validate_decoded_attributes(attrs, !parsed.update.announced.is_empty())?;
         for attr in attrs {
             if let PathAttribute::MpUnreachNlri(mp) = attr
                 && (mp.afi, mp.safi) == self.family

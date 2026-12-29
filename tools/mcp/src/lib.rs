@@ -357,9 +357,10 @@ pub fn load_bearer_authorization(
 /// A TLS failure in the causes of a locally built status. Waiting does not
 /// repair a certificate, so it is not a temporary connection failure.
 ///
-/// The TLS layer reports every failure as `InvalidData`. That kind also
-/// survives in the HTTP/2 layer, which keeps only the text of the cause when
-/// the daemon refuses the client certificate after the handshake.
+/// The TLS layer reports handshake and certificate failures as `InvalidData`.
+/// That kind also survives in the HTTP/2 layer, which keeps only the text of
+/// the cause when the daemon refuses the client certificate after the
+/// handshake. A listener without HTTP/2 also fails negotiation.
 fn tls_failure(status: &Status) -> Option<String> {
     std::iter::successors(std::error::Error::source(status), |error| error.source())
         .filter_map(|error| error.downcast_ref::<std::io::Error>())
@@ -504,6 +505,24 @@ fn daemon_error_class(code: tonic::Code) -> (&'static str, bool, &'static str) {
             "a retry is not expected to help; check the daemon log",
         ),
     }
+}
+
+/// `ExplainAdvertisedRoute` from this tool's unicast request reports
+/// `FAILED_PRECONDITION` only while the peer's outbound state is
+/// resynchronizing; a retry answers once the baseline is admitted.
+fn map_explain_export_status(status: &Status) -> ErrorData {
+    if status.code() == tonic::Code::FailedPrecondition {
+        return tool_error(
+            status.code(),
+            (
+                "transient",
+                true,
+                "the daemon is bringing this peer's outbound state up to date; repeat the call",
+            ),
+            status.message(),
+        );
+    }
+    map_status(status)
 }
 
 /// `ExplainImportPolicy` reports `RESOURCE_EXHAUSTED` only for a prefix with
@@ -671,8 +690,9 @@ pub struct ExplainImportParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ImportMatch {
     /// `permit`, `deny`, `withdrawn`, `evicted`, `stale`, `not_seen`,
-    /// `cache_disabled`, or `no_session`. The last three are configuration or
-    /// session facts, not "the prefix was rejected".
+    /// `cache_disabled`, or `no_session`. `evicted`, `not_seen`,
+    /// `cache_disabled`, and `no_session` report no usable recorded decision,
+    /// not that the prefix was rejected.
     pub outcome: String,
     /// Prefix this match covers, in CIDR form.
     pub prefix: String,
@@ -1175,7 +1195,9 @@ pub struct PeerLine {
     pub flap_count: u64,
     /// Most recent session error, empty if none. It can quote text the peer
     /// sent. A later Established session does not clear it; compare
-    /// `last_error_unix_ms` with `uptime_seconds`.
+    /// `last_error_unix_ms` with the session start,
+    /// `now_unix_ms - uptime_seconds * 1000`. An error older than the session
+    /// start is history.
     pub last_error: String,
     /// Unix epoch milliseconds when `last_error` was recorded; absent when
     /// `last_error` is empty or untimed.
@@ -1186,8 +1208,10 @@ pub struct PeerLine {
     pub reconnect_in_seconds: Option<u64>,
     /// Routes accepted from this peer.
     pub routes_received: u64,
-    /// Routes advertised to this peer. `null` when the RIB summary was
-    /// unavailable for this row; the sibling `rib_status` names the reason.
+    /// Routes advertised to this peer across the families the daemon reports;
+    /// for an older daemon without family rows, IPv4 and IPv6 unicast only.
+    /// `null` when the RIB summary was unavailable for this row; the sibling
+    /// `rib_status` names the reason.
     pub routes_advertised: Option<u64>,
     /// RIB summary state for this row: `available`, `timeout`, `unavailable`
     /// or `unbound`. An older daemon is `available` for an ordinary row and
@@ -1282,6 +1306,12 @@ fn neighbor_peer_as(neighbor: &proto::NeighborState) -> u32 {
     }
 }
 
+fn advertised_route_count(neighbor: &proto::NeighborState) -> Option<u64> {
+    let unicast = neighbor.observed_prefixes_sent()?;
+    let all = neighbor.prefixes_sent_by_family.iter().map(|row| row.count);
+    Some(unicast.max(all.sum()))
+}
+
 fn peer_line(neighbor: &proto::NeighborState) -> PeerLine {
     let state = if neighbor.stale {
         "stale".to_owned()
@@ -1358,7 +1388,7 @@ fn peer_line(neighbor: &proto::NeighborState) -> PeerLine {
             .then_some(neighbor.last_error_unix_ms),
         reconnect_in_seconds: neighbor.reconnect_in_seconds.filter(|seconds| *seconds > 0),
         routes_received: neighbor.prefixes_received,
-        routes_advertised: neighbor.observed_prefixes_sent(),
+        routes_advertised: advertised_route_count(neighbor),
         rib_status: neighbor.rib_status_label().to_owned(),
         max_prefix_action: if neighbor.max_prefix_action.is_empty() {
             "unknown".to_owned()
@@ -1601,10 +1631,12 @@ pub struct TestPolicyParams {
     pub family: Family,
     /// Route evaluation ceiling; 0 is rejected and values above 1000 are clamped.
     pub limit: u32,
-    /// Maximum changed-route samples, clamped to 100.
+    /// Maximum changed-route samples; 0 (the default) returns none, and
+    /// values above 100 are clamped to 100.
     #[serde(default)]
     pub show_changes: u32,
-    /// Maximum rejected-route samples, clamped to 100.
+    /// Maximum rejected-route samples; 0 (the default) returns none, and
+    /// values above 100 are clamped to 100.
     #[serde(default)]
     pub show_rejected: u32,
     /// Inline candidate dataset contents for declarations in `rpol_source`.
@@ -1629,9 +1661,10 @@ pub struct TestPolicyResult {
     pub term_hits: Vec<PolicyHitLine>,
     pub diffs: Vec<PolicyDiffLine>,
     pub rejected_routes: Vec<PolicyRejectedLine>,
-    /// Samples were cut to bound the response (either by daemon size cap or by
-    /// the 100-sample per-list clamp); the counts still cover all
-    /// `routes_evaluated` routes.
+    /// Samples were cut to bound the response: the daemon size cap or the
+    /// 100-sample clamp omitted rows whose counts appear in `modified` or
+    /// `rejected`. A smaller `show_changes` or `show_rejected` does not set
+    /// this; the counts still cover all `routes_evaluated` routes.
     pub samples_truncated: bool,
     /// True when the requested `limit` exceeded the 1000-route ceiling and was
     /// clamped to `evaluated_limit`.
@@ -1778,7 +1811,7 @@ impl RustbgpdMcp {
     ) -> Result<Json<ExplainExportResult>, ErrorData> {
         let mut client = proto::rib_service_client::RibServiceClient::new(self.upstream.clone());
         let response = self
-            .read(
+            .read_status(
                 client.explain_advertised_route(proto::ExplainAdvertisedRouteRequest {
                     peer_address: params.peer_address.clone(),
                     prefix: params.prefix.clone(),
@@ -1786,7 +1819,8 @@ impl RustbgpdMcp {
                     ..Default::default()
                 }),
             )
-            .await?;
+            .await
+            .map_err(|status| map_explain_export_status(&status))?;
 
         Ok(Json(explain_export_result(response)))
     }
@@ -1880,11 +1914,12 @@ impl RustbgpdMcp {
     /// List configured neighbors and their session state.
     #[tool(
         name = "rbgp_list_peers",
-        description = "List all BGP neighbors: state, last error, flaps, route counts, use of \
+        description = "List BGP neighbors: state, last error, flaps, route counts, use of \
                        prefix limits, and stale routes kept for graceful restart. Start here \
                        when a neighbor is down, is near its limit, or keeps stale routes. \
                        State `stale` means the session did not answer, not that it is down. \
-                       Check `rib_status` even when the list is empty."
+                       Check `rib_status` even when the list is empty: `timeout` or \
+                       `unavailable` can omit neighbors known only through retained routes."
     )]
     pub async fn list_peers(
         &self,
@@ -1897,12 +1932,27 @@ impl RustbgpdMcp {
         let mut page_token = String::new();
         let mut rib_status = "available";
         loop {
-            let page = self
-                .read(client.list_neighbors(proto::ListNeighborsRequest {
+            let continuation = !page_token.is_empty();
+            let page = match self
+                .read_status(client.list_neighbors(proto::ListNeighborsRequest {
                     page_size: 1000,
                     page_token,
                 }))
-                .await?;
+                .await
+            {
+                Ok(page) => page,
+                // This server issued the continuation token, not the caller.
+                // A daemon restart invalidates its process-local signature, so
+                // report a read whose state changed rather than bad arguments.
+                Err(status) if continuation && status.code() == tonic::Code::InvalidArgument => {
+                    return Err(tool_error(
+                        status.code(),
+                        daemon_error_class(tonic::Code::Aborted),
+                        status.message(),
+                    ));
+                }
+                Err(status) => return Err(map_status(&status)),
+            };
             let next = page.next_page_token.clone();
             if !next.is_empty() && !seen_tokens.insert(next.clone()) {
                 return Err(map_status(&Status::internal(
@@ -2032,8 +2082,8 @@ impl RustbgpdMcp {
         description = "Try a candidate `.rpol` policy on at most 1000 current routes. It \
                        changes nothing and does not check TOML configuration. An import test \
                        only has routes that the current policy accepted, so it cannot find \
-                       routes the candidate would newly admit. Returns at most 100 changed \
-                       and 100 rejected routes."
+                       routes the candidate would newly admit. `show_changes` and \
+                       `show_rejected` default to 0 and return at most 100 samples each."
     )]
     pub async fn test_policy(
         &self,
@@ -2895,6 +2945,32 @@ mod tests {
         let available = peer_line(&neighbor(proto::NeighborRibStatus::Available, Some(7)));
         assert_eq!(available.routes_advertised, Some(7));
         assert_eq!(available.rib_status, "available");
+        let multi_family = peer_line(&proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                address: "192.0.2.1".into(),
+                remote_asn: 65001,
+                ..Default::default()
+            }),
+            prefixes_sent: Some(7),
+            prefixes_sent_by_family: vec![
+                proto::FamilyRouteCount {
+                    family: "ipv4_unicast".into(),
+                    count: 7,
+                },
+                proto::FamilyRouteCount {
+                    family: "l3vpn_ipv4_unicast".into(),
+                    count: 3,
+                },
+                proto::FamilyRouteCount {
+                    family: "l2vpn_evpn".into(),
+                    count: 5,
+                },
+            ],
+            rib_status: proto::NeighborRibStatus::Available as i32,
+            ..Default::default()
+        });
+        assert_eq!(multi_family.routes_advertised, Some(15));
+        assert_eq!(multi_family.rib_status, "available");
 
         // Older daemons never sent the optional field: an absent count is
         // the legacy zero, except for an interface-only neighbor with no
@@ -3352,6 +3428,39 @@ mod tests {
     }
 
     #[test]
+    fn explain_export_reports_resync_precondition_as_retryable() {
+        let resync = Status::failed_precondition(
+            "advertised state is resynchronizing; no admitted baseline is available",
+        );
+        let error = map_explain_export_status(&resync);
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data["grpc_code"], "failed_precondition");
+        assert_eq!(data["category"], "transient");
+        assert_eq!(data["retryable"], true);
+        assert!(
+            error.message.starts_with("temporary failure"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("repeat the call"),
+            "{}",
+            error.message
+        );
+
+        let other = map_status(&Status::failed_precondition("configuration refusal"));
+        let data = other.data.as_ref().unwrap();
+        assert_eq!(data["category"], "permanent");
+        assert_eq!(data["retryable"], false);
+        assert_eq!(
+            map_explain_export_status(&Status::not_found("no such peer"))
+                .data
+                .unwrap()["category"],
+            "invalid_input"
+        );
+    }
+
+    #[test]
     fn family_resolves_from_prefix_when_unspecified() {
         assert_eq!(
             Family::Unspecified.resolve_for_prefix("192.0.2.0"),
@@ -3599,6 +3708,34 @@ mod tests {
             test_policy_result(proto::TestPolicyResponse::default(), 100, false, 500, 0);
         assert!(!unclamped.limit_clamped && !unclamped.samples_truncated);
         assert!(!unclamped.scope_note.contains("clamped"));
+    }
+
+    #[test]
+    fn test_policy_requested_sample_counts_are_not_reported_as_response_cuts() {
+        // The default is no samples, and a smaller requested count bounds the
+        // sample list without claiming the response was cut.
+        for requested in [0, 10, 100] {
+            let returned = usize::try_from(requested).unwrap();
+            let result = test_policy_result(
+                proto::TestPolicyResponse {
+                    compiled: true,
+                    routes_evaluated: 300,
+                    accepted: 150,
+                    modified: 150,
+                    rejected: 150,
+                    diffs: vec![proto::TestPolicyDiff::default(); returned],
+                    rejected_routes: vec![proto::TestPolicyRejectedRoute::default(); returned],
+                    ..Default::default()
+                },
+                300,
+                false,
+                requested,
+                requested,
+            );
+            assert_eq!(result.diffs.len(), returned);
+            assert_eq!(result.rejected_routes.len(), returned);
+            assert!(!result.samples_truncated, "requested {requested}");
+        }
     }
 
     #[test]

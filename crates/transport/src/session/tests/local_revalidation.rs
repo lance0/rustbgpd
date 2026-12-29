@@ -385,14 +385,24 @@ async fn origin_validation_states_with_validation_retention(
     else {
         panic!("expected RoutesReceived");
     };
-    assert_eq!(
-        announced[0]
-            .attributes
-            .iter()
-            .find_map(PathAttribute::extended_communities),
-        Some(expected.as_slice())
-    );
+    let check = |attrs: &[PathAttribute]| {
+        let mut communities = attrs.iter().filter_map(PathAttribute::extended_communities);
+        assert_eq!(communities.next(), Some(expected.as_slice()));
+        assert!(communities.next().is_none());
+    };
+    check(&announced[0].attributes);
     assert_eq!(f.retained(VALID), Some(true));
+    if accept {
+        // A later policy replay must see the same normalized input.
+        let retained = f
+            .session
+            .validation_retention
+            .as_ref()
+            .unwrap()
+            .retained_attrs(&(Prefix::V4(prefix(VALID)), 0))
+            .unwrap();
+        check(retained);
+    }
 }
 
 #[tokio::test]

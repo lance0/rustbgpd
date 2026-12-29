@@ -131,9 +131,10 @@ claude mcp add rustbgpd -- /usr/local/bin/rustbgpd-mcp \
 `RUSTBGPD_GRPC_TLS_CERT_FILE`, `RUSTBGPD_GRPC_TLS_KEY_FILE`, and
 `RUSTBGPD_GRPC_TLS_SERVER_NAME`.
 
-Each tool call has 30 seconds for the daemon's complete answer, connection
-included. The MCP server never repeats a call itself. An error says in its text
-and in `error.data` whether the agent should:
+Each RPC has 30 seconds for connection and the complete response.
+`rbgp_list_peers` makes one RPC per page, so the whole listing can take
+longer. The MCP server does not retry failed calls. An error says in its text
+and in `error.data` whether a retry can help:
 
 | `retryable` | `category` | Meaning |
 |-------------|------------|---------|
@@ -146,7 +147,8 @@ and in `error.data` whether the agent should:
 An `http://` address that names a TLS port is reported as `transient`, because
 the daemon only closes the connection.
 
-`error.data` also has `grpc_code`, the daemon's status code.
+`error.data.grpc_code` gives the gRPC status code. The client can also
+supply it, for example `deadline_exceeded` when the response times out.
 
 ## What the agent can ask
 
@@ -229,8 +231,15 @@ results say which case they are in, so the agent does not have to infer it:
 - `rbgp_list_peers` reports `state: "stale"` when a session did not answer in
   time, as `rbgp neighbor` does. That is not a session that is down, and the
   row's uptime, received count and `last_error` are not measured. A session that
-  comes up again keeps its `last_error`; compare `last_error_unix_ms` with
-  `uptime_seconds`.
+  comes up again keeps its `last_error`: compare `last_error_unix_ms` with the
+  session start, `now_unix_ms - uptime_seconds * 1000`. An error older than that
+  is history. The timestamp is absent when `last_error` is empty or has no
+  recorded time.
+- `rbgp_list_peers` also reports `rib_status` (`available`, `timeout`,
+  `unavailable` or `unbound`). Check it even when the list is empty: on
+  `timeout` or `unavailable`, the daemon can omit neighbors known only through
+  retained routes, and a `null` `routes_advertised` is not zero. Start a fresh
+  list to retry a complete inventory.
 - `rbgp_list_rpki_caches` returns the same fields as `rbgp rpki caches --json`.
   A cache with `connected: false` and `accepted` data is still in use until
   `age_seconds` reaches `effective_expire_seconds`. A connected cache with
@@ -252,12 +261,16 @@ results say which case they are in, so the agent does not have to infer it:
   that you asked for more. An import test only has routes that the current policy
   accepted, so it cannot find routes that the candidate would newly admit. An
   export test uses the best routes. Send the contents of datasets with the
-  policy; the daemon reads no file. The answer has at most 100 changed and 100
-  rejected routes, and `samples_truncated` says that there were more. Compile
-  errors are part of the result. The tool does not check TOML configuration.
+  policy; the daemon reads no file. `show_changes` and `show_rejected` default to
+  0, which returns no samples; each asks for at most 100. `samples_truncated`
+  says the daemon cut the response by its size cap or the 100-sample clamp; it
+  does not mean there were more routes than the request asked to see. The counts
+  cover every evaluated route. Compile errors are part of the result. The tool
+  does not check TOML configuration.
 - `rbgp_explain_import` takes the family from `prefix` when `family` is omitted.
-  The outcomes `cache_disabled`, `no_session` and `evicted` mean that the daemon
-  cannot answer; they are not rejections, and they have no `policy_generation`.
+  `cache_disabled`, `no_session` and `evicted` mean that the daemon cannot
+  answer, and `not_seen` means there is no recorded decision. None of them is a
+  rejection, and none carries `policy_generation` or `evaluated_at_unix_ns`.
 - `rbgp_explain_evpn_route` returns a `received_note`. EVPN import rejection
   history is not retained, so an empty `received` for a peer is **not** an
   import-rejection explanation and **not** proof the peer never sent the key —

@@ -215,7 +215,8 @@ On every pass the controller:
    the last renewal, so a turn longer than the lease does not expire its
    routes.
 5. Signs off the replay with `MarkReplayComplete(owner, incarnation)` once
-   per daemon incarnation when the pass succeeded. On
+   per daemon incarnation when every add and delete in the pass succeeded. A
+   refused route defers the signal until a later pass applies it. On
    `INCARNATION_MISMATCH`, it reads the new incarnation and replays again.
 
 `UNAVAILABLE` means the RIB did not take an add or delete, so the controller
@@ -260,11 +261,12 @@ The controller opens `WatchEvents` (route category, local peer `0.0.0.0`)
 before its first reconcile, waits for `initial_metadata()`, then checks
 `is_active()`. Any local route event wakes a reconcile. On
 `BGP_EVENT_TYPE_STREAM_LAGGED` it cancels the stream, opens a new watch and
-reconciles; when the stream ends or fails with `UNAVAILABLE` it reconnects with
-backoff and does the same. Events are hints, not a durable cursor, so the timer
-pass covers missed events too. Listings use a page size of 200. There is no
-bulk add RPC: each changed key costs one unary call, paced by
-`--mutations-per-second` (default 20; 0 is unlimited).
+reconciles after the replacement is active; when the stream ends or fails with
+`UNAVAILABLE` it reconnects with backoff and does the same. Events are hints,
+not a durable cursor, so the timer pass covers missed events too; if the watch
+cannot open, the timer pass keeps reconciling and renewing the lease. Listings
+use a page size of 200. There is no bulk add RPC: each changed key costs one
+unary call, paced by `--mutations-per-second` (default 20; 0 is unlimited).
 
 On SIGINT or SIGTERM the controller cancels the watch and stops without
 withdrawing: the lease keeps the routes until the next controller start adopts

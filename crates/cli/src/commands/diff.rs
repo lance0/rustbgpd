@@ -77,9 +77,9 @@ const LIVE_SOURCE_NOTES: &[&str] = &[
      rewrite to the local address (default for peers that are not route-server clients, or \
      `set next-hop self`), and the GRACEFUL_SHUTDOWN community added by `rbgp gshut` — so a \
      BMP rib_out_post capture carries them and the live side does not; a `set next-hop <ip>` \
-     is stored and visible. The live side still shows a learned MED and non-transitive \
-     extended communities that are not sent to an eBGP neighbor that is not a route-server \
-     client",
+     is stored and visible. For ordinary eBGP, the live side can show a learned MED and \
+     non-transitive extended communities removed on the wire. A MED set by export policy \
+     is sent, as are those communities with send_non_transitive_extended_communities = true",
     "update groups: a peer sharing an update group has no stored per-peer Adj-RIB-Out; its \
      live view is synthesized from the group table minus its own-sourced routes, \
      exact-export rejections, and outbound prefix-limit exclusions",
@@ -2221,6 +2221,32 @@ mod tests {
             server
                 .state
                 .list_neighbors_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(server.state.list_route_requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unavailable_get_global_refuses_equality_before_comparing_routes() {
+        let file = snapshot_file(&[
+            header_line(),
+            route_line("10.0.0.0/24", None),
+            trailer_line(1),
+        ]);
+        let server = server_with_pages(vec![page(vec![live_route("10.0.0.0", 0)], "", 1)]).await;
+        server
+            .state
+            .global_failures_remaining
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let result = run_against(&server, &opts(file.path())).await;
+        let mut report = Vec::new();
+        assert_eq!(emit_diff_result(result, &mut report), EXIT_INCOMPARABLE);
+        assert!(report.is_empty());
+        assert_eq!(
+            server
+                .state
+                .global_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );

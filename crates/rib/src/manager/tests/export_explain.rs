@@ -988,6 +988,18 @@ async fn policy_deny_gate_reports_the_deciding_chain_member() {
     handle.await.unwrap();
 }
 
+pub(super) fn missing_export_policy() -> PolicyChain {
+    PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy {
+        name: Some(rustbgpd_policy::RFC8212_MISSING_EXPORT_POLICY.to_string()),
+        policy: Policy {
+            entries: Vec::new(),
+            default_action: PolicyAction::Deny,
+        },
+        rpol: None,
+        honor_tail: false,
+    }])
+}
+
 /// ADR-0112: a rejection by the reserved internal deny is attributed under its
 /// own gate code, not as `policy_denied`.
 ///
@@ -1005,21 +1017,11 @@ async fn reserved_rfc8212_export_deny_is_attributed_separately() {
     let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
     let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-    // The chain the daemon installs on an eBGP export direction with no
-    // explicit operator policy.
-    let reserved = PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy {
-        name: Some(rustbgpd_policy::RFC8212_MISSING_EXPORT_POLICY.to_string()),
-        policy: Policy {
-            entries: Vec::new(),
-            default_action: PolicyAction::Deny,
-        },
-        rpol: None,
-        honor_tail: false,
-    }]);
+    let families = [ipv4_sendable(), vpn_sendable(), labeled_sendable()].concat();
     let _rx_s = explain_peer_up(
         &tx,
         source,
-        ipv4_sendable(),
+        families.clone(),
         true,
         false,
         None,
@@ -1030,10 +1032,10 @@ async fn reserved_rfc8212_export_deny_is_attributed_separately() {
     let _rx_t = explain_peer_up(
         &tx,
         target,
-        ipv4_sendable(),
+        families,
         true,
         false,
-        Some(reserved),
+        Some(missing_export_policy()),
         vec![],
         vec![],
     )
@@ -1046,19 +1048,37 @@ async fn reserved_rfc8212_export_deny_is_attributed_separately() {
     )
     .await;
 
-    let explain = query_explain_advertised_route(&tx, target, Prefix::V4(prefix)).await;
-    assert_eq!(explain.decision, crate::update::ExplainDecision::Deny);
-    let stop = stopped_gate(&explain).expect("ladder must stop");
-    assert_eq!(
-        (stop.gate, stop.code),
-        ("export_policy", "rfc8212_missing_export_policy")
-    );
-    assert!(
-        stop.detail.contains("RFC 8212") && stop.detail.contains("no explicit export policy"),
-        "the detail must say the policy is absent, not that a policy rejected: {:?}",
-        stop.detail
-    );
-    assert_eq!(explain.reasons[0].code, "rfc8212_missing_export_policy");
+    let peer = Ipv4Addr::new(10, 0, 0, 1);
+    let vpn = make_vpn_rib_route(peer, 7, 100, 100);
+    let rd = vpn.nlri.route_distinguisher;
+    tx.send(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![vpn],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+    feed_labeled_routes(&tx, source, vec![make_labeled_rib_route(peer, 7, 200, 100)]).await;
+    let labeled = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 7, 0), 24));
+    for explain in [
+        query_explain_advertised_route(&tx, target, Prefix::V4(prefix)).await,
+        query_explain_advertised_vpn_route(&tx, target, labeled, rd).await,
+        query_explain_advertised_labeled_route(&tx, target, labeled).await,
+    ] {
+        assert_eq!(explain.decision, crate::update::ExplainDecision::Deny);
+        let stop = stopped_gate(&explain).expect("ladder must stop");
+        assert_eq!(
+            (stop.gate, stop.code),
+            ("export_policy", "rfc8212_missing_export_policy")
+        );
+        assert!(
+            stop.detail.contains("RFC 8212") && stop.detail.contains("no explicit export policy"),
+            "the detail must say the policy is absent, not that a policy rejected: {:?}",
+            stop.detail
+        );
+        assert_eq!(explain.reasons[0].code, "rfc8212_missing_export_policy");
+    }
 
     drop(tx);
     handle.await.unwrap();

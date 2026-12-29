@@ -289,8 +289,9 @@ omits `strict-mode`. The importer translates the router-level limit as
 IPv4 unicast, not as a limit across all families.
 FRR and GoBGP pass control communities between clients unless policy
 acts on them. Set `rs_control_communities = false` for that behavior.
-FRR and rustbgpd keep the unicast next hop toward a client, but FRR normally
-drops a learned MED from a non-client where rustbgpd keeps it.
+FRR and rustbgpd preserve the unicast next hop between clients. For routes
+from a non-client, FRR drops a learned MED and uses its own next hop unless
+the received hop is on the client's subnet. rustbgpd keeps both attributes.
 
 ```toml
 [[neighbors]]
@@ -741,7 +742,7 @@ live-source notes:
   - as_path: the daemon proto exposes a flattened ASN list, so AS_PATH is compared as a single AS_SEQUENCE on both sides; AS_SET structure is not compared
   - unknown attributes: path attributes outside the typed set (origin, as_path, next_hop, med, local_pref, communities, extended/large communities) are not visible over gRPC and are not compared
   - local_pref: no UPDATE to an eBGP neighbor carries LOCAL_PREF, so it is left out on both sides for eBGP neighbors; every UPDATE to an iBGP neighbor carries it, so there an absent value counts as 100 on both sides
-  - encode-time attributes: the transport finalizes each UPDATE after the advertised view is computed — the eBGP local-ASN prepend and remove-private-as, the eBGP next-hop rewrite to the local address (default for peers that are not route-server clients, or `set next-hop self`), and the GRACEFUL_SHUTDOWN community added by `rbgp gshut` — so a BMP rib_out_post capture carries them and the live side does not; a `set next-hop <ip>` is stored and visible. The live side still shows a learned MED and non-transitive extended communities that are not sent to an eBGP neighbor that is not a route-server client
+  - encode-time attributes: the transport finalizes each UPDATE after the advertised view is computed — the eBGP local-ASN prepend and remove-private-as, the eBGP next-hop rewrite to the local address (default for peers that are not route-server clients, or `set next-hop self`), and the GRACEFUL_SHUTDOWN community added by `rbgp gshut` — so a BMP rib_out_post capture carries them and the live side does not; a `set next-hop <ip>` is stored and visible. For ordinary eBGP, the live side can show a learned MED and non-transitive extended communities removed on the wire. A MED set by export policy is sent, as are those communities with send_non_transitive_extended_communities = true
   - update groups: a peer sharing an update group has no stored per-peer Adj-RIB-Out; its live view is synthesized from the group table minus its own-sourced routes, exact-export rejections, and outbound prefix-limit exclusions
   - aggregation: AGGREGATOR and ATOMIC_AGGREGATE are exposed over gRPC but rbgp-ribsnap/2 has no field for them, so the live side drops them; a from-bmp snapshot keeps them in unknown_attrs, which diverges unless --ignore-attribute unknown is passed
   - generation: the route-page epoch/generation pair is a process-local consistency fence, compared only across live pages and peers; it is not a RIB snapshot generation and is never compared with the producer-local snapshot header generation

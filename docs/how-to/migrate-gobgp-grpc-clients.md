@@ -211,7 +211,8 @@ The loop it uses applies to any language:
    response headers, check that the stream is active, then read state. Any
    local route event wakes a reconcile. Events are hints and have no durable
    cursor: on `STREAM_LAGGED` or a stream end, reopen the watch and reconcile
-   again; keep a timer pass for changes that produced no event.
+   again; keep a timer pass for changes that produced no event and to renew
+   leases if the watch cannot open.
 3. **Apply only the difference.** Read the owner's leased keys and the local
    routes from `ListReceivedRoutes` with `neighbor_address: "0.0.0.0"`.
    Compare each desired `(prefix, prefix_length, path_id)` key and its
@@ -273,7 +274,7 @@ The loop it uses applies to any language:
   before replay. It identifies the daemon process. A change means
   the daemon restarted. Replay the full desired state.
 - **Replay completion.** If configured in `gr_eor_replay_owners`, wait
-  for all adds to succeed. Then call
+  for all adds and deletes to succeed. Then call
   [InjectionService.MarkReplayComplete](../reference/api.md#replay-complete-signal)
   with the owner and the incarnation read before replay. On
   `INCARNATION_MISMATCH`, read it again and repeat the replay.

@@ -610,7 +610,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `per_client_best` | live (effective next session) | RFC 7947 §2.3.2 per-client best-path selection mode. Registered with the RIB manager at session establishment (like `orr_vantage`); on SIGHUP the reconciler rebuilds the session so the new mode applies right away. |
 | `next_hop_ownership` | live (effective next session) | ADR-0107 pre-policy `NEXT_HOP` ownership enforcement for route-server clients (RFC 7948 §4.8). Bound at session establishment; on SIGHUP the reconciler rebuilds the session so the new mode applies right away. Annotated "session reset: session re-establish" by `rustbgpd --diff`. |
 | `interpret_rfc1997` | live (effective next session) | RFC 1997 `NO_EXPORT` egress enforcement, and `NO_ADVERTISE` between route-server clients (derived default: `true` unless `route_server_client` is set). Same session-re-establish bucket as `next_hop_ownership`. |
-| `accept_origin_validation_state` | live (effective next session) | RFC 8097 Origin Validation State ingress filter on external peers. Default `false` strips the community before import policy and RIB insertion; route-server clients and iBGP peers are exempt. Same session-re-establish bucket as `next_hop_ownership`. |
+| `accept_origin_validation_state` | live (effective next session) | Default `false` strips RFC 8097 Origin Validation State communities on ordinary eBGP before import policy and RIB insertion. With `true`, as on iBGP, only the greatest defined state survives. Route-server clients preserve all states. Same session-re-establish bucket as `next_hop_ownership`. |
 | `rs_control_communities` | live (effective next session) | RFC 7947 §2.3.2 / RFC 8195 route-server control-community enforcement (derived default: `true` when `route_server_client` is set). Same session-re-establish bucket as `next_hop_ownership`. |
 | `role` | live (effective next session) | RFC 9234 BGP Role capability — advertised in OPEN. Compatibility check + NOTIFICATION 2/11 enforcement happen at OPEN time, so role changes require a session bounce to renegotiate. The §5 OTC procedures (driven by the local role) re-evaluate against the next received/emitted UPDATE. |
 | `strict_role` | live (effective next session) | Strict-mode toggle. On SIGHUP the reconciler rebuilds the session immediately and applies the new requirement to OPEN negotiation. |
@@ -1061,9 +1061,9 @@ These also retarget a left-behind peer:
 - The next reload that takes the **generation** route. That needs a
   generation-class change (static or interface-only `[[neighbors]]`,
   `[peer_groups]`, inline policies, neighbor sets, global chains,
-  `route_flap_dampening`, conditional advertisements, `.rpol` content,
-  datasets, BFD member attachments or outbound prefix maxima) without a
-  TCP-AO rotation or listener MD5/GTSM edit, which move the reload to the
+  `route_flap_dampening`, conditional advertisements, `.rpol` load settings or
+  content, datasets, BFD member attachments or outbound prefix maxima) without
+  a TCP-AO rotation or listener MD5/GTSM edit, which move the reload to the
   sequential route ([SIGHUP reload routes](#sighup-reload-routes)). The
   generation resolves each live peer against the candidate and reapplies
   each one whose installed chains differ or are unknown, or that still owes
@@ -1222,9 +1222,10 @@ logged at `ERROR`, so repeated SIGHUPs keep surfacing the drift. Static
 under reload-applied — a decomposable mixed edit shows as "hot-applied
 through the ADR-0063 coordinator (decomposed: N steps, one runtime
 generation each)" — and keeps undecomposable mixed edits or restart-only
-identity changes in restart-required. The daemon starts its EVPN actors only
-for the startup config, so the first L2VNI, the first `advertise_svi_mac` and
-the first IP-VRF are restart-required too. Without an L2VNI, so is removing
+identity changes in restart-required. The daemon starts its L2VNI, SVI-MAC and
+IP-VRF actors only for the startup config, so the first L2VNI, the first
+`advertise_svi_mac` and the first IP-VRF are restart-required too. Without an
+L2VNI, so is removing
 several IP-VRFs at once; one per reload is live. `rbgp config diff` uses the actors
 that the running daemon started; `rustbgpd --diff` takes the old file for its
 startup config. Neither can predict an actor that failed to start or a later

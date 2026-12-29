@@ -995,7 +995,8 @@ effective-impact view:
   `[global.telemetry.grpc_*]` listener config (including TLS / mTLS),
   `[rpki]`, `[bmp]`, `[mrt]`, unsupported EVPN shapes, and
   `apply_bum_enforcement`. Supported EVPN edits are shape-aware and appear
-  under Reload-applied, except the first L2VNI, `advertise_svi_mac` or IP-VRF.
+  under Reload-applied, except the first L2VNI, the first `advertise_svi_mac`,
+  or the first IP-VRF.
 - **Effectively impacted neighbors (via inheritance)** — every
   neighbor whose resolved import / export chain would move at reload,
   with the upstream change(s) responsible (peer-group / policy /
@@ -1017,7 +1018,8 @@ effective-impact view:
 
 If SIGHUP would reject the candidate, the output lists no reload-applied
 changes: it names the reason and ends with `Plan: the reload is rejected and
-applies nothing`.
+applies nothing`, followed by ` · daemon restart required for some changes`
+when the candidate also changes restart-required settings.
 
 Exit codes: `rustbgpd --diff` returns 0 = no actionable changes,
 1 = actionable changes found, 2 = error (bad config, missing file).
@@ -1708,10 +1710,10 @@ L2VNI/IP-VRF/ES shapes, additive build-up, atomic tenant teardown,
 `ip_vrf` relink, and L2VNI-only mixed compositions. Static
 `rustbgpd --diff` is shape-aware: supported EVPN edits appear under
 Reload-applied, while unsupported mixed edits or L3VNI/device/table IP-VRF
-identity changes, and the first L2VNI, `advertise_svi_mac` or IP-VRF, remain
-restart-required or rejected. An actor that failed to start and an actor
-convergence failure are runtime outcomes; those pin back to the
-committed runtime model and are logged. `apply_bum_enforcement` remains
+identity changes, and the first L2VNI, the first `advertise_svi_mac`, or the
+first IP-VRF, remain restart-required or rejected. An actor that failed to
+start and an actor convergence failure are runtime outcomes; those pin back to
+the committed runtime model and are logged. `apply_bum_enforcement` remains
 restart-required because it is a Gate 8b dataplane actor startup flag.
 
 `[[fib_tables]]` is the exception to those restart-required tables: when the
@@ -2825,9 +2827,9 @@ is treated as withdrawn; a malformed generic Prefix-SID attribute is discarded
 while the route remains. See [SRv6 Service framing](path-attribute-registry.md#srv6-service-framing-within-prefix-sid)
 and [service eligibility](path-attribute-registry.md#srv6-service-eligibility)
 for the canonical rules. These reflection checks do not add SRv6 PE import,
-service origination, next-hop rewriting, or forwarding. The optional
-`reconstructed_sid` in VPN and EVPN inspection views is display-only and does
-not affect selection.
+service origination, Service TLV updates when the next hop changes, or
+forwarding. The optional `reconstructed_sid` in VPN and EVPN inspection views
+is display-only and does not affect selection.
 
 The controlled [M111 VPN receipt](../artifacts/interop/m111-srv6-eligibility-20260906T200426Z/README.md)
 records valid VPNv4 and VPNv6 reflection; it does not exercise invalid VPN SIDs.
@@ -3766,10 +3768,13 @@ listener to one line per second for each source address; a line's `suppressed`
 field counts the events of its kind not logged since the previous one. The drop
 counter still counts every drop with one of the reasons above.
 
-Connections are reported for the first ten in ten seconds from each configured
-neighbor or address in a dynamic range. Further ones log at DEBUG after a
-`peer connects repeatedly` WARN, until they reach Established. When the ten
-seconds end, one line has their number in `suppressed`. Many addresses in a
+For each configured neighbor or address in a dynamic range, the first ten
+connections in ten seconds get the usual session logs. After a
+`peer connects repeatedly` WARN, further connections log session events at
+DEBUG until they reach Established. This limit does not cover all peer manager
+messages: collision promotion and timeout decisions, for example, can still
+log at INFO or WARN. When the ten seconds end, one line has the number of
+quiet connections in `suppressed`. Many addresses in a
 dynamic range each get their own ten: to limit the connections themselves,
 enable
 [`[inbound_admission]`](configuration.md#inbound_admission).
@@ -4143,8 +4148,8 @@ These counters identify distinct loss boundaries. A non-zero
 `bgp_session_event_source_dropped_total` means the peer manager never received
 the named event kind. For `state_change`, take a fresh neighbor snapshot before
 consuming further incremental state events. For `notification`, consult the
-structured daemon logs for the corresponding BGP NOTIFICATION or local
-teardown cause.
+structured daemon logs for the corresponding BGP NOTIFICATION (logged at DEBUG
+for a quiet connection) or local teardown cause.
 `WatchEvents` is a live tail, not a durable queue. Non-zero
 `bgp_event_stream_lagged_total` means a subscriber or shared bridge fell behind.
 On a `stream_lagged` warning, open a new live watch, then take a fresh
@@ -6930,7 +6935,8 @@ shutdown communication text. A locally sent Cease/8 retains the category while
 its canonical BGP description and wire payload remain unchanged.
 
 Every decoded inbound or attempted outbound BGP NOTIFICATION also emits one
-structured INFO record named `BGP NOTIFICATION`. The record includes `peer`,
+structured record named `BGP NOTIFICATION`: at INFO, or at DEBUG while a quiet
+connection has not reached Established. The record includes `peer`,
 `direction`, the outer numeric `code` and `subcode`, and their human
 `description`. A valid Hard Reset keeps outer Cease/9 while its description
 identifies the decoded inner error. Valid RFC 9003 shutdown communication is an
@@ -7079,8 +7085,9 @@ That state goes away with the daemon, so the neighbor sends traffic here that is
 lost. Move the traffic away first. An EVPN neighbor of a reflector without
 EVPN instances shows only `notification graceful restart`: it keeps the routes,
 and the traffic doesn't pass here. An interface-only neighbor with notification
-graceful restart needs nothing special either, because the daemon asks for its
-address again at the start.
+graceful restart needs nothing special when the daemon does not forward for it:
+it keeps the routes, and the daemon asks for its address again at the start. If
+it also shows `routes installed in the kernel`, the warning above applies.
 
 The time shown is the longest to count on. It starts when the sessions close
 and ends when they are up again, so the start of the daemon counts too. It is

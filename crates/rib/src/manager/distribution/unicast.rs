@@ -1682,7 +1682,7 @@ impl RibManager {
                     continue;
                 }
                 let candidate_result = match export_pol {
-                    Some(chain) => match conditional.and_then(ConditionalGate::export_frame) {
+                    Some(chain) => match export_frame {
                         Some(frame) => {
                             frame
                                 .evaluate_with_attribution(chain.compiled(), &candidate_ctx, None)
