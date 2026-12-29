@@ -313,7 +313,9 @@ mod unix {
                         | "rustbgpd.ixp-manager.router-config/v2"
                 )
             )
-            || receipt["input"]["ixp_manager_version"] != "7.4.0"
+            || receipt["input"]["ixp_manager_version"]
+                .as_str()
+                .is_none_or(|v| !crate::ixp_manager::is_supported_ixp_version(v))
             || receipt["input"]["router_handle"]
                 .as_str()
                 .is_none_or(str::is_empty)

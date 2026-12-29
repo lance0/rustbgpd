@@ -2,8 +2,8 @@
 
 > **Document class: CURRENT.** This maintained page reflects the project as it is now; dated sections remain bounded to their stated scope.
 
-**When this is you:** your exchange runs IXP Manager v7.4 as the member and
-router database, and you want a rustbgpd route server that IXP Manager
+**When this is you:** your exchange runs IXP Manager v7.4 or v7.5 as the member
+and router database, and you want a rustbgpd route server that IXP Manager
 provisions the way it provisions your BIRD route servers — members, IRR
 sets, max-prefix, MD5, RPKI, and route-server UI filters come from the
 member DB; nothing is hand-written per member; IXP Manager's router
@@ -44,7 +44,7 @@ Examples written for this page use documentation ASNs (64496–64511 and
 The pipeline:
 
 ```text
-IXP Manager v7.4 member DB
+IXP Manager v7.4/v7.5 member DB
         │  Foil template (json.foil.php in your VIEW_SKIN)
         ▼
 router-config/v2 JSON                      fetched over HTTPS, mode 0600
@@ -540,7 +540,7 @@ Status:            healthy                  # the daemon itself is untouched
 ## 4. Let IXP Manager drive it
 
 `ixp-manager-lifecycle run` is the same renderer and the same activation
-helper wrapped in IXP Manager v7.4's router API: acquire the router update
+helper wrapped in IXP Manager v7.4/v7.5's router API: acquire the router update
 lock, fetch the Foil JSON over HTTPS, render and strictly check a fresh
 private candidate, activate it, then deliver `updated` (or
 `release-update-lock` on a definite pre-activation refusal). This is what a
@@ -582,6 +582,16 @@ replays a pending callback.
 | 5 | lock acquisition or activation effect is **uncertain** — no callback is issued; the owner fence stands; operator recovery ([runbook](activation-manual-recovery.md)) |
 | 6 | one durable `updated` or release callback is still pending — retry only that with `resume` |
 
+These failures exit 2, change nothing and leave no fence: a paused router
+(`pause_updates = 1`), a wrong API key, an update lock that somebody else holds,
+and a damaged `gen-config` answer.
+
+If IXP Manager or its TLS proxy does not answer the lock request, the helper
+exits 5 and leaves the fence, because it can't know whether IXP Manager took the
+lock. The daemon keeps running with its configuration. When IXP Manager is back,
+run `rs-config-render recover release-lock --rolled-back --apply` and then
+`rs-config-render recover clear --apply`.
+
 ```console
 sudo -u rustbgpd /usr/bin/rs-config-render ixp-manager-lifecycle resume \
   --ixp-origin https://ixp.example.net --router-handle rs1-ipv4 \
@@ -594,7 +604,7 @@ sudo -u rustbgpd /usr/bin/rs-config-render ixp-manager-lifecycle resume \
 
 `resume` never refetches, rerenders, or activates; it replays the pending
 callback with the exact same handle/runtime/activation/host-state/UDS
-identity. Delivery is at-least-once (IXP Manager v7.4 offers no
+identity. Delivery is at-least-once (IXP Manager offers no
 idempotency token). `resume` has no automatic action for exit 5.
 
 ## 5. Paired handles on one host
@@ -638,7 +648,9 @@ at that stable path and send it `SIGHUP` after every successful activation
 (neither the renderer nor the helper signals it — that is your one
 post-activation step, and the file-backed resolver reloads as one whole
 generation without changing the adapter PID; a malformed file is rejected
-and the prior generation stays):
+and the prior generation stays). Signal it by PID or through its service manager:
+`pkill birdwatcher-adapter` matches nothing, because Linux cuts process names to
+15 characters:
 
 ```sh
 birdwatcher-adapter \

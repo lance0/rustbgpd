@@ -31,11 +31,11 @@ before writing. Remove the previous candidate before each render.
 
 [arouteserver]: https://github.com/pierky/arouteserver
 
-## IXP Manager v7.4 manual candidate
+## IXP Manager v7.4/v7.5 manual candidate
 
 The GPL-2.0-only Foil exporter under
 [`integrations/ixp-manager`](../../integrations/ixp-manager/gpl-2.0-only/README.md)
-runs inside IXP Manager and emits the versioned JSON boundary. Fetch that JSON
+runs inside IXP Manager v7.4 or v7.5 and emits the versioned JSON boundary. Fetch that JSON
 separately with authenticated `curl` into a mode-0600 file; the renderer does
 not fetch URLs or handle API keys.
 
@@ -219,7 +219,7 @@ use that directory instead of `/usr/bin`.
 
 ### Authenticated IXP Manager lifecycle
 
-`ixp-manager-lifecycle run` wraps the pinned IXP Manager v7.4 router API around
+`ixp-manager-lifecycle run` wraps the pinned IXP Manager v7.4/v7.5 router API around
 the same renderer and atomic activation path. It acquires the upstream router
 lock, fetches the real Foil JSON over HTTPS, renders and strictly checks a fresh
 private candidate, activates it, then delivers `updated` or
