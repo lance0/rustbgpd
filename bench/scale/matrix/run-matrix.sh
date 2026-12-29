@@ -481,6 +481,30 @@ recheck_cell_provenance() {
     recheck_source_git_identity "$REPO" "$file" && recheck_workload_inputs "$file"
 }
 
+# Only the current cell starts background jobs. Signal them together, including
+# any child started just before its PID assignment. A competitor's inspected
+# PID isn't our child: remove run_cell's reserved container by name instead.
+container=''
+interrupt_matrix() {
+    trap '' INT TERM
+    local pid deadline=$((SECONDS + 60))
+    for pid in $(jobs -pr); do kill -TERM "$pid" 2>/dev/null || true; done
+    if [ -n "$container" ]; then
+        timeout -k 5 30 docker rm -f "$container" >/dev/null || echo "could not remove $container" >&2
+    fi
+    # Allow the two-container job to finish both ordered Docker stops and
+    # its bounded inspections before escalating.
+    if [ -n "${RELOADSTALL_CONTAINER_IMAGE_ID:-}" ]; then
+        deadline=$((SECONDS + 180 + 2 * ${UNSENT_CLEANUP_TIMEOUT_SECS:-30}))
+    fi
+    while [ -n "$(jobs -pr)" ] && ((SECONDS < deadline)); do sleep 0.1; done
+    for pid in $(jobs -pr); do kill -KILL "$pid" 2>/dev/null || true; done
+    wait
+    exit "$1"
+}
+trap 'interrupt_matrix 130' INT
+trap 'interrupt_matrix 143' TERM
+
 # Operator-query probes (rustbgpd cell): one `rbgp health` timing loop and
 # one `rbgp rib --prefix` loop over PROBE_PREFIXES, each row
 # `epoch_s,[prefix,]latency_ms,exit`. They measure responsiveness of the
@@ -595,7 +619,7 @@ stop_native_daemon() {
 
 # Two containers share only network/PID namespaces: all tools and receivers are
 # charged to the receiver cgroup, while the daemon remains its cgroup's sole PID.
-run_container_cell() (
+run_container_cell() {
     local cdir=$1 run='' cid='' receiver='' fast_pid='' waiter='' rc=1
     local image=$RELOADSTALL_CONTAINER_IMAGE_ID memory=$RELOADSTALL_CONTAINER_MEMORY_BYTES
     local cleanup_seconds=${UNSENT_CLEANUP_TIMEOUT_SECS:-30}
@@ -761,7 +785,7 @@ run_container_cell() (
     [ "$rc" = 0 ] || exit 1
     recheck_cell_provenance rustbgpd || exit 1
     exit 0
-)
+}
 
 # run_cell <cell>: everything for one matrix cell. Nonzero return = cell
 # failed; the campaign moves on.
@@ -769,7 +793,10 @@ run_cell() {
     local cell=$1 prepared_image_ref=${2:-} prepared_image_id=${3:-}
     local cdir="$ART/$cell"
     if [ -n "${RELOADSTALL_CONTAINER_IMAGE_ID:-}" ]; then
-        run_container_cell "$cdir"
+        # An interruptible wait lets a signal sent only to the runner reach
+        # the cell's own EXIT cleanup. The background job is its subshell.
+        run_container_cell "$cdir" &
+        wait "$!"
         return $?
     fi
     # Short run dir: gen-scenario.py's gRPC UDS path must fit SUN_LEN.

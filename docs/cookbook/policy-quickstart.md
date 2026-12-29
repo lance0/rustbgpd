@@ -134,6 +134,16 @@ exit 1 with a diff when a file drifts. See "Formatting" in
 
 ## 3. Wire it into the config
 
+Save the whole block below as a **new** `config.toml` beside `edge.rpol`.
+It replaces the lab example for the rest of this guide. Don't append it
+to the output of `rustbgpd --init-config lab`: that file already has
+`[global]` and `[policy]` tables.
+
+To try just the policy file with the lab config, add `rpol_files = ["edge.rpol"]`
+directly under the existing `[policy]` heading. This loads the policies but
+leaves the lab peer on its permit-all chains. The two customer peers below
+use the new policies instead.
+
 ```toml
 [global]
 asn = 65000
@@ -214,8 +224,15 @@ soft-reset auto-fire). Peers on unchanged chains are untouched.
 
 ## 5. Explain it afterwards — the trilogy
 
-Enable `[policy.explain] enabled = true`, reload and let the session
-re-establish before asking for an import trace. Have customer A announce
+Add this table to `config.toml` (the lab profile already has it):
+
+```toml
+[policy.explain]
+enabled = true
+```
+
+Reload and let the session re-establish before asking for an import trace.
+Have customer A announce
 `203.0.113.0/26` or substitute a prefix you accepted from it.
 
 ```bash

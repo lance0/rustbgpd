@@ -358,4 +358,82 @@ rc=0
 stub_kit "$tmp/edited" STUB_EDIT=1 || rc=$?
 [ "$rc" = 2 ]
 [ "$(grep -c '^leg ' "$STUB_LOG")" = 1 ]
+
+# Run the real driver directly in the stub checkout. The native daemon,
+# sampler and harness all sleep until stopped. Docker records detached state.
+scale=$fake/bench/scale
+mkdir -p "$scale/reloadstall"
+cp "$root"/bench/scale/{host-quiet,provenance,cgroup-memory}.sh "$scale/"
+cp "$root"/bench/scale/matrix/{run-matrix.sh,verify-provenance.py} "$scale/matrix/"
+touch "$scale"/reloadstall/gen-{,bird-}scenario.py
+for stub in "$fake/target/release/rustbgpd" "$fake/target/scale/reloadstall" "$scale/matrix/rss-sampler.sh"; do
+    cat >"$stub" <<'EOF'
+#!/bin/sh
+echo $$ >"$ARTIFACTS_DIR/${0##*/}.pid"
+exec sleep 90
+EOF
+    chmod +x "$stub"
+done
+printf '#!/bin/sh\nexit 1\n' >"$tmp/stubs/systemd-run"
+chmod +x "$tmp/stubs/systemd-run"
+printf 'rustc stub\nhost: stub\nrelease: stub\n' >"$tmp/memento"
+cat >"$tmp/stubs/docker" <<'EOF'
+#!/bin/sh
+case $1 in
+    image) printf 'sha256:%064d\n' 0 ;;
+    run) touch "$ARTIFACTS_DIR/$4.running" ;;
+    inspect) echo "$CONTAINER_PID" ;;
+    rm) rm -f "$ARTIFACTS_DIR/$3.running" ;;
+    *) exit 1 ;;
+esac
+EOF
+PATH="$tmp/stubs:$PATH" python3 - "$tmp" "$scale/matrix/run-matrix.sh" <<'PY'
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+tmp, driver = map(Path, sys.argv[1:])
+for cell, sig in (("rustbgpd", signal.SIGINT), ("bird", signal.SIGTERM)):
+    out = tmp / cell
+    prefix = f"mx-{os.getpid()}"
+    state = out / f"{prefix}-bird.running"
+    with subprocess.Popen(["sleep", "90"]) as external:
+        env = dict(os.environ, MATRIX_SMOKE="1", MATRIX_NAME_PREFIX=prefix,
+                   ARTIFACTS_DIR=str(out), RUSTBGPD_TOOLCHAIN_MEMENTO=str(tmp / "memento"),
+                   CONTAINER_PID=str(external.pid))
+        runner = subprocess.Popen(["env", "--default-signal=INT", "bash", driver, cell],
+                                  env=env, start_new_session=True)
+        try:
+            children = [out / "reloadstall.pid", out / "rss-sampler.sh.pid"]
+            if cell == "rustbgpd":
+                children.append(out / "rustbgpd.pid")
+            deadline = time.monotonic() + 15
+            while not all(p.exists() and p.stat().st_size for p in children):
+                assert runner.poll() is None and time.monotonic() < deadline, cell
+                time.sleep(.05)
+            if cell == "bird":
+                assert state.exists()
+            if sig == signal.SIGINT:
+                os.killpg(runner.pid, sig)  # Ctrl-C reaches the foreground group.
+            else:
+                runner.send_signal(sig)  # A supervisor may signal only the driver.
+            status = runner.wait(timeout=15)
+            assert not state.exists() and external.poll() is None, state
+            for pid in children:
+                assert not Path(f"/proc/{int(pid.read_text())}").exists(), pid
+            assert status == 128 + sig, status
+        finally:
+            try:
+                os.killpg(runner.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            external.kill()
+            external.wait(timeout=5)
+            runner.wait(timeout=5)
+            shutil.rmtree(f"/tmp/{prefix}-{cell}", ignore_errors=True)
+PY
 echo 'matrix rerun kit: ok'

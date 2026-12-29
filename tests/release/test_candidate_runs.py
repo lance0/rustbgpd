@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -184,6 +185,16 @@ class CandidateRunTests(unittest.TestCase):
         status, _, err = self.cli("--verdict", *dirs, out=False, manual_result=bad)
         self.assertEqual(status, 2)
         self.assertIn("different commit", err)
+
+    def test_list_labels_the_rows_that_need_docker(self):
+        status, text, err = self.cli("--list", "--only", "contract", "clear-f", "everything-on",
+                                     "tables-vpn", "upgrade-history", "host-and-network-trouble",
+                                     f"upgrade-{candidate.OLD[0]}")
+        self.assertEqual(status, 3, text + err)
+        self.assertCountEqual(re.findall(r"^Docker: (\S+)$", text, re.M), [
+            "clear-f", "tables-vpn", "upgrade-history", "host-and-network-trouble",
+            f"upgrade-{candidate.OLD[0]}",
+        ])
 
     def test_list_does_not_replace_a_recorded_failure_with_live_success(self):
         failed = mock.Mock(return_value=("FAIL", "missing installation job"))

@@ -169,6 +169,9 @@ jobs:
         run: |
           python3 -m unittest -v scripts/test_check_release_checklist_paths.py
           python3 scripts/check_release_checklist_paths.py
+      - name: Test the release candidate runner
+        if: matrix.contract == 'public'
+        run: python3 -m unittest discover -s tests/release -v
       - name: Check performance receipt provenance and freshness
         if: matrix.contract == 'public'
         run: |

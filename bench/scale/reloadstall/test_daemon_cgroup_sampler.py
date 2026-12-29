@@ -1149,7 +1149,8 @@ while not (root/'daemon-stopped').exists():
 ''')
         matrix = Path(__file__).parents[1] / "matrix/run-matrix.sh"
         source = matrix.read_text()
-        function = source[source.index("run_container_cell() ("):source.index("# run_cell <cell>:")]
+        start = source.index("interrupt_matrix() {")
+        functions = source[start:source.index("\nfor cell in ", start)]
         self.script = self.root / "cell.sh"
         self.script.write_text('''set -u
 REPO=$TEST_ROOT
@@ -1165,7 +1166,7 @@ RELOADS=${RELOADS:-2}
 recheck_cell_provenance() { return 0; }
 write_cell_provenance() { return 0; }
 provenance_sha256_file() { echo fake-binary-hash; }
-''' + function + '\ntrap "wait; exit 143" TERM\nrun_container_cell "$ART/rustbgpd" "$TEST_ROOT/scenario"\n')
+''' + functions + '\ncontainer=""\nrun_cell rustbgpd\n')
 
     def commands(self):
         return [json.loads(line) for line in self.trace.read_text().splitlines()]
@@ -1304,8 +1305,17 @@ provenance_sha256_file() { echo fake-binary-hash; }
         self.assertEqual((self.cdir / "cleanup.exit").read_text().strip(), "1")
         self.assertFalse(any(args[0] == "rm" for args in self.commands()))
 
+    def test_driver_term_stops_both_containers(self):
+        self.interrupt_cell(group=False)
+
     def test_interruption_recovers_create_identity_and_kills_term_ignoring_containers(self):
-        self.env.update(TEST_BLOCK_RECEIVER="1", TEST_INTERRUPT_CREATE="1", TEST_IGNORE_TERM="1")
+        self.env.update(TEST_INTERRUPT_CREATE="1", TEST_IGNORE_TERM="1")
+        self.interrupt_cell(group=True)
+        self.assertTrue(any(args[0] == "kill" for args in self.commands()))
+        self.assertEqual((self.cdir / "daemon.exit-state").read_text().strip(), "137\tfalse\tfalse")
+
+    def interrupt_cell(self, *, group):
+        self.env.update(TEST_BLOCK_RECEIVER="1")
         child = subprocess.Popen(["bash", str(self.script)], env=self.env, start_new_session=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -1313,15 +1323,16 @@ provenance_sha256_file() { echo fake-binary-hash; }
             while not (self.root / "ready").exists() and time.monotonic() < deadline:
                 time.sleep(.01)
             self.assertTrue((self.root / "ready").exists())
-            os.killpg(child.pid, signal.SIGTERM)
-            self.assertNotEqual(child.wait(timeout=10), 0)
+            if group:
+                os.killpg(child.pid, signal.SIGTERM)
+            else:
+                child.terminate()
+            self.assertEqual(child.wait(timeout=10), 143)
             self.assert_cleanup_order()
-            self.assertTrue(any(args[0] == "kill" for args in self.commands()))
-            self.assertEqual((self.cdir / "daemon.exit-state").read_text().strip(), "137\tfalse\tfalse")
         finally:
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
+                child.wait(timeout=5)
 
     def test_interrupt_during_exit_cleanup_still_removes_owned_containers(self):
         child = subprocess.Popen(["bash", str(self.script)], env=dict(
