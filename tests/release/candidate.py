@@ -316,6 +316,8 @@ LABS = {
                           r"^PASS histories=32 "),
     "flowspec-controller": ([*PY, INTEROP / "flowspec-controller/run.py", "--count", "10"],
                             r"^PASS seed=9 steps=[1-9]\d* "),
+    "flowspec-histories": ([*PY, INTEROP / "flowspec-histories/run.py", "--short"],
+                           r"^PASS histories=3 "),
     "policy-reference": ([*PY, INTEROP / "policy-reference/run.py", "--bin", "target/debug"],
                          r"^BMP, MRT, rejected routes, events, counters and explanations agree$"),
     "documented-limits": (["bash", INTEROP / "documented-limits/run.sh"], r"^\w+\.py case_\w+$"),
