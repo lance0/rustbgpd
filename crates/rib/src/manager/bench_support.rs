@@ -3856,15 +3856,19 @@ impl RibManager {
     }
 
     #[cfg(feature = "history-pages")]
-    /// Run the history on a current-thread runtime with one row per scan.
-    pub async fn bench_small_pages<F: Future>(work: F) -> F::Output {
+    /// Override the scan size for one history on a current-thread runtime.
+    ///
+    /// # Panics
+    /// A zero-row scan cannot progress.
+    pub async fn bench_history_rows<F: Future>(rows: usize, work: F) -> F::Output {
         struct Reset(usize);
         impl Drop for Reset {
             fn drop(&mut self) {
                 crate::loc_rib::TEST_PAGE_ROWS.set(self.0);
             }
         }
-        let _reset = Reset(crate::loc_rib::TEST_PAGE_ROWS.replace(1));
+        assert!(rows > 0);
+        let _reset = Reset(crate::loc_rib::TEST_PAGE_ROWS.replace(rows));
         work.await
     }
 }

@@ -63,7 +63,7 @@ impl World {
         }
     }
 
-    pub(super) async fn drain(&mut self, input: &mut Input, enabled: bool) {
+    pub(super) async fn drain(&mut self, enabled: bool) {
         let session = &mut self.peers.get_mut(&6).unwrap().session;
         let (reply, done) = oneshot::channel();
         let _ = session
@@ -74,17 +74,28 @@ impl World {
             })
             .await;
         done.await.unwrap().unwrap();
-        let (reply, done) = oneshot::channel();
+        let (reply, accepted) = oneshot::channel();
+        let (done, mut finished) = oneshot::channel();
         self.tx
             .send(RibUpdate::RefreshPeerOutbound {
                 peer: session.rib_peer(),
                 reply,
-                done: None,
+                done: Some(done),
             })
             .await
             .unwrap();
-        done.await.unwrap().unwrap();
-        input.draining = enabled;
+        accepted.await.unwrap().unwrap();
+        // The acceptance reply can precede all but the first page. Drive
+        // the resync clock and return writer credit between replay pages.
+        for _ in 0..300 {
+            if finished.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
+                return;
+            }
+            let frames = capture::flush(self.peers.get_mut(&6).unwrap(), vec![]).await;
+            self.seen.get_mut(&6).unwrap().record(6, frames);
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        panic!("seed {} forced replay stalled", self.seed);
     }
 
     pub(super) async fn refresh(&mut self, id: u8, orf: bool) {

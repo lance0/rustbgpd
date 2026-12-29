@@ -11,6 +11,7 @@ mod fixtures;
 mod ledger;
 mod operations;
 mod reference;
+mod rs;
 mod sessions;
 
 type Family = (Afi, Safi);
@@ -65,8 +66,9 @@ fn backbone() -> MpReachNlri {
 }
 
 struct Peer {
-    session: PeerSession,
+    // Drop the capture side first (see World::drop).
     wire: TcpStream,
+    session: PeerSession,
 }
 struct World {
     tx: Tx,
@@ -80,6 +82,12 @@ struct World {
 impl Drop for World {
     fn drop(&mut self) {
         self.actor.abort();
+        // All wire observations are over. Reset only the remaining capture
+        // sockets so parallel histories don't exhaust loopback ports in
+        // TIME_WAIT. In-history disconnects still use the session's close.
+        for peer in self.peers.values() {
+            let _ = socket2::SockRef::from(&peer.wire).set_linger(Some(Duration::ZERO));
+        }
     }
 }
 
@@ -107,15 +115,15 @@ fn announce(mp: MpReachNlri, source: u8, version: u8) -> UpdateMessage {
 }
 
 impl World {
-    async fn new(seed: u64, restart: bool) -> Self {
+    fn start(seed: u64, cluster: Option<Ipv4Addr>, wait: Option<Vec<Family>>) -> Self {
         let (tx, rx) = mpsc::channel(512);
         let (queries, qrx) = mpsc::channel(8);
-        let mut manager = RibManager::new(rx, qrx, None, Some(CLUSTER), BgpMetrics::new());
-        if restart {
+        let mut manager = RibManager::new(rx, qrx, None, cluster, BgpMetrics::new());
+        if let Some(families) = wait {
             let timeout = Duration::from_secs(30);
             let waiters = vec![SelectionDeferralWaiterConfig {
                 peer: PeerId::from_ipv4(addr(1)).into(),
-                families: families(1),
+                families,
             }];
             let now = tokio::time::Instant::now();
             manager = manager
@@ -127,7 +135,7 @@ impl World {
         }
         let (ready, page) = oneshot::channel();
         let actor = tokio::spawn(manager.with_bench_history_pages(ready).run());
-        let mut world = Self {
+        Self {
             tx,
             _queries: queries,
             actor,
@@ -135,7 +143,11 @@ impl World {
             seen: BTreeMap::new(),
             seed,
             page: Some(page),
-        };
+        }
+    }
+
+    async fn new(seed: u64, restart: bool) -> Self {
+        let mut world = Self::start(seed, Some(CLUSTER), restart.then(|| families(1)));
         for id in 1..=8 {
             world.join(id, 1, false).await;
         }
@@ -162,7 +174,11 @@ impl World {
     }
 
     async fn join(&mut self, id: u8, generation: u64, forwarding: bool) {
-        let mut peer = sessions::connect(&self.tx, id, generation, forwarding).await;
+        let peer = sessions::connect(&self.tx, id, generation, forwarding).await;
+        self.handshake(id, peer).await;
+    }
+
+    async fn handshake(&mut self, id: u8, mut peer: Peer) {
         assert!(matches!(
             read_single_bgp_message(&mut peer.wire).await,
             Message::Open(_)
@@ -490,10 +506,11 @@ async fn day(seed: u64) {
         .await;
     w.policy(&mut input, !first).await;
     w.check(&input, "reload", &[]).await;
-    w.overlap(7, async |w| w.drain(&mut input, true).await)
-        .await;
+    w.overlap(7, async |w| w.drain(true).await).await;
+    input.draining = true;
     w.check(&input, "drain", &[]).await;
-    w.drain(&mut input, false).await;
+    w.drain(false).await;
+    input.draining = false;
     refreshes(&mut w, &input).await;
     w.overlap(13, async |w| w.path(&mut input, backup, 1).await)
         .await;
@@ -517,7 +534,7 @@ async fn mixed_reflector_histories() {
     for seed in start..start + count {
         let begin = Instant::now();
         tokio::select! {
-            ()=Box::pin(RibManager::bench_small_pages(day(seed)))=>{},
+            ()=Box::pin(RibManager::bench_history_rows(1, day(seed)))=>{},
             ()=async {while begin.elapsed()<Duration::from_secs(15){tokio::task::yield_now().await;}}=>panic!("seed {seed} stalled"),
         }
     }

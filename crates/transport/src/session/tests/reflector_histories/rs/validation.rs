@@ -1,0 +1,362 @@
+//! RPKI and ASPA table load, change, expiry, and the export policy using them.
+//!
+//! Only member 4 receives the validation export policy; every other member
+//! keeps the explicit permit chain that RFC 8212 requires. The reference judge
+//! reads the plain table description and the route's fixed
+//! `[asn(source); source] ++ [65099]` path, never the daemon's tables.
+
+use super::*;
+use rustbgpd_policy::{Policy, PolicyAction, PolicyChain, PolicyStatement};
+use rustbgpd_rib::RibUpdate;
+use rustbgpd_rpki::{
+    AspaRecord, AspaTable, AspaTableUpdate, RpkiTableUpdate, ValidationTableUpdate, VrpEntry,
+    VrpTable,
+};
+use rustbgpd_wire::{AspaValidation, Prefix, RpkiValidation};
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+const TARGET_MEMBER: u8 = 4;
+const SUFFIX_ASN: u32 = 65099;
+const WRONG_ORIGIN: u32 = 65098;
+const OTHER_WRONG_ORIGIN: u32 = 65097;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PolicyKind {
+    #[default]
+    Permit,
+    DenyInvalid,
+    PermitEitherValid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Vrp {
+    prefix: Prefix,
+    max_len: u8,
+    origin_asn: u32,
+}
+
+impl Vrp {
+    fn entry(self) -> VrpEntry {
+        let (prefix, prefix_len) = match self.prefix {
+            Prefix::V4(v4) => (IpAddr::V4(v4.addr), v4.len),
+            Prefix::V6(v6) => (IpAddr::V6(v6.addr), v6.len),
+        };
+        VrpEntry {
+            prefix,
+            prefix_len,
+            max_len: self.max_len,
+            origin_asn: self.origin_asn,
+        }
+    }
+}
+
+/// The reference model of the tables and export policy in force.
+#[derive(Default)]
+pub(super) struct State {
+    vrps: Vec<Vrp>,
+    /// Customer ASN to authorized providers.
+    aspas: BTreeMap<u32, Vec<u32>>,
+    policy: PolicyKind,
+    target: Option<u8>,
+}
+
+impl State {
+    /// Whether the export policy in force permits `(source, slot)` toward `id`.
+    #[must_use]
+    pub(super) fn allows(&self, source: u8, slot: u8, id: u8) -> bool {
+        if self.policy == PolicyKind::Permit || self.target != Some(id) {
+            return true;
+        }
+        let rpki = self.rpki(slot);
+        let aspa = self.aspa(source);
+        match self.policy {
+            PolicyKind::Permit => true,
+            PolicyKind::DenyInvalid => {
+                rpki != RpkiValidation::Invalid && aspa != AspaValidation::Invalid
+            }
+            PolicyKind::PermitEitherValid => {
+                rpki == RpkiValidation::Valid || aspa == AspaValidation::Valid
+            }
+        }
+    }
+
+    /// RFC 6811 origin validation for a route ending in the fixed suffix ASN.
+    fn rpki(&self, slot: u8) -> RpkiValidation {
+        let route = prefix(slot);
+        let route_len = route.prefix_len();
+        let mut covered = false;
+        for vrp in &self.vrps {
+            if !vrp_covers(vrp.prefix, route) {
+                continue;
+            }
+            covered = true;
+            if vrp.origin_asn == SUFFIX_ASN && route_len <= vrp.max_len {
+                return RpkiValidation::Valid;
+            }
+        }
+        if covered {
+            RpkiValidation::Invalid
+        } else {
+            RpkiValidation::NotFound
+        }
+    }
+
+    /// Upstream ASPA for the compressed path `[asn(source), 65099]`.
+    pub(super) fn aspa(&self, source: u8) -> AspaValidation {
+        let Some(providers) = self.aspas.get(&SUFFIX_ASN) else {
+            return AspaValidation::Unknown;
+        };
+        if providers.contains(&asn(source)) {
+            AspaValidation::Valid
+        } else {
+            AspaValidation::Invalid
+        }
+    }
+}
+
+fn vrp_covers(vrp: Prefix, route: Prefix) -> bool {
+    match (vrp, route) {
+        (Prefix::V4(vrp), Prefix::V4(route)) => {
+            if vrp.len > route.len {
+                return false;
+            }
+            let bits = u32::from(vrp.len);
+            bits == 0
+                || (u32::from(vrp.addr) >> (32 - bits)) == (u32::from(route.addr) >> (32 - bits))
+        }
+        (Prefix::V6(vrp), Prefix::V6(route)) => {
+            if vrp.len > route.len {
+                return false;
+            }
+            let bits = u32::from(vrp.len);
+            bits == 0
+                || (u128::from(vrp.addr) >> (128 - bits))
+                    == (u128::from(route.addr) >> (128 - bits))
+        }
+        _ => false,
+    }
+}
+
+/// Source ASNs on one parity side hold as authorized providers of 65099.
+fn providers(parity: u8) -> Vec<u32> {
+    let mut asns: Vec<u32> = (1_u8..=9)
+        .filter(|&source| source % 2 == parity)
+        .map(asn)
+        .collect();
+    asns.sort_unstable();
+    asns
+}
+
+/// VRP set A leaves member 4's slot 0 inside `max_len` and its /25 outside;
+/// set B widens `max_len` and flips the slot 2, 3, 4, 10, and 11 verdicts.
+fn table_vrps(second: bool) -> Vec<Vrp> {
+    let len0 = prefix(0).prefix_len();
+    let entries = if second {
+        [
+            (0, len0.saturating_add(1), SUFFIX_ASN),
+            (2, prefix(2).prefix_len(), WRONG_ORIGIN),
+            (4, prefix(4).prefix_len(), SUFFIX_ASN),
+            (10, prefix(10).prefix_len(), WRONG_ORIGIN),
+            (11, prefix(11).prefix_len(), SUFFIX_ASN),
+        ]
+    } else {
+        [
+            (0, len0, SUFFIX_ASN),
+            (2, prefix(2).prefix_len(), SUFFIX_ASN),
+            (3, prefix(3).prefix_len(), WRONG_ORIGIN),
+            (10, prefix(10).prefix_len(), SUFFIX_ASN),
+            (11, prefix(11).prefix_len(), OTHER_WRONG_ORIGIN),
+        ]
+    };
+    entries
+        .into_iter()
+        .map(|(slot, max_len, origin_asn)| Vrp {
+            prefix: prefix(slot),
+            max_len,
+            origin_asn,
+        })
+        .collect()
+}
+
+fn vrp_delta(from: &[Vrp], to: &[Vrp]) -> Vec<VrpEntry> {
+    let from_entries: Vec<VrpEntry> = from.iter().copied().map(Vrp::entry).collect();
+    let to_entries: Vec<VrpEntry> = to.iter().copied().map(Vrp::entry).collect();
+    let gone = from_entries
+        .iter()
+        .filter(|entry| !to_entries.contains(entry))
+        .cloned();
+    let added = to_entries
+        .iter()
+        .filter(|entry| !from_entries.contains(entry))
+        .cloned();
+    gone.chain(added).collect()
+}
+
+fn changed_customers(from: &BTreeMap<u32, Vec<u32>>, to: &BTreeMap<u32, Vec<u32>>) -> HashSet<u32> {
+    from.keys()
+        .chain(to.keys())
+        .copied()
+        .filter(|customer| from.get(customer) != to.get(customer))
+        .collect()
+}
+
+fn statement(action: PolicyAction) -> PolicyStatement {
+    retention_statement(None, action)
+}
+
+/// RFC 8212 explicit permit chain, matching the member's starting policy.
+fn explicit_permit() -> PolicyChain {
+    PolicyChain::new(vec![Policy {
+        entries: vec![statement(PolicyAction::Permit)],
+        default_action: PolicyAction::Permit,
+    }])
+}
+
+fn policy_chain(kind: PolicyKind) -> PolicyChain {
+    match kind {
+        PolicyKind::Permit => explicit_permit(),
+        PolicyKind::DenyInvalid => {
+            let mut deny_rpki = statement(PolicyAction::Deny);
+            deny_rpki.match_rpki_validation = Some(RpkiValidation::Invalid);
+            let mut deny_aspa = statement(PolicyAction::Deny);
+            deny_aspa.match_aspa_validation = Some(AspaValidation::Invalid);
+            PolicyChain::new(vec![Policy {
+                entries: vec![deny_rpki, deny_aspa],
+                default_action: PolicyAction::Permit,
+            }])
+        }
+        PolicyKind::PermitEitherValid => {
+            let mut permit_rpki = statement(PolicyAction::Permit);
+            permit_rpki.match_rpki_validation = Some(RpkiValidation::Valid);
+            let mut permit_aspa = statement(PolicyAction::Permit);
+            permit_aspa.match_aspa_validation = Some(AspaValidation::Valid);
+            PolicyChain::new(vec![Policy {
+                entries: vec![permit_rpki, permit_aspa],
+                default_action: PolicyAction::Deny,
+            }])
+        }
+    }
+}
+
+async fn publish_tables(
+    day: &mut Day,
+    vrps: &[Vrp],
+    aspas: &BTreeMap<u32, Vec<u32>>,
+    vrp_delta: Option<Vec<VrpEntry>>,
+    aspa_changed: Option<HashSet<u32>>,
+) {
+    let vrp_table = Arc::new(VrpTable::new(
+        vrps.iter().copied().map(Vrp::entry).collect(),
+    ));
+    let aspa_table = Arc::new(AspaTable::new(
+        aspas
+            .iter()
+            .map(|(&customer_asn, providers)| AspaRecord {
+                customer_asn,
+                provider_asns: providers.clone(),
+            })
+            .collect(),
+    ));
+    let update = ValidationTableUpdate::new(
+        Some(RpkiTableUpdate::new(vrp_table, vrp_delta)),
+        Some(AspaTableUpdate::new(aspa_table, aspa_changed)),
+    );
+    let admission = Arc::new(Semaphore::new(1));
+    let permit = admission
+        .clone()
+        .try_acquire_owned()
+        .expect("fresh admission permit");
+    day.w
+        .tx
+        .send(RibUpdate::ValidationTables {
+            update,
+            admission: Some(permit),
+        })
+        .await
+        .expect("RIB manager accepts validation tables");
+    let _finished = admission
+        .acquire()
+        .await
+        .expect("admission semaphore stays open until the walk ends");
+}
+
+impl Day {
+    pub(super) async fn validate_tables(&mut self) {
+        let seed = self.w.seed;
+        let first = if seed & 2 == 0 {
+            PolicyKind::DenyInvalid
+        } else {
+            PolicyKind::PermitEitherValid
+        };
+        let second = match first {
+            PolicyKind::DenyInvalid => PolicyKind::PermitEitherValid,
+            PolicyKind::PermitEitherValid => PolicyKind::DenyInvalid,
+            PolicyKind::Permit => unreachable!("first is never a plain permit"),
+        };
+        let parity = u8::from(seed & 4 == 0);
+        let vrps_a = table_vrps(false);
+        let vrps_b = table_vrps(true);
+        let aspas_a = BTreeMap::from([(SUFFIX_ASN, providers(parity))]);
+        let aspas_b = BTreeMap::from([(SUFFIX_ASN, providers(1 - parity))]);
+
+        self.set_export_policy(4, Some(policy_chain(first))).await;
+        self.input.validation = State {
+            vrps: Vec::new(),
+            aspas: BTreeMap::new(),
+            policy: first,
+            target: Some(TARGET_MEMBER),
+        };
+        self.check("validation policy without tables").await;
+
+        publish_tables(self, &vrps_a, &aspas_a, None, None).await;
+        self.input.validation = State {
+            vrps: vrps_a.clone(),
+            aspas: aspas_a.clone(),
+            policy: first,
+            target: Some(TARGET_MEMBER),
+        };
+        self.check("validation load").await;
+
+        let vrp_change = vrp_delta(&vrps_a, &vrps_b);
+        let aspa_change = changed_customers(&aspas_a, &aspas_b);
+        publish_tables(self, &vrps_b, &aspas_b, Some(vrp_change), Some(aspa_change)).await;
+        self.input.validation = State {
+            vrps: vrps_b.clone(),
+            aspas: aspas_b.clone(),
+            policy: first,
+            target: Some(TARGET_MEMBER),
+        };
+        self.check("validation change").await;
+
+        self.set_export_policy(4, Some(policy_chain(second))).await;
+        self.input.validation.policy = second;
+        self.check("validation policy reload").await;
+
+        let empty_vrps = Vec::new();
+        let empty_aspas = BTreeMap::new();
+        let expire_vrp = vrp_delta(&vrps_b, &empty_vrps);
+        let expire_aspa = changed_customers(&aspas_b, &empty_aspas);
+        publish_tables(
+            self,
+            &empty_vrps,
+            &empty_aspas,
+            Some(expire_vrp),
+            Some(expire_aspa),
+        )
+        .await;
+        self.input.validation = State {
+            vrps: empty_vrps,
+            aspas: empty_aspas,
+            policy: second,
+            target: Some(TARGET_MEMBER),
+        };
+        self.check("validation expire").await;
+
+        self.set_export_policy(4, Some(explicit_permit())).await;
+        self.input.validation = State::default();
+        self.check("validation restored").await;
+    }
+}
