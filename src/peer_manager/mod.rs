@@ -2951,7 +2951,7 @@ impl PeerManager {
         // call. The large ones are built on the heap ([`boxed`]).
         match cmd {
             PeerManagerCommand::EnablePeerOwned { peer, reply } => {
-                let outcome = self.enable_peer_owned(peer.clone()).await;
+                let outcome = boxed(|| self.enable_peer_owned(peer.clone())).await;
                 if matches!(
                     outcome,
                     rustbgpd_api::peer_types::OwnedDampeningControlOutcome::Applied
@@ -2961,11 +2961,11 @@ impl PeerManager {
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::DisableDampeningCapacity { notice, reply } => {
-                let outcome = self.disable_dampening_capacity(notice).await;
+                let outcome = boxed(|| self.disable_dampening_capacity(notice)).await;
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::ConfiguredOwnerPublication { operation, reply } => {
-                let outcome = self.configured_owner_publication(operation).await;
+                let outcome = boxed(|| self.configured_owner_publication(operation)).await;
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::Ping { reply } => {
@@ -3080,7 +3080,7 @@ impl PeerManager {
                     ack: None,
                 };
                 let outcome = if self.peer_group_policy_only_update(&name, &definition) {
-                    self.apply_policy_change_owned(event, None).await
+                    boxed(|| self.apply_policy_change_owned(event, None)).await
                 } else {
                     let affected = self.peer_group_member_keys(&name);
                     // The reload replaced the listener inventory before this
@@ -3121,12 +3121,12 @@ impl PeerManager {
                             ack: None,
                         };
                         if self.peer_group_policy_only_update(&name, &definition) {
-                            self.apply_policy_change_owned(event, None).await
+                            boxed(|| self.apply_policy_change_owned(event, None)).await
                         } else {
                             // Static members are reshaped here; interface-only
                             // members rebind on the port reconcile that follows.
                             let affected = self.peer_group_member_keys(&name);
-                            self.apply_peer_group_change_owned(event, affected).await
+                            boxed(|| self.apply_peer_group_change_owned(event, affected)).await
                         }
                     }
                     OwnedCatalogMutation::SyncRpolPolicies(snapshot) => {
@@ -3136,12 +3136,13 @@ impl PeerManager {
                         let limit = self.outbound_prefix_limit_removal(
                             OutboundPrefixLimitOwner::Group(name.clone()),
                         );
-                        let outcome = self
-                            .apply_peer_group_change_owned(
+                        let outcome = boxed(|| {
+                            self.apply_peer_group_change_owned(
                                 ConfigEvent::DeletePeerGroup { name, ack: None },
                                 Vec::new(),
                             )
-                            .await;
+                        })
+                        .await;
                         if matches!(&outcome, OwnedCatalogMutationOutcome::Success)
                             && let Some(limit) = limit
                         {
@@ -3155,100 +3156,120 @@ impl PeerManager {
                         peer_group,
                     } => {
                         let peer = PeerKey::new(address, interface.clone());
-                        self.apply_peer_group_change_owned(
-                            ConfigEvent::SetNeighborPeerGroup {
-                                address,
-                                interface,
-                                peer_group,
-                                ack: None,
-                            },
-                            vec![peer],
-                        )
+                        boxed(|| {
+                            self.apply_peer_group_change_owned(
+                                ConfigEvent::SetNeighborPeerGroup {
+                                    address,
+                                    interface,
+                                    peer_group,
+                                    ack: None,
+                                },
+                                vec![peer],
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::ClearNeighborPeerGroup { address, interface } => {
                         let peer = PeerKey::new(address, interface.clone());
-                        self.apply_peer_group_change_owned(
-                            ConfigEvent::ClearNeighborPeerGroup {
-                                address,
-                                interface,
-                                ack: None,
-                            },
-                            vec![peer],
-                        )
+                        boxed(|| {
+                            self.apply_peer_group_change_owned(
+                                ConfigEvent::ClearNeighborPeerGroup {
+                                    address,
+                                    interface,
+                                    ack: None,
+                                },
+                                vec![peer],
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::SetPolicy { name, definition } => {
-                        self.apply_policy_change_owned(
-                            ConfigEvent::SetPolicy {
-                                name,
-                                definition: *definition,
-                                ack: None,
-                            },
-                            None,
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::SetPolicy {
+                                    name,
+                                    definition: *definition,
+                                    ack: None,
+                                },
+                                None,
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::SetPolicies { definitions } => {
-                        self.apply_policy_changes_owned(definitions).await
+                        boxed(|| self.apply_policy_changes_owned(definitions)).await
                     }
                     OwnedCatalogMutation::DeletePolicy { name } => {
-                        self.apply_policy_change_owned(
-                            ConfigEvent::DeletePolicy { name, ack: None },
-                            None,
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::DeletePolicy { name, ack: None },
+                                None,
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::SetNeighborSet { name, definition } => {
-                        self.apply_policy_change_owned(
-                            ConfigEvent::SetNeighborSet {
-                                name,
-                                definition,
-                                ack: None,
-                            },
-                            None,
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::SetNeighborSet {
+                                    name,
+                                    definition,
+                                    ack: None,
+                                },
+                                None,
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::DeleteNeighborSet { name } => {
-                        self.apply_policy_change_owned(
-                            ConfigEvent::DeleteNeighborSet { name, ack: None },
-                            None,
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::DeleteNeighborSet { name, ack: None },
+                                None,
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::SetGlobalImportChain { policy_names } => {
-                        self.apply_policy_change_owned(
-                            ConfigEvent::SetGlobalImportChain {
-                                policy_names,
-                                ack: None,
-                            },
-                            None,
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::SetGlobalImportChain {
+                                    policy_names,
+                                    ack: None,
+                                },
+                                None,
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::SetGlobalExportChain { policy_names } => {
-                        self.apply_policy_change_owned(
-                            ConfigEvent::SetGlobalExportChain {
-                                policy_names,
-                                ack: None,
-                            },
-                            None,
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::SetGlobalExportChain {
+                                    policy_names,
+                                    ack: None,
+                                },
+                                None,
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::ClearGlobalImportChain => {
-                        self.apply_policy_change_owned(
-                            ConfigEvent::ClearGlobalImportChain { ack: None },
-                            None,
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::ClearGlobalImportChain { ack: None },
+                                None,
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::ClearGlobalExportChain => {
-                        self.apply_policy_change_owned(
-                            ConfigEvent::ClearGlobalExportChain { ack: None },
-                            None,
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::ClearGlobalExportChain { ack: None },
+                                None,
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::SetNeighborImportChain {
@@ -3257,15 +3278,17 @@ impl PeerManager {
                         policy_names,
                     } => {
                         let peer = PeerKey::new(address, interface.clone());
-                        self.apply_policy_change_owned(
-                            ConfigEvent::SetNeighborImportChain {
-                                address,
-                                interface,
-                                policy_names,
-                                ack: None,
-                            },
-                            Some(vec![peer]),
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::SetNeighborImportChain {
+                                    address,
+                                    interface,
+                                    policy_names,
+                                    ack: None,
+                                },
+                                Some(vec![peer]),
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::SetNeighborExportChain {
@@ -3274,39 +3297,45 @@ impl PeerManager {
                         policy_names,
                     } => {
                         let peer = PeerKey::new(address, interface.clone());
-                        self.apply_policy_change_owned(
-                            ConfigEvent::SetNeighborExportChain {
-                                address,
-                                interface,
-                                policy_names,
-                                ack: None,
-                            },
-                            Some(vec![peer]),
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::SetNeighborExportChain {
+                                    address,
+                                    interface,
+                                    policy_names,
+                                    ack: None,
+                                },
+                                Some(vec![peer]),
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::ClearNeighborImportChain { address, interface } => {
                         let peer = PeerKey::new(address, interface.clone());
-                        self.apply_policy_change_owned(
-                            ConfigEvent::ClearNeighborImportChain {
-                                address,
-                                interface,
-                                ack: None,
-                            },
-                            Some(vec![peer]),
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::ClearNeighborImportChain {
+                                    address,
+                                    interface,
+                                    ack: None,
+                                },
+                                Some(vec![peer]),
+                            )
+                        })
                         .await
                     }
                     OwnedCatalogMutation::ClearNeighborExportChain { address, interface } => {
                         let peer = PeerKey::new(address, interface.clone());
-                        self.apply_policy_change_owned(
-                            ConfigEvent::ClearNeighborExportChain {
-                                address,
-                                interface,
-                                ack: None,
-                            },
-                            Some(vec![peer]),
-                        )
+                        boxed(|| {
+                            self.apply_policy_change_owned(
+                                ConfigEvent::ClearNeighborExportChain {
+                                    address,
+                                    interface,
+                                    ack: None,
+                                },
+                                Some(vec![peer]),
+                            )
+                        })
                         .await
                     }
                 };
@@ -3575,8 +3604,8 @@ impl PeerManager {
                 current_static_keyrings,
                 reply,
             } => {
-                let result = self
-                    .apply_tcp_ao_rotation(
+                let result = boxed(|| {
+                    self.apply_tcp_ao_rotation(
                         generation,
                         operation,
                         &listener_keys,
@@ -3584,7 +3613,8 @@ impl PeerManager {
                         &static_keyrings,
                         &current_static_keyrings,
                     )
-                    .await;
+                })
+                .await;
                 let _ = reply.send(result);
             }
             PeerManagerCommand::PreflightTcpAoRotation {
@@ -3596,8 +3626,8 @@ impl PeerManager {
                 current_static_keyrings,
                 reply,
             } => {
-                let result = self
-                    .preflight_tcp_ao_rotation(
+                let result = boxed(|| {
+                    self.preflight_tcp_ao_rotation(
                         generation,
                         operation,
                         &listener_keys,
@@ -3605,7 +3635,8 @@ impl PeerManager {
                         &static_keyrings,
                         &current_static_keyrings,
                     )
-                    .await;
+                })
+                .await;
                 let _ = reply.send(result);
             }
             PeerManagerCommand::MarkTcpAoRotationFailed {
@@ -3887,10 +3918,10 @@ impl PeerManager {
             return;
         }
         if self.unnumbered_reconcile_due() {
-            self.reconcile_unnumbered().await;
+            boxed(|| self.reconcile_unnumbered()).await;
         }
         if self.conditional_reconcile_pending && !self.config_snapshot_staged {
-            self.reconcile_conditional_advertisements().await;
+            boxed(|| self.reconcile_conditional_advertisements()).await;
         }
     }
 
@@ -4000,7 +4031,7 @@ impl PeerManager {
         reason = "peer manager run loop centralizes command, notification, and reload orchestration"
     )]
     pub async fn run(mut self) {
-        if let Err(error) = self.publish_initial_configured_owners().await {
+        if let Err(error) = boxed(|| self.publish_initial_configured_owners()).await {
             error!(%error, "initial configured-owner publication failed");
             return;
         }
@@ -4409,7 +4440,7 @@ impl PeerManager {
                     // The BMP sampling waits, each bounded by
                     // PEER_QUERY_TIMEOUT, do not drive deferred admission.
                     self.deferred_rib.send_if_granted();
-                    self.emit_periodic_bmp_stats().await;
+                    boxed(|| self.emit_periodic_bmp_stats()).await;
                 }
                 () = async move {
                     if let Some(deadline) = max_prefix_restart_deadline {
@@ -4418,7 +4449,7 @@ impl PeerManager {
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    self.handle_due_max_prefix_restarts().await;
+                    boxed(|| self.handle_due_max_prefix_restarts()).await;
                 }
                 () = async move {
                     if let Some(deadline) = conditional_retry_at {
