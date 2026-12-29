@@ -585,18 +585,13 @@ fn clean_import_still_explains_open_capability_changes() {
         for note in json["defaults"].as_array().unwrap() {
             assert!(text.contains(note.as_str().unwrap()));
         }
-        for term in ["MED across", "Extended Next Hop", "graceful_restart"] {
+        for term in ["MED across", "Extended Next Hop"] {
             assert!(text.contains(term), "{text}");
         }
         if format != SourceFormat::Bird {
             assert!(text.contains("FQDN"), "{text}");
         }
-        if format == SourceFormat::Frr {
-            assert!(text.contains("split horizon"), "{text}");
-        }
-        if format == SourceFormat::Gobgp {
-            assert!(text.contains("enhanced route refresh"), "{text}");
-        } else {
+        if format != SourceFormat::Gobgp {
             assert!(text.contains("helper-only GR"), "{text}");
             assert!(text.contains("llgr_stale_time"), "{text}");
         }
@@ -648,7 +643,6 @@ fn defaults_bird_resolves_route_server_switches_independently() {
         "third-party next hop",
         "one hop",
         "IGP cost",
-        "send_hold_time",
         "Extended Message",
         "BIRD 2 block",
         "unresolved switch",
@@ -683,7 +677,12 @@ fn defaults_frr_profile_respects_explicit_timers() {
             assert_eq!(doc["global"]["ebgp_requires_policy"].as_bool(), Some(true));
             let text = result.report.render_text();
             assert_eq!(text.contains("software-version"), profile == "datacenter");
-            for term in ["75%", "older path", "third-party next hop", "Paths-Limit"] {
+            for term in [
+                "75%",
+                "older path",
+                "third-party next hop",
+                "Add-Path receive",
+            ] {
                 assert!(text.contains(term), "{text}");
             }
         }
@@ -750,7 +749,6 @@ max-prefixes = 3
     let text = result.report.render_text();
     for term in [
         "destination AS",
-        "send_hold_time",
         "different first AS",
         "older path",
         "received paths",
@@ -5959,4 +5957,401 @@ fn frr_restart_timers_reach_a_member_that_overrides_a_disabled_group() {
         doc["neighbors"][0]["graceful_restart"].as_bool(),
         Some(true)
     );
+}
+
+#[test]
+fn frr_emits_honor_graceful_shutdown_and_keeps_it_format_specific() {
+    let frr = import_source(SourceFormat::Frr, "frr.conf", CLEAN_FRR).unwrap();
+    let doc: toml::Value = toml::from_str(&frr.config_toml).unwrap();
+    assert_eq!(
+        doc["global"]["honor_graceful_shutdown"].as_bool(),
+        Some(true)
+    );
+    let bird = "router id 192.0.2.10;\n\
+                protocol bgp p { local as 65000; neighbor 192.0.2.1 as 65001; ipv4; }";
+    let bird = import_source(SourceFormat::Bird, "bird.conf", bird).unwrap();
+    assert!(!bird.config_toml.contains("honor_graceful_shutdown"));
+    let gobgp = "[global.config]\nas = 65000\nrouter-id = \"192.0.2.10\"\n\
+                 [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.1\"\npeer-as = 65001\n";
+    let gobgp = import_source(SourceFormat::Gobgp, "go.toml", gobgp).unwrap();
+    assert!(!gobgp.config_toml.contains("honor_graceful_shutdown"));
+}
+
+/// A minimal source with `lines` in its one BGP peer.
+fn one_peer(format: SourceFormat, lines: &str) -> String {
+    match format {
+        SourceFormat::Frr => format!(
+            "router bgp 65000\n bgp router-id 192.0.2.10\n neighbor 192.0.2.2 remote-as 65001\n\
+             {lines}"
+        ),
+        SourceFormat::Bird => format!(
+            "router id 192.0.2.10;\nprotocol bgp edge {{\n local as 65000;\n \
+             neighbor 192.0.2.2 as 65001;\n ipv4 {{ import all; export all; }};\n{lines}}}\n"
+        ),
+        SourceFormat::Gobgp => format!(
+            "[global.config]\nas = 65000\nrouter-id = \"192.0.2.10\"\n[[neighbors]]\n\
+             [neighbors.config]\nneighbor-address = \"192.0.2.2\"\npeer-as = 65001\n{lines}"
+        ),
+    }
+}
+
+#[test]
+fn skipped_lines_name_the_setting_to_use() {
+    use SourceFormat::{Bird, Frr, Gobgp};
+    for (format, lines, expected) in [
+        (
+            Frr,
+            "neighbor 192.0.2.2 route-server-client",
+            "unless the received one is on the client's subnet",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 remove-private-AS",
+            "remove_private_as = \"remove\"",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 remove-private-AS all",
+            "remove_private_as = \"all\"",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 remove-private-AS all replace-AS",
+            "remove_private_as = \"replace\" by",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 remove-private-AS replace-AS",
+            "mix private and public ASNs",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 maximum-prefix-out 50",
+            "max_prefixes_out_ipv4_unicast = 50",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 addpath-tx-all-paths",
+            "leave send_max out",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 addpath-tx-best-selected 1",
+            "send_max = 2",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 addpath-rx-paths-limit 4",
+            "receive_max = 4",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 advertisement-interval 30",
+            "pace changes at the source",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 capability software-version",
+            "does not send this capability",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 graceful-restart-helper",
+            "leave graceful_restart on",
+        ),
+        (Frr, "neighbor 192.0.2.2 graceful-shutdown", "rbgp gshut"),
+        (
+            Frr,
+            "bgp graceful-shutdown",
+            "does not send LOCAL_PREF 0 to iBGP peers",
+        ),
+        (Frr, "bgp deterministic-med", "in any order of arrival"),
+        (Frr, "no bgp enforce-first-as", "route_server_client"),
+        (Frr, "no bgp reject-as-sets", "AS_SET as withdrawn"),
+        (
+            Frr,
+            "bgp bestpath med missing-as-worst",
+            "set MED 4294967295",
+        ),
+        (
+            Frr,
+            "bgp bestpath med confed missing-as-worst",
+            "set MED 4294967295",
+        ),
+        (
+            Bird,
+            "startup hold time 60;",
+            "waits a fixed 240 s for the peer's OPEN",
+        ),
+        (Bird, "min hold time 30;", "set min_hold_time"),
+        (Bird, "min keepalive time 10;", "three times this value"),
+        (Bird, "allow as sets on;", "AS_SET as withdrawn"),
+        (Bird, "prefer older on;", "never age"),
+        (Bird, "default bgp_med 100;", "!exists route.med"),
+        (Bird, "med metric off;", "compares MED across all"),
+        (Bird, "path metric off;", "always compares AS path length"),
+        (Bird, "igp metric on;", "ignores IGP cost"),
+        (Bird, "graceful restart aware;", "leave graceful_restart on"),
+        (Bird, "graceful restart time 300;", "set gr_restart_time"),
+        (
+            Bird,
+            "max graceful restart time 300;",
+            "set gr_peer_restart_time_max",
+        ),
+        (Bird, "min graceful restart time 30;", "no lower bound"),
+        (Bird, "long lived stale time 600;", "llgr_stale_time > 0"),
+        (
+            Bird,
+            "enable extended messages off;",
+            "always offers this capability",
+        ),
+        (Bird, "require enhanced route refresh;", "cannot require it"),
+        (
+            Bird,
+            "advertise hostname on;",
+            "does not send or require a hostname",
+        ),
+        (
+            Bird,
+            "flow4 { import all; };",
+            "needs a covering unicast route",
+        ),
+        (
+            Bird,
+            "ipv6 { export limit 10 action block; };",
+            "max_prefixes_out_ipv6_unicast",
+        ),
+        (
+            Gobgp,
+            "remove-private-as = \"all\"",
+            "leaves route-server clients alone",
+        ),
+        (
+            Gobgp,
+            "send-software-version = true",
+            "does not send this capability",
+        ),
+        (
+            Gobgp,
+            "[neighbors.add-paths.config]\nsend-max = 4",
+            "GoBGP takes the best send-max paths, then",
+        ),
+        (
+            Gobgp,
+            "[[neighbors.afi-safis]]\n[neighbors.afi-safis.config]\nafi-safi-name = \"rtc\"",
+            "withholds ordinary unicast",
+        ),
+        (
+            Gobgp,
+            "[[neighbors.afi-safis]]\n[neighbors.afi-safis.config]\nafi-safi-name = \"ipv4-unicast\"\n[neighbors.afi-safis.prefix-limit.config]\nmax-prefixes = 5\nrestart-timer = 60",
+            "max_prefix_restart_seconds",
+        ),
+        (
+            Gobgp,
+            "[global.route-selection-options.config]\nignore-as-path-length = true",
+            "always compares AS path length",
+        ),
+        (
+            Gobgp,
+            "[[rpki-servers]]",
+            "Valid above NotFound above Invalid",
+        ),
+    ] {
+        let report = import_source(
+            format,
+            "router.conf",
+            &one_peer(format, &format!("{lines}\n")),
+        )
+        .unwrap()
+        .report;
+        let [skip] = report.skipped.as_slice() else {
+            panic!("{lines}: expected one entry, got {:?}", report.skipped);
+        };
+        assert!(
+            skip.guidance.contains(expected),
+            "{lines}: {}",
+            skip.guidance
+        );
+        assert_eq!(report.exit_code, 2, "{lines}");
+    }
+}
+
+#[test]
+fn settings_equal_to_rustbgpd_are_clean() {
+    use SourceFormat::{Bird, Frr, Gobgp};
+    for (format, lines) in [
+        (
+            Frr,
+            "bgp always-compare-med\nbgp enforce-first-as\nbgp reject-as-sets\n\
+             bgp bestpath compare-routerid\nno bgp graceful-shutdown\n\
+             bgp route-reflector allow-outbound-policy\n\
+             no neighbor 192.0.2.2 capability fqdn\n\
+             no neighbor 192.0.2.2 capability software-version\n\
+             neighbor 192.0.2.2 advertisement-interval 0\n\
+             neighbor 192.0.2.2 disable-addpath-rx\n",
+        ),
+        (
+            Bird,
+            "med metric;\npath metric on;\nigp metric off;\nprefer older off;\n\
+             allow as sets off;\nenable route refresh on;\nenable enhanced route refresh;\n\
+             enable extended messages yes;\nenable as4;\nrequire as4 no;\ncapabilities on;\n\
+             advertise hostname off;\nlong lived graceful restart off;\n",
+        ),
+        (
+            Gobgp,
+            "send-software-version = false\n[neighbors.timers.config]\nminimum-advertisement-interval = 30\n",
+        ),
+    ] {
+        let report = import_source(format, "router.conf", &one_peer(format, lines))
+            .unwrap()
+            .report;
+        assert_eq!(
+            report.exit_code, 0,
+            "{:?} {:?}",
+            report.skipped, report.warnings
+        );
+    }
+}
+
+#[test]
+fn frr_reflected_route_map_guidance_only_where_frr_ignores_changes() {
+    let source = "router bgp 65000\n bgp router-id 192.0.2.10\n\
+                  neighbor PE peer-group\nneighbor PE remote-as 65000\n\
+                  neighbor 192.0.2.2 peer-group PE\n\
+                  neighbor 192.0.2.3 remote-as 65000\n\
+                  neighbor 192.0.2.4 remote-as 65001\n\
+                  neighbor PE route-map CLIENTS out\n\
+                  neighbor 192.0.2.3 route-map CORE out\n\
+                  neighbor 192.0.2.4 route-map EDGE out\n\
+                  neighbor PE route-map CLIENTS in\n\
+                  neighbor PE route-reflector-client\n";
+    let flagged = |source: &str| {
+        let report = import_source(SourceFormat::Frr, "frr.conf", source)
+            .unwrap()
+            .report;
+        report
+            .skipped
+            .iter()
+            .filter(|skip| {
+                skip.guidance
+                    .contains("ignores this map's attribute changes")
+            })
+            .map(|skip| skip.line.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(flagged(source), [8, 9], "group and non-client iBGP peer");
+    assert!(flagged(&source.replace("neighbor PE route-reflector-client\n", "")).is_empty());
+    assert!(
+        flagged(&format!(
+            "{source}bgp route-reflector allow-outbound-policy\n"
+        ))
+        .is_empty()
+    );
+}
+
+#[test]
+fn frr_stalepath_time_also_bounds_the_outage() {
+    let source = one_peer(
+        SourceFormat::Frr,
+        "bgp graceful-restart stalepath-time 200\n",
+    );
+    let imported = import_source(SourceFormat::Frr, "frr.conf", &source).unwrap();
+    let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
+    for key in ["gr_peer_restart_time_max", "gr_stale_routes_time"] {
+        assert_eq!(doc["neighbors"][0][key].as_integer(), Some(200), "{key}");
+    }
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn frr_rpki_block_is_one_entry() {
+    let source = format!(
+        "rpki\n rpki polling_period 300\n rpki cache tcp 192.0.2.50 3323 preference 1\nexit\n!\n{}",
+        one_peer(SourceFormat::Frr, "")
+    );
+    let report = import_source(SourceFormat::Frr, "frr.conf", &source)
+        .unwrap()
+        .report;
+    let [skip] = report.skipped.as_slice() else {
+        panic!("{:?}", report.skipped);
+    };
+    assert_eq!(skip.line, Some(1));
+    assert!(skip.guidance.contains("before LOCAL_PREF"));
+}
+
+#[test]
+fn default_summaries_follow_the_role_and_stay_short() {
+    let frr = |lines: &str| {
+        one_peer(
+            SourceFormat::Frr,
+            &format!("neighbor 192.0.2.2 maximum-prefix 9\n{lines}"),
+        )
+    };
+    let bird = "router id 192.0.2.10;\n\
+        protocol bgp a { local as 65000; neighbor 192.0.2.2 as 65001; rs client; ipv4 { import limit 9; }; }\n\
+        protocol bgp b { local as 65000; neighbor 192.0.2.3 as 65000; interpret communities off; ipv4; }\n";
+    let gobgp = one_peer(
+        SourceFormat::Gobgp,
+        "[[neighbors.afi-safis]]\n[neighbors.afi-safis.config]\nafi-safi-name = \"ipv4-unicast\"\n\
+         [neighbors.afi-safis.prefix-limit.config]\nmax-prefixes = 9\n\
+         [[neighbors]]\n[neighbors.config]\nneighbor-address = \"192.0.2.3\"\npeer-as = 65000\n\
+         [neighbors.route-reflector.config]\nroute-reflector-client = true\n",
+    );
+    let rr = |family: &str| {
+        frr(&format!(
+            "no bgp default ipv4-unicast\nneighbor 192.0.2.3 remote-as 65000\n\
+             address-family {family}\n neighbor 192.0.2.3 activate\n \
+             neighbor 192.0.2.3 route-reflector-client\nexit-address-family\n"
+        ))
+    };
+    let migration = "docs/cookbook/route-server-migration.md";
+    for (format, source, guide, own) in [
+        (SourceFormat::Frr, frr(""), migration, "BLACKHOLE"),
+        (
+            SourceFormat::Frr,
+            frr("neighbor 192.0.2.2 route-server-client\n"),
+            migration,
+            "OV_INVALID",
+        ),
+        (
+            SourceFormat::Frr,
+            rr("ipv4 unicast"),
+            "docs/cookbook/route-reflector.md",
+            "unreachable next hop",
+        ),
+        (
+            SourceFormat::Frr,
+            rr("ipv4 vpn"),
+            "docs/cookbook/l3vpn-route-reflector.md",
+            "unreachable next hop",
+        ),
+        (
+            SourceFormat::Frr,
+            rr("l2vpn evpn"),
+            "docs/cookbook/evpn-fabric-rr.md",
+            "unreachable next hop",
+        ),
+        (SourceFormat::Bird, bird.to_owned(), migration, "OV_INVALID"),
+        (
+            SourceFormat::Gobgp,
+            gobgp,
+            "docs/cookbook/route-reflector.md",
+            "ORIGINATOR_ID",
+        ),
+    ] {
+        let report = import_source(format, "router.conf", &source)
+            .unwrap()
+            .report;
+        let has = |text: &str| report.defaults.iter().any(|note| note.contains(text));
+        assert_eq!(report.guide, guide);
+        assert!(has(own), "{guide}: {:?}", report.defaults);
+        assert_eq!(has("OV_INVALID"), own == "OV_INVALID");
+        assert_eq!(has("unreachable next hop"), own == "unreachable next hop");
+        assert!(report.defaults.len() <= 8, "{:?}", report.defaults);
+        // All three count a missing MED as zero, and both sides drop a learned
+        // MED toward an ordinary eBGP peer.
+        assert!(!has("missing MED") && !has("learned MED"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert!(root.join(guide).is_file(), "{guide}");
+    }
 }

@@ -17,6 +17,8 @@ listen_port = 179
 # permit-all instead. Startup-only: changing it needs a daemon restart, not
 # a reload.
 ebgp_requires_policy = true
+# FRR lowers LOCAL_PREF to zero on eBGP routes carrying GRACEFUL_SHUTDOWN.
+honor_graceful_shutdown = true
 
 # Local management surface (`rbgp` over UDS, file-permission gated) —
 # the generated gRPC settings below are self-contained. Add

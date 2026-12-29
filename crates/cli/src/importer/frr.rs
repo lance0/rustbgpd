@@ -141,6 +141,10 @@ struct ParseState {
     /// Neighbor keys whose family state was changed by a member-level command
     /// since the last bind.
     touched: HashSet<String>,
+    /// Outbound route-maps: the index in `Model::skips`, and the peer or group.
+    out_route_maps: Vec<(usize, String)>,
+    /// `bgp route-reflector allow-outbound-policy`.
+    allow_outbound_policy: bool,
 }
 
 impl ParseState {
@@ -172,6 +176,8 @@ pub fn parse(input: &str) -> Model {
         peers: HashMap::new(),
         rr_clients: HashSet::new(),
         touched: HashSet::new(),
+        out_route_maps: Vec::new(),
+        allow_outbound_policy: false,
     };
 
     for (idx, raw) in input.lines().enumerate() {
@@ -328,6 +334,11 @@ pub fn parse(input: &str) -> Model {
             }
             continue;
         }
+        if text == "rpki" || text.starts_with("rpki ") {
+            skip(&mut model, line, text.to_owned(), super::RPKI_GUIDANCE);
+            swallow_top = true; // the indented cache lines belong to this entry
+            continue;
+        }
         if BENIGN_TOP.iter().any(|p| text.starts_with(p)) {
             continue;
         }
@@ -359,7 +370,33 @@ pub fn parse(input: &str) -> Model {
     }
 
     finalize_families(&mut model, &state);
+    note_reflected_route_maps(&mut model, &state);
     model
+}
+
+/// By default FRR applies only the filtering of an outbound route-map to
+/// reflected routes, not its attribute changes.
+fn note_reflected_route_maps(model: &mut Model, state: &ParseState) {
+    if state.allow_outbound_policy || state.rr_clients.is_empty() {
+        return;
+    }
+    let local = model.local_asn.map(RemoteAsn::Number);
+    for (index, peer) in &state.out_route_maps {
+        let ibgp = model.neighbors.iter().any(|neighbor| {
+            let group = model
+                .groups
+                .iter()
+                .find(|group| neighbor.peer_group.as_ref() == Some(&group.name));
+            (neighbor.address == *peer || group.is_some_and(|group| group.name == *peer))
+                && neighbor
+                    .remote_asn
+                    .or_else(|| group.and_then(|group| group.remote_asn))
+                    == local
+        });
+        if ibgp {
+            RR_ROUTE_MAP.clone_into(&mut model.skips[*index].guidance);
+        }
+    }
 }
 
 fn is_bgp_root_command(text: &str) -> bool {
@@ -583,7 +620,13 @@ fn skip(model: &mut Model, line: usize, mut stanza: String, guidance: impl Into<
 }
 
 /// Reflection and graceful restart settings of the instance.
-fn reflector_line(model: &mut Model, line: usize, text: &str, words: &[&str]) -> bool {
+fn reflector_line(
+    model: &mut Model,
+    state: &mut ParseState,
+    line: usize,
+    text: &str,
+    words: &[&str],
+) -> bool {
     match words {
         ["bgp", "cluster-id", id] => model.cluster_id = Some((*id).to_owned()),
         ["no", "bgp", "cluster-id", ..] => model.cluster_id = None,
@@ -597,8 +640,13 @@ fn reflector_line(model: &mut Model, line: usize, text: &str, words: &[&str]) ->
             model,
             line,
             text.to_owned(),
-            "rustbgpd always reflects between clients and cannot turn this off",
+            "rustbgpd always reflects between clients; to stop it, add a community to client \
+             routes in import policy and deny that community in export policy to clients",
         ),
+        ["bgp", "route-reflector", "allow-outbound-policy"] => state.allow_outbound_policy = true,
+        ["no", "bgp", "route-reflector", "allow-outbound-policy"] => {
+            state.allow_outbound_policy = false;
+        }
         ["no", "bgp", "retain", "route-target", "all"] => skip(
             model,
             line,
@@ -627,11 +675,13 @@ fn reflector_line(model: &mut Model, line: usize, text: &str, words: &[&str]) ->
 fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: &mut ParseState) {
     let words: Vec<&str> = text.split_whitespace().collect();
 
-    if let Some(rest) = text.strip_prefix("neighbor ") {
+    if let Some(rest) = text.strip_prefix("neighbor ")
+        && !matches_rustbgpd(&words)
+    {
         neighbor_line(model, line, text, rest, af, state);
         return;
     }
-    if reflector_line(model, line, text, &words) {
+    if reflector_line(model, state, line, text, &words) || matches_rustbgpd(&words) {
         return;
     }
     match words.as_slice() {
@@ -708,7 +758,51 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
         );
         return;
     }
-    skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
+    skip(model, line, text.to_owned(), bgp_guidance(&words));
+}
+
+/// Settings that ask for what rustbgpd always does. No report entry.
+fn matches_rustbgpd(words: &[&str]) -> bool {
+    matches!(
+        words,
+        [
+            "bgp",
+            "always-compare-med" | "enforce-first-as" | "reject-as-sets"
+        ] | ["bgp", "bestpath", "compare-routerid"]
+            | ["no", "bgp", "graceful-shutdown"]
+            | [
+                "no",
+                "neighbor",
+                _,
+                "capability",
+                "fqdn" | "software-version",
+                ..
+            ]
+            | ["neighbor", _, "advertisement-interval", "0"]
+            | ["neighbor", _, "disable-addpath-rx"]
+    )
+}
+
+fn bgp_guidance(words: &[&str]) -> &'static str {
+    match words {
+        ["bgp", "graceful-shutdown"] => GRACEFUL_SHUTDOWN,
+        ["bgp", "deterministic-med"] => {
+            "rustbgpd compares MED across all neighboring ASes, in any order of arrival"
+        }
+        ["no", "bgp", "enforce-first-as"] => {
+            "rustbgpd treats an eBGP route with another first AS as withdrawn; only role = \
+             \"route_server_client\", for a session to a route server, turns this check off"
+        }
+        ["no", "bgp", "reject-as-sets"] => {
+            "rustbgpd treats a route with an AS_SET as withdrawn and has no switch to accept it; \
+             replace such aggregates with ordinary AS sequences"
+        }
+        ["bgp", "bestpath", "med", options @ ..] if options.contains(&"missing-as-worst") => {
+            "rustbgpd counts a missing MED as zero; in import policy, set MED 4294967295 on \
+             routes without one (`!exists route.med`)"
+        }
+        _ => GENERIC_GUIDANCE,
+    }
 }
 
 fn canonical_peer_key(peer: &str) -> String {
@@ -1051,25 +1145,101 @@ fn neighbor_line(
         ["graceful-restart-disable"] => {
             entry(model, state, &peer, line).graceful_restart(Some(false));
         }
-        ["graceful-restart-helper"] => skip(
+        ["graceful-restart-helper"] => skip(model, line, text.to_owned(), super::HELPER_GUIDANCE),
+        ["route-server-client"] => {
+            model.route_server = true;
+            skip(model, line, text.to_owned(), RS_CLIENT);
+        }
+        ["local-role", "rs-server", "strict-mode"] => {
+            model.route_server = true;
+            skip(model, line, text.to_owned(), RS_STRICT);
+        }
+        ["local-role", "rs-server"] => {
+            model.route_server = true;
+            skip(model, line, text.to_owned(), RS_ROLE);
+        }
+        ["capability", "fqdn" | "software-version", ..] => skip(
             model,
             line,
             text.to_owned(),
-            "rustbgpd has no helper-only mode; set graceful_restart by hand",
+            "rustbgpd does not send this capability",
         ),
-        ["route-server-client"] => skip(model, line, text.to_owned(), RS_CLIENT),
-        ["local-role", "rs-server", "strict-mode"] => {
-            skip(model, line, text.to_owned(), RS_STRICT);
+        ["graceful-shutdown"] => skip(model, line, text.to_owned(), GRACEFUL_SHUTDOWN),
+        ["advertisement-interval", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd has no advertisement interval; pace changes at the source if a receiver \
+             depends on the delay",
+        ),
+        ["remove-private-AS", options @ ..] => {
+            let guidance = match options {
+                [] => "set remove_private_as = \"remove\" by hand",
+                ["all"] => "set remove_private_as = \"all\" by hand",
+                ["all", "replace-AS"] => "set remove_private_as = \"replace\" by hand",
+                _ => {
+                    "remove_private_as = \"replace\" also changes paths that mix private and \
+                     public ASNs; set it by hand if that is acceptable"
+                }
+            };
+            let guidance = format!(
+                "{guidance}. It has no effect with route_server_client = true, where FRR does \
+                 remove private ASNs"
+            );
+            skip(model, line, text.to_owned(), guidance);
         }
-        ["local-role", "rs-server"] => skip(model, line, text.to_owned(), RS_ROLE),
+        ["maximum-prefix-out", limit] if matches!(af, None | Some(Af::V4 | Af::V6)) => {
+            let family = if matches!(af, Some(Af::V6)) {
+                "ipv6"
+            } else {
+                "ipv4"
+            };
+            let guidance = format!(
+                "set max_prefixes_out_{family}_unicast = {limit} by hand; like FRR, it withholds \
+                 the excess and keeps the session"
+            );
+            skip(model, line, text.to_owned(), guidance);
+        }
+        ["addpath-tx-all-paths"] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "set send = true in [neighbors.add_path] and leave send_max out",
+        ),
+        ["addpath-tx-best-selected", count] => {
+            let guidance = match count.parse::<u32>() {
+                // FRR sends the best path as well as this many others.
+                Ok(count) => format!(
+                    "set send = true and send_max = {} in [neighbors.add_path]; FRR sends the \
+                     best path plus {count}, and send_max counts all of them",
+                    count.saturating_add(1)
+                ),
+                Err(_) => GENERIC_GUIDANCE.to_owned(),
+            };
+            skip(model, line, text.to_owned(), guidance);
+        }
+        ["addpath-rx-paths-limit", limit] => skip(
+            model,
+            line,
+            text.to_owned(),
+            format!("set receive = true and receive_max = {limit} in [neighbors.add_path]"),
+        ),
         ["soft-reconfiguration", "inbound"] => {
             skip(model, line, text.to_owned(), super::RETAIN_GUIDANCE);
         }
         ["maximum-prefix", ..] => {
             apply_maximum_prefix(model, state, line, text, &peer, af, &attr[1..]);
         }
+        ["route-map", ..] => {
+            if attr.last() == Some(&"out") {
+                state
+                    .out_route_maps
+                    .push((model.skips.len(), canonical_peer_key(&peer)));
+            }
+            skip(model, line, text.to_owned(), RPOL_GUIDANCE);
+        }
         [
-            "route-map" | "prefix-list" | "filter-list" | "distribute-list" | "unsuppress-map",
+            "prefix-list" | "filter-list" | "distribute-list" | "unsuppress-map",
             ..,
         ] => {
             skip(model, line, text.to_owned(), RPOL_GUIDANCE);
@@ -1078,10 +1248,16 @@ fn neighbor_line(
     }
 }
 
-const RS_CLIENT: &str = "set route_server_client = true before enabling exports; this applies \
-    across families and does not negotiate a BGP Role. FRR relays control communities \
-    between clients; set rs_control_communities = false for transparent relay. Unlike FRR, rustbgpd preserves \
-    MED and next hop toward clients even for routes from non-clients";
+const RS_CLIENT: &str = "set route_server_client = true and rs_control_communities = false before \
+    enabling exports; this applies across families and does not negotiate a BGP Role. For routes \
+    from a neighbor that is not a client, FRR drops a learned MED and sends its own next hop \
+    unless the received one is on the client's subnet; rustbgpd keeps both";
+const GRACEFUL_SHUTDOWN: &str = "use `rbgp gshut` (--all or --neighbor) at run time; it adds \
+    GRACEFUL_SHUTDOWN but, unlike FRR, does not send LOCAL_PREF 0 to iBGP peers, so set that in \
+    export policy";
+const RR_ROUTE_MAP: &str = "hand-translate to .rpol; see docs/reference/rpol-language.md. FRR \
+    ignores this map's attribute changes on routes reflected between iBGP peers, while rustbgpd \
+    applies them; limit those changes to routes with route-type other than internal";
 const RS_STRICT: &str = "set role = \"route_server\" and strict_role = true before enabling \
     exports; otherwise a peer without a Role can establish";
 const RS_ROLE: &str = "set role = \"route_server\" before enabling exports; keep strict_role \
