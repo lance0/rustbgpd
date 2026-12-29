@@ -84,6 +84,15 @@ def require(text, pattern, label):
         raise ValueError(f"no completed {label}")
 
 
+def require_count(text, pattern, label, minimum):
+    match = re.search(pattern, text, re.M)
+    if not match:
+        raise ValueError(f"no completed {label}")
+    count = int(match.group(1))
+    if count < minimum:
+        raise ValueError(f"{label}: {count} is below {minimum}")
+
+
 def promises():
     tests = defaultdict(set)
     rows = set()
@@ -306,6 +315,14 @@ def comparison_work(root, name):
 # Each driver must both exit successfully and report work. These run serially:
 # some need fixed subnets, and several observe restart and expiry deadlines.
 INTEROP = Path("tests/interop")
+# tests/interop/observer-histories/observe.py runs seeds 1-4. Each runs the
+# full 41-event matrix plus reconnect (seed 1), restart (seed 2) and 4 random
+# events. Every event settles once; each history also settles at startup and
+# inside gr, gr7 and late-evpn (twice), and seed 1's lag loop settles 27 times.
+# A slower machine can only add quiet points between those required settles.
+OBSERVER_QUIET_FLOOR = 4 * 41 + 2 + 4 * 4 + 4 * 5 + 27
+# invalid_cases() in tests/interop/flowspec-histories/run.py has 111 entries.
+FLOW_SPEC_INVALID_FLOOR = 111
 LABS = {
     "write-recovery": (["bash", HERE / "write-recovery.sh"], r"^\w+ points [1-9]\d* trials [1-9]\d* failures 0$"),
     "rrtransport": (["cargo", "run", "--locked", "-p", "rrtransport", "--", "smoke"],
@@ -315,7 +332,7 @@ LABS = {
     "everything-on": (["bash", INTEROP / "everything-on/run.sh"],
                       r'^[{]"seed": 1, "steps": 100, '),
     "observer-histories": (["bash", INTEROP / "everything-on/run.sh", "--observers"],
-                           r"^PASS observer histories=4 quiet_points=[1-9]\d* lag=1$"),
+                           r"^PASS observer histories=4 quiet_points=(\d+) lag=1$"),
     "operators-at-once": ([*PY, INTEROP / "operators-at-once/run.py", "--count", "32", "--jobs", "2"],
                           r"^PASS histories=32 "),
     "flowspec-controller": ([*PY, INTEROP / "flowspec-controller/run.py", "--count", "10"],
@@ -365,7 +382,7 @@ def lab(root, name, folder, images):
         if name.startswith("exchange-"):
             run(root / f"{name}-build.log", ["cargo", "build", "--locked", "-p", "rs-config-render"])
         command, marker = LABS[name]
-        if name == "flowspec-histories":
+        if name in ("flowspec-histories", "flowspec-controller"):
             command = [*command, "--bin-dir", str(folder)]
         log = root / f"{name}.log"
         if name == "documented-limits":
@@ -379,9 +396,13 @@ def lab(root, name, folder, images):
                 text = run(log, [*command, path, "--binary", folder / "rustbgpd"], env=env, seconds=480)
         else:
             text = run(log, command, env=env, seconds=1800)
-    require(text, marker, name)
+    if name == "observer-histories":
+        require_count(text, marker, name, OBSERVER_QUIET_FLOOR)
+    else:
+        require(text, marker, name)
     if name == "flowspec-histories":
-        require(text, r"^PREFLIGHT invalid=[1-9]\d* token=ok$", "FlowSpec input checks")
+        require_count(text, r"^PREFLIGHT invalid=(\d+) token=ok$", "FlowSpec input checks",
+                      FLOW_SPEC_INVALID_FLOOR)
         require(text, r"^PREFLIGHT limits=6 unchanged=3 streams=free$", "FlowSpec capacity checks")
     if name == "documented-limits":
         cases = {f"{path.name} {case}" for path in (INTEROP / name).glob("*.py")

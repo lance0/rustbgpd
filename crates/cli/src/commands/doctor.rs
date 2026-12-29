@@ -10163,13 +10163,24 @@ remote_asn = 65003
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn doctor_reports_a_full_table_even_when_the_listener_cannot_accept() {
+        let short = Duration::from_millis(100);
+        check_full_table_budget(short, short).await;
+        check_full_table_budget(Duration::from_secs(5), Duration::from_secs(2)).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_full_table_budget(read_budget: Duration, expected: Duration) {
         let dir = private_tempdir();
         let socket = dir.path().join("full.sock");
         let fixture = spawn_identity_fixture(&socket, 64, true).await;
         let addr = format!("unix://{}", socket.with_extension("ready").display());
         let bundle = dir.path().join("bundle.tar.gz");
+        let connection = connect(&addr, None).await;
+        // Only the stalled RPC uses virtual time, not child startup or UDS setup.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
         let code = run_with_deadlines(
-            connect(&addr, None).await,
+            connection,
             &DoctorOptions {
                 output: Some(&bundle),
                 log_file: None,
@@ -10178,13 +10189,20 @@ remote_asn = 65003
                 json: true,
                 pre_upgrade: None,
             },
-            Duration::from_millis(100),
+            read_budget,
             Duration::from_millis(100),
             Duration::ZERO,
             now_unix_seconds(),
         )
         .await
         .unwrap();
+        let elapsed = started.elapsed();
+        tokio::time::resume();
+        // Tokio rounds deadlines up to the next millisecond tick.
+        assert!(
+            (expected..=expected + Duration::from_millis(1)).contains(&elapsed),
+            "read budget {read_budget:?}: expected {expected:?}, observed {elapsed:?}"
+        );
         assert_eq!(code, 2);
         let files = extract_bundle(&bundle);
         let manifest: serde_json::Value =

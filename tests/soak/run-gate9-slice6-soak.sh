@@ -316,75 +316,79 @@ log "git_rev=$GIT_REV dirty=$GIT_DIRTY kernel=$KERNEL"
 log "tenant=$TENANT_CIDR dev=$TENANT_DEV vrf=$VRF_NAME l3vni=$L3VNI"
 
 log "warmup: waiting ${WARMUP_SEC}s for initial BGP + IP-VRF discovery"
-sleep "$WARMUP_SEC"
 
-next_sample_unix=$((START_UNIX + WARMUP_SEC))
-while [ "$(date +%s)" -lt "$END_UNIX" ]; do
-    NOW="$(date +%s)"
-    if [ "$NOW" -lt "$next_sample_unix" ]; then
-        delay=$((next_sample_unix - NOW))
-        if [ "$delay" -gt 1 ]; then
-            sleep $((delay - 1))
-        else
-            sleep 0.2
+gate9_soak_loop() {
+    sleep "$WARMUP_SEC"
+
+    next_sample_unix=$((START_UNIX + WARMUP_SEC))
+    while [ "$(date +%s)" -lt "$END_UNIX" ]; do
+        NOW="$(date +%s)"
+        if [ "$NOW" -lt "$next_sample_unix" ]; then
+            delay=$((next_sample_unix - NOW))
+            if [ "$delay" -gt 1 ]; then
+                sleep $((delay - 1))
+            else
+                sleep 0.2
+            fi
+            continue
         fi
-        continue
-    fi
-    ELAPSED="$((NOW - START_UNIX))"
+        ELAPSED="$((NOW - START_UNIX))"
 
-    # Sample. A failed scrape or extraction leaves NaN evidence in the CSV;
-    # the post-loop verdict treats any NaN as a failed run.
-    PE1_PROM=""
-    if ! PE1_PROM="$(prom_scrape "$PE1_NAME")"; then
-        churn_log "SAMPLE: prom_scrape failed for $PE1_NAME"
+        # Sample. A failed scrape or extraction leaves NaN evidence in the CSV;
+        # the post-loop verdict treats any NaN as a failed run.
         PE1_PROM=""
-    fi
-    PE1_RSS="$(container_rss_mb "$PE1_NAME" || echo "")"
-    PE2_RSS="$(container_rss_mb "$PE2_NAME" || echo "")"
-    PE1_INSTALLED="$(prom_extract "$PE1_PROM" evpn_ip_vrf_installed_routes "vrf=\"$VRF_NAME\"" 2>/dev/null || true)"
-    PE1_OBSERVED="$(prom_extract "$PE1_PROM" evpn_ip_vrf_observed_routes "vrf=\"$VRF_NAME\"" 2>/dev/null || true)"
-    BGP_UP="$(bgp_session_up)"
-    TENANT="$(tenant_present)"
-
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-        "$NOW" "$ELAPSED" \
-        "${PE1_RSS:-NaN}" "${PE2_RSS:-NaN}" \
-        "${PE1_INSTALLED:-NaN}" "${PE1_OBSERVED:-NaN}" \
-        "$BGP_UP" "$TENANT" "$CHURN_CYCLES" >>"$SAMPLES_CSV"
-
-    # Churn the tenant prefix if it's time.
-    if [ "$NOW" -ge "$NEXT_CHURN_UNIX" ]; then
-        if [ "$TENANT_UP" = "1" ]; then
-            churn_log "ip addr del $TENANT_CIDR on $TENANT_DEV"
-            log "churn: removing tenant $TENANT_CIDR"
-            if docker exec "$PE1_NAME" ip addr del "$TENANT_CIDR" dev "$TENANT_DEV" 2>/dev/null; then
-                TENANT_UP=0
-            else
-                CHURN_FAILURES=$((CHURN_FAILURES + 1))
-                churn_log "FAILED: ip addr del $TENANT_CIDR on $TENANT_DEV"
-                log "ERROR: churn ip addr del failed (failures=$CHURN_FAILURES)"
-            fi
-        else
-            churn_log "ip addr add $TENANT_CIDR on $TENANT_DEV"
-            log "churn: re-adding tenant $TENANT_CIDR"
-            if docker exec "$PE1_NAME" ip addr add "$TENANT_CIDR" dev "$TENANT_DEV" 2>/dev/null; then
-                TENANT_UP=1
-                CHURN_CYCLES=$((CHURN_CYCLES + 1))
-            else
-                CHURN_FAILURES=$((CHURN_FAILURES + 1))
-                churn_log "FAILED: ip addr add $TENANT_CIDR on $TENANT_DEV"
-                log "ERROR: churn ip addr add failed (failures=$CHURN_FAILURES)"
-            fi
+        if ! PE1_PROM="$(prom_scrape "$PE1_NAME")"; then
+            churn_log "SAMPLE: prom_scrape failed for $PE1_NAME"
+            PE1_PROM=""
         fi
-        NEXT_CHURN_UNIX="$((NOW + CHURN_INTERVAL_SEC))"
-    fi
+        PE1_RSS="$(container_rss_mb "$PE1_NAME" || echo "")"
+        PE2_RSS="$(container_rss_mb "$PE2_NAME" || echo "")"
+        PE1_INSTALLED="$(prom_extract "$PE1_PROM" evpn_ip_vrf_installed_routes "vrf=\"$VRF_NAME\"" 2>/dev/null || true)"
+        PE1_OBSERVED="$(prom_extract "$PE1_PROM" evpn_ip_vrf_observed_routes "vrf=\"$VRF_NAME\"" 2>/dev/null || true)"
+        BGP_UP="$(bgp_session_up)"
+        TENANT="$(tenant_present)"
 
-    next_sample_unix=$((next_sample_unix + SAMPLE_INTERVAL))
-    NOW="$(date +%s)"
-    if [ "$next_sample_unix" -le "$NOW" ]; then
-        next_sample_unix=$((NOW + 1))
-    fi
-done
+        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+            "$NOW" "$ELAPSED" \
+            "${PE1_RSS:-NaN}" "${PE2_RSS:-NaN}" \
+            "${PE1_INSTALLED:-NaN}" "${PE1_OBSERVED:-NaN}" \
+            "$BGP_UP" "$TENANT" "$CHURN_CYCLES" >>"$SAMPLES_CSV"
+
+        # Churn the tenant prefix if it's time.
+        if [ "$NOW" -ge "$NEXT_CHURN_UNIX" ]; then
+            if [ "$TENANT_UP" = "1" ]; then
+                churn_log "ip addr del $TENANT_CIDR on $TENANT_DEV"
+                log "churn: removing tenant $TENANT_CIDR"
+                if docker exec "$PE1_NAME" ip addr del "$TENANT_CIDR" dev "$TENANT_DEV" 2>/dev/null; then
+                    TENANT_UP=0
+                else
+                    CHURN_FAILURES=$((CHURN_FAILURES + 1))
+                    churn_log "FAILED: ip addr del $TENANT_CIDR on $TENANT_DEV"
+                    log "ERROR: churn ip addr del failed (failures=$CHURN_FAILURES)"
+                fi
+            else
+                churn_log "ip addr add $TENANT_CIDR on $TENANT_DEV"
+                log "churn: re-adding tenant $TENANT_CIDR"
+                if docker exec "$PE1_NAME" ip addr add "$TENANT_CIDR" dev "$TENANT_DEV" 2>/dev/null; then
+                    TENANT_UP=1
+                    CHURN_CYCLES=$((CHURN_CYCLES + 1))
+                else
+                    CHURN_FAILURES=$((CHURN_FAILURES + 1))
+                    churn_log "FAILED: ip addr add $TENANT_CIDR on $TENANT_DEV"
+                    log "ERROR: churn ip addr add failed (failures=$CHURN_FAILURES)"
+                fi
+            fi
+            NEXT_CHURN_UNIX="$((NOW + CHURN_INTERVAL_SEC))"
+        fi
+
+        next_sample_unix=$((next_sample_unix + SAMPLE_INTERVAL))
+        NOW="$(date +%s)"
+        if [ "$next_sample_unix" -le "$NOW" ]; then
+            next_sample_unix=$((NOW + 1))
+        fi
+    done
+}
+gate9_soak_loop
 
 log "soak loop completed; final samples in $SAMPLES_CSV"
 log "total churn cycles: $CHURN_CYCLES (harness failures: $CHURN_FAILURES)"

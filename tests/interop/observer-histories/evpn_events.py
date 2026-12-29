@@ -4,54 +4,9 @@ The history has no per-event id, so it is synchronized by content: the full
 retained sequence must be append-only and each live event must equal the
 history row that carries it. Winners are checked against the sender oracle.
 """
-from ipaddress import ip_address, ip_network
-from struct import pack
-
 import rustbgpd_pb2 as pb
 import rustbgpd_pb2_grpc as rpc
-from layout import ip
-
-
-def _rd(text):
-    if text.startswith(('0x', '0X')):
-        return bytes.fromhex(text[2:])
-    admin, local = text.split(':')
-    if '.' in admin:
-        return pack('!BB4sH', 1, 0, ip_address(admin).packed, int(local))
-    return pack('!HHI', 0, int(admin), int(local))
-
-
-def _esi(text):
-    raw = bytes.fromhex(text.replace(':', ''))
-    assert len(raw) == 10, text
-    return raw
-
-
-def _tag(text):
-    return 0xFFFFFFFF if text in ('MAX_ET', 'max_et', '4294967295') else int(text)
-
-
-def evpn_key(e):
-    """Rebuild the wire key `type:hex` from an EvpnRouteEntry."""
-    rd = _rd(e.rd)
-    if e.route_type == 1:
-        return '1:' + (rd + _esi(e.esi) + pack('!I', _tag(e.ethernet_tag))).hex()
-    if e.route_type == 2:
-        mac = bytes.fromhex(e.mac.replace(':', ''))
-        rawhop = ip_address(e.ip).packed if e.ip else b''
-        return '2:' + (rd + pack('!I', _tag(e.ethernet_tag)) + b'\x30' + mac
-                       + bytes([len(rawhop) * 8]) + rawhop).hex()
-    if e.route_type == 3:
-        rawhop = ip_address(e.ip).packed
-        return '3:' + (rd + pack('!I', _tag(e.ethernet_tag)) + bytes([32]) + rawhop).hex()
-    if e.route_type == 4:
-        rawhop = ip_address(e.ip).packed
-        return '4:' + (rd + _esi(e.esi) + bytes([32]) + rawhop).hex()
-    if e.route_type == 5:
-        net = ip_network(e.prefix)
-        raw = net.network_address.packed
-        return '5:' + (rd + pack('!I', _tag(e.ethernet_tag)) + bytes([net.prefixlen]) + raw).hex()
-    raise ValueError(e.route_type)
+from layout import evpn_key, ip
 
 
 def expected_fields(attrs):

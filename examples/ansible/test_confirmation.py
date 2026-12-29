@@ -67,6 +67,10 @@ class ConfirmationTest(unittest.TestCase):
         compare = next(task for task in tasks
                        if task.get('name') == 'Compare the installed config file with the running daemon')
         self.assertEqual(compare['when'], 'rustbgpd_file.rc != 0')
+        self.assertEqual(
+            render(compare['ansible.builtin.command'], {'rustbgpd_config': '/etc/rustbgpd/config.toml'}),
+            'rbgp -j config plan /etc/rustbgpd/config.toml',
+        )
         stop = next(task for task in tasks if task.get('name') ==
                     'Stop if the installed config file differs from both the daemon and the new config')
         condition = expression(stop['ansible.builtin.assert']['that'])
@@ -96,6 +100,10 @@ class ConfirmationTest(unittest.TestCase):
             "rustbgpd_action in ['reload', 'restart']",
         ])
         self.assertEqual(compare['register'], 'rustbgpd_running_backup')
+        self.assertEqual(
+            render(compare['ansible.builtin.command'], {'rustbgpd_config': '/etc/rustbgpd/config.toml'}),
+            'rbgp -j config plan /etc/rustbgpd/config.toml.before-ansible',
+        )
         stop = next(task for task in tasks if task.get('name') ==
                     'Stop if the retained backup does not match the daemon')
         self.assertEqual(stop['when'], compare['when'])

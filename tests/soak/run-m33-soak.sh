@@ -338,7 +338,7 @@ SOAK_START=$(date +%s)
 SAMPLER_RUN_FLAG="$RUN_DIR/.sampler-running"
 touch "$SAMPLER_RUN_FLAG"
 
-(
+run_m33_sampler() {
     set +e
     next_sample=$SOAK_START
     while [ -f "$SAMPLER_RUN_FLAG" ]; do
@@ -396,7 +396,8 @@ touch "$SAMPLER_RUN_FLAG"
             next_sample=$((now + 1))
         fi
     done
-) &
+}
+run_m33_sampler &
 SAMPLER_PID=$!
 
 # ---------------------------------------------------------------------------

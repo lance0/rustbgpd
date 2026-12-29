@@ -5,10 +5,10 @@ from struct import unpack
 
 import wire
 from layout import ip
-from tables import attributes, difference, key
 
 # RFC 9069 Loc-RIB streamed families (configuration.md "Streamed families (v1)").
 LOC_FAMILIES = {'v4', 'v6', 'vpn', 'vpn6'}
+LOC_PAIRS = frozenset(wire.FAMILIES[f] for f in LOC_FAMILIES)
 
 
 class Collector:
@@ -45,13 +45,14 @@ class Collector:
                 assert not self.loc_up
                 self.loc_up = True
                 opens = wire._Reader(body[62:])
-                families = []
+                pairs = []
                 for _ in range(2):
                     opens.take(16)
                     size = opens.num(2)
                     assert opens.num() == 1
-                    families.append(wire.parse_open(opens.take(size - 19))[2])
-                assert families[0] == families[1] == LOC_FAMILIES, families
+                    details = wire.parse_open(opens.take(size - 19), details=True)[-1]
+                    pairs.append(details['family_pairs'])
+                assert pairs[0] == pairs[1] == LOC_PAIRS, pairs
                 return
             assert self.loc_up and kind == 0
             table, add = self.loc, False
@@ -126,6 +127,8 @@ class BMP:
         return True
 
     def why_diff(self, name, want, got):
+        from tables import difference
+
         self.why = difference(name, want, got)
         return self.why
 

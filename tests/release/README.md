@@ -36,7 +36,7 @@ The [release checklist](../../docs/project/release-checklist.md) still governs t
 |---|---|---|---|
 | daemon-comparison | One table and session history for each of ten roles, plus clear-F | 10–25 min | Compare received paths, including validation, per-client best, ORR, labeled routes and EVPN; check A-D withdrawal before EOR. |
 | everything-on | One 100-step history, 12 peers | <1 min | Compare mixed route-server and reflector exports, including VPN, labeled, EVPN and FlowSpec, against the input model. |
-| observer-histories | Four histories, including a lagging consumer | <1 min | Rebuild unicast views from BMP, events and MRT and compare with live tables and metrics across reconnects and restarts. |
+| observer-histories | Four histories, including a lagging consumer | <1 min | Check unicast, VPN, labeled unicast and EVPN across reconnects and restarts. Compare BMP, MRT, route and EVPN events with live tables and metrics for the families each source reports. |
 | operators-at-once | 32 histories, two workers | 1–5 min | Find a legal order for racing writes, including lease expiry and restart. |
 | flowspec-controller | Ten histories | 1–5 min | Check concurrent writes, VPN rules, CLI listings and oversized replacements at two receivers. |
 | flowspec-histories | Short form: preflight and three histories | <1 min | Two controllers, four loopback receivers, leases/windows, GR, restarts, config transactions, audit lines and fresh-daemon replay. |

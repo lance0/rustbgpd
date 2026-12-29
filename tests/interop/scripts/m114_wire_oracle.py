@@ -69,8 +69,9 @@ def notification_verdict(root: ET.Element) -> str:
     whether its connection had reached Established (KEEPALIVE or UPDATE seen
     in both directions), so a failure says what was sent. Any NOTIFICATION
     fails except Cease / Connection Collision Resolution (6/7) on a connection
-    with known TCP ports that never reached Established, sent before any OPEN
-    on a distinct, oppositely initiated connection was captured: simultaneous
+    with known TCP ports that never reached Established, when both that
+    connection and a distinct, oppositely initiated connection to the same
+    peers had already sent OPEN before the Cease was captured: simultaneous
     open is the only event RFC 4271 section 6.8 resolves with that code. Those
     are listed separately as allowed.
     """

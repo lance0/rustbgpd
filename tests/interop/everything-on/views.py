@@ -1,51 +1,13 @@
 """Compare public best-route walks and all Loc/Adj-Out metric totals."""
 from collections import Counter
-from ipaddress import ip_address, ip_network
 import re
 from struct import pack
 
 import rustbgpd_pb2 as pb
 import rustbgpd_pb2_grpc as rpc
 from config_mix import CONFIG_FAMILY
-from layout import ip
+from layout import evpn_key, ip
 from special import flow_key
-
-
-def _rd(text):
-    if text.startswith(('0x', '0X')):
-        return bytes.fromhex(text[2:])
-    admin, local = text.split(':')
-    if '.' in admin:
-        return pack('!BB4sH', 1, 0, ip_address(admin).packed, int(local))
-    return pack('!HHI', 0, int(admin), int(local))
-
-
-def _tag(text):
-    return 0xFFFFFFFF if text in ('MAX_ET', 'max_et', '4294967295') else int(text)
-
-
-def evpn_key(r):
-    """Rebuild the wire key `type:hex` from an EvpnRouteEntry."""
-    rd = _rd(r.rd)
-    if r.route_type == 1:
-        return '1:' + (rd + bytes.fromhex(r.esi.replace(':', ''))
-                       + pack('!I', _tag(r.ethernet_tag))).hex()
-    if r.route_type == 2:
-        mac = bytes.fromhex(r.mac.replace(':', ''))
-        rawhop = ip_address(r.ip).packed if r.ip else b''
-        return '2:' + (rd + pack('!I', _tag(r.ethernet_tag)) + b'\x30' + mac
-                       + bytes([len(rawhop) * 8]) + rawhop).hex()
-    if r.route_type == 3:
-        return '3:' + (rd + pack('!I', _tag(r.ethernet_tag)) + b'\x20'
-                       + ip_address(r.ip).packed).hex()
-    if r.route_type == 4:
-        return '4:' + (rd + bytes.fromhex(r.esi.replace(':', '')) + b'\x20'
-                       + ip_address(r.ip).packed).hex()
-    if r.route_type == 5:
-        net = ip_network(r.prefix)
-        return '5:' + (rd + pack('!I', _tag(r.ethernet_tag))
-                       + bytes([net.prefixlen]) + net.network_address.packed).hex()
-    raise ValueError(r.route_type)
 
 
 def key(f, r):

@@ -9,8 +9,19 @@ from orr import LINKS, NODES, _tlv
 wire.FAMILIES["flow"] = (1, 133)
 wire._NAMES[(1, 133)] = "flow"
 
+
+def _es_import(route):
+    """ES-Import Route Target derived from the MAC-based ESI in a Type 4 NLRI."""
+    raw = wire._evpn(route)
+    # Type and length (2 bytes), RD (8 bytes), then the 10-byte ESI.
+    esi = raw[10:20]
+    if esi[0] != 3:
+        raise ValueError(f"ES-Import needs a MAC-based ESI, got {esi.hex()}")
+    return (b"\x06\x02" + esi[1:7]).hex()
+
+
 RT = "0002fde800000001"
-ES_IMPORT = "0602020000000002"
+ES_ROUTE = "4:5"
 DROP = "8006000000000000"
 TAG = 65000 << 16 | 666
 _NUMERIC = {3, 4, 5, 6, 7, 8, 10, 11, 13}
@@ -149,7 +160,18 @@ def flow_key(entry):
     )
 
 
+def _check_es_import(route, attrs):
+    if not route.startswith("4:"):
+        return
+    want = _es_import(route)
+    got = sorted(c.lower() for c in attrs.get("ext", ()) if c.lower().startswith("0602"))
+    if got != [want]:
+        raise ValueError(f"Type 4 ES-Import {got} does not match ESI {want}")
+
+
 def _canonical(family, send_key, send_attrs):
+    if family == "evpn":
+        _check_es_import(send_key, send_attrs)
     frame = wire.update(family, [(send_key, 0)], [], send_attrs)
     return wire.parse_update(frame[19:])[0]
 
@@ -188,7 +210,7 @@ def special(s):
         ("evpn", "1:2", _route(7, path_b, ext=[RT])),
         ("evpn", "2:3", _route(7, path_a, ext=[RT], comm=[TAG])),
         ("evpn", "3:4", _route(7, path_b, ext=[RT], comm=[TAG])),
-        ("evpn", "4:5", _route(7, path_a, ext=[RT, ES_IMPORT], comm=[TAG])),
+        ("evpn", ES_ROUTE, _route(7, path_a, ext=[RT, _es_import(ES_ROUTE)], comm=[TAG])),
         ("evpn", "5:6", _route(7, path_b, ext=[RT], comm=[TAG])),
         ("rtc", "*", _route(7, path_a)),
     ]
