@@ -1626,6 +1626,72 @@ fn flowspec_pages_walk_every_rule_once_in_identity_order() {
     assert!(local.routes[0].selected, "the local rule owns its key");
 }
 
+/// Closing the receiver on the first rejected row must stop even a page
+/// that never fills. Count filter visits, not matches or elapsed time.
+#[test]
+fn abandoned_flowspec_walks_stop_visiting_filtered_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn check<T: Send + 'static>(
+        manager: &mut RibManager,
+        query: impl FnOnce(
+            oneshot::Sender<T>,
+            crate::update::RibRowFilter<crate::route::FlowSpecRoute>,
+        ) -> RibUpdate,
+    ) {
+        let (reply, rx) = oneshot::channel();
+        let rx = Mutex::new(rx);
+        let visits = Arc::new(AtomicUsize::new(0));
+        let count = visits.clone();
+        let filter = Box::new(move |_: &crate::route::FlowSpecRoute| {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                rx.lock().unwrap().close();
+            }
+            false
+        });
+        manager.handle_update(query(reply, filter));
+        let visited = visits.load(Ordering::Relaxed);
+        assert!((1..=256).contains(&visited), "visited {visited} rules");
+    }
+
+    let (mut manager, source, destination, _out_rx) = flowspec_page_fixture();
+    let rules = (0..600).map(|port| flowspec_rule(source, port)).collect();
+    receive_flowspec(&mut manager, source, rules, vec![]);
+    for scope in [
+        RouteQueryScope::Advertised { peer: destination },
+        RouteQueryScope::Best,
+        RouteQueryScope::Received { peer: Some(source) },
+    ] {
+        check(&mut manager, |reply, filter| {
+            RibUpdate::QueryFlowSpecRoutesPage {
+                scope,
+                filter: Some(filter),
+                after: None,
+                expected_version: None,
+                page_size: 1,
+                reply,
+            }
+        });
+    }
+    check(&mut manager, |reply, filter| {
+        RibUpdate::QueryReceivedFlowSpecRoutesPage {
+            peer: source,
+            filter: Some(filter),
+            after: None,
+            expected_version: None,
+            page_size: 1,
+            reply,
+        }
+    });
+    check(&mut manager, |reply, filter| {
+        RibUpdate::QueryFlowSpecRoutes {
+            filter: Some(filter),
+            reply,
+        }
+    });
+}
+
 /// A received page clamps to the shared maximum and resumes after it.
 #[test]
 fn received_flowspec_pages_clamp_to_the_shared_maximum() {

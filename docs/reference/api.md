@@ -102,8 +102,9 @@ and RPCs in it stay alpha; the
 Open one gRPC channel per daemon endpoint and reuse it for unary and streaming
 calls. A TCP or Unix connection carries at most 128 RPCs at once, long-lived
 streams included; open a second channel only if they leave no room for ordinary
-calls. More channels do not add stream slots, which are counted for the whole
-daemon (see [Watch unified events](#watch-unified-events)).
+calls. Extra channels do not raise the daemon-wide
+[WatchEvents limit](#watch-unified-events) or the per-listener gNMI
+`Subscribe` limit.
 
 Set a deadline on every unary call. General RIB reads have no server-side
 timeout and can wait behind a policy-transition fence without one (see
@@ -1096,7 +1097,8 @@ status and history reads return a code and message only. Besides
 | `FAILED_PRECONDITION` `CONFIG_NO_PENDING_TRANSACTION` | confirm, abort | Nothing waits. `GetConfigTransactionStatus` says how the last one ended. |
 | `FAILED_PRECONDITION` `CONFIG_OPERATOR_REQUIRED` | apply, confirm, abort, rollback | The daemon cannot make this change in its present state. The message names what to fix. |
 | `UNAVAILABLE` `CONFIG_RETRY_LATER` | plan, apply, confirm, abort, rollback | The peer manager, the RIB or the persistence queue was busy, or the daemon is stopping. Retry. |
-| `DEADLINE_EXCEEDED` `CONFIG_RETRY_LATER` | plan, apply, confirm, abort, rollback | The operation did not get its turn within 30 minutes. Nothing changed. |
+| `DEADLINE_EXCEEDED` `CONFIG_RETRY_LATER` | unary plan | The peer manager did not answer within 30 minutes. Planning changes nothing. |
+| `DEADLINE_EXCEEDED` `CONFIG_RETRY_LATER` | unary apply, confirm, abort, rollback | The operation waited 10 minutes for the configuration coordinator. It never acquired ownership or started the change. |
 | `DEADLINE_EXCEEDED` or `INTERNAL` `CONFIG_OUTCOME_UNKNOWN` | `StreamApplyConfigTransaction` | The daemon had already taken the plan token, and the apply can still commit. Read the status first. |
 | `RESOURCE_EXHAUSTED` `CONFIG_RETRY_LATER` | streamed plan and apply | Another operator uses the slot. Retry. |
 | `RESOURCE_EXHAUSTED` `CONFIG_INVALID_REQUEST` | streamed plan and apply | A chunk is over 1 MiB or the candidate over 384 MiB. |
@@ -3503,10 +3505,11 @@ channel is full, the peer becomes outbound-dirty and this view retains the
 previous committed rows until resynchronization succeeds, including a prior
 row awaiting withdrawal. Admitted updates can still await transport encoding
 or socket writes. This is local state, not evidence that the edge accepted,
-installed, or enforced a rule. Reads filter inside the RIB task before copying
-rows and check cancellation at bounded visit intervals; they still walk the
-destination's FlowSpec table. Without `page_size` the whole view is one unary
-response.
+installed, or enforced a rule. The RIB filters advertised rows before copying
+them. Without `page_size` the whole view is one unary response. Both paged
+and whole-view FlowSpec reads check for cancellation at bounded intervals,
+even when the filter rejects every rule. A page limits the rows returned,
+not the number of rules the RIB visits.
 
 #### Paging FlowSpec listings
 
@@ -4555,9 +4558,10 @@ A call counts once, regardless of the number of sources, from admission until
 it fails, ends or is canceled. At capacity, new calls return `RESOURCE_EXHAUSTED`.
 Close unused streams and back off before reconnecting. One client can use all
 64 slots. When the gRPC server stops or restarts, it releases watch slots
-and reports `UNAVAILABLE` to readers. A client that stops reading can keep
-the old HTTP/2 connection open, but not its watch slot. Reconnect and check
-retained history for missed events where available.
+and reports `UNAVAILABLE` to readers. After that shutdown, a client that
+stops reading can keep the old HTTP/2 connection open, but not its watch
+slot. During normal operation, a slow reader keeps its slot. Reconnect and
+check retained history for missed events where available.
 
 Each HTTP/2 connection allows up to 128 concurrent RPCs across all services.
 For example, 64 watches and 64 gNMI `POLL` subscriptions leave no room for

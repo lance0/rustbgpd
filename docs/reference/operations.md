@@ -2094,8 +2094,9 @@ What clients see:
 - New connections are refused during the gap. Clients reconnect to the same
   configured addresses.
 - Connections that were open when the listener failed take no new requests;
-  new requests need a new connection. A finite request in flight on one runs
-  to its own answer. Open server-streaming RPCs such as `WatchEvents` and gNMI
+  new requests need a new connection. A finite request can finish during
+  the one-second grace period. After that the caller can lose the reply.
+  Open server-streaming RPCs such as `WatchEvents` and gNMI
   `POLL`/`STREAM` subscriptions end with `UNAVAILABLE` when their listener
   shuts down, releasing their watch slots or subscription permits.
 - A caller whose connection is lost gets a transport error. A runtime-config
