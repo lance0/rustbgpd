@@ -1403,16 +1403,316 @@ async fn a_released_identity_closes_the_candidate_that_would_resume_it() {
     };
     read_first_open(&mut second).await;
     send_bgp_message(&mut second, &Message::Open(restarting_open(65099))).await;
-    send_bgp_message(&mut second, &Message::Keepalive).await;
-    assert!(establishes(&mut mgr, second_id.unwrap()).await);
+    // Handled in OpenConfirm: an Established session closes the other anyway.
+    let open = next_notice(&mut mgr, |notice| {
+        matches!(notice, SessionNotification::OpenReceived { .. })
+    })
+    .await;
+    mgr.handle_session_notification(open).await;
     let sent = read_to_close(&mut third).await;
     assert!(
         matches!(sent.last(), Some(Message::Notification(n)) if n.subcode == 7),
         "{sent:?}"
     );
     assert_eq!(member_sessions(&mgr), [second_id, None]);
+    send_bgp_message(&mut second, &Message::Keepalive).await;
+    assert!(establishes(&mut mgr, second_id.unwrap()).await);
     assert_new_speaker(&mut mgr, &rib_tx, &mut second, peer, 65099).await;
     rib_task.abort();
+}
+
+/// A retained member with one stale route, whose reconnect established,
+/// announced a route and ended, all unhandled, while a further connection
+/// waited with an identity slot of its own. That one is promoted, since the
+/// reconnect's OPEN is handled before its end is reported.
+struct EndedReconnect {
+    mgr: PeerManager,
+    rib_tx: mpsc::Sender<RibUpdate>,
+    rib_task: tokio::task::JoinHandle<()>,
+    promoted: TcpStream,
+    promoted_id: u64,
+    peer: PeerId,
+}
+
+/// How that reconnect ended. All but `Lost` retain nothing.
+#[derive(Clone, Copy, PartialEq)]
+enum Ended {
+    Lost,
+    HardReset,
+    RangeRemoved,
+}
+
+async fn ended_reconnect(ended: Ended) -> EndedReconnect {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    let open = establish_unhandled(&mut mgr, &rib_tx, &mut old, MEMBER_ASN, 1, 1).await;
+    mgr.handle_session_notification(open).await;
+    let peer = mgr.rib_peer_of(&key(MEMBER));
+    let end = end_unhandled(&mut mgr, old).await;
+    mgr.handle_session_notification(end).await;
+
+    let mut second = accept(&mut mgr).await;
+    let promoted = accept_at(&mut mgr, MEMBER).await;
+    let promoted_id = member_sessions(&mgr)[1].expect("the third connection waits");
+    let open = establish_unhandled(&mut mgr, &rib_tx, &mut second, MEMBER_ASN, 3, 2).await;
+    if ended == Ended::HardReset {
+        let reset = rustbgpd_wire::NotificationMessage::new(
+            rustbgpd_wire::NotificationCode::Cease,
+            rustbgpd_wire::notification::cease_subcode::HARD_RESET,
+            bytes::Bytes::from_static(&[6, 4]),
+        );
+        send_bgp_message(&mut second, &Message::Notification(reset)).await;
+    }
+    let end = end_unhandled(&mut mgr, second).await;
+    if ended == Ended::RangeRemoved {
+        mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    }
+    mgr.handle_session_notification(open).await;
+    mgr.handle_session_notification(end).await;
+    mgr.release_orphaned_retained_handles();
+    assert_eq!(member_sessions(&mgr), [Some(promoted_id), None]);
+    EndedReconnect {
+        mgr,
+        rib_tx,
+        rib_task,
+        promoted,
+        promoted_id,
+        peer,
+    }
+}
+
+async fn assert_member_gone(mgr: &mut PeerManager, rib_tx: &mpsc::Sender<RibUpdate>, peer: PeerId) {
+    mgr.release_orphaned_retained_handles();
+    assert!(mgr.peers.is_empty());
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    until_retention(rib_tx, peer, |installed, ret| {
+        installed == 0 && ret.stale_routes == 0
+    })
+    .await;
+    assert!(!peer.is_live(), "the identity is released");
+}
+
+/// The promoted connection opens: from the ended reconnect's AS it continues
+/// that neighbor, else it is a new speaker.
+#[tokio::test]
+async fn a_connection_promoted_over_an_ended_reconnect_continues_its_as() {
+    for asn in [MEMBER_ASN, 65099] {
+        let EndedReconnect {
+            mut mgr,
+            rib_tx,
+            rib_task,
+            promoted,
+            peer,
+            ..
+        } = ended_reconnect(Ended::Lost).await;
+        let mut new = establish_as(&mut mgr, promoted, asn).await;
+        if asn == MEMBER_ASN {
+            assert_eq!(mgr.rib_peer_of(&key(MEMBER)), peer);
+            until_retention(&rib_tx, peer, |installed, ret| {
+                installed == 2 && ret.stale_routes == 2
+            })
+            .await;
+            let counters = &mgr.neighbor_counters[&key(MEMBER)];
+            assert_eq!((counters.flaps(), counters.updates_received()), (2, 2));
+            send_bgp_message(&mut new, &end_of_rib()).await;
+            until_retention(&rib_tx, peer, |installed, _| installed == 0).await;
+            assert!(peer.is_live());
+            assert_eq!(mgr.dynamic_peer_count, 1);
+        } else {
+            assert_new_speaker(&mut mgr, &rib_tx, &mut new, peer, asn).await;
+        }
+        rib_task.abort();
+    }
+}
+
+/// The promoted connection ends without an OPEN: the neighbor stays retained,
+/// and its next connection continues it.
+#[tokio::test]
+async fn a_connection_promoted_over_an_ended_reconnect_that_never_opens_keeps_the_neighbor() {
+    let EndedReconnect {
+        mut mgr,
+        rib_tx,
+        rib_task,
+        promoted,
+        promoted_id,
+        peer,
+    } = ended_reconnect(Ended::Lost).await;
+    drop(promoted);
+    wait_back_to_idle(&mut mgr, promoted_id).await;
+    settle(&mut mgr).await;
+    mgr.release_orphaned_retained_handles();
+    assert!(mgr.peers.is_empty());
+    let retained = &mgr.retained_dynamic[&key(MEMBER)];
+    assert!(retained.theirs && retained.check_at.is_some());
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 2);
+    assert_eq!(mgr.dynamic_peer_count, 1);
+
+    let reconnect = accept(&mut mgr).await;
+    let _new = establish_as(&mut mgr, reconnect, MEMBER_ASN).await;
+    assert_eq!(mgr.rib_peer_of(&key(MEMBER)), peer);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 2);
+    rib_task.abort();
+}
+
+/// The ended reconnect left nothing retained. Its identity still belongs to
+/// the record: the promoted connection continues it, releases it from another
+/// AS, or leaves it to the next check when it never opens.
+#[tokio::test]
+async fn a_connection_promoted_over_a_reconnect_without_retention_leaves_no_identity_behind() {
+    for (ended, asn) in [
+        (Ended::HardReset, Some(MEMBER_ASN)),
+        (Ended::HardReset, Some(65099)),
+        (Ended::HardReset, None),
+        (Ended::RangeRemoved, None),
+    ] {
+        let EndedReconnect {
+            mut mgr,
+            rib_tx,
+            rib_task,
+            promoted,
+            promoted_id,
+            peer,
+        } = ended_reconnect(ended).await;
+        if ended == Ended::HardReset {
+            until_retention(&rib_tx, peer, |installed, _| installed == 0).await;
+        }
+        match asn {
+            Some(MEMBER_ASN) => {
+                let _new = establish_as(&mut mgr, promoted, MEMBER_ASN).await;
+                assert_eq!(mgr.rib_peer_of(&key(MEMBER)), peer);
+                assert!(peer.is_live());
+                assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 2);
+            }
+            Some(asn) => {
+                let mut new = establish_as(&mut mgr, promoted, asn).await;
+                assert_new_speaker(&mut mgr, &rib_tx, &mut new, peer, asn).await;
+            }
+            None => {
+                drop(promoted);
+                wait_back_to_idle(&mut mgr, promoted_id).await;
+                settle(&mut mgr).await;
+                assert_member_gone(&mut mgr, &rib_tx, peer).await;
+            }
+        }
+        rib_task.abort();
+    }
+}
+
+/// The operator disables the member while the promoted connection has sent no
+/// OPEN: the member stays with its identity until its range is removed.
+#[tokio::test]
+async fn a_member_disabled_after_that_promotion_releases_its_identity_with_its_range() {
+    let EndedReconnect {
+        mut mgr,
+        rib_tx,
+        rib_task,
+        promoted,
+        promoted_id,
+        peer,
+    } = ended_reconnect(Ended::Lost).await;
+    mgr.disable_peer(key(MEMBER), None).await.unwrap();
+    drop(promoted);
+    wait_back_to_idle(&mut mgr, promoted_id).await;
+    mgr.release_orphaned_retained_handles();
+    assert_eq!(member_sessions(&mgr), [Some(promoted_id), None]);
+    assert!(!mgr.peers[&key(MEMBER)].enabled);
+    assert!(peer.is_live());
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
+    assert_member_gone(&mut mgr, &rib_tx, peer).await;
+    rib_task.abort();
+}
+
+/// The connection that waits beside a reconnect: silent, with its OPEN
+/// handled first, or accepted once the reconnect had established.
+#[derive(Clone, Copy, PartialEq)]
+enum Waiting {
+    Silent,
+    OpenFirst,
+    Reconnect,
+}
+
+/// A retained member's reconnect from `ended_asn` established, announced a
+/// route and ended while a further connection waited. The manager handles all
+/// of it together: the reconnect continues the retained neighbor or ends its
+/// retention, and the connection that comes from `asn` finds what it left.
+#[tokio::test]
+async fn an_ended_reconnect_is_judged_by_its_own_open_first() {
+    for waiting in [Waiting::Silent, Waiting::OpenFirst, Waiting::Reconnect] {
+        for (ended_asn, asn) in [
+            (MEMBER_ASN, MEMBER_ASN),
+            (MEMBER_ASN, 65099),
+            (65099, MEMBER_ASN),
+            (65099, 65099),
+        ] {
+            let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+            let mut old = accept(&mut mgr).await;
+            let open = establish_unhandled(&mut mgr, &rib_tx, &mut old, MEMBER_ASN, 1, 1).await;
+            mgr.handle_session_notification(open).await;
+            let peer = mgr.rib_peer_of(&key(MEMBER));
+            let end = end_unhandled(&mut mgr, old).await;
+            mgr.handle_session_notification(end).await;
+
+            let mut second = accept(&mut mgr).await;
+            let mut third = None;
+            if waiting != Waiting::Reconnect {
+                third = Some(accept_at(&mut mgr, MEMBER).await);
+            }
+            let mut notices = Vec::new();
+            if let Some(third) = third.as_mut()
+                && waiting == Waiting::OpenFirst
+            {
+                read_first_open(third).await;
+                send_bgp_message(third, &Message::Open(restarting_open(asn))).await;
+                let open = next_notice(&mut mgr, |notice| {
+                    matches!(notice, SessionNotification::OpenReceived { .. })
+                });
+                notices.push(open.await);
+            }
+            notices
+                .push(establish_unhandled(&mut mgr, &rib_tx, &mut second, ended_asn, 3, 2).await);
+            let ended = mgr.rib_peer_of(&key(MEMBER));
+            assert_eq!(ended == peer, ended_asn == MEMBER_ASN);
+            if waiting == Waiting::Reconnect {
+                third = Some(accept_at(&mut mgr, MEMBER).await);
+            }
+            notices.push(end_unhandled(&mut mgr, second).await);
+            for notice in notices {
+                mgr.session_notify_tx.send(notice).unwrap();
+            }
+            mgr.drain_ready_session_notifications(None).await;
+            mgr.reconcile_retained_dynamic_candidates();
+            mgr.release_orphaned_retained_handles();
+            settle(&mut mgr).await;
+            let stale = if ended == peer { 2 } else { 1 };
+            assert_eq!(retention(&rib_tx, ended).await.stale_routes, stale);
+            assert_eq!(peer.is_live(), ended == peer, "no identity is left behind");
+            assert_eq!(mgr.dynamic_peer_count, 1);
+
+            // Only the same neighbor's restart keeps its waiting connection.
+            let promoted = waiting == Waiting::Reconnect && ended == peer;
+            assert_eq!(member_sessions(&mgr)[0].is_some(), promoted);
+            let reconnect = match third {
+                Some(third) if promoted => third,
+                _ => accept(&mut mgr).await,
+            };
+            let mut new = establish_as(&mut mgr, reconnect, asn).await;
+            if asn == ended_asn {
+                assert_eq!(mgr.rib_peer_of(&key(MEMBER)), ended);
+                let counters = &mgr.neighbor_counters[&key(MEMBER)];
+                assert_eq!(
+                    (counters.flaps(), counters.updates_received()),
+                    (stale as u64, stale as u64)
+                );
+            } else {
+                assert_new_speaker(&mut mgr, &rib_tx, &mut new, ended, asn).await;
+            }
+            rib_task.abort();
+        }
+    }
 }
 
 /// Zero peer Restart Time: takeover must not assume retention when the retired

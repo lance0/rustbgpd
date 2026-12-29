@@ -223,7 +223,8 @@ impl PeerManager {
     /// [`Self::resume_retained_dynamic`] activates it without double-counting
     /// the slot or counter block. When the old session reported no retention
     /// (for example a zero peer Restart Time with no helper window), no record
-    /// is created.
+    /// is created, unless the candidate has a slot of its own: then nothing
+    /// else would release the old session's.
     pub(super) fn retain_dynamic_after_graceful_takeover(
         &mut self,
         peer: &PeerKey,
@@ -240,8 +241,8 @@ impl PeerManager {
             return;
         }
         let accepted = managed.accepted_dynamic_range.clone();
-        let slot = managed.transport_config.rib_peer.clone();
-        let counters = managed.transport_config.neighbor_counters.clone();
+        let running = &managed.transport_config;
+        let running = (running.rib_peer.clone(), running.neighbor_counters.clone());
         let remote_asn = managed.remote_asn;
         let hold_time = managed.transport_config.peer.hold_time;
         // Promotion reuses the primary's installed chain. The new actor
@@ -253,7 +254,11 @@ impl PeerManager {
         };
         // The retired primary had reached Established, so any older dormant
         // retention from a previous reconnect cycle is superseded by its end.
-        self.remove_retained_dynamic(peer);
+        // Its OPEN found the same neighbor, so they share handle and counts;
+        // the promoted candidate may have a slot and a block of its own.
+        let (slot, counters) = self
+            .remove_retained_dynamic(peer)
+            .map_or(running, |retained| (retained.slot, retained.counters));
         let Some(accepted) = accepted else {
             return;
         };
@@ -293,14 +298,19 @@ impl PeerManager {
         import_claim_predates_change: bool,
         dormant: bool,
     ) -> bool {
-        if !(end.theirs || end.ours_for.is_some()) || slot.get().is_none() {
+        // A promoted candidate with a slot of its own leaves this one to the
+        // record alone, whose next check releases it.
+        let sole_owner =
+            dormant && (self.rib_peers.get(peer)).is_some_and(|live| !live.is_same(&slot));
+        if !(end.theirs || end.ours_for.is_some() || sole_owner) || slot.get().is_none() {
             return false;
         }
         if !self.dynamic_range_admits(&accepted, remote_asn) {
-            if !self.config_snapshot_staged {
+            if !self.config_snapshot_staged && !sole_owner {
                 return false;
             }
-            // The staged transaction's commit or rollback decides.
+            // The staged transaction's commit or rollback decides, or the
+            // record's next check.
             self.retention.admission_dirty = true;
         }
         let now = Instant::now();
