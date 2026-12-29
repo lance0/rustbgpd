@@ -34,30 +34,26 @@
   - IPv4 routes that an iBGP peer sends without NEXT_HOP are now withdrawn;
     before, rustbgpd used the peer's address. The session stays up, and
     `bgp_update_malformed_causes_total` counts reason `missing_well_known`.
+  - Labeled unicast and VPN ignore reserved label bits and send them as
+    zero. Nonzero reserved bits in a withdrawal no longer reset the session
+    (3/9). Only the named routes go away.
 - **Route servers.**
-  - Clients now receive routes that another client sent with `NO_ADVERTISE`,
-    including `BLACKHOLE` with `NO_ADVERTISE` unless `honor_blackhole` is on.
-    A route is still withheld when import or export policy, or
-    `honor_blackhole`, adds `NO_ADVERTISE`, even if the sender already
-    attached it. To keep withholding them, set `interpret_rfc1997 = true` on
-    the clients or their group. This also withholds `NO_EXPORT` routes and
-    resets those sessions; earlier releases accept it, so you can set it
-    before the upgrade. To withhold only some of these routes, deny them in
-    export policy.
+  - To keep withholding routes sent with `NO_ADVERTISE`, set
+    `interpret_rfc1997 = true` on receiving clients or their group before
+    upgrading. This also withholds `NO_EXPORT` and resets sessions. Use
+    export policy for selective denial. `BLACKHOLE` alone does not prevent
+    relay. If import or export policy or `honor_blackhole` adds `NO_ADVERTISE`,
+    the route stays withheld even if the sender also attached it.
   - With `next_hop_ownership = "strict_peer"`, IPv6 routes that were rejected as
     `unverified_link_local_companion` are accepted if the global next hop is the
     member's session address. Check that `max_prefixes` has room. A foreign
     global next hop is now `foreign_next_hop`, except on IPv6 link-local
     sessions.
 - **Restarts and session ends.**
-  - When a neighbor returns with the Forwarding State bit clear for a family,
-    that family's stale routes are now removed at once. Long-Lived Graceful
-    Restart has its own bit, which works the same way. Many routers clear the
-    bit after a plain connection loss.
-  - Find such neighbors by `peer did not preserve` in the log. Set the bit there
-    only if forwarding survives, for example with FRR
-    `bgp graceful-restart preserve-fw-state`. See
-    [restart behavior](../docs/reference/rfc-notes.md#all-gr-families-retained).
+  - On reconnect a clear Forwarding State bit drops that family's stale
+    routes immediately. GR and LLGR have separate bits. Many peers clear
+    them on connection loss. Use `bgp graceful-restart preserve-fw-state`
+    on FRR only if forwarding survives. See [restart behavior](../docs/reference/rfc-notes.md#all-gr-families-retained).
   - If you match log text, `peer did not preserve` replaces
     `re-established session does not list` and `re-established session omits`.
     The `peer down during` messages are now
@@ -74,15 +70,12 @@
     replace an Established dynamic neighbor after Graceful Restart now counts
     against `rate_per_minute` and `burst`. Check that they leave room.
 - **Policy.**
-  - After a reload that changes export policy, wait for `converged` in
-    `rbgp config last-reload` before you rely on it. From 10,000 unicast routes,
-    clients outside update groups (such as those with Add-Path send,
-    `orr_vantage`, conditional advertisements, or a policy that reads the
-    client's address, ASN, peer group or neighbor set) get the change in pages,
-    one client after another. Until then a client can keep routes the new policy
-    denies, and its ROUTE-REFRESH waits. `converged` does not prove that peers
-    received the updates. See
-    [policy changes](../docs/reference/rib-lifecycle.md#policy-or-config-change).
+  - After export policy reload, wait for `converged` in `rbgp config
+    last-reload`. From 10,000 unicast routes, peers outside update groups
+    (Add-Path send, ORR, conditional advertisements or client-dependent
+    policy) can get changes in pages, one peer at a time. Denied routes
+    can remain and ROUTE-REFRESH waits. `converged` does not prove receipt.
+    See [policy changes](../docs/reference/rib-lifecycle.md#policy-or-config-change).
   - Where export policy and a route-server control community both prepend, the
     control now repeats the leftmost ASN from before the policy. For path
     `65010 64510`, a policy prepend of `64496` and `RS:102:65001`, AS 65001 gets
@@ -114,8 +107,7 @@
     daemon also sends it to restart a collector's view, or after a session's own
     Peer Down was lost. The OPEN in the Loc-RIB Peer Up now also lists extended
     messages, and IPv6 next hops for IPv4 unicast and VPNv4.
-  - `rustbgpd --check-mrt` also starts a new session at an enhanced route
-    refresh marker with a changed AS number width. In its text, the AS number,
-    reason and record describe only the first refused UPDATE. A neighbor in
-    `unmatched_peers` can still be configured. JSON keys and exit codes are the
-    same.
+  - `rustbgpd --check-mrt` starts a session at a refresh marker with a
+    changed ASN width. Text describes the first refused UPDATE. An
+    `unmatched_peers` entry can be configured. Exit 2 now says
+    `no UPDATE with an evaluable address match`.

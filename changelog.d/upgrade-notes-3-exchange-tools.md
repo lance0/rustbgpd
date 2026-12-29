@@ -1,22 +1,21 @@
 ### Upgrade notes
 
-- **`rs-config-render`: check which routes the new filters reject before you
-  activate a new result.** The other members lose those routes after the reload.
-  - For IXP Manager data they now reject the whole v7.4 martian list, also for
-    members without registry filtering: for example IPv4 shorter than /8,
-    `200::/7`, `64:ff9b::/48` and 6to4 with private IPv4. For members with
-    registry filtering this includes such prefixes that are registered or
-    RPKI-valid.
-  - For ARouteServer data they now reject all IPv6 outside `2000::/3`, including
-    shorter prefixes that cover it.
+- **`rs-config-render`: check new rejections before activation.**
+  If the release callback fails after refusal, expect exit 6. Keep the
+  journal and fence for `resume`.
+  - IXP Manager: the full v7.4 martian list applies even without registry
+    filtering, including IPv4 shorter than /8, `200::/7`, `64:ff9b::/48`
+    and 6to4 with private IPv4. Registration or RPKI validity does not
+    override it.
+  - ARouteServer: all IPv6 outside `2000::/3`, including shorter prefixes
+    that cover it, is rejected.
   - It now exits 2 for a member that uses the route server's own AS or a session
     address such as `0.0.0.0` or IPv6 link-local. For ARouteServer data it also
     does so for invalid prefixes or length bounds, duplicate member addresses
     and passwords over 80 bytes.
   - It warns if an ARouteServer client can send blackhole requests but has no
     registered prefix in its address family. Those requests are all rejected.
-- **Copied route-server example.** Your copy does not change by itself. Copy the
-  prefix set `outside-routing-table` and the policy
+- **Route-server example.** Copy `outside-routing-table` and
   `reject-outside-routing-table` from the new `hygiene.rpol` of the
   [example](../examples/route-server/README.md), add the policy to
   `import_chain` after `reject-special-purpose`, and reload. It rejects IPv4
@@ -26,8 +25,7 @@
     examples in the earlier migration guide left out `reject-special-purpose`
     and `reject-long-prefixes`. Remove such a chain or list every filter in it.
 - **Birdwatcher adapter.**
-  - Upgrade it together with `rs-config-render`. An older adapter shows no
-    reason for the newly rejected routes; the new one shows reason 3 (`BOGON`).
+  - Upgrade with `rs-config-render` for reason 3 (`BOGON`) on new rejections.
   - It now exits at startup if `--grpc-addr` or `BIRDWATCHER_ADAPTER_GRPC_ADDR`
     starts with `https://`, which never worked. Use `unix:///absolute/path`, or
     an `http://` listener on loopback that requires a token.
@@ -38,8 +36,8 @@
 - **Copied Envoy mTLS example.** Add `alpn_protocols: [h2]` under the listener's
   `common_tls_context`. Without it, gRPC clients that require ALPN cannot
   connect.
-- **`rbgp config import`: write to a new file and compare the neighbors** if you
-  repeat an earlier import. It can contain sessions that were skipped before.
+- **`rbgp config import`: compare neighbors before deploying.** Previously
+  skipped sessions can now appear.
   - The exit code for the same source can change: 0 to 2 (written, review
     needed) for new warnings, 2 to 0 for settings now translated, and 3
     (refused) to a written file.
@@ -61,5 +59,7 @@
   - A GoBGP neighbor that replaces a family of its peer group without a prefix
     limit now gets a warning: in rustbgpd it inherits the group's limit and can
     shut down. Move it to a group without the limit.
-  - For more settings to review, see the report and the
+  - Check GoBGP prefix limits: rejected routes now count too. FRR reflector
+    clients set only in inactive families warn (exit 2). The report lists
+    skipped route-map entries. See the
     [migration guide](../docs/cookbook/route-server-migration.md).

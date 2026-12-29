@@ -1,7 +1,6 @@
 ### Upgrade notes
 
-- **Config file: check it before you upgrade.** Run `rustbgpd --check FILE` with
-  the new binary. It now refuses these values, which loaded before:
+- **Run `rustbgpd --check FILE` before upgrading.** New refusals:
   - A `grpc_tcp.token_file` or `grpc_uds.token_file` that is not one line of
     printable ASCII (tabs are allowed). Rewrite the file. `rbgp`, the MCP
     server, the GoBGP bridge and the birdwatcher adapter refuse it too.
@@ -20,8 +19,7 @@
 - **Config file: other checks.**
   - A failed `.rpol` test fails `rustbgpd --check`. It blocks startup and reload
     only with `require_passing_tests = true`.
-  - `rustbgpd --check --strict` can now exit 1 for a file that passed before. It
-    warns about more settings that have no effect, and names the fix:
+  - `--check --strict` exits 1 for new warnings about ineffective settings:
     - `max_prefix_action`, `max_prefix_warning_percent` and
       `max_prefix_restart_seconds` without an inbound limit;
     - `gr_restart_time` while `graceful_restart` is false;
@@ -34,8 +32,7 @@
     - `[inbound_admission]` limits while it is disabled, `[rpki]` record limits
       without a cache server, and `tls_expiry_warning_seconds` without a TLS
       listener.
-  - If you check files with the JSON Schema, use the one from this release. It
-    now also rejects `remote_asn = 0` on a static neighbor, an empty
+  - Update your JSON Schema. It rejects `remote_asn = 0` on static peers, empty
     `member_vnis`, a VNI outside 1 to 16777215, and codes that
     `discard_path_attributes` cannot discard.
 - **Reloads that are now refused, or need a restart.**
@@ -55,12 +52,15 @@
     `md5_password`, use another group for the range.
   - Change `remote_asn` of an existing dynamic range with SIGHUP, not
     `rbgp config apply`. It applies to future connections.
+  - Without an L2VNI at startup, remove one IP-VRF per reload or restart.
+    Previews use the running ASN for EVPN and new `internal` peers. With
+    discard installation off, `honor_blackhole` applies at once but the
+    discard limit waits for restart.
 - **gRPC listener files.** After you change a listener's token or TLS paths,
   keep the old files until you restart.
-  - If an old file is gone, SIGHUP applies your other edits, but no listener
-    gets new credentials. The reload reports `known_partial` at
-    `grpc_credentials.reload` and the log names the file. Restore it or restart.
-    Before, every reload was refused.
+  - Missing old file: other edits now apply but no listener gets new
+    credentials (`known_partial` at `grpc_credentials.reload`). Restore
+    the file named in the log or restart.
   - A missing file that the new config names for an enabled listener still stops
     the reload, at `parse.preflight`. A certificate and key that do not match
     can fail later, at `grpc_credentials.reload`; the old credentials then stay.

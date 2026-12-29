@@ -2,7 +2,9 @@
 
 - **Dashboards and alerts.** If you use the shipped
   [dashboards](../docs/how-to/grafana.md) and alert rules, install the new
-  files. Check your own queries for these names:
+  files. The EVPN dashboard includes shared MAC labels in move age. Check
+  clock sync on `MrtDumpStale`. Review changed HELP text, including
+  `bmp_replay_attempts_total` (initial connect counts). Check these queries:
   - `bgp_rib_readiness_query_wait_seconds`: `seam="selection_release"` is now
     `seam="route_selection"`. The `/readyz` text
     `RIB selection-deferral release stalled` is now
@@ -55,7 +57,8 @@
   - Use `bgp_peer_session_established` to see if a session is up, not a missing
     series. `bgp_peer_slow`, `bgp_peer_outbound_queue_depth` and, with
     `retain_pre_policy`, `bgp_import_retained_routes` can now read 0 before the
-    first session.
+    first session. A second connection that loses no longer resets the
+    live session's slow flag or queue depth.
   - `bgp_peer_info`, `bgp_rfc8212_missing_import_policy` and
     `bgp_rfc8212_missing_export_policy` now include interface-only neighbors
     that are not discovered yet, as `peer="interface:NAME"`.

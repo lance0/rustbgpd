@@ -4,44 +4,50 @@
   FRR, BIRD and GoBGP, and from FRR also graceful restart, VPN, labeled unicast
   and EVPN. See the
   [migration guide](../docs/cookbook/route-server-migration.md#mechanical-import-bird-frr-and-gobgp).
-- `rbgp doctor` reports many more problems, such as pending confirmations,
-  rollbacks, lost log lines and malformed updates. Scripts that read format 2
-  bundles should accept extra checks. See
-  [doctor visibility](../docs/reference/operations.md#what-doctor-can-and-cannot-see).
-- Doctor bundles add restart delays, reload timing, the first `.rpol` error and,
-  on Linux, TCP MD5 and minimum TTL drop counters. Review a bundle before you
-  share it: policy, communities and peer identities stay visible.
-- Prometheus rules warn about lost log lines, expiring gRPC server certificates,
-  repeated gRPC failures, and unexpected or failed configuration rollbacks.
+- `rbgp doctor` adds checks to format 2 bundles. They include pending
+  confirmations, restart delays, reload timing, the first `.rpol` error
+  and, on Linux, TCP MD5 and minimum TTL drops. Before sharing, check for
+  policy, communities and peer identities. See [doctor visibility](../docs/reference/operations.md#what-doctor-can-and-cannot-see).
+- New Prometheus alerts cover log loss, gRPC certificate expiry, repeated
+  gRPC failures and rollbacks. Set `continuous_leases="true"` or
+  `flowspec_full_export="true"` on targets that require them. Set
+  `send_only="true"` to skip the empty inbound table alert, which now
+  matches on `job` too.
 - `rbgp policy explain` and `rbgp rib --prefix PREFIX advertised PEER --explain`
   list the TOML statements that did not match and why, at most 32 for each
   policy. JSON adds `unmatched_statements`, `unmatched_statements_omitted` and
   `statements`. Exported `.rpol` traces count terms beyond 32 in
   `term_traces_omitted`.
-- `rbgp rib --prefix PREFIX advertised PEER --explain` without `--source-peer`
-  explains only one path. If export stops it but an Add-Path neighbor can still
-  get others, a new line says so. JSON and API add `add_path_send_max`. See
+- `rbgp rib --prefix PREFIX advertised PEER --explain` explains one path.
+  Without `--source-peer`, it points to other possible Add-Path exports,
+  even at a send limit of one. No hint appears if missing export policy or
+  the prefix limit blocks all paths, or OTC takes the only slot. JSON and
+  gRPC add `add_path_send_max` (JSON omits zero). Only gRPC adds
+  `prefix_admission` for a stop that applies to the whole prefix. See
   [explain](../docs/how-to/explain.md).
 - `rbgp neighbor PEER` shows the routes sent in each family; the JSON and API
   field is `prefixes_sent_by_family`. `prefixes_sent` still counts unicast only.
   With `--json-version 2`, neighbor and FlowSpec commands report
   `rbgp-json/2.1`.
 - `rbgp diff snapshot from-bgp` and `rbgp diff snapshots` compare VPNv4, VPNv6
-  and EVPN types 1–5 sent to one reflector client. `from-mrt` refuses a dump
-  with other route families. `from-bmp` now keeps AIGP and the Partial flag of
-  communities, so a comparison can show new differences. See
+  and EVPN types 1–5 sent to one reflector client. The receiver's OPEN sets
+  the message size limit. `from-mrt` refuses dumps with other families.
+  `from-bmp` keeps AIGP and community Partial flags. Only snapshot-to-snapshot
+  comparisons check those flags. See
   [ribdiff](../docs/how-to/ribdiff.md#compare-vpn-and-evpn-reflection).
 - `rbgp rpki caches` and `ListCaches` show how long each cache's data is kept,
   as `Expire(s)` and `effective_expire_seconds`. This is not the time left.
   `rustbgpd-mcp` has the new tool `rbgp_list_rpki_caches`, and
-  `rbgp_explain_export` shows the Add-Path limit (`add_path_send_max`).
+  `rbgp_explain_export` shows nonzero `add_path_send_max` values.
 - When an injection limit or the `WatchEvents` stream limit is reached,
   `RESOURCE_EXHAUSTED` carries an `ErrorInfo` with the limit in
   `metadata["limit"]`. Its reason is `LEASE_OWNER_LIMIT`, `LEASE_KEY_LIMIT`,
   `OWNER_WINDOW_LIMIT`, `GLOBAL_WINDOW_LIMIT` or `WATCH_EVENTS_STREAM_LIMIT`.
   See the [error table](../docs/reference/api.md#error-taxonomy).
-- New read-only API client examples for [Go](../examples/api-go/README.md) (Go
-  1.26 or later) and [TypeScript](../examples/api-ts/README.md).
+- New [Go](../examples/api-go/README.md) (1.26+) and
+  [TypeScript](../examples/api-ts/README.md) clients watch events before
+  reading state. The [Ansible example](../docs/how-to/manage-with-ansible.md)
+  checks its confirmation ID and rollback result before reporting success.
 - The log line `graceful restart withheld` names a peer and the families whose
   routes were not yet checked against a changed import policy when the session
   dropped. See
