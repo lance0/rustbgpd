@@ -217,11 +217,17 @@ _rbgp() {
             rbgp__subcmd__diff__subcmd__help,snapshots)
                 cmd="rbgp__subcmd__diff__subcmd__help__subcmd__snapshots"
                 ;;
+            rbgp__subcmd__diff__subcmd__help__subcmd__snapshot,from-bgp)
+                cmd="rbgp__subcmd__diff__subcmd__help__subcmd__snapshot__subcmd__from__subcmd__bgp"
+                ;;
             rbgp__subcmd__diff__subcmd__help__subcmd__snapshot,from-bmp)
                 cmd="rbgp__subcmd__diff__subcmd__help__subcmd__snapshot__subcmd__from__subcmd__bmp"
                 ;;
             rbgp__subcmd__diff__subcmd__help__subcmd__snapshot,from-mrt)
                 cmd="rbgp__subcmd__diff__subcmd__help__subcmd__snapshot__subcmd__from__subcmd__mrt"
+                ;;
+            rbgp__subcmd__diff__subcmd__snapshot,from-bgp)
+                cmd="rbgp__subcmd__diff__subcmd__snapshot__subcmd__from__subcmd__bgp"
                 ;;
             rbgp__subcmd__diff__subcmd__snapshot,from-bmp)
                 cmd="rbgp__subcmd__diff__subcmd__snapshot__subcmd__from__subcmd__bmp"
@@ -231,6 +237,9 @@ _rbgp() {
                 ;;
             rbgp__subcmd__diff__subcmd__snapshot,help)
                 cmd="rbgp__subcmd__diff__subcmd__snapshot__subcmd__help"
+                ;;
+            rbgp__subcmd__diff__subcmd__snapshot__subcmd__help,from-bgp)
+                cmd="rbgp__subcmd__diff__subcmd__snapshot__subcmd__help__subcmd__from__subcmd__bgp"
                 ;;
             rbgp__subcmd__diff__subcmd__snapshot__subcmd__help,from-bmp)
                 cmd="rbgp__subcmd__diff__subcmd__snapshot__subcmd__help__subcmd__from__subcmd__bmp"
@@ -705,6 +714,9 @@ _rbgp() {
                 ;;
             rbgp__subcmd__help__subcmd__diff,snapshots)
                 cmd="rbgp__subcmd__help__subcmd__diff__subcmd__snapshots"
+                ;;
+            rbgp__subcmd__help__subcmd__diff__subcmd__snapshot,from-bgp)
+                cmd="rbgp__subcmd__help__subcmd__diff__subcmd__snapshot__subcmd__from__subcmd__bgp"
                 ;;
             rbgp__subcmd__help__subcmd__diff__subcmd__snapshot,from-bmp)
                 cmd="rbgp__subcmd__help__subcmd__diff__subcmd__snapshot__subcmd__from__subcmd__bmp"
@@ -2802,8 +2814,22 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__diff__subcmd__help__subcmd__snapshot)
-            opts="from-mrt from-bmp"
+            opts="from-bgp from-mrt from-bmp"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__diff__subcmd__help__subcmd__snapshot__subcmd__from__subcmd__bgp)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -2858,12 +2884,99 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__diff__subcmd__snapshot)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --no-color --help from-mrt from-bmp help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --no-color --help from-bgp from-mrt from-bmp help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --addr)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -s)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --token-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-ca)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-cert)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-key)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-server-name)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__diff__subcmd__snapshot__subcmd__from__subcmd__bgp)
+            opts="-s -j -h --neighbor --family --generation --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --no-color --help"
+            local rbgp_positional=1 rbgp_value=0 rbgp_options=1 rbgp_file_allowed=1 rbgp_word rbgp_short
+            for rbgp_word in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
+                if [[ ${rbgp_value} == 1 ]]; then rbgp_value=0; [[ ${rbgp_word} == "=" ]] && rbgp_value=1; continue; fi
+                if [[ ${rbgp_options} == 1 ]]; then
+                    case "${rbgp_word}" in
+                        --) rbgp_options=0; continue ;;
+                        "=") rbgp_value=1; continue ;;
+                        --*=*) continue ;;
+                        "--addr"|"--family"|"--generation"|"--neighbor"|"--tls-ca"|"--tls-cert"|"--tls-key"|"--tls-server-name"|"--token-file"|"-s") rbgp_value=1; continue ;;
+                        --*) continue ;;
+                        -?*)
+                            rbgp_short="${rbgp_word:1}"
+                            while [[ -n ${rbgp_short} ]]; do
+                                case "${rbgp_short:0:1}" in
+                                    "s")
+                                        [[ ${#rbgp_short} -eq 1 ]] && rbgp_value=1
+                                        break ;;
+                                esac
+                                rbgp_short="${rbgp_short:1}"
+                            done
+                            continue ;;
+                    esac
+                fi
+                rbgp_positional=$((rbgp_positional + 1))
+            done
+            if [[ ${cur} == -* && ${rbgp_options} == 1 && ${rbgp_value} == 0 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            elif [[ ${rbgp_value} == 0 && ${rbgp_file_allowed} == 1 && ( ${rbgp_positional} -eq 4 ) ]] ; then
+                local rbgp_old_ifs rbgp_ifs_was_set
+                [ -n "${IFS+x}" ] && { rbgp_old_ifs="$IFS"; rbgp_ifs_was_set=1; }
+                IFS=$'\n'
+                COMPREPLY=($(compgen -f -- "${cur}"))
+                [ -n "${rbgp_ifs_was_set+x}" ] && IFS="$rbgp_old_ifs" || unset IFS
+                if [[ "${BASH_VERSINFO[0]}" -ge 4 ]]; then compopt -o filenames; fi
+                return 0
+            fi
+            case "${prev}" in
+                --neighbor)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --family)
+                    COMPREPLY=($(compgen -W "vpnv4 vpnv6 evpn" -- "${cur}"))
+                    return 0
+                    ;;
+                --generation)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --addr)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3082,8 +3195,22 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__diff__subcmd__snapshot__subcmd__help)
-            opts="from-mrt from-bmp help"
+            opts="from-bgp from-mrt from-bmp help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__diff__subcmd__snapshot__subcmd__help__subcmd__from__subcmd__bgp)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -3138,7 +3265,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__diff__subcmd__snapshots)
-            opts="-s -j -h --max-routes --max-input-bytes --detail --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --no-color --help"
+            opts="-s -j -h --family --max-routes --max-input-bytes --detail --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --no-color --help"
             local rbgp_positional=1 rbgp_value=0 rbgp_options=1 rbgp_file_allowed=1 rbgp_word rbgp_short
             for rbgp_word in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
                 if [[ ${rbgp_value} == 1 ]]; then rbgp_value=0; [[ ${rbgp_word} == "=" ]] && rbgp_value=1; continue; fi
@@ -3147,7 +3274,7 @@ _rbgp() {
                         --) rbgp_options=0; continue ;;
                         "=") rbgp_value=1; continue ;;
                         --*=*) continue ;;
-                        "--addr"|"--detail"|"--max-input-bytes"|"--max-routes"|"--tls-ca"|"--tls-cert"|"--tls-key"|"--tls-server-name"|"--token-file"|"-s") rbgp_value=1; continue ;;
+                        "--addr"|"--detail"|"--family"|"--max-input-bytes"|"--max-routes"|"--tls-ca"|"--tls-cert"|"--tls-key"|"--tls-server-name"|"--token-file"|"-s") rbgp_value=1; continue ;;
                         --*) continue ;;
                         -?*)
                             rbgp_short="${rbgp_word:1}"
@@ -3177,6 +3304,10 @@ _rbgp() {
                 return 0
             fi
             case "${prev}" in
+                --family)
+                    COMPREPLY=($(compgen -W "vpnv4 vpnv6 evpn" -- "${cur}"))
+                    return 0
+                    ;;
                 --max-routes)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -7403,8 +7534,22 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__help__subcmd__diff__subcmd__snapshot)
-            opts="from-mrt from-bmp"
+            opts="from-bgp from-mrt from-bmp"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__help__subcmd__diff__subcmd__snapshot__subcmd__from__subcmd__bgp)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi

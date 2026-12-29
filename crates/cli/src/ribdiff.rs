@@ -22,6 +22,7 @@
 //!   containers throughout — no hash-order dependence).
 
 use crate::community::JsonCommunities;
+use rustbgpd_wire::evpn::EvpnRouteKey;
 use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -123,6 +124,7 @@ impl fmt::Display for Rd {
                 let assigned = u16::from_be_bytes([b[6], b[7]]);
                 write!(f, "{}.{}.{}.{}:{assigned}", b[2], b[3], b[4], b[5])
             }
+            2 if b[2..4] == [0, 0] => write!(f, "0x{:016x}", u64::from_be_bytes(b)),
             2 => {
                 let admin = u32::from_be_bytes([b[2], b[3], b[4], b[5]]);
                 let assigned = u16::from_be_bytes([b[6], b[7]]);
@@ -144,7 +146,7 @@ impl Serialize for Rd {
     }
 }
 
-/// Typed NLRI identity. Identity fields stay typed (an RD, a label stack,
+/// Typed NLRI identity. Identity fields stay typed (an RD, a prefix,
 /// an Ethernet tag are never collapsed into a display string), and the
 /// [`Nlri::Opaque`] escape hatch carries families this version does not
 /// model without dropping them.
@@ -162,8 +164,6 @@ pub enum Nlri {
     VpnPrefix {
         /// Route distinguisher.
         rd: Rd,
-        /// MPLS label stack, outermost first.
-        labels: Vec<u32>,
         /// Prefix address.
         addr: IpAddr,
         /// Prefix length in bits.
@@ -171,14 +171,11 @@ pub enum Nlri {
     },
     /// RFC 7432 EVPN route.
     Evpn {
-        /// EVPN route type (1–6).
+        /// EVPN route type.
         route_type: u8,
-        /// Route distinguisher.
-        rd: Rd,
-        /// Ethernet tag identifier.
-        ethernet_tag: u32,
-        /// Remaining type-specific key octets (ESI / MAC / IP), verbatim.
-        key: Vec<u8>,
+        /// Identifying fields only, as used by the wire decoder.
+        #[serde(serialize_with = "serialize_evpn_key")]
+        key: EvpnRouteKey,
     },
     /// Any family without a typed variant yet: raw NLRI octets, compared
     /// byte-exact under the record's [`FamilyId`].
@@ -188,12 +185,51 @@ pub enum Nlri {
     },
 }
 
+fn serialize_evpn_key<S: Serializer>(key: &EvpnRouteKey, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde_json::json;
+    let value = match key {
+        EvpnRouteKey::EadPerEs {
+            rd,
+            esi,
+            ethernet_tag,
+        }
+        | EvpnRouteKey::EadPerEvi {
+            rd,
+            esi,
+            ethernet_tag,
+        } => json!({"rd":Rd(rd.0),"esi":esi.to_string(),"ethernet_tag":ethernet_tag.0}),
+        EvpnRouteKey::MacIp {
+            rd,
+            ethernet_tag,
+            mac,
+            ip,
+        } => json!({"rd":Rd(rd.0),"ethernet_tag":ethernet_tag.0,"mac":mac.to_string(),"ip":ip}),
+        EvpnRouteKey::Imet {
+            rd,
+            ethernet_tag,
+            originator_ip,
+        } => json!({"rd":Rd(rd.0),"ethernet_tag":ethernet_tag.0,"originator_ip":originator_ip}),
+        EvpnRouteKey::Es {
+            rd,
+            esi,
+            originator_ip,
+        } => json!({"rd":Rd(rd.0),"esi":esi.to_string(),"originator_ip":originator_ip}),
+        EvpnRouteKey::IpPrefix {
+            rd,
+            ethernet_tag,
+            prefix,
+        } => json!({"rd":Rd(rd.0),"ethernet_tag":ethernet_tag.0,"prefix":prefix.to_string()}),
+        _ => return Err(serde::ser::Error::custom("unsupported EVPN route type")),
+    };
+    value.serialize(serializer)
+}
+
 impl Nlri {
     fn approx_bytes(&self) -> usize {
         match self {
             Nlri::Prefix { .. } => 18,
-            Nlri::VpnPrefix { labels, .. } => 26 + labels.len() * 4,
-            Nlri::Evpn { key, .. } => 14 + key.len(),
+            Nlri::VpnPrefix { .. } => 26,
+            Nlri::Evpn { .. } => std::mem::size_of::<EvpnRouteKey>(),
             Nlri::Opaque { bytes } => 1 + bytes.len(),
         }
     }
@@ -249,6 +285,15 @@ pub struct PathAttrs {
     pub as_path: Vec<AsPathSegment>,
     /// Next hop (from `NEXT_HOP` or `MP_REACH_NLRI`).
     pub next_hop: Option<IpAddr>,
+    /// VPN label stack or raw 24-bit EVPN label/VNI fields.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<u32>,
+    /// Non-key EVPN Ethernet segment (types 2 and 5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub esi: Option<String>,
+    /// EVPN type 5 gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<IpAddr>,
     /// `MULTI_EXIT_DISC`.
     pub med: Option<u32>,
     /// `LOCAL_PREF`.
@@ -286,6 +331,9 @@ impl PathAttrs {
         usize::from(self.origin.is_some())
             + usize::from(!self.as_path.is_empty())
             + usize::from(self.next_hop.is_some())
+            + usize::from(!self.labels.is_empty())
+            + usize::from(self.esi.is_some())
+            + usize::from(self.gateway.is_some())
             + usize::from(self.med.is_some())
             + usize::from(self.local_pref.is_some())
             + usize::from(!self.communities.is_empty())
@@ -300,6 +348,8 @@ impl PathAttrs {
             .iter()
             .map(|s| 8 + s.asns.len() * 4)
             .sum::<usize>()
+            + self.labels.len() * 4
+            + self.esi.as_ref().map_or(0, String::len)
             + self.communities.len() * 4
             + self.extended_communities.len() * 8
             + self.large_communities.len() * 12
@@ -824,6 +874,9 @@ fn attr_deltas(incumbent: &PathAttrs, rustbgpd: &PathAttrs) -> Vec<AttrDelta> {
     delta!(origin);
     delta!(as_path);
     delta!(next_hop);
+    delta!(labels);
+    delta!(esi);
+    delta!(gateway);
     delta!(med);
     delta!(local_pref);
     delta!(communities, JsonCommunities);
@@ -1310,10 +1363,9 @@ mod tests {
     }
 
     #[test]
-    fn typed_nlri_identity_distinguishes_rd_and_labels() {
+    fn typed_nlri_identity_distinguishes_rd() {
         let vpn = |rd_low: u8| Nlri::VpnPrefix {
             rd: Rd([0, 0, 0xFD, 0xE8, 0, 0, 0, rd_low]),
-            labels: vec![100],
             addr: "10.0.0.0".parse().unwrap(),
             len: 24,
         };

@@ -28,6 +28,7 @@ malformed JSON), nothing on stdout.
 """
 
 import argparse
+import ipaddress
 import json
 import sys
 
@@ -54,7 +55,28 @@ def note(msg):
     print(f"note: {msg}", file=sys.stderr)
 
 
+def require_unicast_prefix(prefix):
+    try:
+        if not isinstance(prefix, str) or "/" not in prefix:
+            raise ValueError
+        ipaddress.ip_network(prefix, strict=True)
+    except ValueError:
+        fail(f"{prefix!r}: not plain IPv4/IPv6 unicast prefix; refusing VPN/EVPN/labeled")
+
+
+def require_plain_nlri(prefix, nlri):
+    if not isinstance(nlri, dict) or set(nlri) != {"prefix"}:
+        fail(f"{prefix}: structured NLRI is not plain unicast; refusing VPN/EVPN/labeled")
+    require_unicast_prefix(nlri["prefix"])
+
+
 def convert_entry(prefix, entry, args):
+    if not isinstance(entry, dict) or any(
+        entry.get(k) is not None for k in ("rd", "labels", "label", "vni")
+    ):
+        fail(f"{prefix}: route carries a route distinguisher or label; refused")
+    if entry.get("nlri") is not None:
+        require_plain_nlri(prefix, entry["nlri"])
     route = {
         "record": "route",
         "peer": args.peer,
@@ -83,6 +105,11 @@ def convert_entry(prefix, entry, args):
         elif kind == COMMUNITIES_ATTR:
             route["communities"] = attr["communities"]
         elif kind == MP_REACH_ATTR:
+            if attr.get("safi") != 1 or attr.get("afi") not in (1, 2):
+                fail(f"{prefix}: MP_REACH is not IPv4/IPv6 unicast; non-unicast SAFI refused")
+            for item in attr.get("value") or []:
+                if isinstance(item, dict) and item.get("NLRI") is not None:
+                    require_plain_nlri(prefix, item["NLRI"])
             route["next_hop"] = attr["nexthop"]
         elif kind == EXT_COMMUNITIES_ATTR:
             note(
@@ -108,6 +135,7 @@ def convert(doc, args):
              "'gobgp neighbor <X> adj-out -j' output?")
     routes = []
     for prefix, entries in doc.items():
+        require_unicast_prefix(prefix)
         if not isinstance(entries, list):
             fail(f"{prefix}: expected a list of paths")
         # Multiple entries per prefix = Add-Path duplicates; GoBGP

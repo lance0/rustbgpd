@@ -762,7 +762,10 @@ cutover blockers.
 
 ## Route-reflector snapshot comparison
 
-`rbgp diff snapshots` compares two post-policy BMP-derived snapshots,
+For VPNv4, VPNv6 and EVPN types 1–5, [capture the sessions to the same client](../how-to/ribdiff.md#compare-vpn-and-evpn-reflection).
+Use the UPDATEs the client received, even if FRR lists more routes as advertised.
+
+For unicast, `rbgp diff snapshots` compares two post-policy BMP-derived snapshots,
 including ORIGINATOR_ID, CLUSTER_LIST, and NEXT_HOP. The live advertised
 query runs before the transport adds the reflection attributes. The offline
 command uses the existing RPC-independent comparison engine and snapshot

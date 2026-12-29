@@ -38,6 +38,7 @@ input), nothing on stdout.
 """
 
 import argparse
+import ipaddress
 import json
 import re
 import sys
@@ -74,8 +75,21 @@ def note(msg):
     print(f"note: {msg}", file=sys.stderr)
 
 
+def require_unicast_prefix(prefix):
+    try:
+        if not isinstance(prefix, str) or "/" not in prefix:
+            raise ValueError
+        ipaddress.ip_network(prefix, strict=True)
+    except ValueError:
+        fail(f"{prefix!r}: not plain IPv4/IPv6 unicast prefix; refusing VPN/EVPN/labeled")
+
+
 def parse_attr(route, key, value, line_no):
     key = BIRD3_ATTRS.get(key, key)
+    if key.lower().replace(".", "_") in {
+        "bgp_mpls_label", "bgp_mpls_label_stack", "bgp_rd", "bgp_vni", "mpls_label"
+    }:
+        fail(f"line {line_no}: {key} cannot be compared as unicast")
     if key == "BGP.origin":
         if value not in ORIGIN:
             fail(f"line {line_no}: unknown BGP.origin {value!r}")
@@ -156,6 +170,7 @@ def convert(text, args):
         head = ROUTE_HEAD.match(line)
         if head:
             if head.group("prefix"):
+                require_unicast_prefix(head.group("prefix"))
                 current_prefix = head.group("prefix")
             if current_prefix is None:
                 fail(f"line {line_no}: route entry before any prefix")

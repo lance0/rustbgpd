@@ -118,6 +118,7 @@ pub struct AdvertisedDiffOpts {
 
 /// Options for comparing two complete offline snapshots.
 pub struct SnapshotDiffOpts<'a> {
+    pub family: Option<rustbgpctl::ribdiff_snapshot::CaptureFamily>,
     pub incumbent: &'a Path,
     pub rustbgpd: &'a Path,
     pub max_routes: usize,
@@ -139,7 +140,7 @@ fn run_snapshots(opts: &SnapshotDiffOpts<'_>) -> Result<(String, i32), CliError>
         ..DiffLimits::default()
     };
     let mut peer_asns = BTreeMap::new();
-    let mut load = |path: &Path| -> Result<RouteSet, CliError> {
+    let mut load = |path: &Path| -> Result<_, CliError> {
         let file = std::fs::File::open(path)
             .map_err(|error| op(format!("cannot open snapshot {}: {error}", path.display())))?;
         let snapshot = parse_snapshot(
@@ -179,10 +180,22 @@ fn run_snapshots(opts: &SnapshotDiffOpts<'_>) -> Result<(String, i32), CliError>
                     .map_err(|error| op(format!("snapshot {}: {error}", path.display())))?;
             }
         }
-        Ok(routes)
+        Ok((routes, snapshot.capture))
     };
-    let incumbent = load(opts.incumbent)?;
-    let rustbgpd = load(opts.rustbgpd)?;
+    let (incumbent, old_scope) = load(opts.incumbent)?;
+    let (rustbgpd, new_scope) = load(opts.rustbgpd)?;
+    if let Some(family) = opts.family
+        && old_scope.map(|s| s.family) != Some(family)
+    {
+        return Err(op(format!(
+            "incomparable: no {family} capture for the incumbent"
+        )));
+    }
+    if old_scope != new_scope {
+        return Err(op(format!(
+            "incomparable: different capture scopes ({old_scope:?} vs {new_scope:?})"
+        )));
+    }
     let report = ribdiff::diff(&incumbent, &rustbgpd);
     let code = match report.verdict {
         Verdict::InSync => EXIT_IN_SYNC,
@@ -356,6 +369,12 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
         &peer_filter.addresses,
         &ignored,
     )?;
+
+    if snapshot.capture.is_some() {
+        return Err(op(
+            "incomparable: use diff snapshots for VPN and EVPN captures".into(),
+        ));
+    }
 
     let requested: BTreeSet<IpAddr> = if peer_filter.addresses.is_empty() {
         snapshot.peers.keys().copied().collect()
@@ -552,11 +571,14 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
         )
         .await?;
 
-        if negotiated_families.is_empty() && live.route_count() == 0 && incumbent.route_count() == 0
+        if !negotiated_families
+            .iter()
+            .any(|f| matches!(f.as_str(), "ipv4_unicast" | "ipv6_unicast"))
+            && live.route_count() == 0
+            && incumbent.route_count() == 0
         {
             report.incomparable_reasons.push(format!(
-                "peer {peer_display}: both tables empty and session not established or \
-                 negotiation unavailable; equality refused"
+                "peer {peer_display}: both tables empty and unicast negotiation unavailable; equality refused"
             ));
             continue;
         }
@@ -683,7 +705,12 @@ fn family_name(family: FamilyId) -> &'static str {
     } else if family == FamilyId::IPV6_UNICAST {
         "ipv6_unicast"
     } else {
-        "unknown"
+        match (family.afi, family.safi) {
+            (1, 128) => "vpnv4",
+            (2, 128) => "vpnv6",
+            (25, 70) => "evpn",
+            _ => "unknown",
+        }
     }
 }
 
@@ -901,6 +928,7 @@ fn convert_live_route(route: &Route) -> Result<(FamilyId, Nlri, RoutePath), Stri
         extended_communities: route.extended_communities.clone(),
         large_communities,
         unknown: Vec::new(),
+        ..PathAttrs::default()
     };
     Ok((
         family,
@@ -919,6 +947,7 @@ fn convert_live_route(route: &Route) -> Result<(FamilyId, Nlri, RoutePath), Stri
 fn nlri_str(nlri: &Nlri) -> String {
     match nlri {
         Nlri::Prefix { addr, len } => format!("{addr}/{len}"),
+        Nlri::VpnPrefix { rd, addr, len } => format!("{rd} {addr}/{len}"),
         other => serde_json::to_string(other).unwrap_or_else(|_| "?".to_string()),
     }
 }
@@ -2302,6 +2331,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_tables_on_a_vpn_only_peer_are_incomparable() {
+        let file = snapshot_file(&[header_line(), trailer_line(0)]);
+        let mut pinned = opts(file.path());
+        pinned.peers = vec![PEER.into()];
+        let server = server_with_pages(vec![page(vec![], "", 0)]).await;
+        let mut peer = neighbor(PEER, PEER_ASN);
+        peer.negotiated_session.as_mut().unwrap().families = vec!["l3vpn_ipv4_unicast".into()];
+        *server.state.list_neighbors_response.lock().await = vec![peer];
+        assert_eq!(
+            run_against(&server, &pinned).await.unwrap().1,
+            EXIT_INCOMPARABLE
+        );
+    }
+
+    #[tokio::test]
     async fn empty_tables_with_negotiation_are_in_sync() {
         let file = snapshot_file(&[header_line(), trailer_line(0)]);
         let mut pinned = opts(file.path());
@@ -3072,6 +3116,30 @@ mod tests {
             assert!(String::from_utf8_lossy(&output.stderr).contains("summary form"));
         }
 
+        #[test]
+        fn unicast_helpers_refuse_labeled_paths() {
+            for (converter, input) in [
+                (
+                    &BIRD,
+                    "Table master4:\n192.0.2.0/24 unicast [peer 12:00]\n\tBGP.mpls_label: 42\n",
+                ),
+                (
+                    &FRR,
+                    r#"{"advertisedRoutes":{"192.0.2.0/24":{"paths":[{"bestpath":{"overall":true},"label":42}]}}}"#,
+                ),
+                (
+                    &GOBGP,
+                    r#"{"192.0.2.0/24":[{"nlri":{"prefix":"192.0.2.0/24","labels":[42]}}]}"#,
+                ),
+            ] {
+                let file = tempfile::NamedTempFile::new().unwrap();
+                std::fs::write(file.path(), input).unwrap();
+                let output = converter_output_for_path(converter, file.path());
+                assert_eq!(output.status.code(), Some(2), "{output:?}");
+                assert!(output.stdout.is_empty());
+            }
+        }
+
         /// Malformed input is refused (exit 2, no stdout) by every
         /// converter — EOF-completeness fabrication is impossible
         /// because the trailer is only written after a full parse.
@@ -3462,6 +3530,7 @@ mod tests {
         lines.push(trailer_line(65));
         let file = snapshot_file(&lines);
         let limited = SnapshotDiffOpts {
+            family: None,
             incumbent: file.path(),
             rustbgpd: file.path(),
             max_routes: 4_000_000,

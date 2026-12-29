@@ -12,7 +12,7 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 | Any command | `64` usage error: unknown flag or subcommand, missing or malformed argument, conflicting flags; reported before connecting |
 | Commands not listed below | `0` success / `1` any other error, including a declined confirmation |
 | `diff advertised`, `diff snapshots` | `0` no differences / `1` differences / `2` input not comparable, or error |
-| `diff snapshot from-mrt`, `from-bmp` | `0` snapshot written / `2` input refused, or error |
+| `diff snapshot from-mrt`, `from-bmp`, `from-bgp` | `0` snapshot written / `2` input refused, or error |
 | `config diff CANDIDATE` | `0` no changes / `1` changes / `2` error |
 | `config diff --history N` | the same, and `3` rollback rejected by the daemon |
 | `config plan` | `0` no changes / `1` error / `2` changes / `3` rejected by the daemon |
@@ -424,7 +424,8 @@ rbgp rib labeled  # labeled-unicast routes (RFC 8277, SAFI 4), walking every bou
 rbgp rib rtc      # best RT-Constrain routes (RFC 4684, SAFI 132), walking every bounded page
 rbgp rib add <prefix> --next-hop <ip> [--origin <igp|egp|incomplete>] [--local-pref <n>] [--med <n>] [--as-path "<asn> <asn>..."] [--communities <c1,c2,...>] [--large-communities <c1,c2,...>] [--path-id <n>]   # --origin also accepts 0/1/2
 rbgp rib delete <prefix> [--path-id <n>] [--allow-missing] [--owner <name> | --override-owner]   # a leased (ADR-0141) route needs its owner, or the override
-rbgp diff snapshots <incumbent.ndjson> <rustbgpd.ndjson>   # offline BMP-to-BMP comparison, including RR attributes; exit 0/1/2
+rbgp diff snapshot from-bgp <session.tsv> --neighbor <client> --family vpnv4   # also vpnv6 and evpn (types 1–5); capture both OPENs through End-of-RIB
+rbgp diff snapshots <incumbent.ndjson> <rustbgpd.ndjson>   # offline comparison, including RR attributes; exit 0/1/2
 rbgp diff advertised --against <snapshot.ndjson>   # compare live Adj-RIB-Out against an incumbent NDJSON snapshot (read-only; own 0/1/2 exit contract)
 rbgp diff snapshot from-mrt <file> --view adj-rib-out-capture --neighbor <addr> --neighbor-asn <asn>   # offline: produce an rbgp-ribsnap/2 snapshot from an incumbent MRT dump (see docs/how-to/ribdiff.md; from-bmp for BMP captures)
 
@@ -1091,7 +1092,7 @@ as JSON numbers: most values exceed 2^53, which JavaScript, Go generic decoding
 and jq before 1.7 cannot represent exactly. They all use one lossless form:
 unicast, BGP-LS, EVPN, FlowSpec, VPN and labeled-unicast route rows, `rbgp-rib`
 records, policy and advertised-route explain modifications, `watch` events,
-`rbgp-ribdiff/1` reports and `rbgp-ribsnap/2` snapshots. The daemon formats
+`rbgp-ribdiff/1` reports and `rbgp-ribsnap/2` and `/3` snapshots. The daemon formats
 VPN and labeled-unicast rows itself, in the same form, and the gRPC entries
 carry the same strings.
 

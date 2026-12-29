@@ -53,8 +53,8 @@ pub const EXIT_REFUSED: i32 = 2;
 
 /// MRT message type for `TABLE_DUMP_V2` (RFC 6396 §4.3).
 const TABLE_DUMP_V2: u16 = 13;
-/// Subtypes ingested (plus RFC 8050 Add-Path variants). Everything else
-/// — `PEER_INDEX_TABLE`, multicast, `RIB_GENERIC` — is skipped. These are
+/// Subtypes ingested (plus RFC 8050 Add-Path variants). Only the
+/// `PEER_INDEX_TABLE` is skipped within a table dump. These are
 /// RFC 6396 / RFC 8050 registry values, duplicated from `rustbgpd-mrt` on
 /// purpose: independent RFC byte vectors pin them, and the CLI must not
 /// link the daemon's MRT manager (which pulls in the RIB).
@@ -346,11 +346,29 @@ pub(crate) fn route_record_json_with(
     next_hop: Option<IpAddr>,
     path_id: Option<u32>,
 ) -> String {
+    let mut record = route_fields(peer, peer_asn, route, next_hop, path_id);
+    record["prefix"] = format!("{addr}/{len}").into();
+    record.to_string()
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+pub(crate) fn route_fields(
+    peer: IpAddr,
+    peer_asn: u32,
+    route: &SnapRoute,
+    next_hop: Option<IpAddr>,
+    path_id: Option<u32>,
+) -> serde_json::Value {
     let mut record = serde_json::json!({
         "record": "route",
         "peer": peer.to_string(),
         "peer_asn": peer_asn,
-        "prefix": format!("{addr}/{len}"),
     });
     let object = record.as_object_mut().expect("literal object");
     if let Some(origin) = route.origin {
@@ -390,11 +408,7 @@ pub(crate) fn route_record_json_with(
             .unknown_attrs
             .iter()
             .map(|(flags, type_code, value)| {
-                let hex: String = value.iter().fold(String::new(), |mut s, b| {
-                    let _ = write!(s, "{b:02x}");
-                    s
-                });
-                serde_json::json!({"flags": flags, "type_code": type_code, "value": hex})
+                serde_json::json!({"flags": flags, "type_code": type_code, "value": hex(value)})
             })
             .collect();
         object.insert("unknown_attrs".into(), rendered.into());
@@ -402,7 +416,7 @@ pub(crate) fn route_record_json_with(
     if let Some(path_id) = path_id {
         object.insert("path_id".into(), path_id.into());
     }
-    record.to_string()
+    record
 }
 
 /// Bounds-checked big-endian reader over a byte slice (shared by the MRT
@@ -508,7 +522,12 @@ fn for_each_route(
             RIB_IPV6_UNICAST => (true, false),
             RIB_IPV4_UNICAST_ADDPATH => (false, true),
             RIB_IPV6_UNICAST_ADDPATH => (true, true),
-            _ => continue,
+            1 => continue, // PEER_INDEX_TABLE
+            _ => {
+                return Err(format!(
+                    "incomparable: unsupported TABLE_DUMP_V2 subtype {subtype}"
+                ));
+            }
         };
         parse_rib_record(&payload, v6, addpath, each)
             .map_err(|e| format!("TABLE_DUMP_V2 subtype {subtype}: {e}"))?;
@@ -1008,17 +1027,12 @@ mod tests {
     }
 
     #[test]
-    fn rfc8050_ipv4_multicast_is_skipped_not_decoded_as_ipv6() {
-        let multicast = mrt_record(9, &[0xAB; 10]);
-        assert!(matches!(parse_mrt(&multicast), Err(error) if error.contains("no TABLE_DUMP_V2")));
-        let mut mixed = sample_dump();
-        mixed.extend_from_slice(&multicast);
-        let dump = write_dump(&mixed);
-        let baseline = write_dump(&sample_dump());
-        assert_eq!(
-            run(&opts(dump.path(), "adj-rib-out-capture")).unwrap(),
-            run(&opts(baseline.path(), "adj-rib-out-capture")).unwrap()
-        );
+    fn unsupported_rib_cannot_disappear_from_a_mixed_dump() {
+        for subtype in [6, 9, 12, 99] {
+            let mut mixed = sample_dump();
+            mixed.extend(mrt_record(subtype, &[0xab; 10]));
+            assert!(matches!(parse_mrt(&mixed), Err(e) if e.contains("unsupported TABLE_DUMP_V2")));
+        }
     }
 
     #[test]
