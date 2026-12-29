@@ -145,6 +145,10 @@ jobs:
       # nothing else executes its checker's failure cases.
       - name: Prove release preflight checks
         run: python3 -m unittest -v scripts/test_check_release_preflight.py
+      - name: Install Ansible test dependencies
+        run: .github/scripts/apt-install.sh python3-jinja2 python3-yaml
+      - name: Prove Ansible change confirmation conditions
+        run: python3 -m unittest -v examples/ansible/test_confirmation.py
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (stable)
         with:
           toolchain: stable

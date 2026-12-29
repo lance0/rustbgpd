@@ -26,6 +26,9 @@ LOCAL_SKIPS = {
     "core": {
         "Install exact developer linters": "`just check-devtools` checks the local pins",
         "Install receipt-tool dependencies": INSTALLS_TOOLS,
+        "Install Ansible test dependencies": (
+            "installs CI tooling; install python3-jinja2 and python3-yaml locally"
+        ),
         "Gate eager policy-set sharing allocation shape": "`just test-feature-gated`",
     },
     "scale_receipts": {

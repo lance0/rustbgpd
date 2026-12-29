@@ -298,10 +298,21 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
     {"type": 5, "value": "=53"}
   ]
 }' -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.InjectionService/DeleteFlowSpec
+
+# Remove the IPv6 redirect with the same family and match, without actions.
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
+  "afi_safi": "ADDRESS_FAMILY_IPV6_FLOWSPEC",
+  "components": [
+    {"type": 1, "prefix": "2001:db8:100::10/128"},
+    {"type": 3, "value": "=6"},
+    {"type": 5, "value": "=80"}
+  ]
+}' -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.InjectionService/DeleteFlowSpec
 ```
 
-Repeat the two FlowSpec reads above. The rate limit should be absent from
-both local intent and each peer's advertised view.
+Repeat the FlowSpec reads above for both families and each peer. The rate
+limit and redirect should be absent from both local intent and each peer's
+advertised view.
 
 **Operating a detector:**
 

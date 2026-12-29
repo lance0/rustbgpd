@@ -3929,7 +3929,7 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
             ..prepared
         },
         Stop {
-            name: "no marker",
+            name: "marker is a directory",
             marker_fails: true,
             cease: true,
             ..prepared
@@ -3955,6 +3955,21 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
         let grpc = format!("unix://{}", temp.path().join("runtime/grpc.sock").display());
         for command in stop.commands {
             let output = rbgp(&grpc, command);
+            if stop.marker_fails && *command == PREPARE {
+                assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+                let text = String::from_utf8(output.stderr).unwrap();
+                for part in [
+                    temp.path()
+                        .join("runtime/gr-restart.toml")
+                        .to_str()
+                        .unwrap(),
+                    "is a directory",
+                    "no restart is prepared",
+                ] {
+                    assert!(text.contains(part), "{name}: {part}: {text}");
+                }
+                continue;
+            }
             assert!(output.status.success(), "{name}: {output:?}");
             if *command == PREPARE {
                 let text = String::from_utf8(output.stdout).unwrap();

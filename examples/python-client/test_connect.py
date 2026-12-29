@@ -161,10 +161,13 @@ class ControllerTests(unittest.TestCase):
             for attributes in (
                 '"med": -1', '"med": 4294967296', '"med": 1e309', '"med": "10"', '"med": 1.5',
                 '"local_pref": -1', '"path_id": -1', '"origin": 4294967296',
-                '"as_path": "65001"', '"as_path": [-1]', '"communities": [null]',
+                '"path_id": []', '"path_id": null', '"path_id": true', '"path_id": "10"',
+                '"origin": false', '"as_path": null', '"as_path": "65001"', '"as_path": [-1]',
+                '"as_path": {}', '"communities": false', '"communities": null',
+                '"communities": [null]', '"extended_communities": 1',
                 '"extended_communities": [18446744073709551616]',
-                '"large_communities": ["1:2"]', '"large_communities": ["1:2:4294967296"]',
-                '"large_communities": "1:2:3"',
+                '"large_communities": {}', '"large_communities": ["1:2"]',
+                '"large_communities": ["1:2:4294967296"]', '"large_communities": "1:2:3"',
             ):
                 with self.subTest(attributes=attributes), self.assertRaises(ValueError):
                     load(attributes)

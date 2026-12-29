@@ -340,9 +340,10 @@ cargo build --locked -p rustbgpd -p rustbgpctl -p rs-config-render -p birdwatche
 
 Do not use `--workspace`: the scale harnesses are workspace members and
 feature unification would build the daemon with `rustbgpd-rib/bench-internals`.
-Build binaries and packages in the `release.yml` Rust 1.95 Bullseye container,
-or the Dockerfile builder image, when the host has a newer glibc; a host build
-on a newer glibc fails to start on Debian 12 and Rocky 9.
+Build binaries and packages in the `release.yml` Rust 1.95 Bullseye container
+when the host has a newer glibc; a host build on a newer glibc fails to start
+on Debian 12 and Rocky 9. Do not use the Dockerfile builder image: it is based
+on Bookworm (glibc 2.36), which is newer than Rocky 9's glibc 2.34.
 
 ### Slow config storage
 

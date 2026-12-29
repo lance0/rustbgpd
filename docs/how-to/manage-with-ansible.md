@@ -119,11 +119,13 @@ The lock, `/run/rustbgpd-ansible`, also stays, and the next run fails at
 
 1. Make sure that no other run is active.
 2. On the router, check `rbgp config status`, `rbgp health` and `rbgp neighbor`.
-   Wait while a change is `pending`. After `abort_failed` or
-   `auto_revert_failed`, retry `rbgp config abort ID` or confirm the change
-   if you want to keep it. The timer does not retry. If the status is `none`
-   with a confirmation ID, restart the daemon to restore the earlier config.
-   Resolve these states before you run the playbook again.
+   Wait while a change is `pending`. After `abort_failed`, retry
+   `rbgp config abort ID`, confirm the change to keep it, or restart the
+   daemon; the confirm timer is still armed and will try the rollback again at
+   its deadline. After `auto_revert_failed`, the timer has already fired and
+   will not retry, so retry abort, confirm, or restart the daemon by hand. If
+   the status is `none` with a confirmation ID, restart the daemon to restore
+   the earlier config. Resolve these states before you run the playbook again.
 3. Remove the lock: `sudo rm -r /run/rustbgpd-ansible`. A reboot removes it too.
 4. Run the playbook again. It compares both the daemon and the config file with
    Git, so it also repairs a half-finished change.

@@ -1063,6 +1063,24 @@ fn build_rejected_routes_page(
     (routes, next_page_token, session_total_count)
 }
 
+/// Audit text for an ordered policy chain. A comma or backslash inside one
+/// policy name is escaped so it cannot be read as an element boundary.
+fn policy_chain_text(policy_names: &[String]) -> String {
+    let mut text = String::new();
+    for (index, name) in policy_names.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        for ch in name.chars() {
+            if ch == '\\' || ch == ',' {
+                text.push('\\');
+            }
+            text.push(ch);
+        }
+    }
+    text
+}
+
 #[tonic::async_trait]
 impl proto::policy_service_server::PolicyService for PolicyService {
     async fn get_validation_policy_posture(
@@ -1359,7 +1377,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        let policies = request.get_ref().policy_names.join(",");
+        let policies = policy_chain_text(&request.get_ref().policy_names);
         set_request_target(&request, &[("policies", &policies)]);
         let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
@@ -1389,7 +1407,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        let policies = request.get_ref().policy_names.join(",");
+        let policies = policy_chain_text(&request.get_ref().policy_names);
         set_request_target(&request, &[("policies", &policies)]);
         let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
@@ -1498,7 +1516,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        let policies = request.get_ref().policy_names.join(",");
+        let policies = policy_chain_text(&request.get_ref().policy_names);
         set_request_target(
             &request,
             &[
@@ -1552,7 +1570,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        let policies = request.get_ref().policy_names.join(",");
+        let policies = policy_chain_text(&request.get_ref().policy_names);
         set_request_target(
             &request,
             &[

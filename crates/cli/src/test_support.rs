@@ -2553,6 +2553,7 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
             next_hop: "198.51.100.1".to_string(),
             path_id: 0,
             add_path_send_max: 0,
+            prefix_admission: None,
             route_peer_address,
             route_type: "external".to_string(),
             reasons: vec![server_proto::ExplainReason {

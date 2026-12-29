@@ -197,6 +197,25 @@ fn withdraw(routes: &[Value], family: [u8; 3]) -> Vec<u8> {
     messages
 }
 
+/// Whether `bytes` is a sequence of complete BGP messages with no trailing
+/// partial frame that the generated End-of-RIB could complete.
+fn complete_messages(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let Some((header, rest)) = bytes.split_at_checked(19) else {
+            return false;
+        };
+        if !header[..16].iter().all(|&byte| byte == 0xff) {
+            return false;
+        }
+        let len = usize::from(u16::from_be_bytes([header[16], header[17]]));
+        if len < 19 || rest.len() < len - 19 {
+            return false;
+        }
+        bytes = &rest[len - 19..];
+    }
+    true
+}
+
 fuzz_target!(|data: &[u8]| {
     let data = &data[..data.len().min(MAX_INPUT)];
     if data.first().is_some_and(u8::is_ascii_digit) {
@@ -236,6 +255,9 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let listed = routes(&snapshot, family);
+    if !complete_messages(updates) {
+        return;
+    }
     assert_eq!(
         convert(&session.capture(&[updates, updates], usize::MAX), family).as_ref(),
         Ok(&snapshot),

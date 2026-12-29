@@ -2890,7 +2890,15 @@ Without `source`, an ORR or Add-Path query explains the best candidate
 path can still pass the export gates and reach an Add-Path peer.
 `add_path_send_max` reports the effective send limit for this family, not
 the number of paths sent. Zero means no Add-Path send or an older daemon
-that omits this field. `4294967295` means unlimited.
+that omits this field. `4294967295` means unlimited. `prefix_admission`
+reports a prefix-level gate that blocks admitting any new path for this
+prefix, independently of the explained candidate's own first stop: the
+outbound prefix limit (`outbound_prefix_limit` /
+`outbound_prefix_limit_reached`) or a missing required export policy
+(`export_policy` / `rfc8212_missing_export_policy`). The limit applies only
+to unicast prefixes without an admitted slot. If both checks block admission,
+the response reports the limit. Older daemons omit this field, as do current
+daemons when neither check blocks admission.
 
 For an IPv4/IPv6 unicast peer with negotiated Add-Path send, set the optional
 presence-bearing `source` message to explain one exact Adj-RIB-In candidate:
@@ -5019,10 +5027,10 @@ export explanation can show both stops.
 | `family_suppressed:<reason>` | Withheld | The session negotiated the family but withholds it from export, for example `family_suppressed:missing_ipv6_next_hop` for eBGP IPv6 unicast without an IPv6 next hop. A reload that supplies `local_ipv6_nexthop` restores it. |
 | `family_not_negotiated` | Withheld | The session did not negotiate the route's family. This takes precedence over any pending reason. |
 | `not_selected` | Withheld | Another path is this peer's selected route, or the route ranks beyond the peer's Add-Path `send_max`. |
-| `export_policy` | Withheld | Export policy or the RFC 8212 default deny rejects the route. For per-client best, `explain_code=per_client_none_exportable` can mean other paths were suppressed but the injected route reached policy and was denied (`export_policy`), or the injected route itself was stopped before policy (`export_rule`). |
+| `export_policy` | Withheld | Export policy or the RFC 8212 default deny rejects the route. For per-client best, `explain_code` names the injected path's own policy stop (`policy_denied` or `rfc8212_missing_export_policy`); the unsourced export explanation's ladder can additionally end at `per_client_none_exportable` or `per_client_all_denied` when every candidate was denied. |
 | `outbound_prefix_limit` | Withheld | The peer's outbound prefix limit is reached. |
 | `exact_export_rejected:<reason>` | Withheld | The session's encoder refuses the route's exact wire form, for example `exact_export_rejected:missing_ipv6_next_hop`. A bare `exact_export_rejected` means a fresh probe no longer reproduces the refusal. |
-| `export_rule` | Withheld | Another export gate stops the route, such as split horizon, `NO_ADVERTISE`, `NO_EXPORT`, route-server control communities, LLGR, an ORF filter, OTC or conditional advertisement. For per-client best, `per_client_none_exportable` means some paths were suppressed before ranking and none of the ranked paths passed. |
+| `export_rule` | Withheld | Another export gate stops the route, such as split horizon, `NO_ADVERTISE`, `NO_EXPORT`, route-server control communities, LLGR, an ORF filter, OTC or conditional advertisement. For per-client best, `explain_code` names the injected path's own stop; the unsourced export explanation's ladder can end at `per_client_none_exportable` when some paths were suppressed before ranking and none of the ranked paths passed. |
 | `selection_deferred` | Pending | Graceful Restart selection deferral holds injected unicast other than local `/32`, `/128` or BLACKHOLE `65535:666` routes. An exact match to the peer's retained admitted row reports `COMMITTED`. |
 | `outbound_resync` | Pending | Outbound delivery to the peer is resynchronizing, including a policy change sent in pages or an export-policy re-evaluation after a dataset change. |
 | `orf_pending` | Pending | The peer negotiated ORF and has not sent its first ROUTE-REFRESH. |
@@ -5059,7 +5067,7 @@ or `rpki_not_found`, then `aspa_valid`, `aspa_invalid` or `aspa_unknown`.
 | Statement testing both RPKI and ASPA | `["rpki_invalid", "aspa_invalid"]`, with the route's states |
 | Statement testing no validation state, such as a prefix-list deny | empty |
 | Later statement's deny after a statement that tested RPKI permitted | empty |
-| RFC 8212 default deny, per-client-best deny of every candidate | empty; `explain_code` is not `policy_denied` |
+| RFC 8212 default deny | empty; `explain_code` is `rfc8212_missing_export_policy` |
 
 The code records what the deciding statement tests, not that validation alone
 decided. Statement conditions AND together, so other conditions also matched.

@@ -2734,12 +2734,14 @@ impl RibManager {
             )));
             return;
         }
-        let explanation = match (rd, labeled) {
+        let mut explanation = match (rd, labeled) {
             (Some(rd), _) => self.explain_vpn_export(peer, prefix, rd),
             (None, true) => self.explain_labeled_export(peer, prefix),
             (None, false) => self.explain_unicast_export(peer, prefix, source),
         };
-        let mut explanation = explanation;
+        let missing_policy =
+            || distribution::missing_export_policy_stop(self.export_policy_for(peer));
+        explanation.prefix_admission = explanation.prefix_admission.or_else(missing_policy);
         if (rd.is_some() || labeled)
             && let Some(route_peer) = explanation.route_peer
         {
@@ -3091,7 +3093,10 @@ impl RibManager {
         peer: PeerId,
         prefix: Prefix,
         source: crate::update::RouteSourceIdentity,
-    ) -> (ExplainAdvertisedRoute, Option<&'static str>) {
+    ) -> (
+        ExplainAdvertisedRoute,
+        Option<(crate::update::ExportGateStep, Vec<String>)>,
+    ) {
         let add_path = self.add_path_send_max_for_prefix(peer, &prefix) > 0;
         let mut stop = None;
         let explanation = self.explain_unicast_export_probed(
@@ -3104,21 +3109,79 @@ impl RibManager {
         (explanation, stop)
     }
 
-    /// A conditional stop can belong to a sibling. For a local policy
-    /// denial use the terminal rung that describes the policy verdict.
-    fn local_export_stop<'a>(
-        explanation: &'a ExplainAdvertisedRoute,
-        local_stop: Option<&'static str>,
-    ) -> Option<&'a crate::update::ExportGateStep> {
-        let mut stops = explanation
+    /// The first stop on the aggregate ladder, when the per-client walk did
+    /// not already record the injected path's own stop.
+    fn local_export_stop(
+        explanation: &ExplainAdvertisedRoute,
+    ) -> Option<&crate::update::ExportGateStep> {
+        explanation
             .gates
             .iter()
-            .filter(|step| step.verdict == crate::update::ExportGateVerdict::Stop);
-        let first = stops.next()?;
-        if local_stop == Some("policy_denied") && first.gate == "conditional_advertisement" {
-            return stops.next().or(Some(first));
+            .find(|step| step.verdict == crate::update::ExportGateVerdict::Stop)
+    }
+
+    /// Whether the row reports another source's selected path instead of the
+    /// injected path's own stop. A per-client winner that passed OTC egress
+    /// leaves no path selected and quotes the first OTC stop.
+    fn local_export_other_source(
+        explanation: &ExplainAdvertisedRoute,
+        local_candidate_stop: Option<&(crate::update::ExportGateStep, Vec<String>)>,
+        ladder_stop: Option<&crate::update::ExportGateStep>,
+        route_path_id: u32,
+    ) -> bool {
+        explanation.source.is_none()
+            && explanation.route_peer.is_some()
+            && (explanation.route_peer, explanation.route_path_id)
+                != (Some(LOCAL_PEER), Some(route_path_id))
+            && (local_candidate_stop.is_none()
+                || ladder_stop.is_none_or(|step| step.code != "otc_egress_blocked"))
+    }
+
+    /// Export row for a local route held by graceful-restart selection
+    /// deferral: committed when an admitted row survives, pending otherwise.
+    fn local_deferred_export(
+        &mut self,
+        peer: PeerId,
+        destination: &ExportCandidate,
+        route: &crate::route::Route,
+        resyncing: bool,
+    ) -> PeerRouteExport {
+        use RouteExportDisposition::{Committed, Pending};
+        let prefix = route.prefix;
+        let source = crate::update::RouteSourceIdentity {
+            peer: LOCAL_PEER,
+            path_id: route.path_id,
+        };
+        let row = |disposition, reason: &str, explain_code, detail: String| PeerRouteExport {
+            peer: destination.addr,
+            peer_interface: destination.scope.clone(),
+            disposition,
+            reason: reason.to_string(),
+            explain_code,
+            detail,
+            advertised_path_id: 0,
+            deny_validation: Vec::new(),
+        };
+        // A row admitted before the hold stays in the Adj-RIB-Out; the
+        // source-scoped explain finds it at its frozen outbound path ID.
+        let explanation = self
+            .held_local_export_known(peer, route, resyncing)
+            .then(|| self.explain_unicast_export(peer, prefix, Some(source)));
+        if let Some(explanation) = explanation.filter(|explanation| {
+            explanation.decision == crate::update::ExplainDecision::Advertise
+                && explanation.already_advertised
+        }) {
+            return PeerRouteExport {
+                advertised_path_id: explanation.path_id,
+                ..row(Committed, "", "", "in the peer's Adj-RIB-Out".to_string())
+            };
         }
-        Some(first)
+        row(
+            Pending,
+            "selection_deferred",
+            "selection_deferred",
+            "route awaits graceful-restart selection deferral".to_string(),
+        )
     }
 
     /// The export disposition of the local `route` toward one registered
@@ -3156,26 +3219,7 @@ impl RibManager {
             path_id: route.path_id,
         };
         if self.selection_deferred(family) && !unicast_deferral_exempt(route) {
-            // A row admitted before the hold stays in the Adj-RIB-Out; the
-            // source-scoped explain finds it at its frozen outbound path ID.
-            let explanation = self
-                .held_local_export_known(peer, route, resyncing)
-                .then(|| self.explain_unicast_export(peer, prefix, Some(source)));
-            if let Some(explanation) = explanation.filter(|explanation| {
-                explanation.decision == crate::update::ExplainDecision::Advertise
-                    && explanation.already_advertised
-            }) {
-                return PeerRouteExport {
-                    advertised_path_id: explanation.path_id,
-                    ..row(Committed, "", "", "in the peer's Adj-RIB-Out".to_string())
-                };
-            }
-            return row(
-                Pending,
-                "selection_deferred",
-                "selection_deferred",
-                "route awaits graceful-restart selection deferral".to_string(),
-            );
+            return self.local_deferred_export(peer, destination, route, resyncing);
         }
         if resyncing {
             return row(
@@ -3186,26 +3230,28 @@ impl RibManager {
             );
         }
         let (explanation, local_candidate_stop) = self.explain_local_export(peer, prefix, source);
-        let stop = Self::local_export_stop(&explanation, local_candidate_stop);
-        let code = stop.map_or("", |step| step.code);
-        let other_source = explanation.source.is_none()
-            && explanation.route_peer.is_some()
-            && (explanation.route_peer, explanation.route_path_id)
-                != (Some(LOCAL_PEER), Some(route.path_id))
-            // A per-client winner passed OTC egress in the walk: this stop
-            // means that no path is selected, and quotes the first OTC one.
-            && (local_candidate_stop.is_none() || code != "otc_egress_blocked");
+        let ladder_stop = Self::local_export_stop(&explanation);
+        let other_source = Self::local_export_other_source(
+            &explanation,
+            local_candidate_stop.as_ref(),
+            ladder_stop,
+            route.path_id,
+        );
         if other_source {
-            row(
-                Withheld,
-                "not_selected",
-                code,
-                format!(
-                    "this peer's selected path is from {} with path ID {}",
-                    explanation.route_peer.unwrap_or(LOCAL_PEER),
-                    explanation.route_path_id.unwrap_or_default()
-                ),
-            )
+            let code = ladder_stop.map_or("", |step| step.code);
+            PeerRouteExport {
+                deny_validation: explanation.deny_validation,
+                ..row(
+                    Withheld,
+                    "not_selected",
+                    code,
+                    format!(
+                        "this peer's selected path is from {} with path ID {}",
+                        explanation.route_peer.unwrap_or(LOCAL_PEER),
+                        explanation.route_path_id.unwrap_or_default()
+                    ),
+                )
+            }
         } else if explanation.decision == crate::update::ExplainDecision::Advertise {
             if explanation.already_advertised {
                 PeerRouteExport {
@@ -3221,12 +3267,21 @@ impl RibManager {
                 )
             }
         } else {
-            let cause = local_candidate_stop.unwrap_or(code);
-            let (disposition, reason) =
-                self.stopped_export_reason(peer, route, &explanation, cause);
-            let detail = stop.map_or_else(String::new, |step| step.detail.clone());
+            let code = local_candidate_stop
+                .as_ref()
+                .map(|(step, _)| step)
+                .or(ladder_stop)
+                .map_or("", |step| step.code);
+            let (disposition, reason) = self.stopped_export_reason(peer, route, &explanation, code);
+            let (detail, deny_validation) = match local_candidate_stop {
+                Some((step, codes)) => (step.detail, codes),
+                None => (
+                    ladder_stop.map_or_else(String::new, |step| step.detail.clone()),
+                    explanation.deny_validation,
+                ),
+            };
             PeerRouteExport {
-                deny_validation: explanation.deny_validation,
+                deny_validation,
                 ..row(disposition, &reason, code, detail)
             }
         }
@@ -3658,37 +3713,44 @@ impl RibManager {
             &ExactExportKey::Unicast(explanation.prefix, explanation.path_id),
             explanation,
         );
+        explanation.prefix_admission = self.outbound_limit_stop(peer, &explanation.prefix);
         if explanation.decision != crate::update::ExplainDecision::Advertise {
             return explanation;
         }
-        let afi = prefix_family(&explanation.prefix).0;
-        let Some((limit, usage)) = self.outbound_limit_withholds(peer, &explanation.prefix) else {
+        let Some(step) = explanation.prefix_admission.clone() else {
             return explanation;
         };
+        explanation.decision = crate::update::ExplainDecision::Deny;
+        explanation.already_advertised = false;
+        explanation.reasons = vec![crate::update::ExplainReason {
+            code: crate::update::OUTBOUND_PREFIX_LIMIT_REACHED,
+            message: step.detail.clone(),
+        }];
+        explanation.gates.push(step);
+        explanation
+    }
 
+    fn outbound_limit_stop(
+        &self,
+        peer: PeerId,
+        prefix: &Prefix,
+    ) -> Option<crate::update::ExportGateStep> {
+        let (limit, usage) = self.outbound_limit_withholds(peer, prefix)?;
         let usage = if usage == usize::MAX {
             "unknown during recovery".to_string()
         } else {
             usage.to_string()
         };
-        let detail = format!(
-            "{} outbound prefix limit reached for peer {}: limit {limit}, usage {usage}",
-            super::outbound_prefix_limits::family_label(afi),
-            peer.label()
-        );
-        explanation.decision = crate::update::ExplainDecision::Deny;
-        explanation.already_advertised = false;
-        explanation.reasons = vec![crate::update::ExplainReason {
-            code: crate::update::OUTBOUND_PREFIX_LIMIT_REACHED,
-            message: detail.clone(),
-        }];
-        explanation.gates.push(crate::update::ExportGateStep {
+        Some(crate::update::ExportGateStep {
             gate: "outbound_prefix_limit",
             code: crate::update::OUTBOUND_PREFIX_LIMIT_REACHED,
             verdict: crate::update::ExportGateVerdict::Stop,
-            detail,
-        });
-        explanation
+            detail: format!(
+                "{} outbound prefix limit reached for peer {}: limit {limit}, usage {usage}",
+                super::outbound_prefix_limits::family_label(prefix_family(prefix).0),
+                peer.label()
+            ),
+        })
     }
 
     /// ADR-0113 commit gate: `Some((limit, usage))` when `peer`'s outbound
@@ -4043,7 +4105,7 @@ impl RibManager {
         prefix: Prefix,
         source: Option<crate::update::RouteSourceIdentity>,
         local_candidate_path_id: Option<u32>,
-        local_candidate_stop: &mut Option<&'static str>,
+        local_candidate_stop: &mut Option<(crate::update::ExportGateStep, Vec<String>)>,
     ) -> ExplainAdvertisedRoute {
         let family = prefix_family(&prefix);
         if self
@@ -4053,6 +4115,7 @@ impl RibManager {
         {
             let mut explanation = Self::orf_gated_explain(peer, prefix, None);
             explanation.add_path_send_max = self.add_path_send_max_for_prefix(peer, &prefix);
+            explanation.prefix_admission = self.outbound_limit_stop(peer, &prefix);
             explanation.source = source;
             return explanation;
         }

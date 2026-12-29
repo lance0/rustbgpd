@@ -223,15 +223,15 @@ async fn differences(caller: &Caller) -> Vec<String> {
     wrong
 }
 
-/// The last request summary each method's handled calls left in the log.
-fn summaries(log: &str) -> HashMap<String, String> {
+/// Every handled call's path and request summary in the log, in log order.
+fn handled_summaries(log: &str) -> Vec<(String, Option<String>)> {
     log.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|line| line["target"] == "grpc_authz")
         .filter_map(|line| {
             let field = |name: &str| line["fields"][name].as_str().map(str::to_owned);
             field("result")?.strip_prefix("handler_")?;
-            Some((field("path")?, field("request_summary")?))
+            Some((field("path")?, field("request_summary")))
         })
         .collect()
 }
@@ -400,13 +400,26 @@ async fn every_rpc_answers_each_caller_as_the_inventory_says() {
         assert!(Instant::now() < deadline, "the daemon did not shut down");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let summaries = summaries(&fs::read_to_string(open.dir.path().join("log")).unwrap());
-    let unnamed: Vec<_> = methods()
+    let mutating: std::collections::BTreeSet<String> = methods()
         .into_iter()
         .filter(|(path, tier)| *tier >= 2 && !UNKNOWN.contains(&path.as_str()))
-        .filter(|(path, _)| summaries.get(path).is_none_or(String::is_empty))
         .map(|(path, _)| path)
         .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut unnamed = std::collections::BTreeSet::new();
+    for (path, summary) in
+        handled_summaries(&fs::read_to_string(open.dir.path().join("log")).unwrap())
+    {
+        if !mutating.contains(&path) {
+            continue;
+        }
+        seen.insert(path.clone());
+        if summary.is_none_or(|summary| summary.is_empty()) {
+            unnamed.insert(path);
+        }
+    }
+    unnamed.extend(mutating.difference(&seen).cloned());
+    let unnamed: Vec<_> = unnamed.into_iter().collect();
     assert!(
         unnamed.is_empty(),
         "mutating calls whose audit record has no request_summary: {unnamed:#?}"

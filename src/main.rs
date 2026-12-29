@@ -476,6 +476,32 @@ impl GrRestartMarkerStore {
     /// the first one is there. The marker itself is not touched. The lock is
     /// its own, so a disk that hangs here does not hold up marker I/O.
     fn check_writable(&self, fault: MarkerFaultPoint) -> Result<(), String> {
+        use nix::fcntl::AtFlags;
+        use nix::sys::stat::{SFlag, fstatat};
+
+        // Rename onto a directory fails with EISDIR after the spare writes
+        // succeeded. Check the real marker entry without modifying it.
+        match fstatat(
+            &self.directory.file,
+            self.file_name,
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat)
+                if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR =>
+            {
+                return Err(format!(
+                    "{} cannot be written: the marker path is a directory",
+                    self.display_path().display()
+                ));
+            }
+            Ok(_) | Err(nix::errno::Errno::ENOENT) => {}
+            Err(error) => {
+                return Err(format!(
+                    "{} cannot be written: {error}",
+                    self.display_path().display()
+                ));
+            }
+        }
         let check = Self {
             file_name: GR_RESTART_CHECK_FILE,
             ..Self::new(Arc::clone(&self.directory))
@@ -14947,6 +14973,16 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         assert!(store.read().unwrap().is_none());
         assert_eq!(store.check_writable(MarkerFaultPoint::None), Ok(()));
         assert_eq!(files().len(), 0);
+
+        // A directory at the marker name fails shutdown's rename after both
+        // spare writes succeeded, so preparation refuses it without touching it.
+        let marker = dir.path().join(GR_RESTART_MARKER_FILE);
+        std::fs::create_dir(&marker).unwrap();
+        let error = store.check_writable(MarkerFaultPoint::None).unwrap_err();
+        assert!(error.contains("is a directory"), "{error}");
+        assert!(marker.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        std::fs::remove_dir(&marker).unwrap();
 
         if nix::unistd::geteuid().as_raw() != 0 {
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();

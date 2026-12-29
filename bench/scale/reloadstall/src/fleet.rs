@@ -6,6 +6,9 @@ use table::{feed, Table};
 
 mod table;
 
+/// Hold time offered in every client OPEN and used for negotiation.
+const HOLD_TIME: u16 = 12;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
     Rr,
@@ -55,7 +58,7 @@ impl Spec {
 
     fn open(self, gr: bool) -> Message {
         let mut open = stub_open(self.id, self.asn(), false);
-        open.hold_time = 12;
+        open.hold_time = HOLD_TIME;
         open.capabilities
             .retain(|c| !matches!(c, Capability::MultiProtocol { .. }));
         let mut families = Vec::new();
@@ -97,7 +100,10 @@ struct View {
 
 type State = Arc<Mutex<View>>;
 
-async fn read_msg(stream: &mut TcpStream, buf: &mut BytesMut) -> std::io::Result<Message> {
+async fn read_msg<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut BytesMut,
+) -> std::io::Result<Message> {
     loop {
         if let Some(len) = peek_message_length(buf, MAX_MESSAGE_LEN).unwrap() {
             if buf.len() >= usize::from(len) {
@@ -115,8 +121,21 @@ async fn read_msg(stream: &mut TcpStream, buf: &mut BytesMut) -> std::io::Result
 async fn session(spec: Spec, state: &State, gr: bool, flap: bool) -> std::io::Result<()> {
     let sock = TcpSocket::new_v4()?;
     sock.bind((spec.ip(), 0).into())?;
-    let mut stream = sock.connect((Ipv4Addr::LOCALHOST, 1790).into()).await?;
+    let stream = sock.connect((Ipv4Addr::LOCALHOST, 1790).into()).await?;
     stream.set_nodelay(true)?;
+    run_session(stream, spec, state, gr, flap).await
+}
+
+async fn run_session<S>(
+    mut stream: S,
+    spec: Spec,
+    state: &State,
+    gr: bool,
+    flap: bool,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     stream
         .write_all(&encode_message(&spec.open(gr)).unwrap())
         .await?;
@@ -125,14 +144,33 @@ async fn session(spec: Spec, state: &State, gr: bool, flap: bool) -> std::io::Re
     let ka = encode_message(&Message::Keepalive).unwrap();
     let mut last = None;
     let mut opened = false;
+    let mut hold: Option<Duration> = None;
+    let mut deadline: Option<tokio::time::Instant> = None;
     loop {
+        let expiry = async {
+            match deadline {
+                Some(deadline) => {
+                    tokio::time::sleep_until(deadline).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         let msg = tokio::select! {
             _ = keep.tick(), if opened => {
                 stream.write_all(&ka).await?;
                 continue;
             }
+            _ = expiry => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "hold timer expired",
+                ));
+            }
             msg = read_msg(&mut stream, &mut buf) => msg?,
         };
+        if let Some(hold) = hold {
+            deadline = Some(tokio::time::Instant::now() + hold);
+        }
         match msg {
             Message::Open(o) => {
                 assert_eq!(missing_family(&o, spec.families()), None, "{spec:?}");
@@ -145,6 +183,9 @@ async fn session(spec: Spec, state: &State, gr: bool, flap: bool) -> std::io::Re
                         }
                     )
                 });
+                let negotiated = HOLD_TIME.min(o.hold_time);
+                hold = (negotiated > 0).then(|| Duration::from_secs(u64::from(negotiated)));
+                deadline = hold.map(|hold| tokio::time::Instant::now() + hold);
                 opened = true;
                 keep.tick().await;
                 stream.write_all(&ka).await?;
@@ -327,5 +368,91 @@ pub(super) fn run(args: &[String]) {
             }
         }
         println!("ok");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_with_hold(spec: Spec, hold_time: u16) -> Message {
+        let mut message = spec.open(false);
+        if let Message::Open(open) = &mut message {
+            open.hold_time = hold_time;
+        }
+        message
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_expires_the_negotiated_hold_time() {
+        let spec = Spec {
+            role: Role::Rr,
+            id: 0,
+            n: 1,
+        };
+        let state = State::default();
+        let (client, mut daemon) = tokio::io::duplex(4096);
+        let daemon_task = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            read_msg(&mut daemon, &mut buf).await.expect("client OPEN");
+            daemon
+                .write_all(&encode_message(&open_with_hold(spec, 5)).unwrap())
+                .await
+                .unwrap();
+            let mut drain = BytesMut::new();
+            while read_msg(&mut daemon, &mut drain).await.is_ok() {}
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_session(client, spec, &state, false, false),
+        )
+        .await;
+        let error = outcome
+            .expect("hold timer never fired at the negotiated five seconds")
+            .expect_err("hold timer expiry must be an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        let _ = daemon_task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_resets_the_hold_deadline_on_inbound_keepalives() {
+        let spec = Spec {
+            role: Role::Rr,
+            id: 0,
+            n: 1,
+        };
+        let state = State::default();
+        let (client, mut daemon) = tokio::io::duplex(4096);
+        let daemon_task = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            read_msg(&mut daemon, &mut buf).await.expect("client OPEN");
+            daemon
+                .write_all(&encode_message(&open_with_hold(spec, 30)).unwrap())
+                .await
+                .unwrap();
+            let keepalive = encode_message(&Message::Keepalive).unwrap();
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                daemon.write_all(&keepalive).await.unwrap();
+            }
+            let mut drain = BytesMut::new();
+            while read_msg(&mut daemon, &mut drain).await.is_ok() {}
+        });
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(35),
+            run_session(client, spec, &state, false, false),
+        )
+        .await;
+        let error = outcome
+            .expect("hold timer did not fire after traffic stopped")
+            .expect_err("hold timer expiry must be an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(20),
+            "deadline was not extended by KEEPALIVEs; expired after {elapsed:?}"
+        );
+        let _ = daemon_task.await;
     }
 }

@@ -14,7 +14,10 @@
   columns, and long help lines wrap. Neighbors sort by
   address value, and `TERM=dumb` turns color off.
 - `rbgp rib advertised --explain` points to the other Add-Path paths of a prefix
-  also when the limit is one, and not when the outbound prefix limit is full.
+  even when the send limit is one, unless an OTC-blocked best keeps the only
+  slot. It omits the hint when a missing required export policy or the
+  outbound prefix limit blocks all paths, even if another gate stops the
+  best path first.
 - After an abort or automatic revert that failed, the change is still open.
   `rbgp config` now offers the abort and confirm commands instead of a rollback
   that the daemon refuses.

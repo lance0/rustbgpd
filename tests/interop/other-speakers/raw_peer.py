@@ -20,23 +20,32 @@ def open_msg(asn, router_id, caps):
     return msg(1, body)
 
 
-def recv_exact(s, n):
-    data = b''
-    while len(data) < n:
-        part = s.recv(n - len(data))
-        if not part:
-            raise EOFError
-        data += part
-    return data
+class Reader:
+    """Buffer partial messages so a timeout does not lose consumed bytes."""
 
+    def __init__(self, sock):
+        self.sock = sock
+        self.buffer = bytearray()
 
-def recv_msg(s):
-    header = recv_exact(s, 19)
-    if header[:16] != MARKER:
-        raise ValueError('bad marker')
-    length, mtype = struct.unpack('!HB', header[16:19])
-    body = recv_exact(s, length - 19) if length > 19 else b''
-    return mtype, body
+    def read(self, n):
+        while len(self.buffer) < n:
+            part = self.sock.recv(4096)
+            if not part:
+                raise EOFError
+            self.buffer.extend(part)
+
+    def message(self):
+        self.read(19)
+        if self.buffer[:16] != MARKER:
+            raise ValueError('bad marker')
+        length, mtype = struct.unpack('!HB', self.buffer[16:19])
+        # Our OPEN advertises Extended Message; the length is already a u16.
+        if length < 19:
+            raise ValueError('bad length')
+        self.read(length)
+        body = bytes(self.buffer[19:length])
+        del self.buffer[:length]
+        return mtype, body
 
 
 def main():
@@ -56,13 +65,14 @@ def main():
     ]
     s = socket.create_connection((server, 179), timeout=10)
     s.settimeout(0.5)
+    reader = Reader(s)
     s.sendall(open_msg(asn, router_id, caps))
     saw_open = False
     saw_keepalive = False
     deadline = time.time() + 10
     while not (saw_open and saw_keepalive) and time.time() < deadline:
         try:
-            mtype, body = recv_msg(s)
+            mtype, body = reader.message()
         except socket.timeout:
             continue
         if mtype == 1:
@@ -85,7 +95,7 @@ def main():
         end = time.time() + 2
         while time.time() < end:
             try:
-                mtype, body = recv_msg(s)
+                mtype, body = reader.message()
                 if mtype == 3:
                     print('NOTIFICATION', body.hex(), flush=True)
             except socket.timeout:
@@ -99,7 +109,7 @@ def main():
         end = time.time() + 12
         while time.time() < end:
             try:
-                mtype, body = recv_msg(s)
+                mtype, body = reader.message()
             except socket.timeout:
                 continue
             except EOFError:

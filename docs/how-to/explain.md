@@ -189,7 +189,10 @@ held the route back, with per-term policy attribution for `.rpol` chains.
 After staging and the exact-wire check, unicast export explain applies the
 peer's outbound prefix limit. A net-new prefix held at capacity ends with
 `[STOP] outbound_prefix_limit`, code `outbound_prefix_limit_reached`, and
-detail naming the family, limit, and current usage. An already admitted
+detail naming the family, limit, and current usage. When the candidate stops
+earlier at another gate, such as an export-policy denial, the full limit is
+reported separately in `prefix_admission` so the CLI can still withhold the
+Add-Path hint. An already admitted
 prefix can still be updated at capacity. Grouped peers use their own admitted
 advertised view, so explain agrees with `rbgp rib advertised <peer>`.
 
@@ -247,9 +250,10 @@ another path after the explained one stops, even when the effective cap is
 one; a `[STOP]` on the best candidate does not by itself mean the prefix is
 withheld. When `add_path_send_max` is nonzero and the selected candidate
 stops, the text output points to `--source-peer` and `--source-path-id`
-to explain the other candidates. A denied candidate uses no slot.
-There is no such hint for a missing required export policy or a full outbound
-prefix limit: neither allows another path for that prefix.
+to explain the other candidates. A path denied by export policy uses no slot.
+The hint is absent if a missing required export policy or the outbound
+prefix limit blocks all paths for this prefix. It is also absent if OTC
+blocks the best path at a send cap of one: that path keeps the only slot.
 You can also list all ranked candidates and their outbound path IDs with
 `rbgp rib --prefix <cidr> --explain --explain-peer <peer>`.
 

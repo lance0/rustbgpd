@@ -643,7 +643,7 @@ impl RibManager {
         source: Option<crate::update::RouteSourceIdentity>,
         snapshot: Option<&dyn crate::update::ExactExportSnapshot>,
         local_candidate_path_id: Option<u32>,
-        local_candidate_stop: &mut Option<&'static str>,
+        local_candidate_stop: &mut Option<(crate::update::ExportGateStep, Vec<String>)>,
     ) -> ExplainAdvertisedRoute {
         use crate::best_path::{
             BestPathReason, best_path_cmp_orr, best_path_cmp_orr_with_reason,
@@ -670,6 +670,7 @@ impl RibManager {
             deny_validation: Vec::new(),
             statements: Vec::new(),
             gates: Vec::new(),
+            prefix_admission: None,
             update_group_id: None,
             already_advertised: false,
             rd: None,
@@ -945,10 +946,23 @@ impl RibManager {
             // `distribute_multipath_prefix(send_max = 1)` performs
             // live, with one recorded verdict per denied candidate.
             // The aggregate ladder can contain stops for different siblings.
-            // Remember which one applied to the injected path during this walk.
-            let mut record_stop = |route: &crate::route::Route, code: &'static str| {
+            // Remember the step that applied to the injected path during this
+            // walk: its code and detail belong to that path, not to a sibling.
+            let mut record_stop = |route: &crate::route::Route,
+                                   gate: &'static str,
+                                   code: &'static str,
+                                   detail: String,
+                                   deny_validation: Vec<String>| {
                 if route.peer == LOCAL_PEER && local_candidate_path_id == Some(route.path_id) {
-                    *local_candidate_stop = Some(code);
+                    *local_candidate_stop = Some((
+                        crate::update::ExportGateStep {
+                            gate,
+                            code,
+                            verdict: crate::update::ExportGateVerdict::Stop,
+                            detail,
+                        },
+                        deny_validation,
+                    ));
                 }
             };
             let mut suppressed = 0_usize;
@@ -969,18 +983,19 @@ impl RibManager {
                 llgr,
                 |route, stop| {
                     let (rung, code, mut why) = stop.explanation();
-                    record_stop(route, code);
                     if matches!(stop, CandidateStop::NoAdvertise) {
                         why = super::no_advertise_stop_detail(interpret_rfc1997, why);
                     }
+                    let message = format!(
+                        "candidate from {} (path ID {}, next hop {}) suppressed before ranking: {why}",
+                        route.peer, route.path_id, route.next_hop
+                    );
+                    record_stop(route, rung, code, message.clone(), Vec::new());
                     suppressed += 1;
                     if best_stop.is_none_or(|(prior, _, _)| crate::best_path::best_path_cmp(route, prior).is_lt()) {
                         best_stop = Some((route, rung, explain.reasons.len()));
                     }
-                    explain.reasons.push(ExplainReason {
-                        code,
-                        message: format!("candidate from {} (path ID {}, next hop {}) suppressed before ranking: {why}", route.peer, route.path_id, route.next_hop),
-                    });
+                    explain.reasons.push(ExplainReason { code, message });
                 },
             )
             .collect();
@@ -1049,7 +1064,13 @@ impl RibManager {
                 let conditional_verdict = ConditionalGate::evaluate(conditional, &ctx);
                 if conditional_verdict.suppresses() {
                     let step = conditional_verdict.step();
-                    record_stop(candidate, step.code);
+                    record_stop(
+                        candidate,
+                        step.gate,
+                        step.code,
+                        step.detail.clone(),
+                        Vec::new(),
+                    );
                     explain.reasons.push(ExplainReason {
                         code: step.code,
                         message: format!(
@@ -1066,15 +1087,28 @@ impl RibManager {
                 }
                 let otc_blocked = match export_pol {
                     Some(chain) => {
-                        let super::ExportPolicyWalk { result, label, .. } =
-                            super::evaluate_export_policy(Some(chain), &ctx, export_frame);
+                        let super::ExportPolicyWalk {
+                            result,
+                            evaluation,
+                            label,
+                            deny_validation,
+                            ..
+                        } = super::evaluate_export_policy(Some(chain), &ctx, export_frame);
                         if result.action == PolicyAction::Permit {
                             let (modified, _) = policy_memo.apply(candidate, &result.modifications);
                             if super::no_advertise_export_suppressed(
                                 &modified.attributes,
                                 interpret_rfc1997,
                             ) {
-                                record_stop(candidate, "no_advertise_policy_suppressed");
+                                record_stop(
+                                    candidate,
+                                    "no_advertise",
+                                    "no_advertise_policy_suppressed",
+                                    "export policy produced a route carrying NO_ADVERTISE; RFC 1997 \
+                                     forbids advertisement to any BGP peer"
+                                        .to_string(),
+                                    Vec::new(),
+                                );
                                 if first_no_advertise_suppression.is_none() {
                                     first_no_advertise_suppression = Some((
                                         candidate,
@@ -1097,7 +1131,16 @@ impl RibManager {
                             }
                             super::otc_egress_blocked(&modified, target_local_role)
                         } else {
-                            record_stop(candidate, "policy_denied");
+                            let (code, detail) = export_deny_attribution(
+                                evaluation.matched_policy.as_deref(),
+                                &label,
+                            );
+                            let deny_validation = if code == "policy_denied" {
+                                deny_validation
+                            } else {
+                                Vec::new()
+                            };
+                            record_stop(candidate, "export_policy", code, detail, deny_validation);
                             if first_denied_candidate.is_none() {
                                 first_denied_candidate = Some(candidate);
                             }
@@ -1117,7 +1160,15 @@ impl RibManager {
                     None => super::otc_egress_blocked(candidate, target_local_role),
                 };
                 if otc_blocked {
-                    record_stop(candidate, "otc_egress_blocked");
+                    record_stop(
+                        candidate,
+                        "otc",
+                        "otc_egress_blocked",
+                        "route already carries Only-To-Customer and RFC 9234 forbids propagation \
+                         toward this Provider, Peer, or Route Server"
+                            .to_string(),
+                        Vec::new(),
+                    );
                     first_otc_blocked.get_or_insert((index, candidate));
                     continue;
                 }

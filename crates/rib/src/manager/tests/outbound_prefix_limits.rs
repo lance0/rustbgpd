@@ -406,6 +406,13 @@ fn export_explain_denies_withheld_prefix_at_outbound_limit() {
             assert_eq!(stop.gate, "outbound_prefix_limit");
             assert_eq!(stop.code, OUTBOUND_PREFIX_LIMIT_REACHED);
             assert_eq!(stop.verdict, ExportGateVerdict::Stop);
+            let admission = explanation
+                .prefix_admission
+                .as_ref()
+                .expect("prefix admission reports the full limit");
+            assert_eq!(admission.gate, "outbound_prefix_limit");
+            assert_eq!(admission.code, OUTBOUND_PREFIX_LIMIT_REACHED);
+            assert_eq!(admission.verdict, ExportGateVerdict::Stop);
             assert!(stop.detail.contains("ipv4_unicast"));
             assert!(stop.detail.contains("limit 2, usage 2"));
             assert!(stop.detail.contains(&peer.to_string()));
@@ -421,6 +428,84 @@ fn export_explain_denies_withheld_prefix_at_outbound_limit() {
     }
 }
 
+/// A denied best path still reports the full outbound prefix limit as its own
+/// prefix-admission stop, so the CLI knows a permitted sibling cannot pass.
+#[test]
+fn export_explain_reports_prefix_admission_when_best_path_is_policy_denied() {
+    use crate::update::{ExplainDecision, OUTBOUND_PREFIX_LIMIT_REACHED};
+
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer,
+        session_id: 0,
+        peer_asn: 65_000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: Some(super::export_explain::deny_local_pref_at_least(200)),
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: add_path_limits(ipv4_sendable(), 2),
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    let eor = outbound_rx
+        .try_recv()
+        .map(delivered)
+        .expect("registration end-of-rib");
+    assert_eq!(eor.end_of_rib, ipv4_sendable());
+    set_ipv4_limit(&mut manager, peer, 1);
+
+    // Fill the only slot with another prefix.
+    announce(
+        &mut manager,
+        peer_v4(Ipv4Addr::new(192, 0, 2, 113)),
+        source_routes(Ipv4Addr::new(192, 0, 2, 113), &[9]),
+    );
+    // Same new prefix: the higher-local-pref path is denied by policy, the
+    // sibling is permitted, and the outbound limit still blocks admission.
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32);
+    let denied =
+        crate::test_support::make_route_with_lp(prefix, Ipv4Addr::new(192, 0, 2, 114), 200);
+    let permitted =
+        crate::test_support::make_route_with_lp(prefix, Ipv4Addr::new(192, 0, 2, 115), 100);
+    announce(
+        &mut manager,
+        peer_v4(Ipv4Addr::new(192, 0, 2, 114)),
+        vec![denied],
+    );
+    announce(
+        &mut manager,
+        peer_v4(Ipv4Addr::new(192, 0, 2, 115)),
+        vec![permitted],
+    );
+
+    let explanation = explain_export(&mut manager, peer, Prefix::V4(prefix));
+    assert_eq!(explanation.decision, ExplainDecision::Deny);
+    assert_eq!(explanation.reasons[0].code, "policy_denied");
+    assert!(
+        explanation
+            .gates
+            .iter()
+            .all(|step| step.gate != "outbound_prefix_limit"),
+        "the candidate's own ladder stops at export policy"
+    );
+    let admission = explanation
+        .prefix_admission
+        .as_ref()
+        .expect("the full prefix limit is reported separately");
+    assert_eq!(admission.gate, "outbound_prefix_limit");
+    assert_eq!(admission.code, OUTBOUND_PREFIX_LIMIT_REACHED);
+    assert!(admission.detail.contains("limit 1, usage 1"));
+}
+
 #[test]
 fn export_explain_allows_admitted_prefix_at_outbound_limit() {
     for ungrouped in [false, true] {
@@ -434,6 +519,7 @@ fn export_explain_allows_admitted_prefix_at_outbound_limit() {
                 crate::update::ExplainDecision::Advertise
             );
             assert!(explanation.already_advertised);
+            assert!(explanation.prefix_admission.is_none());
             assert!(
                 explanation
                     .gates

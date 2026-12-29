@@ -1,6 +1,6 @@
 //! Helpers for ADR-0064 gRPC audit request summaries.
 
-use std::fmt::{Display, Write as _};
+use std::fmt::Display;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tonic::Request;
@@ -68,33 +68,98 @@ pub(crate) fn set_request_summary<T>(request: &Request<T>, summary: GrpcRequestS
     }
 }
 
+/// Format one already-bounded `name=value` field, quoting a value that could
+/// be read as several fields.
+fn format_audit_field(name: &str, value: &str) -> String {
+    if value.contains(|c: char| c.is_whitespace() || c == '=' || c == '"') {
+        format!("{name}={value:?}")
+    } else {
+        format!("{name}={value}")
+    }
+}
+
+/// One bounded, log-safe `name=value` field for an audit summary. The value
+/// keeps its original spelling, including whitespace.
+pub(crate) fn audit_field(name: &str, value: &str) -> String {
+    format_audit_field(name, &safe_summary_value(value))
+}
+
+/// One `name=value` field for an address: canonicalized when it parses and
+/// bounded raw text otherwise.
+fn address_audit_field(name: &str, value: &str) -> String {
+    let value = value.trim();
+    match value.parse::<std::net::IpAddr>() {
+        Ok(address) => format!("{name}={address}"),
+        Err(_) => format_audit_field(name, &safe_summary_value(value)),
+    }
+}
+
 /// Record what a mutating request names, as space-separated `name=value`
 /// fields. Handlers call this before they validate the request, so a refused
 /// or failed call names its target too. Never pass credentials or free text.
 ///
 /// The first field is always present; later ones are left out when empty. An
-/// IP address is written in its canonical form, and a value that could be read
-/// as several fields is quoted.
+/// address field is written in its canonical form, and a value that could be
+/// read as several fields is quoted. A scoped link-local peer selector is
+/// recorded with its canonical address in `peer` and its zone in `interface`;
+/// a malformed selector keeps the raw fields.
 pub(crate) fn set_request_target<T>(request: &Request<T>, fields: &[(&str, &dyn Display)]) {
     let Some(handle) = request.extensions().get::<GrpcAuditHandle>() else {
         return;
     };
+    let values: Vec<(&str, String)> = fields
+        .iter()
+        .map(|(name, value)| (*name, value.to_string()))
+        .collect();
+    let peer_at = values.iter().position(|(name, _)| *name == "peer");
+    let interface_at = values.iter().position(|(name, _)| *name == "interface");
+    let scoped = peer_at.and_then(|at| {
+        let interface = interface_at.map_or("", |index| values[index].1.as_str());
+        crate::peer_selector::scoped_link_local(values[at].1.trim(), interface)
+    });
+    let peer_override = scoped.as_ref().map(|key| key.address.to_string());
+    let interface_override = scoped
+        .as_ref()
+        .and_then(|key| key.interface.as_deref().map(str::to_owned));
+    let insert_interface =
+        scoped.is_some() && interface_at.is_none() && interface_override.is_some();
+
     let mut target = String::new();
-    for (index, (name, value)) in fields.iter().enumerate() {
-        let value = value.to_string();
-        let value = value.trim();
-        if index > 0 && value.is_empty() {
+    let mut written = 0usize;
+    let push_field = |field: String, target: &mut String, written: &mut usize| {
+        if *written > 0 {
+            target.push(' ');
+        }
+        target.push_str(&field);
+        *written += 1;
+    };
+    for (name, raw) in &values {
+        let value: &str = if *name == "peer" {
+            peer_override.as_deref().unwrap_or(raw)
+        } else if *name == "interface" {
+            interface_override.as_deref().unwrap_or(raw)
+        } else {
+            raw
+        };
+        let is_address = matches!(*name, "peer" | "ip");
+        let is_empty = if is_address {
+            value.trim().is_empty()
+        } else {
+            value.is_empty()
+        };
+        if written > 0 && is_empty {
             continue;
         }
-        let value = value
-            .parse::<std::net::IpAddr>()
-            .map_or_else(|_| safe_summary_value(value), |address| address.to_string());
-        let separator = if index > 0 { " " } else { "" };
-        let _ = if value.contains(|c: char| c.is_whitespace() || c == '=' || c == '"') {
-            write!(target, "{separator}{name}={value:?}")
+        let field = if is_address {
+            address_audit_field(name, value)
         } else {
-            write!(target, "{separator}{name}={value}")
+            audit_field(name, value)
         };
+        push_field(field, &mut target, &mut written);
+        if *name == "peer" && insert_interface {
+            let zone = interface_override.as_deref().unwrap_or("");
+            push_field(audit_field("interface", zone), &mut target, &mut written);
+        }
     }
     let _ = handle.target.set(GrpcRequestSummary::new(target));
 }

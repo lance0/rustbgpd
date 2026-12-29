@@ -136,7 +136,8 @@ impl Table {
         let tag = communities.contains(&TAG_COMMUNITY);
         let discard = has_discard(&parsed.attributes);
 
-        // Withdrawals precede announcements within the same UPDATE.
+        // Withdrawals precede announcements within the same UPDATE, also
+        // across MP_UNREACH and MP_REACH regardless of attribute order.
         for entry in &parsed.withdrawn {
             self.unicast(spec, Prefix::V4(entry.prefix), None);
         }
@@ -144,30 +145,29 @@ impl Table {
             self.unicast(spec, Prefix::V4(entry.prefix), Some((tag, communities)));
         }
         for attribute in &parsed.attributes {
-            match attribute {
-                PathAttribute::MpReachNlri(mp) => {
-                    if !spec.families().contains(&(mp.afi, mp.safi)) {
-                        self.invalid = true;
-                    }
-                    for entry in &mp.announced {
-                        self.unicast(spec, entry.prefix, Some((tag, communities)));
-                    }
-                    for rule in &mp.flowspec_announced {
-                        self.row(flow_key(rule).map(|i| i as usize), Some((tag, !discard)));
-                    }
+            if let PathAttribute::MpUnreachNlri(mp) = attribute {
+                if !spec.families().contains(&(mp.afi, mp.safi)) {
+                    self.invalid = true;
                 }
-                PathAttribute::MpUnreachNlri(mp) => {
-                    if !spec.families().contains(&(mp.afi, mp.safi)) {
-                        self.invalid = true;
-                    }
-                    for entry in &mp.withdrawn {
-                        self.unicast(spec, entry.prefix, None);
-                    }
-                    for rule in &mp.flowspec_withdrawn {
-                        self.row(flow_key(rule).map(|i| i as usize), None);
-                    }
+                for entry in &mp.withdrawn {
+                    self.unicast(spec, entry.prefix, None);
                 }
-                _ => {}
+                for rule in &mp.flowspec_withdrawn {
+                    self.row(flow_key(rule).map(|i| i as usize), None);
+                }
+            }
+        }
+        for attribute in &parsed.attributes {
+            if let PathAttribute::MpReachNlri(mp) = attribute {
+                if !spec.families().contains(&(mp.afi, mp.safi)) {
+                    self.invalid = true;
+                }
+                for entry in &mp.announced {
+                    self.unicast(spec, entry.prefix, Some((tag, communities)));
+                }
+                for rule in &mp.flowspec_announced {
+                    self.row(flow_key(rule).map(|i| i as usize), Some((tag, !discard)));
+                }
             }
         }
     }
@@ -508,6 +508,85 @@ mod tests {
         table.update(receiver, &announce_v4(RR_ROUTES, Vec::new()));
         assert_eq!(table.count(), 2 * RR_LEN);
         assert!(!table.exact(receiver, false));
+    }
+
+    fn ordered_mp_update(
+        reach: PathAttribute,
+        unreach: PathAttribute,
+        reach_first: bool,
+    ) -> UpdateMessage {
+        let mut attrs = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+        ];
+        if reach_first {
+            attrs.extend([reach, unreach]);
+        } else {
+            attrs.extend([unreach, reach]);
+        }
+        UpdateMessage::build(&[], &[], &attrs, true, false, Ipv4UnicastMode::Body)
+    }
+
+    fn reach_and_unreach(indices: &[u32], reach_first: bool) -> UpdateMessage {
+        let mut reach =
+            MpReachNlri::unicast(Afi::Ipv4, IpAddr::V4(Ipv4Addr::UNSPECIFIED), Vec::new());
+        reach.safi = Safi::FlowSpec;
+        reach.flowspec_announced = indices.iter().copied().map(flow_rule).collect();
+        let mut unreach = MpUnreachNlri::unicast(Afi::Ipv4, Vec::new());
+        unreach.safi = Safi::FlowSpec;
+        unreach.flowspec_withdrawn = indices.iter().copied().map(flow_rule).collect();
+        ordered_mp_update(
+            PathAttribute::MpReachNlri(Box::new(reach)),
+            PathAttribute::MpUnreachNlri(Box::new(unreach)),
+            reach_first,
+        )
+    }
+
+    fn reach_and_unreach_v6(index: u32, reach_first: bool) -> UpdateMessage {
+        let entry = NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(base_prefix6(index)),
+        };
+        let reach = MpReachNlri::unicast(Afi::Ipv6, IpAddr::V6(stub_next_hop6(0)), vec![entry]);
+        let unreach = MpUnreachNlri::unicast(Afi::Ipv6, vec![entry]);
+        ordered_mp_update(
+            PathAttribute::MpReachNlri(Box::new(reach)),
+            PathAttribute::MpUnreachNlri(Box::new(unreach)),
+            reach_first,
+        )
+    }
+
+    #[test]
+    fn mp_unreach_precedes_mp_reach_in_both_attribute_orders() {
+        let flow_receiver = Spec {
+            role: Role::Flow,
+            id: 0,
+            n: 10,
+        };
+        let rr_receiver = Spec {
+            role: Role::Rr,
+            id: 0,
+            n: 10,
+        };
+        for reach_first in [true, false] {
+            let mut table = Table::default();
+            table.update(flow_receiver, &reach_and_unreach(&[7], reach_first));
+            assert_eq!(table.count(), 1, "flow reach_first={reach_first}");
+            assert_eq!(
+                table.rows[7] & PRESENT,
+                PRESENT,
+                "flow reach_first={reach_first}"
+            );
+
+            let mut table = Table::default();
+            table.update(rr_receiver, &reach_and_unreach_v6(7, reach_first));
+            assert_eq!(table.count(), 1, "v6 reach_first={reach_first}");
+            assert_eq!(
+                table.rows[RR_LEN + 7] & PRESENT,
+                PRESENT,
+                "v6 reach_first={reach_first}"
+            );
+        }
     }
 
     #[test]

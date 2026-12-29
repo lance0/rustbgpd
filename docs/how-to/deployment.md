@@ -2191,7 +2191,7 @@ Tested client-side commands for BGP key rotation:
   - FRR 10.7.1: `neighbor <addr> password <new>`
 - **TCP-AO planned rotation with Juniper cJunos Evolved 25.2R1.8-EVO** (`hmac-sha-1-96` matching `hmac(sha1)`, with `send-id`/`recv-id` reversed relative to rustbgpd):
   1. Add the successor key with a future `start-time` (receive-only) on Junos (`set security authentication-key-chains key-chain <chain> key <new> secret <secret> start-time <future> algorithm ao ao-attribute send-id <peer-send> recv-id <peer-recv> cryptographic-algorithm hmac-sha-1-96 tcp-ao-option enabled`, then `commit`). Add it as a non-preferred key on rustbgpd and reload.
-  2. On rustbgpd, remove `preferred = true` from the old key if it has it, mark that key `deprecated = true` and the successor `preferred = true`, and reload. A key that is both preferred and deprecated is refused (phase enters `awaiting_peer`). On Junos, move the successor's `start-time` into the past after the old key's `start-time` (`set security authentication-key-chains key-chain <chain> key <new> start-time <past-after-old>`) and commit. Once BGP traffic uses the new key, repeat the identical reload on rustbgpd and wait for `idle` with matching desired and applied generations.
+  2. On rustbgpd, remove `preferred = true` from the old key if it has it, mark that key `deprecated = true` and the successor `preferred = true`, and reload. A key that is both preferred and deprecated fails validation before the reload starts. If the peer has not moved to the successor yet, this valid selection reload reports `awaiting_peer` with desired and applied generations. On Junos, move the successor's `start-time` into the past after the old key's `start-time` (`set security authentication-key-chains key-chain <chain> key <new> start-time <past-after-old>`) and commit. Once BGP traffic uses the new key, repeat the identical reload on rustbgpd and wait for `idle` with matching desired and applied generations.
   3. Delete the old key on rustbgpd and reload, and delete it on Junos (`delete security authentication-key-chains key-chain <chain> key <old>`, then `commit`). In testing, the session stayed Established with zero flaps across all three steps.
 
 For a CA change, first trust both roots on each side that checks the
@@ -2218,8 +2218,14 @@ If the machine is gone:
    with one address break each other's sessions.
 2. Install the [package](#debian--rpm-packages) of the same release. An older
    one can [reject the config](#rollback).
-3. Copy the files on the [backup list](#what-to-back-up) to their old paths.
-   Render generated configs again instead.
+3. Before selecting files to restore, check the config path in the backup for
+   a `*.commit-confirm-locator.json` file. If it is present, read
+   [unconfirmed change](#unconfirmed-change-in-the-backup) first and restore a
+   config known to have been accepted, without the locator. If the backup has
+   no pending state and you cannot show that the config was accepted, use a
+   config you know was accepted. Then copy the files on the
+   [backup list](#what-to-back-up) to their old paths. Render generated configs
+   again instead.
 4. Run `sudo ls /etc/rustbgpd`. If it shows a `*.commit-confirm-locator.json`
    file, stop and read [unconfirmed change](#unconfirmed-change-in-the-backup).
 5. For the config and each token and private key, run
@@ -2261,15 +2267,21 @@ config back over a newer one. Without the locator, it runs the unconfirmed
 config as final.
 
 So do not just delete the locator. Keep the backup unchanged and install a
-config that you know was accepted, without the locator. The config from before
-the change is `/var/lib/rustbgpd/commit-confirm-v3-prior.toml` in the backup.
+config that you know was accepted, without the locator. If the backup contains
+the pending state, the config from before the change is
+`/var/lib/rustbgpd/commit-confirm-v3-prior.toml` in the backup; otherwise
+restore a config you know was accepted.
 
 #### New address
 
 Where they hold the old address, change `listen_addresses` in `[global]`,
-`prometheus_addr` in `[global.telemetry]`, `address` in
-`[global.telemetry.grpc_tcp]`, and the server certificate. Update neighbors,
-firewalls, monitoring and controllers.
+`prometheus_addr` in `[global.telemetry]`, `local_ipv6_nexthop` on neighbors
+and peer groups, any export-policy `set_next_hop` address that names the old
+host, `address` in `[global.telemetry.grpc_tcp]`, and the server certificate.
+Update neighbors, firewalls, monitoring and controllers. For IPv6 routes over
+IPv4 transport, rustbgpd advertises `local_ipv6_nexthop`; leaving the old
+address can leave Established sessions whose routes still point to the lost
+host.
 
 For a planned move, freeze config changes, take the backup and keep the old
 machine up. Give the new one its own `router_id`. Then:
@@ -2283,13 +2295,23 @@ machine up. Give the new one its own `router_id`. Then:
 
 #### Only part is lost
 
-- **Only `/var/lib/rustbgpd`:** restore any files that the config names there
-  and start the daemon. The config history is gone. After a crash without a
-  reboot, [routes and links](../reference/operations.md#what-state-persists) that
-  the daemon changed in the kernel need cleaning up by hand.
+- **Only `/var/lib/rustbgpd`:** run `sudo ls /etc/rustbgpd`. If it shows a
+  `*.commit-confirm-locator.json` file, the pending prior and metadata were lost
+  with the directory and the daemon refuses to start. Do not just delete the
+  locator; install a config you know was accepted, without it, as in
+  [unconfirmed change](#unconfirmed-change-in-the-backup). Then restore any
+  files that the config names there and start the daemon. The config history is
+  gone. After a crash without a reboot,
+  [routes and links](../reference/operations.md#what-state-persists) that the
+  daemon changed in the kernel need cleaning up by hand.
 - **Only the config:** do not start the package's example config. The
-  `config-history` file with the highest number after `v2-` or `v4-` holds the
-  last config, but no policies, datasets, tokens or keys. With `jq` installed:
+  `config-history` rows share one sequence across `v2-`/`v4-` payload files and
+  `v3-`/`v5-` metadata-only files. A config over 10 MiB produces a metadata-only
+  row, and history recording is best-effort, so the highest-numbered `v2-` or
+  `v4-` file is a retained recovery candidate, not necessarily the last config.
+  Check for newer metadata rows, verify that the candidate is the configuration
+  you intend, and remember that it has no policies, datasets, tokens or keys.
+  With `jq` installed:
 
   ```sh
   sudo sh -c 'umask 077; jq -er .normalized_toml "$1" > /root/config.toml' sh FILE

@@ -2302,10 +2302,13 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             return Err(status);
         }
         let range = request.get_ref().range.as_ref();
+        let prefix = range.map_or_else(String::new, |range| {
+            crate::injection_service::cidr_text(&range.prefix)
+        });
         set_request_target(
             &request,
             &[
-                ("prefix", &range.map_or("", |range| &range.prefix)),
+                ("prefix", &prefix),
                 ("remote_asn", &range.map_or(0, |range| range.remote_asn)),
                 ("peer_group", &range.map_or("", |range| &range.peer_group)),
             ],
@@ -2367,7 +2370,8 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        set_request_target(&request, &[("prefix", &request.get_ref().prefix)]);
+        let prefix = crate::injection_service::cidr_text(&request.get_ref().prefix);
+        set_request_target(&request, &[("prefix", &prefix)]);
         let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let prefix = request.into_inner().prefix;
         if prefix.trim().is_empty() {

@@ -1846,16 +1846,28 @@ pub(crate) fn advertised_path_id_line(
 
 /// A stopped unsourced best candidate can still leave other Add-Path paths
 /// sendable to the same peer. Only report it when a candidate was selected:
-/// family and no-candidate stops do not establish that any path is sent, and
-/// a missing export policy or a full outbound prefix limit blocks every
-/// candidate for this prefix.
+/// family and no-candidate stops do not establish that any path is sent, a
+/// prefix admission stop (missing required export policy or a full outbound
+/// prefix limit) blocks every candidate for this prefix, and an OTC-blocked
+/// best at a send limit of one keeps the only slot.
 fn other_paths_hint(
     explain: &crate::proto::ExplainAdvertisedRouteResponse,
 ) -> Option<&'static str> {
+    let only_slot_blocked = explain.add_path_send_max == 1
+        && explain
+            .gates
+            .iter()
+            .any(|step| step.code == "otc_egress_blocked");
+    let prefix_blocked = explain.prefix_admission.as_ref().is_some_and(|step| {
+        ExportGateVerdict::try_from(step.verdict).unwrap_or(ExportGateVerdict::Unspecified)
+            == ExportGateVerdict::Stop
+    });
     (explain.source.is_none()
         && explain.decision == ExplainDecision::Deny as i32
         && !explain.route_peer_address.is_empty()
         && explain.add_path_send_max != 0
+        && !only_slot_blocked
+        && !prefix_blocked
         && !explain.gates.iter().any(|step| {
             matches!(
                 step.code.as_str(),
@@ -4960,6 +4972,7 @@ mod tests {
             next_hop: "192.0.2.1".into(),
             path_id: 31,
             add_path_send_max: 4,
+            prefix_admission: None,
             route_peer_address: "192.0.2.2".into(),
             route_type: "ebgp".into(),
             reasons: vec![crate::proto::ExplainReason {
@@ -5111,6 +5124,56 @@ mod tests {
             ..Default::default()
         }];
         assert!(other_paths_hint(&response).is_none());
+
+        // A candidate-specific export-policy denial leaves the only slot free.
+        let mut response = stopped();
+        response.add_path_send_max = 1;
+        response.gates = vec![crate::proto::ExportGateStep {
+            gate: "export_policy".into(),
+            code: "policy_denied".into(),
+            verdict: ExportGateVerdict::Stop as i32,
+            ..Default::default()
+        }];
+        assert!(other_paths_hint(&response).is_some());
+
+        // An OTC-blocked best keeps the only Add-Path slot at send limit one.
+        let mut response = stopped();
+        response.add_path_send_max = 1;
+        response.gates = vec![crate::proto::ExportGateStep {
+            gate: "otc".into(),
+            code: "otc_egress_blocked".into(),
+            verdict: ExportGateVerdict::Stop as i32,
+            ..Default::default()
+        }];
+        assert!(other_paths_hint(&response).is_none());
+        response.add_path_send_max = 2;
+        assert!(other_paths_hint(&response).is_some());
+
+        // A denied best path at a full outbound prefix limit: the candidate
+        // stops at policy, but prefix admission blocks every sibling too.
+        let mut response = stopped();
+        response.add_path_send_max = 2;
+        response.gates = vec![crate::proto::ExportGateStep {
+            gate: "export_policy".into(),
+            code: "policy_denied".into(),
+            verdict: ExportGateVerdict::Stop as i32,
+            ..Default::default()
+        }];
+        assert!(other_paths_hint(&response).is_some());
+        response.prefix_admission = Some(crate::proto::ExportGateStep {
+            gate: "outbound_prefix_limit".into(),
+            code: "outbound_prefix_limit_reached".into(),
+            verdict: ExportGateVerdict::Stop as i32,
+            ..Default::default()
+        });
+        assert!(other_paths_hint(&response).is_none());
+        response.prefix_admission = Some(crate::proto::ExportGateStep {
+            gate: "export_policy".into(),
+            code: "policy_permitted".into(),
+            verdict: ExportGateVerdict::Pass as i32,
+            ..Default::default()
+        });
+        assert!(other_paths_hint(&response).is_some());
 
         // An explicit source already names the candidate; a stop is final
         // for that path and does not describe the peer's other paths.

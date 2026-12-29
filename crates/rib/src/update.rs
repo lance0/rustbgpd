@@ -2005,6 +2005,10 @@ pub struct ExplainAdvertisedRoute {
     /// The single-best unicast and VPN ladders come from a dry-run of
     /// the *same* staging body live distribution uses.
     pub gates: Vec<ExportGateStep>,
+    /// Prefix-level gate blocking every new path for this prefix, separate
+    /// from the explained candidate's own first stop. `None` when admission
+    /// passed or no prefix-level check applied.
+    pub prefix_admission: Option<ExportGateStep>,
     /// Update group the target peer's unicast export is staged under,
     /// when grouped (shared staging + per-member source-flip emit).
     /// `None` = per-peer export path.
