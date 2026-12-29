@@ -307,7 +307,10 @@ if grep -Eq '^(build|leg) ' "$STUB_LOG"; then exit 1; fi
 # unfinished leg for the next run to set aside and repeat.
 : >"$STUB_LOG"
 rm -f "$tmp/started"
-setsid env PATH="$tmp/stubs:$PATH" RUNS=1 DAEMONS=bird STUB_MARKER="$tmp/started" \
+# A shell with a controlling terminal starts background jobs with SIGINT
+# ignored; setsid preserves that and a shell cannot trap an ignored signal.
+setsid env --default-signal=INT PATH="$tmp/stubs:$PATH" RUNS=1 DAEMONS=bird \
+    STUB_MARKER="$tmp/started" \
     "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/interrupted" >"$tmp/log" 2>&1 &
 pid=$!
 for _ in $(seq 1 100); do [ -e "$tmp/started" ] && break; sleep 0.05; done

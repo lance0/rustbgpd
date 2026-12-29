@@ -562,8 +562,9 @@ after parsing, such as checking a combination of `rib` filters, uses the
 [command's error code](../../crates/cli/README.md#exit-codes) instead.
 `config diff CANDIDATE` and `diff advertised` follow `diff`(1):
 0 no differences, 1 differences, 2 an error. For `config diff CANDIDATE`, a
-content-only compiled dataset or `.rpol` edit is a difference, and a missing or
-invalid declared file is an error. `config diff --history N`
+content-only compiled dataset edit or a content-only edit to a `.rpol` file in
+the module graph of a named policy is a difference, and a missing or invalid
+declared file is an error. `config diff --history N`
 returns 0 for no change, 1 for a committable rollback, 2 for an error and
 3 for a rejected plan. Its `PreviewConfigRollback` RPC is outside v1.
 For `rbgp-json/2.1` (`-j --json-version 2`), v1 covers `neighbor` lists

@@ -87,6 +87,25 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(after["build"], before["build"])
         self.assertEqual(lab.call_args.args[1], self.root / after["histories"]["logs"])
 
+    def test_resume_retries_failed_build_for_a_passed_lab(self):
+        def build(root, tests, binaries):
+            binaries["rustbgpd"] = (root / "rustbgpd", root)
+            return "built"
+
+        status, _ = self.main("--only", "histories", build=build,
+                              histories=mock.Mock(return_value="complete"))
+        self.assertEqual(status, 0)
+        status, _ = self.main("--only", "build",
+                              build=mock.Mock(side_effect=ValueError("build broke")))
+        self.assertEqual(status, 1)
+        retry = mock.Mock(side_effect=ValueError("build still broke"))
+        histories = mock.Mock(return_value="complete")
+        status, checks = self.main("--resume", "--only", "histories", build=retry, histories=histories)
+        self.assertEqual(status, 1)
+        retry.assert_called_once()
+        histories.assert_not_called()
+        self.assertEqual(checks["build"]["result"], "FAIL")
+
     def test_long_receipt_path_preserves_failed_session_evidence(self):
         import socket
 
