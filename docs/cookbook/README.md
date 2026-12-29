@@ -19,7 +19,7 @@ receipts that prove its scenario ([`receipts.md`](../receipts.md)).
 | Decide whether rustbgpd fits an IXP route-server deployment | [IXP evaluation](../explanation/ixp-evaluation.md) |
 | Build a route server from hand-maintained member and policy configuration | [IXP route server](route-server.md) |
 | Keep an existing ARouteServer `general.yml` / `clients.yml` workflow | [IXP filter pipeline](ixp-filter-pipeline.md) |
-| Provision from an IXP Manager v7.4 database | [IXP Manager route server](ixp-manager-route-server.md) |
+| Provision from an IXP Manager v7.4 or v7.5 database | [IXP Manager route server](ixp-manager-route-server.md) |
 | Run a non-authoritative comparison beside the incumbent, without planning a cutover yet | [Route-server shadow pilot](route-server-shadow-pilot.md) |
 | Replace an incumbent through a planned shadow trial and cutover | [Route-server migration](route-server-migration.md) |
 | Verify or troubleshoot a hand-maintained route server after deployment | [IXP route server](route-server.md) |
@@ -52,7 +52,7 @@ recipe names the other two.
 |------|-----------|--------------|--------|-----------|
 | **Hand-written** | nothing external — you author members and policy yourself | [`examples/route-server/config.toml`](../../examples/route-server/config.toml) → `rustbgpd --check --strict` → SIGHUP | [IXP route server](route-server.md) | M83 |
 | **ARouteServer-driven** | arouteserver's `general.yml` / `clients.yml` and its refresh cadence | `arouteserver template-context` → `rs-config-render` → `--check --strict` → swap + SIGHUP, fail-stale | [IXP filter pipeline](ixp-filter-pipeline.md) | M83, M90 (11/11 BIRD differential parity) |
-| **IXP Manager-driven** | IXP Manager v7.4 as the member and router database | Foil template → `rs-config-render --input-format ixp-manager-v2` → `--check --strict` receipt → atomic activation with rollback → IXP Manager lock/fetch/callback lifecycle, `rustbgpd@<handle>.service` per handle | [IXP Manager route server](ixp-manager-route-server.md) | M96, M97 (local gates), pinned v7.4 contract oracle |
+| **IXP Manager-driven** | IXP Manager v7.4 or v7.5 as the member and router database | Foil template → `rs-config-render --input-format ixp-manager-v2` → `--check --strict` receipt → atomic activation with rollback → IXP Manager lock/fetch/callback lifecycle, `rustbgpd@<handle>.service` per handle | [IXP Manager route server](ixp-manager-route-server.md) | M96, M97 (local gates), pinned v7.4 contract oracle |
 
 The renderer owns the whole output directory in both automated modes, so
 you do not hand-edit their output, and IXP Manager mode activates only
@@ -68,7 +68,7 @@ two instances of any mode are [paired route servers](paired-route-servers.md).
 | [Route-server migration](route-server-migration.md) | Map FRR, BIRD, and ARouteServer concepts into rustbgpd and run a shadow-trial cutover | M83 |
 | [Route-server shadow pilot](route-server-shadow-pilot.md) | Run rustbgpd for weeks as a receive-only, non-authoritative second route server beside production BIRD/OpenBGPD — the receive-only posture per provisioning mode (hand-written, arouteserver overlay, and what an IXP Manager site does instead), standing comparison loop, what a pilot cannot get yet, data-return contract, clean teardown | M83, M90, [IXP receipt matrix](../perf/ixp-matrix-2026-07.md); M96/M97 referenced for the cutover-shaped stack |
 | [IXP filter pipeline](ixp-filter-pipeline.md) | Keep your arouteserver `general.yml`/`clients.yml`: render member filters with `rs-config-render`, reload fail-stale, serve Alice-LG | M83, M90 |
-| [IXP Manager route server](ixp-manager-route-server.md) | IXP Manager v7.4 provisions the route server: Foil export → render → `--check --strict` receipt → atomic activation → lock/fetch/callback lifecycle, paired handles, IXP Manager looking glass through the Birdwatcher surface — with the boundary stated | M96, M97 (local), pinned v7.4 contract oracle |
+| [IXP Manager route server](ixp-manager-route-server.md) | IXP Manager v7.4 or v7.5 provisions the route server: Foil export → render → `--check --strict` receipt → atomic activation → lock/fetch/callback lifecycle, paired handles, IXP Manager looking glass through the Birdwatcher surface — with the boundary stated | M96, M97 (local), pinned v7.4 contract oracle |
 | [MANRS IXP Action 1](manrs-ixp-action1.md) | Document your MANRS IXP Programme participation: Action 1 mapped requirement-by-requirement to validated config and member-verifiable surfaces | M83, complete example passes `rustbgpd --check --strict` |
 | [Controller / monitoring feed](monitoring-feed.md) | Streaming BMP, live events, and MRT into a controller or collector stack | M24, M81 |
 | [EVPN fabric route reflector](evpn-fabric-rr.md) | Control-plane-only RR for a VXLAN-EVPN leaf/spine fabric | M29, M30, M82, M33 |

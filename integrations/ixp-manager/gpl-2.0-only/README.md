@@ -5,7 +5,7 @@ part of any rustbgpd binary, binary package, release archive, or final image.
 See [`LICENSE`](LICENSE).
 
 Install `api/v4/router/server/rustbgpd/json.foil.php` beneath the same path in
-the active IXP Manager `VIEW_SKIN`. IXP Manager v7.4 then renders the strict
+the active IXP Manager `VIEW_SKIN`. IXP Manager v7.4 and v7.5 then render the strict
 `rustbgpd.ixp-manager.router-config/v2` JSON document through its normal router
 configuration generator. The exporter reads IXP Manager's sanitized session,
 IRR, max-prefix, authentication, RPKI, and route-filter state; it does not copy

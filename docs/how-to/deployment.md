@@ -261,7 +261,7 @@ reads that state without changing it and the `rs-config-render recover` verbs
 resolve it; the operator procedure for exit 5 is the
 [activation manual-recovery runbook](../cookbook/activation-manual-recovery.md).
 
-To drive the same path directly from IXP Manager v7.4, create a separate
+To drive the same path directly from IXP Manager v7.4 or v7.5, create a separate
 mode-0700 candidate directory for the run and store the API key in an absolute
 mode-0600 regular file owned by `rustbgpd`:
 

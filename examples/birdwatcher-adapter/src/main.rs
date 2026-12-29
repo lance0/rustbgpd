@@ -1019,12 +1019,23 @@ fn protocol_row(state: &AppState, n: &proto::NeighborState) -> Result<(String, V
     if status != "available" {
         row["rib_status"] = Value::from(status);
     }
-    if let Some(aggregate) = n
+    let accepted_limit = |limit: &&proto::InboundPrefixLimitState| {
+        limit.stage.is_empty() || limit.stage == "accepted"
+    };
+    let import_limit = n
         .inbound_prefix_limits
         .iter()
-        .find(|limit| limit.family == "aggregate")
-    {
-        row["import_limit"] = Value::from(aggregate.limit);
+        .find(|limit| limit.family == "aggregate" && accepted_limit(limit))
+        .or_else(|| {
+            let [single_family] = cfg.families.as_slice() else {
+                return None;
+            };
+            n.inbound_prefix_limits
+                .iter()
+                .find(|limit| limit.family == *single_family && accepted_limit(limit))
+        });
+    if let Some(limit) = import_limit {
+        row["import_limit"] = Value::from(limit.limit);
         row["limit_action"] = Value::from(n.max_prefix_action.clone());
     }
     if let Some(negotiated) = &n.negotiated_session {
@@ -3953,6 +3964,26 @@ mod tests {
         let (_, limited) = protocol_row(&state, &neighbor).unwrap();
         assert_eq!(limited["import_limit"], 100);
         assert_eq!(limited["limit_action"], "block");
+        // On a single-family session without an aggregate limit, the sole
+        // family's accepted limit is the channel import limit IXP Manager shows.
+        neighbor.config.as_mut().unwrap().families = vec!["ipv4_unicast".to_string()];
+        neighbor.inbound_prefix_limits = vec![proto::InboundPrefixLimitState {
+            family: "ipv4_unicast".to_string(),
+            stage: "accepted".to_string(),
+            limit: 5,
+            usage: 2,
+            ..Default::default()
+        }];
+        neighbor.max_prefix_action = "restart".to_string();
+        let (_, single_family) = protocol_row(&state, &neighbor).unwrap();
+        assert_eq!(single_family["import_limit"], 5);
+        assert_eq!(single_family["limit_action"], "restart");
+        // Multi-family sessions without an aggregate limit keep import_limit absent.
+        neighbor.config.as_mut().unwrap().families =
+            vec!["ipv4_unicast".to_string(), "ipv6_unicast".to_string()];
+        let (_, multi_family) = protocol_row(&state, &neighbor).unwrap();
+        assert!(multi_family.get("import_limit").is_none());
+        neighbor.config.as_mut().unwrap().families.clear();
         neighbor.inbound_prefix_limits.clear();
         neighbor
             .negotiated_session

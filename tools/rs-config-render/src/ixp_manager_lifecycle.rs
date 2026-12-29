@@ -611,7 +611,9 @@ mod unix {
             .map_err(|_| Error::ManualRecoveryState(JOURNAL_UNREADABLE))?;
         let journal: Journal = serde_json::from_slice(&bytes)
             .map_err(|_| Error::ManualRecoveryState(JOURNAL_INVALID))?;
-        if journal.schema != JOURNAL_SCHEMA || journal.ixp_manager_version != "7.4.0" {
+        if journal.schema != JOURNAL_SCHEMA
+            || !crate::ixp_manager::is_supported_ixp_version(&journal.ixp_manager_version)
+        {
             return Err(Error::ManualRecoveryState(JOURNAL_BAD_SCHEMA));
         }
         Ok(journal)
@@ -650,6 +652,15 @@ mod unix {
                     output
                 }),
         )
+    }
+
+    fn candidate_ixp_version(path: &Path) -> Option<String> {
+        let bytes = activation::read_state_file(&path.join("render-receipt.json")).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        value
+            .pointer("/input/ixp_manager_version")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
     }
 
     fn callback_pending(
@@ -770,6 +781,9 @@ mod unix {
             return Err(Error::Refused("IXP Manager candidate was refused"));
         }
         journal.candidate_sha256 = candidate_digest(options.candidate_dir);
+        if let Some(version) = candidate_ixp_version(options.candidate_dir) {
+            journal.ixp_manager_version = version;
+        }
         journal.phase = Phase::ActivationStarted;
         write_journal(options.state_dir, &journal)?;
         let activation_args = activation::Options {

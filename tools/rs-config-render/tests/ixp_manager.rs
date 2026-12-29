@@ -757,7 +757,23 @@ fn strict_schema_completion_and_refusal_matrix_fail_closed() {
         assert!(rendered(&input).is_err(), "{pointer} unexpectedly rendered");
     };
     refuses("/schema", serde_json::json!("wrong"));
-    refuses("/ixp_manager/version", serde_json::json!("7.5.0"));
+    for version in [
+        "7.3.1",
+        "7.6.0",
+        "7.5",
+        "7.5.",
+        "7.5.0-rc1",
+        "7.50.0",
+        "17.5.0",
+    ] {
+        refuses("/ixp_manager/version", serde_json::json!(version));
+    }
+    for version in ["7.4.0", "7.4.1", "7.5.0", "7.5.12"] {
+        let mut input = value();
+        *input.pointer_mut("/ixp_manager/version").unwrap() = serde_json::json!(version);
+        let rendered = rendered(&input).expect(version);
+        assert_eq!(rendered.metadata["input"]["ixp_manager_version"], version);
+    }
     refuses("/router/type", serde_json::json!("collector"));
     refuses("/router/protocol", serde_json::json!(5));
     refuses("/router/quarantine", serde_json::json!(true));

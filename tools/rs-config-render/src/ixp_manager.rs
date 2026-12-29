@@ -23,12 +23,21 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 const SCHEMA_V1: &str = "rustbgpd.ixp-manager.router-config/v1";
 const SCHEMA_V2: &str = "rustbgpd.ixp-manager.router-config/v2";
-const IXP_VERSION: &str = "7.4.0";
 const MAX_FILTERS_PER_CLIENT: usize = 256;
 const MAX_FILTERS_TOTAL: usize = 4096;
 const MAX_COMPILED_RECEIVE_CELLS: usize = 4096;
 const MAX_PROTOCOL_ALIASES: usize = 4096;
 const BASE_HYGIENE: &str = include_str!("../../../examples/route-server/hygiene.rpol");
+
+/// IXP Manager 7.4 and 7.5, with any patch release. A new minor release can
+/// change the data behind the export, so it is refused until it was tried.
+pub(crate) fn is_supported_ixp_version(version: &str) -> bool {
+    ["7.4.", "7.5."].iter().any(|minor| {
+        version
+            .strip_prefix(minor)
+            .is_some_and(|patch| patch.parse::<u16>().is_ok_and(|n| n.to_string() == patch))
+    })
+}
 
 /// The prefixes `avoid_martians` in IXP Manager v7.4's BIRD templates rejects,
 /// in the same order. Its `0.0.0.0/32-` (0.0.0.0 at every length) is written as
@@ -536,7 +545,9 @@ fn validate(
     ui_filters_present: bool,
     ui_filter_count_present: bool,
 ) -> Result<Vec<Vec<String>>, Error> {
-    if document.schema != expected.schema() || document.ixp_manager.version != IXP_VERSION {
+    if document.schema != expected.schema()
+        || !is_supported_ixp_version(&document.ixp_manager.version)
+    {
         return Err(Error::Refused("unsupported schema or IXP Manager version"));
     }
     match expected {
@@ -903,7 +914,7 @@ pub fn render_document(
         render_config(&document, restart_seconds, runtime, expected),
     );
     let metadata = json!({
-        "input": {"schema": expected.schema(), "ixp_manager_version": IXP_VERSION,
+        "input": {"schema": expected.schema(), "ixp_manager_version": document.ixp_manager.version,
             "router_handle": document.router.handle, "sha256": sha256(input)},
         "counts": {"clients": document.clients.len(),
             "prefixes": effective.iter().map(Vec::len).sum::<usize>(),
