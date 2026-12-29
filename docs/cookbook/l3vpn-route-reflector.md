@@ -198,8 +198,15 @@ Some clients (including FRR 10.7.1) refuse to activate `ipv4 unicast`
 and `ipv4 labeled-unicast` on the same BGP session. Separating labeled
 unicast onto a second IPv4 loopback on the reflector requires omitting
 `listen_addresses`, which accepts at most one IPv4 address, and setting
-the outgoing source address in the host routing table. The other way is
-to carry labeled unicast over an IPv6 session.
+the outgoing source address in the host routing table. Each PE also needs
+a distinct source loopback and a separate neighbor entry for the
+labeled-unicast session. rustbgpd identifies an inbound peer by its remote
+address, not the local endpoint, and rejects duplicate IPv4 neighbor
+addresses, so two sessions from one PE address compete for one peer.
+Configure host source routes for the corresponding destinations on both
+ends so each session uses the matching local loopback, and add one neighbor
+entry for each PE loopback. The other way is to carry labeled unicast over
+an IPv6 session.
 
 **Draining an iBGP exit with `GRACEFUL_SHUTDOWN` (`65535:0`).**
 `honor_graceful_shutdown` applies only to eBGP imports (RFC 8326 §4.1).

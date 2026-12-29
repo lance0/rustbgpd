@@ -70,7 +70,7 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     }
 
     if app.show_help {
-        draw_help_overlay(f, theme);
+        draw_help_overlay(f, app, theme);
     }
 }
 
@@ -1301,7 +1301,7 @@ fn explain_lines(
     lines
 }
 
-fn draw_help_overlay(f: &mut Frame, theme: &Theme) {
+fn draw_help_overlay(f: &mut Frame, app: &mut App, theme: &Theme) {
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(
@@ -1391,29 +1391,49 @@ fn draw_help_overlay(f: &mut Frame, theme: &Theme) {
                 Style::default().fg(theme.text),
             ),
         ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Press any key to close",
-            Style::default().fg(theme.text_dim),
-        )),
     ];
 
     let screen = f.area();
     let width = (screen.width * 3 / 5).max(78).min(screen.width);
-    let paragraph = wrapped(lines);
-    let rows = paragraph.line_count(width.saturating_sub(2));
-    let height = u16::try_from(rows + 2).unwrap_or(u16::MAX);
-    let area = screen.centered(
-        Constraint::Length(width),
-        Constraint::Length((screen.height * 3 / 4).max(height)),
-    );
+    let inner_width = width.saturating_sub(2);
+    let content = wrapped(lines);
+    let rows = content.line_count(inner_width);
+    // Keep one footer row visible for the close/scroll controls; the help
+    // text scrolls inside the remaining inner height when it does not fit.
+    let wanted = u16::try_from(rows + 3).unwrap_or(u16::MAX);
+    let height = (screen.height * 3 / 4).max(wanted).min(screen.height);
+    let area = screen.centered(Constraint::Length(width), Constraint::Length(height));
     let block = Block::default()
         .title(" Help ")
         .title_alignment(Alignment::Center)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.accent));
     f.render_widget(Clear, area);
-    f.render_widget(paragraph.block(block), area);
+    let inner = block.inner(area);
+    let page = usize::from(inner.height.saturating_sub(1));
+    let max_scroll = rows.saturating_sub(page);
+    app.help_page_height = page;
+    app.help_max_scroll = max_scroll;
+    app.help_scroll = app.help_scroll.min(max_scroll);
+    f.render_widget(block, area);
+    if inner.height > 0 {
+        let content_area = Rect::new(inner.x, inner.y, inner.width, inner.height - 1);
+        let scroll = u16::try_from(app.help_scroll).unwrap_or(u16::MAX);
+        f.render_widget(content.scroll((scroll, 0)), content_area);
+        let prompt = if max_scroll > 0 {
+            "  j/k PgUp/PgDn scroll; Esc closes"
+        } else {
+            "  Press any key to close"
+        };
+        let footer = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                prompt,
+                Style::default().fg(theme.text_dim),
+            ))),
+            footer,
+        );
+    }
 }
 
 fn format_number(n: u64) -> String {
@@ -2475,6 +2495,7 @@ mod tests {
                 route_type: "external".into(),
                 path_id: 42,
                 add_path_send_max: 0,
+                prefix_admission: None,
                 rd: "65000:100".into(),
                 source: Some(crate::proto::RouteSourceIdentity {
                     peer_interface: Default::default(),
@@ -2669,6 +2690,48 @@ mod tests {
         for text in ["explorer)", "IPv4/IPv6", "Press any key to close"] {
             assert!(help.contains(text), "missing {text}\n{help}");
         }
+    }
+
+    #[test]
+    fn short_terminal_help_scrolls_to_last_shortcut_keeping_controls() {
+        let mut app = App::new();
+        app.show_help = true;
+        let first = rendered_detail(&mut app, 60, 21);
+        assert!(
+            app.help_max_scroll > 0,
+            "help must scroll on a 60x21 terminal"
+        );
+        assert!(first.contains("scroll; Esc closes"), "{first}");
+        assert!(!first.contains("Back one view / cancel editor"), "{first}");
+
+        // A scroll key moves the overlay instead of dismissing it.
+        let before = app.help_scroll;
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(app.show_help);
+        assert_eq!(app.help_scroll, before + 1);
+
+        while app.help_scroll < app.help_max_scroll {
+            app.on_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::PageDown,
+                crossterm::event::KeyModifiers::NONE,
+            ));
+            assert!(app.show_help);
+        }
+        let last = rendered_detail(&mut app, 60, 21);
+        assert!(last.contains("Back one view / cancel editor"), "{last}");
+        assert!(
+            last.contains("scroll; Esc closes"),
+            "controls stay visible: {last}"
+        );
+
+        app.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!app.show_help);
     }
 
     #[test]

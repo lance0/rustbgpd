@@ -10,7 +10,7 @@ use tonic::{Request, Response, Status};
 
 use crate::actor_read::rib_manager_read;
 use crate::audit::{
-    GrpcAuditHandle, GrpcRequestSummary, safe_summary_value, set_request_summary,
+    GrpcAuditHandle, GrpcRequestSummary, audit_field, safe_summary_value, set_request_summary,
     set_request_target,
 };
 use crate::authz::AuthTier;
@@ -501,8 +501,8 @@ fn finish_delete_summary(
     if !requested_owner.is_empty() && requested_owner != owner {
         let _ = write!(
             summary,
-            " requested_owner={}",
-            safe_summary_value(requested_owner)
+            " {}",
+            audit_field("requested_owner", requested_owner)
         );
     }
     audit.set_summary(GrpcRequestSummary::new(summary));
@@ -513,7 +513,7 @@ fn lease_summary(
     generation: Option<LeaseGeneration>,
     override_owner: bool,
 ) -> GrpcRequestSummary {
-    let mut summary = format!("owner={}", safe_summary_value(owner));
+    let mut summary = audit_field("owner", owner);
     if let Some(generation) = generation {
         let _ = write!(
             summary,
@@ -595,13 +595,64 @@ fn flowspec_key_text(key: &rustbgpd_rib::FlowSpecKey) -> String {
     )
 }
 
-/// A prefix as the audit record names it; empty when the request has none.
+/// A requested `FlowSpec` rule that did not parse, keeping the family, RD
+/// and first supplied destination or source prefix so a rejected rule can
+/// still be identified in the audit record.
+fn flowspec_fallback_text(
+    family: i32,
+    rd: &str,
+    components: &[proto::FlowSpecComponent],
+) -> String {
+    let family_text = match proto::AddressFamily::try_from(family) {
+        Ok(proto::AddressFamily::Ipv4Flowspec) => "family (Ipv4, FlowSpec)".to_owned(),
+        Ok(proto::AddressFamily::Ipv6Flowspec) => "family (Ipv6, FlowSpec)".to_owned(),
+        Ok(proto::AddressFamily::L3vpnIpv4Flowspec) => "family (Ipv4, FlowSpecVpn)".to_owned(),
+        Ok(proto::AddressFamily::L3vpnIpv6Flowspec) => "family (Ipv6, FlowSpecVpn)".to_owned(),
+        _ => format!("family {family}"),
+    };
+    let rd_text = if rd.is_empty() {
+        "RD none".to_owned()
+    } else {
+        format!(
+            "RD {}",
+            parse_originated_rd(rd).map_or_else(|_| safe_summary_value(rd), format_rd)
+        )
+    };
+    let mut text = format!("{family_text}, {rd_text}");
+    if let Some(component) = components
+        .iter()
+        .find(|component| matches!(component.r#type, 1 | 2) && !component.prefix.is_empty())
+    {
+        let label = if component.r#type == 1 { "dst" } else { "src" };
+        let prefix = cidr_text(&component.prefix);
+        let _ = write!(text, ", {label} {prefix}");
+    }
+    text
+}
+
+/// A prefix in the canonical `addr/len` form the RIB acts on, or bounded raw
+/// text when the request's prefix does not parse; empty when the request has
+/// none.
 fn prefix_text(prefix: &str, length: u32) -> String {
     if prefix.is_empty() {
-        String::new()
-    } else {
-        format!("{prefix}/{length}")
+        return String::new();
     }
+    if let Ok(prefix) = parse_route_key_prefix(prefix, length) {
+        return prefix.to_string();
+    }
+    let mut raw = safe_summary_value(prefix);
+    let _ = write!(raw, "/{length}");
+    raw
+}
+
+/// Canonical `addr/len` audit text for a single CIDR string, or bounded raw
+/// text when it does not parse.
+pub(crate) fn cidr_text(cidr: &str) -> String {
+    let parsed = cidr
+        .split_once('/')
+        .and_then(|(addr, len)| len.parse::<u32>().ok().map(|len| (addr, len)))
+        .and_then(|(addr, len)| parse_route_key_prefix(addr, len).ok());
+    parsed.map_or_else(|| safe_summary_value(cidr), |prefix| prefix.to_string())
 }
 
 /// Name the unicast route of an injection or deletion in the audit record.
@@ -610,17 +661,18 @@ fn set_path_target<T>(request: &Request<T>, prefix: &str, length: u32, path_id: 
     set_request_target(request, &[("prefix", &prefix), ("path_id", &path_id)]);
 }
 
-/// Name the `FlowSpec` rule of an injection or deletion in the audit record;
-/// the name is empty for a rule that does not parse.
+/// Name the `FlowSpec` rule of an injection or deletion in the audit record,
+/// falling back to the bounded request fields when the rule does not parse.
 fn set_flowspec_target<T>(
     request: &Request<T>,
     family: i32,
     rd: &str,
     components: &[proto::FlowSpecComponent],
 ) {
-    let rule = parse_flowspec_key(family, rd, components)
-        .map(|key| flowspec_key_text(&key))
-        .unwrap_or_default();
+    let rule = parse_flowspec_key(family, rd, components).map_or_else(
+        |_| flowspec_fallback_text(family, rd, components),
+        |key| flowspec_key_text(&key),
+    );
     set_request_target(request, &[("flowspec", &rule)]);
 }
 
@@ -2025,8 +2077,8 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         set_request_summary(
             &request,
             GrpcRequestSummary::new(format!(
-                "owner={} incarnation={}",
-                safe_summary_value(&req.owner),
+                "{} incarnation={}",
+                audit_field("owner", &req.owner),
                 req.incarnation
             )),
         );
@@ -8229,6 +8281,32 @@ mod tests {
     const PATH_TARGET: &str = "prefix=198.51.100.7/32 path_id=0";
     const RULE_TARGET: &str =
         "flowspec=\"family (Ipv4, FlowSpec), RD none, dst 203.0.113.0/24 && port ==80\"";
+
+    #[test]
+    fn audit_regression_lease_and_guarded_summaries_quote_the_owner_and_keep_window_fields() {
+        let generation = LeaseGeneration {
+            incarnation: 11,
+            sequence: 22,
+        };
+        assert_eq!(
+            lease_summary("ctl x=1", Some(generation), true).as_str(),
+            "owner=\"ctl x=1\" generation=11:22 override_owner=true"
+        );
+        let window = MutationWindowId {
+            incarnation: 33,
+            sequence: 44,
+        };
+        assert_eq!(
+            guarded_summary(
+                "ctl x=1",
+                Some(window),
+                NonZeroU64::new(5),
+                Some(generation),
+            )
+            .as_str(),
+            "owner=\"guarded:ctl x=1\" generation=11:22 window=33:44 revision=5"
+        );
+    }
 
     /// Leased adds of both families and `RenewLease` record the owner and the
     /// generation they ended with in the audit summary; a refused renewal

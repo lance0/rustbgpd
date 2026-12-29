@@ -1086,6 +1086,12 @@ async fn reserved_rfc8212_export_deny_is_attributed_separately() {
             stop.detail
         );
         assert_eq!(explain.reasons[0].code, "rfc8212_missing_export_policy");
+        let admission = explain
+            .prefix_admission
+            .as_ref()
+            .expect("reserved export deny");
+        assert_eq!((admission.gate, admission.code), (stop.gate, stop.code));
+        assert_eq!(admission.verdict, stop.verdict);
     }
 
     drop(tx);

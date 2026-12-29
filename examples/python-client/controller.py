@@ -162,19 +162,36 @@ def load_desired(args) -> dict:
             next_hop = str(ipaddress.ip_address(entry["next_hop"]))
         except ValueError as error:
             raise ValueError(f"invalid next hop {entry['next_hop']!r}") from error
+        path_id = entry["path_id"] if "path_id" in entry else 0
+        origin = entry["origin"] if "origin" in entry else 0
+        as_path = entry["as_path"] if "as_path" in entry else []
+        communities = entry["communities"] if "communities" in entry else []
+        extended_communities = (
+            entry["extended_communities"] if "extended_communities" in entry else []
+        )
+        large_communities = entry["large_communities"] if "large_communities" in entry else []
+        for name, value in (("path_id", path_id), ("origin", origin)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"invalid {name}: expected an integer")
+        for name, value in (
+            ("as_path", as_path),
+            ("communities", communities),
+            ("extended_communities", extended_communities),
+            ("large_communities", large_communities),
+        ):
+            if not isinstance(value, list):
+                raise ValueError(f"invalid {name}: expected an array")
         try:
             item = {
                 "prefix": prefix,
                 "length": length,
                 "next_hop": next_hop,
-                "path_id": entry.get("path_id") or 0,
-                "origin": entry.get("origin") or 0,
-                "as_path": list(entry.get("as_path") or []),
-                "communities": sorted(entry.get("communities") or []),
-                "extended_communities": sorted(entry.get("extended_communities") or []),
-                "large_communities": sorted(
-                    large_community(v) for v in entry.get("large_communities") or []
-                ),
+                "path_id": path_id,
+                "origin": origin,
+                "as_path": list(as_path),
+                "communities": sorted(communities),
+                "extended_communities": sorted(extended_communities),
+                "large_communities": sorted(large_community(v) for v in large_communities),
                 "local_pref": entry.get("local_pref"),
                 "med": entry.get("med"),
             }

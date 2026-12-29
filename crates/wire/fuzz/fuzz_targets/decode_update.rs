@@ -56,6 +56,22 @@ fn check_markers(update: &rustbgpd_wire::UpdateMessage, parsed: &rustbgpd_wire::
     // A receiver ignores an optional non-transitive attribute it does not
     // know, so such an attribute leaves a marker a marker.
     let mut raw = raw_attributes(&update.path_attributes);
+    let mp_reach_count = raw.iter().filter(|(_, kind, _)| *kind == 14).count();
+    // Independent raw-byte check of the first MP_REACH_NLRI: NLRI starts
+    // after AFI (2), SAFI (1), next-hop length (1), next hop and reserved (1).
+    let raw_encodes_nlri =
+        raw.iter()
+            .find(|(_, kind, _)| *kind == 14)
+            .is_some_and(|(_, _, value)| {
+                value
+                    .get(3)
+                    .is_some_and(|&next_hop_len| value.len() > 5 + usize::from(next_hop_len))
+            });
+    assert_eq!(
+        update.mp_reach_encodes_nlri(),
+        raw_encodes_nlri,
+        "MP_REACH_NLRI raw NLRI presence"
+    );
     raw.retain(|(flags, kind, _)| {
         flags & 0xc0 != 0x80 || parsed.attributes.iter().any(|a| a.type_code() == *kind)
     });
@@ -87,8 +103,11 @@ fn check_markers(update: &rustbgpd_wire::UpdateMessage, parsed: &rustbgpd_wire::
         }
         _ => false,
     });
+    // Duplicate MP_REACH_NLRI attributes are rejected by the revised parser
+    // and validator; strict parse keeps both while the raw predicate reads
+    // only the first, so the implication below does not apply to them.
     assert!(
-        !announced || update.mp_reach_encodes_nlri(),
+        mp_reach_count > 1 || !announced || update.mp_reach_encodes_nlri(),
         "MP_REACH_NLRI routes without NLRI bytes"
     );
 }

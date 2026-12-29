@@ -64,13 +64,34 @@ async def watches(s):
                 assert await child.stdout.readline() == b'ready\n'
             history = rpc.RibServiceStub(ch).ListRouteEvents
             first = (await history(pb.ListRouteEventsRequest(limit=1), timeout=5)).events[0].event_id
+            cursor, expected = first, []
+
+            async def drain():
+                nonlocal cursor
+                events = (await history(pb.ListRouteEventsRequest(limit=4096), timeout=5)).events
+                newer = [e for e in events if e.event_id > cursor]
+                if not newer:
+                    return
+                assert newer[0].event_id == cursor + 1, 'event history rolled over'
+                expected.extend((e.event_id, e.prefix, e.event_type) for e in newer)
+                cursor = newer[-1].event_id
+
             s.subscribed.set()
             assert await child.wait() == 0
-            await s.stop.wait()
-            events = (await history(pb.ListRouteEventsRequest(limit=4096), timeout=5)).events
-            expected = [(e.event_id, e.prefix, e.event_type) for e in events if e.event_id > first]
+            while not s.stop.is_set():
+                await drain()
+                try:
+                    await asyncio.wait_for(s.stop.wait(), 2)
+                except TimeoutError:
+                    pass
+            deadline = monotonic() + 30
+            while True:
+                await drain()
+                if {p for _, p, _ in expected if p.startswith('11.')} == s.sent:
+                    break
+                assert monotonic() < deadline, 'timed updates not delivered'
+                await asyncio.sleep(.1)
             assert expected and expected[0][0] == first + 1, 'event history rolled over'
-            assert {p for _, p, _ in expected if p.startswith('11.')} == s.sent
             last = expected[-1][0]
             async with asyncio.timeout(5):
                 while any(i not in lagged and (not rows or rows[-1][0] < last) for i, rows in enumerate(seen[:30])):

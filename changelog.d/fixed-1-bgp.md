@@ -23,7 +23,8 @@
   routes. It flags dynamic neighbors and `routes installed in the kernel`; JSON
   and API add `is_dynamic` and `kernel_routes`.
 - `rbgp prepare-restart` now fails if the state directory is full or not
-  writable, or if its disk does not answer within 5 seconds. Before, it reported
+  writable, if the marker path is a directory, or if its disk does not answer
+  within 5 seconds. Before, it reported
   success, and the stop then sent every neighbor a Cease. With
   `rbgp prepare-restart && systemctl restart rustbgpd` the daemon keeps running;
   fix the [disk](../docs/how-to/deployment.md#full-or-read-only-disk) first. A
@@ -34,7 +35,7 @@
 - Only the RFC 8097 Origin Validation State community with the greatest state is
   kept from iBGP peers and from eBGP peers with
   `accept_origin_validation_state = true`. A state above 2 is discarded with a
-  warning.
+  warning. Route-server clients keep every state unchanged.
 - A BGP-LS route stays when only the Partial bit of its attribute is wrong.
   Local EVPN routes for `sticky_macs` always carry MAC Mobility sequence zero.
   An IPv4 UPDATE with only an ignored attribute no longer counts as End-of-RIB.

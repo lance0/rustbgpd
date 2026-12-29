@@ -361,7 +361,9 @@ accepted.
   `SAMPLE` and `ON_CHANGE` subscriptions is rejected with
   `UNIMPLEMENTED` — the current dispatch picks one mode per stream.
   Configure `SAMPLE` and `ON_CHANGE` in separate collector streams (for
-  example, two separate `[[inputs.gnmi]]` blocks in Telegraf). Under
+  example, two separate `[[inputs.gnmi]]` blocks in Telegraf, each with
+  `encoding = "json_ietf"`; rustbgpd rejects Telegraf's default `proto`
+  encoding). Under
   `JSON_IETF`, `uint64` counters (`established-transitions`, `messages/*`)
   are encoded as JSON strings per RFC 7951.
 

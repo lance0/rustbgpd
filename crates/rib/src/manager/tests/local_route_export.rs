@@ -425,6 +425,42 @@ fn deny_after_an_rpki_permit_names_no_validation_state() {
     assert_eq!(export.deny_validation, Vec::<String>::new());
 }
 
+#[test]
+fn missing_export_policy_blocks_admission_before_candidate_policy() {
+    for (send_max, per_client) in [(1, false), (0, false), (0, true)] {
+        let (mut manager, _tx) = manager();
+        let target = PeerId::from_addr(v4(6));
+        let prefix = v4_prefix();
+        let _rx = peer_up_with(
+            &mut manager,
+            target,
+            ipv4_sendable(),
+            Some(super::export_explain::missing_export_policy()),
+            send_max,
+            64,
+            per_client,
+        );
+        let mut route = local_route(prefix, 0);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_NO_ADVERTISE,
+            ]));
+        });
+        inject(&mut manager, route);
+        let explanation =
+            super::outbound_prefix_limits::explain_export(&mut manager, target, prefix);
+        assert!(
+            explanation
+                .gates
+                .iter()
+                .all(|step| step.gate != "export_policy")
+        );
+        let admission = explanation.prefix_admission.expect("reserved export deny");
+        assert_eq!(admission.code, "rfc8212_missing_export_policy");
+        assert_eq!(admission.verdict, crate::update::ExportGateVerdict::Stop);
+    }
+}
+
 /// A per-client-best peer whose export policy denies every candidate,
 /// including the lone injected route, reports the policy reason.
 #[test]
@@ -447,7 +483,7 @@ fn per_client_best_policy_deny_is_export_policy() {
     let export = row(&page, target);
     assert_eq!(export.disposition, RouteExportDisposition::Withheld);
     assert_eq!(export.reason, "export_policy");
-    assert_eq!(export.explain_code, "per_client_all_denied");
+    assert_eq!(export.explain_code, "policy_denied");
 
     let Prefix::V4(p) = prefix else {
         unreachable!()
@@ -622,7 +658,7 @@ fn per_client_best_conditional_and_policy_keeps_candidate_cause() {
         let expected = if local_tagged {
             ("export_rule", conditional)
         } else {
-            ("export_policy", policy)
+            ("export_policy", "policy_denied")
         };
         assert_eq!((export.reason.as_str(), export.explain_code), expected);
         assert_eq!(explanation.decision, crate::update::ExplainDecision::Deny);
@@ -637,6 +673,22 @@ fn per_client_best_conditional_and_policy_keeps_candidate_cause() {
             local_tagged || sibling_tagged
         );
         assert_eq!(has("best_route", policy), !local_tagged || !sibling_tagged);
+    }
+}
+
+#[test]
+fn per_client_selected_sibling_has_no_stop_on_the_winning_ladder() {
+    for pref in [50, 200] {
+        let permit = vec![PathAttribute::Communities(vec![PERMIT_TAG])];
+        let (page, explained) = per_client_stops(vec![], Some((permit, pref)));
+        assert_eq!(
+            explained.decision,
+            crate::update::ExplainDecision::Advertise
+        );
+        let export = row(&page, PeerId::from_addr(v4(6)));
+        assert_eq!(export.reason, "not_selected");
+        assert_eq!(export.explain_code, "");
+        assert_eq!(export.deny_validation, Vec::<String>::new());
     }
 }
 
@@ -670,10 +722,19 @@ fn per_client_best_reason_ignores_a_stopped_sibling() {
                 assert_eq!(explained.decision, crate::update::ExplainDecision::Deny);
                 let both = row(&page, target);
                 assert_eq!(
-                    (both.disposition, both.reason.as_str()),
-                    (alone.disposition, alone.reason.as_str()),
-                    "local {local_stop}, sibling {sibling_stop} at {pref}: {}",
-                    both.explain_code,
+                    (
+                        both.disposition,
+                        both.reason.as_str(),
+                        both.explain_code,
+                        both.detail.as_str(),
+                    ),
+                    (
+                        alone.disposition,
+                        alone.reason.as_str(),
+                        alone.explain_code,
+                        alone.detail.as_str(),
+                    ),
+                    "local {local_stop}, sibling {sibling_stop} at {pref}",
                 );
             }
         }
@@ -4739,7 +4800,10 @@ fn frozen_group_local_budget_refusal_keeps_wire_and_recovery_proof() {
     inject(&mut manager, deferred_unicast_local(prefix, 71, 50));
     let late = PeerId::from_addr(v4(5));
     let _late = deferred_unicast_peer(&mut manager, late, DeferredUnicastMode::Single, true);
-    assert!(manager.pending_group_admitted.get(&observer).is_some_and(|proof| proof.contains(&crate::update::ExactExportKey::Unicast(prefix, 0))));
+    assert!(manager
+        .pending_group_admitted
+        .get(&observer)
+        .is_some_and(|proof| proof.contains(&crate::update::ExactExportKey::Unicast(prefix, 0))));
     assert!(manager.frozen_group_local_row(observer, &prefix).is_none());
     assert!(
         deferred_unicast_drain(&mut output)

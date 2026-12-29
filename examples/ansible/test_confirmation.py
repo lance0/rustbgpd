@@ -1,5 +1,6 @@
 """Exercise the playbook's status conditions with rbgp -j config status results."""
 
+from datetime import datetime
 import json
 from pathlib import Path
 import unittest
@@ -19,6 +20,20 @@ def status_condition(file, key):
 
 
 class ConfirmationTest(unittest.TestCase):
+    def test_confirm_id_is_fresh_per_attempt(self):
+        tasks = yaml.safe_load((Path(__file__).parent / 'tasks' / 'change.yml').read_text())
+        facts = next(task['ansible.builtin.set_fact'] for task in tasks
+                     if 'ansible.builtin.set_fact' in task)
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        # Two attempts in one second, with a distinct draw for each.
+        env.globals['now'] = lambda: datetime(2026, 1, 1)
+        draws = iter([12, 34])
+        env.filters['random'] = lambda values: values[next(draws)]
+        template = env.from_string(facts['rustbgpd_confirm_id'])
+        first, second = template.render(), template.render()
+        self.assertTrue(first.startswith('ansible-'))
+        self.assertNotEqual(first, second)
+
     def test_rollout_and_recovery(self):
         refuse = status_condition('plan.yml', 'failed_when')
         undone = status_condition('change.yml', 'until')

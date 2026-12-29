@@ -3380,6 +3380,16 @@ message ExplainAdvertisedRouteResponse {
   // stops the candidate. Zero without Add-Path send or on older daemons;
   // 4294967295 means unlimited. This is not a count of advertised paths.
   uint32 add_path_send_max = 22;
+  // Prefix-level admission toward this peer, independent of the explained
+  // candidate's own first stop. Present with a Stop verdict when a
+  // prefix-level gate blocks admitting any new path for this prefix: the
+  // outbound prefix limit (outbound_prefix_limit /
+  // outbound_prefix_limit_reached) or a missing required export policy
+  // (export_policy / rfc8212_missing_export_policy). The limit applies only
+  // to unicast prefixes without an admitted slot and takes precedence if
+  // both checks block admission. Absent if neither blocks admission or the
+  // daemon predates this field.
+  ExportGateStep prefix_admission = 23;
 }
 
 message ExplainBestPathRequest {

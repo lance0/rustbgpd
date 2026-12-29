@@ -139,13 +139,11 @@ The file runs kube-router for BGP only, next to the cluster's CNI and kube-proxy
 1. Check that B has all its sessions and that the upstream has a path through both routers.
 2. On A, run `rbgp gshut --all --yes`. It marks A's routes with the [`GRACEFUL_SHUTDOWN` community](../reference/operations.md#rfc-8326-graceful-shutdown-community-planned-maintenance), which asks neighbors to prefer another path.
 3. On the upstream, check that the best path goes through B. If nodes send traffic through A, check that they moved too.
-4. Restart A.
-5. Run `rbgp gshut --all --yes` again **at once**. The mark is not kept across a restart.
-6. Wait until the node sessions are up and `rbgp rib fib` shows the routes as `installed`. Then run `rbgp gshut --all --clear --yes`, and repeat the steps for B.
+4. Set [`admin_down = true`](../reference/configuration.md#administrative-down-admin_down) on the upstream neighbor in A's file, without a reload. A starts with that upstream session closed, so it cannot announce routes upstream or learn a default route to announce to nodes before its node routes are installed. Do not add an injected default route yet. Then restart A.
+5. Wait until the node sessions are up and `rbgp rib fib` shows the routes as `installed`. Dynamic node sessions accepted after the restart do not inherit the earlier `gshut --all`; keep the upstream hold until the routes are installed.
+6. Run `rbgp neighbor 172.31.250.12 enable`, remove the `admin_down = true` line and run `rbgp reload`. If you inject a default route by hand, add it only after the node routes are installed; otherwise nodes can send traffic to A before A can forward it. Repeat the steps for B.
 
-With this procedure, no request failed in tests: 1920 requests per address family with MetalLB, 2080 with Cilium, 1200 each with Calico and kube-router, and 2400 with MetalLB using the `admin_down` variant. (The tests also ran `rbgp prepare-restart` before the stop; a router that forwards traffic does not need it.) Without step 5, 9 of 3508 requests failed, because A announced the routes about 190 ms before they were in the kernel.
-
-If you cannot run step 5 in time, let A start with the upstream session closed. Before the restart, set [`admin_down = true`](../reference/configuration.md#administrative-down-admin_down) on the upstream neighbor in A's file, without a reload. When the routes are installed, run `rbgp neighbor 172.31.250.12 enable`, remove the line and run `rbgp reload`. With MetalLB, node sessions can take about 30 s to reconnect after a restart.
+With this procedure, no request failed in tests: 1920 requests per address family with MetalLB, 2080 with Cilium, 1200 each with Calico and kube-router, and 2400 with MetalLB using the `admin_down` variant. (The tests also ran `rbgp prepare-restart` before the stop; a router that forwards traffic does not need it.) Without the restart hold, 9 of 3508 requests failed, because A announced the routes about 190 ms before they were in the kernel.
 
 ### One router: a short outage
 

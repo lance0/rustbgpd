@@ -3,8 +3,10 @@
 - A route server passes routes that one client sent with `NO_ADVERTISE` on to
   its other clients, as it does for `NO_EXPORT`, when
   [`interpret_rfc1997`](../docs/reference/configuration.md#rfc-1997-no_export-egress-enforcement-interpret_rfc1997)
-  is off for the receiving client (the default there). Other sessions still
-  withhold them.
+  is off for the receiving client (the default there). A route is still
+  withheld when import or export policy, or `honor_blackhole`, adds
+  `NO_ADVERTISE`, even if the sender already attached it; other sessions
+  withhold it too.
 - Route-reflector clients with unicast and VPN routes can get their first
   unicast table, and the result of an export policy change, in pages. Other
   neighbors are served in between. This applies from 10,000 unicast routes to

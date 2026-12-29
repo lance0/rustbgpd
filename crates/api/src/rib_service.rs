@@ -3104,6 +3104,7 @@ fn explain_to_proto(explain: ExplainAdvertisedRoute) -> proto::ExplainAdvertised
             .into_iter()
             .map(export_gate_to_proto)
             .collect(),
+        prefix_admission: explain.prefix_admission.map(export_gate_to_proto),
         update_group_id: explain.update_group_id,
         already_advertised: explain.already_advertised,
         deny_validation,
@@ -11466,6 +11467,7 @@ mod tests {
                     deny_validation: Vec::new(),
                     statements: Vec::new(),
                     gates: Vec::new(),
+                    prefix_admission: None,
                     update_group_id: None,
                     already_advertised: false,
                     rd: None,
@@ -11677,6 +11679,7 @@ mod tests {
                 verdict: rustbgpd_rib::ExportGateVerdict::Pass,
                 detail: "export policy permitted this route".to_string(),
             }],
+            prefix_admission: None,
             update_group_id: Some(3),
             already_advertised: true,
             rd: None,
@@ -11726,6 +11729,18 @@ mod tests {
         );
         assert_eq!(mapped.statements[0].unmatched_statements_omitted, 3);
         assert_eq!(mapped.statements[0].term_traces_omitted, 2);
+        let mut with_admission = explanation.clone();
+        with_admission.prefix_admission = Some(rustbgpd_rib::ExportGateStep {
+            gate: "outbound_prefix_limit",
+            code: "outbound_prefix_limit_reached",
+            verdict: rustbgpd_rib::ExportGateVerdict::Stop,
+            detail: "ipv4_unicast outbound prefix limit reached".to_string(),
+        });
+        let mapped = explain_to_proto(with_admission);
+        assert_eq!(
+            mapped.prefix_admission.unwrap().code,
+            "outbound_prefix_limit_reached"
+        );
         reply.send(Ok(explanation)).unwrap();
 
         let resp = call.await.unwrap().unwrap().into_inner();

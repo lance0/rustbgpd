@@ -62,6 +62,10 @@ macro_rules! names {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of neighbor request summaries"
+)]
 async fn neighbor_calls_name_the_neighbor_they_select() {
     let (peers, _) = mpsc::channel(1);
     let (rib, _) = mpsc::channel(1);
@@ -135,9 +139,40 @@ async fn neighbor_calls_name_the_neighbor_they_select() {
         "peer=192.0.2.10 enabled=false"
     );
     names!(
+        service.enable_neighbor(EnableNeighborRequest {
+            address: "fe80::1%eth0".into(),
+        }),
+        "peer=fe80::1 interface=eth0"
+    );
+    names!(
+        service.enable_neighbor(EnableNeighborRequest {
+            address: "fe80::1".into(),
+            interface: "eth0".into(),
+        }),
+        "peer=fe80::1 interface=eth0"
+    );
+    names!(
+        service.enable_neighbor(EnableNeighborRequest {
+            address: "fe80::1%eth0".into(),
+            interface: "eth1".into(),
+        }),
+        "peer=fe80::1%eth0 interface=eth1"
+    );
+    names!(
         service.add_dynamic_neighbor(AddDynamicNeighborRequest {
             range: Some(proto::DynamicNeighborRange {
                 prefix: "192.0.2.0/24".into(),
+                peer_group: "members".into(),
+                remote_asn: 65010,
+                description: "free text".into(),
+            }),
+        }),
+        "prefix=192.0.2.0/24 remote_asn=65010 peer_group=members"
+    );
+    names!(
+        service.add_dynamic_neighbor(AddDynamicNeighborRequest {
+            range: Some(proto::DynamicNeighborRange {
+                prefix: "192.0.2.7/24".into(),
                 peer_group: "members".into(),
                 remote_asn: 65010,
                 description: "free text".into(),
@@ -151,9 +186,25 @@ async fn neighbor_calls_name_the_neighbor_they_select() {
         }),
         "prefix=192.0.2.0/24"
     );
+    names!(
+        service.delete_dynamic_neighbor(DeleteDynamicNeighborRequest {
+            prefix: "192.0.2.7/24".into(),
+        }),
+        "prefix=192.0.2.0/24"
+    );
+    names!(
+        service.delete_dynamic_neighbor(DeleteDynamicNeighborRequest {
+            prefix: "not-a-prefix".into(),
+        }),
+        "prefix=not-a-prefix"
+    );
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of catalog request summaries"
+)]
 async fn catalog_calls_name_the_entry_they_change() {
     let (peers, _) = mpsc::channel(1);
     let service = PolicyService::new(AuthTier::OperatorOnly, peers.clone(), None, None);
@@ -164,6 +215,18 @@ async fn catalog_calls_name_the_entry_they_change() {
     names!(
         service.set_policy(SetPolicyRequest { name: name() }),
         "name=edge-in"
+    );
+    names!(
+        service.set_policy(SetPolicyRequest {
+            name: "2001:DB8::1".into(),
+        }),
+        "name=2001:DB8::1"
+    );
+    names!(
+        service.set_policy(SetPolicyRequest {
+            name: " edge ".into(),
+        }),
+        "name=\" edge \""
     );
     names!(
         service.delete_policy(DeletePolicyRequest { name: name() }),
@@ -184,10 +247,22 @@ async fn catalog_calls_name_the_entry_they_change() {
         "policies=one,two"
     );
     names!(
+        service.set_global_import_chain(SetGlobalImportChainRequest {
+            policy_names: vec!["one,two".into()],
+        }),
+        "policies=one\\,two"
+    );
+    names!(
         service.set_global_export_chain(SetGlobalExportChainRequest {
             policy_names: policy_names(),
         }),
         "policies=one,two"
+    );
+    names!(
+        service.set_global_export_chain(SetGlobalExportChainRequest {
+            policy_names: vec!["a\\b,c".into()],
+        }),
+        "policies=a\\\\b\\,c"
     );
     names!(
         service.clear_global_import_chain(ClearGlobalImportChainRequest {}),
@@ -205,11 +280,25 @@ async fn catalog_calls_name_the_entry_they_change() {
         "peer=192.0.2.10 policies=one,two"
     );
     names!(
+        service.set_neighbor_import_chain(SetNeighborImportChainRequest {
+            address: "fe80::1%eth0".into(),
+            policy_names: vec!["one,two".into()],
+        }),
+        "peer=fe80::1 interface=eth0 policies=one\\,two"
+    );
+    names!(
         service.set_neighbor_export_chain(SetNeighborExportChainRequest {
             address: address(),
             policy_names: policy_names(),
         }),
         "peer=192.0.2.10 policies=one,two"
+    );
+    names!(
+        service.set_neighbor_export_chain(SetNeighborExportChainRequest {
+            address: address(),
+            policy_names: vec!["one,two".into()],
+        }),
+        "peer=192.0.2.10 policies=one\\,two"
     );
     names!(
         service.clear_neighbor_import_chain(ClearNeighborImportChainRequest { address: address() }),
@@ -233,12 +322,23 @@ async fn catalog_calls_name_the_entry_they_change() {
         "peer=192.0.2.10 peer_group=members"
     );
     names!(
+        service.set_neighbor_peer_group(SetNeighborPeerGroupRequest {
+            address: "fe80::1%eth0".into(),
+            peer_group: "members".into(),
+        }),
+        "peer=fe80::1 interface=eth0 peer_group=members"
+    );
+    names!(
         service.clear_neighbor_peer_group(ClearNeighborPeerGroupRequest { address: address() }),
         "peer=192.0.2.10"
     );
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of injection request summaries"
+)]
 async fn injection_calls_name_the_route_or_rule() {
     let (rib, _) = mpsc::channel(1);
     let service = InjectionService::new(rib, AuthTier::OperatorOnly, Arc::default());
@@ -252,6 +352,45 @@ async fn injection_calls_name_the_route_or_rule() {
     assert_eq!(
         summary(route.clone(), |request| service.add_path(request)).await,
         "prefix=198.51.100.0/24 path_id=7"
+    );
+    assert_eq!(
+        summary(
+            proto::AddPathRequest {
+                prefix: "198.51.100.7".into(),
+                prefix_length: 24,
+                next_hop: "192.0.2.1".into(),
+                path_id: 7,
+                ..Default::default()
+            },
+            |request| service.add_path(request),
+        )
+        .await,
+        "prefix=198.51.100.0/24 path_id=7"
+    );
+    assert_eq!(
+        summary(
+            proto::AddPathRequest {
+                prefix: "2001:DB8:0::1".into(),
+                prefix_length: 64,
+                next_hop: "2001:db8::1".into(),
+                ..Default::default()
+            },
+            |request| service.add_path(request),
+        )
+        .await,
+        "prefix=2001:db8::/64 path_id=0"
+    );
+    assert_eq!(
+        summary(
+            proto::AddPathRequest {
+                prefix: "not-an-ip".into(),
+                prefix_length: 24,
+                ..Default::default()
+            },
+            |request| service.add_path(request),
+        )
+        .await,
+        "prefix=not-an-ip/24 path_id=0"
     );
     names!(
         service.delete_path(DeletePathRequest {
@@ -303,6 +442,24 @@ async fn injection_calls_name_the_route_or_rule() {
         named
     );
     names!(
+        service.add_flow_spec(AddFlowSpecRequest {
+            afi_safi: family,
+            components: vec![
+                proto::FlowSpecComponent {
+                    r#type: 1,
+                    prefix: "203.0.113.7/24".into(),
+                    ..Default::default()
+                },
+                proto::FlowSpecComponent {
+                    r#type: 4,
+                    value: "70000".into(),
+                    ..Default::default()
+                },
+            ],
+        }),
+        "flowspec=\"family (Ipv4, FlowSpec), RD none, dst 203.0.113.0/24\""
+    );
+    names!(
         service.delete_guarded_flow_spec(DeleteGuardedFlowSpecRequest {
             afi_safi: family,
             components: components(),
@@ -314,6 +471,19 @@ async fn injection_calls_name_the_route_or_rule() {
             owner: "ctl".into(),
         }),
         "owner=ctl"
+    );
+    names!(
+        service.renew_lease(RenewLeaseRequest {
+            owner: "ctl x=1".into(),
+        }),
+        "owner=\"ctl x=1\""
+    );
+    names!(
+        service.issue_mutation_window(IssueMutationWindowRequest {
+            owner: "ctl x=1".into(),
+            window_seconds: 30,
+        }),
+        "owner=\"guarded:ctl x=1\""
     );
 
     names!(
@@ -401,5 +571,189 @@ async fn daemon_and_dataplane_calls_name_what_they_act_on() {
     names!(
         service.trigger_mrt_dump(TriggerMrtDumpRequest {}),
         "request=empty"
+    );
+}
+
+#[tokio::test]
+async fn audit_regression_scoped_link_local_peer_is_canonical() {
+    let (peers, _) = mpsc::channel(1);
+    let (rib, _) = mpsc::channel(1);
+    let service = NeighborService::new(65001, AuthTier::OperatorOnly, peers.clone(), rib, None);
+    names!(
+        service.enable_neighbor(EnableNeighborRequest {
+            address: "fe80::1%eth0".into(),
+        }),
+        "peer=fe80::1 interface=eth0"
+    );
+    names!(
+        service.enable_neighbor(EnableNeighborRequest {
+            address: "fe80::1".into(),
+            interface: "eth0".into(),
+        }),
+        "peer=fe80::1 interface=eth0"
+    );
+    names!(
+        service.enable_neighbor(EnableNeighborRequest {
+            address: "fe80::1%eth0".into(),
+            interface: "eth1".into(),
+        }),
+        "peer=fe80::1%eth0 interface=eth1"
+    );
+
+    let group = PeerGroupService::new(AuthTier::OperatorOnly, peers, None, None);
+    names!(
+        group.set_neighbor_peer_group(SetNeighborPeerGroupRequest {
+            address: "fe80::1%eth0".into(),
+            peer_group: "members".into(),
+        }),
+        "peer=fe80::1 interface=eth0 peer_group=members"
+    );
+
+    let (peers, _) = mpsc::channel(1);
+    let policy = PolicyService::new(AuthTier::OperatorOnly, peers, None, None);
+    names!(
+        policy.set_neighbor_import_chain(SetNeighborImportChainRequest {
+            address: "fe80::1%eth0".into(),
+            policy_names: vec!["one".into()],
+        }),
+        "peer=fe80::1 interface=eth0 policies=one"
+    );
+}
+
+#[tokio::test]
+async fn audit_regression_literal_identifier_keeps_spelling() {
+    let (peers, _) = mpsc::channel(1);
+    let service = PolicyService::new(AuthTier::OperatorOnly, peers, None, None);
+    names!(
+        service.set_policy(SetPolicyRequest {
+            name: "2001:DB8::1".into(),
+        }),
+        "name=2001:DB8::1"
+    );
+    names!(
+        service.set_policy(SetPolicyRequest {
+            name: " edge ".into(),
+        }),
+        "name=\" edge \""
+    );
+}
+
+#[tokio::test]
+async fn audit_regression_unicast_prefix_is_canonical() {
+    let (rib, _) = mpsc::channel(1);
+    let service = InjectionService::new(rib, AuthTier::OperatorOnly, Arc::default());
+    names!(
+        service.add_path(AddPathRequest {
+            prefix: "198.51.100.7".into(),
+            prefix_length: 24,
+            path_id: 7,
+        }),
+        "prefix=198.51.100.0/24 path_id=7"
+    );
+    names!(
+        service.add_path(AddPathRequest {
+            prefix: "2001:DB8:0::1".into(),
+            prefix_length: 64,
+        }),
+        "prefix=2001:db8::/64 path_id=0"
+    );
+    names!(
+        service.add_path(AddPathRequest {
+            prefix: "not-an-ip".into(),
+            prefix_length: 24,
+        }),
+        "prefix=not-an-ip/24 path_id=0"
+    );
+}
+
+#[tokio::test]
+async fn audit_regression_invalid_flowspec_keeps_request_fields() {
+    let (rib, _) = mpsc::channel(1);
+    let service = InjectionService::new(rib, AuthTier::OperatorOnly, Arc::default());
+    names!(
+        service.add_flow_spec(AddFlowSpecRequest {
+            afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+            components: vec![
+                proto::FlowSpecComponent {
+                    r#type: 1,
+                    prefix: "203.0.113.7/24".into(),
+                    ..Default::default()
+                },
+                proto::FlowSpecComponent {
+                    r#type: 4,
+                    value: "70000".into(),
+                    ..Default::default()
+                },
+            ],
+        }),
+        "flowspec=\"family (Ipv4, FlowSpec), RD none, dst 203.0.113.0/24\""
+    );
+}
+
+#[tokio::test]
+async fn audit_regression_policy_chain_escapes_element_boundaries() {
+    let (peers, _) = mpsc::channel(1);
+    let service = PolicyService::new(AuthTier::OperatorOnly, peers, None, None);
+    names!(
+        service.set_global_import_chain(SetGlobalImportChainRequest {
+            policy_names: vec!["one".into(), "two".into()],
+        }),
+        "policies=one,two"
+    );
+    names!(
+        service.set_global_import_chain(SetGlobalImportChainRequest {
+            policy_names: vec!["one,two".into()],
+        }),
+        "policies=one\\,two"
+    );
+    names!(
+        service.set_global_export_chain(SetGlobalExportChainRequest {
+            policy_names: vec!["a\\b,c".into()],
+        }),
+        "policies=a\\\\b\\,c"
+    );
+    names!(
+        service.set_neighbor_import_chain(SetNeighborImportChainRequest {
+            address: "192.0.2.10".into(),
+            policy_names: vec!["one,two".into()],
+        }),
+        "peer=192.0.2.10 policies=one\\,two"
+    );
+    names!(
+        service.set_neighbor_export_chain(SetNeighborExportChainRequest {
+            address: "192.0.2.10".into(),
+            policy_names: vec!["one,two".into()],
+        }),
+        "peer=192.0.2.10 policies=one\\,two"
+    );
+}
+
+#[tokio::test]
+async fn audit_regression_dynamic_range_prefix_is_canonical() {
+    let (peers, _) = mpsc::channel(1);
+    let (rib, _) = mpsc::channel(1);
+    let service = NeighborService::new(65001, AuthTier::OperatorOnly, peers, rib, None);
+    names!(
+        service.add_dynamic_neighbor(AddDynamicNeighborRequest {
+            range: Some(proto::DynamicNeighborRange {
+                prefix: "192.0.2.7/24".into(),
+                peer_group: "members".into(),
+                remote_asn: 65010,
+                description: String::new(),
+            }),
+        }),
+        "prefix=192.0.2.0/24 remote_asn=65010 peer_group=members"
+    );
+    names!(
+        service.delete_dynamic_neighbor(DeleteDynamicNeighborRequest {
+            prefix: "192.0.2.7/24".into(),
+        }),
+        "prefix=192.0.2.0/24"
+    );
+    names!(
+        service.delete_dynamic_neighbor(DeleteDynamicNeighborRequest {
+            prefix: "not-a-prefix".into(),
+        }),
+        "prefix=not-a-prefix"
     );
 }

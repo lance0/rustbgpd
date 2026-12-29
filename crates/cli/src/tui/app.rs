@@ -226,6 +226,9 @@ pub struct App {
     pub sort_column: SortColumn,
     pub sort_ascending: bool,
     pub show_help: bool,
+    pub help_scroll: usize,
+    pub help_max_scroll: usize,
+    pub help_page_height: usize,
     pub show_events: bool,
     pub should_quit: bool,
     pub detail_scroll: usize,
@@ -280,6 +283,9 @@ impl App {
             sort_column: SortColumn::Address,
             sort_ascending: true,
             show_help: false,
+            help_scroll: 0,
+            help_max_scroll: 0,
+            help_page_height: 0,
             show_events: false,
             should_quit: false,
             detail_scroll: 0,
@@ -317,11 +323,37 @@ impl App {
         }
 
         if self.show_help {
+            if self.help_max_scroll > 0 {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.help_scroll = (self.help_scroll + 1).min(self.help_max_scroll);
+                        return;
+                    }
+                    KeyCode::PageUp => {
+                        self.help_scroll = self
+                            .help_scroll
+                            .saturating_sub(self.help_page_height.max(1));
+                        return;
+                    }
+                    KeyCode::PageDown => {
+                        self.help_scroll = (self.help_scroll + self.help_page_height.max(1))
+                            .min(self.help_max_scroll);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             self.show_help = false;
+            self.help_scroll = 0;
             return;
         }
         if key.code == KeyCode::Char('h') && self.rib_editor.is_none() {
             self.show_help = true;
+            self.help_scroll = 0;
             return;
         }
 

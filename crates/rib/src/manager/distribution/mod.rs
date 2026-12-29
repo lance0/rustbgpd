@@ -88,6 +88,27 @@ pub(in crate::manager) use unicast::{
     AddPathKeys, blackholing, exact_exportable, multipath_candidate_suppressed,
 };
 
+/// The reserved deny replaces the entire export chain. It applies even if
+/// the candidate never reached policy evaluation.
+pub(super) fn missing_export_policy_stop(
+    chain: Option<&PolicyChain>,
+) -> Option<crate::update::ExportGateStep> {
+    let [policy] = chain?.policies.as_slice() else {
+        return None;
+    };
+    let name = policy.name.as_deref()?;
+    if name != rustbgpd_policy::RFC8212_MISSING_EXPORT_POLICY {
+        return None;
+    }
+    let (code, detail) = unicast::export_deny_attribution(Some(name), name);
+    Some(crate::update::ExportGateStep {
+        gate: "export_policy",
+        code,
+        verdict: crate::update::ExportGateVerdict::Stop,
+        detail,
+    })
+}
+
 /// The session a received UPDATE came from, for the VPN and labeled
 /// receive-path selection shortcut.
 #[derive(Clone, Copy, Debug)]
@@ -4222,6 +4243,7 @@ impl ExportGateTrace {
             },
             statements: self.statements,
             gates: self.gates,
+            prefix_admission: None,
             update_group_id,
             already_advertised: self.suppressed_identical,
             rd,

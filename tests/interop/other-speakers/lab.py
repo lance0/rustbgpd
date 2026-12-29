@@ -17,6 +17,11 @@ BASE = 'python@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d7
 CLI = 'rbgp --addr unix:///state/grpc.sock -j '
 
 
+def toml_string(value):
+    # TOML rejects UTF-16 surrogate escapes and literal DEL.
+    return json.dumps(value, ensure_ascii=False).replace('\x7f', r'\u007f')
+
+
 def docker(*args, text=None):
     return subprocess.run(['docker', *args], input=text, text=True, capture_output=True,
                           timeout=360 if args[0] in ('rm', 'run', 'network', 'build', 'pull') else 90,
@@ -135,7 +140,7 @@ llgr_stale_time = 30
 {ap_line}ttl_security = {str(x.gtsm).lower()}
 '''
         if x.password:
-            group += f'md5_password = "{x.password}"\n'
+            group += f'md5_password = {toml_string(x.password)}\n'
         if role == 'rs':
             group += 'route_reflector_client = false\nroute_server_client = true\nrole = "route_server"\n'
             group += f'local_ipv6_nexthop = "{x.remote6}"\n'
@@ -170,7 +175,7 @@ llgr_stale_time = 30
 {ap_line}ttl_security = {str(x.gtsm).lower()}
 '''
         if x.password:
-            text += f'md5_password = "{x.password}"\n'
+            text += f'md5_password = {toml_string(x.password)}\n'
         if role == 'rs':
             text += 'route_reflector_client = false\nroute_server_client = true\nrole = "route_server"\n'
             text += f'local_ipv6_nexthop = "{x.remote6}"\n'

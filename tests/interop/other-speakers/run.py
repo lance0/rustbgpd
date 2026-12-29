@@ -69,6 +69,12 @@ def wire_routes(r, b):
         if (src, dst) != (b.server, b.ip):
             continue
         wdraw, attrs, announced = parsed_update(body)
+        found.difference_update(wdraw)
+        if 15 in attrs:
+            value = attrs[15][1]
+            afi, safi = struct.unpack('!HB', value[:3])
+            if (afi, safi) == (2, 1):
+                found.difference_update(decode_v6(value[3:], 'ipv6_unicast' in b.add_send))
         found.update(announced)
         if 14 in attrs:
             value = attrs[14][1]
@@ -107,37 +113,41 @@ def check_initial(r, peers, role, label='initial'):
         check_peer_routes(r, b, expected, role, label)
 
 
-def reload(r, peers, role, direction, module, denied=()):
+def reload(r, peers, role, direction, module, denied=(), graceful_restart=True):
     add_path = not getattr(module, 'NO_ADDPATH', False)
     cfg = lab.rustbgpd_config(peers, denied=denied, role=role,
-                              peers_open=direction == 'peer', add_path=add_path)
+                              peers_open=direction == 'peer', add_path=add_path,
+                              graceful_restart=graceful_restart)
     r.write(cfg)
     r.exec(lab.CLI + 'reload --timeout 12')
     time.sleep(.3)
 
 
-def run_changes(r, peers, role, direction, module, reports):
+def run_changes(r, peers, role, direction, module, reports, no_gr=False, ipv6_session=False):
     a = peers[0]
     b = peers[1] if len(peers) > 1 else a
     expected = set(a.routes)
-    plain_extra = {'203.0.113.0/24'} if role == 'plain' else set()
+    plain_prefix = '2001:db8:ffff:1::/64' if ipv6_session else '203.0.113.0/24'
+    plain_extra = {plain_prefix} if role == 'plain' else set()
     if len(peers) > 1:
         dropped = next(iter(sorted(expected)))
-        reload(r, peers, role, direction, module, denied={dropped})
+        reload(r, peers, role, direction, module, denied={dropped},
+               graceful_restart=not no_gr)
         lab.settle(lambda: lab.same('filtered advertised',
                                     {row['prefix'] for row in lab.advertised(r, b)},
                                     expected - {dropped}))
         check_peer_routes(r, b, expected - {dropped}, role, 'filtered')
-        reload(r, peers, role, direction, module)
+        reload(r, peers, role, direction, module, graceful_restart=not no_gr)
         lab.settle(lambda: lab.same('restored advertised',
                                     {row['prefix'] for row in lab.advertised(r, b)}, expected))
         check_peer_routes(r, b, expected, role, 'restored')
     else:
-        reload(r, peers, role, direction, module, denied=plain_extra)
+        reload(r, peers, role, direction, module, denied=plain_extra,
+               graceful_restart=not no_gr)
         lab.settle(lambda: lab.same('filtered advertised',
                                     {row['prefix'] for row in lab.advertised(r, b)}, set()))
         check_peer_routes(r, b, set(), role, 'filtered')
-        reload(r, peers, role, direction, module)
+        reload(r, peers, role, direction, module, graceful_restart=not no_gr)
         lab.settle(lambda: lab.same('restored advertised',
                                     {row['prefix'] for row in lab.advertised(r, b)}, plain_extra))
         check_peer_routes(r, b, plain_extra, role, 'restored')
@@ -274,7 +284,7 @@ def run_speaker(module, role, direction, seed, args):
                     module.after_established(r, peers)
                 def limit_notification():
                     for src, dst, _, _, body in wire.events(r.exec('cat /tap'), (3,)):
-                        if src == peers[0].remote and dst == peers[0].ip and body[:2] == b'\x06\x01':
+                        if src == peers[0].server and dst == peers[0].ip and body[:2] == b'\x06\x01':
                             return body
                     raise AssertionError('no Cease 6/1 notification')
                 body = lab.settle(limit_notification, 20)
@@ -300,12 +310,13 @@ def run_speaker(module, role, direction, seed, args):
                 prefix = sorted(peers[0].routes)[0]
                 print('RIB_ROW', r.cli('rib --prefix ' + prefix), flush=True)
             if role == 'plain':
-                hop = r.local
-                r.cli('rib add 203.0.113.0/24 --next-hop %s --as-path 64496 --med 7 --communities 64500:1' % hop)
+                prefix = '2001:db8:ffff:1::/64' if args.ipv6_session else '203.0.113.0/24'
+                hop = r.local6 if args.ipv6_session else r.local
+                r.cli('rib add ' + prefix + ' --next-hop %s --as-path 64496 --med 7 --communities 64500:1' % hop)
                 if hasattr(peers[0].vendor, 'received'):
-                    lab.settle(lambda: lab.same('received', peers[0].vendor.received(peers[0], {'203.0.113.0/24'}), {'203.0.113.0/24'}))
+                    lab.settle(lambda: lab.same('received', peers[0].vendor.received(peers[0], {prefix}), {prefix}))
                 else:
-                    lab.settle(lambda: lab.same('received', peers[0].vendor.routes(peers[0]), {'203.0.113.0/24'}))
+                    lab.settle(lambda: lab.same('received', peers[0].vendor.routes(peers[0]), {prefix}))
                 print('step plain injected route received', flush=True)
             if args.gr:
                 if len(peers) > 1:
@@ -313,7 +324,8 @@ def run_speaker(module, role, direction, seed, args):
                 else:
                     print('step gr: requires two peers', flush=True)
             if args.changes:
-                run_changes(r, peers, role, direction, module, reports)
+                run_changes(r, peers, role, direction, module, reports,
+                            no_gr=args.no_gr, ipv6_session=args.ipv6_session)
         finally:
             lab.dump_logs([r, *peers, *( [source] if source else [])])
             for src, dst, _, _, body in wire.events(r.exec('cat /tap'), (3,)):

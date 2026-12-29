@@ -36,11 +36,14 @@
     `bgp_update_malformed_causes_total` counts reason `missing_well_known`.
 - **Route servers.**
   - Clients now receive routes that another client sent with `NO_ADVERTISE`,
-    including `BLACKHOLE` with `NO_ADVERTISE` unless `honor_blackhole` is on. To
-    keep withholding them, set `interpret_rfc1997 = true` on the clients or
-    their group. This also withholds `NO_EXPORT` routes and resets those
-    sessions; earlier releases accept it, so you can set it before the upgrade.
-    To withhold only some of these routes, deny them in export policy.
+    including `BLACKHOLE` with `NO_ADVERTISE` unless `honor_blackhole` is on.
+    A route is still withheld when import or export policy, or
+    `honor_blackhole`, adds `NO_ADVERTISE`, even if the sender already
+    attached it. To keep withholding them, set `interpret_rfc1997 = true` on
+    the clients or their group. This also withholds `NO_EXPORT` routes and
+    resets those sessions; earlier releases accept it, so you can set it
+    before the upgrade. To withhold only some of these routes, deny them in
+    export policy.
   - With `next_hop_ownership = "strict_peer"`, IPv6 routes that were rejected as
     `unverified_link_local_companion` are accepted if the global next hop is the
     member's session address. Check that `max_prefixes` has room. A foreign

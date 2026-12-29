@@ -226,9 +226,11 @@ disconnected window. rustbgpd deliberately is not an event bus: the BMP feed
 above, Prometheus, and the JSON logs are the durable record.
 
 **MRT:** force a dump and inspect it with your usual tooling (the dump
-contains accepted Loc-RIB entries only, not policy-rejected routes, and
-`output_dir` must be owned by the daemon user with no group or world write
-bits):
+contains accepted paths from the post-policy Adj-RIB-In per peer, including
+paths that did not win best-path selection, not a Loc-RIB view, and
+`output_dir` must satisfy the
+[output-directory rules](../reference/configuration.md#output-files),
+including the symlink, ownership and mode checks):
 
 ```console
 $ rbgp mrt-dump
@@ -237,13 +239,18 @@ feed.20260703.120001.123456789.mrt.gz
 ```
 
 **CLI health and Nagios-style checks:** `rbgp health -j` reports daemon
-readiness (`healthy: true`) even when zero BGP peers are Established. Combine
-it with `rbgp doctor -j --output <tmp.tar.gz>`: individual checks report
-`status` as `"ok"`, `"warn"`, or `"fail"`. A down or max-prefix-latched peer
-reports `"warn"` (exit `0`), while red checks report `"fail"` (exit `2`), so a
-monitoring plugin should map `"warn"` to Warning and `"fail"` / exit `2` to
-Critical. Note that `rbgp doctor` opens a brief TCP reachability probe to each
-configured BMP collector.
+readiness (`healthy: true`) even when zero BGP peers are Established; use it
+for frequent polls. Run `rbgp doctor -j --output <tmp.tar.gz>` separately,
+with a timeout, and remove the temporary bundle afterwards: doctor writes the
+support bundle before printing its JSON report, and collecting the effective
+config can take over 30 minutes. Individual checks report `status` as `"ok"`,
+`"warn"`, or `"fail"`; a down or max-prefix-latched peer can report `"warn"`
+or `"fail"` depending on its state and retained history. Red checks report
+`"fail"` (exit `2`), a warning-only run exits `0`, and a bundle or report
+error exits `1`. A Nagios plugin should map `"fail"` / exit `2` to Critical,
+map `"warn"` to Warning only when no check is `"fail"`, and map exit `1` or
+any other invocation error to Unknown, not Warning. Note that `rbgp doctor`
+opens a brief TCP reachability probe to each configured BMP collector.
 
 **Looking glass (optional):** for status, peer, accepted-route,
 filtered-route, and noexport views in an Alice-LG-style frontend, run the

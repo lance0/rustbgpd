@@ -632,11 +632,27 @@ impl Importer {
             })
             .collect();
 
-        let both = |code| advertises(&sent_open, code) && advertises(&received_open, code);
+        let has_link_local = |open: &OpenMessage| {
+            open.capabilities
+                .iter()
+                .any(|cap| matches!(cap, Capability::LinkLocalNextHop))
+        };
+        let has_ipv4_v6_extended_next_hop = |open: &OpenMessage| {
+            open.capabilities.iter().any(|cap| match cap {
+                Capability::ExtendedNextHop(families) => families.iter().any(|family| {
+                    family.nlri_afi == Afi::Ipv4
+                        && family.nlri_safi == Safi::Unicast
+                        && family.next_hop_afi == Afi::Ipv6
+                }),
+                _ => false,
+            })
+        };
         let mut validation = UpdateValidationOptions::default();
-        validation.link_local_next_hop = both(capability_code::LINK_LOCAL_NEXT_HOP);
+        validation.link_local_next_hop =
+            has_link_local(&sent_open) && has_link_local(&received_open);
         validation.allow_ipv4_link_local_mp_reach_next_hop =
-            both(capability_code::EXTENDED_NEXT_HOP);
+            has_ipv4_v6_extended_next_hop(&sent_open)
+                && has_ipv4_v6_extended_next_hop(&received_open);
 
         // A repeated Peer Up resets the peer: prior routes and
         // End-of-RIB state belong to the previous peer generation.
@@ -1940,6 +1956,56 @@ mod tests {
                     assert!(result.unwrap_err().contains("invalid NEXT_HOP"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn link_local_next_hop_rejects_malformed_and_unrelated_capabilities() {
+        let info = rib_out_info("fe80::2", 65001);
+        let v6 = {
+            let mut attrs = attr(attr_type::ORIGIN, &[0]);
+            attrs.extend(as_path_attr(&[65500]));
+            attrs.extend(mp_reach_v6_attr("fe80::1", &v6_nlri("2001:db8:1::", 48)));
+            update_pdu(&[], &attrs, &[])
+        };
+        let v4 = {
+            let address = "fe80::1".parse::<Ipv6Addr>().unwrap().octets();
+            let mut value = vec![0, 1, 1, 32];
+            value.extend(address);
+            value.extend(address);
+            value.push(0);
+            value.extend(v4_nlri([10, 0, 0, 0], 8, None));
+            let mut attrs = attr(attr_type::ORIGIN, &[0]);
+            attrs.extend(as_path_attr(&[65500]));
+            attrs.extend(attr(attr_type::MP_REACH_NLRI, &value));
+            update_pdu(&[], &attrs, &[])
+        };
+        let malformed_link_local = Capability::Unknown {
+            code: capability_code::LINK_LOCAL_NEXT_HOP,
+            data: vec![1].into(),
+        };
+        let vpnv4_only =
+            Capability::ExtendedNextHop(vec![rustbgpd_wire::capability::ExtendedNextHopFamily {
+                nlri_afi: Afi::Ipv4,
+                nlri_safi: Safi::MplsVpn,
+                next_hop_afi: Afi::Ipv6,
+            }]);
+        let malformed_extended_next_hop = Capability::Unknown {
+            code: capability_code::EXTENDED_NEXT_HOP,
+            data: vec![0, 1, 0].into(),
+        };
+        for (update, eor, family, capability) in [
+            (&v6, eor_mp(2, 1), Afi::Ipv6, malformed_link_local),
+            (&v4, eor_v4(), Afi::Ipv4, vpnv4_only),
+            (&v4, eor_v4(), Afi::Ipv4, malformed_extended_next_hop),
+        ] {
+            let open = |asn| open_pdu(asn, vec![mp(family, Safi::Unicast), capability.clone()]);
+            let mut capture = initiation();
+            capture.extend(peer_up(&info, &open(65500), &open(65001)));
+            capture.extend(route_monitoring(&info, update));
+            capture.extend(route_monitoring(&info, &eor));
+            let err = run_capture(&capture).unwrap_err();
+            assert!(err.contains("invalid NEXT_HOP"), "{capability:?}: {err}");
         }
     }
 

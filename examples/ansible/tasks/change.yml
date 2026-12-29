@@ -11,7 +11,7 @@
       {{ rustbgpd_neighbors_before.stdout | from_json
          | selectattr('state', 'equalto', 'Established')
          | selectattr('address', 'in', rustbgpd_neighbors | map(attribute='address')) }}
-    rustbgpd_confirm_id: "ansible-{{ now().strftime('%Y%m%dT%H%M%S') }}"
+    rustbgpd_confirm_id: "ansible-{{ range(1000000000000000000) | random }}"
 
 # The partner must carry everything that this host carries now.
 - name: Look for a lock on the partner

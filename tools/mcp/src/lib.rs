@@ -632,7 +632,9 @@ pub struct ExplainExportResult {
     /// Prefix explained, in CIDR form.
     pub prefix: String,
     /// Effective Add-Path send limit, not a count of advertised paths. Even at
-    /// one, another path can pass after this candidate stops. Absent without
+    /// one, another path can pass after a candidate-specific stop such as an
+    /// export-policy denial, unless a prefix-level gate blocks every path for
+    /// this prefix or an OTC-blocked best keeps the only slot. Absent without
     /// Add-Path send or on older daemons. 4294967295 means unlimited.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub add_path_send_max: Option<u32>,
@@ -1813,9 +1815,12 @@ impl RustbgpdMcp {
         name = "rbgp_explain_export",
         description = "Explain the export gates and policy trace for one selected unicast \
                        candidate. A `stop` applies only to that candidate. An Add-Path peer \
-                       can still receive another path even with a send limit of one. Use \
-                       `rbgp_explain_best_path` with `peer_address` to see eligible paths. \
-                       For an EVPN route, use \
+                       can still receive another path at a send limit of one after a \
+                       candidate-specific stop such as an export-policy denial, unless a \
+                       prefix-level gate (missing required export policy or a full outbound \
+                       prefix limit) blocks every path for the prefix or an OTC-blocked best \
+                       keeps the only slot. Use `rbgp_explain_best_path` with `peer_address` \
+                       to see eligible paths. For an EVPN route, use \
                        `rbgp_explain_evpn_route` with `advertised_to`."
     )]
     pub async fn explain_export(

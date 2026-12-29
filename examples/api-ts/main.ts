@@ -89,7 +89,22 @@ function parseArgs(argv: string[]): Args {
 
 // Whether a plaintext connection to target stays on this host.
 function loopback(target: string): boolean {
-  return /^(localhost|127(\.\d{1,3}){3}|\[::1\]):\d+$/.test(target);
+  const match = /^(?:\[([^\]]+)\]|([^:\[\]@/?#]+)):\d+$/.exec(target);
+  if (!match) return false;
+  const bracketed = match[1] !== undefined;
+  const host = bracketed ? match[1] : match[2];
+  if (host === "localhost" && !bracketed) return true;
+  if (!bracketed && isIP(host) !== 4) return false;
+  let canonical: string;
+  try {
+    canonical = new URL(`http://${bracketed ? `[${host}]` : host}`).hostname;
+  } catch {
+    return false;
+  }
+  if (canonical.startsWith("[") && canonical.endsWith("]")) {
+    return canonical === "[::1]";
+  }
+  return /^127(\.\d{1,3}){3}$/.test(canonical);
 }
 
 function bearer(token: string): Interceptor {

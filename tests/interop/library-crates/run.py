@@ -59,7 +59,13 @@ def consumer(work):
 
     for name, source, exercise in [
         ('wire_decode', decode, 'handle(decode_update::capture()).unwrap();'),
-        ('wire_classify', classify, ''),
+        ('wire_classify', classify,
+         'let mut bytes = bytes::Bytes::from(decode_update::capture());\n'
+         'let rustbgpd_wire::Message::Update(update) = '
+         'rustbgpd_wire::decode_message(&mut bytes, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap() '
+         'else { panic!("capture is not a BGP UPDATE") };\n'
+         'assert!(bytes.is_empty());\n'
+         'assert_eq!(classify_update(&update, false), None);'),
         ('wire_encode', encode, 'assert_eq!(bytes[18], 1);'),
         ('wire_negotiate', negotiate, 'negotiate(&Capability::RouteRefresh);'),
         ('origin', origin, ''),
