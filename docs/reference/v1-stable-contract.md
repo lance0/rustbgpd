@@ -128,9 +128,12 @@ The exact API boundary is:
 | `RibService.ListFlowSpecRoutes`, both peer selectors empty | Return selected Loc-RIB entries in `routes`; both view acknowledgements are false. |
 | `RibService.ListFlowSpecRoutes`, `received_peer_address = "0.0.0.0"`, advertised selector empty | Return all retained local intent in `received_routes`, including outselected rules, with `received_view = true` even when empty. The stable fields are `route`, `selected` and the lease and admission fields listed below. |
 | `RibService.ListFlowSpecRoutes`, `advertised_peer_address` names a destination peer, received selector empty | Return committed post-export-policy entries in `routes`, with `advertised_view = true` even when empty. Each row retains its source `peer_address`, not the destination. |
-| `RibService.ListFlowSpecRoutes`, `page_size > 0`, any mode above | Return at most `page_size` rows of that mode (larger values clamp to 1000) ordered by AFI, RD (global rules first), rule, source and path ID, with `next_page_token`, `total_count` and `page_version`. A token binds the mode, peer, family and the mode's table version: a malformed, tampered or foreign token returns `INVALID_ARGUMENT`, and any change in the version class returns `ABORTED`. `page_size = 0` returns the whole mode in one response in unspecified order, as before. |
+| `RibService.ListFlowSpecRoutes`, any mode above | As for unicast and EVPN route pages, zero or omitted `page_size` defaults to 100 and values above 1000 clamp to 1000. Follow `next_page_token` until empty. Rows sort by AFI, RD (global rules first), rule, source and path ID. Each page carries `total_count` and `page_version`. A token binds the mode, peer, family and the mode's table version: a malformed, tampered or foreign token returns `INVALID_ARGUMENT`, and any change in the version class returns `ABORTED`. |
 
 The inventoried injection modes accept `IPV4_FLOWSPEC` and `IPV6_FLOWSPEC`.
+Plain, leased and guarded adds reject incompatible protocol, port, ICMP,
+TCP flag and fragment combinations with `INVALID_ARGUMENT`. This add-only
+check leaves previously saved keys valid for deletion.
 `UNSPECIFIED` listing selects only those two global SAFI-133 families in
 every view; explicit global-family selectors also exclude VPN rules.
 A FlowSpec-key request whose family requires an RD is refused without one.

@@ -111,16 +111,26 @@ class Client:
     def call(self, method, request):
         return method(request, timeout=5, metadata=self.metadata)
 
+    def flow_rows(self, local, adv):
+        request = pb.ListFlowSpecRequest(page_size=1000,
+            received_peer_address=LOCAL if local else '', advertised_peer_address=adv)
+        while True:
+            response = self.call(self.rib.ListFlowSpecRoutes, request)
+            assert response.received_view == local and response.advertised_view == bool(adv), response
+            assert all(r.selected for r in response.received_routes)
+            if local:
+                yield from (r.route for r in response.received_routes)
+            else:
+                yield from response.routes
+            if not response.next_page_token:
+                return
+            request.page_token = response.next_page_token
+
     def table(self, peer):
         local = peer == LOCAL
         adv = peer if not local else ''
-        response = self.call(self.rib.ListFlowSpecRoutes, pb.ListFlowSpecRequest(
-            received_peer_address=LOCAL if local else '', advertised_peer_address=adv))
-        assert response.received_view == local and response.advertised_view == bool(adv), response
-        assert all(r.selected for r in response.received_routes)
-        rows = [r.route for r in response.received_routes] if local else response.routes
         table = {}
-        for r in rows:
+        for r in self.flow_rows(local, adv):
             c, = r.components
             a, = r.actions
             assert c.type == 1 and not c.offset and a.HasField('traffic_rate') and r.peer_address == LOCAL, r

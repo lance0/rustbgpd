@@ -3,7 +3,6 @@
 //! or its continuation cursor to the new address.
 
 use super::*;
-use rustbgpd_rib::update::FlowSpecQueryRows;
 
 fn neighbor(addr: &str, interface: &str) -> PeerId {
     PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
@@ -562,10 +561,10 @@ async fn flowspec_rows_name_the_interface_of_link_local_neighbors() {
     shared.finish(selected.remove(0)).await;
 }
 
-/// Unpaged `FlowSpec` views render every row through the peer table of the
+/// Default `FlowSpec` pages render every row through the peer table of the
 /// actor reply, not one captured after the reply when a neighbor moved.
 #[tokio::test]
-async fn unpaged_flowspec_views_use_the_reply_peer_snapshot() {
+async fn default_flowspec_pages_use_the_reply_peer_snapshot() {
     let moving = neighbor("fe80::1", "swp1");
     let old_scope = PeerScope::capture();
     let mut route = flowspec_observation_route(vec![]);
@@ -585,22 +584,15 @@ async fn unpaged_flowspec_views_use_the_reply_peer_snapshot() {
 
     let (tx, mut rx) = mpsc::channel(1);
     let actor = tokio::spawn(async move {
-        let selected = FlowSpecQueryRows {
-            routes: vec![route],
-            peer_scope: old_scope.clone(),
-        };
-        let received = FlowSpecQueryRows {
-            routes: vec![received],
-            peer_scope: old_scope,
-        };
+        let selected = test_flowspec_page(vec![route], old_scope.clone());
+        let received = test_flowspec_page(vec![received], old_scope);
         for _ in 0..3 {
             match rx.recv().await.unwrap() {
-                RibUpdate::QueryFlowSpecRoutes { reply, .. }
-                | RibUpdate::QueryAdvertisedFlowSpecRoutes { reply, .. } => {
-                    reply.send(selected.clone()).unwrap();
+                RibUpdate::QueryFlowSpecRoutesPage { reply, .. } => {
+                    reply.send(Ok(selected.clone())).unwrap();
                 }
-                RibUpdate::QueryReceivedFlowSpecRoutes { reply, .. } => {
-                    reply.send(received.clone()).unwrap();
+                RibUpdate::QueryReceivedFlowSpecRoutesPage { reply, .. } => {
+                    reply.send(Ok(received.clone())).unwrap();
                 }
                 _ => panic!("unexpected RIB read"),
             }

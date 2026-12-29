@@ -139,7 +139,7 @@ def check_refusals(injection, rib):
         ("list-both-selectors", pb.ListFlowSpecRequest(received_peer_address="192.0.2.1", advertised_peer_address="192.0.2.2")),
         ("list-received-bad-peer", pb.ListFlowSpecRequest(received_peer_address="not-an-ip")),
         ("list-advertised-bad-peer", pb.ListFlowSpecRequest(advertised_peer_address="not-an-ip")),
-        ("list-non-flowspec-family", pb.ListFlowSpecRequest(afi_safi=1)), ("list-token-without-page-size", pb.ListFlowSpecRequest(page_token="x")),
+        ("list-non-flowspec-family", pb.ListFlowSpecRequest(afi_safi=1)), ("list-malformed-default-token", pb.ListFlowSpecRequest(page_token="x")),
         ("list-malformed-token", pb.ListFlowSpecRequest(page_size=1, page_token="x")),
         ("disposition-empty-components", pb.ListFlowSpecExportDispositionsRequest(afi_safi=V4)),
         ("disposition-vpn-no-rd", pb.ListFlowSpecExportDispositionsRequest(afi_safi=VPN4, components=[dst])),

@@ -64,11 +64,12 @@
       "constraints": [
         "control-plane-only; local origination, reconciliation and committed distribution view",
         "InjectionService.AddFlowSpec and InjectionService.DeleteFlowSpec: local (afi_safi, components) identity, explicit outcomes and allow_missing",
+        "AddFlowSpec, AddLeasedFlowSpec and AddGuardedFlowSpec: INVALID_ARGUMENT for incompatible transport headers, protocol or fragment selectors; deletion still accepts previously saved keys",
         "RibService.ListFlowSpecRoutes: selected Loc-RIB when both peer selectors are empty",
         "RibService.ListFlowSpecRoutes: retained local intent only when received_peer_address=0.0.0.0 and advertised_peer_address is empty",
         "RibService.ListFlowSpecRoutes: committed post-export-policy Adj-RIB-Out when advertised_peer_address names a destination peer and received_peer_address is empty",
         "ListFlowSpecRequest.afi_safi: UNSPECIFIED selects IPv4 and IPv6 SAFI 133 only in every view; IPV4_FLOWSPEC or IPV6_FLOWSPEC selects one",
-        "ListFlowSpecRequest.page_size: 0 returns the whole view; otherwise at most page_size rows (clamped to 1000) in AFI, RD, rule, source and path order, continued by a signed, version-fenced page_token (INVALID_ARGUMENT when malformed or foreign, ABORTED after a change in the view's version class)",
+        "ListFlowSpecRequest.page_size: 0 defaults to 100 rows; values above 1000 clamp to 1000. AFI, RD, rule, source and path order, continued by a signed, version-fenced page_token (INVALID_ARGUMENT when malformed or foreign, ABORTED after a change in the view's version class)",
         "FlowSpec-key requests whose family requires an RD are refused without one; VPN enum and scope fields remain outside v1",
         "nonempty received_peer_address other than 0.0.0.0 remains outside v1; shared receive-validation diagnostics are explicitly unstable",
         "Config.flowspec and RFC 9117 receive-side validation remain alpha and opt-in",

@@ -590,7 +590,6 @@ identity; dataplane and BFD filters use the interface in their payload.
 EVPN, VPN, labeled, RTC, BGP-LS and FlowSpec route rows, EVPN explanations and
 the source neighbor in a VPN or labeled `ExplainAdvertisedRoute` report the
 neighbor's address and interface as of the RIB read that built the reply.
-This includes unpaged `ListFlowSpecRoutes` replies (`page_size` 0).
 The rows in an EVPN route event carry the event's recorded pair.
 
 **Selectors.** Every request field that selects a neighbor by address requires
@@ -3112,10 +3111,10 @@ neighbor's received view).
 RPCs, `page_size = 0` preserves the legacy behavior and returns the full
 filtered FIB status snapshot. The bounded family reads are described in
 [Bounded VPN, labeled, RTC, BGP-LS and EVPN best pages](#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages).
-`ListFlowSpecRoutes` uses **version-fenced** pages when `page_size > 0`,
-unlike the live walks of the reflected families. On `ABORTED`, discard the
-partial listing and start again. With `page_size = 0` it returns the whole
-view (see [Paging FlowSpec listings](#paging-flowspec-listings)).
+Unicast, FlowSpec and the bounded family reads default to 100 rows when
+`page_size` is zero or omitted. Follow `next_page_token` until empty.
+`ListFlowSpecRoutes` uses [version-fenced pages](#paging-flowspec-listings).
+On `ABORTED`, discard the partial listing and start again.
 `ListBlackholeDiscards` does not support pagination.
 
 On `ListRoutesRequest`, `community_filter` matches any listed standard community, encoded as an unsigned 32-bit value (`65001:100` is `65001 × 65536 + 100`). Zero matches community `0:0`; it does not disable the filter. `large_community_filter` matches any listed canonical `global_admin:local_data1:local_data2` string (three decimal `uint32` values, no signs, spaces or leading zeros except `0`). Malformed or noncanonical entries never match and do not cause an RPC error; a nonempty list with no valid entries matches no routes. An empty list disables its filter. If both lists are set, the route must match both; order and duplicates do not matter.
@@ -3543,15 +3542,14 @@ previous committed rows until resynchronization succeeds, including a prior
 row awaiting withdrawal. Admitted updates can still await transport encoding
 or socket writes. This is local state, not evidence that the edge accepted,
 installed, or enforced a rule. The RIB filters advertised rows before copying
-them. Without `page_size` the whole view is one unary response. Both paged
-and whole-view FlowSpec reads check for cancellation at bounded intervals,
+them. FlowSpec reads check for cancellation at bounded intervals,
 even when the filter rejects every rule. A page limits the rows returned,
 not the number of rules the RIB visits.
 
 #### Paging FlowSpec listings
 
-Set `page_size` to read any of the three views in bounded pages. Each page
-holds at most `page_size` rows; values above 1000 clamp to 1000. Rows are
+All three views return pages. Zero or omitted `page_size` means up to 100
+rows per page. Values above 1000 clamp to 1000. Rows are
 ordered by AFI (IPv4 first), then RD with global rules first, then rule,
 source and path ID. `total_count` is the number of rows the whole walk
 returns: the same view, peer and family (every RD of a VPN family), counted
@@ -3564,8 +3562,8 @@ with the same selectors and `afi_safi`; an empty token ends the listing.
 
 The token follows the family-page contract. It is opaque, signed and
 process-local, and binds the view, peer, family and the view's table version.
-A malformed or tampered token, a token presented with another view, peer or
-family, and a token without `page_size` return `INVALID_ARGUMENT`. Any change
+A malformed or tampered token or one presented with another view, peer or
+family returns `INVALID_ARGUMENT`. Any change
 in the view's version class between pages returns `ABORTED`. FlowSpec keeps
 its own pair of versions, separate from the unicast and family route pages:
 the selected and received views share a FlowSpec table version, which a rule
@@ -3582,14 +3580,8 @@ it is a live validation status, not part of the versioned snapshot.
 Each page scans the view inside the RIB task but clones only the rows it
 returns.
 
-`page_size = 0` (the default) keeps the whole-view response, with an empty
-`next_page_token` and no `total_count` or `page_version`; row order is
-unspecified and need not match the paged order; no default page applies. A
-daemon that predates paging ignores `page_size` the same way, so a
-paging client also works against it. A reply with `total_count` 0 and no
-`next_page_token` therefore holds the whole set: the view is empty, the
-request was unpaged, or the daemon predates paging. Page a large rule set: the whole view of tens of thousands
-of rules can exceed a client's default 4 MiB gRPC message limit.
+For compatibility with older daemons, request a positive page size.
+Daemons that predate paging return the whole view without a token or version.
 `rbgp flowspec` fetches every page. When a rule change aborts its walk, it
 restarts from the first page, at most three walks in all, and then fails with
 the `ABORTED` error; it never prints a partial set.
@@ -5813,9 +5805,21 @@ components and packet length, 63 for DSCP, and 1048575 for the IPv6 Flow
 Label. A fragment value may set only DF (`0x01`, IPv4 only), IsF (`0x02`),
 FF (`0x04`) and LF (`0x08`). These checks apply to global and VPN
 adds, deletes and export-disposition queries.
-These checks do not establish that a packet can match the whole rule.
-For example, the API accepts a port and an ICMP type in the same rule.
-Use separate rules for those protocols.
+
+`AddFlowSpec`, `AddLeasedFlowSpec` and `AddGuardedFlowSpec` also reject
+incompatible packet headers with `INVALID_ARGUMENT` (RFC 8955 §4.2 and
+RFC 8956 §3). For global and VPN rules:
+
+- A port needs TCP or UDP. TCP flags need TCP. Neither can match alongside
+  an ICMP type or code.
+- An explicit protocol expression must allow the required protocol: TCP
+  (6), UDP (17), ICMP (1 for IPv4) or ICMPv6 (58 for IPv6).
+- With any of those transport fields, a fragment expression must allow
+  an unfragmented packet or a first fragment.
+
+These checks do not prove that all numeric conditions can hold at once.
+They do not affect rules learned from peers or the keys used for reads
+and deletes. A controller can still delete a key saved before the upgrade.
 
 #### FlowSpec injection contract
 
@@ -5889,6 +5893,9 @@ after a planned restart; `NeighborState.selection_deferral` shows an active
 row for the family while it does. Validation
 reads `disabled` by default and `local` when `[flowspec] validation` is
 enabled; local rules never report `feasible` or `infeasible`.
+
+This command reads the first page. For the complete inventory, follow
+[`next_page_token`](#paging-flowspec-listings) until it is empty.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

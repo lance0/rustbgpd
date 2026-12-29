@@ -1,12 +1,12 @@
 use super::*;
 use crate::injection_service::vpn_flowspec_validation_tests::reject_add_modes;
-use proto::AddressFamily::{Ipv4Flowspec, Ipv6Flowspec};
+use proto::AddressFamily::{Ipv4Flowspec, Ipv6Flowspec, L3vpnIpv4Flowspec, L3vpnIpv6Flowspec};
 use rustbgpd_policy::{Policy, PolicyAction, PolicyChain, PolicyStatement, RouteModifications};
 
 fn rule(family: proto::AddressFamily, terms: &[(u32, &str)]) -> proto::AddFlowSpecRequest {
     let mut components = vec![proto::FlowSpecComponent {
         r#type: 1,
-        prefix: if family == Ipv6Flowspec {
+        prefix: if matches!(family, Ipv6Flowspec | L3vpnIpv6Flowspec) {
             "2001:db8::/64".into()
         } else {
             "192.0.2.0/24".into()
@@ -18,11 +18,16 @@ fn rule(family: proto::AddressFamily, terms: &[(u32, &str)]) -> proto::AddFlowSp
         value: value.into(),
         ..Default::default()
     }));
-    proto::AddFlowSpecRequest {
+    let mut request = proto::AddFlowSpecRequest {
         afi_safi: family as i32,
         components,
         ..Default::default()
+    };
+    if matches!(family, L3vpnIpv4Flowspec | L3vpnIpv6Flowspec) {
+        request.rd = "65000:1".into();
+        request.route_targets.push("65000:100".into());
     }
+    request
 }
 
 // A stripped constraint would enqueue a broader rule for retention and export.
@@ -249,4 +254,104 @@ async fn rfc_rule_flowspec_ipv6_rt_is_not_a_direct_redirect() {
         .find_map(PathAttribute::ipv6_extended_communities)
         .unwrap();
     assert_eq!(redirects, [Ipv6ExtendedCommunity::new(raw)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rfc_rule_incompatible_headers_are_refused_on_all_adds() {
+    for family in [
+        Ipv4Flowspec,
+        Ipv6Flowspec,
+        L3vpnIpv4Flowspec,
+        L3vpnIpv6Flowspec,
+    ] {
+        for transport in [4, 5, 6, 9] {
+            for icmp in [7, 8] {
+                let mut pair = [(transport, "2"), (icmp, "3")];
+                pair.sort_unstable();
+                let request = rule(family, &pair);
+                let error = build_injected_flowspec(request).unwrap_err();
+                assert!(error.message().contains("ICMP"), "{error}");
+                refuse(family, &pair).await;
+            }
+        }
+    }
+    for (family, terms, reason) in [
+        (Ipv4Flowspec, [(3, "!=6 & !=17"), (5, "80")], "port"),
+        (Ipv6Flowspec, [(3, "17"), (9, "2")], "TCP flags"),
+        (L3vpnIpv4Flowspec, [(3, "58"), (7, "8")], "protocol 1"),
+        (L3vpnIpv6Flowspec, [(3, "1"), (8, "0")], "protocol 58"),
+        (Ipv4Flowspec, [(6, "80"), (12, "0x02,0x08")], "fragment"),
+        (Ipv6Flowspec, [(7, "128"), (12, "0x0a/any")], "fragment"),
+        (Ipv4Flowspec, [(9, "2"), (12, "0x02 & !0x04")], "fragment"),
+    ] {
+        let error = build_injected_flowspec(rule(family, &terms)).unwrap_err();
+        assert!(error.message().contains(reason), "{error}");
+        refuse(family, &terms).await;
+    }
+}
+
+#[test]
+fn rfc_rule_transport_alternatives_remain_valid() {
+    for (family, terms) in [
+        (Ipv4Flowspec, [(3, "6, >10 & <15"), (9, "2")]),
+        (Ipv6Flowspec, [(3, ">=17 & <=17"), (5, "53")]),
+        (L3vpnIpv4Flowspec, [(3, "1"), (7, "8")]),
+        (L3vpnIpv6Flowspec, [(3, "58"), (8, "0")]),
+        (Ipv4Flowspec, [(4, "80"), (12, "0x01")]),
+        (Ipv6Flowspec, [(7, "128"), (12, "0x06/any")]),
+        (Ipv4Flowspec, [(9, "2"), (12, "!0x02 & !0x08")]),
+    ] {
+        build_injected_flowspec(rule(family, &terms)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rfc_rule_impossible_saved_key_still_deletes_local_but_not_received_intent() {
+    use prost::Message as _;
+
+    let rig = GuardedRig::start();
+    let old = rule(Ipv4Flowspec, &[(4, "443"), (7, "3")]);
+    let saved = proto::DeleteFlowSpecRequest {
+        afi_safi: old.afi_safi,
+        components: old.components,
+        allow_missing: true,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let delete = || Request::new(proto::DeleteFlowSpecRequest::decode(saved.as_slice()).unwrap());
+
+    // Seed old local intent below the new add check. The same NLRI from
+    // a neighbor remains eligible and survives the local withdrawal.
+    let mut local = build_injected_flowspec(rule(Ipv4Flowspec, &[])).unwrap();
+    local.rule.components =
+        parse_flowspec_components(&delete().get_ref().components, Afi::Ipv4).unwrap();
+    let source = receive_flowspec(&rig.rib_tx, local.rule.clone()).await;
+    let (reply, result) = oneshot::channel();
+    rig.rib_tx
+        .send(RibUpdate::InjectFlowSpec {
+            route: local,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.await.unwrap().unwrap(), InjectOutcome::Created);
+    for expected in [
+        proto::FlowSpecDeleteOutcome::Deleted,
+        proto::FlowSpecDeleteOutcome::NotPresent,
+    ] {
+        let response = rig
+            .svc
+            .delete_flow_spec(delete())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.outcome(), expected);
+    }
+    let selected = list_flowspec_page(&rig.rib, proto::ListFlowSpecRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(selected.routes[0].peer_address, source.to_string());
+    assert_eq!(selected.routes[0].components[1].r#type, 4);
+    assert_eq!(selected.routes[0].components[2].r#type, 7);
+    rig.stop().await;
 }

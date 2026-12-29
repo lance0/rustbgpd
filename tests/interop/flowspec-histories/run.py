@@ -894,7 +894,7 @@ def invalid_cases():
         pb.ListFlowSpecRequest(afi_safi=1), "INVALID_ARGUMENT")
     add("list-family5", "ListFlowSpecRoutes",
         pb.ListFlowSpecRequest(afi_safi=5), "INVALID_ARGUMENT")
-    add("list-token-no-size", "ListFlowSpecRoutes",
+    add("list-malformed-default-token", "ListFlowSpecRoutes",
         pb.ListFlowSpecRequest(page_token="x"), "INVALID_ARGUMENT")
     add("list-malformed-token", "ListFlowSpecRoutes",
         pb.ListFlowSpecRequest(page_size=1, page_token="x"), "INVALID_ARGUMENT")

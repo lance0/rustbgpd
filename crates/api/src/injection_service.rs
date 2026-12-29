@@ -1186,8 +1186,10 @@ pub(crate) fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, 
 pub(crate) fn build_injected_flowspec(
     req: proto::AddFlowSpecRequest,
 ) -> Result<FlowSpecRoute, Status> {
-    let rustbgpd_rib::FlowSpecKey { afi, rd, rule } =
-        parse_flowspec_key(req.afi_safi, &req.rd, &req.components)?;
+    let key = parse_flowspec_key(req.afi_safi, &req.rd, &req.components)?;
+    let (_, safi) = key.family();
+    let rustbgpd_rib::FlowSpecKey { afi, rd, rule } = key;
+    reject_impossible_flowspec_rule(&rule, afi)?;
     if rd.is_none() && !req.route_targets.is_empty() {
         return Err(Status::invalid_argument(
             "route_targets require a VPN FlowSpec family",
@@ -1254,26 +1256,15 @@ pub(crate) fn build_injected_flowspec(
     if !req.communities.is_empty() {
         attributes.push(PathAttribute::Communities(req.communities));
     }
-    let reach = if let Some(rd) = rd {
-        let mut reach = empty_mp_reach(
-            afi,
-            rustbgpd_wire::Safi::FlowSpecVpn,
-            Ipv4Addr::UNSPECIFIED.into(),
-        );
+    let mut reach = empty_mp_reach(afi, safi, Ipv4Addr::UNSPECIFIED.into());
+    if let Some(rd) = rd {
         reach.vpn_flowspec_announced = vec![rustbgpd_wire::VpnFlowSpecRule {
             rd,
             rule: rule.clone(),
         }];
-        reach
     } else {
-        let mut reach = empty_mp_reach(
-            afi,
-            rustbgpd_wire::Safi::FlowSpec,
-            Ipv4Addr::UNSPECIFIED.into(),
-        );
         reach.flowspec_announced = vec![rule.clone()];
-        reach
-    };
+    }
     validate_update_encoded_len(&attributes, &[], Some(reach))?;
 
     Ok(FlowSpecRoute {
@@ -2300,6 +2291,91 @@ fn parse_flowspec_key(
         .map_err(|e| Status::invalid_argument(format!("invalid FlowSpec rule: {e}")))?;
     validate_flowspec_rule_encoded_len(&rule, afi, rd.is_some())?;
     Ok(rustbgpd_rib::FlowSpecKey { afi, rd, rule })
+}
+
+/// RFC 8955 §§4.2, 4.2.2.4–9 and RFC 8956 §§3.3–6. These combinations
+/// are valid NLRI, so check only new local adds, never a read or delete key.
+fn reject_impossible_flowspec_rule(rule: &FlowSpecRule, afi: Afi) -> Result<(), Status> {
+    let mut port = false;
+    let mut icmp = false;
+    let mut tcp_flags = false;
+    let mut protocol = None;
+    let mut fragment = None;
+    for component in &rule.components {
+        match component {
+            FlowSpecComponent::IpProtocol(terms) => protocol = Some(terms),
+            FlowSpecComponent::Port(_)
+            | FlowSpecComponent::DestinationPort(_)
+            | FlowSpecComponent::SourcePort(_) => port = true,
+            FlowSpecComponent::IcmpType(_) | FlowSpecComponent::IcmpCode(_) => icmp = true,
+            FlowSpecComponent::TcpFlags(_) => tcp_flags = true,
+            FlowSpecComponent::Fragment(terms) => fragment = Some(terms),
+            _ => {}
+        }
+    }
+    if !(port || icmp || tcp_flags) {
+        return Ok(());
+    }
+
+    let impossible = |reason: &str| {
+        Status::invalid_argument(format!("no packet can match this FlowSpec rule: {reason}"))
+    };
+    if icmp && (port || tcp_flags) {
+        return Err(impossible(
+            "ICMP type or code cannot match a port or TCP flags",
+        ));
+    }
+    // An operator list is an OR of AND groups (RFC 8955 §4.2.1).
+    let accepts = |value: u64| {
+        protocol.is_none_or(|terms| {
+            terms.chunk_by(|_, next| next.and_bit).any(|group| {
+                group.iter().all(|term| {
+                    (term.lt && value < term.value)
+                        || (term.gt && value > term.value)
+                        || (term.eq && value == term.value)
+                })
+            })
+        })
+    };
+    if icmp {
+        if afi == Afi::Ipv4 && !accepts(1) {
+            return Err(impossible("ICMP type or code requires protocol 1"));
+        }
+        if afi == Afi::Ipv6 && !accepts(58) {
+            return Err(impossible("ICMPv6 type or code requires protocol 58"));
+        }
+    } else if !accepts(6) {
+        if tcp_flags {
+            return Err(impossible("TCP flags require protocol 6"));
+        }
+        if !accepts(17) {
+            return Err(impossible("a port requires TCP (6) or UDP (17)"));
+        }
+    }
+
+    // A transport header needs offset zero: neither IsF nor LF. Test
+    // unfragmented packets and first fragments, allowing IPv4 DF independently.
+    if let Some(terms) = fragment {
+        let admits = |bits: u16| {
+            terms.chunk_by(|_, next| next.and_bit).any(|group| {
+                group.iter().all(|term| {
+                    let masked = bits & term.value;
+                    let matches = if term.match_bit {
+                        masked == term.value
+                    } else {
+                        masked != 0
+                    };
+                    matches != term.not_bit
+                })
+            })
+        };
+        if ![0, 0x04, 0x01, 0x05].into_iter().any(admits) {
+            return Err(impossible(
+                "fragment excludes unfragmented packets and first fragments required by ports, TCP flags or ICMP",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Convert proto `FlowSpecComponent` messages into wire types.
@@ -6814,8 +6890,8 @@ mod tests {
         );
         rig.stop().await;
     }
-    /// The pages of `ListFlowSpecRoutes` join into exactly the unpaged
-    /// answer, with no row repeated or missing, in the selected, local and
+    /// Small pages of `ListFlowSpecRoutes` join into exactly the default
+    /// page, with no row repeated or missing, in the selected, local and
     /// VPN views. A change between pages refuses the continuation, and an
     /// invalid, tampered or foreign token is refused.
     #[tokio::test]
@@ -6823,7 +6899,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "one real RIB fixture walks every view and every refusal of the token contract"
     )]
-    async fn flowspec_listing_pages_join_into_the_unpaged_answer() {
+    async fn flowspec_listing_pages_join_into_the_default_page() {
         let (rib_tx, rib_rx) = mpsc::channel(64);
         let manager = rustbgpd_rib::RibManager::new(
             rib_rx,
@@ -6839,9 +6915,7 @@ mod tests {
             Arc::new(InjectionLeases::new()),
         );
         let (rib, _roster) = rib_service_with_roster(rib_tx.clone());
-        // An empty paged view: 0 and no continuation, the same reply as an
-        // older daemon or an unpaged request gives. Either way the reply is
-        // the whole set.
+        // An empty view: zero rows and no continuation.
         let empty = list_flowspec_page(
             &rib,
             proto::ListFlowSpecRequest {
@@ -6875,10 +6949,8 @@ mod tests {
         for (view, expected_rows) in views.iter().zip([27, 27, 4]) {
             let whole = list_flowspec_page(&rib, view.clone()).await.unwrap();
             assert_eq!(whole.next_page_token, "");
-            assert_eq!(
-                whole.page_version, None,
-                "page_size 0 is the unpaged answer"
-            );
+            assert!(whole.page_version.is_some());
+            assert_eq!(whole.total_count, expected_rows as u64);
             let mut whole: Vec<_> = whole
                 .routes
                 .iter()
@@ -6922,10 +6994,16 @@ mod tests {
         let mut tampered = token.clone();
         let last = tampered.pop().unwrap();
         tampered.push(if last == '0' { '1' } else { '0' });
-        // Refused: no page size, a garbled or tampered token, and a token
-        // presented for another family or view.
+        // A continuation can switch back to the default page size.
+        let rest = list_flowspec_page(&rib, next(&token, &proto::ListFlowSpecRequest::default()))
+            .await
+            .unwrap();
+        assert_eq!(rest.routes.len(), 22);
+        assert_eq!(rest.next_page_token, "");
+        assert_eq!(rest.page_version, first.page_version);
+
+        // Refused: a garbled or tampered token, or another family or view.
         let refused = [
-            next(&token, &proto::ListFlowSpecRequest::default()),
             next("garbage", &paged),
             next(&tampered, &paged),
             next(
@@ -6997,11 +7075,10 @@ mod tests {
         manager_task.await.unwrap();
     }
 
-    /// Paging is opt-in: a request without `page_size`, as deployed
-    /// controllers send it, gets every rule in one reply even when the table
-    /// holds more rules than the largest page. No default page applies.
+    /// Omitted sizes use the same fenced walk as explicit sizes, even when
+    /// the table holds more rules than the largest page.
     #[tokio::test]
-    async fn unpaged_flowspec_listing_returns_every_rule_past_the_largest_page() {
+    async fn flowspec_default_pages_match_explicit_hundred_row_pages() {
         let (rib_tx, rib_rx) = mpsc::channel(64);
         let manager = rustbgpd_rib::RibManager::new(
             rib_rx,
@@ -7030,13 +7107,15 @@ mod tests {
             },
         ] {
             let reply = list_flowspec_page(&rib, view.clone()).await.unwrap();
-            assert_eq!(
-                reply.routes.len() + reply.received_routes.len(),
-                rules,
-                "{view:?}"
-            );
-            assert_eq!(reply.next_page_token, "");
-            assert_eq!(reply.page_version, None);
+            assert_eq!(reply.routes.len() + reply.received_routes.len(), 100);
+            assert_eq!(reply.total_count, 1001);
+            assert_ne!(reply.next_page_token, "");
+            assert!(reply.page_version.is_some());
+            let explicit = proto::ListFlowSpecRequest {
+                page_size: 100,
+                ..view.clone()
+            };
+            assert_eq!(reply, list_flowspec_page(&rib, explicit).await.unwrap());
             let mut request = proto::ListFlowSpecRequest {
                 page_size: u32::MAX,
                 ..view

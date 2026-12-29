@@ -57,26 +57,23 @@ async fn vpn_family_filters_every_query_view_before_copying_rows() {
     let actor = tokio::spawn(async move {
         while let Some(query) = rx.recv().await {
             match query {
-                RibUpdate::QueryFlowSpecRoutes { filter, reply }
-                | RibUpdate::QueryAdvertisedFlowSpecRoutes { filter, reply, .. } => {
+                RibUpdate::QueryFlowSpecRoutesPage { filter, reply, .. } => {
                     let filter = filter.expect("UNSPECIFIED must also exclude VPN in the actor");
                     let routes = scoped_rows()
                         .into_iter()
                         .filter(|row| filter(row))
                         .collect();
                     reply
-                        .send(rustbgpd_rib::update::FlowSpecQueryRows {
-                            routes,
-                            peer_scope: rustbgpd_rib::PeerScope::default(),
-                        })
+                        .send(Ok(test_flowspec_page(routes, PeerScope::default())))
                         .unwrap();
                 }
-                RibUpdate::QueryReceivedFlowSpecRoutes { filter, reply, .. } => {
+                RibUpdate::QueryReceivedFlowSpecRoutesPage { filter, reply, .. } => {
                     // Synthetic rows test filter/serializer isolation only; real VPN receive is discarded.
                     let filter =
                         filter.expect("received and local views have the same family boundary");
                     let rows = scoped_rows()
                         .into_iter()
+                        .filter(|row| filter(row))
                         .map(|route| ReceivedFlowSpecRoute {
                             route,
                             selected: true,
@@ -85,13 +82,9 @@ async fn vpn_family_filters_every_query_view_before_copying_rows() {
                             pending: false,
                             injection: None,
                         })
-                        .filter(|row| filter(row))
                         .collect();
                     reply
-                        .send(rustbgpd_rib::update::FlowSpecQueryRows {
-                            routes: rows,
-                            peer_scope: rustbgpd_rib::PeerScope::default(),
-                        })
+                        .send(Ok(test_flowspec_page(rows, PeerScope::default())))
                         .unwrap();
                 }
                 _ => panic!("unexpected non-FlowSpec query"),
@@ -173,10 +166,11 @@ async fn vpn_local_probe_acknowledges_an_empty_read_without_a_peer() {
     let service = RibService::new(tx);
     let actor = tokio::spawn(async move {
         for _ in 0..2 {
-            let RibUpdate::QueryReceivedFlowSpecRoutes {
+            let RibUpdate::QueryReceivedFlowSpecRoutesPage {
                 peer,
                 filter,
                 reply,
+                ..
             } = rx.recv().await.unwrap()
             else {
                 panic!("read-only local probe")
@@ -184,10 +178,7 @@ async fn vpn_local_probe_acknowledges_an_empty_read_without_a_peer() {
             assert_eq!(peer, PeerId::LOCAL);
             assert!(filter.is_some());
             reply
-                .send(rustbgpd_rib::update::FlowSpecQueryRows {
-                    routes: Vec::new(),
-                    peer_scope: rustbgpd_rib::PeerScope::default(),
-                })
+                .send(Ok(test_flowspec_page(Vec::new(), PeerScope::default())))
                 .unwrap();
         }
     });
