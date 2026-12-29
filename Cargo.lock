@@ -3442,6 +3442,7 @@ name = "rustbgpd-mcp"
 version = "0.90.4"
 dependencies = [
  "clap",
+ "hyper-util",
  "rcgen",
  "rmcp",
  "rustbgpd-api",
@@ -3458,6 +3459,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tonic",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
@@ -3557,7 +3559,9 @@ dependencies = [
 name = "rustbgpd-tls"
 version = "0.90.4"
 dependencies = [
+ "rcgen",
  "rustls",
+ "tokio",
  "tokio-rustls",
 ]
 

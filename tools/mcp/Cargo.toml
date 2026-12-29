@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 rustbgpd-api.workspace = true
 rustbgpd-policy.workspace = true
+rustbgpd-tls.workspace = true
 rmcp.workspace = true
 # Same major as rmcp's own `schemars` requirement, so Cargo unifies both onto
 # one instance and rmcp's `Json<T>` trait bounds are satisfied by types derived
@@ -26,19 +27,20 @@ rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hyper-util.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-std"] }
+tokio-rustls.workspace = true
 tonic.workspace = true
+tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 rustbgpd-telemetry.workspace = true
-rustbgpd-tls.workspace = true
 rustbgpd-transport.workspace = true
 rustbgpd-wire.workspace = true
 serde_json.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
-tokio-rustls.workspace = true
 tokio-stream.workspace = true

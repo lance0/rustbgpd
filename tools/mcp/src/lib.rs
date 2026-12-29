@@ -32,8 +32,10 @@
 use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use hyper_util::rt::TokioIo;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerConfig};
@@ -43,10 +45,11 @@ use rustbgpd_api::neighbor_observation::merge_rib_status;
 use rustbgpd_api::proto;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio_rustls::TlsConnector;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Request, Status};
 
 /// Every tool this server registers, paired with the gRPC method it calls.
@@ -239,22 +242,38 @@ impl TlsOptions {
         endpoint: &DaemonEndpoint,
     ) -> Result<Channel, Box<dyn std::error::Error>> {
         self.validate(endpoint)?;
-        let mut builder =
-            Endpoint::from_shared(endpoint.channel_uri())?.connect_timeout(Duration::from_secs(5));
-        if let (Some(ca), Some(cert), Some(key)) = (&self.ca_file, &self.cert_file, &self.key_file)
-        {
-            let mut tls = ClientTlsConfig::new()
-                .ca_certificate(Certificate::from_pem(std::fs::read(ca)?))
-                .identity(Identity::from_pem(
-                    std::fs::read(cert)?,
-                    std::fs::read(key)?,
-                ));
-            if let Some(name) = &self.server_name {
-                tls = tls.domain_name(name);
-            }
-            builder = builder.tls_config(tls)?;
-        }
-        Ok(builder.connect_lazy())
+        let address = endpoint.channel_uri();
+        let endpoint = |uri: String| {
+            Endpoint::from_shared(uri)
+                .map(|endpoint| endpoint.connect_timeout(Duration::from_secs(5)))
+        };
+        let (Some(ca), Some(cert), Some(key)) = (&self.ca_file, &self.cert_file, &self.key_file)
+        else {
+            return Ok(endpoint(address)?.connect_lazy());
+        };
+        let config = rustbgpd_tls::client_config(
+            &std::fs::read(ca)?,
+            Some((&std::fs::read(cert)?, &std::fs::read(key)?)),
+        )?;
+        let connector = TlsConnector::from(Arc::new(config));
+        let origin: Uri = address.parse()?;
+        let host = origin.host().ok_or("the HTTPS endpoint has no host")?;
+        let port = origin.port_u16().unwrap_or(443);
+        // tonic refuses an https:// endpoint without its own TLS client, so
+        // only the request origin keeps the scheme.
+        let endpoint = endpoint(format!("http://{host}:{port}"))?.origin(origin.clone());
+        let host = host.trim_matches(['[', ']']).to_owned();
+        let name = rustbgpd_tls::server_name(self.server_name.as_deref(), &host)?;
+        Ok(
+            endpoint.connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+                let (connector, name, host) = (connector.clone(), name.clone(), host.clone());
+                async move {
+                    rustbgpd_tls::connect(&connector, name, &host, port)
+                        .await
+                        .map(TokioIo::new)
+                }
+            })),
+        )
     }
 }
 

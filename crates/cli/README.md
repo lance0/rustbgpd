@@ -82,6 +82,11 @@ for the resolved principal and role. Trust, certificate-name, client-certificate
 and application authorization failures are different: a certificate trusted
 by the TLS listener can still be denied by the role map.
 
+When the connection attempt ends in a TLS error, `rbgp` has sent no request, and
+repeating the command does not help until the cause is corrected. An `http://`
+endpoint that names a TLS port gives no TLS error: `rbgp` reports a lost
+connection, and the daemon logs `rejected gRPC mTLS handshake`.
+
 ## Commands
 
 Root help groups commands by task: Inspect, Routes, Policy, Configuration,

@@ -4,7 +4,7 @@ use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tonic::Response;
-use tonic::transport::{Server, ServerTlsConfig};
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
 fn adapter(channel: Channel) -> RustbgpdMcp {
     let mut adapter = RustbgpdMcp::new(InterceptedService::new(
@@ -256,12 +256,10 @@ async fn mtls_health_requires_trusted_server_and_client_identity() {
     let (foreign_cert, foreign_key) = leaf(&foreign_issuer, ExtendedKeyUsagePurpose::ClientAuth);
     std::fs::write(options.cert_file.as_ref().unwrap(), foreign_cert).unwrap();
     std::fs::write(options.key_file.as_ref().unwrap(), foreign_key).unwrap();
-    // The connection can reset before the daemon's TLS alert is read.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while health_error_category(&options, &endpoint).await != "auth" {}
-    })
-    .await
-    .expect("a refused client certificate is a TLS failure");
+    // The refusal arrives after the client's own handshake is complete.
+    for _ in 0..20 {
+        assert_eq!(health_error_category(&options, &endpoint).await, "auth");
+    }
     std::fs::write(options.cert_file.as_ref().unwrap(), client_cert).unwrap();
     std::fs::write(options.key_file.as_ref().unwrap(), client_key).unwrap();
     let wrong_name = TlsOptions {
