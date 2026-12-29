@@ -192,6 +192,71 @@ rbgp events watch
 
 ## Handle controller and daemon restarts
 
+A worked Python controller that keeps the daemon equal to an external desired
+list across reconnects, daemon restarts, its own restarts and a clean shutdown
+is [`examples/python-client/controller.py`](../../examples/python-client/README.md#keep-routes-equal-to-a-desired-list).
+The loop it uses applies to any language:
+
+1. **Own what you write.** Put every route under one lease owner with
+   `AddLeasedPath`, list only that owner's keys with `ListLeasedKeys`, delete
+   with `owner` and `allow_missing: true`, and renew with `RenewLease`. Another
+   controller's keys and unowned routes never appear in that listing and must
+   not be withdrawn; an add on a key another owner holds returns
+   `FAILED_PRECONDITION` (`OWNER_MISMATCH`). Without a lease, a stopped
+   controller leaves its routes behind until the daemon stops. A lease withdraws
+   them after its deadline. Treat an empty desired list as a deliberate full
+   withdrawal and guard against accidental empty input; an unreadable or empty
+   file while running should keep the last good list and keep renewing.
+2. **Subscribe before you snapshot.** Open `WatchEvents` first, wait for its
+   response headers, check that the stream is active, then read state. Any
+   local route event wakes a reconcile. Events are hints and have no durable
+   cursor: on `STREAM_LAGGED` or a stream end, reopen the watch and reconcile
+   again; keep a timer pass for changes that produced no event.
+3. **Apply only the difference.** Read the owner's leased keys and the local
+   routes from `ListReceivedRoutes` with `neighbor_address: "0.0.0.0"`.
+   Compare each desired `(prefix, prefix_length, path_id)` key and its
+   attributes with what the daemon has. Add missing, changed or expired-
+   generation keys, withdraw owned keys no longer desired, and leave identical
+   keys alone. Repeating an add is safe (`CREATED`, `REPLACED`, `UNCHANGED`).
+   Restart an `ABORTED` paged walk from an empty token. A final per-route
+   refusal (`INVALID_ARGUMENT`, `ALREADY_EXISTS`, or `FAILED_PRECONDITION`
+   other than lease-generation errors) should print the route, continue with
+   the other routes, count it in the summary, and retry it only when its entry
+   changes or at a slow interval.
+4. **Retry what changed nothing; read back what is uncertain.** The
+   [error answers](../reference/api.md#injectionservice) distinguish these.
+   `UNAVAILABLE` means the RIB did not take the add or delete, so retry it;
+   `INTERNAL`, `DEADLINE_EXCEEDED` and a dropped connection can lose the reply
+   after a commit, so re-read the key and its attributes before retrying.
+   `INVALID_ARGUMENT`, `ALREADY_EXISTS` and `FAILED_PRECONDITION` (other than
+   `GENERATION_NOT_LIVE` and `INCARNATION_MISMATCH`) are per-route refusals:
+   continue with the other routes and retry only when the entry changes or at
+   a slow interval. `PERMISSION_DENIED`, `UNAUTHENTICATED`, `UNIMPLEMENTED` and
+   other final errors end the program: do not loop. On `GENERATION_NOT_LIVE`,
+   re-add the full desired state.
+5. **Pace and page.** Bound listing pages with `page_size` (the daemon caps
+   it at 1000) and space unary mutations if a full replay could burst the RIB.
+   Keep the reconciliation interval at most one third of the lease, and renew
+   well inside it. A leased add extends the deadline to
+   `max(current, now + lease_seconds)`, but deletes and retry waits do not, so
+   renew inside a long turn whenever a third of the lease has elapsed.
+6. **Sign off a daemon restart.** Injected routes and leases are process-local.
+   Read `CheckLiveness.incarnation` before replaying, re-add the full desired
+   state, then call `MarkReplayComplete(owner, incarnation)` once per
+   incarnation after the replay succeeds. On `INCARNATION_MISMATCH`, read the
+   incarnation again and replay again. That signal releases only the
+   [planned-restart End-of-RIB grace window](../reference/configuration.md#planned-restart-end-of-rib-grace-window)
+   when the owner is listed in `gr_eor_replay_owners`; it does not release
+   selection deferral or other convergence holds. A signal from an unlisted
+   owner returns `NOT_EXPECTED` and changes nothing.
+7. **Finish cleanly.** Default to stopping without a withdrawal: the lease
+   keeps the routes until the next controller start adopts them or the lease
+   expires, so a restart is not an outage. Choose a lease longer than a restart.
+   Withdraw only when explicitly asked for a clean exit, and then delete the
+   owner's keys with `allow_missing: true`; if the daemon is unreachable, its
+   lease deadline is the fallback. A `--dry-run` plan against the same reads
+   makes the next reconcile visible before it mutates anything.
+
 - **End-of-RIB.** Unlike GoBGP 4.12.0 with restart disabled, rustbgpd
   sends End-of-RIB even without Graceful Restart, so track controller
   replay separately.

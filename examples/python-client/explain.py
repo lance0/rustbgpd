@@ -78,7 +78,14 @@ def connect(args: argparse.Namespace) -> grpc.Channel:
     # Over a Unix socket gRPC defaults `:authority` to the socket path, which
     # the daemon's HTTP/2 stack rejects as a malformed authority. Any valid
     # host token works; it is never used for routing on a Unix socket.
-    options = [("grpc.default_authority", "localhost")] if unix_socket else []
+    # TCP keepalive matches the daemon's listener so a quiet or cut connection
+    # is detected on long-lived event streams.
+    options = [
+        ("grpc.keepalive_time_ms", 30000),
+        ("grpc.keepalive_timeout_ms", 20000),
+    ]
+    if unix_socket:
+        options.append(("grpc.default_authority", "localhost"))
 
     call_credentials = None
     if args.token_file:

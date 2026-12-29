@@ -140,13 +140,21 @@ python explain.py \
 ```
 
 ```bash
+cat >/etc/controller/routes.json <<'EOF'
+[
+  {"prefix": "198.51.100.0/24", "next_hop": "192.0.2.1"},
+  {"prefix": "198.51.100.7/32", "next_hop": "0.0.0.0", "communities": [4294902426]}
+]
+EOF
+
 python controller.py \
   --target rustbgpd.example.net:50051 \
   --tls-ca /etc/controller/server-ca.pem \
   --tls-cert /etc/controller/client.pem \
   --tls-key /etc/controller/client.key \
   --token-file /etc/controller/grpc.token \
-  --prefix 198.51.100.0/24 --next-hop 192.0.2.1
+  --owner my-controller \
+  --desired /etc/controller/routes.json
 ```
 
 The bearer token is attached with `grpc.metadata_call_credentials` composed
@@ -164,15 +172,119 @@ combinations and empty credential paths fail before credentials are read or a
 channel is created. The daemon's own TLS listener always requires a client
 certificate, so `--tls-ca` alone works only with a TLS proxy in front of it.
 
-The controller preserves the first unary RPC error and exits nonzero, without
-automatic cleanup or retries. A deadline or transport failure can occur after
-the daemon has applied an injection or withdrawal: inspect the route state
-before deciding how to recover. Exit 0 means the unary calls succeeded; the
-watcher starts concurrently and may miss immediate events, and stream errors
-are printed without changing that exit status.
+## Keep routes equal to a desired list
+
+The desired file is a JSON array. Every entry needs `prefix` (CIDR, host bits
+are masked) and `next_hop`; the other optional fields are `path_id`, `origin`,
+`as_path`, `local_pref`, `med`, `communities`, `extended_communities` and
+`large_communities`, matching `AddPathRequest`. The controller reads the file
+once on every reconcile, so editing it changes the next pass without a restart.
+An empty array is a valid list that withdraws every owned route; it is refused
+unless `--allow-empty` is given. On the first start an invalid, missing or
+refused empty file exits nonzero. While the controller is running, an invalid,
+half-written, missing or refused empty file keeps the last good list, prints
+the reason, continues renewing the lease and reads the file again next pass.
+
+`--owner` is the lease owner for every route this process owns. The controller
+adds with `AddLeasedPath`, lists only its own keys with `ListLeasedKeys`,
+checks its local routes through `ListReceivedRoutes` with
+`neighbor_address = "0.0.0.0"`, deletes only its own keys with `DeletePath`
+(`owner` and `allow_missing: true`), and renews with `RenewLease`. Routes from
+another owner, or unowned routes, are never listed as this owner's and are
+never deleted. Two controllers with different owners and different keys can
+run side by side; an add whose key another owner holds fails with
+`FAILED_PRECONDITION` / `OWNER_MISMATCH` and is treated as a per-route
+refusal. A stopped controller's lease withdraws its routes after
+`--lease-seconds` (5-3600, default 60). Keep `--interval` at most one third of
+the lease.
+
+On every pass the controller:
+
+1. Reads `ControlService.CheckLiveness.incarnation` before replaying.
+2. Lists its leased keys and their generation, and its local owned routes.
+   A paged `ABORTED` walk is restarted from an empty token.
+3. Applies only the difference: a desired key missing from local routes, with
+   different attributes, or held by an expired lease generation is added; an
+   owned key not in the desired file is deleted. `--dry-run` prints this plan
+   and exits without either mutation or a lease renewal.
+4. Renews the lease at the end of the pass, or, on `GENERATION_NOT_LIVE` or
+   no live generation, replays the full desired list. A leased add extends the
+   deadline to `max(current, now + lease_seconds)`, but deletes, unchanged
+   turns and retry waits do not. During a long add or delete turn the loop
+   renews the lease whenever one third of `--lease-seconds` has passed since
+   the last renewal, so a turn longer than the lease does not expire its
+   routes.
+5. Signs off the replay with `MarkReplayComplete(owner, incarnation)` once
+   per daemon incarnation when the pass succeeded. On
+   `INCARNATION_MISMATCH`, it reads the new incarnation and replays again.
+
+`UNAVAILABLE` means the RIB did not take an add or delete, so the controller
+retries that call with backoff (four attempts) and exits nonzero only on final
+errors. A deadline, `INTERNAL`, `CANCELLED` or dropped connection can lose the
+answer after a commit. On an add the controller reads the route back and
+compares it with the desired attributes and owner; on a delete it reads the key
+back and requires its absence. A lost answer that cannot be resolved leaves a
+transient failure for the next pass.
+
+A route the daemon refuses for good (`INVALID_ARGUMENT`, `ALREADY_EXISTS`, or
+`FAILED_PRECONDITION` other than the lease `GENERATION_NOT_LIVE` and
+`INCARNATION_MISMATCH` cases) does not end the loop. The controller prints the
+route and error, continues with the other routes, counts it in the summary
+line as `refused=N`, and retries it only when its desired entry changes or
+after `--refused-retry-seconds` (default 300). `--once` returns 1 if any route
+was refused. `PERMISSION_DENIED`, `UNAUTHENTICATED`, `UNIMPLEMENTED` and other
+final errors still end the program nonzero.
+
+Injected routes are process-local, so a daemon restart loses them. The
+controller notices the changed incarnation on every reconnect or timer pass
+and replays. To hold a Graceful Restart helper's End-of-RIB while the
+controller replays, configure the daemon with the same owner and a window:
+
+```toml
+[global]
+gr_eor_replay_owners = ["my-controller"]
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+gr_eor_grace_time = 25
+```
+
+`MarkReplayComplete` releases only that End-of-RIB grace window, not
+selection deferral or other convergence holds. A controller whose owner is not
+listed gets `NOT_EXPECTED` and continues; the daemon logs it. Each listed
+owner is awaited, so list every replaying controller. Call `--once` for one
+pass or `--dry-run` for a plan; the default loop runs until SIGINT/SIGTERM.
+
+The controller opens `WatchEvents` (route category, local peer `0.0.0.0`)
+before its first reconcile, waits for `initial_metadata()`, then checks
+`is_active()`. Any local route event wakes a reconcile. On
+`BGP_EVENT_TYPE_STREAM_LAGGED` it cancels the stream, opens a new watch and
+reconciles; when the stream ends or fails with `UNAVAILABLE` it reconnects with
+backoff and does the same. Events are hints, not a durable cursor, so the timer
+pass covers missed events too. Listings use a page size of 200. There is no
+bulk add RPC: each changed key costs one unary call, paced by
+`--mutations-per-second` (default 20; 0 is unlimited).
+
+On SIGINT or SIGTERM the controller cancels the watch and stops without
+withdrawing: the lease keeps the routes until the next controller start adopts
+them or the lease expires, so a service restart does not withdraw routes. With
+`--withdraw-on-exit` it instead deletes its owned keys with
+`allow_missing: true`, logs the count and exits 0; if the daemon is unreachable
+it logs that the lease will expire instead. Choose `--lease-seconds` longer
+than a controller restart, and keep `--interval` at most one third of it.
+`--once` applies one pass and leaves the routes in place on exit;
+`--dry-run` mutates nothing.
+
+The [GoBGP gRPC client migration guide](../../docs/how-to/migrate-gobgp-grpc-clients.md)
+explains the same contract for other clients and the daemon's
+[injection reference](../../docs/reference/api.md#injectionservice).
 
 After installing the dependencies and generating the stubs, run the connection
-checks from this directory with `python -m unittest -v test_connect`.
+checks from this directory with `python -m unittest -v test_connect`. The
+end-to-end Docker proof is
+`tests/interop/scripts/test_controller_example.py` and runs against a daemon
+built from the tree and FRR 10.7.1.
 
 ## The UDS trap
 
@@ -247,17 +359,23 @@ principal may reach: Observer stops at `sensitive_read`, Automation at
 | Script | RPCs | Tier | Minimum role |
 |---|---|---|---|
 | `explain.py` | `RibService.ExplainAdvertisedRoute` | `sensitive_read` | Observer |
-| `controller.py` | `ControlService.GetHealth`, `EventService.WatchEvents` | `sensitive_read` | Observer |
-| `controller.py` | `InjectionService.AddPath`, `InjectionService.DeletePath` | `operator_only` | Operator |
+| `controller.py` | `ControlService.CheckLiveness` | `read` | Observer |
+| `controller.py` | `RibService.ListReceivedRoutes`, `EventService.WatchEvents` | `sensitive_read` | Observer |
+| `controller.py` | `InjectionService.ListLeasedKeys`, `InjectionService.ListInjectionLeases` | `sensitive_read` | Observer |
+| `controller.py` | `InjectionService.AddLeasedPath`, `InjectionService.DeletePath`, `InjectionService.RenewLease`, `InjectionService.MarkReplayComplete` | `operator_only` | Operator |
 
 Route injection is `operator_only`, not `mutating`, so `controller.py` needs an
-Operator principal. Split the two halves across two principals if the health
-and event polling should not carry injection rights.
+Operator principal. Split the two halves across two principals if listing and
+event polling should not carry injection rights.
 
 ## Stability
 
-Every RPC called here appears in `stable_method_sets` in
-[`docs/reference/v1-stable-surface.json`](../../docs/reference/v1-stable-surface.json),
-which hash-pins each service's `signature_sha256` and `message_graph_sha256`;
-a rename anywhere in a message graph these scripts depend on fails
+The RPCs in `explain.py` and `controller.py`'s reconciliation path that appear
+in `stable_method_sets` in
+[`docs/reference/v1-stable-surface.json`](../../docs/reference/v1-stable-surface.json)
+are hash-pinned through that inventory; a rename in their message graphs fails
 `scripts/check-v1-stable-surface.py` before it can silently break them.
+`ControlService.CheckLiveness` and `InjectionService.MarkReplayComplete` are
+outside the narrow v1 contract and are used only for restart detection and the
+replay hold; older daemons return `UNIMPLEMENTED` for them, which the
+controller treats as a final error.

@@ -1,10 +1,15 @@
 """Run with `python -m unittest -v test_connect` after generating the stubs."""
 
 import argparse
+import json
+import tempfile
+import threading
 import unittest
+from pathlib import Path
 from unittest.mock import DEFAULT, patch
 
 import explain
+import controller
 
 
 class ConnectTests(unittest.TestCase):
@@ -97,6 +102,122 @@ class ConnectTests(unittest.TestCase):
             explain.describe(FakeRpcError()),
             "FAILED_PRECONDITION: lease expired [GENERATION_NOT_LIVE]",
         )
+
+
+class ControllerTests(unittest.TestCase):
+    def test_load_desired_normalizes_and_rejects_duplicates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.json"
+            path.write_text(json.dumps([
+                {"prefix": "198.51.100.7/24", "next_hop": "192.0.2.1",
+                 "communities": [20, 10], "med": 5},
+            ]), encoding="utf-8")
+            desired = controller.load_desired(
+                argparse.Namespace(desired=str(path), allow_empty=False))
+            self.assertEqual(list(desired), [("198.51.100.0", 24, 0)])
+            item = desired[("198.51.100.0", 24, 0)]
+            self.assertEqual(item["next_hop"], "192.0.2.1")
+            self.assertEqual(item["communities"], [10, 20])
+            self.assertEqual(item["med"], 5)
+            self.assertIsNone(item["local_pref"])
+
+            path.write_text(json.dumps([
+                {"prefix": "198.51.100.0/24", "next_hop": "192.0.2.1"},
+                {"prefix": "198.51.100.1/24", "next_hop": "192.0.2.2"},
+            ]), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                controller.load_desired(
+                    argparse.Namespace(desired=str(path), allow_empty=False))
+
+            path.write_text(json.dumps([
+                {"prefix": "2001:db8::1/48", "next_hop": "0.0.0.0"},
+            ]), encoding="utf-8")
+            single = controller.load_desired(
+                argparse.Namespace(desired=str(path), allow_empty=False))
+            item = single[("2001:db8::", 48, 0)]
+            self.assertEqual(item["prefix"], "2001:db8::")
+            self.assertTrue(controller.same_address(item["next_hop"], "::"))
+
+            path.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                controller.load_desired(
+                    argparse.Namespace(desired=str(path), allow_empty=False))
+            self.assertEqual(controller.load_desired(
+                argparse.Namespace(desired=str(path), allow_empty=True)), {})
+
+    def test_route_matches_detects_attribute_and_next_hop_changes(self):
+        item = {
+            "prefix": "198.51.100.0", "length": 24, "next_hop": "::",
+            "path_id": 0, "origin": 0, "as_path": [], "communities": [],
+            "extended_communities": [], "large_communities": [],
+            "local_pref": None, "med": 10,
+        }
+        route = controller.rustbgpd_pb2.Route(
+            prefix="198.51.100.0", prefix_length=24, next_hop="0.0.0.0",
+            path_id=0, origin=0, med_attr=10)
+        self.assertTrue(controller.route_matches(route, item))
+        route.med_attr = 20
+        self.assertFalse(controller.route_matches(route, item))
+        route.med_attr = 10
+        route.next_hop = "192.0.2.1"
+        self.assertFalse(controller.route_matches(route, item))
+
+    def test_rpc_retries_unavailable_but_not_final_errors(self):
+        import grpc
+
+        class FakeRpcError(grpc.RpcError):
+            def __init__(self, code, reason=None):
+                self._code = code
+                self._reason = reason
+
+            def code(self):
+                return self._code
+
+            def details(self):
+                return "test failure"
+
+            def trailing_metadata(self):
+                if self._reason is None:
+                    return ()
+                from google.protobuf import any_pb2
+                from google.rpc import error_details_pb2, status_pb2
+                detail = any_pb2.Any()
+                detail.Pack(error_details_pb2.ErrorInfo(
+                    reason=self._reason, domain="rustbgpd"))
+                rich = status_pb2.Status(code=9, message="test failure", details=[detail])
+                return (("grpc-status-details-bin", rich.SerializeToString()),)
+
+        stop = threading.Event()
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 4:
+                raise FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+            return "ok"
+
+        self.assertEqual(controller.rpc(flaky, stop), "ok")
+        self.assertEqual(len(calls), 4)
+
+        calls.clear()
+
+        def refused():
+            calls.append(1)
+            raise FakeRpcError(grpc.StatusCode.FAILED_PRECONDITION)
+
+        with self.assertRaises(FakeRpcError):
+            controller.rpc(refused, stop)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(controller.route_refusal(
+            FakeRpcError(grpc.StatusCode.INVALID_ARGUMENT)))
+        self.assertTrue(controller.route_refusal(
+            FakeRpcError(grpc.StatusCode.ALREADY_EXISTS)))
+        self.assertTrue(controller.route_refusal(
+            FakeRpcError(grpc.StatusCode.FAILED_PRECONDITION, "OWNER_MISMATCH")))
+        self.assertFalse(controller.route_refusal(
+            FakeRpcError(grpc.StatusCode.FAILED_PRECONDITION, "GENERATION_NOT_LIVE")))
+        self.assertFalse(controller.route_refusal(
+            FakeRpcError(grpc.StatusCode.PERMISSION_DENIED)))
 
 
 if __name__ == "__main__":
