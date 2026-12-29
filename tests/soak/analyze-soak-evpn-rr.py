@@ -540,12 +540,16 @@ def progress(rows: list[dict], epochs: list[dict], meta: dict, start: float, end
     began = rs.finite_number(meta.get("measured_start_monotonic"))
     finished = rs.finite_number(meta.get("measured_end_monotonic"))
     duration = meta["soak_seconds"]
+    max_elapsed = duration + meta["epoch_sec"]
     limit = meta["epoch_sec"] + 60
     return {
         "value": {"elapsed_sec": elapsed, "wall_sec": end - start, "longest_gap_sec": gap},
-        "limit": {"elapsed_at_least": duration, "longest_gap_sec": limit},
-        "pass": bool(times) and elapsed >= duration and end - start >= duration
-        and began is not None and finished is not None and finished >= began + duration
+        "limit": {"elapsed_at_least": duration, "elapsed_at_most": max_elapsed,
+                  "longest_gap_sec": limit},
+        "pass": bool(times) and duration <= elapsed <= max_elapsed
+        and duration <= end - start <= max_elapsed
+        and began is not None and finished is not None
+        and began + duration <= finished <= began + max_elapsed
         and gap <= limit and all(a < b for a, b in zip(times, times[1:])),
     }
 

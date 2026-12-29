@@ -143,6 +143,7 @@ def parse_cycles(lines: list[str]) -> dict:
     live = []
     receipts: list[dict[str, int]] = []
     aborts: list[str] = []
+    sample_scrape_failures = 0
     terminal_start: Optional[float] = None
     recoveries: list[int] = []
     for raw in lines:
@@ -155,6 +156,9 @@ def parse_cycles(lines: list[str]) -> dict:
             continue
         if body.startswith("ABORT:"):
             aborts.append(body)
+            continue
+        if body.startswith("sample scrape failed"):
+            sample_scrape_failures += 1
             continue
         h = HOLD_RE.match(body)
         if h:
@@ -171,7 +175,8 @@ def parse_cycles(lines: list[str]) -> dict:
         if r:
             receipts.append(parse_receipt(r.group("fields")))
     return {"holds": holds, "receipts": receipts, "aborts": aborts, "live": live,
-            "terminal_start": terminal_start, "recoveries": recoveries}
+            "terminal_start": terminal_start, "recoveries": recoveries,
+            "sample_scrape_failures": sample_scrape_failures}
 
 
 def check_receipt(receipts: list[dict[str, int]], meta: dict) -> list[str]:
@@ -250,6 +255,14 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
         for previous, current, previous_value, current_value
         in zip(rows, rows[1:], msgs, msgs[1:])
         if current_value == previous_value
+    ]
+
+    grace = meta["sample_interval_sec"]
+    sample_boundaries = [0.0, *elapsed, max(elapsed[-1], meta["soak_seconds"])]
+    observation_gaps = [
+        {"from_sec": a, "to_sec": b}
+        for a, b in zip(sample_boundaries, sample_boundaries[1:])
+        if b - a >= 2 * grace
     ]
 
     # readyz split (gates doc scenario 11): strict 200-within-250ms on
@@ -342,11 +355,16 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
                 "recovered_ms": recovered_ms,
                 "limit_ms": READYZ_MS_LIMIT,
                 "recovery_limit_ms": READYZ_RECOVERY_LIMIT_MS,
+                "sample_scrape_failures": cycles["sample_scrape_failures"],
+                "observation_gaps": observation_gaps[:20],
+                "observation_gap_count": len(observation_gaps),
             },
             "pass": (readyz_hold_bad == 0
                      and readyz_terminal_no_response == 0
                      and recovered_ms is not None
-                     and recovered_ms <= READYZ_RECOVERY_LIMIT_MS),
+                     and recovered_ms <= READYZ_RECOVERY_LIMIT_MS
+                     and not cycles["sample_scrape_failures"]
+                     and not observation_gaps),
         },
         "rss_peak_mb": {
             "value": peak_rss if not math.isnan(peak_rss) else None,

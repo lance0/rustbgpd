@@ -562,6 +562,16 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse(payload["gates"]["reload_accounting"]["pass"])
 
+    def test_single_missing_reload_pair_fails_long_window(self):
+        cycles = [l for l in long_cycles()
+                  if "reload 4 issued" not in l and "reload 4 complete" not in l]
+        result, payload = run_analyzer(long_rows(), cycles, long_meta(),
+                                       min_slope_seconds=None)
+        self.assertEqual(result.returncode, 1)
+        gate = payload["gates"]["reload_accounting"]
+        self.assertFalse(gate["pass"])
+        self.assertEqual(gate["value"]["complete"], 47)
+
     def test_spurious_latch_off_breaks_exact_exceeded_accounting(self):
         rows = smoke_rows()
         rows[-1]["max_prefix_exceeded_total"] = "3"
@@ -1636,7 +1646,7 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
             cycles += [cline(at, f"reload {n} issued"), cline(at + 1, f"reload {n} complete")]
         for indices, accepted in (((0, 2, 4), True), ((0, 2, 4, 6), False)):
             with self.subTest(misses=len(indices)):
-                meta = smoke_meta()
+                meta = smoke_meta(planned_reloads=8)
                 result, payload = run_analyzer(
                     smoke_rows(), cycles, meta,
                     management=self.with_indexed_fields(
