@@ -60,6 +60,11 @@ rbgp -s https://192.0.2.1:50051 --tls-server-name router.example \
   --tls-ca ca.pem --tls-cert operator.pem --tls-key operator.key neighbor
 ```
 
+For a link-local server, include the client interface in the address:
+`-s 'https://[fe80::1%eth0]:50051'`. By default, `rbgp` checks the certificate
+against `fe80::1`. Use `--tls-server-name` if the certificate names the server
+by DNS instead.
+
 The matching environment variables are `RUSTBGPD_TLS_CA`, `RUSTBGPD_TLS_CERT`,
 `RUSTBGPD_TLS_KEY`, and `RUSTBGPD_TLS_SERVER_NAME`. HTTPS is the native mTLS
 client mode, so the CA, client certificate and client key are required. The

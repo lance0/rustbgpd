@@ -2,7 +2,7 @@
 
 import json
 
-from lab import wait_for
+from lab import docker, wait_for
 
 FRR_IMAGE = 'quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2'
 FRR_ASN = 65002
@@ -153,3 +153,30 @@ def test(lab):
     assert (state['remoteAs'], state['localAs']) == (RUST_ASN, FRR_ASN), state
     assert state['remoteRouterId'] == '192.0.2.1', state
     assert bool(state.get('authenticationEnabled')), state
+
+    if not lab.strict:
+        return
+
+    scoped = f'{frr_ll}%eth0'
+    metrics = lab.run('rust', *CLI, 'metrics')
+    assert any(line.startswith('bgp_session_established_total{') and f'peer="{scoped}"' in line
+               for line in metrics.splitlines())
+
+    def lost(cause):
+        history = lab.run('rust', *CLI, 'events', 'sessions', '--neighbor', scoped, '--type', 'lost')
+        if history.strip() == '[]':  # Nonempty history is JSON Lines.
+            return False
+        return any(event['peer_address'] == scoped and cause in event['reason']
+                   for event in map(json.loads, history.splitlines()))
+
+    # Leave TCP open but stop FRR's keepalives. A mere disconnect cannot
+    # distinguish the negotiated hold timer from a transport failure.
+    docker('pause', lab.name('frr'))
+    try:
+        wait_for('hold timer notification', lambda: lost('4/0 (Hold Timer Expired)'))
+    finally:
+        docker('unpause', lab.name('frr'))
+    wait_for('FRR routes after hold expiry', lambda: neighbor() and received())
+    lab.run('rust', *CLI, 'neighbor', scoped, 'reset')
+    wait_for('operator reset', lambda: lost('Administrative Reset'))
+    wait_for('FRR routes after reset', lambda: neighbor() and received())

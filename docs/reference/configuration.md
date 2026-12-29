@@ -6295,6 +6295,11 @@ tls_key_file = "/etc/rustbgpd/client.key"    # required with tls_cert_file
 | `tls_key_file` | string | no | -- | Client private key (PEM path); required together with `tls_cert_file` |
 | `tls_server_name` | string | no | dialed host | Expected TLS server name when dialing by IP |
 
+For a link-local collector, set `address = "[fe80::1%eth0]:57400"` with
+the daemon's outgoing interface. By default the certificate must cover
+`fe80::1`, without the zone. Set `tls_server_name` to verify a DNS name
+instead.
+
 **TLS rules.** `tls_cert_file` and `tls_key_file` must be set together, and
 either requires `tls_ca_file`. Without `tls_ca_file` the target dials
 plaintext `http://`. Key material is never logged or held on long-lived
