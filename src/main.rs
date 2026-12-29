@@ -154,6 +154,9 @@ const BMP_CLIENT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 /// open/write/sync/rename sequence hits the same filesystem: a hung mount
 /// must not stall daemon exit.
 const GR_MARKER_IO_DEADLINE: Duration = Duration::from_secs(5);
+/// What `PrepareRestart` writes and removes to test the write of the marker.
+/// No start reads it.
+const GR_RESTART_CHECK_FILE: &str = "gr-restart-check.toml";
 /// Bound on each shutdown wait for runtime-config work that no settlement
 /// owner holds: a coordinator permit whose holder has not registered its
 /// owner yet, and the join of a SIGHUP task once the coordinator is quiet.
@@ -451,6 +454,8 @@ fn stream_plan_runtime_state_authority(
 struct GrRestartMarkerStore {
     directory: Arc<PinnedRuntimeStateDirectory>,
     io_lock: Arc<Mutex<()>>,
+    /// The name that writes and removals use.
+    file_name: &'static str,
 }
 
 impl GrRestartMarkerStore {
@@ -458,11 +463,35 @@ impl GrRestartMarkerStore {
         Self {
             directory,
             io_lock: Arc::new(Mutex::new(())),
+            file_name: GR_RESTART_MARKER_FILE,
         }
     }
 
     fn display_path(&self) -> PathBuf {
-        self.directory.display_path.join(GR_RESTART_MARKER_FILE)
+        self.directory.display_path.join(self.file_name)
+    }
+
+    /// Whether a stop could write its marker now: the same writes under a name
+    /// that no start reads, once for the marker and once for its renewal while
+    /// the first one is there. The marker itself is not touched. The lock is
+    /// its own, so a disk that hangs here does not hold up marker I/O.
+    fn check_writable(&self, fault: MarkerFaultPoint) -> Result<(), String> {
+        let check = Self {
+            file_name: GR_RESTART_CHECK_FILE,
+            ..Self::new(Arc::clone(&self.directory))
+        };
+        let result = (0..2).try_for_each(|_| {
+            match check.write_inner(Duration::ZERO, None, fault) {
+                // The stop counts a visible marker as written, too.
+                Err(error) if error.visible_outcome.is_none() => Err(format!(
+                    "{} cannot be written: {error}",
+                    self.display_path().display()
+                )),
+                _ => Ok(()),
+            }
+        });
+        let _ = check.remove();
+        result
     }
 
     fn read(&self) -> Result<Option<ValidGrRestartMarker>, String> {
@@ -542,7 +571,8 @@ impl GrRestartMarkerStore {
         let encoded = encode_gr_restart_marker(&marker).map_err(std::io::Error::other)?;
         let sequence = MARKER_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(
-            ".{GR_RESTART_MARKER_FILE}.tmp.{}.{}",
+            ".{}.tmp.{}.{}",
+            self.file_name,
             std::process::id(),
             sequence
         );
@@ -574,7 +604,7 @@ impl GrRestartMarkerStore {
                 &self.directory.file,
                 temp_name.as_str(),
                 &self.directory.file,
-                GR_RESTART_MARKER_FILE,
+                self.file_name,
             )
             .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
             renamed = true;
@@ -629,7 +659,7 @@ impl GrRestartMarkerStore {
 
         match unlinkat(
             &self.directory.file,
-            GR_RESTART_MARKER_FILE,
+            self.file_name,
             UnlinkatFlags::NoRemoveDir,
         ) {
             Ok(()) | Err(Errno::ENOENT) => Ok(()),
@@ -717,6 +747,26 @@ where
         Ok(Ok(value)) => Some(value),
         Ok(Err(_)) | Err(_) => None,
     }
+}
+
+/// Answer the marker checks of `PrepareRestart` one at a time on their own OS
+/// thread. The caller bounds its wait; a disk that hangs holds only this
+/// thread, and no second check follows the first one onto it. If the thread
+/// cannot start, the closed channel refuses every preparation.
+fn spawn_restart_marker_checks(
+    store: GrRestartMarkerStore,
+) -> rustbgpd_api::health_probe::RestartMarkerCheckTx {
+    let (requests, mut receiver) = mpsc::channel::<oneshot::Sender<Result<(), String>>>(1);
+    let _ = std::thread::Builder::new()
+        .name("gr-marker-check".to_string())
+        .spawn(move || {
+            while let Some(reply) = receiver.blocking_recv() {
+                if !reply.is_closed() {
+                    let _ = reply.send(store.check_writable(MarkerFaultPoint::None));
+                }
+            }
+        });
+    requests
 }
 
 /// Write a marker that is already in place again, so that its time starts now.
@@ -6933,6 +6983,9 @@ async fn run<T>(
     // runtime-config owner and the readiness/admission surfaces.
     let daemon_gate = DaemonGate::new();
     daemon_gate.arm_initial_roster();
+    if let Some(store) = gr_restart_marker_store.clone() {
+        daemon_gate.set_restart_marker_check(spawn_restart_marker_checks(store));
+    }
     let (dampening_control_stop, dampening_control_stop_rx) = watch::channel(false);
     let mut dampening_control_handle = tokio::spawn(dampening_control::run(
         dampening_capacity_rx,
@@ -14853,6 +14906,54 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         assert!(!dir.path().join(GR_RESTART_MARKER_FILE).exists());
         store.write_selected(Duration::from_mins(2), None).unwrap();
         assert!(store.read().unwrap().is_some());
+    }
+
+    #[test]
+    fn restart_marker_check_finds_a_bad_disk_and_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (dir, store) = marker_store();
+        write_test_v3(&store, Some("in force")).unwrap();
+        let files = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (std::fs::read(&path).unwrap(), path))
+                .collect::<Vec<_>>()
+        };
+        let before = files();
+        assert_eq!(before.len(), 1);
+
+        // After the rename the stop, too, counts the marker as written.
+        for fault in [MarkerFaultPoint::None, MarkerFaultPoint::DirectorySync] {
+            assert_eq!(store.check_writable(fault), Ok(()));
+            assert_eq!(files(), before, "{fault:?}");
+        }
+        for fault in [
+            MarkerFaultPoint::Write,
+            MarkerFaultPoint::FileSync,
+            MarkerFaultPoint::Rename,
+        ] {
+            let error = store.check_writable(fault).unwrap_err();
+            let marker = store.display_path();
+            assert!(error.starts_with(marker.to_str().unwrap()), "{error}");
+            assert!(error.contains("injected"), "{error}");
+            assert_eq!(files(), before, "{fault:?}");
+        }
+
+        // A check that was killed can leave its file. It is no marker.
+        store.remove().unwrap();
+        std::fs::write(dir.path().join(GR_RESTART_CHECK_FILE), &before[0].0).unwrap();
+        assert!(store.read().unwrap().is_none());
+        assert_eq!(store.check_writable(MarkerFaultPoint::None), Ok(()));
+        assert_eq!(files().len(), 0);
+
+        if nix::unistd::geteuid().as_raw() != 0 {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            let result = store.check_writable(MarkerFaultPoint::None);
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(result.unwrap_err().contains("Permission denied"));
+        }
     }
 
     /// Load-bearing: a directory above the runtime-state directory that

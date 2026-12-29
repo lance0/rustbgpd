@@ -42,7 +42,11 @@ struct DaemonGateInner {
     initial_roster_pending: AtomicBool,
     grpc_server_down: AtomicBool,
     prepared_restart: Mutex<PreparedRestart>,
+    restart_marker_check: OnceLock<RestartMarkerCheckTx>,
 }
+
+/// Asks the daemon whether a stop could write its restart marker now.
+pub type RestartMarkerCheckTx = mpsc::Sender<oneshot::Sender<Result<(), String>>>;
 
 #[derive(Debug, Default)]
 struct PreparedRestart {
@@ -106,6 +110,15 @@ impl DaemonGate {
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         self.inner.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Install the check that `PrepareRestart` needs. The first one stays.
+    pub fn set_restart_marker_check(&self, check: RestartMarkerCheckTx) {
+        let _ = self.inner.restart_marker_check.set(check);
+    }
+
+    pub(crate) fn restart_marker_check(&self) -> Option<&RestartMarkerCheckTx> {
+        self.inner.restart_marker_check.get()
     }
 
     /// End the current preparation, and tell the numbered request that did.

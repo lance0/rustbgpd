@@ -3091,6 +3091,23 @@ fn lock_uds_directory(directory: &File) -> Result<nix::fcntl::Flock<File>, Strin
     })
 }
 
+/// The errors that mean the directory cannot take a new socket or give up an
+/// old one. `bind_uds_listener` names the path.
+fn uds_directory_unwritable(error: nix::errno::Errno) -> Option<String> {
+    use nix::errno::Errno;
+
+    matches!(
+        error,
+        Errno::EROFS | Errno::EACCES | Errno::EPERM | Errno::ENOSPC | Errno::EDQUOT
+    )
+    .then(|| {
+        format!(
+            "the directory of the socket (by default `runtime_state_dir`) is not writable: {}",
+            std::io::Error::from_raw_os_error(error as i32)
+        )
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn bind_uds_socket(
     address: &nix::sys::socket::UnixAddr,
@@ -3112,9 +3129,11 @@ fn bind_uds_socket(
     fchmod(&socket, Mode::from_bits_truncate(mode))
         .map_err(|error| format!("failed to set socket mode before bind: {error}"))?;
     bind(socket.as_raw_fd(), address).map_err(|error| {
-        format!(
-            "failed to bind socket (descriptor-relative binding requires /proc/self/fd): {error}"
-        )
+        uds_directory_unwritable(error).unwrap_or_else(|| {
+            format!(
+                "failed to bind socket (descriptor-relative binding requires /proc/self/fd): {error}"
+            )
+        })
     })?;
     Ok(socket)
 }
@@ -3169,7 +3188,8 @@ fn cleanup_uds_socket(directory: &File, name: &OsStr) -> Result<(), String> {
 
     match unlinkat(directory, name, UnlinkatFlags::NoRemoveDir) {
         Ok(()) | Err(Errno::ENOENT) => Ok(()),
-        Err(error) => Err(format!("failed to remove socket: {error}")),
+        Err(error) => Err(uds_directory_unwritable(error)
+            .unwrap_or_else(|| format!("failed to remove socket: {error}"))),
     }
 }
 

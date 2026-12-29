@@ -1743,6 +1743,7 @@ chain, etc.).
 | Neighbor add/delete/modify via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls runtime back if the write is rejected | Deletes the whole config file, not only this change: the running daemon keeps its configuration but refuses reloads and config writes, and the next start fails |
 | Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls the matcher back if the write is rejected | Same as above |
 | GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
+| Config plan uploads | `<runtime_state_dir>/stream-plan-v1/` | Created at startup, mode `0700`. Holds the candidate of `rbgp config plan` or `rbgp config apply` while the daemon reads it, in a file that is already unlinked. After a restart the folder is used again; its plan tokens are forgotten. An empty `.candidate-*` file left by a crash is never read | While stopped: created again at start. While running: these commands fail until the daemon restarts |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
 | General FIB owned-state | `<runtime_state_dir>/fib-owned.json` | Records new targets before kernel writes. A batch that only adds new keys and receives every acknowledgement needs no second write. Other ownership changes and batch cleanup persist after apply or drain (ADR-0061). Each publication syncs the file and directory. | While stopped: the next start owns nothing, so routes left in the kernel are treated as foreign and never removed |
 | Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale` | An unusable receipt, renamed, or a copy made when a `[[fib_tables]]` signature changed; diagnostic only | No effect; never read back |
@@ -7156,6 +7157,13 @@ has a different rule. Check retention with the neighbors you deploy.
   every neighbor the Cease.
 - It is refused (`FAILED_PRECONDITION`) while the last start isn't finished:
   neighbors would remove the routes that aren't back yet.
+- It is refused too while the daemon can't write its restart marker: the state
+  directory is full, read-only or not writable, or its disk doesn't answer
+  within 5 seconds. Without the marker the stop would send every neighbor a
+  Cease. For this check the daemon writes `gr-restart-check.toml` and removes
+  it; an existing `gr-restart.toml` stays as it is, and no start reads the
+  check file. `--cancel` needs no disk. The disk can still fill up before the
+  stop.
 - `rbgp shutdown` always sends the Cease, prepared or not. So does a stop after
   a failed component.
 - The daemon waits for pending configuration work to settle and attempts

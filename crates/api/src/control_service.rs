@@ -27,6 +27,9 @@ pub const MRT_DUMP_TIMEOUT: Duration = Duration::from_mins(30);
 /// How long a prepared restart waits for its SIGTERM or SIGINT.
 const PREPARED_RESTART_WINDOW: Duration = Duration::from_mins(5);
 
+/// How long a preparation waits for the disk, as the stop does.
+const RESTART_MARKER_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Daemon lifecycle and observability service.
 ///
 /// `GetHealth` returns uptime, peer count, and route count.
@@ -160,10 +163,35 @@ fn prepared_restart_neighbor(peer: &PeerInfo) -> proto::PreparedRestartNeighbor 
     }
 }
 
+/// Without its restart marker a prepared stop sends every neighbor a Cease.
+async fn check_restart_marker(gate: &DaemonGate) -> Result<(), Status> {
+    let unavailable = || Status::unavailable("this server cannot prepare a restart");
+    let check = gate.restart_marker_check().ok_or_else(unavailable)?;
+    let (reply, answer) = oneshot::channel();
+    tokio::time::timeout(RESTART_MARKER_CHECK_TIMEOUT, async {
+        check.send(reply).await.map_err(|_| unavailable())?;
+        answer.await.map_err(|_| unavailable())
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Ok(Err(
+            "took too long to write: check the disk of the state directory".to_owned(),
+        ))
+    })?
+    .map_err(|error| {
+        Status::failed_precondition(format!(
+            "the restart marker {error}; a restart now would lose routes, so no restart is prepared"
+        ))
+    })
+}
+
 impl ControlService {
     /// The checks of `PrepareRestart`: what a prepared stop does with each
     /// neighbor, or why no restart can be prepared now.
-    async fn check_prepare_restart(&self) -> Result<Vec<proto::PreparedRestartNeighbor>, Status> {
+    async fn check_prepare_restart(
+        &self,
+        gate: &DaemonGate,
+    ) -> Result<Vec<proto::PreparedRestartNeighbor>, Status> {
         let recovery = tokio::time::timeout(
             RIB_SNAPSHOT_TIMEOUT,
             rib_manager_read(&self.rib_query_tx, |reply| {
@@ -177,6 +205,7 @@ impl ControlService {
                 "the last start is not finished: {waiting}; a restart now would lose routes, so no restart is prepared"
             )));
         }
+        check_restart_marker(gate).await?;
         let mut peers = peer_manager_read(&self.peer_mgr_tx, |reply| {
             PeerManagerCommand::ListPeers { reply }
         })
@@ -259,7 +288,7 @@ impl proto::control_service_server::ControlService for ControlService {
             return Ok(Response::new(proto::PrepareRestartResponse::default()));
         }
         let request = gate.begin_prepare_restart();
-        let neighbors = self.check_prepare_restart().await;
+        let neighbors = self.check_prepare_restart(gate).await;
         // A request that failed its checks must not speak for a later one.
         let current = if neighbors.is_ok() {
             gate.prepare_restart(request, PREPARED_RESTART_WINDOW)
@@ -461,6 +490,22 @@ mod tests {
         assert!(!body.contains("PeerManagerCommand::Shutdown"));
     }
 
+    /// A gate whose restart-marker checks all get `answer`; `None` never answers.
+    fn gate_with_marker_check(answer: Option<Result<(), String>>) -> DaemonGate {
+        let gate = DaemonGate::new();
+        let (check, mut checks) = mpsc::channel::<oneshot::Sender<_>>(1);
+        gate.set_restart_marker_check(check);
+        tokio::spawn(async move {
+            while let Some(reply) = checks.recv().await {
+                match &answer {
+                    Some(answer) => reply.send(answer.clone()).unwrap(),
+                    None => std::future::pending().await,
+                }
+            }
+        });
+        gate
+    }
+
     /// Call `PrepareRestart` with actors that answer `recovery` and `peers`.
     async fn prepare_restart(
         gate: &DaemonGate,
@@ -518,7 +563,7 @@ mod tests {
         stale.negotiated_session = None;
         stale.stale = true;
 
-        let gate = DaemonGate::new();
+        let gate = gate_with_marker_check(Some(Ok(())));
         let peers = vec![keeps, down, stale];
         let response = prepare_restart(&gate, AuthTier::OperatorOnly, false, None, peers)
             .await
@@ -578,7 +623,7 @@ mod tests {
     #[tokio::test]
     async fn prepare_restart_that_is_refused_or_canceled_prepares_nothing() {
         let operator = AuthTier::OperatorOnly;
-        let gate = DaemonGate::new();
+        let gate = gate_with_marker_check(Some(Ok(())));
         let waiting = Some("still waiting");
         // A refused request ends the earlier preparation too.
         assert!(gate.prepare_restart(gate.begin_prepare_restart(), PREPARED_RESTART_WINDOW));
@@ -631,7 +676,7 @@ mod tests {
             (false, None, true, waiting),
         ] {
             let case = format!("{cancel} {later_answer:?} {slow_answer:?}");
-            let gate = DaemonGate::new();
+            let gate = gate_with_marker_check(Some(Ok(())));
             let (peer_tx, mut peer_rx) = mpsc::channel(1);
             let (rib_tx, mut rib_rx) = mpsc::channel(1);
             let (shutdown_tx, _shutdown_rx) = watch::channel(false);
@@ -666,6 +711,43 @@ mod tests {
             let (slow, ()) = tokio::join!(slow, later);
             assert_eq!(slow.unwrap_err().code(), tonic::Code::Aborted, "{case}");
             assert_eq!(gate.take_prepared_restart(), prepares, "{case}");
+        }
+    }
+
+    /// A stop that can't write its marker sends every neighbor a Cease, so
+    /// nothing is prepared, also not by an earlier call. A cancel needs no disk.
+    #[tokio::test(start_paused = true)]
+    async fn prepare_restart_needs_a_writable_restart_marker() {
+        let operator = AuthTier::OperatorOnly;
+        let full = "gr-restart.toml cannot be written: No space left on device".to_owned();
+        for (answer, text) in [
+            (Some(Err(full.clone())), full.as_str()),
+            (None, "took too long"),
+        ] {
+            let gate = gate_with_marker_check(answer);
+            // The second call waits behind the first check that never ends.
+            for _ in 0..2 {
+                assert!(
+                    gate.prepare_restart(gate.begin_prepare_restart(), Duration::from_hours(1))
+                );
+                let began = tokio::time::Instant::now();
+                let status = prepare_restart(&gate, operator, false, None, Vec::new())
+                    .await
+                    .unwrap_err();
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                assert!(status.message().contains(text), "{status}");
+                assert!(
+                    status.message().contains("no restart is prepared"),
+                    "{status}"
+                );
+                assert!(began.elapsed() <= RESTART_MARKER_CHECK_TIMEOUT + Duration::from_secs(1));
+                assert!(!gate.take_prepared_restart());
+            }
+            assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::from_hours(1)));
+            prepare_restart(&gate, operator, true, None, Vec::new())
+                .await
+                .unwrap();
+            assert!(!gate.take_prepared_restart());
         }
     }
 
