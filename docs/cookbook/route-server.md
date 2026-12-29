@@ -363,9 +363,9 @@ For a runnable local exercise with two FRR members and a StayRTR cache, use the
 
 Offline checks:
 
-```console
-$ rustbgpd --check --strict rs.toml # config + rpol validate offline
-$ rbgp policy check hygiene.rpol         # rpol in-language tests
+```bash
+rustbgpd --check --strict rs.toml # config + rpol validate offline
+rbgp policy check hygiene.rpol         # rpol in-language tests
 ```
 
 In the second terminal, use the matching socket export from Quickstart before
@@ -373,20 +373,20 @@ running the `rbgp` commands below:
 
 Service-user socket:
 
-```console
-$ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
+```bash
+export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
 ```
 
 Local lab socket:
 
-```console
-$ export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
+```bash
+export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
 ```
 
 Then:
 
-```console
-$ rbgp summary                           # both members Established
+```bash
+rbgp summary                           # both members Established
 ```
 
 Check each member's own table too. A transparent route server leaves the
@@ -405,9 +405,9 @@ next hop on the receiving member (see [Failure modes](#failure-modes)).
 Distribution mode per member — the mitigation each one uses is visible in
 the detail view (`single_best` / `add_path` / `per_client_best`):
 
-```console
-$ rbgp neighbor 198.51.100.2             # add_path if negotiated, otherwise single_best
-$ rbgp neighbor 198.51.100.3             # Distribution Mode: per_client_best
+```bash
+rbgp neighbor 198.51.100.2             # add_path if negotiated, otherwise single_best
+rbgp neighbor 198.51.100.3             # Distribution Mode: per_client_best
 ```
 
 `Add-Path Send: true` is the configuration. Check `Distribution Mode`
@@ -419,10 +419,10 @@ For the export check, set `PREFIX` to an IPv4 prefix accepted from
 prefixes such as `203.0.113.0/24` before export policy runs.
 
 <!-- rbgp-cli-conformance -->
-```console
-$ rbgp rib recv 198.51.100.2             # accepted routes
-$ rbgp rib sent 198.51.100.3             # what we advertise, not proof of acceptance
-$ rbgp rib --prefix "$PREFIX" advertised 198.51.100.3 --explain
+```bash
+rbgp rib recv 198.51.100.2             # accepted routes
+rbgp rib sent 198.51.100.3             # what we advertise, not proof of acceptance
+rbgp rib --prefix "$PREFIX" advertised 198.51.100.3 --explain
 ```
 
 For a `per-client-best` member the explain output is a ranked candidate
@@ -436,8 +436,8 @@ are counted: newly rejected, newly accepted, and accepted with different
 attributes, with up to 10 samples per class by default:
 
 <!-- rbgp-cli-conformance -->
-```console
-$ rbgp policy compare candidate.rpol --neighbor 198.51.100.3 --policy rs-member-export --replace rs-transparent-export
+```bash
+rbgp policy compare candidate.rpol --neighbor 198.51.100.3 --policy rs-member-export --replace rs-transparent-export
 ```
 
 `--replace` keeps every other member of the installed chain in place. The
@@ -448,8 +448,8 @@ RS control communities apply to neither side. See
 For members without listener settings such as TCP MD5, you can
 [remove a peer](../reference/operations.md#remove-a-peer) or add one at runtime:
 
-```console
-$ rbgp neighbor 198.51.100.4 add --remote-asn 64503 \
+```bash
+rbgp neighbor 198.51.100.4 add --remote-asn 64503 \
     --route-server-client --per-client-best --role route_server \
     --families ipv4_unicast,ipv6_unicast \
     --max-prefixes 50000 --max-prefix-restart-seconds 30
@@ -589,8 +589,13 @@ inbound routes per member session with a canonical reason token —
 `as_path_loop`, `rr_loop`, `treat_as_withdraw` — queryable without
 knowing the prefix in advance:
 
-```console
-$ rbgp rib received 198.51.100.2 --rejected
+```bash
+rbgp rib received 198.51.100.2 --rejected
+```
+
+Example output:
+
+```text
 Prefix                 PathId   Reason             Detail                       Next Hop           RPKI       ASPA       AS Path
 -----------------------------------------------------------------------------------------------------------------------------------
 203.0.113.0/24         0        policy_reject      member-import                198.51.100.2       invalid    unknown    64500 64501
@@ -614,9 +619,9 @@ statement-level *why* on a specific prefix, follow up with
 but the session is Established).** Check the negotiated family and list
 retained rejections. For a `policy_reject`, look up the deciding term:
 
-```console
-$ rbgp rib received 198.51.100.2 --rejected
-$ rbgp policy explain --neighbor 198.51.100.2 --prefix 203.0.113.0/24 --direction import
+```bash
+rbgp rib received 198.51.100.2 --rejected
+rbgp policy explain --neighbor 198.51.100.2 --prefix 203.0.113.0/24 --direction import
 ```
 
 An empty rejection list does not prove that the member sent the route.
@@ -640,7 +645,7 @@ action, the default-action row also lists the tried statements and the first
 condition that did not match with both configured and route values, for
 example:
 
-```console
+```text
   permit
     decision: no policy rejected; chain default permit
     statements:

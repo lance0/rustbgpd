@@ -196,20 +196,20 @@ In the second terminal, export the socket matching your path:
 
 Service-user socket:
 
-```console
-$ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
+```bash
+export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
 ```
 
 Local lab socket:
 
-```console
-$ export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
+```bash
+export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
 ```
 
 Then:
 
-```console
-$ rbgp neighbor
+```bash
+rbgp neighbor
 ```
 
 Expect one row per client in `Established`. If a client receives nothing
@@ -220,8 +220,13 @@ carries the update-group membership. Clients with the same policy can
 still land in different groups if their negotiated capabilities differ.
 A peer on the per-peer fallback shows its reason instead of `group:N`:
 
-```console
-$ rbgp neighbor 10.0.0.11
+```bash
+rbgp neighbor 10.0.0.11
+```
+
+Expected lines in the detail output:
+
+```text
 ...
 Send Hold Time:           480
 ...
@@ -230,18 +235,18 @@ Update Group:             group:0
 
 Routes and reflection:
 
-```console
-$ rbgp rib                                 # Loc-RIB best routes
-$ rbgp rib received 10.0.0.11              # what a client sent us
-$ rbgp rib advertised 10.0.0.12            # what we reflect to a client
-$ rbgp rib --prefix 203.0.113.0/24 --explain   # why this best won
+```bash
+rbgp rib                                 # Loc-RIB best routes
+rbgp rib received 10.0.0.11              # what a client sent us
+rbgp rib advertised 10.0.0.12            # what we reflect to a client
+rbgp rib --prefix 203.0.113.0/24 --explain   # why this best won
 ```
 
 ORR (if configured):
 
-```console
-$ rbgp topology nodes        # BGP-LS-sourced graph is populated
-$ rbgp orr                   # each live vantage: resolved, SPF reach, bound peers
+```bash
+rbgp topology nodes        # BGP-LS-sourced graph is populated
+rbgp orr                   # each live vantage: resolved, SPF reach, bound peers
 ```
 
 An unresolved vantage row means that client is silently getting the
@@ -469,8 +474,8 @@ keep the route conditions. Check the advertised routes before and after.
 read-only dry run of the same staging body live distribution executes,
 update groups included:
 
-```console
-$ rbgp rib --prefix 203.0.113.0/24 advertised 10.0.0.12 --explain
+```bash
+rbgp rib --prefix 203.0.113.0/24 advertised 10.0.0.12 --explain
 ```
 
 Each rung reports pass / STOP / n/a in live evaluation order; a STOP names

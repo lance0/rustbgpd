@@ -113,8 +113,8 @@ peer context and those predicates never match.
 
 ## 2. Check it — no daemon needed
 
-```console
-$ rbgp policy check edge.rpol
+```bash
+rbgp policy check edge.rpol
 ```
 
 Parse, typecheck, and every `test` block — exit 0 clean, 1 for
@@ -182,8 +182,8 @@ also fails on warnings, such as an eBGP direction left without policy.
 Before attaching a *candidate* policy on a running daemon, dry-run it
 against the live RIB — read-only, no route state or session touched:
 
-```console
-$ rbgp policy test edge.rpol --policy "customer-in(150)" \
+```bash
+rbgp policy test edge.rpol --policy "customer-in(150)" \
     --direction import --neighbor 192.0.2.10
 ```
 
@@ -198,10 +198,11 @@ run `rbgp rib received <peer> --rejected`.
 
 ## 4. Hot-swap under traffic
 
-Edit `edge.rpol`, re-run `rbgp policy check`, then:
+Edit `edge.rpol`, re-run `rbgp policy check`, then reload (or run
+`systemctl reload rustbgpd` / send `SIGHUP`):
 
-```console
-$ kill -HUP $(pidof rustbgpd)
+```bash
+rbgp reload
 ```
 
 The planner diffs policy *content*: only peers whose effective chains
@@ -211,22 +212,22 @@ soft-reset auto-fire). Peers on unchanged chains are untouched.
 
 ## 5. Explain it afterwards — the trilogy
 
-```console
+```bash
 # Import: why was this prefix permitted/denied from this peer?
 # Per-term trace for .rpol members; backed by the per-session
 # decision cache, which is OPT-IN (ADR-0073) — set
 # `[policy.explain] enabled = true`, reload, and let the session
 # re-establish, or this fails with `import-decision cache is disabled`
 # (`cache_disabled` in `-j`).
-$ rbgp policy explain --neighbor 192.0.2.10 --prefix 203.0.113.0/26 --direction import
+rbgp policy explain --neighbor 192.0.2.10 --prefix 203.0.113.0/26 --direction import
 
 # Export: the full gate ladder toward a peer; the export_policy rung
 # reports chain_default_permit for nonempty Permit, or the deciding
 # policy[:term] for Deny.
-$ rbgp rib --prefix 203.0.113.0/26 advertised 192.0.2.20 --explain
+rbgp rib --prefix 203.0.113.0/26 advertised 192.0.2.20 --explain
 
 # Best path: why this candidate won in the Loc-RIB.
-$ rbgp rib --prefix 203.0.113.0/26 --explain
+rbgp rib --prefix 203.0.113.0/26 --explain
 ```
 
 And the live counters — which terms are actually doing work since the
@@ -234,8 +235,8 @@ chain was installed (counters reset on chain replace). `--direction` is
 required (`import`, `export`, or `both`); ask for `both` to see
 `customer-in(200)` beside `edge-out`:
 
-```console
-$ rbgp policy stats --neighbor 192.0.2.20 --direction both
+```bash
+rbgp policy stats --neighbor 192.0.2.20 --direction both
 ```
 
 ## 6. The update-group footnote
@@ -254,8 +255,8 @@ matches out of widely shared export chains on a big reflector.
 [Download the filters and tests](../../examples/policy-filters.rpol).
 Run them from the repository root:
 
-```console
-$ rbgp policy check --fail-on-empty examples/policy-filters.rpol
+```bash
+rbgp policy check --fail-on-empty examples/policy-filters.rpol
 ```
 
 Choose a filter for **one** job on a unicast session. These are independent

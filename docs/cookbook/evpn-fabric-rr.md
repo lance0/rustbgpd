@@ -107,16 +107,16 @@ action, exceeding the limit tears the session down; see the
 
 ## Verify
 
-```console
-$ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
-$ rbgp neighbor                      # every leaf Established
-$ rbgp neighbor 10.0.0.1             # Negotiated Families includes l2vpn_evpn
-$ rbgp evpn                          # selected EVPN best routes
-$ rbgp evpn --route-type 2           # MAC/IP advertisements only
-$ rbgp evpn --route-type 3           # IMET (BUM flooding) entries
-$ rbgp evpn --rd 65000:100           # one EVI's view
-$ rbgp evpn --neighbor 10.0.0.1      # best routes from leaf-01
-$ rbgp evpn received 10.0.0.1        # accepted routes, including non-winners
+```bash
+export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
+rbgp neighbor                      # every leaf Established
+rbgp neighbor 10.0.0.1             # Negotiated Families includes l2vpn_evpn
+rbgp evpn                          # selected EVPN best routes
+rbgp evpn --route-type 2           # MAC/IP advertisements only
+rbgp evpn --route-type 3           # IMET (BUM flooding) entries
+rbgp evpn --rd 65000:100           # one EVI's view
+rbgp evpn --neighbor 10.0.0.1      # best routes from leaf-01
+rbgp evpn received 10.0.0.1        # accepted routes, including non-winners
 ```
 
 `Tx Pfx` (`prefixes_sent` in JSON) counts IPv4 and IPv6 unicast paths
