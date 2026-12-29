@@ -1891,7 +1891,7 @@ resolved.
   startup-only — the live successor installation, selection, and
   deprecated-key deletion that BGP neighbor keyrings get on SIGHUP does not
   apply; `[rpki]` changes require a restart. Encrypted RTR transports
-  (RFC 8210 §3 TLS/SSH) are not implemented; tunnel the session for
+  (RFC 8210 §9 TLS/SSH) are not implemented; tunnel the session for
   confidentiality.
 - **Non-negotiated Add-Path NLRI is not detected.** If a peer violates
   negotiation and sends Add-Path-encoded NLRI for a family where Add-Path

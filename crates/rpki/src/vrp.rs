@@ -698,6 +698,15 @@ mod tests {
     }
 
     #[test]
+    fn rfc_family_vrp_compares_all_four_origin_octets() {
+        let addr = Ipv4Addr::new(192, 0, 2, 0);
+        let prefix = v4_prefix(addr, 24);
+        let table = VrpTable::new(vec![v4_vrp(addr, 24, 24, 0x0001_fde9)]);
+        assert_eq!(table.validate(&prefix, 0x0001_fde9), RpkiValidation::Valid);
+        assert_eq!(table.validate(&prefix, 0xfde9), RpkiValidation::Invalid);
+    }
+
+    #[test]
     fn exact_match_origin_mismatch_invalid() {
         let table = VrpTable::new(vec![v4_vrp(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65001)]);
         assert_eq!(

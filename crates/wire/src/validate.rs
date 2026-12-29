@@ -190,16 +190,9 @@ pub fn validate_update_attributes_with_context(
         match attr {
             PathAttribute::NextHop(addr) => check_next_hop(*addr),
             PathAttribute::AsPath(path) => check_as_path(path),
-            // RFC 8955 §4: for FlowSpec (SAFI 133, and 134 per §8), the NEXT_HOP
-            // attribute value is "irrelevant" and is recommended
-            // to be 0 when advertising. The on-wire NH-Len for
-            // FlowSpec is 0 and the decoder fills `mp.next_hop`
-            // with 0.0.0.0; running the standard NEXT_HOP validator
-            // (which rejects 0.0.0.0) on a FlowSpec MP_REACH causes
-            // us to send NOTIFICATION 3/8 and tear the session
-            // against any RFC-compliant peer. Skip validation for
-            // FlowSpec; the rule contents travel in
-            // `flowspec_announced`, not next_hop.
+            // RFC 8955 §4, erratum 7654: send a zero-length MP_REACH next
+            // hop and ignore the field on receipt. The decoder's 0.0.0.0
+            // placeholder is not an address to validate.
             PathAttribute::MpReachNlri(mp)
                 if !matches!(mp.safi, Safi::FlowSpec | Safi::FlowSpecVpn) =>
             {
@@ -1089,16 +1082,7 @@ mod tests {
         let err = validate_update_attributes(&attrs, true, false, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
-    /// Regression: an `MP_REACH` for `FlowSpec` (SAFI 133) with
-    /// the recommended-by-RFC-8955-§4 next-hop value of 0.0.0.0
-    /// must NOT trip `NEXT_HOP` validation. Before the `FlowSpec`
-    /// guard, validate ran the standard `check_next_hop` against
-    /// every `MP_REACH` next-hop and rejected 0.0.0.0 with subcode
-    /// 8 (Invalid `NEXT_HOP`), causing rustbgpd to send
-    /// `NOTIFICATION` 3/8 and tear the session against any
-    /// RFC-compliant `FlowSpec` peer (FRR, `GoBGP`). M22 was
-    /// masking this with long display-path waits that hid the
-    /// resulting flap-and-recover cycle.
+    /// The zero-length `FlowSpec` next hop must not trigger `NOTIFICATION` 3/8.
     #[test]
     fn mp_reach_flowspec_unspecified_next_hop_is_valid() {
         use crate::attribute::MpReachNlri;
@@ -1113,9 +1097,7 @@ mod tests {
                 PathAttribute::MpReachNlri(Box::new(MpReachNlri {
                     afi: Afi::Ipv4,
                     safi,
-                    // RFC 8955 §4 recommends 0.0.0.0 for FlowSpec
-                    // advertisements; on the wire NH-Len is 0 and the
-                    // decoder defaults this to 0.0.0.0.
+                    // Internal representation of an empty next-hop field.
                     next_hop: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
                     link_local_next_hop: None,
                     announced: vec![],
@@ -1132,10 +1114,7 @@ mod tests {
             // shape FRR sends post-handshake. Must pass validation.
             assert!(
                 validate_update_attributes(&attrs, false, false, true).is_ok(),
-                "{safi:?} MP_REACH with 0.0.0.0 next-hop must pass — RFC 8955 §4 \
-                 specifies the next-hop value is irrelevant for FlowSpec and \
-                 recommends 0. The pre-fix path tore sessions against every \
-                 RFC-compliant FlowSpec peer."
+                "{safi:?} must ignore the MP_REACH next hop (RFC 8955 §4, erratum 7654)"
             );
         }
     }

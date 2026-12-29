@@ -3850,8 +3850,10 @@ Set `accept_origin_validation_state = true` when the external peer is an
 adjacent AS under common administration whose validation state policy should
 inspect. It is accepted on any neighbor or peer-group and inherits like other
 posture knobs. iBGP peers always keep the community (RFC 8097 §2 does not ask
-an iBGP speaker to strip it), and route-server clients keep it transparently
-regardless of the setting so members can evaluate it themselves. The same
+an iBGP speaker to strip it). From iBGP and accepted eBGP peers rustbgpd keeps
+only the community with the greatest state, and discards and logs a state above
+`2`. Route-server clients keep all of them unmodified regardless of the
+setting so members can evaluate them themselves. The same
 treatment applies to the Partial-flavored Extended Communities attribute; when
 every community in an attribute is removed, the attribute is omitted.
 

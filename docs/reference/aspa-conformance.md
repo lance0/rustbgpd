@@ -202,9 +202,9 @@ learned over iBGP arrives as Unknown.
 
 The full RTR conformance notes — timer bounds, error-code
 dispositions, and the documented deviations (Error Codes 6 and 7 are not
-detected; after a fatal error that the router itself detects in a cache's PDUs,
-other than an invalid Prefix PDU, it keeps that cache's last accepted data
-until replacement or expiry) — live in
+detected; after a fatal error that the router itself detects, it keeps the
+last accepted data until replacement or expiry unless a Prefix PDU is invalid
+or an unsolicited or duplicate response has a conflicting session ID) — live in
 [rfc-notes.md](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr).
 
 ### Changes in 8210bis-32
@@ -219,18 +219,20 @@ extends only the recommended PDU order to earlier versions.
 | Withdrawal in the answer to a Reset Query | §5.5: the router MUST send code 0 | On v2 it sends code 0, uses nothing from that answer and asks for a full table again after the retry interval. On v1 it skips the PDU. | Done |
 | Transport Failure (code 10) received | §13: no longer fatal | Keeps the data until expiry or replacement and retries. If the error answers a Serial Query, the next query is a Reset Query. A v1 session does the same; RFC 8210 does not define the code. | Done |
 | Oversized PDU, unused flag bits | §5.1: MUST send code 0 above 65,535 octets; MUST ignore the bits | As required | Done |
+| Serial Notify with another session ID on an established session | §5.1: MUST send code 0 and flush, also in RFC 8210 | Sends a Reset Query on the same connection and keeps the data until the new full table arrives, on v1 and v2 | [Deliberate difference](#deliberate-differences) |
 | End of Data with another session ID | §5.7: MUST send code 0 | As required. The answer is discarded and the next query is a Reset Query. | Done |
-| End of Data with another version | §5.7: MUST send code 0. §7: MUST send code 8 for any PDU of another version | Sends code 8 and drops the session | Draft is unclear |
+| End of Data with another version | §5.7: MUST send code 0. §7: MUST send code 8 for a version mismatch | Drops the session and sends code 8, as for any other PDU | Sections disagree; follows §7 |
 | Withdrawn ASPA with a provider list | §5.12: MUST have length 12; names code 9 for announcements only | Sends code 9 in an incremental update; in a full table §5.5 applies first | Draft is unclear |
 | Malformed Error Report | §5.8: the session MUST be dropped without a reply and the router MUST flush (both SHOULD before) | Drops the session without a reply. The data stays until replacement or expiry. | Deliberate deviation until the draft is an RFC |
 | Fatal error that the router detects | §5.1, §13: MUST flush; §1.2 now lists this as a change from RFC 8210 | Flushes for a corrupt Prefix PDU or a conflicting unsolicited or duplicate response. Otherwise keeps the last complete table; see the [RFC notes](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr). | Deliberate deviation until the draft is an RFC |
 | Fatal Error Report received | §13: MUST flush | Flushes, also for unknown codes. Code 0 keeps the data and forces a Reset Query, because StayRTR sends it after a restart. | Done, except code 0 |
 | Expire Interval not above Refresh and Retry | §6: MUST send code 0 | Accepts the table and lowers Refresh and Retry below Expire | Deliberate deviation until the draft is an RFC |
 | Timer of zero, or outside its range | §6 gives ranges, but no action except the rule above. Three zeros also break that rule. | Zero means "not provided". Values above the range are lowered to its maximum; a shorter Expire is used as is. | Draft is unclear |
-| Version negotiation | §7: after code 4, try the version in the report; end the connection if there is no common version; MUST send code 8 for another version later (SHOULD before) | Tries v1 after any code 4 and logs it. A cache that refuses v1 too is retried at the retry interval. Code 8 as required. | Done |
+| Version negotiation | §7: after code 4, try a supported lower version; after negotiation, MUST send code 8 for another version unless the PDU is an Error Report | Can fall back to v1. After negotiation, any other version draws code 8. Error Reports get no reply. | Done |
 | Cache Reset or No Data Available | §8.3, §8.4: MUST try more-preferred or other caches (SHOULD before) | Every configured cache has its own session at all times, with equal preference | Not applicable |
 | Retry after No Data Available | §8.4: SHOULD NOT ask more than once a minute, unless the cache is known to cope | Uses the effective retry interval: 600 s by default, less only if the operator or the cache sets it | Done |
 | Cache Restart | §9.1: MUST retry at the Retry Interval; MUST flush at expiry | As required | Done |
+| Cache Shutdown | §9.2: SHOULD retry at the default Retry Interval | Flushes immediately, but retries at the interval that the cache last supplied, or the configured one | [Deliberate difference](#deliberate-differences) |
 | Transport stall | §10: SHOULD send code 10 and disconnect after three Retry Intervals | Ends a response that takes over five minutes and sends code 10 on v2 | Done, with a fixed limit |
 | Preference among caches | §11: load from the most preferred cache first | No preference setting; the union of all caches is used | Not applicable |
 | PDU order | §12.2: MUST for v2 caches; the router MAY check it and send code 11 | Not checked. Records apply together at End of Data, so order has no effect. | Not applicable |
@@ -249,6 +251,26 @@ adding a preference among caches, would take:
   deliver no data at all after the change, so it needs an upgrade note.
 - **Preference, if wanted.** A setting for each cache, and sessions or merging by
   preference in `VrpManager`.
+
+### Deliberate differences
+
+Two more differences do not depend on the state of the draft:
+
+- **A Serial Notify with a new session ID does not flush.** The text treats
+  every mismatch as corrupt data. A cache normally picks its session ID when
+  it starts, and routers then connect again. A cache that rebuilds its state
+  while it runs can also announce the new ID on an open connection. The old
+  data is then outdated, not corrupt, and a Reset Query replaces it at once.
+  After a flush the client would close the connection and wait for the retry
+  interval, 600 seconds by default, before it asks for the table. Until that
+  table arrives, routes that only this cache covers would be NotFound, and
+  Invalid routes that policy denies could be accepted. The expire interval
+  still limits how long the old data is used. A conflicting ID in an
+  unrequested Cache Response or End of Data does flush.
+- **After a Cache Shutdown, the retry interval does not change.** The data is
+  flushed either way. An interval below the default finds a returning cache
+  sooner; a longer one is what the cache asked for. The default is also 600
+  seconds, which most caches supply, so the rule would rarely change anything.
 
 ## Route-server rollout positioning
 

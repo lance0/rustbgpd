@@ -116,6 +116,56 @@ fn prefix(esi: &[u8; 10], gateway: [u8; 4]) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn rfc_family_evpn_tagged_mac_ip_preserves_both_labels_and_targets() {
+    let mut run = reflector().await;
+    let mac = nlri(
+        2,
+        &[
+            &[0; 10],
+            &100_u32.to_be_bytes(),
+            &[48, 2, 1, 2, 3, 4, 5, 32],
+            &[192, 0, 2, 42],
+            &[0, 0x13, 0x88, 0, 0x13, 0x89],
+        ],
+    );
+    let ip_rt = [0, 2, 0xfd, 0xe9, 0, 0, 0x13, 0x89];
+    let router_mac = [6, 3, 2, 0x50, 0, 0, 0, 1];
+    reflect(&mut run, &mac, &[RT, ip_rt, VXLAN, router_mac], &[]).await;
+    let mut v6 = mac_ip();
+    v6.extend([0, 0x13, 0x89]);
+    v6[1] += 3;
+    assert_eq!(v6[1], 52);
+    reflect(&mut run, &v6, &[RT, ip_rt, VXLAN, router_mac], &[]).await;
+    run.finish().await;
+}
+
+#[tokio::test]
+async fn rfc_family_evpn_unsupported_multicast_routes_never_reach_clients() {
+    let mut run = reflector().await;
+    for kind in 7..=11 {
+        let route = nlri(kind, &[&[0; 4], &[32], &A.octets()]);
+        for update in [reach(&route, &[], false), unreach(&route)] {
+            run.receivers[0].session.process_update(update).await;
+            run.settle().await;
+            assert!(live_routes(&mut run).await.is_empty());
+        }
+    }
+    let session = &run.receivers[0].session;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    let samples = counter_samples(&session.metrics, "bgp_evpn_nlri_discarded_by_type_total");
+    for kind in 7..=11 {
+        assert!(
+            samples.iter().any(|(labels, count)| {
+                labels["route_type"] == kind.to_string() && (*count - 2.0).abs() < f64::EPSILON
+            }),
+            "{samples:?}"
+        );
+    }
+    let output = run.finish().await;
+    assert!(trace(&output.frames[&B]).events.is_empty());
+}
+
+#[tokio::test]
 async fn rfc_rule_evpn_gateway_replaces_one_remote_prefix() {
     let mut run = reflector().await;
     let initial = prefix(&[0; 10], [192, 0, 2, 1]);

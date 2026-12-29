@@ -733,6 +733,27 @@ mod tests {
     }
 
     #[test]
+    fn rfc_family_label_reserved_bits_do_not_change_the_binding() {
+        for (wire, canonical) in [
+            (
+                &[48, 0, 6, 0x4f, 10, 0, 1][..],
+                &[48, 0, 6, 0x41, 10, 0, 1][..],
+            ),
+            (
+                &[72, 0, 6, 0x4e, 0, 6, 0x5f, 10, 0, 1],
+                &[72, 0, 6, 0x40, 0, 6, 0x51, 10, 0, 1],
+            ),
+        ] {
+            let family = LabeledAddressFamily::V4;
+            let decoded = decode_labeled_nlri(wire, family).unwrap();
+            assert_eq!(decoded, decode_labeled_nlri(canonical, family).unwrap());
+            let mut encoded = Vec::new();
+            encode_labeled_nlri(&decoded, family, &mut encoded).unwrap();
+            assert_eq!(encoded, canonical);
+        }
+    }
+
+    #[test]
     fn withdraw_decode_accepts_zero_compatibility_value() {
         // GoBGP's ZERO_LABEL: some stacks zero the withdraw label field.
         // 0x000000 has S=0, so an S-bit walk would overrun — it must be

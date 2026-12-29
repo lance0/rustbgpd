@@ -1252,7 +1252,7 @@ fn otc_egress_sends_tagged_unicast_to_customer_and_route_server_client() {
     }
 }
 
-fn otc_test_vpn_update(with_otc: Option<u32>) -> UpdateMessage {
+pub(super) fn otc_test_vpn_update(with_otc: Option<u32>) -> UpdateMessage {
     let mut attrs = vec![
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath {

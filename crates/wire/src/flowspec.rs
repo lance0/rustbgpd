@@ -43,7 +43,7 @@ use crate::nlri::{Ipv4Prefix, Ipv6Prefix};
 pub const MAX_FLOWSPEC_NLRI_RULE_LEN: usize = 0x0FFF;
 
 // ---------------------------------------------------------------------------
-// Numeric operator — RFC 8955 §4.2.1.1 Figure 2
+// Numeric operator — RFC 8955 §4.2.1.1
 // ---------------------------------------------------------------------------
 
 /// A single numeric comparison term with operator flags and a value.
@@ -2629,6 +2629,16 @@ mod tests {
         let mut buf = Vec::new();
         try_encode_flowspec_nlri(&[rule], &mut buf, Afi::Ipv4).unwrap();
         assert_eq!(buf, [0x03, 0x09, 0x81, 0x02]);
+    }
+
+    #[test]
+    fn rfc_family_flowspec_reserved_operator_bits_and_prefix_padding() {
+        // /23 padding, numeric bit 3, and bitmask bits 2–3 are not match criteria.
+        let wire = [11, 1, 23, 192, 0, 3, 3, 0x89, 6, 9, 0x8d, 2];
+        let rules = decode_flowspec_nlri(&wire, Afi::Ipv4).unwrap();
+        let mut encoded = Vec::new();
+        try_encode_flowspec_nlri(&rules, &mut encoded, Afi::Ipv4).unwrap();
+        assert_eq!(encoded, [11, 1, 23, 192, 0, 2, 3, 0x81, 6, 9, 0x81, 2]);
     }
 
     #[test]

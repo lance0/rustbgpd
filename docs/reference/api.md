@@ -3386,9 +3386,11 @@ IPv4 target community `0x010c`. An IPv6 literal originates `0x000c` in the
 `copy: true` sets the copy bit; false redirects the original traffic. Target
 addresses must be IP literals; unspecified, multicast and IPv4 broadcast
 addresses, hostnames, CIDRs and scoped literals return `INVALID_ARGUMENT`
-before mutation. Originated reserved bits are zero; received reserved bits
-are ignored by the typed projection and retained raw. This follows
-[RFC 10085](https://www.rfc-editor.org/rfc/rfc10085). Neither the existing VRF `redirect` action
+before mutation. The typed action sets reserved bits to zero. Raw-only
+injection preserves them, so the caller must clear them before originating
+a redirect. The typed projection ignores received reserved bits and the raw
+list retains them. See [RFC 10085 §2](https://www.rfc-editor.org/rfc/rfc10085#section-2).
+Neither the existing VRF `redirect` action
 nor the legacy next-hop-based `0x0800` encoding is an alias for this action.
 
 Pin controller stubs to a release that implements these fields: an older

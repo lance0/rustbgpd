@@ -2834,6 +2834,62 @@ fn malformed_update_fixture() -> (
     (runtime, session, server, update)
 }
 
+/// RFC 8097 §2: log an undefined state, on the shared schedule for
+/// warnings that a peer can repeat. A default eBGP session drops the
+/// community without processing it and logs nothing.
+#[test]
+fn undefined_origin_validation_state_is_logged_at_a_bounded_rate() {
+    for accept in [true, false] {
+        let (runtime, mut session, _server, mut update) = malformed_update_fixture();
+        session.config.accept_origin_validation_state = accept;
+        let mut attributes = update.path_attributes.to_vec();
+        attributes.extend([0xc0, 16, 16]);
+        attributes.extend([0x43, 0, 0, 0, 0, 0, 0, 2, 0x43, 0, 0, 0, 0, 0, 0, 7]);
+        let defined = {
+            let mut defined = attributes.clone();
+            *defined.last_mut().unwrap() = 1;
+            defined
+        };
+        let mut logged = Vec::new();
+        for attributes in std::iter::once(defined).chain(vec![attributes; 8]) {
+            update.path_attributes = Bytes::from(attributes);
+            let update = update.clone();
+            let events = capture_session_logs(|| runtime.block_on(session.process_update(update)));
+            logged.extend(
+                events
+                    .into_iter()
+                    .filter(|event| event["message"].contains("undefined RFC 8097"))
+                    .map(|event| {
+                        assert_eq!(event["state"], "7");
+                        event["warning_updates"].clone()
+                    }),
+            );
+        }
+        let expected: &[&str] = if accept { &["1", "2", "4", "8"] } else { &[] };
+        assert_eq!(logged, expected, "accept={accept}");
+    }
+}
+
+#[test]
+fn rfc_family_pmsi_warning_identifies_attribute_and_disposition() {
+    let (runtime, mut session, _server, mut update) = malformed_update_fixture();
+    let mut attributes = update.path_attributes.to_vec();
+    // Partial PMSI Tunnel, ingress replication without an endpoint.
+    attributes.extend([0xe0, 22, 5, 0, 6, 0, 0, 0]);
+    update.path_attributes = Bytes::from(attributes);
+    let events = capture_session_logs(|| runtime.block_on(session.process_update(update)));
+    assert!(
+        events.iter().any(|event| {
+            event.get("attr_type").is_some_and(|code| code == "22")
+                && event
+                    .get("disposition")
+                    .is_some_and(|action| action == "treat-as-withdraw")
+        }),
+        "{events:?}"
+    );
+    assert_eq!(update_malformed_count(&session, "treat_as_withdraw"), 1);
+}
+
 /// Load-bearing: the summary reports the action finally applied. Duplicate
 /// MEDs alone are attribute-discard, but a missing ORIGIN makes validation
 /// withdraw the routes; reporting the decoder's discard would misstate it.

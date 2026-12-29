@@ -50,6 +50,9 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   skipped the withdrawal.
 - A received Error Report with code 10 (Transport Failure) no longer flushes
   the cache's data (8210bis-32 §13).
+- After version negotiation, `RtrClient` answers a PDU with a version above 2
+  with Error Report code 8 (Unexpected Protocol Version). Before, it sent code
+  4. Decoding, the public API and the held data are unchanged.
 
 ## 0.12.3 - 2026-12-26
 

@@ -59,7 +59,7 @@ octet from 0 through 255 to appear exactly once with no blank cell.
 | 26 | AIGP | optional non-transitive; flags `0x80`; RFC 7311 §3 | payload semantics unsupported; correct class ignored; Transitive-set conflicts are attribute-discard, other class conflicts are treat-as-withdraw | assigned-class matrix below |
 | 27 | PE Distinguisher Labels | optional transitive; flags `0xc0`; RFC 6514 | payload semantics unsupported; correct class retained opaque and emitted with Partial; wrong class is treat-as-withdraw | assigned-class matrix below |
 | 28 | BGP Entropy Label Capability Attribute (deprecated) | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
-| 29 | BGP-LS Attribute | optional non-transitive; flags `0x80`; RFC 9552 §5.3 | preserved byte-for-byte on BGP-LS only; discard the attribute for `0xa0`, treat as withdrawn for `0xc0` | enriched fence test |
+| 29 | BGP-LS Attribute | optional non-transitive; flags `0x80`; RFC 9552 §5.3 | preserved byte-for-byte on BGP-LS only; discard the attribute for `0xa0`, treat as withdrawn for `0xc0` or `0xe0` | enriched fence test |
 | 30 | Deprecated | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
 | 31 | Deprecated | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
 | 32 | LARGE_COMMUNITY | optional transitive; flags `0xc0`; values are twelve-octet communities; RFC 8092 §6 | typed canonical + Partial round-trip; duplicate values normalize first-seen; malformed length is treat-as-withdraw | typed-Partial matrix |
@@ -346,7 +346,8 @@ including the zero-SID EAD encoding specified by
 [RFC 9819 §3](https://www.rfc-editor.org/rfc/rfc9819.html#section-3).
 Reserved bits, unknown extensions, unused SID tail bits, and later duplicate
 Service TLVs remain preserved. These checks do not implement PE import,
-service origination, SID reconstruction, next-hop rewriting, or SRv6 forwarding.
+service origination or SRv6 forwarding. They do not adjust Service TLVs
+when a [global unicast next hop changes](limitations.md).
 
 These eligibility checks are per-route.
 [RFC 9819 §3.2](https://www.rfc-editor.org/rfc/rfc9819.html#section-3.2)
@@ -367,8 +368,11 @@ establish original egress identity or forwarding readiness.
 
 ## PMSI tunnel-type matrix
 
-PMSI Tunnel values use RFC 6514 base type and identifier semantics, the RFC
-7385/IANA registry boundary, and RFC 8317 composite tunnel-type semantics.
+PMSI Tunnel values use the RFC 7385/IANA registry boundary and RFC 8317
+composite tunnel types. Identifier checks are narrower than RFC 6514 §5:
+the decoder checks the length for types 0 and 6 but does not parse an
+RSVP-TE, mLDP or PIM identifier. An opaque identifier can be empty or
+incomplete and still pass the framing check.
 The accepted `0x0a`-`0x0d` assignments come from
 [RFC 9574 §11](https://www.rfc-editor.org/rfc/rfc9574.html#section-11)
 (`0x0a`, Assisted Replication),
