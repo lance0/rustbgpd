@@ -116,6 +116,16 @@ registry.register(Box::new(ready.clone())).unwrap();
     def test_registered_metric_resolves(self):
         CHECK.check_metric_linkage(self.refs(), CHECK.rust_metric_inventory(self.rust()))
 
+    def test_registry_can_own_the_only_metric_handle(self):
+        source = (
+            'let info = IntGaugeVec::new(Opts::new("bgp_info", "help"), &["version"]).expect("m");\n'
+            'registry.register(Box::new(info)).unwrap();\n'
+        )
+        self.assertEqual(CHECK.rust_metric_inventory(source), {"bgp_info": "ordinary"})
+        self.assertEqual(
+            CHECK.registered_metric_definitions(source), {"bgp_info": ("gauge", ("version",))}
+        )
+
     def test_line_comments_preserve_one_newline_and_handle_eof(self):
         self.assertEqual(CHECK.rust_lex("left// one\nright"), ("left\nright", []))
         self.assertEqual(CHECK.rust_lex("left// one\n// two\nright"), ("left\n\nright", []))

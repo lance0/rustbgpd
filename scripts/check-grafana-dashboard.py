@@ -561,6 +561,7 @@ TARGETS = {
     ("BLACKHOLE active rows", "A"): (
         'bgp_blackhole_discard_active{instance=~"$instance"}'
     ),
+    ("Daemon build versions", "A"): 'bgp_build_info{instance=~"$instance"}',
     ("Peer identity", "A"): (
         'bgp_peer_info{instance=~"$instance",peer=~"$peer"}'
     ),
@@ -781,6 +782,11 @@ def rust_braced_body(source: str, pattern: str, description: str) -> str:
     return source[opening + 1 : index - 1]
 
 
+REGISTERED_VARIABLE = re.compile(
+    r"\.register\(\s*Box::new\(\s*(\w+)(?:\.clone\(\))?\s*,?\s*\)\s*\)"
+)
+
+
 def rust_metric_inventory(source: str) -> dict[str, str]:
     source, strings = rust_lex(source)
     source = re.split(r"#\[cfg\(test\)\]\s*mod\s+tests\s*\{", source, maxsplit=1)[0]
@@ -794,9 +800,7 @@ def rust_metric_inventory(source: str) -> dict[str, str]:
         if variable in constructors:
             raise ValueError(f"ambiguous metric constructor variable {variable}")
         constructors[variable] = (strings[int(string_index)], "histogram" if kind == "HistogramVec" else "ordinary")
-    registered = re.findall(
-        r"\.register\(\s*Box::new\(\s*(\w+)\.clone\(\)\s*,?\s*\)\s*\)", source
-    )
+    registered = REGISTERED_VARIABLE.findall(source)
     inventory: dict[str, str] = {}
     for variable in registered:
         if variable not in constructors:
@@ -851,10 +855,7 @@ def registered_metric_definitions(
         constructors[variable] = (name, (kind, labels))
 
     definitions: dict[str, tuple[str, tuple[str, ...]]] = {}
-    for variable in re.findall(
-        r"\.register\(\s*Box::new\(\s*(\w+)\.clone\(\)\s*,?\s*\)\s*\)",
-        source,
-    ):
+    for variable in REGISTERED_VARIABLE.findall(source):
         constructor = constructors.get(variable)
         if constructor is None:
             continue

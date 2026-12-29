@@ -349,7 +349,7 @@ RAW_VEC_DEFINITION = re.compile(
 )
 CUSTOM_COLLECTOR = re.compile(r"\bimpl\s+Collector\s+for\s+(\w+)")
 REGISTER_START = re.compile(r"\.register\s*\(\s*Box::new\s*\(")
-VARIABLE_REGISTRATION = re.compile(r"(\w+)\.clone\(\)")
+VARIABLE_REGISTRATION = re.compile(r"(\w+)(?:\.clone\(\))?")
 METRIC_TOKEN = re.compile(r"(?<![$\w:])([A-Za-z_:][A-Za-z0-9_:]*)(?![\w:])")
 RULE_METRIC_PREFIX = re.compile(
     r"^(?:bfd|bgp|bmp|evpn|gnmi|jemalloc|mrt|process)_"

@@ -8,9 +8,9 @@ A ready-to-import overview dashboard lives at
 restart and slow-peer queues), RIB scale, update-group membership,
 policy-transition actor occupancy, accepted-policy age, policy decisions and
 engine errors, route-safety rejections and selection-deferral state,
-BMP and event-stream health, RPKI/ASPA state, and core operations. Every panel
-references metrics the daemon actually exports from
-`crates/telemetry/src/metrics.rs` — no speculative series.
+BMP and event-stream health, RPKI/ASPA state, core operations, and each
+daemon's build version. Every panel references metrics the daemon actually
+exports from `crates/telemetry/src/metrics.rs` — no speculative series.
 
 An explicitly **Alpha** EVPN operations dashboard lives at
 [`grafana/rustbgpd-evpn.json`](../grafana/rustbgpd-evpn.json)
@@ -323,6 +323,18 @@ increment inside the bounded window does.
 
 ## Reading notes
 
+- **Daemon build versions** lists the running version for each selected
+  instance. To find reachable daemons that still need an upgrade, replace
+  `X.Y.Z` with the target version and `rustbgpd` with your scrape job:
+
+  ```promql
+  (up{job="rustbgpd"} == 1)
+    unless on (job, instance) bgp_build_info{version="X.Y.Z"}
+  ```
+
+  This returns every successfully scraped instance that doesn't report the
+  target version, including newer builds and releases that predate the
+  metric. Check `rbgp health` for instances missing from the table.
 - Counters usually use `rate(...[$__rate_interval])`; a few use `increase`
   with a fixed window. Gauges are plotted raw. Single-stats use last-not-null.
 - **Peer administrative / session truth** plots

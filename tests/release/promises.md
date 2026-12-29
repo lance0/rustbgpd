@@ -1,7 +1,7 @@
 # Candidate evidence for the v1 contract
 
 [The contract](../../docs/reference/v1-stable-contract.md) defines the scope.
-This table was reviewed for its text with `git hash-object` `aeb46d544adad9b3bb2220a20c7f54e19b731a30`.
+This table was reviewed for its text with `git hash-object` `0d552b84fca998f06b86f42f28fdfbc58ce56e8e`.
 After a change there, review the rows and record the new hash.
 Each row names the tests the [candidate check](candidate.py) must see pass.
 The first word identifies the Cargo package and target or the Python module
