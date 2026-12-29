@@ -207,6 +207,32 @@ async fn a_lost_family_no_longer_waits_for_its_end_of_rib() {
     }
 }
 
+/// An empty IPv6 table still owes End-of-RIB. Losing every IPv4 route
+/// must not end that wait or make registration sweep the input a second time.
+#[tokio::test(start_paused = true)]
+async fn losing_every_row_keeps_the_wait_for_an_empty_family() {
+    let peer = peer_v4(SOURCE);
+    let mut manager = new_manager();
+    let _out = join(&mut manager, 0, Receives::Winner);
+    announce(&mut manager, SOURCE, rows(SOURCE, LARGE, 200));
+    manager.handle_update(drops(1));
+    finish_pages(&mut manager);
+
+    manager.replacement_readiness_test_hook = Some(Arc::new(|stage| {
+        assert_ne!(stage, "eor_inventory", "the pages already ended IPv4");
+    }));
+    let (up, _source) = joins(2);
+    manager.handle_update(open(2, &[V6]));
+    manager.handle_update(up);
+    finish_pages(&mut manager);
+    assert_eq!(manager.retained_stale_count(peer), 0);
+    assert_eq!(manager.gr_peers[&peer], [V6].into_iter().collect());
+    manager.replacement_readiness_test_hook = None;
+    manager.handle_update(end_of_rib(2, V6));
+    finish_pages(&mut manager);
+    assert!(!manager.in_graceful_restart(peer));
+}
+
 /// Session 2 comes back without the bit for IPv4 and sends its routes. Session
 /// 3 takes over before the end of session 2 is known and keeps them: the clear
 /// bit was about the restart before session 2.

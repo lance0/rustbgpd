@@ -3383,6 +3383,14 @@ async fn replacement_failure_re_adds_removed_peers() {
     );
     let candidate = fixture.load();
     assert_eq!(candidate.neighbors.len(), 2);
+    // A runtime-disabled bystander must come back disabled, with no session
+    // started by the rollback.
+    harness
+        .mgr
+        .peers
+        .get_mut(&key("10.0.0.9".parse().unwrap()))
+        .unwrap()
+        .enabled = false;
     harness
         .mgr
         .inject_reconfigure_failures
@@ -3399,7 +3407,7 @@ async fn replacement_failure_re_adds_removed_peers() {
         .peers
         .get(&key("10.0.0.9".parse().unwrap()))
         .expect("removed bystander re-added from its retained prior");
-    assert!(bystander.enabled);
+    assert!(!bystander.enabled);
     assert_eq!(bystander.hold_time, Some(180));
     assert_eq!(bystander.remote_asn, 65009);
     harness.shutdown().await;

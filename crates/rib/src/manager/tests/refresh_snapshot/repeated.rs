@@ -134,6 +134,28 @@ fn a_repeated_borr_costs_what_was_sent_again() {
     }
 }
 
+/// One announcement past the bound drops the resend list. A repeated
+/// `BoRR` must then rebuild the stale set from the full table.
+#[test]
+fn a_repeated_borr_reads_the_table_after_the_resent_limit() {
+    let family = FAMILIES[0];
+    let limit = u32::try_from(crate::manager::route_refresh::RESENT_LIMIT).unwrap();
+    let sent: Vec<u32> = (0..=limit).collect();
+    let work = [limit + 100, limit + 1_100].map(|rows| {
+        let mut manager = manager(rows, |_| false);
+        manager.handle_update(marker(family, true));
+        deliver(&mut manager, update(family, &sent, &[]));
+        let count = |manager: &RibManager| {
+            manager.refresh_stale_counts[&(peer_v4(ADDRESS), family.0, family.1)]
+        };
+        assert_eq!(count(&manager), rows as usize - sent.len(), "{family:?}");
+        let work = work(&mut manager, marker(family, true));
+        assert_eq!(count(&manager), rows as usize, "{family:?}");
+        work
+    });
+    assert!(work[1] > work[0], "{family:?}: {work:?}");
+}
+
 /// The end of another family's window leaves alone what a window notes, even
 /// if nothing is left to be replaced. An inventory goes with its last window.
 #[test]

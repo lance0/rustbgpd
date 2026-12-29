@@ -4241,7 +4241,7 @@ async fn labeled_ipv4_mp_reach_next_hop_length_boundary() {
     }
 }
 
-fn malformed_cause_rows(session: &PeerSession) -> Vec<(String, String, String, f64)> {
+pub(super) fn malformed_cause_rows(session: &PeerSession) -> Vec<(String, String, String, f64)> {
     let mut rows: Vec<_> = counter_samples(&session.metrics, "bgp_update_malformed_causes_total")
         .into_iter()
         .filter(|(labels, _)| labels.get("peer") == Some(&session.peer_label))

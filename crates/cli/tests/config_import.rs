@@ -5560,22 +5560,35 @@ fn frr_route_reflector_client_inheritance_order_and_mismatch_table() {
         );
     }
 
-    // 2. Single-family activation only (clean exit 0).
+    // 2. Single-family activation only (clean exit 0). A neighbor without
+    //    the client flag must not pick up another neighbor's inactive one.
     let single_af = "router bgp 65000\n\
                      bgp router-id 10.0.0.1\n\
                      no bgp default ipv4-unicast\n\
                      neighbor 10.0.0.2 remote-as 65000\n\
+                     neighbor 10.0.0.3 remote-as 65000\n\
                      address-family ipv4 vpn\n\
                       neighbor 10.0.0.2 activate\n\
                       neighbor 10.0.0.2 route-reflector-client\n\
+                      neighbor 10.0.0.3 activate\n\
                      exit-address-family\n";
     let imported = import_source(SourceFormat::Frr, "single-af", single_af).unwrap();
     assert_eq!(imported.report.exit_code, 0, "{:?}", imported.report);
+    assert!(
+        !imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("10.0.0.3")),
+        "{:?}",
+        imported.report.warnings
+    );
     let doc: toml::Value = toml::from_str(&imported.config_toml).unwrap();
     assert_eq!(
         doc["neighbors"][0]["route_reflector_client"].as_bool(),
         Some(true)
     );
+    assert!(doc["neighbors"][1].get("route_reflector_client").is_none());
     assert!(
         imported
             .report

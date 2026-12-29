@@ -315,6 +315,9 @@ fn marker_under_churn_has_a_fixed_per_receiver_bound() {
         for width in [STEP, STEP + 1] {
             let (mut manager, mut receivers) = owing(count, 24, CREDIT);
             manager.owed_rows[0].sort_starting_log();
+            // A pending reload covers the initial rows, not subsequent changes.
+            manager.unsettle(receivers[0].peer);
+            assert!(manager.private_reload_since(receivers[0].peer).is_some());
             let mut rows: Vec<_> = (0..24).map(|i| (i, 0)).collect();
             let start = manager.adj_rib_out_commit_stats;
             for page in 0..6 {
@@ -356,6 +359,7 @@ fn marker_under_churn_has_a_fixed_per_receiver_bound() {
                 assert_eq!(r.wire.markers, 1, "{count} peers, {width} changes per page");
                 assert!(manager.owes(r.peer, V4), "later versions still owed");
             }
+            assert!(manager.private_reload_since(receivers[0].peer).is_none());
             drain(&mut manager, &mut receivers);
             let expected = table(&rows);
             for r in &receivers {

@@ -134,6 +134,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_source_is_quiet_after_its_allowance_and_reported_again_later() {
+        let (rows, _guard) = crate::test_support::capture_json_log();
         let mut log = ConnectionLog::default();
         // Two neighbors can have one link-local address.
         let [source, other] = ["eth0", "eth1"].map(|port| key("fe80::1", Some(port)));
@@ -141,14 +142,17 @@ mod tests {
             log.accept(&source);
             assert!(!log.quiet(&source));
         }
+        assert!(log.report_at.is_none());
         log.accept(&source);
         assert!(log.quiet(&source));
+        assert_eq!(log.report_at, Some(Instant::now() + WINDOW));
         log.accept(&other);
         assert!(!log.quiet(&other), "one source does not hide another");
 
         tokio::time::advance(WINDOW).await;
         log.accept(&source);
         assert!(!log.quiet(&source));
+        assert_eq!(suppressed(&rows), [(source.to_string(), 1)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -163,9 +167,14 @@ mod tests {
         for _ in 0..REPORTED + 7 {
             log.accept(&second);
         }
+        let quiet = key("192.0.2.3", None);
+        tokio::time::advance(WINDOW / 4).await;
+        for _ in 0..REPORTED {
+            log.accept(&quiet);
+        }
         assert_eq!(suppressed(&rows), []);
 
-        tokio::time::advance(WINDOW / 2).await;
+        tokio::time::advance(WINDOW / 4).await;
         assert_eq!(log.report_at, Some(Instant::now()));
         log.report_ended();
         assert_eq!(suppressed(&rows), [("192.0.2.1".to_owned(), 5)]);

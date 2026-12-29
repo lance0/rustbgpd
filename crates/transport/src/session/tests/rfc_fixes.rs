@@ -1,4 +1,5 @@
 use super::notification::capture_session_logs;
+use super::rfc7606::malformed_cause_rows;
 use super::*;
 
 async fn established() -> (PeerSession, mpsc::Receiver<RibUpdate>, TcpStream) {
@@ -90,8 +91,45 @@ fn rfc_fix_self_hop_withdraws_only_its_family_and_warns_once() {
             1
         );
         assert_eq!(update_malformed_count(&session, "treat_as_withdraw"), 2);
+        let expected_type = if local.is_ipv4() { "3" } else { "14" };
+        assert_eq!(
+            malformed_cause_rows(&session),
+            vec![(
+                expected_type.into(),
+                "invalid_next_hop".into(),
+                "treat_as_withdraw".into(),
+                2.0
+            )],
+            "local address {local}"
+        );
         assert_eq!(session.fsm.state(), SessionState::Established);
     }
+}
+
+/// A self-hop UPDATE is not a malformed UPDATE: it must not spend the
+/// connection's malformed-withdrawal warning schedule.
+#[test]
+fn rfc_fix_self_hop_does_not_spend_the_malformed_warning_schedule() {
+    let rt = runtime();
+    let (mut session, _rx, _server) = rt.block_on(established());
+    set_local(&mut session, "192.0.2.1");
+    let prefix = v4_prefix(9);
+    for _ in 0..2 {
+        rt.block_on(session.process_update(rfc7606_update(self_hop_attrs(), &[prefix])));
+    }
+    let mut invalid_origin = rfc7606_attr_bytes(&[]);
+    invalid_origin[3] = 9;
+    let events = capture_session_logs(|| {
+        rt.block_on(session.process_update(rfc7606_update(invalid_origin, &[prefix])));
+    });
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.contains_key("decoder_disposition"))
+            .count(),
+        1,
+        "the malformed UPDATE's warning must still log: {events:?}"
+    );
 }
 
 #[tokio::test]

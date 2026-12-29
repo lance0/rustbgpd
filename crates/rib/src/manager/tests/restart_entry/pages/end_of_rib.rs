@@ -425,6 +425,30 @@ async fn a_stale_time_that_ends_in_a_replay_is_paged_like_the_full_sweep() {
     assert!(paged.1 == full.1, "sent");
 }
 
+/// A Long-Lived Stale Time that ends during a replay when only LLGR-stale
+/// paths remain still sweeps them in pages, not in one turn.
+#[tokio::test(start_paused = true)]
+async fn an_llgr_only_replay_expiry_is_paged() {
+    let count = 4096;
+    let mut manager = new_manager();
+    let _client = join(&mut manager, 0, Receives::Winner);
+    announce(&mut manager, SOURCE, rows(SOURCE, count, 200));
+    let _source = come_back(&mut manager, Phase::LongLived, Vec::new());
+    let source = peer_v4(SOURCE);
+    assert_eq!(manager.retained_stale_count(source), u64::from(count));
+    assert_eq!(manager.llgr_stale_deadlines.for_peer(source).len(), 1);
+    let due = manager.next_llgr_deadline().expect("the LLST is armed");
+    manager.sweep_expired_llgr_stale(due);
+    assert!(
+        manager.paging_retention(),
+        "the LLGR-only expiry leaves pages behind it"
+    );
+    assert_eq!(manager.retained_stale_count(source), u64::from(count));
+    finish_pages(&mut manager);
+    assert_eq!(manager.ribs[&source].len(), 0);
+    assert_eq!(manager.retained_stale_count(source), 0);
+}
+
 /// Session 1 left the source's rows long-lived stale, and session 2 sent every
 /// other one again and dropped. Session 3 sends every fourth. With the time of
 /// session 1 over, three of four rows leave.

@@ -3969,15 +3969,18 @@ mod tests {
         neighbor.config.as_mut().unwrap().families = vec!["ipv4_unicast".to_string()];
         neighbor.inbound_prefix_limits = vec![proto::InboundPrefixLimitState {
             family: "ipv4_unicast".to_string(),
-            stage: "accepted".to_string(),
             limit: 5,
             usage: 2,
             ..Default::default()
         }];
         neighbor.max_prefix_action = "restart".to_string();
-        let (_, single_family) = protocol_row(&state, &neighbor).unwrap();
-        assert_eq!(single_family["import_limit"], 5);
-        assert_eq!(single_family["limit_action"], "restart");
+        // Older daemons omit the stage.
+        for stage in ["", "accepted"] {
+            stage.clone_into(&mut neighbor.inbound_prefix_limits[0].stage);
+            let (_, single_family) = protocol_row(&state, &neighbor).unwrap();
+            assert_eq!(single_family["import_limit"], 5);
+            assert_eq!(single_family["limit_action"], "restart");
+        }
         // Multi-family sessions without an aggregate limit keep import_limit absent.
         neighbor.config.as_mut().unwrap().families =
             vec!["ipv4_unicast".to_string(), "ipv6_unicast".to_string()];
