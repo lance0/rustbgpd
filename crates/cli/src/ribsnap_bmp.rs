@@ -62,6 +62,7 @@ use rustbgpd_wire::header::{BgpHeader, MessageType};
 use rustbgpd_wire::nlri::Prefix;
 use rustbgpd_wire::open::OpenMessage;
 use rustbgpd_wire::update::UpdateMessage;
+use rustbgpd_wire::validate::{UpdateError, validate_update_attributes};
 
 use crate::ribsnap::{
     Cursor, EXIT_REFUSED, MAX_OUTPUT_BYTES, SNAPSHOT_SCHEMA, SnapRoute, read_full,
@@ -642,9 +643,7 @@ impl Importer {
                 eor: BTreeSet::new(),
                 routes: BTreeMap::new(),
                 unsupported_family: sent_open.capabilities.iter().any(|cap| {
-                    matches!(cap, Capability::MultiProtocol { afi, safi }
-                        if Fam::from_afi_safi(*afi, *safi).is_none())
-                        && received_open.capabilities.contains(cap)
+                    unsupported_multiprotocol(cap) && received_open.capabilities.contains(cap)
                 }),
                 expected,
             },
@@ -952,6 +951,17 @@ fn parse_open_pdu(cur: &mut Cursor<'_>) -> Result<OpenMessage, String> {
     Ok(open)
 }
 
+/// True for a negotiated `MultiProtocol` capability naming a family
+/// `rbgp-ribsnap/2` cannot express: a modeled non-unicast pair or an
+/// unmodeled pair the wire decoder preserves as `Unknown`.
+fn unsupported_multiprotocol(capability: &Capability) -> bool {
+    match capability {
+        Capability::MultiProtocol { afi, safi } => Fam::from_afi_safi(*afi, *safi).is_none(),
+        Capability::Unknown { code, .. } => *code == capability_code::MULTI_PROTOCOL,
+        _ => false,
+    }
+}
+
 /// Unicast families a speaker's OPEN supports: its MP capabilities
 /// filtered to IPv4/IPv6 unicast, or plain IPv4 unicast when it carries
 /// no MP capability at all (RFC 4760 §8).
@@ -1037,13 +1047,10 @@ fn fold_update(
         .map_err(|e| e.to_string())?;
 
     // RFC 4724 §2: a non-IPv4 End-of-RIB is an UPDATE whose only
-    // content is an empty MP_UNREACH_NLRI naming the family.
-    if update.withdrawn_routes.is_empty()
-        && update.nlri.is_empty()
-        && let [PathAttribute::MpUnreachNlri(mp)] = parsed.attributes.as_slice()
-        && mp_unreach_nlri_count(mp) == 0
-    {
-        match Fam::from_afi_safi(mp.afi, mp.safi) {
+    // content is an empty MP_UNREACH_NLRI naming the family. The wire
+    // predicate excludes IPv4 unicast and checks the raw value.
+    if let Some((afi, safi)) = parsed.end_of_rib_family() {
+        match Fam::from_afi_safi(afi, safi) {
             Some(fam) => {
                 state.expected.insert(fam);
                 state.eor.insert(fam);
@@ -1052,6 +1059,7 @@ fn fold_update(
         }
         return Ok(());
     }
+    validate_decoded_attributes(&parsed.attributes, !parsed.announced.is_empty())?;
 
     let mut base = SnapRoute::default();
     let mut mp_reach: Option<&MpReachNlri> = None;
@@ -1134,17 +1142,34 @@ fn split_prefix(prefix: Prefix) -> (IpAddr, u8) {
     }
 }
 
-/// Total NLRI units carried by an `MP_UNREACH_NLRI` across all its family
-/// shapes (0 = the End-of-RIB form).
-fn mp_unreach_nlri_count(mp: &MpUnreachNlri) -> usize {
-    mp.withdrawn.len()
-        + mp.flowspec_withdrawn.len()
-        + mp.evpn_withdrawn.len()
-        + mp.bgpls_withdrawn.len()
-        + mp.vpn_withdrawn.len()
-        + mp.labeled_withdrawn.len()
-        + mp.rtc_withdrawn.len()
-        + mp.vpn_flowspec_withdrawn.len()
+/// Apply the wire crate's semantic UPDATE validation to a decoded attribute set.
+fn validate_decoded_attributes(
+    attributes: &[PathAttribute],
+    has_body_nlri: bool,
+) -> Result<(), String> {
+    let has_nlri = has_body_nlri
+        || attributes
+            .iter()
+            .any(|attr| matches!(attr, PathAttribute::MpReachNlri(_)));
+    validate_update_attributes(attributes, has_nlri, has_body_nlri)
+        .map_err(|error| validation_error(&error))
+}
+
+fn validation_error(error: &UpdateError) -> String {
+    use rustbgpd_wire::notification::update_subcode;
+    match error.subcode {
+        update_subcode::MALFORMED_ATTRIBUTE_LIST => "duplicate attribute type".to_string(),
+        update_subcode::UNRECOGNIZED_WELLKNOWN => "unrecognized well-known attribute".to_string(),
+        update_subcode::MISSING_WELLKNOWN => match error.data.as_slice() {
+            [attr_type::ORIGIN] => "missing ORIGIN attribute".to_string(),
+            [attr_type::AS_PATH] => "missing AS_PATH attribute".to_string(),
+            [attr_type::NEXT_HOP] => "missing NEXT_HOP attribute".to_string(),
+            _ => "missing mandatory attribute".to_string(),
+        },
+        update_subcode::INVALID_NEXT_HOP => "invalid NEXT_HOP attribute".to_string(),
+        update_subcode::MALFORMED_AS_PATH => "malformed AS_PATH attribute".to_string(),
+        subcode => format!("invalid UPDATE attributes (subcode {subcode})"),
+    }
 }
 
 /// Split an attribute section that the wire decoder already accepted.
@@ -1825,6 +1850,35 @@ mod tests {
     }
 
     #[test]
+    fn unmodeled_mp_capability_marks_peer_unicast_only() {
+        let info = rib_out_info("192.0.2.1", 65001);
+        let caps = || {
+            vec![
+                mp(Afi::Ipv4, Safi::Unicast),
+                Capability::Unknown {
+                    code: rustbgpd_wire::constants::capability_code::MULTI_PROTOCOL,
+                    data: vec![0, 1, 0, 73].into(),
+                },
+            ]
+        };
+        let mut capture = initiation();
+        capture.extend(peer_up(
+            &info,
+            &open_pdu(65500, caps()),
+            &open_pdu(65001, caps()),
+        ));
+        capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 8)));
+        capture.extend(route_monitoring(&info, &eor_v4()));
+        let (snapshot, notes) = run_capture(&capture).unwrap();
+        let header = snapshot.lines().next().unwrap();
+        assert!(header.contains("unicast only for 192.0.2.1"), "{header}");
+        assert!(
+            notes.iter().any(|note| note.contains("192.0.2.1")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
     fn a_mixed_peer_names_the_families_left_out() {
         let info = rib_out_info("192.0.2.1", 65001);
         let families = vec![mp(Afi::Ipv4, Safi::Unicast), mp(Afi::L2Vpn, Safi::Evpn)];
@@ -2104,6 +2158,27 @@ mod tests {
         let (snapshot, _) = run(&opts(file.path(), &filter)).unwrap();
         assert!(snapshot.contains("10.0.0.0/24"));
         assert!(!snapshot.contains("10.7.0.0/24"));
+    }
+
+    #[test]
+    fn empty_mp_unreach_for_ipv4_unicast_is_not_end_of_rib() {
+        let (mut capture, info) = v4_peer_capture();
+        capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 24)));
+        capture.extend(route_monitoring(&info, &eor_mp(1, 1)));
+        let err = run_capture(&capture).unwrap_err();
+        assert!(err.contains("End-of-RIB not seen"), "{err}");
+    }
+
+    #[test]
+    fn missing_required_next_hop_is_refused() {
+        let (mut capture, info) = v4_peer_capture();
+        let mut attrs = attr(attr_type::ORIGIN, &[0]);
+        attrs.extend(as_path_attr(&[65500]));
+        let pdu = update_pdu(&[], &attrs, &v4_nlri([10, 0, 0, 0], 24, None));
+        capture.extend(route_monitoring(&info, &pdu));
+        capture.extend(route_monitoring(&info, &eor_v4()));
+        let err = run_capture(&capture).unwrap_err();
+        assert!(err.contains("missing NEXT_HOP"), "{err}");
     }
 
     #[test]

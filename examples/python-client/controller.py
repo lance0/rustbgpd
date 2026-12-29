@@ -39,6 +39,7 @@ UNKNOWN_OUTCOME = {
 }
 FINAL_WATCH = (
     grpc.StatusCode.PERMISSION_DENIED,
+    grpc.StatusCode.UNAUTHENTICATED,
     grpc.StatusCode.INVALID_ARGUMENT,
     grpc.StatusCode.UNIMPLEMENTED,
 )
@@ -520,8 +521,9 @@ def reconcile(channel, args, stop, state, dry_run=False) -> int:
                 force_replay = True
                 continue
 
-        # Record one replay-complete signal per incarnation after the state is applied.
-        if state.get("signalled_incarnation") != incarnation:
+        # Record one replay-complete signal per incarnation only after every add and
+        # delete in the pass succeeded.
+        if not refused_count and state.get("signalled_incarnation") != incarnation:
             request = rustbgpd_pb2.MarkReplayCompleteRequest(
                 owner=args.owner, incarnation=incarnation
             )
@@ -594,6 +596,11 @@ def watch_events(channel, args, stop, wakeup, state) -> None:
             state["stream"] = stream
             stream.initial_metadata()
             if not stream.is_active():
+                # A refused watch can finish before initial_metadata returns.
+                if stream.code() in FINAL_WATCH:
+                    state["fatal"] = f"WatchEvents: {stream.code().name}: {stream.details()}"
+                    wakeup.set()
+                    return
                 raise ConnectionError(f"{stream.code()}: {stream.details()}")
             delay = 0.5
             print("event watch open", flush=True)
@@ -601,12 +608,12 @@ def watch_events(channel, args, stop, wakeup, state) -> None:
             for event in stream:
                 kind = rustbgpd_pb2.BgpEventType.Name(event.event_type)
                 print(f"event {kind} {event.summary}".strip(), flush=True)
-                wakeup.set()
                 if event.event_type == rustbgpd_pb2.BGP_EVENT_TYPE_STREAM_LAGGED:
                     print("event gap: reopening watch and reconciling",
                           file=sys.stderr, flush=True)
                     stream.cancel()
                     break
+                wakeup.set()
         except (grpc.RpcError, ConnectionError) as error:
             if stop.is_set():
                 break
@@ -622,7 +629,6 @@ def watch_events(channel, args, stop, wakeup, state) -> None:
         if stop.wait(delay):
             break
         delay = min(delay * 2, 5.0)
-        wakeup.set()
 
 
 def run(channel, args, stop) -> int:
@@ -636,7 +642,9 @@ def run(channel, args, stop) -> int:
         target=watch_events, args=(channel, args, stop, wakeup, state), daemon=True
     )
     watcher.start()
-    next_reconcile = float("inf")
+    # The watch wakes the loop once it is active; the timer also keeps lease
+    # renewal and reconciliation running when the watch cannot open.
+    next_reconcile = time.monotonic() + min(args.interval, 2.0)
     try:
         while not stop.is_set():
             if state["fatal"]:

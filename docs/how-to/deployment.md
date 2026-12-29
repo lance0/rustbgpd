@@ -857,9 +857,11 @@ When at least one neighbor has `interface` without `address`, grant
 `[global.unnumbered] router_advertisements = false`. Static link-local
 neighbors with an explicit address and RS/RR deployments without
 interface-only neighbors do not need this capability. The base unit keeps its
-existing capability set. Packages ship the drop-in as an inactive example.
-For a tarball, use `share/systemd/rustbgpd-unnumbered.conf` as the source
-below, or `examples/systemd/rustbgpd-unnumbered.conf` for a source checkout:
+existing capability set. Packages ship the drop-in as an inactive example
+at `/usr/share/doc/rustbgpd/examples/rustbgpd-unnumbered.conf`. Where dpkg
+excludes `/usr/share/doc`, use `share/systemd/rustbgpd-unnumbered.conf` from
+the release archive as the source below; for a tarball use that path, or
+`examples/systemd/rustbgpd-unnumbered.conf` for a source checkout:
 
 ```sh
 sudo mkdir -p /etc/systemd/system/rustbgpd.service.d
@@ -2573,9 +2575,13 @@ package with the command for your distribution:
 
 ```sh
 previous_pkg=/path/to/rustbgpd_W.X.Y_amd64.deb # or the .rpm
-sudo apt-get install -y --allow-downgrades "$previous_pkg" # Debian / Ubuntu
+sudo apt-get install -y --allow-downgrades -o Dpkg::Options::=--force-confold "$previous_pkg" # Debian / Ubuntu
 sudo dnf install -y "$previous_pkg"                       # RHEL / Rocky / Alma
 ```
+
+On Debian and Ubuntu, `--force-confold` keeps a locally modified
+`/etc/rustbgpd/config.toml` without an interactive conffile prompt, as in the
+upgrade step.
 
 Inspect any `.dpkg-dist`/`.rpmnew`, install the preflighted compatible config,
 then repeat the start and verification commands from the upgrade procedure.

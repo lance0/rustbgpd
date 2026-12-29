@@ -475,6 +475,19 @@ async fn mcp_client_negotiates_pq_hybrid_with_listener_without_retry() {
         .with_client_cert_verifier(verifier)
         .with_single_cert(server_certs, server_key)
         .unwrap();
+    // A trusted listener without HTTP/2 is a configuration error, not a
+    // temporary outage. The TLS handshake itself still succeeds.
+    let no_alpn = TlsAcceptor::from(Arc::new(server_config.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint =
+        parse_daemon_endpoint(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        no_alpn.accept(tcp).await.unwrap();
+    });
+    assert_eq!(health_error_category(&options, &endpoint).await, "auth");
+    server.await.unwrap();
+
     server_config.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
@@ -530,6 +543,150 @@ async fn serve(router: tonic::transport::server::Router) -> RustbgpdMcp {
         router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
     adapter(TlsOptions::default().channel(&endpoint).unwrap())
+}
+
+/// Returns one page with a continuation token, then rejects that token.
+struct ExpiringPage {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[tonic::async_trait]
+impl proto::neighbor_service_server::NeighborService for ExpiringPage {
+    async fn add_neighbor(
+        &self,
+        _: Request<proto::AddNeighborRequest>,
+    ) -> Result<Response<proto::AddNeighborResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn delete_neighbor(
+        &self,
+        _: Request<proto::DeleteNeighborRequest>,
+    ) -> Result<Response<proto::DeleteNeighborResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_neighbors(
+        &self,
+        request: Request<proto::ListNeighborsRequest>,
+    ) -> Result<Response<proto::ListNeighborsResponse>, Status> {
+        let request = request.into_inner();
+        assert_eq!(request.page_size, 1000);
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_eq!(request.page_token, "");
+            return Ok(Response::new(proto::ListNeighborsResponse {
+                neighbors: vec![proto::NeighborState::default()],
+                next_page_token: "first-page".into(),
+                rib_status: proto::NeighborRibStatus::Available as i32,
+                ..Default::default()
+            }));
+        }
+        assert_eq!(request.page_token, "first-page");
+        Err(Status::invalid_argument("invalid page_token"))
+    }
+
+    async fn get_neighbor_state(
+        &self,
+        _: Request<proto::GetNeighborStateRequest>,
+    ) -> Result<Response<proto::NeighborState>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn enable_neighbor(
+        &self,
+        _: Request<proto::EnableNeighborRequest>,
+    ) -> Result<Response<proto::EnableNeighborResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn disable_neighbor(
+        &self,
+        _: Request<proto::DisableNeighborRequest>,
+    ) -> Result<Response<proto::DisableNeighborResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn soft_reset_in(
+        &self,
+        _: Request<proto::SoftResetInRequest>,
+    ) -> Result<Response<proto::SoftResetInResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn refresh_outbound(
+        &self,
+        _: Request<proto::RefreshOutboundRequest>,
+    ) -> Result<Response<proto::RefreshOutboundResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn replay_outbound(
+        &self,
+        _: Request<proto::ReplayOutboundRequest>,
+    ) -> Result<Response<proto::ReplayOutboundResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn reset_neighbor(
+        &self,
+        _: Request<proto::ResetNeighborRequest>,
+    ) -> Result<Response<proto::ResetNeighborResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_dynamic_neighbors(
+        &self,
+        _: Request<proto::ListDynamicNeighborsRequest>,
+    ) -> Result<Response<proto::ListDynamicNeighborsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn add_dynamic_neighbor(
+        &self,
+        _: Request<proto::AddDynamicNeighborRequest>,
+    ) -> Result<Response<proto::AddDynamicNeighborResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn delete_dynamic_neighbor(
+        &self,
+        _: Request<proto::DeleteDynamicNeighborRequest>,
+    ) -> Result<Response<proto::DeleteDynamicNeighborResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn set_graceful_shutdown(
+        &self,
+        _: Request<proto::SetGracefulShutdownRequest>,
+    ) -> Result<Response<proto::SetGracefulShutdownResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+}
+
+#[tokio::test]
+async fn list_peers_retrying_after_a_daemon_restart_is_not_bad_input() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mcp = serve(Server::builder().add_service(
+        proto::neighbor_service_server::NeighborServiceServer::new(ExpiringPage {
+            calls: std::sync::Arc::clone(&calls),
+        }),
+    ))
+    .await;
+    let error = mcp
+        .list_peers(Parameters(NoParams {}))
+        .await
+        .err()
+        .expect("the second page fails");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let data = error.data.unwrap();
+    assert_eq!(data["grpc_code"], "invalid_argument");
+    assert_eq!(data["category"], "transient");
+    assert_eq!(data["retryable"], true);
+    assert!(
+        error.message.contains("repeat the call"),
+        "{}",
+        error.message
+    );
 }
 
 #[tokio::test]

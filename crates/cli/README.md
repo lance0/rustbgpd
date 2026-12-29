@@ -288,8 +288,9 @@ rbgp rpki caches                             # configured caches + accepted RTR 
 ```
 
 In `rpki caches`, `Expire(s)` is the lifetime of the retained data, not the
-time left. The cache's End of Data sets the interval, capped at two days and
-by `max_expire_interval` if set. The data expires when `Age(s)` reaches that
+time left. It starts at the configured interval. A nonzero Expire in End
+of Data replaces it. Both are capped at two days and by `max_expire_interval`
+if set. The data expires when `Age(s)` reaches that
 interval. JSON has it as `effective_expire_seconds`, `null` from an older daemon.
 
 When the RIB takes more than two seconds or is unavailable, `neighbor`
@@ -1203,7 +1204,8 @@ advertised), leaving `component_details`, and lets `neighbor` and `summary`
 report `rib_status` with a nullable `prefixes_sent`.
 Version 2.1 adds `prefixes_sent_by_family` to `neighbor PEER`: `family` and
 `count` for each family with routes sent. `prefixes_sent` stays the unicast sum.
-The list is omitted when nothing is sent and by an older daemon.
+The list is omitted when nothing is sent, when the RIB observation is
+unavailable, or when an older daemon does not supply family counts.
 
 Consumers should check the format and major version and ignore unknown fields.
 Additive fields increment the minor version; removing or renaming fields, changing

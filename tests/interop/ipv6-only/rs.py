@@ -136,6 +136,7 @@ def test(lab):
         assert accepted['peer_group'] == 'rs-dynamic'
 
     ranges = json.loads(lab.run(rs_node, *cli, 'dynamic-neighbor', 'list'))
+    assert len(ranges) == 2, ranges
     assert {r['prefix'] for r in ranges} == {str(subnet), covering}
     assert all(r['peer_group'] == 'rs-dynamic' and r['remote_asn'] == 0 for r in ranges)
 

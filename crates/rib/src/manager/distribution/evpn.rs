@@ -725,15 +725,7 @@ impl RibManager {
             }
             if result.action != rustbgpd_policy::PolicyAction::Permit {
                 if let Some(trace) = target.trace() {
-                    trace.push(
-                        "export_policy",
-                        "policy_denied",
-                        crate::update::ExportGateVerdict::Stop,
-                        format!(
-                            "export policy {:?} denied this route",
-                            trace.policy_label.as_deref().unwrap_or_default()
-                        ),
-                    );
+                    trace.stop_policy_deny(&evaluation);
                 }
                 if rib_out.get_evpn(key).is_some() {
                     evpn_withdraw.push(*key);

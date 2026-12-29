@@ -7180,9 +7180,9 @@ mod tests {
         let raw_extras = vec![unknown_ec, unknown_ec, reserved_marking_ec];
         let raw_ipv6 = vec![vec![0xff; 20], vec![0x7f; 20], vec![0x7f; 20]];
 
-        for (family, prefix) in [
-            (proto::AddressFamily::Ipv4Flowspec, "203.0.113.0/24"),
-            (proto::AddressFamily::Ipv6Flowspec, "2001:db8::/64"),
+        for (family, prefix, expected_rows) in [
+            (proto::AddressFamily::Ipv4Flowspec, "203.0.113.0/24", 1),
+            (proto::AddressFamily::Ipv6Flowspec, "2001:db8::/64", 2),
         ] {
             for (sample, terminal) in [(true, false), (false, true), (true, true), (false, false)] {
                 let mut components = flowspec_rule_components();
@@ -7206,12 +7206,15 @@ mod tests {
                 .expect("add accepted");
 
                 let local = list_local_flowspec(&rib).await;
-                let route = local
+                // Replacing the actions must not leave a second copy of the rule.
+                assert_eq!(local.received_routes.len(), expected_rows);
+                let mut matching = local
                     .received_routes
                     .iter()
                     .filter_map(|row| row.route.as_ref())
-                    .find(|route| route.afi_safi == family as i32)
-                    .unwrap();
+                    .filter(|route| route.afi_safi == family as i32);
+                let route = matching.next().unwrap();
+                assert!(matching.next().is_none(), "{local:?}");
                 assert_eq!(route.ipv6_extended_communities, raw_ipv6);
                 let expected_actions = vec![
                     proto::FlowSpecAction {
@@ -7815,8 +7818,8 @@ mod tests {
         manager_task.await.unwrap();
     }
 
-    /// A page token from a previous daemon process is never accepted: the
-    /// restarted daemon answers `ABORTED`, never an empty page that would
+    /// After lease expiry or daemon restart, a continuation returns
+    /// `ABORTED`, never an empty page that would
     /// read as "this owner holds nothing more".
     #[tokio::test(start_paused = true)]
     async fn a_leased_key_token_from_a_previous_process_is_aborted() {

@@ -219,7 +219,7 @@ extends only the recommended PDU order to earlier versions.
 | Withdrawal in the answer to a Reset Query | §5.5: the router MUST send code 0 | On v2 it sends code 0, uses nothing from that answer and asks for a full table again after the retry interval. On v1 it skips the PDU. | Done |
 | Transport Failure (code 10) received | §13: no longer fatal | Keeps the data until expiry or replacement and retries. If the error answers a Serial Query, the next query is a Reset Query. A v1 session does the same; RFC 8210 does not define the code. | Done |
 | Oversized PDU, unused flag bits | §5.1: MUST send code 0 above 65,535 octets; MUST ignore the bits | As required | Done |
-| Serial Notify with another session ID on an established session | §5.1: MUST send code 0 and flush, also in RFC 8210 | Sends a Reset Query on the same connection and keeps the data until the new full table arrives, on v1 and v2 | [Deliberate difference](#deliberate-differences) |
+| Serial Notify with another session ID on an established session | §5.1: MUST send code 0 and flush, also in RFC 8210 | While idle, sends a Reset Query on the same connection and keeps the data until the new full table arrives, on v1 and v2; during a fetch, Serial Notify is ignored | [Deliberate difference](#deliberate-differences) |
 | End of Data with another session ID | §5.7: MUST send code 0 | As required. The answer is discarded and the next query is a Reset Query. | Done |
 | End of Data with another version | §5.7: MUST send code 0. §7: MUST send code 8 for a version mismatch | Drops the session and sends code 8, as for any other PDU | Sections disagree; follows §7 |
 | Withdrawn ASPA with a provider list | §5.12: MUST have length 12; names code 9 for announcements only | Sends code 9 in an incremental update; in a full table §5.5 applies first | Draft is unclear |
@@ -256,11 +256,11 @@ adding a preference among caches, would take:
 
 Two more differences do not depend on the state of the draft:
 
-- **A Serial Notify with a new session ID does not flush.** The text treats
-  every mismatch as corrupt data. A cache normally picks its session ID when
-  it starts, and routers then connect again. A cache that rebuilds its state
-  while it runs can also announce the new ID on an open connection. The old
-  data is then outdated, not corrupt, and a Reset Query replaces it at once.
+- **A Serial Notify with a new session ID while idle does not flush.** The text
+  treats every mismatch as corrupt data. A cache normally picks its session ID
+  when it starts, and routers then connect again. A cache that rebuilds its
+  state while it runs can also announce the new ID on an open connection. The
+  old data is then outdated, not corrupt, and a Reset Query replaces it at once.
   After a flush the client would close the connection and wait for the retry
   interval, 600 seconds by default, before it asks for the table. Until that
   table arrives, routes that only this cache covers would be NotFound, and

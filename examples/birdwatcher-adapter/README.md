@@ -96,13 +96,13 @@ listener on loopback. The adapter cannot connect to a native mTLS listener.
 | REST endpoint (birdwatcher)  | Backing gRPC RPC(s)                                            |
 |------------------------------|----------------------------------------------------------------|
 | `GET /status`                | `GlobalService.GetGlobal` + `ControlService.GetHealth`         |
-| `GET /protocols/bgp`         | Paged `NeighborService.ListNeighbors` calls forming one inventory snapshot, including actor-authoritative per-neighbor `routes.filtered` counts |
+| `GET /protocols/bgp`         | Paged `NeighborService.ListNeighbors` calls, including actor-authoritative per-neighbor `routes.filtered` counts |
 | `GET /protocol/{id}`         | Same live neighbor object exposed by `GET /protocols/bgp`              |
 | `GET /symbols`               | Sorted live protocol and routing-table identities from `NeighborService.ListNeighbors` |
 | `GET /routes/protocol/{id}`  | `RibService.ListReceivedRoutes` (paged, all unicast families) + `ListBestRoutes` identity join for truthful `primary` |
 | `GET /routes/export/{id}`    | `RibService.ListAdvertisedRoutes` (paged, all unicast families) + `ListBestRoutes` identity join for truthful `primary` |
-| `GET /routes/table/{table}`  | One `NeighborService.ListNeighbors` snapshot, then global `RibService.ListReceivedRoutes` + `ListBestRoutes` paged under one generation |
-| `GET /routes/table/{table}/filtered` | One `NeighborService.ListNeighbors` snapshot, `PolicyService.ListRejectedRoutes` for every peer aliased to the table, then a second `ListNeighbors` snapshot for an inventory-stability retry |
+| `GET /routes/table/{table}`  | One `NeighborService.ListNeighbors` walk, then global `RibService.ListReceivedRoutes` + `ListBestRoutes` paged under one generation |
+| `GET /routes/table/{table}/filtered` | One `NeighborService.ListNeighbors` walk, `PolicyService.ListRejectedRoutes` for every peer aliased to the table, then a second `ListNeighbors` walk to check for changes |
 | `GET /route/{prefix}/protocol/{id}` | `RibService.ListReceivedRoutes` (paged; exact prefix, else the view's most-specific covering prefix) + prefix-filtered `ListBestRoutes` for truthful `primary` |
 | `GET /route/{prefix}/export/{id}` | `RibService.ListAdvertisedRoutes` (paged; exact prefix, else the view's most-specific covering prefix) + prefix-filtered `ListBestRoutes` for truthful `primary` |
 | `GET /route/{prefix}/table/{table}` | `RibService.LookupBestPath` (bounded longest-prefix match with one matched-prefix candidate set) |
@@ -152,8 +152,10 @@ also carry `rib_status` and set `routes.exported` to null. A missing protocol
 on a partial list returns 502, not 404. Empty partial lists and lookups
 that require a complete inventory also return 502.
 
-The same one-`ListNeighbors` snapshot supplies protocol-detail transport
-state. Established rows expose `source_address` only from the daemon's cached
+`ListNeighbors` pages do not share a snapshot generation. A neighbor whose
+address changes during the walk can be missed even when `rib_status` is
+`available`. Protocol detail uses the transport state from the listed row.
+Established rows expose `source_address` only from the daemon's cached
 local IP address and `keepalive` only from its negotiated cadence,
 including zero. `connection` is empty for Idle or unknown state and otherwise
 uses Bird's Eye's leading-space FSM spelling, such as ` Established`. An
@@ -275,7 +277,7 @@ silently:
 | `atomic-all-candidate-prefix-snapshot` | supported | the table lookup returns the installed winner first and every same-prefix alternative in one response |
 | `file-backed-runtime-protocol-alias-reconfiguration` | supported | `--protocol-alias-file`, replaced as one resolver generation on `SIGHUP` |
 | `active-rejected-route-reason-inventory` | supported | the ten template-active `{daemon ASN}:1101:<id>` reasons tabulated below |
-| `live-session-transport-detail` | supported | `source_address`, `keepalive`, `connection`, `bgp_session` from one `ListNeighbors` snapshot |
+| `live-session-transport-detail` | supported | `source_address`, `keepalive`, `connection`, `bgp_session` from one `ListNeighbors` row |
 | `full-table-count` | unsupported | no count endpoints; the full-table view does not add counts |
 | `direct-runtime-protocol-alias-reconfiguration` | unsupported | `--protocol-alias` values are startup-only and do not reload |
 | `live-hold-keepalive-countdowns` | unsupported | `hold_timer_now` / `keepalive_now` are never fabricated |

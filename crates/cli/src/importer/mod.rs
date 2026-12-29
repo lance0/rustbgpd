@@ -2,10 +2,13 @@
 //! for BIRD 2/3, FRR (vtysh running-config style), and `GoBGP` TOML
 //! configurations.
 //!
-//! The importer translates only the structural subset every BGP daemon
-//! shares: local AS, router-id, neighbors (address, remote AS,
-//! description), peer groups, address families, hold timers,
-//! max-prefix limits, and administrative-down state. It never guesses at policy: BIRD filters, FRR
+//! The importer translates a bounded structural subset: local AS, router-id,
+//! neighbors (address, remote AS, description), peer groups, route reflector
+//! clients and cluster ID, address families (FRR also VPN, labeled-unicast
+//! and EVPN), hold timers, graceful-restart settings and FRR timers,
+//! max-prefix limits and actions, administrative-down state, and BIRD
+//! route-server client and interpret-communities switches. It never guesses at
+//! policy: BIRD filters, FRR
 //! route-maps/prefix-lists, and `GoBGP` policy-definitions are listed —
 //! with source line numbers — in the import report for hand-translation
 //! to `.rpol`. Secrets are never imported: MD5/auth *presence* is
@@ -988,6 +991,11 @@ fn finish(
         &model,
         &neighbors,
     );
+    if format == SourceFormat::Bird {
+        model.route_server = neighbors
+            .iter()
+            .any(|neighbor| neighbor.bird_communities.rs_client == Some(true));
+    }
     let role = if model.route_server {
         Role::RouteServer
     } else if clients.is_empty() {

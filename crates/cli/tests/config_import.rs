@@ -141,17 +141,10 @@ fn bird_empty_channels_and_rr_client_on_are_recognized() {
             .config_toml
             .contains("route_reflector_client = true")
     );
-    assert!(
-        imported
-            .report
-            .skipped
-            .iter()
-            .all(|skip| !skip.stanza.ends_with("ipv4") && !skip.stanza.ends_with("ipv6"))
-    );
 }
 
 #[test]
-fn skipped_peer_roles_and_dynamic_ranges_identify_the_target_settings() {
+fn reflector_clients_translate_and_skipped_dynamic_ranges_name_the_target_settings() {
     let frr = "router bgp 65000\n\
                bgp router-id 192.0.2.10\n\
                neighbor DYN peer-group\n\
@@ -177,6 +170,13 @@ fn skipped_peer_roles_and_dynamic_ranges_identify_the_target_settings() {
             "{format:?}: {}",
             imported.config_toml
         );
+        if format == SourceFormat::Gobgp {
+            assert!(
+                imported.config_toml.contains("cluster_id = \"192.0.2.99\""),
+                "{}",
+                imported.config_toml
+            );
+        }
         let guidance = &imported
             .report
             .skipped
@@ -673,6 +673,21 @@ fn bird_template_interpret_communities_off_is_omitted_on_ibgp_member() {
         text.contains("BIRD interpret communities off relays NO_ADVERTISE to every neighbor"),
         "the source guidance about BIRD interpret communities must stay: {text}"
     );
+}
+
+#[test]
+fn bird_route_server_guide_requires_an_emitted_rs_client() {
+    let source = "router id 192.0.2.10;
+        template bgp base { local as 65000; rs client; rr client; }
+        protocol bgp edge from base { neighbor 192.0.2.1 as 65001; rs client off; }
+        protocol bgp core from base { neighbor 192.0.2.2 as 65000; }";
+    let result = import_source(SourceFormat::Bird, "bird.conf", source).unwrap();
+    assert!(!result.config_toml.contains("route_server_client"));
+    assert!(!result.config_toml.contains("rs_control_communities"));
+    assert_eq!(result.report.guide, "docs/cookbook/route-reflector.md");
+    let text = result.report.render_text();
+    assert!(!text.contains("origin validation communities"), "{text}");
+    assert!(!text.contains("OV_VALID"), "{text}");
 }
 
 #[test]
@@ -6090,6 +6105,26 @@ fn skipped_lines_name_the_setting_to_use() {
         ),
         (Frr, "bgp deterministic-med", "in any order of arrival"),
         (Frr, "no bgp enforce-first-as", "route_server_client"),
+        (
+            Frr,
+            "no neighbor 192.0.2.2 enforce-first-as",
+            "route_server_client",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 local-role rs-client",
+            "role = \"route_server_client\"",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 local-role rs-client strict-mode",
+            "strict_role = true",
+        ),
+        (
+            Frr,
+            "neighbor 192.0.2.2 local-role provider",
+            "role = \"provider\"",
+        ),
         (Frr, "no bgp reject-as-sets", "AS_SET as withdrawn"),
         (
             Frr,
@@ -6101,6 +6136,7 @@ fn skipped_lines_name_the_setting_to_use() {
             "bgp bestpath med confed missing-as-worst",
             "set MED 4294967295",
         ),
+        (Bird, "enforce first as off;", "route_server_client"),
         (
             Bird,
             "startup hold time 60;",
@@ -6200,6 +6236,25 @@ fn skipped_lines_name_the_setting_to_use() {
 }
 
 #[test]
+fn gobgp_route_server_secondary_route_names_path_hiding_choices() {
+    let source = one_peer(
+        SourceFormat::Gobgp,
+        "[neighbors.route-server.config]\nroute-server-client = true\nsecondary-route = true\n",
+    );
+    let report = import_source(SourceFormat::Gobgp, "go.toml", &source)
+        .unwrap()
+        .report;
+    assert_eq!(report.exit_code, 2);
+    let [skip] = report.skipped.as_slice() else {
+        panic!("expected one entry, got {:?}", report.skipped);
+    };
+    assert!(skip.stanza.ends_with("route-server"), "{:?}", skip);
+    for term in ["secondary-route", "per_client_best", "Add-Path"] {
+        assert!(skip.guidance.contains(term), "{}", skip.guidance);
+    }
+}
+
+#[test]
 fn settings_equal_to_rustbgpd_are_clean() {
     use SourceFormat::{Bird, Frr, Gobgp};
     for (format, lines) in [
@@ -6211,14 +6266,16 @@ fn settings_equal_to_rustbgpd_are_clean() {
              no neighbor 192.0.2.2 capability fqdn\n\
              no neighbor 192.0.2.2 capability software-version\n\
              neighbor 192.0.2.2 advertisement-interval 0\n\
-             neighbor 192.0.2.2 disable-addpath-rx\n",
+             neighbor 192.0.2.2 disable-addpath-rx\n\
+             neighbor 192.0.2.2 enforce-first-as\n",
         ),
         (
             Bird,
             "med metric;\npath metric on;\nigp metric off;\nprefer older off;\n\
              allow as sets off;\nenable route refresh on;\nenable enhanced route refresh;\n\
              enable extended messages yes;\nenable as4;\nrequire as4 no;\ncapabilities on;\n\
-             advertise hostname off;\nlong lived graceful restart off;\n",
+             advertise hostname off;\nlong lived graceful restart off;\n\
+             enforce first as on;\nenforce first as;\n",
         ),
         (
             Gobgp,

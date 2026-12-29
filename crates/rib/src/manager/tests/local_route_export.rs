@@ -872,6 +872,46 @@ pub(super) fn allowed_dataset_chain(
     (chain, handle)
 }
 
+fn community_dataset(tags: &[u32]) -> rustbgpd_policy::datasets::DatasetData {
+    use rustbgpd_policy::CommunityMatch;
+    use rustbgpd_policy::sets::CommunitySet;
+    rustbgpd_policy::datasets::DatasetData::Community(CommunitySet::new(
+        tags.iter()
+            .copied()
+            .map(|value| CommunityMatch::Standard { value }),
+    ))
+}
+
+/// rpol policy `p` accepting only routes carrying a community listed in
+/// the returned dataset.
+fn tagged_dataset_chain(
+    tags: &[u32],
+) -> (PolicyChain, Arc<rustbgpd_policy::datasets::DatasetHandle>) {
+    use rustbgpd_policy::datasets::{DatasetBindings, DatasetHandle, DatasetKind};
+    use rustbgpd_policy::sets::SetStore;
+
+    let handle = Arc::new(DatasetHandle::new(
+        "tagged",
+        DatasetKind::Community,
+        community_dataset(tags),
+    ));
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(&handle));
+    let compiled = rustbgpd_policy::rpol::RpolFile::parse(
+        "dataset community-set tagged\n\
+         policy p { term tagged { if route.communities in tagged { accept } } term rest { reject } }",
+    )
+    .unwrap()
+    .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
+    .unwrap()
+    .unwrap();
+    let chain = PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
+        "p".to_string(),
+        Arc::new(compiled),
+    )]);
+    (chain, handle)
+}
+
 /// Peers 10.0.0.2..=4 whose export chain accepts the local route only while
 /// it is listed in the returned dataset, and the route itself.
 fn dataset_walk_setup() -> (
@@ -1071,6 +1111,138 @@ fn explain_deny_label_names_the_deciding_term_across_a_dataset_refresh() {
         );
         assert_eq!(explain.deny_validation, ["rpki_invalid"], "peer {peer}");
     }
+}
+
+/// A source-scoped Add-Path explain runs its candidate rank walk under the
+/// same dataset pin that decided the shared export tail. The refresh denies
+/// the source after its permitted walk. An unpinned rank walk would find
+/// no rank for the source.
+#[test]
+fn add_path_source_explain_keeps_one_dataset_pin() {
+    use crate::manager::distribution::AFTER_EXPORT_EXPLAIN_WALK;
+
+    let (chain, handle) = allowed_dataset_chain(
+        "policy p { term listed { if route.prefix in allowed { accept } } term rest { reject } }",
+        true,
+    );
+    let (mut manager, _tx) = manager();
+    let peer = PeerId::from_addr(v4(1));
+    let _rx = peer_up(&mut manager, peer, ipv4_sendable(), Some(chain), 1, 64);
+    inject(&mut manager, local_route(v4_prefix(), 0));
+
+    let refresh = Arc::clone(&handle);
+    AFTER_EXPORT_EXPLAIN_WALK.set(Some(Box::new(move || {
+        refresh.refresh(allowed_dataset(false));
+    })));
+    let (reply, mut explained) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer,
+        prefix: v4_prefix(),
+        rd: None,
+        labeled: false,
+        source: Some(crate::update::RouteSourceIdentity {
+            peer: LOCAL_PEER,
+            path_id: 0,
+        }),
+        reply,
+    });
+    let explain = explained.try_recv().unwrap().unwrap();
+    assert!(AFTER_EXPORT_EXPLAIN_WALK.take().is_none());
+    assert_eq!(
+        explain.decision,
+        crate::update::ExplainDecision::Advertise,
+        "{:?}",
+        explain.reasons
+    );
+    assert_eq!(explain.path_id, 1);
+    assert_eq!(explain.route_peer, Some(LOCAL_PEER));
+    assert_eq!(explain.route_path_id, Some(0));
+    assert_eq!(explain.statements[0].term_name.as_deref(), Some("listed"));
+}
+
+/// The rank walk also keeps the old dataset when the refresh admits a
+/// higher-ranked sibling. Under the refreshed dataset the sibling would
+/// take the only Add-Path slot and push the source beyond `send_max`.
+#[test]
+fn add_path_source_rank_keeps_snapshot_when_dataset_admits_a_sibling() {
+    use crate::manager::distribution::AFTER_EXPORT_EXPLAIN_WALK;
+
+    let source_tag = 65_000 << 16 | 1;
+    let sibling_tag = 65_000 << 16 | 2;
+    let (chain, handle) = tagged_dataset_chain(&[source_tag]);
+    let (mut manager, _tx) = manager();
+    let add_path = PeerId::from_addr(v4(2));
+    let source = Ipv4Addr::new(10, 0, 0, 9);
+    let _add_path_rx = peer_up(&mut manager, add_path, ipv4_sendable(), Some(chain), 1, 64);
+    let _source_rx = peer_up(&mut manager, peer_v4(source), ipv4_sendable(), None, 0, 64);
+    let prefix = v4_prefix();
+    let Prefix::V4(p) = prefix else {
+        unreachable!()
+    };
+    let mut local = local_route(prefix, 0);
+    AttrSet::edit(&mut local.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![source_tag]));
+    });
+    inject(&mut manager, local);
+    let mut sibling = make_route_with_lp(p, source, 200);
+    AttrSet::edit(&mut sibling.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![sibling_tag]));
+    });
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(source),
+        session_id: 0,
+        announced: vec![sibling],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.adj_ribs_out[&add_path]
+            .get(&prefix, 1)
+            .map(|route| route.peer),
+        Some(LOCAL_PEER),
+        "the old snapshot exports only the local source at path 1"
+    );
+
+    let refresh = Arc::clone(&handle);
+    AFTER_EXPORT_EXPLAIN_WALK.set(Some(Box::new(move || {
+        refresh.refresh(community_dataset(&[source_tag, sibling_tag]));
+    })));
+    let (reply, mut explained) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer: add_path,
+        prefix,
+        rd: None,
+        labeled: false,
+        source: Some(crate::update::RouteSourceIdentity {
+            peer: LOCAL_PEER,
+            path_id: 0,
+        }),
+        reply,
+    });
+    let explain = explained.try_recv().unwrap().unwrap();
+    assert!(AFTER_EXPORT_EXPLAIN_WALK.take().is_none());
+    assert_eq!(
+        explain.decision,
+        crate::update::ExplainDecision::Advertise,
+        "{:?}",
+        explain.gates
+    );
+    assert_eq!(explain.path_id, 1);
+    assert_eq!(explain.route_peer, Some(LOCAL_PEER));
+    assert_eq!(explain.route_path_id, Some(0));
+    assert!(
+        explain
+            .gates
+            .iter()
+            .all(|step| step.code != "beyond_send_max"),
+        "{:?}",
+        explain.gates
+    );
 }
 
 fn prefix_at(octet: u8) -> Prefix {

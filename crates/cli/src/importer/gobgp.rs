@@ -323,6 +323,12 @@ struct Session {
     family_source: FamilySource,
 }
 
+const SECONDARY_ROUTE_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand; the importer does \
+     not enable transparent route serving. GoBGP secondary-route affects path \
+     hiding for route-server clients: review per_client_best = true (requires \
+     route_server_client = true) or Add-Path send by hand, and set \
+     rs_control_communities = false for transparent relay";
+
 fn session(
     model: &mut Model,
     source: &str,
@@ -390,17 +396,24 @@ fn session(
             ),
             "route-reflector" => route_reflector(model, source, label, val, &mut s),
             "route-server" => {
-                model.route_server |= val
-                    .get("config")
-                    .and_then(|config| config.get("route-server-client"))
-                    .and_then(toml::Value::as_bool)
-                    == Some(true);
+                let enabled = |key: &str| {
+                    val.get("config")
+                        .and_then(|config| config.get(key))
+                        .and_then(toml::Value::as_bool)
+                        == Some(true)
+                };
+                model.route_server |= enabled("route-server-client");
+                let guidance = if enabled("secondary-route") {
+                    SECONDARY_ROUTE_GUIDANCE
+                } else {
+                    super::RS_GUIDANCE
+                };
                 skip_key(
                     model,
                     source,
                     &format!("[{header}.route-server"),
                     &format!("{label}: route-server"),
-                    super::RS_GUIDANCE,
+                    guidance,
                 );
             }
             "add-paths" => skip_key(

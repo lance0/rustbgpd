@@ -531,6 +531,7 @@ fn matches_rustbgpd(words: &[&str]) -> bool {
                 | ["enable", "extended", "messages"]
                 | ["enable", "as4"]
                 | ["capabilities"]
+                | ["enforce", "first", "as"]
         )
     } else {
         matches!(
@@ -602,6 +603,10 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
         ] => "rustbgpd always offers this capability and cannot require it",
         ["capabilities", ..] => "rustbgpd always sends capabilities",
         ["advertise" | "require", "hostname", ..] => "rustbgpd does not send or require a hostname",
+        ["enforce", "first", "as", ..] => {
+            "rustbgpd treats an eBGP route with another first AS as withdrawn; only role = \
+             \"route_server_client\", for a session to a route server, turns this check off"
+        }
         ["flow4" | "flow6", ..] => FLOWSPEC_GUIDANCE,
         _ => GENERIC_GUIDANCE,
     }
@@ -825,9 +830,6 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
              keepalive as hold_time/3",
             scope(&acc)
         ));
-    }
-    if acc.communities.rs_client == Some(true) {
-        model.route_server = true;
     }
     if acc.template {
         model.groups.push(Group {

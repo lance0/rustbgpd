@@ -1031,7 +1031,17 @@ mod tests {
         for subtype in [6, 9, 12, 99] {
             let mut mixed = sample_dump();
             mixed.extend(mrt_record(subtype, &[0xab; 10]));
-            assert!(matches!(parse_mrt(&mixed), Err(e) if e.contains("unsupported TABLE_DUMP_V2")));
+            let dump = write_dump(&mixed);
+            let result = run(&opts(dump.path(), "adj-rib-out-capture"));
+            assert!(
+                result
+                    .as_ref()
+                    .unwrap_err()
+                    .contains("unsupported TABLE_DUMP_V2")
+            );
+            let mut output = Vec::new();
+            assert_eq!(emit_mrt_snapshot(result, &mut output), EXIT_REFUSED);
+            assert_eq!(output, b"");
         }
     }
 

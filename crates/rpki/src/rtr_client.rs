@@ -1405,15 +1405,15 @@ impl RtrClient {
     /// leaves undelivered data's deadline on the previously delivered data;
     /// and the assignment still comes first, so delivered data always has a
     /// deadline. The expire observer, the only foreign code, runs before any
-    /// of the state below changes. Returns the expiry instant, which travels
-    /// with the update so the manager can enforce it for data it holds.
+    /// of the state below changes. Return both instants from the same clock
+    /// sample so the reported lifetime excludes logging and observer work.
     fn commit_end_of_data(
         &mut self,
         (refresh, retry, expire): (u32, u32, u32),
         held_records: usize,
         session_id: u16,
         serial: u32,
-    ) -> TokioInstant {
+    ) -> (Instant, TokioInstant) {
         self.apply_eod_timers(refresh, retry, expire);
         self.held_records = held_records;
         let now = TokioInstant::now();
@@ -1429,7 +1429,7 @@ impl RtrClient {
             serial,
             full_table_due: false,
         });
-        expires_at
+        (now.into_std(), expires_at)
     }
 
     /// Clamp one End of Data timer to its §6 maximum, warning with both
@@ -2020,9 +2020,8 @@ impl RtrClient {
                                 charge.release_withdrawn();
                             }
                             let aspa_count = aspa_announced.len() + aspa_withdrawn.len();
-                            let accepted_at = Instant::now();
                             let version = self.negotiated_version;
-                            let mut update = if is_reset {
+                            if is_reset {
                                 info!(
                                     server = %self.config.server_addr,
                                     serial,
@@ -2030,19 +2029,6 @@ impl RtrClient {
                                     aspa_records = aspa_announced.len(),
                                     "RTR full table received"
                                 );
-                                EnhancedVrpUpdate::Full {
-                                    server: self.config.server_addr,
-                                    entries: std::mem::take(&mut announced),
-                                    aspa_records: std::mem::take(&mut aspa_announced),
-                                    charge,
-                                    version,
-                                    session_id,
-                                    serial,
-                                    accepted_at,
-                                    // Set once the End of Data is
-                                    // committed, below.
-                                    expires_at: TokioInstant::now(),
-                                }
                             } else {
                                 info!(
                                     server = %self.config.server_addr,
@@ -2053,22 +2039,7 @@ impl RtrClient {
                                     aspa_withdrawn = aspa_withdrawn.len(),
                                     "RTR incremental update received"
                                 );
-                                EnhancedVrpUpdate::Incremental {
-                                    server: self.config.server_addr,
-                                    announced: std::mem::take(&mut announced),
-                                    withdrawn: std::mem::take(&mut withdrawn),
-                                    aspa_announced: std::mem::take(&mut aspa_announced),
-                                    aspa_withdrawn: std::mem::take(&mut aspa_withdrawn),
-                                    charge,
-                                    version,
-                                    session_id,
-                                    serial,
-                                    accepted_at,
-                                    // Set once the End of Data is
-                                    // committed, below.
-                                    expires_at: TokioInstant::now(),
-                                }
-                            };
+                            }
                             if aspa_count > 0 {
                                 debug!(
                                     server = %self.config.server_addr,
@@ -2077,13 +2048,39 @@ impl RtrClient {
                             }
 
                             check_deadlines()?;
-                            let expires_at = self.commit_end_of_data(
+                            let (accepted_at, expires_at) = self.commit_end_of_data(
                                 (refresh, retry, expire),
                                 held_records,
                                 session_id,
                                 serial,
                             );
-                            update.set_expires_at(expires_at);
+                            let update = if is_reset {
+                                EnhancedVrpUpdate::Full {
+                                    server: self.config.server_addr,
+                                    entries: announced,
+                                    aspa_records: aspa_announced,
+                                    charge,
+                                    version,
+                                    session_id,
+                                    serial,
+                                    accepted_at,
+                                    expires_at,
+                                }
+                            } else {
+                                EnhancedVrpUpdate::Incremental {
+                                    server: self.config.server_addr,
+                                    announced,
+                                    withdrawn,
+                                    aspa_announced,
+                                    aspa_withdrawn,
+                                    charge,
+                                    version,
+                                    session_id,
+                                    serial,
+                                    accepted_at,
+                                    expires_at,
+                                }
+                            };
                             self.send_enhanced(update).await;
                             return Ok(());
                         }
@@ -7088,8 +7085,8 @@ mod tests {
     }
 
     /// 8210bis §7/§12: a malformed Prefix frame is classified by the version
-    /// guard first. On a negotiated-v2 session a v1 frame gets code 8 (or
-    /// code 4 for an unknown version) and retains the held data; only a
+    /// guard first. After v2 negotiation, any other version gets code 8
+    /// and retains the held data, even an unknown version. Only a
     /// frame at the negotiated version is flush-worthy corrupt Prefix data.
     #[tokio::test]
     async fn wrong_version_malformed_prefix_uses_version_error_and_retains() {
@@ -7509,7 +7506,7 @@ mod tests {
 
     /// The listed expire is the one the held data has, not the configured one:
     /// a serial query answered by a new End of Data moves it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_inventory_lists_the_expire_from_the_last_end_of_data() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7520,7 +7517,8 @@ mod tests {
         let client_handle = tokio::spawn(client.run());
         let listed = async || {
             let row = queries.list().await.unwrap().rows.remove(0);
-            row.accepted.map(|data| data.effective_expire_seconds)
+            row.accepted
+                .map(|data| (data.age_seconds, data.effective_expire_seconds))
         };
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -7528,12 +7526,14 @@ mod tests {
         assert_eq!(listed().await, None);
         write_pdus(&mut stream, &timed_table(100, &[1], 5, 7200)).await;
         table_rx.recv().await.unwrap();
-        assert_eq!(listed().await, Some(Some(7200)));
+        assert_eq!(listed().await, Some((0, Some(7200))));
+        tokio::time::advance(Duration::from_secs(17)).await;
+        assert_eq!(listed().await, Some((17, Some(7200))));
 
         notify_and_expect_serial_query(&mut stream, 101, 100).await;
         write_pdus(&mut stream, &timed_table(101, &[2], 5, 1800)).await;
         table_rx.recv().await.unwrap();
-        assert_eq!(listed().await, Some(Some(1800)));
+        assert_eq!(listed().await, Some((0, Some(1800))));
 
         client_handle.abort();
         manager.abort();

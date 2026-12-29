@@ -1391,10 +1391,9 @@ impl PeerSession {
     /// the same gates as [`Self::eligible_unicast_announcements`]
     /// (negotiated family, IPv4-MP IPv6 next hop only with Extended Next
     /// Hop, no body NLRI on a
-    /// scoped link-local session). `body_next_hop` is the value the
-    /// body-NLRI import loop evaluates: the decoded wire `NEXT_HOP`
-    /// when present, else the session's own address — which is
-    /// self-consistent by definition. Runs before import policy can
+    /// scoped link-local session). For body announcements, validation
+    /// already required the wire `NEXT_HOP` passed as `body_next_hop`.
+    /// Runs before import policy can
     /// rewrite anything, so a policy rewrite can never launder an
     /// unauthorized wire value (ADR-0107 §3).
     fn next_hop_ownership_violation(

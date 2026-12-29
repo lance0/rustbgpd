@@ -779,7 +779,7 @@ fn matches_rustbgpd(words: &[&str]) -> bool {
                 ..
             ]
             | ["neighbor", _, "advertisement-interval", "0"]
-            | ["neighbor", _, "disable-addpath-rx"]
+            | ["neighbor", _, "disable-addpath-rx" | "enforce-first-as"]
     )
 }
 
@@ -789,7 +789,7 @@ fn bgp_guidance(words: &[&str]) -> &'static str {
         ["bgp", "deterministic-med"] => {
             "rustbgpd compares MED across all neighboring ASes, in any order of arrival"
         }
-        ["no", "bgp", "enforce-first-as"] => {
+        ["no", "bgp", "enforce-first-as"] | ["no", "neighbor", _, "enforce-first-as"] => {
             "rustbgpd treats an eBGP route with another first AS as withdrawn; only role = \
              \"route_server_client\", for a session to a route server, turns this check off"
         }
@@ -1150,13 +1150,29 @@ fn neighbor_line(
             model.route_server = true;
             skip(model, line, text.to_owned(), RS_CLIENT);
         }
-        ["local-role", "rs-server", "strict-mode"] => {
-            model.route_server = true;
-            skip(model, line, text.to_owned(), RS_STRICT);
+        ["local-role", role, "strict-mode"] => {
+            let guidance = local_role_guidance(role, true);
+            if *role == "rs-server" {
+                model.route_server = true;
+            }
+            skip(
+                model,
+                line,
+                text.to_owned(),
+                guidance.as_deref().unwrap_or(GENERIC_GUIDANCE),
+            );
         }
-        ["local-role", "rs-server"] => {
-            model.route_server = true;
-            skip(model, line, text.to_owned(), RS_ROLE);
+        ["local-role", role] => {
+            let guidance = local_role_guidance(role, false);
+            if *role == "rs-server" {
+                model.route_server = true;
+            }
+            skip(
+                model,
+                line,
+                text.to_owned(),
+                guidance.as_deref().unwrap_or(GENERIC_GUIDANCE),
+            );
         }
         ["capability", "fqdn" | "software-version", ..] => skip(
             model,
@@ -1258,10 +1274,27 @@ const GRACEFUL_SHUTDOWN: &str = "use `rbgp gshut` (--all or --neighbor) at run t
 const RR_ROUTE_MAP: &str = "hand-translate to .rpol; see docs/reference/rpol-language.md. FRR \
     ignores this map's attribute changes on routes reflected between iBGP peers, while rustbgpd \
     applies them; limit those changes to routes with route-type other than internal";
-const RS_STRICT: &str = "set role = \"route_server\" and strict_role = true before enabling \
-    exports; otherwise a peer without a Role can establish";
-const RS_ROLE: &str = "set role = \"route_server\" before enabling exports; keep strict_role \
-    = false to allow peers without a Role";
+
+/// FRR's `local-role` spelling to the rustbgpd `role` setting.
+fn local_role_guidance(role: &str, strict: bool) -> Option<String> {
+    let target = match role {
+        "provider" | "customer" | "peer" => role,
+        "rs-server" => "route_server",
+        "rs-client" => "route_server_client",
+        _ => return None,
+    };
+    Some(if strict {
+        format!(
+            "set role = \"{target}\" and strict_role = true before enabling exports; otherwise a \
+             peer without a Role can establish"
+        )
+    } else {
+        format!(
+            "set role = \"{target}\" before enabling exports; keep strict_role = false to allow \
+             peers without a Role"
+        )
+    })
+}
 
 /// Translate `neighbor <peer> maximum-prefix <limit> [rest...]` for v4/v6 AFs.
 fn apply_maximum_prefix(

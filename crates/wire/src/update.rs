@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(parsed.attributes, attrs);
     }
     #[test]
-    fn build_ipv4_mp_mode_omits_body_nlri() {
+    fn ipv4_mp_reach_round_trips_with_an_ipv6_next_hop() {
         use crate::attribute::{AsPath, AsPathSegment, MpReachNlri, Origin};
         use std::net::{IpAddr, Ipv6Addr};
         let announced = [entry(Ipv4Prefix::new(

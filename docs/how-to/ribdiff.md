@@ -11,8 +11,9 @@ the route-server shadow trial: run both stacks against the same members,
 export the incumbent's advertised view, and prove the views match before
 cutover ([cookbook/route-server-migration.md](../cookbook/route-server-migration.md)).
 
-`diff advertised` is strictly read-only (`ListNeighbors` +
-`ListAdvertisedRoutes` are its only RPCs). `diff snapshots` compares two
+`diff advertised` needs read access to `ListNeighbors`, `GetGlobal` and
+`ListAdvertisedRoutes`. It uses the local ASN from `GetGlobal` to decide
+how to compare `LOCAL_PREF`. `diff snapshots` compares two
 offline captures without connecting to a daemon. Both are fail-closed: **equality is never asserted
 from incomplete, truncated, over-limit, or malformed input.**
 
@@ -66,7 +67,9 @@ cluster ID.
 The snapshot schema's flat AS_PATH representation remains a limitation;
 this command does not recover AS_SET structure lost by a producer.
 
-Options are `--max-routes` (4,000,000 per input), `--max-input-bytes`
+Use `--family vpnv4`, `--family vpnv6` or `--family evpn` to require
+coverage of that family in both captures, even for empty tables.
+Other options are `--max-routes` (4,000,000 per input), `--max-input-bytes`
 (1 GiB per input), `--detail` (20 human difference rows), and `--json`.
 Both route sets are held in memory within those bounds; lower the limits for
 smaller capture hosts. The [RR comparison prerequisites](../cookbook/route-server-migration.md#route-reflector-snapshot-comparison)
@@ -116,7 +119,10 @@ sources and cluster ID.
                --family "$family" --generation 7 > "$side.$family.ndjson"
        done
        rbgp diff snapshots "old.$family.ndjson" "new.$family.ndjson" \
-           --family "$family" || status=$?
+           --family "$family" || {
+               status=$?
+               if (( status != 1 )); then exit "$status"; fi
+           }
    done
    exit "$status"
    ```
@@ -146,8 +152,11 @@ reflector sends a route back with the client's own ORIGINATOR_ID, the
 report says so. The client should discard that route, but it still counts
 as a difference.
 
-The converter refuses EVPN Add-Path, other EVPN route types, AS_SET, dual
-next hops, malformed UPDATEs and input over 1 GiB. It cannot see UPDATEs
+The converter refuses EVPN Add-Path, AS_SET, dual next hops, malformed
+UPDATEs and input over 1 GiB. For EVPN comparisons it accepts only types
+1–5. A VPN comparison ignores decoded EVPN routes, including type 6, but
+an unrecognized EVPN route type stops conversion even when comparing VPN
+routes from the same session. The converter cannot see UPDATEs
 sent after the capture ends. The live command, vendor JSON helpers and
 labeled unicast cannot supply this comparison. A table of one million
 VPNv4 routes took about 400 MB to convert and 3.3 GB to compare.
@@ -166,7 +175,7 @@ two unicast files, which carry no evidence of that family.
 | 0 | Both inputs complete, no semantic differences |
 | 1 | Both inputs complete, differences found (listed in the report) |
 | 2 | Incomplete / malformed / stale / mixed-generation / unsupported / over-limit input, or an operational error — equality refused |
-| 64 | Parser or usage error, such as an unknown flag or a missing argument — nothing was compared. An invalid `--neighbor` or `--family` exits `2` |
+| 64 | Parser or usage error, including an invalid `--family` for `diff snapshots` or `from-bgp`, or an invalid `--neighbor` for `from-bgp`. `diff advertised`, `from-mrt` and `from-bmp` check neighbor addresses after parsing and exit `2` for invalid addresses. |
 
 ## Live comparison flags
 
@@ -179,7 +188,7 @@ two unicast files, which carry no evidence of that family.
 | `--max-routes <N>` | 4,000,000 | Maximum retained routes per side; exceeding refuses the comparison |
 | `--max-input-bytes <N>` | 1 GiB | Maximum snapshot bytes read; exceeding refuses the comparison |
 | `--detail <N>` | 20 | Maximum difference rows in human output (`--json` is always complete) |
-| `--deadline <SECS>` | 120 | Aggregate live-query budget, started after bounded local snapshot parsing and shared by neighbor discovery plus every advertised-route page; expiry refuses the comparison |
+| `--deadline <SECS>` | 120 | Aggregate live-query budget after local snapshot parsing, shared by neighbor discovery, the local ASN lookup and every advertised-route page; expiry refuses the comparison |
 | `--json` | off | Full machine-readable report (`rbgp-ribdiff/1` schema) |
 
 When exactly one family is selected, the live request sends that concrete
@@ -220,9 +229,10 @@ Live-source limitations (also printed in every `diff advertised` report):
   `set next-hop self`), and the `GRACEFUL_SHUTDOWN` community added by
   `rbgp gshut` are attached on the wire only. A BMP `rib_out_post` capture
   carries them; the live side does not. An export `set next-hop <ip>` is
-  applied to the stored route and is visible. The live side still shows a
-  learned MED and non-transitive extended communities that are not sent to an
-  eBGP neighbor that is not a route-server client.
+  applied to the stored route and is visible. For ordinary eBGP, the live
+  view can show a learned MED and non-transitive extended communities that
+  the encoder removes. It sends a MED set by export policy and keeps those
+  communities if `send_non_transitive_extended_communities = true`.
 - **Update groups**: a peer sharing an update group has no stored per-peer
   Adj-RIB-Out. Its live view is synthesized from the group table minus its
   own-sourced routes, exact-export rejections, and outbound prefix-limit
@@ -257,12 +267,14 @@ Live-source limitations (also printed in every `diff advertised` report):
   `total_count` drift between pages, and a fetched count that differs from the
   server's `total_count` (exit 2). A daemon that omits the version is too old
   for a consistency-fenced diff; upgrade rustbgpd to v0.63.0 or newer.
-- `--max-routes` and `--max-input-bytes` are enforced before buffering,
-  on both sides (exit 2). The live route ceiling is one aggregate count across
-  all returned rows from all requested peers, including defensively discarded
-  rows from a family the daemon should have filtered.
+- Exceeding either limit stops the comparison (exit 2). `--max-routes`
+  counts all rows returned across all requested peers, including rows from
+  a family the daemon should have filtered. `--max-input-bytes` bounds the
+  bytes read from each snapshot. In a live comparison it also limits the
+  estimated size of retained routes on each side per peer, not the total
+  bytes transferred over gRPC.
 - `--deadline` starts only after the bounded local snapshot parse completes.
-  One absolute cutoff then covers `ListNeighbors` and every
+  One absolute cutoff then covers `ListNeighbors`, `GetGlobal` and every
   `ListAdvertisedRoutes` page across all requested peers; time spent in an
   earlier RPC or page reduces what remains for every later one. Expiry, zero
   budget, or a value outside the monotonic clock's range exits 2 without
@@ -325,8 +337,9 @@ duplicates; multiplicity is compared):
 - `origin`: 0 = IGP, 1 = EGP, 2 = INCOMPLETE. Omit when absent.
 - `as_path`: flat ASN list (compared as one `AS_SEQUENCE`). Omit or `[]`
   for an empty path.
-- `med`, `local_pref`: omit when the attribute is absent — absent and 0
-  are distinct in the comparison.
+- `med`, `local_pref`: omit an absent attribute. Offline comparisons
+  distinguish absence from zero. Live comparisons ignore eBGP `local_pref`
+  and treat an absent iBGP `local_pref` as 100.
 - `communities`: `"ASN:value"` strings (well-known aliases like
   `NO_EXPORT` accepted) or raw u32 values.
 - `extended_communities`: strings in the

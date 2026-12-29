@@ -691,6 +691,32 @@ fn optional_non_transitive_attributes_are_compared() {
 }
 
 #[test]
+fn ignored_attribute_does_not_hide_mp_end_of_rib() {
+    let dir = tempfile::tempdir().unwrap();
+    let eor = "ffffffffffffffffffffffffffffffff001d0200000006800f03000180";
+    // AIGP is an optional non-transitive attribute the decoder skips.
+    let attrs = "801a0b01000b000000000000000a800f03000180";
+    let input = append(&SESSION.replace(eor, ""), attrs);
+    let out = from_bgp(dir.path(), &input, "vpnv4");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!out.stdout.is_empty());
+}
+
+#[test]
+fn invalid_mp_next_hop_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = SESSION.replace(
+        "0001800c0000000000000000c0000214",
+        "0001800c000000000000000000000000",
+    );
+    let out = from_bgp(dir.path(), &input, "vpnv4");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid NEXT_HOP"), "{stderr}");
+}
+
+#[test]
 fn ignored_evpn_withdrawal_is_not_end_of_rib() {
     let dir = tempfile::tempdir().unwrap();
     let eor = "ffffffffffffffffffffffffffffffff001d0200000006800f03001946";

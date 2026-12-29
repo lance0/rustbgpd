@@ -843,8 +843,11 @@ fn unmatched_community_lists_stop_formatting_at_the_byte_limit() {
         communities: &route,
         ..plain_ctx(v4_prefix([10, 0, 0, 0], 24))
     };
+    // Count one walk. An unrelated dataset publication can retry an
+    // unpinned trace, even though this chain uses no datasets.
+    let [frame] = crate::eval::PinnedFrame::pin_all([chain.compiled()]);
     FORMATTED_COMMUNITIES.set(0);
-    let trace = explain_chain_statements(Some(&chain), &ctx);
+    let trace = crate::explain_chain_statements_pinned(Some(&chain), &ctx, Some(&frame));
     let line = &trace.steps[0].unmatched_statements[0];
     assert!(
         line.starts_with("statement 0: community [1:34464, "),

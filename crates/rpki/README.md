@@ -41,8 +41,10 @@ newer. Release-by-release crate changes are recorded in the
   The client keeps the cache's last accepted data and sends a Reset Query
   next. Data queued for or held by
   `VrpManager` stays charged until the manager replaces or removes it.
-  Starting with `0.3.1`, `RtrClient::new` bounds the configured timers to RFC
-  8210 §6 and logs a warning when it changes one: a zero `refresh_interval` or
+  Starting with `0.3.1`, `RtrClient::new` checks the configured timers
+  and logs a warning when it changes one. The constructor sets no upper bound
+  on refresh; End of Data keeps it below the expiry interval before first use.
+  A zero `refresh_interval` or
   `retry_interval` becomes 1 second, a zero `expire_interval` or
   `max_expire_interval` becomes 600 seconds, and either expire value above
   172800 seconds is capped there. A non-zero expire value below 600 seconds is
@@ -211,7 +213,10 @@ Starting with `0.3.0`, these public enums have explicit evolution contracts:
 `RtrClientConfig` are `#[non_exhaustive]` starting with `0.13.0`: include `..`
 when destructuring. Build a configuration with `RtrClientConfig::new`, then
 assign any other field. The three update types and the snapshot also have a
-`new`; the cache state types come only from `CacheQueryHandle::list`.
+`new`; the cache state types have no public constructor. `CacheState` and
+`CacheList` are returned only by `CacheQueryHandle::list`, and
+`VrpManager::with_record_observer` passes `Option<AcceptedCacheState>` to its
+observer.
 
 The four attributes are on enums, not their variants. Existing unit, tuple,
 and struct variants remain directly constructible, with the same field access.

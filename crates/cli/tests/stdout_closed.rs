@@ -100,7 +100,8 @@ fn doctor_writes_its_bundle_when_stdout_is_closed() {
     // A remote daemon adds a line that is not a check.
     let remote = "http://rustbgpd.invalid:50051";
     for (daemon, json) in [(&*absent, false), (&absent, true), (remote, false)] {
-        let bundle = directory.path().join("bundle.tar.gz");
+        let output_dir = tempfile::tempdir().unwrap();
+        let bundle = output_dir.path().join("bundle.tar.gz");
         let (reader, writer) = UnixStream::pair().unwrap();
         drop(reader);
         let writer: OwnedFd = writer.into();

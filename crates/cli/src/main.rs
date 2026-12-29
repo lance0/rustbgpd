@@ -978,15 +978,16 @@ enum ConfigAction {
     ///
     /// Deliberately bounded structural importer: translates local AS,
     /// router-id, neighbors (address, remote AS, description), peer
-    /// groups, address families, hold timers, max-prefix limits, and
-    /// administrative-down state (`admin_down`). Routing POLICY IS NEVER translated — BIRD filters, FRR
+    /// groups, address families, hold timers, graceful restart, max-prefix
+    /// limits, route reflector clients, cluster IDs, administrative-down
+    /// state (`admin_down`) and BIRD route-server client settings.
+    /// Routing POLICY IS NEVER translated — BIRD filters, FRR
     /// route-maps/prefix-lists, and GoBGP policy-definitions are listed,
     /// with source line numbers, in the import report (stderr; stdout
     /// with --json) for hand-translation to .rpol. Secrets are never
     /// imported: MD5/auth presence is flagged instead. Runs locally, no
     /// daemon needed. Validate the result with `rustbgpd --check`, then
-    /// follow docs/cookbook/route-server-migration.md (shadow trial,
-    /// `rbgp diff advertised`) before carrying traffic.
+    /// follow the migration guide named in the report before carrying traffic.
     #[command(after_help = "Exit codes:\n  \
         0  clean full structural translation (no warnings or skips)\n  \
         1  error (unreadable source, unrecognized format, parse failure)\n  \
@@ -1171,7 +1172,9 @@ enum PolicyAction {
     /// announced, so it needs retain_pre_policy and a complete family in
     /// `rib received <addr> --pre-policy`. Policy chains only: native egress
     /// steps (split horizon, iBGP/RR rules, RS control communities, OTC,
-    /// NO_EXPORT) apply to neither side. Read-only. The daemon stops a walk after
+    /// NO_EXPORT, NO_ADVERTISE, ORF, family negotiation, LLGR restrictions
+    /// and conditional advertisements) apply to neither side. Read-only.
+    /// The daemon stops a walk after
     /// 60 s, as for `policy test`. Exit codes: 0 ran, 1 compile diagnostics.
     Compare {
         /// Path to the candidate `.rpol` file
@@ -1665,9 +1668,9 @@ enum DiffAction {
         detail: usize,
 
         /// Aggregate wall-clock budget for the live query phase, starting
-        /// after bounded local snapshot parsing and shared by neighbor
-        /// discovery and every advertised-route page; expiry refuses the
-        /// comparison (exit 2)
+        /// after bounded local snapshot parsing and shared by ListNeighbors,
+        /// GetGlobal and every ListAdvertisedRoutes page; expiry refuses
+        /// the comparison (exit 2)
         #[arg(long, default_value_t = 120)]
         deadline: u64,
     },
@@ -1716,7 +1719,12 @@ enum SnapshotAction {
     ///
     /// Capture both OPENs through End-of-RIB. See docs/how-to/ribdiff.md
     /// for the five tab-separated TCP fields and capture command.
-    #[command(name = "from-bgp")]
+    #[command(
+        name = "from-bgp",
+        after_help = "Exit codes:\n  \
+        0  snapshot emitted on stdout\n  \
+        2  incomplete, malformed, over-limit or unreadable capture (nothing emitted)"
+    )]
     Session {
         /// Ordered TCP payload rows for one session
         #[arg(value_hint = clap::ValueHint::FilePath)]
@@ -7836,10 +7844,14 @@ mod tests {
                 command = command.find_subcommand_mut(name).unwrap();
             }
             if path.ends_with("...") {
-                command = command.find_subcommand_mut("from-mrt").unwrap();
+                for converter in command.get_subcommands_mut() {
+                    let help = converter.render_long_help().to_string();
+                    assert!(help.contains("Exit codes"), "{path}: {help}");
+                }
+            } else {
+                let help = command.render_long_help().to_string();
+                assert!(help.contains("Exit codes"), "{path}: {help}");
             }
-            let help = command.render_long_help().to_string();
-            assert!(help.contains("Exit codes"), "{path}: {help}");
         }
     }
 
@@ -7898,8 +7910,8 @@ mod tests {
         assert!(
             normalized.contains(
                 "Aggregate wall-clock budget for the live query phase, starting after bounded \
-                 local snapshot parsing and shared by neighbor discovery and every \
-                 advertised-route page"
+                 local snapshot parsing and shared by ListNeighbors, GetGlobal and every \
+                 ListAdvertisedRoutes page"
             ),
             "deadline help was: {help}"
         );

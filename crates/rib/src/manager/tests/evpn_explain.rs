@@ -138,6 +138,7 @@ fn exact_evpn_explain_runs_each_export_stop_in_live_order() {
         "source_peer",
         "ibgp_split_horizon",
         "policy_denied",
+        "rfc8212_missing_export_policy",
         "no_advertise_policy_suppressed",
     ] {
         let (mut manager, mut out, mut route) = fixture();
@@ -187,6 +188,11 @@ fn exact_evpn_explain_runs_each_export_stop_in_live_order() {
             }
             "policy_denied" => {
                 manager.export_chains.insert(TARGET, Some(policy("reject")));
+            }
+            "rfc8212_missing_export_policy" => {
+                manager
+                    .export_chains
+                    .insert(TARGET, Some(super::export_explain::missing_export_policy()));
             }
             "no_advertise_policy_suppressed" => {
                 manager

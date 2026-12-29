@@ -103,8 +103,8 @@ sudo install -d -m 0700 -o rustbgpd -g rustbgpd /var/lib/rustbgpd/ixp-manager
 ```
 
 Store the API key there as `api-key`, owned by `rustbgpd` with mode `0600`.
-The renderer requires a regular, non-symlink capture with the same owner
-and mode. Fetch into a new file and replace `router.json` only on success:
+The renderer requires a regular, non-symlink capture with mode `0600`. Fetch
+into a new file and replace `router.json` only on success:
 
 ```console
 sudo -u rustbgpd sh -ec '
