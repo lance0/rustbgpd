@@ -615,7 +615,7 @@ connect-retry = 1
     def received(self, family):
         reply = self.rpc(
             "RibService/ListFlowSpecRoutes",
-            {"afiSafi": ENUMS[family], "receivedPeerAddress": self.addresses["peer"]},
+            {"afiSafi": ENUMS[family], "receivedPeerAddress": self.addresses["peer"], "pageSize": 1000},
         )
         need(reply.get("receivedView") is True, "received view not acknowledged")
         return reply.get("receivedRoutes", [])
@@ -768,7 +768,7 @@ connect-retry = 1
             "offset-local.json",
             self.rpc(
                 "RibService/ListFlowSpecRoutes",
-                {"afiSafi": ENUMS[14], "receivedPeerAddress": "0.0.0.0"},
+                {"afiSafi": ENUMS[14], "receivedPeerAddress": "0.0.0.0", "pageSize": 1000},
             ),
         )
 

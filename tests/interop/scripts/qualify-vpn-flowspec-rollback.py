@@ -193,7 +193,7 @@ enforcement = "tier"
                 snapshots = []
                 for kind, method, body in (
                     ("leases", "InjectionService/ListInjectionLeases", {}),
-                    ("routes", "RibService/ListFlowSpecRoutes", {"receivedPeerAddress": "0.0.0.0"}),
+                    ("routes", "RibService/ListFlowSpecRoutes", {"receivedPeerAddress": "0.0.0.0", "pageSize": 1000}),
                 ):
                     response = call(f"{label}-{kind}", method, body)
                     require(response.returncode == 0, label, f"{kind} snapshot read failed")
@@ -267,7 +267,7 @@ enforcement = "tier"
                         (
                             vpn_family,
                             "ListFlowSpecRoutes",
-                            {"afiSafi": global_family, "receivedPeerAddress": "0.0.0.0"},
+                            {"afiSafi": global_family, "receivedPeerAddress": "0.0.0.0", "pageSize": 1000},
                             None,
                         ),
                         (

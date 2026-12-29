@@ -154,7 +154,7 @@ def _observe(lab, calls):
     path = route.injection_owner if route else ''
     best = rs.ListBestRoutes(pb.ListRoutesRequest(afi_safi=V4), timeout=5)
     assert not best.next_page_token and [(r.prefix, r.prefix_length, r.peer_address, r.next_hop) for r in best.routes] == ([(PATH[0], PATH[1], LOCAL, '192.0.2.1')] if path else [])
-    fsr = rs.ListFlowSpecRoutes(pb.ListFlowSpecRequest(afi_safi=FS, received_peer_address=LOCAL), timeout=5)
+    fsr = rs.ListFlowSpecRoutes(pb.ListFlowSpecRequest(afi_safi=FS, received_peer_address=LOCAL, page_size=1000), timeout=5)
     assert fsr.received_view and not fsr.advertised_view and len(fsr.received_routes) <= 1
     entry = fsr.received_routes[0] if fsr.received_routes else None
     flow_route = entry.route if entry else None
@@ -165,7 +165,7 @@ def _observe(lab, calls):
         assert flow_route.actions[0].traffic_rate.rate == 0.0 and flow_route.HasField('lease_generation') and flow_route.HasField('lease_remaining_ms')
         assert owner in by_owner and generation(flow_route.lease_generation) == by_owner[owner] and flow_route.lease_remaining_ms > 0
     flow = flow_route.injection_owner if flow_route else ''
-    loc_fs = rs.ListFlowSpecRoutes(pb.ListFlowSpecRequest(afi_safi=FS), timeout=5)
+    loc_fs = rs.ListFlowSpecRoutes(pb.ListFlowSpecRequest(afi_safi=FS, page_size=1000), timeout=5)
     assert len(loc_fs.routes) == int(bool(flow)) and all(r.peer_address == LOCAL and flow_parts(r)[0][:2] == (1, FLOW) for r in loc_fs.routes)
     for owner, gen in by_owner.items():
         keys = ins.ListLeasedKeys(pb.ListLeasedKeysRequest(owner=owner), timeout=5)
@@ -230,7 +230,7 @@ def _observe(lab, calls):
         ads = rs.ListAdvertisedRoutes(pb.ListRoutesRequest(neighbor_address=addr, afi_safi=V4), timeout=5)
         assert not ads.next_page_token and len(ads.routes) == want_v4 and (not want_v4 or (ads.routes[0].prefix, ads.routes[0].prefix_length, ads.routes[0].next_hop) == (PATH[0], PATH[1], '192.0.2.1'))
         if 'ipv4_flowspec' in families:
-            fads = rs.ListFlowSpecRoutes(pb.ListFlowSpecRequest(afi_safi=FS, advertised_peer_address=addr), timeout=5)
+            fads = rs.ListFlowSpecRoutes(pb.ListFlowSpecRequest(afi_safi=FS, advertised_peer_address=addr, page_size=1000), timeout=5)
             assert fads.advertised_view and not fads.received_view and len(fads.routes) == want_fs and (not want_fs or (fads.routes[0].peer_address == LOCAL and flow_parts(fads.routes[0])[0][:2] == (1, FLOW)))
         assert gauge(samples, 'bgp_rib_adj_out_prefixes', peer=addr, family='ipv4_unicast') == want_v4, addr
         assert gauge(samples, 'bgp_rib_adj_out_prefixes', peer=addr, family='ipv4_flowspec') == want_fs, addr

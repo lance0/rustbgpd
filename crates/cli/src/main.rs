@@ -300,7 +300,7 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     config import        0 clean / 1 error / 2 warnings or skips / 3 nothing translatable\n  \
     reload               0 complete / 1 error or timeout / 2 known partial / 3 rejected or failed\n  \
     doctor               0 no red checks (warnings allowed) / 1 error / 2 red checks found\n  \
-    policy check         0 clean / 1 error or compile diagnostics / 2 test failures / 3 coverage below a threshold / 4 a lint denied by --deny-lints\n  \
+    policy check         0 clean / 1 error or compile diagnostics / 2 failing test or no tests under --fail-on-empty / 3 coverage below a threshold / 4 a lint denied by --deny-lints\n  \
     policy test          0 ran / 1 error or compile diagnostics\n  \
     policy compare       0 ran / 1 error or compile diagnostics\n  \
     policy fmt           0 clean or formatted / 1 needs formatting (--check) or error";
@@ -1028,7 +1028,7 @@ enum PolicyAction {
     /// Resolves the file's `import` graph, parses, typechecks, runs
     /// its in-language `test` blocks (from every module), and computes
     /// static lints. No daemon connection. Exit codes, in precedence
-    /// order: 1 diagnostics, 2 test failures (or no tests under
+    /// order: 1 error or compile diagnostics, 2 failing tests (or no tests under
     /// --fail-on-empty), 3 coverage below an explicit threshold, 4 a
     /// lint denied by --deny-lints; 0 otherwise. `-j` prints the
     /// rbgp-policy-check/2.0 document with located findings.
@@ -1131,8 +1131,8 @@ enum PolicyAction {
     /// route snapshot — counts, per-term hit counters, and
     /// before/after attribute diffs. No route state or session is
     /// touched. The daemon stops a walk after 60 s; narrow a large one with
-    /// --limit, --neighbor or --family. Exit codes: 0 ran, 1 compile
-    /// diagnostics.
+    /// --limit, --neighbor or --family. Exit codes: 0 ran, 1 error or
+    /// compile diagnostics.
     Test {
         /// Path to the `.rpol` file
         #[arg(value_hint = clap::ValueHint::FilePath)]
@@ -1184,7 +1184,8 @@ enum PolicyAction {
     /// NO_EXPORT, NO_ADVERTISE, ORF, family negotiation, LLGR restrictions
     /// and conditional advertisements) apply to neither side. Read-only.
     /// The daemon stops a walk after
-    /// 60 s, as for `policy test`. Exit codes: 0 ran, 1 compile diagnostics.
+    /// 60 s, as for `policy test`. Exit codes: 0 ran, 1 error or compile
+    /// diagnostics.
     Compare {
         /// Path to the candidate `.rpol` file
         #[arg(value_hint = clap::ValueHint::FilePath)]
@@ -12822,7 +12823,8 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert!(
             normalized.contains(
                 "policy check 0 clean / 1 error or compile diagnostics / \
-                 2 test failures / 3 coverage below a threshold / \
+                 2 failing test or no tests under --fail-on-empty / \
+                 3 coverage below a threshold / \
                  4 a lint denied by --deny-lints"
             ),
             "help was: {help}"

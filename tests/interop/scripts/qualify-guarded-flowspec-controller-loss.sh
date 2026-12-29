@@ -202,7 +202,7 @@ frr_vtysh() {
 local_state() {
     local reply
     reply=$(grpcurl_call -max-time "$(probe_budget)" \
-        -d '{"afiSafi": "ADDRESS_FAMILY_IPV4_FLOWSPEC", "receivedPeerAddress": "0.0.0.0"}' \
+        -d '{"afiSafi": "ADDRESS_FAMILY_IPV4_FLOWSPEC", "receivedPeerAddress": "0.0.0.0", "pageSize": 1000}' \
         "$GRPC_ADDR" rustbgpd.v1.RibService/ListFlowSpecRoutes 2>/dev/null) || { echo error; return; }
     printf '%s' "$reply" | python3 -c '
 import json, sys
