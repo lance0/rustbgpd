@@ -22,6 +22,9 @@ network: if the host does not fit, it names what to set and stops. Add `--prefli
 only that check. After an interruption, run the same command again; it keeps the legs that already
 have a result, including the ones that did not finish. An interrupted or `INVALID` leg runs again,
 and its first attempt moves to `set-aside`.
+Wait for cleanup before restarting. If Docker stops responding, the runner
+bounds the cleanup calls but cannot confirm removal. Once Docker answers,
+check `docker ps -a` for the reported run prefix before retrying.
 
 One output directory holds one campaign. `manifest.txt` records the source tree, including local
 edits, the settings (including `RUSTBGPD_WORKER_THREADS`), the number of runs, the daemons, and

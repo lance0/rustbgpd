@@ -2588,6 +2588,9 @@ once on VPN, labeled and BGP-LS route listings.
    Compare the `Version:` line from `rbgp health` with the version from
    `/usr/bin/rustbgpd --version`. The first reports the running daemon's
    version, the second the binary on disk. They should match after restart.
+   For a template instance, check its own socket. For example, run
+   `sudo -u rustbgpd /usr/bin/rbgp --addr unix:///var/lib/rustbgpd/rs1-ipv4/grpc.sock health`
+   for `rustbgpd@rs1-ipv4.service` unless you configured a different endpoint.
    Wait for every expected session to return to `Established`; `systemd`
    active alone does not prove routing convergence.
 

@@ -51,20 +51,28 @@ if [ -n "$active" ]; then
     echo "restart required to load the installed binary. For each unit, check"
     echo "the config it runs, then restart that unit:"
     for unit in $active; do
-        # The config is the last argument of the unit's ExecStart.
-        config=$(systemctl show -P ExecStart "$unit" 2>/dev/null |
-            sed -n 's/.*argv\[\]=\([^;]*\) ;.*/\1/p' | awk '{ print $NF }')
+        # Check the same state directory as ExecStart. A mismatch with
+        # the config would otherwise pass --check but prevent a restart.
+        args=$(systemctl show -P ExecStart "$unit" 2>/dev/null |
+            sed -n 's/.*argv\[\]=\([^;]*\) ;.*/\1/p')
+        config=$(printf '%s\n' "$args" | awk '{ print $NF }')
+        state=$(printf '%s\n' "$args" | awk '{ for (i=2; i<NF; i++) if ($i=="--runtime-state-dir") print $(i+1) }')
         user=$(systemctl show -P User "$unit" 2>/dev/null || true)
         case "$user" in
             ''|root) check_prefix= ;;
             *) check_prefix="sudo -u $user " ;;
         esac
         echo "  $unit:"
-        echo "    ${check_prefix}/usr/bin/rustbgpd --check --strict ${config:-<its config>}"
+        echo "    ${check_prefix}/usr/bin/rustbgpd --check --strict ${state:+--runtime-state-dir $state }${config:-<its config>}"
         echo "    systemctl restart $unit"
+        if [ -n "$state" ]; then
+            echo "    ${check_prefix}/usr/bin/rbgp --addr unix://$state/grpc.sock health"
+        else
+            echo "    Run /usr/bin/rbgp health with --addr set to this unit's API address."
+        fi
     done
-    echo "Then check that 'rbgp health' on each unit's API (--addr for a template"
-    echo "instance) reports the version shown by /usr/bin/rustbgpd --version."
+    echo "If you changed the default socket, use that unit's API address instead."
+    echo "Compare each health Version with /usr/bin/rustbgpd --version."
 elif [ -n "$replaced" ]; then
     echo "rustbgpd package replaced. It is not running; start it with: systemctl start rustbgpd"
 else

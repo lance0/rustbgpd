@@ -106,7 +106,7 @@ def promises():
             if number in rows:
                 raise ValueError(f"duplicate promise {number}")
             rows.add(number)
-    sizes = (14, 8, 37, 23, 7, 19, 15, 18, 7, 5)
+    sizes = (14, 8, 37, 23, 7, 19, 16, 18, 7, 5)
     expected = {f"{area}.{i+1}" for area, n in enumerate(sizes, 1) for i in range(n)}
     if rows != expected:
         raise ValueError(f"promise table mismatch: {sorted(rows ^ expected)}")

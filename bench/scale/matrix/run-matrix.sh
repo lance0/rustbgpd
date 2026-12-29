@@ -172,13 +172,13 @@ case "$COMPETITOR_GENERATION" in
 esac
 
 inspect_competitor_image() {
-    docker image inspect --format '{{.Id}}' "$1" 2>/dev/null
+    timeout -k 5 30 docker image inspect --format '{{.Id}}' "$1" 2>/dev/null
 }
 
 resolve_competitor_image() {
     local image_ref=$1
     inspect_competitor_image "$image_ref" || {
-        docker pull "$image_ref" >/dev/null &&
+        timeout --foreground -k 5 600 docker pull "$image_ref" >/dev/null &&
             inspect_competitor_image "$image_ref"
     }
 }
@@ -489,9 +489,6 @@ interrupt_matrix() {
     trap '' INT TERM
     local pid deadline=$((SECONDS + 60))
     for pid in $(jobs -pr); do kill -TERM "$pid" 2>/dev/null || true; done
-    if [ -n "$container" ]; then
-        timeout -k 5 30 docker rm -f "$container" >/dev/null || echo "could not remove $container" >&2
-    fi
     # Allow the two-container job to finish both ordered Docker stops and
     # its bounded inspections before escalating.
     if [ -n "${RELOADSTALL_CONTAINER_IMAGE_ID:-}" ]; then
@@ -500,6 +497,11 @@ interrupt_matrix() {
     while [ -n "$(jobs -pr)" ] && ((SECONDS < deadline)); do sleep 0.1; done
     for pid in $(jobs -pr); do kill -KILL "$pid" 2>/dev/null || true; done
     wait
+    # Reap the harness and sampler before removing their target. Keep the
+    # matrix reservation until Docker returns or its client times out.
+    if [ -n "$container" ]; then
+        timeout -k 5 30 docker rm -f "$container" >/dev/null || echo "could not remove $container" >&2
+    fi
     exit "$1"
 }
 trap 'interrupt_matrix 130' INT
@@ -636,7 +638,7 @@ run_container_cell() {
             # Recover only this invocation's exact name AND random owner label.
             local name="rbgp-unsent-$owner_token-$role"
             local lookup_rc=0
-            actual=$(timeout 10 docker inspect --type container "$name" 2>"$cdir/$role.lookup.stderr") || lookup_rc=$?
+            actual=$(timeout -k 1 10 docker inspect --type container "$name" 2>"$cdir/$role.lookup.stderr") || lookup_rc=$?
             printf '%s\n' "$lookup_rc" >"$cdir/$role.lookup.exit"
             if [ "$lookup_rc" -ne 0 ]; then
                 # Only an exact not-found response proves there is no owned resource.
@@ -652,15 +654,15 @@ run_container_cell() {
         fi
         owned=$(cat "$file")
         [[ $owned =~ ^[0-9a-f]{64}$ ]] || return 1
-        actual=$(timeout 10 docker inspect --format '{{.Id}}' "$owned") || return 1
+        actual=$(timeout -k 1 10 docker inspect --format '{{.Id}}' "$owned") || return 1
         [ "$actual" = "$owned" ] || return 1
-        timeout "$((cleanup_seconds + 10))" docker stop --time "$cleanup_seconds" "$owned" >/dev/null ||
-            timeout 10 docker kill "$owned" >/dev/null || return 1
-        timeout 10 docker logs "$owned" >"$cdir/$role.log" 2>&1 || cleanup_rc=1
-        timeout 10 docker inspect "$owned" >"$cdir/$role.final.json" || return 1
+        timeout -k 1 "$((cleanup_seconds + 10))" docker stop --time "$cleanup_seconds" "$owned" >/dev/null ||
+            timeout -k 1 10 docker kill "$owned" >/dev/null || return 1
+        timeout -k 1 10 docker logs "$owned" >"$cdir/$role.log" 2>&1 || cleanup_rc=1
+        timeout -k 1 10 docker inspect "$owned" >"$cdir/$role.final.json" || return 1
         state=$(jq -r '.[0].State | [.ExitCode,.OOMKilled,.Running] | @tsv' "$cdir/$role.final.json") || return 1
         printf '%s\n' "$state" >"$cdir/$role.exit-state"
-        timeout 10 docker rm "$owned" >/dev/null || return 1
+        timeout -k 1 10 docker rm "$owned" >/dev/null || return 1
         [ "$state" = $'0\tfalse\tfalse' ] && [ "$cleanup_rc" -eq 0 ]
     }
     # shellcheck disable=SC2317,SC2329 # Invoked by EXIT, including INT/TERM failures.
@@ -718,7 +720,7 @@ run_container_cell() {
     recheck_cell_provenance rustbgpd || exit 1
     local daemon_env=(-e RUSTBGPD_BENCH_WRITER_POLLS)
     [ -z "${RUSTBGPD_BENCH_UNSENT_THRESHOLD_BYTES:-}" ] || daemon_env+=(-e RUSTBGPD_BENCH_UNSENT_THRESHOLD_BYTES)
-    docker create --cidfile "$cdir/daemon.cid" --name "rbgp-unsent-$owner_token-daemon" \
+    timeout --foreground -k 5 30 docker create --cidfile "$cdir/daemon.cid" --name "rbgp-unsent-$owner_token-daemon" \
         --label "rustbgpd.unsent-owner=$owner_token" --pull never --network none \
         --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
         --memory "$memory" --memory-swap "$memory" --pids-limit 4096 \
@@ -727,8 +729,8 @@ run_container_cell() {
         --mount "type=bind,src=$run,dst=$run" "${daemon_env[@]}" \
         --entrypoint /rustbgpd "$image" "$run/config.toml" >/dev/null || exit 1
     cid=$(cat "$cdir/daemon.cid") || exit 1
-    docker start "$cid" >/dev/null || exit 1
-    timeout 10 docker inspect "$cid" >"$cdir/daemon.initial.json" || exit 1
+    timeout --foreground -k 5 30 docker start "$cid" >/dev/null || exit 1
+    timeout -k 1 10 docker inspect "$cid" >"$cdir/daemon.initial.json" || exit 1
     sleep 3
     python3 "$RSTALL/sample-daemon-cgroup.py" --exe "$REPO/target/release/rustbgpd" \
         --out "$fast_out" --container-cidfile "$cdir/daemon.cid" --image-id "$image" \
@@ -749,7 +751,7 @@ run_container_cell() {
     fi
     local receiver_args=("$N_PEERS" "$TOTAL" "$PORT" 1 "$run/member.rpol" "$run/gen-a.rpol" "$run/gen-b.rpol" "$RELOADS" "$CONTROL_SECS")
     [ -z "$CHANGED_PEERS" ] || receiver_args+=("$CHANGED_PEERS")
-    docker create --cidfile "$cdir/receiver.cid" --name "rbgp-unsent-$owner_token-receiver" \
+    timeout --foreground -k 5 30 docker create --cidfile "$cdir/receiver.cid" --name "rbgp-unsent-$owner_token-receiver" \
         --label "rustbgpd.unsent-owner=$owner_token" --pull never \
         --network "container:$cid" --pid "container:$cid" --user 0:0 --cap-drop ALL \
         --cap-add NET_ADMIN --cap-add KILL --cap-add DAC_OVERRIDE --cap-add FOWNER \
@@ -763,8 +765,8 @@ run_container_cell() {
         --rtt "$RELOADSTALL_UNSENT_RTT_MS" --host-netns "$RELOADSTALL_HOST_NETNS" \
         --out /artifacts/netem -- /reloadstall "${receiver_args[@]}" >/dev/null || exit 1
     receiver=$(cat "$cdir/receiver.cid") || exit 1
-    docker start "$receiver" >/dev/null || exit 1
-    timeout 10 docker inspect "$receiver" >"$cdir/receiver.initial.json" || exit 1
+    timeout --foreground -k 5 30 docker start "$receiver" >/dev/null || exit 1
+    timeout -k 1 10 docker inspect "$receiver" >"$cdir/receiver.initial.json" || exit 1
     docker wait "$receiver" >"$cdir/receiver.exit" &
     waiter=$!
     while kill -0 "$waiter" 2>/dev/null; do
@@ -781,10 +783,22 @@ run_container_cell() {
     wait "$waiter" || exit 1
     waiter=''
     rc=$(cat "$cdir/receiver.exit") || exit 1
-    docker logs "$receiver" >"$cdir/reloadstall.log" 2>&1 || exit 1
+    timeout -k 5 30 docker logs "$receiver" >"$cdir/reloadstall.log" 2>&1 || exit 1
     [ "$rc" = 0 ] || exit 1
     recheck_cell_provenance rustbgpd || exit 1
     exit 0
+}
+
+# A failed client can leave a detached container behind even when it never
+# received the ID. The matrix reservation covers the name through cleanup.
+start_competitor() {
+    local container=$1
+    shift
+    timeout -k 5 30 docker rm -f "$container" >/dev/null 2>&1
+    timeout --foreground -k 5 30 docker run -d --name "$container" --network=host \
+        --ulimit nofile=65536:65536 "$@" >/dev/null && return 0
+    timeout -k 5 30 docker rm -f "$container" >/dev/null || echo "could not remove $container" >&2
+    return 1
 }
 
 # run_cell <cell>: everything for one matrix cell. Nonzero return = cell
@@ -853,10 +867,8 @@ run_cell() {
             "$BIRD_THREADS" /etc/bird "$COMPETITOR_GENERATION" || return 1
         recheck_cell_provenance "$cell" || return 1
         container="$NAME_PREFIX-bird"
-        docker rm -f "$container" >/dev/null 2>&1
-        docker run -d --name "$container" --network=host \
-            --ulimit nofile=65536:65536 -v "$run":/etc/bird \
-            "$image_id" bird -f -c /etc/bird/bird.conf >/dev/null || return 1
+        start_competitor "$container" -v "$run":/etc/bird \
+            "$image_id" bird -f -c /etc/bird/bird.conf || return 1
         reload_cmd="docker exec $container birdc configure"
         live="$run/gen.conf" a="$run/gen-a.conf" b="$run/gen-b.conf"
         pid_arg=0 # the outer sampler owns RSS
@@ -871,10 +883,7 @@ run_cell() {
             /etc/bgpd "$COMPETITOR_GENERATION" || return 1
         recheck_cell_provenance "$cell" || return 1
         container="$NAME_PREFIX-obgpd"
-        docker rm -f "$container" >/dev/null 2>&1
-        docker run -d --name "$container" --network=host \
-            --ulimit nofile=65536:65536 -v "$run":/etc/bgpd \
-            "$image_id" >/dev/null || return 1
+        start_competitor "$container" -v "$run":/etc/bgpd "$image_id" || return 1
         reload_cmd="docker exec $container bgpctl reload"
         live="$run/gen.conf" a="$run/gen-a.conf" b="$run/gen-b.conf"
         pid_arg=0
@@ -888,13 +897,11 @@ run_cell() {
         python3 "$RSTALL/gen-gobgp-scenario.py" "$N_PEERS" "$run" "$PORT" || return 1
         recheck_cell_provenance "$cell" || return 1
         container="$NAME_PREFIX-gobgp"
-        docker rm -f "$container" >/dev/null 2>&1
         # Host networking: keep the gRPC API on a container-private socket and
         # the pprof/metrics listener off, so nothing but BGP listens.
-        docker run -d --name "$container" --network=host \
-            --ulimit nofile=65536:65536 -v "$run":/etc/gobgp \
+        start_competitor "$container" -v "$run":/etc/gobgp \
             "$image_id" gobgpd -f /etc/gobgp/gobgpd.conf \
-            --api-hosts unix:///run/gobgpd.sock --pprof-disable --metrics-path= >/dev/null || return 1
+            --api-hosts unix:///run/gobgpd.sock --pprof-disable --metrics-path= || return 1
         reload_cmd="docker exec $container sh /etc/gobgp/reload.sh"
         live="$run/gobgpd.conf" a="$run/gen-a.conf" b="$run/gen-b.conf"
         pid_arg=0
@@ -907,11 +914,11 @@ run_cell() {
 
     sleep 3
     if [ -n "$container" ]; then
-        daemon_pid=$(docker inspect -f '{{.State.Pid}}' "$container") || daemon_pid=0
+        daemon_pid=$(timeout -k 5 30 docker inspect -f '{{.State.Pid}}' "$container") || daemon_pid=0
         if [ "$daemon_pid" -le 0 ]; then
             echo "cell $cell: container died at start" >&2
-            docker logs "$container" >"$cdir/daemon.log" 2>&1
-            docker rm -f "$container" >/dev/null 2>&1
+            timeout -k 5 30 docker logs "$container" >"$cdir/daemon.log" 2>&1
+            timeout -k 5 30 docker rm -f "$container" >/dev/null 2>&1
             return 1
         fi
     elif [ ! -d "/proc/$daemon_pid" ]; then
@@ -1037,8 +1044,8 @@ run_cell() {
     if [ -n "$container" ]; then
         p=$(sed -n 's/^0:://p' "/proc/$daemon_pid/cgroup" 2>/dev/null)
         record_container_memory "${p:+/sys/fs/cgroup$p}" "$cdir/container-memory"
-        docker logs "$container" >"$cdir/daemon.log" 2>&1 || cleanup_rc=1
-        docker rm -f "$container" >/dev/null 2>&1 || cleanup_rc=1
+        timeout -k 5 30 docker logs "$container" >"$cdir/daemon.log" 2>&1 || cleanup_rc=1
+        timeout -k 5 30 docker rm -f "$container" >/dev/null 2>&1 || cleanup_rc=1
     else
         # Peak resident set over the whole cell, from the kernel's own
         # high-water mark, before the daemon goes away.

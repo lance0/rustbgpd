@@ -114,6 +114,14 @@ class PreflightTests(unittest.TestCase):
         with mock.patch.object(preflight.tempfile, "gettempdir", side_effect=FileNotFoundError("no temp")):
             self.assertEqual(self.problems({"build"}), ["cannot check disk space: no temp"])
 
+    def test_unwritable_uv_target_does_not_skip_disk_checks(self):
+        self.disk.return_value = 2.0
+        with mock.patch.object(preflight.tempfile, "TemporaryDirectory", side_effect=PermissionError("read only")):
+            issues = self.problems({"build", "everything-on"})
+        self.assertIn("cannot check uv offline cache: read only", issues)
+        self.assertTrue(any(issue.startswith("low disk space:") for issue in issues))
+        self.runs.assert_not_called()
+
     def test_ci_profile_is_checked_only_for_rows_that_use_it(self):
         (self.root / "Cargo.toml").write_text("[workspace]\n")
         self.assertIn("Cargo profile ci must inherit release in Cargo.toml",

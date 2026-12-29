@@ -279,6 +279,7 @@ announces the route again or reconnects, unless you set
    `hygiene.rpol` that policy only rejects ASPA-invalid paths. Keep the
    other filters and leave `[rpki] rank_by_validation` off. If you have
    customized the policy, disable only the `reject-aspa-invalid` term.
+   Check member-specific import chains too: they replace the global chain.
    The daemon marks routes with `aspa_state` without adding a community
    that would go to members.
 2. **Check the source.** Set `[[rpki.cache_servers]] address` to an RTR v2
@@ -290,10 +291,11 @@ announces the route again or reconnects, unless you set
    A v1 cache can have VRPs but no ASPAs. A direct path can still be
    `valid` with [no provider records](../reference/aspa-conformance.md#cache-state-and-verdicts).
 3. **Inspect before refusing.** For member AS 64501, use the commands below.
-   Substitute the prefix and path from the first command. Check that the
-   failing customer's provider list excludes the next AS toward the member.
-   In this two-AS example the customer is AS 64510. A lone `0`
-   means no providers. Do not reject `unknown` for lack of coverage.
+   The first command lists only accepted paths. If it returns no rows,
+   check `rbgp rib received 198.51.100.2 --rejected` for other filters.
+   You need a path that passes those filters and fails ASPA validation.
+   Substitute its prefix, customer ASN and path below. In this two-AS
+   example the customer is AS 64510 and the proposed provider is AS 64501.
 
    ```bash
    rbgp --json rib received 198.51.100.2 --aspa-state invalid
@@ -301,6 +303,12 @@ announces the route again or reconnects, unless you set
    rbgp rpki aspa 64510
    rbgp rpki verify-path --role route_server --neighbor-asn 64501 "64501 64510"
    ```
+
+   Check for `Listing: complete` before concluding that the provider is
+   absent. A lone `0` means no providers. If the list is incomplete, use
+   `verify-path` to check the full path against the current data. The
+   recorded verdict can predate a cache change. Do not reject `unknown`
+   for lack of coverage.
 
 4. **Reject.** Restore `"ixp-hygiene",` after `"reject-rpki-invalid",`
    in the import chain. Check any member-specific chain overrides too.
@@ -661,8 +669,9 @@ knowing the prefix in advance:
 rbgp rib received 198.51.100.2 --rejected
 ```
 
-With the starter and no covering ROA, member-alpha's documentation
-prefix hits the special-purpose filter:
+Before the first RTR transfer, member-alpha's documentation prefix hits
+the starter's special-purpose filter. After a transfer, the same direct
+path has ASPA state `valid` even if the cache supplies no ASPAs:
 
 ```text
 Prefix                 PathId   Reason             Detail                       Next Hop           RPKI       ASPA       AS Path
