@@ -10,6 +10,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
+[dependencies.rustbgpd-wire]
+path = "../../wire"
+
 [dependencies.rustbgpd-evpn]
 path = ".."
 

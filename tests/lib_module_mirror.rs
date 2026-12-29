@@ -55,9 +55,9 @@ const NOT_MIRRORED: &[&str] = &[
 ];
 
 /// `lib.rs` modules with no `main.rs` counterpart: the entry points of the
-/// state-file fuzz targets, and a `blackhole` submodule they read without
-/// the rest of `blackhole`.
-const LIB_ONLY: &[&str] = &["blackhole_owned_state", "state_fuzz"];
+/// state-file and router-advertisement fuzz targets, and the `blackhole` and
+/// `ra_discovery` submodules they read without the rest of those modules.
+const LIB_ONLY: &[&str] = &["blackhole_owned_state", "ra_fuzz", "ra_packet", "state_fuzz"];
 
 /// Collect file-backed `mod name;` declarations (any visibility, any cfg
 /// attributes). Inline `mod name { .. }` blocks are not mirror candidates.

@@ -9,6 +9,12 @@
 pub mod config;
 #[cfg(all(feature = "bench-internals", not(test)))]
 #[doc(hidden)]
+pub mod ra_fuzz;
+#[cfg(all(feature = "bench-internals", not(test)))]
+#[path = "ra_discovery/packet.rs"]
+mod ra_packet;
+#[cfg(all(feature = "bench-internals", not(test)))]
+#[doc(hidden)]
 pub mod state_fuzz;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

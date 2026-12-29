@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+prost = "0.14"
 serde_json = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 tempfile = "3"
@@ -29,6 +30,9 @@ features = ["fuzz-support"]
 
 [dependencies.rs-config-render]
 path = "../../../tools/rs-config-render"
+
+[dependencies.rustbgpd-gobgp-bridge]
+path = "../../../tools/gobgp-bridge"
 
 [[bin]]
 name = "api_ingress"
@@ -99,6 +103,18 @@ doc = false
 [[bin]]
 name = "render_exchange"
 path = "fuzz_targets/render_exchange.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "gobgp_bridge"
+path = "fuzz_targets/gobgp_bridge.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ra_packet"
+path = "fuzz_targets/ra_packet.rs"
 test = false
 doc = false
 

@@ -247,7 +247,7 @@ jobs:
             echo "required CLI fuzz target ribsnap_convert is missing" >&2
             exit 1
           fi
-          for required in api_ingress config_diff config_load gnmi_path import_bird import_frr import_gobgp render_exchange ribdiff_snapshot session_capture state_file; do
+          for required in api_ingress config_diff config_load gnmi_path gobgp_bridge import_bird import_frr import_gobgp ra_packet render_exchange ribdiff_snapshot session_capture state_file; do
             if ! grep -Fxq "$required" <<<"$targets"; then
               echo "required CLI fuzz target $required is missing" >&2
               exit 1
