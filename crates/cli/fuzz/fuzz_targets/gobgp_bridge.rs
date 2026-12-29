@@ -9,37 +9,35 @@
 
 use libfuzzer_sys::fuzz_target;
 use prost::Message as _;
-use rustbgpd_gobgp_bridge::decode::{Mutation, decode};
+use rustbgpd_gobgp_bridge::decode::{Decoded, Mutation, decode};
 use rustbgpd_gobgp_bridge::gobgp;
 use tonic::Code;
 
 const MAX_INPUT_BYTES: usize = 16_384;
 
-type Accepted = Option<(&'static str, String, u32, u32)>;
-type Outcome = Result<Accepted, (i32, String)>;
+type Outcome = Result<Decoded, (i32, String)>;
 
 fn run(request: &gobgp::AddPathRequest) -> Outcome {
     match decode(request) {
         Ok(decoded) => {
-            let summary = match decoded.mutation {
+            let (kind, prefix, length, path_id) = match &decoded.mutation {
                 Mutation::Withdraw(withdraw) => (
                     "withdraw",
-                    withdraw.prefix,
+                    &withdraw.prefix,
                     withdraw.prefix_length,
                     withdraw.path_id,
                 ),
                 Mutation::Announce(announce) => (
                     "announce",
-                    announce.prefix,
+                    &announce.prefix,
                     announce.prefix_length,
                     announce.path_id,
                 ),
             };
             // The deterministic UUID must depend only on the prefix and path
             // id and never be empty.
-            let bytes = decoded.uuid;
             assert!(
-                bytes.iter().any(|byte| *byte != 0),
+                decoded.uuid.iter().any(|byte| *byte != 0),
                 "accepted request has an empty UUID"
             );
             let parse = |prefix: &str, length: u32| {
@@ -50,10 +48,11 @@ fn run(request: &gobgp::AddPathRequest) -> Outcome {
                 }
             };
             assert!(
-                parse(&summary.1, summary.2),
-                "accepted prefix is not a canonical address within its family: {summary:?}"
+                parse(prefix, length),
+                "accepted {kind} prefix is not a canonical address within its family: \
+                 {prefix}/{length} path id {path_id}"
             );
-            Ok(Some(summary))
+            Ok(decoded)
         }
         Err(status) => Err((status.code() as i32, status.message().to_string())),
     }
