@@ -1319,7 +1319,7 @@ pub struct RibManager {
     /// a refused unowned table transfers to bounded retirement.
     paced_policy_destination: Option<usize>,
     optional_destination_retirement: Option<Box<first_group_build::OptionalDestinationRetirement>>,
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(any(test, feature = "history-pages"))]
     first_group_build_min_routes: usize,
     /// Stage this prefix last in a fresh join-time table, so a real
     /// route-dependent refusal can exercise an already populated inventory.
@@ -1580,7 +1580,7 @@ pub struct RibManager {
     #[cfg(test)]
     full_restart_entry: bool,
     /// Rows a source's table must exceed to be taken in pages, and rows per page.
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(any(test, feature = "history-pages"))]
     retention_page_rows: usize,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
@@ -1588,7 +1588,7 @@ pub struct RibManager {
     test_replay_slots_after_accept: Option<usize>,
     #[cfg(feature = "bench-internals")]
     group_capture_observer: Option<bench_support::GroupCaptureObserver>,
-    #[cfg(feature = "bench-internals")]
+    #[cfg(feature = "history-pages")]
     history_page: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
     /// Runs synchronously at the start of every applied primary update.
     #[cfg(test)]
@@ -4045,7 +4045,7 @@ impl RibManager {
             authoritative_reload: None,
             paced_policy_destination: None,
             optional_destination_retirement: None,
-            #[cfg(any(test, feature = "bench-internals"))]
+            #[cfg(any(test, feature = "history-pages"))]
             first_group_build_min_routes: INITIAL_DUMP_DEFER_MIN_ROUTES,
             #[cfg(test)]
             cold_build_last_prefix: None,
@@ -4194,7 +4194,7 @@ impl RibManager {
             actor_turn_check: None,
             #[cfg(test)]
             full_restart_entry: false,
-            #[cfg(any(test, feature = "bench-internals"))]
+            #[cfg(any(test, feature = "history-pages"))]
             retention_page_rows: ROUTES_RECEIVED_CHUNK_SIZE,
             #[cfg(test)]
             marker_retry_test_hook: None,
@@ -4206,7 +4206,7 @@ impl RibManager {
             test_admission_hook: None,
             #[cfg(feature = "bench-internals")]
             group_capture_observer: None,
-            #[cfg(feature = "bench-internals")]
+            #[cfg(feature = "history-pages")]
             history_page: None,
             slow_actor_turn_log: actor_turn::SlowActorTurnLog::default(),
             #[cfg(test)]
@@ -7701,6 +7701,13 @@ impl RibManager {
                     self.pending_extra_withdraws.len(),
                 ));
             }
+            #[cfg(feature = "history-pages")]
+            RibUpdate::HistoryVpnScanPending { peer, reply } => {
+                let pending = [Afi::Ipv4, Afi::Ipv6, Afi::L2Vpn]
+                    .into_iter()
+                    .any(|afi| self.loc_rib.vpn_scan_rewinds(peer, afi).is_some());
+                let _ = reply.send(pending);
+            }
             #[cfg(feature = "bench-internals")]
             RibUpdate::BenchVpnAdmissionWithCredit {
                 grants,
@@ -10075,7 +10082,7 @@ impl RibManager {
         self.service_deadline = Some(tokio::time::Instant::now() + self.service_interval);
         loop {
             self.helper_rows_left = Some(crate::outbound_credit::CHUNK_ROWS);
-            #[cfg(feature = "bench-internals")]
+            #[cfg(feature = "history-pages")]
             if self.first_group_build.is_some()
                 && let Some(ready) = self.history_page.take()
             {

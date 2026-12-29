@@ -35,9 +35,7 @@ use crate::loc_rib::{
 };
 use crate::outbound_credit::OutboundOperation;
 use crate::route::Route;
-use crate::update::{
-    ExactExportCandidate, ExactExportKey, OutboundRouteUpdate, RouteQueryKey, route_query_key,
-};
+use crate::update::{ExactExportCandidate, ExactExportKey, OutboundRouteUpdate};
 use rustbgpd_wire::{Afi, Prefix, Safi};
 
 pub(super) use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
@@ -63,7 +61,7 @@ struct Cohort {
     key: CohortKey,
     // The shared walk of the group table: its next seek, and whether it has
     // reached the end.
-    after: Option<RouteQueryKey>,
+    after: Option<Prefix>,
     walked: bool,
     // The largest overlay a member completed with: keys the table gained
     // after the walk passed them.
@@ -414,7 +412,7 @@ pub(super) struct InitialMemberReplays {
     one_turn: HashMap<PeerId, (u64, Option<tokio::time::Instant>)>,
     #[cfg(feature = "bench-internals")]
     observer: Option<observation::ReplayObserver>,
-    #[cfg(any(test, feature = "bench-internals"))]
+    #[cfg(any(test, feature = "history-pages"))]
     pub(super) min_routes: Option<usize>,
     // The synchronous reference arm of the resync oracles.
     #[cfg(test)]
@@ -2202,16 +2200,17 @@ impl RibManager {
         }
         let table = &self.group_ribs[&gid].table;
         let mut last = None;
-        // The ordered iterator revisits the one single-best row at its inclusive seek.
-        let mut visits = usize::from(cohort.after.is_some());
-        let remaining = registration_page_rows() - visits;
+        // A single-best group has one outbound key per prefix, with path ID
+        // zero. Seek past it so even a one-row page can advance.
+        let mut visits = 0;
+        let limit = registration_page_rows();
         let keys = table
-            .iter_ordered_from(cohort.after)
-            .take(remaining)
-            .map(|row| {
-                last = Some(route_query_key(row));
+            .unicast_prefixes_after(cohort.after)
+            .take(limit)
+            .map(|prefix| {
+                last = Some(prefix);
                 visits += 1;
-                Key::Unicast(row.prefix, row.path_id)
+                Key::Unicast(prefix, 0)
             });
         if !self
             .pending_group_admitted
@@ -2225,7 +2224,7 @@ impl RibManager {
             super::slice_timing::record_work("initial_member_replay_visits", visits);
             super::slice_timing::record_work("initial_member_proof_walk_rows", visits);
         }
-        if visits == registration_page_rows() {
+        if visits == limit {
             cohort.after = last;
         } else {
             // The shared universe is ordered: VPN follows all unicast keys.

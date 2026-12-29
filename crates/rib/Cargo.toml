@@ -36,6 +36,8 @@ tracing.workspace = true
 # Loc-RIB seed + distribute_changes) to the `fanout` distribution microbench.
 # Off by default — none of it is reachable outside the crate in a normal build.
 bench-internals = []
+# Opt in only for cross-crate history tests, never through a dev-dependency.
+history-pages = ["bench-internals"]
 
 [dev-dependencies]
 rustbgpd-policy = { workspace = true, features = ["test-support"] }

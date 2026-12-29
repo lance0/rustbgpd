@@ -4584,6 +4584,15 @@ pub enum RibUpdate {
         /// residue, respectively.
         reply: oneshot::Sender<(usize, usize, usize, usize, usize, usize)>,
     },
+    /// History capture must wait for the private VPN/EVPN tables started
+    /// by new RT membership, even after the initial End-of-RIB.
+    #[cfg(feature = "history-pages")]
+    HistoryVpnScanPending {
+        /// Peer whose RT membership changed.
+        peer: PeerId,
+        /// Whether the walk still has a cursor in any family.
+        reply: oneshot::Sender<bool>,
+    },
     /// Benchmark-only transaction: grant one owned receiver credit, then run
     /// the ordinary VPN receipt handler without an intervening retry timer.
     #[cfg(feature = "bench-internals")]
@@ -5798,6 +5807,8 @@ impl RibUpdate {
             Self::TestQueryVpnAdvertised { .. } => RibActorTurnKind::Query,
             #[cfg(any(test, feature = "bench-internals"))]
             Self::TestQueryOutboundHealth { .. } => RibActorTurnKind::Query,
+            #[cfg(feature = "history-pages")]
+            Self::HistoryVpnScanPending { .. } => RibActorTurnKind::Query,
             #[cfg(test)]
             Self::TestQueryPeerOutboundDirty { .. } => RibActorTurnKind::Query,
             #[cfg(test)]
