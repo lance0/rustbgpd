@@ -86,7 +86,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Fresh`, `Restart`, `Enable` | `Session::new`, `start_session`, `reconcile` |
 | `Accept`, `Known` | the checks at the start of `Session::on_packet`, `admits_zero_your_discriminator`; `scoped_demux_target` and `Actor::on_packet` |
 | `OnPacket`, `After`, `UpdateTx` | `Session::on_packet`, `apply_fsm`, `update_tx` |
-| `OnTransmit`, `Packet` | `on_tx_timer`, `build_packet`; `Actor::send` for `Sent` |
+| `OnTransmit`, `Packet` | `on_tx_timer`, `build_packet`; `Actor::send` and `poll_sent` for `Sent` |
 | `OnTimeout` | `on_detect_timer`; the end of an `AdminDownLinger` in `fire_due_timers` |
 | `Floor`, `Wanted`, `Sync` | `slow_or_fast`, `desired_tx_interval`, `sync_tx_timer`; the actor bases a changed `Tx` deadline on the last successful send |
 | `DetectTime` | `detect_time_us` |

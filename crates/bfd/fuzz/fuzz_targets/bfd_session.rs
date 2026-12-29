@@ -115,6 +115,7 @@ fuzz_target!(|data: &[u8]| {
         let old_peer = peer;
         let mut reply_final = false;
         let mut periodic = false;
+        let mut dropped = false;
         let actions = match event[0] % 8 {
             0..=4 => {
                 let packet = packet(*event);
@@ -149,9 +150,8 @@ fuzz_target!(|data: &[u8]| {
                 let actions = session.handle(Event::TxTimerExpires);
                 periodic = peer_min_rx != 0 && state != SessionState::AdminDown;
                 if periodic {
-                    if poll == Poll::Pending {
-                        poll = Poll::Sent;
-                    }
+                    // The socket can refuse the packet.
+                    dropped = event[2] & 1 != 0;
                     assert!(matches!(
                         actions.as_slice(),
                         [
@@ -208,7 +208,7 @@ fuzz_target!(|data: &[u8]| {
                 Action::SendPacket(sent) => {
                     packets += 1;
                     assert_eq!(sent.final_bit, reply_final);
-                    assert_eq!(sent.poll, periodic && poll == Poll::Sent);
+                    assert_eq!(sent.poll, periodic && poll != Poll::Idle);
                     assert_eq!(
                         (sent.state, sent.my_discriminator, sent.your_discriminator),
                         (state, LOCAL, peer)
@@ -234,5 +234,9 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         assert_eq!(packets, usize::from(periodic || reply_final || report));
+        if periodic && !dropped && poll == Poll::Pending {
+            session.poll_sent();
+            poll = Poll::Sent;
+        }
     }
 });

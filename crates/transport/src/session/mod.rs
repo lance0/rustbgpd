@@ -2,7 +2,13 @@
 /// stopped reporting this neighbor's connections, else at `$level`.
 macro_rules! connection_log {
     ($session:expr, $level:ident, $($line:tt)*) => {
-        if $session.config.quiet_connection {
+        quiet_log!($session.config.quiet_connection, $level, $($line)*)
+    };
+}
+
+macro_rules! quiet_log {
+    ($quiet:expr, $level:ident, $($line:tt)*) => {
+        if $quiet {
             tracing::debug!($($line)*);
         } else {
             tracing::$level!($($line)*);
@@ -37,6 +43,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -410,6 +417,8 @@ pub(crate) struct PeerSession {
     /// Start of an ordinary close, shared with the writer: its close flush
     /// budget runs from here (see `drain_outbound_before_close`).
     writer_close_started: Option<writer::CloseStarted>,
+    /// The writer's copy of `quiet_connection` for its own lines.
+    writer_quiet: Option<Arc<AtomicBool>>,
     /// `JoinHandle` of the writer task. Polled by the session's
     /// `select!` so writer-exit (clean shutdown, TCP error, or RFC 9687
     /// send-hold expiry) surfaces as a TCP-disconnect event.
@@ -520,7 +529,7 @@ pub(crate) struct PeerSession {
     /// and not yet started (see `RibUpdate::RouteRefreshRequest::queued`).
     /// Reset per session epoch so a request left from a torn-down session
     /// cannot suppress the next session's first refresh.
-    route_refresh_queued: HashMap<(Afi, Safi), Arc<std::sync::atomic::AtomicBool>>,
+    route_refresh_queued: HashMap<(Afi, Safi), Arc<AtomicBool>>,
     /// A basic (RFC 2918) ROUTE-REFRESH carrying a changed install's replay
     /// debt was queued, so inbound UPDATEs may attest that replay. This is
     /// the O(1) hot-path gate: an idle claim costs one bool read per UPDATE
@@ -627,7 +636,7 @@ pub(crate) struct PeerSession {
     /// `Established` so a reconnect (TCP flap or disable/enable) within this
     /// task picks up a timed-out toggle without mutating an already-Established
     /// session between connections.
-    pub(crate) desired_graceful_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) desired_graceful_shutdown: Arc<AtomicBool>,
     /// See [`crate::PeerHandle::owed_import_refresh`].
     pub(crate) owed_import_refresh: Arc<crate::handle::OwedImportRefresh>,
     /// Channel to notify `PeerManager` of lossless collision-coordination events.
@@ -3217,6 +3226,7 @@ impl PeerSession {
             writer_keepalive_tx,
             writer_teardown_tx,
             writer_close_started,
+            writer_quiet,
             writer_join,
         ) = match stream {
             Some(stream) => {
@@ -3228,6 +3238,9 @@ impl PeerSession {
                     peer_label.clone(),
                     send_hold_duration(&config),
                 );
+                writer_handle
+                    .quiet
+                    .store(config.quiet_connection, Ordering::Relaxed);
                 (
                     Some(read_half),
                     Some(writer_handle.bulk_tx),
@@ -3238,10 +3251,13 @@ impl PeerSession {
                     Some(writer_handle.keepalive_tx),
                     Some(writer_handle.teardown_tx),
                     Some(writer_handle.close_started),
+                    Some(writer_handle.quiet),
                     Some(writer_handle.join),
                 )
             }
-            None => (None, None, None, None, None, None, None, None, None, None),
+            None => (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
         };
         let connection_accepted = read_half.is_some();
         let inbound_gtsm_gate_pending =
@@ -3263,6 +3279,7 @@ impl PeerSession {
             writer_keepalive_tx,
             writer_teardown_tx,
             writer_close_started,
+            writer_quiet,
             writer_join,
             writer_bulk_admitted: 0,
             pending_replay: None,
@@ -3335,9 +3352,7 @@ impl PeerSession {
             export_policy,
             export_encoder,
             advertise_graceful_shutdown,
-            desired_graceful_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(
-                advertise_graceful_shutdown,
-            )),
+            desired_graceful_shutdown: Arc::new(AtomicBool::new(advertise_graceful_shutdown)),
             owed_import_refresh: Arc::default(),
             session_notify_tx,
             session_lifecycle_tx,
@@ -4694,6 +4709,7 @@ impl PeerSession {
         self.writer_keepalive_tx = Some(handle.keepalive_tx);
         self.writer_teardown_tx = Some(handle.teardown_tx);
         self.writer_close_started = Some(handle.close_started);
+        self.writer_quiet = Some(handle.quiet);
         self.writer_join = Some(handle.join);
         self.writer_superseded = false;
         self.drive_fsm(Event::TcpConnectionConfirmed).await;
@@ -4721,6 +4737,9 @@ impl PeerSession {
             self.peer_label.clone(),
             send_hold_duration(&self.config),
         );
+        handle
+            .quiet
+            .store(self.config.quiet_connection, Ordering::Relaxed);
         self.connection = ConnectionStamp::of(&rh, &self.config.link_state);
         self.read_half = Some(rh);
         self.cancel_outbound_replay();
@@ -4734,6 +4753,7 @@ impl PeerSession {
         self.writer_keepalive_tx = Some(handle.keepalive_tx);
         self.writer_teardown_tx = Some(handle.teardown_tx);
         self.writer_close_started = Some(handle.close_started);
+        self.writer_quiet = Some(handle.quiet);
         self.writer_join = Some(handle.join);
         self.writer_superseded = false;
         self.notification_ended_connection = false;

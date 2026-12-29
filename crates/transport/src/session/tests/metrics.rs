@@ -144,7 +144,7 @@ async fn active_primary_established_gauge_is_one_only_in_established() {
         make_test_session_with_metrics_and_identity(metrics.clone(), SessionIdentity::primary(1));
 
     let mut old = SessionState::Idle;
-    for new in STATES {
+    for new in STATES.into_iter().chain([SessionState::Idle]) {
         transition(&mut session, old, new).await;
         assert_eq!(
             peer_truth_gauge(&metrics, "bgp_peer_session_established", "10.0.0.2", ""),

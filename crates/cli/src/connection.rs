@@ -585,11 +585,15 @@ pub(crate) fn tls_failure_class(
                     | AlertDescription::CertificateExpired
                     | AlertDescription::CertificateRevoked
                     | AlertDescription::CertificateUnknown
-                    | AlertDescription::UnsupportedCertificate
-                    | AlertDescription::DecryptError,
+                    | AlertDescription::UnsupportedCertificate,
                 ) => (
                     "server rejected the client certificate",
                     "check the client certificate chain, validity and the daemon's tls_client_ca_file",
+                ),
+                // Also what a server sends for a damaged handshake.
+                Error::AlertReceived(AlertDescription::DecryptError) => (
+                    "server could not verify the TLS handshake",
+                    "the client certificate may come from another CA with the name of the daemon's tls_client_ca_file; check it and the daemon's TLS logs",
                 ),
                 Error::InconsistentKeys(_) => (
                     "client certificate and private key do not match",
@@ -701,24 +705,22 @@ async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<
     // provider, on every https:// endpoint. Dial through this connector on an
     // http:// endpoint instead and keep https:// as the request origin, so
     // the TLS version and key-exchange groups are the ones chosen above.
-    // The endpoint carries the same explicit port the TCP dial below uses,
-    // so a URI without one dials 443 in both places instead of the scheme's
-    // implied 80.
+    // The endpoint is also what the dial below gets, so it needs the port: a
+    // URI without one means 443, not the 80 that http:// implies.
     let host_for_uri = if origin.host().is_some_and(|host| host.starts_with('[')) {
         format!("[{host}]")
     } else {
-        host.clone()
+        host
     };
     let endpoint = Endpoint::from_shared(format!("http://{host_for_uri}:{port}"))
         .map_err(invalid_address)?
         .origin(origin);
     tcp_endpoint(endpoint)
-        .connect_with_connector(service_fn(move |_: Uri| {
+        .connect_with_connector(service_fn(move |uri: Uri| {
             let connector = connector.clone();
             let server_name = server_name.clone();
-            let host = host.clone();
             async move {
-                rustbgpd_tls::connect(&connector, server_name, &host, port)
+                rustbgpd_tls::connect(&connector, server_name, uri, CONNECT_TIMEOUT)
                     .await
                     .map(TokioIo::new)
             }
@@ -1014,7 +1016,7 @@ mod tests {
             (
                 // An unknown CA with the name of the trusted one.
                 Error::AlertReceived(AlertDescription::DecryptError),
-                "rejected the client certificate",
+                "could not verify the TLS handshake",
             ),
         ] {
             let error = std::io::Error::new(std::io::ErrorKind::InvalidData, cause);

@@ -1,7 +1,7 @@
 use super::{
     Action, Afi, Arc, Bytes, Duration, Event, IpAddr, Ipv4Addr, MAX_GATE_HOLD_ADMISSIONS,
-    MAX_PARKED_HOLD_RENEWALS, Message, NotificationCode, PARKED_HOLD_PROBE, PeerDownReason,
-    PeerSession, RibUpdate, Safi, SessionDownReason, SessionLifecycleNotification,
+    MAX_PARKED_HOLD_RENEWALS, Message, NotificationCode, Ordering, PARKED_HOLD_PROBE,
+    PeerDownReason, PeerSession, RibUpdate, Safi, SessionDownReason, SessionLifecycleNotification,
     SessionNotification, SessionNotificationDirection, SessionRole, SessionState, cease_subcode,
     debug, info, mpsc, warn,
 };
@@ -1221,7 +1221,7 @@ impl PeerSession {
                         return follow_up;
                     }
                     if let Err(e) = self.enqueue_priority_encoded(&msg, encoded) {
-                        warn!(peer = %self.peer_label, error = %e, "failed to send OPEN");
+                        connection_log!(self, warn, peer = %self.peer_label, error = %e, "failed to send OPEN");
                         self.handle_tcp_disconnect();
                         follow_up.push(Event::TcpConnectionFails);
                         return follow_up;
@@ -1233,7 +1233,7 @@ impl PeerSession {
                 }
                 Action::SendKeepalive => {
                     if let Err(e) = self.enqueue_priority(&Message::Keepalive) {
-                        warn!(peer = %self.peer_label, error = %e, "failed to send KEEPALIVE");
+                        connection_log!(self, warn, peer = %self.peer_label, error = %e, "failed to send KEEPALIVE");
                         self.handle_tcp_disconnect();
                         follow_up.push(Event::TcpConnectionFails);
                         return follow_up;
@@ -1292,7 +1292,7 @@ impl PeerSession {
                         .map_err(crate::TransportError::from)
                         .and_then(|pdu| self.enqueue_priority_encoded(&msg, pdu))
                     {
-                        warn!(peer = %self.peer_label, error = %e, "failed to send NOTIFICATION");
+                        connection_log!(self, warn, peer = %self.peer_label, error = %e, "failed to send NOTIFICATION");
                     } else {
                         self.record_queued_notification(&msg, shutdown_reason);
                     }
@@ -1435,6 +1435,9 @@ impl PeerSession {
                     }
                     if new == SessionState::Established {
                         self.config.quiet_connection = false;
+                        if let Some(quiet) = &self.writer_quiet {
+                            quiet.store(false, Ordering::Relaxed);
+                        }
                     }
                     connection_log!(
                         self,
@@ -1714,9 +1717,8 @@ impl PeerSession {
                     // manager stores this before sending any command, so
                     // Established never overwrites a live command with an older
                     // value; an already-Established session never reads it.
-                    self.advertise_graceful_shutdown = self
-                        .desired_graceful_shutdown
-                        .load(std::sync::atomic::Ordering::Acquire);
+                    self.advertise_graceful_shutdown =
+                        self.desired_graceful_shutdown.load(Ordering::Acquire);
                     // A refresh owed before this connection is moot: every
                     // route is still to come.
                     let _ = self.owed_import_refresh.take();

@@ -3559,10 +3559,13 @@ dependencies = [
 name = "rustbgpd-tls"
 version = "0.90.4"
 dependencies = [
+ "hyper",
+ "hyper-util",
  "rcgen",
  "rustls",
  "tokio",
  "tokio-rustls",
+ "tower",
 ]
 
 [[package]]

@@ -89,7 +89,7 @@
 //! starts only once the kernel send buffer stops accepting bytes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -527,6 +527,9 @@ pub(super) struct WriterHandle {
     /// from `teardown_tx`, which stays live until the close so a hard
     /// teardown can still be signalled.
     pub(super) close_started: CloseStarted,
+    /// While set, the writer logs at debug: see `quiet_connection` in
+    /// [`TransportConfig`](crate::TransportConfig).
+    pub(super) quiet: Arc<AtomicBool>,
     /// Resolves when the writer exits: `Ok(())` on clean shutdown,
     /// `Err(WriterExit)` on TCP write/flush failure or send-hold expiry.
     pub(super) join: WriterJoin,
@@ -692,6 +695,7 @@ fn spawn_with(
     let (keepalive_tx, keepalive_rx) = watch::channel(None);
     let (teardown_tx, teardown_rx) = watch::channel(false);
     let close_started = CloseStarted(watch::Sender::new(None));
+    let quiet = Arc::new(AtomicBool::new(false));
     let task = WriterTask {
         write_half,
         bulk_rx,
@@ -706,6 +710,7 @@ fn spawn_with(
         metrics,
         peer_label,
         send_hold_time,
+        quiet: Arc::clone(&quiet),
         #[cfg(all(target_os = "linux", feature = "bench-internals"))]
         bench_writer_polls: std::env::var("RUSTBGPD_BENCH_WRITER_POLLS").as_deref() == Ok("1"),
     };
@@ -719,6 +724,7 @@ fn spawn_with(
         keepalive_tx,
         teardown_tx,
         close_started,
+        quiet,
         join,
     }
 }
@@ -768,6 +774,7 @@ struct WriterTask {
     metrics: BgpMetrics,
     peer_label: String,
     send_hold_time: Option<Duration>,
+    quiet: Arc<AtomicBool>,
     #[cfg(all(target_os = "linux", feature = "bench-internals"))]
     bench_writer_polls: bool,
 }
@@ -1011,6 +1018,7 @@ impl WriterTask {
             close_rx,
             send_hold_time,
             peer_label,
+            quiet,
             #[cfg(all(target_os = "linux", feature = "bench-internals"))]
                 bench_writer_polls: instrument,
             ..
@@ -1072,7 +1080,9 @@ impl WriterTask {
         let result = match outcome {
             Some(Ok(result)) => result,
             Some(Err(limit)) => {
-                warn!(
+                quiet_log!(
+                    quiet.load(Ordering::Relaxed),
+                    warn,
                     peer = %peer_label,
                     send_hold_time = ?limit,
                     "send hold timer expired: peer stopped draining our TCP output \
@@ -1104,7 +1114,9 @@ impl WriterTask {
             }
         };
         result.map_err(|e| {
-            warn!(
+            quiet_log!(
+                quiet.load(Ordering::Relaxed),
+                warn,
                 peer = %peer_label,
                 error = %e,
                 error_kind = ?e.kind(),

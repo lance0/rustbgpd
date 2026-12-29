@@ -52,6 +52,8 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Request, Status};
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Every tool this server registers, paired with the gRPC method it calls.
 ///
 /// This is the tool surface's machine-checkable contract. `tests/inventory_contract.rs`
@@ -244,8 +246,7 @@ impl TlsOptions {
         self.validate(endpoint)?;
         let address = endpoint.channel_uri();
         let endpoint = |uri: String| {
-            Endpoint::from_shared(uri)
-                .map(|endpoint| endpoint.connect_timeout(Duration::from_secs(5)))
+            Endpoint::from_shared(uri).map(|endpoint| endpoint.connect_timeout(CONNECT_TIMEOUT))
         };
         let (Some(ca), Some(cert), Some(key)) = (&self.ca_file, &self.cert_file, &self.key_file)
         else {
@@ -262,13 +263,13 @@ impl TlsOptions {
         // tonic refuses an https:// endpoint without its own TLS client, so
         // only the request origin keeps the scheme.
         let endpoint = endpoint(format!("http://{host}:{port}"))?.origin(origin.clone());
-        let host = host.trim_matches(['[', ']']).to_owned();
-        let name = rustbgpd_tls::server_name(self.server_name.as_deref(), &host)?;
+        let host = host.trim_matches(['[', ']']);
+        let name = rustbgpd_tls::server_name(self.server_name.as_deref(), host)?;
         Ok(
-            endpoint.connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
-                let (connector, name, host) = (connector.clone(), name.clone(), host.clone());
+            endpoint.connect_with_connector_lazy(tower::service_fn(move |uri: Uri| {
+                let (connector, name) = (connector.clone(), name.clone());
                 async move {
-                    rustbgpd_tls::connect(&connector, name, &host, port)
+                    rustbgpd_tls::connect(&connector, name, uri, CONNECT_TIMEOUT)
                         .await
                         .map(TokioIo::new)
                 }
@@ -779,8 +780,10 @@ pub struct BestPathCandidateLine {
     pub vs_best_detail: String,
     /// Equal-cost multipath eligibility versus the best route.
     pub multipath: String,
-    /// Path identifier this candidate is sent with to the scoped peer; `0` when
-    /// it is not sent or the peer gets a single path. Absent in the global view.
+    /// Add-Path identifier this candidate has, or would get, toward the scoped
+    /// peer. It says that the candidate is eligible, not that it is advertised
+    /// now; `rbgp_explain_export` answers that. `0` when it is not eligible, and
+    /// always for a peer that gets a single path. Absent in the global view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advertised_path_id: Option<u32>,
     /// First failing ASPA hop on this candidate when ASPA-invalid.
@@ -1151,11 +1154,14 @@ pub struct GrRetentionLine {
 pub struct SelectionDeferralLine {
     /// Canonical family label (e.g. `"ipv4_unicast"`).
     pub family: String,
-    /// True while startup selection deferral is actively holding this family.
+    /// True while the startup gate of this family is not released. Best paths
+    /// can already be selected then: after a session collision the gate still
+    /// waits for a route refresh.
     pub active: bool,
     /// This peer's waiter state (`awaiting_session`, `awaiting_eor`, `satisfied`, ...).
     pub waiter_state: String,
-    /// Number of peers still blocking this family's selection release.
+    /// Number of peers whose session, End-of-RIB or route refresh the gate
+    /// still waits for.
     pub blocking_waiters: u64,
     /// Milliseconds left until the startup deadline; `0` when dormant or released.
     pub remaining_millis: u64,
@@ -1862,8 +1868,9 @@ impl RustbgpdMcp {
         name = "rbgp_explain_best_path",
         description = "Explain which path won for a unicast prefix: the winner, every other \
                        retained path, and the step that decided against each. With \
-                       `peer_address`, also the paths that peer is sent. When no path is \
-                       eligible, the `best_*` fields are empty and the candidates say why."
+                       `peer_address`, also which paths are eligible for Add-Path to that \
+                       peer; use `rbgp_explain_export` for what it is sent now. When no path \
+                       is eligible, the `best_*` fields are empty and the candidates say why."
     )]
     pub async fn explain_best_path(
         &self,
@@ -2680,8 +2687,12 @@ fn list_rejected_result(
     response: proto::ListRejectedRoutesResponse,
     applied_limit: u32,
 ) -> ListRejectedResult {
-    let total_retained = response.total_count;
-    let truncated_by_limit = total_retained.saturating_sub(response.routes.len() as u64);
+    // A daemon older than paging ignores the page size: it returns the whole
+    // store, with a total of 0.
+    let received = response.routes.len();
+    let total_retained = response.total_count.max(received as u64);
+    let returned = received.min(applied_limit as usize);
+    let truncated_by_limit = total_retained - returned as u64;
     ListRejectedResult {
         retention_note: retention_note(
             response.retention_enabled,
@@ -2698,6 +2709,7 @@ fn list_rejected_result(
         routes: response
             .routes
             .into_iter()
+            .take(returned)
             .map(|route| RejectedRouteLine {
                 prefix: format!("{}/{}", route.prefix, route.prefix_length),
                 family: family_label(route.afi_safi),
@@ -3657,19 +3669,26 @@ mod tests {
         assert_eq!(rejected_limit(Some(25)), 25);
         assert_eq!(rejected_limit(Some(100_000)), 1_000);
 
-        for (retained, omitted) in [(1, 0), (2, 1), (100_000, 99_999)] {
+        // The last daemon predates paging: all its rows, and no total.
+        for (total_count, received, retained, omitted) in [
+            (1, 1, 1, 0),
+            (2, 1, 2, 1),
+            (100_000, 1, 100_000, 99_999),
+            (0, 3, 3, 2),
+        ] {
             let result = list_rejected_result(
                 proto::ListRejectedRoutesResponse {
                     retention_enabled: true,
                     capacity: 105_000,
-                    total_count: retained,
+                    total_count,
                     evictions_since_reset: Some(0),
-                    routes: vec![proto::RejectedRoute::default()],
+                    routes: vec![proto::RejectedRoute::default(); received],
                     ..Default::default()
                 },
                 1,
             );
             assert_eq!(result.total_retained, retained);
+            assert_eq!(result.routes.len(), 1);
             assert_eq!(result.applied_limit, 1);
             assert_eq!(result.truncated_by_limit, omitted);
             assert_eq!(

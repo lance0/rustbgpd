@@ -18,7 +18,8 @@ pub enum TimerKind {
 /// An action the actor must perform on behalf of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Transmit this control packet to the peer now.
+    /// Transmit this control packet to the peer now. If it has the Poll bit and
+    /// was sent, call [`crate::Session::poll_sent`].
     SendPacket(ControlPacket),
     /// Arm a timer with the given interval. For a changed `Tx` interval,
     /// count from the last successful transmission and send promptly if
