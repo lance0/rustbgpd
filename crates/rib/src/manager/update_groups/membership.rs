@@ -1035,19 +1035,19 @@ impl RibManager {
 
     /// The Loc-RIB size from which an initial table is paced.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "bench-internals")),
         expect(
             clippy::unused_self,
             reason = "tests override the threshold per manager"
         )
     )]
     pub(in crate::manager) fn initial_member_replay_min_routes(&self) -> usize {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "bench-internals"))]
         let threshold = self
             .initial_member_replays
             .min_routes
             .unwrap_or(super::super::INITIAL_DUMP_DEFER_MIN_ROUTES);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "bench-internals")))]
         let threshold = super::super::INITIAL_DUMP_DEFER_MIN_ROUTES;
         threshold.max(crate::loc_rib::registration_page_rows() + 1)
     }
@@ -1122,9 +1122,9 @@ impl RibManager {
     /// Defer a cold registration and start building when its slot is free.
     /// A contender must not intern a chain just for waiting on another owner.
     pub(in crate::manager) fn defer_first_group_registration(&mut self, peer: PeerId) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "bench-internals"))]
         let threshold = self.first_group_build_min_routes;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "bench-internals")))]
         let threshold = super::super::INITIAL_DUMP_DEFER_MIN_ROUTES;
         if self.loc_rib.len() < threshold {
             return false;

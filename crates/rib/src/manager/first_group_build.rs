@@ -369,9 +369,9 @@ impl RibManager {
     pub(super) fn accept_authoritative_replacement(&mut self, command: RibUpdate) {
         let accepted = tokio::time::Instant::now();
         let replacements = authoritative_replacements(&command);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "bench-internals"))]
         let threshold = self.first_group_build_min_routes;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "bench-internals")))]
         let threshold = super::INITIAL_DUMP_DEFER_MIN_ROUTES;
         // Waiting for a stale prepared table to retire is still pre-acceptance:
         // replay rechecks a closed forward reply and skips the batch before

@@ -1319,7 +1319,7 @@ pub struct RibManager {
     /// a refused unowned table transfers to bounded retirement.
     paced_policy_destination: Option<usize>,
     optional_destination_retirement: Option<Box<first_group_build::OptionalDestinationRetirement>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     first_group_build_min_routes: usize,
     /// Stage this prefix last in a fresh join-time table, so a real
     /// route-dependent refusal can exercise an already populated inventory.
@@ -1580,7 +1580,7 @@ pub struct RibManager {
     #[cfg(test)]
     full_restart_entry: bool,
     /// Rows a source's table must exceed to be taken in pages, and rows per page.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     retention_page_rows: usize,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
@@ -1588,6 +1588,8 @@ pub struct RibManager {
     test_replay_slots_after_accept: Option<usize>,
     #[cfg(feature = "bench-internals")]
     group_capture_observer: Option<bench_support::GroupCaptureObserver>,
+    #[cfg(feature = "bench-internals")]
+    history_page: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
     /// Runs synchronously at the start of every applied primary update.
     #[cfg(test)]
     test_primary_update_hook: Option<PrimaryUpdateHook>,
@@ -4043,7 +4045,7 @@ impl RibManager {
             authoritative_reload: None,
             paced_policy_destination: None,
             optional_destination_retirement: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "bench-internals"))]
             first_group_build_min_routes: INITIAL_DUMP_DEFER_MIN_ROUTES,
             #[cfg(test)]
             cold_build_last_prefix: None,
@@ -4192,7 +4194,7 @@ impl RibManager {
             actor_turn_check: None,
             #[cfg(test)]
             full_restart_entry: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "bench-internals"))]
             retention_page_rows: ROUTES_RECEIVED_CHUNK_SIZE,
             #[cfg(test)]
             marker_retry_test_hook: None,
@@ -4204,6 +4206,8 @@ impl RibManager {
             test_admission_hook: None,
             #[cfg(feature = "bench-internals")]
             group_capture_observer: None,
+            #[cfg(feature = "bench-internals")]
+            history_page: None,
             slow_actor_turn_log: actor_turn::SlowActorTurnLog::default(),
             #[cfg(test)]
             replacement_readiness_receipts: Vec::new(),
@@ -10071,6 +10075,15 @@ impl RibManager {
         self.service_deadline = Some(tokio::time::Instant::now() + self.service_interval);
         loop {
             self.helper_rows_left = Some(crate::outbound_credit::CHUNK_ROWS);
+            #[cfg(feature = "bench-internals")]
+            if self.first_group_build.is_some()
+                && let Some(ready) = self.history_page.take()
+            {
+                let (resume, wait) = tokio::sync::oneshot::channel();
+                if ready.send(resume).is_ok() {
+                    let _ = wait.await;
+                }
+            }
             if self.service_due() {
                 let next = tokio::time::Instant::now() + self.service_interval;
                 match self.offer_paced_service_with_run(&mut primary_run) {
