@@ -128,8 +128,9 @@ pub(super) struct DeadLetteredPending {
     pub(super) graceful_shutdown: bool,
     accepted_range: Option<AcceptedDynamicRange>,
     remote_asn: u32,
-    /// The transaction on trial deleted a static neighbor that had the address
-    /// since. Its commit ends this intent; until then no session inherits it.
+    /// Since the transaction on trial, another neighbor had the address: a
+    /// static one that it deleted, or a member of another range. Its commit
+    /// ends this intent; until then no session inherits it.
     ends_with_trial: bool,
 }
 
@@ -551,9 +552,12 @@ impl PeerManager {
             }
         }
         // A peer no longer matched by any current range loses its countdown
-        // outright — the accepting policy it would restart under is gone.
-        for peer in unmatched {
-            self.invalidate_max_prefix_restart(&peer);
+        // outright — the accepting policy it would restart under is gone. It
+        // waits instead while a transaction can still bring the range back.
+        if self.limit_trial.is_none() {
+            for peer in unmatched {
+                self.invalidate_max_prefix_restart(&peer);
+            }
         }
         // A still-matched peer whose group edited the duration follows the
         // same contract as a static hot edit: an armed countdown reschedules
@@ -690,13 +694,11 @@ impl PeerManager {
     /// address inherits the retry. No-op if neither flag is set.
     /// Bounded at `dynamic_neighbor_limit` — over-cap evicts the oldest
     /// live entry with `warn!` to surface pathological churn.
-    pub(super) fn dead_letter_pending_for(&mut self, peer_addr: IpAddr) {
-        let Some(peer_key) = self.unique_peer_key_for_address(peer_addr) else {
-            return;
-        };
-        let Some(managed) = self.peers.get(&peer_key) else {
-            return;
-        };
+    pub(super) fn dead_letter_pending_for(
+        &mut self,
+        peer_addr: IpAddr,
+        managed: &ManagedPeerState,
+    ) {
         if !managed.pending_refresh
             && !managed.pending_export_apply
             && !managed.advertise_graceful_shutdown
@@ -746,8 +748,9 @@ impl PeerManager {
         Some(saved)
     }
 
-    /// A runtime delete of the static neighbor at `peer_addr` ends the intent
-    /// saved there, or marks it while a transaction can still be undone.
+    /// A runtime delete of the static neighbor at `peer_addr`, or a member
+    /// that another range accepted there, ends the intent saved there, or marks
+    /// it while a transaction can still be undone.
     pub(super) fn end_dead_lettered_pending(&mut self, peer_addr: IpAddr) {
         if self.limit_trial.is_none() {
             self.take_dead_lettered_pending(peer_addr);
@@ -772,7 +775,7 @@ impl PeerManager {
     /// freshly accepted dynamic peer at this address and apply it to the
     /// new `ManagedPeer`. No-op if no entry exists.
     pub(super) fn restore_dead_lettered_pending(&mut self, peer_addr: IpAddr) {
-        let Some(prev) = self.take_dead_lettered_pending(peer_addr) else {
+        let Some(prev) = self.dead_lettered_pending.get(&peer_addr) else {
             return;
         };
         let Some(peer_key) = self.unique_peer_key_for_address(peer_addr) else {
@@ -782,12 +785,13 @@ impl PeerManager {
             return;
         };
         if !prev.applies_to(managed.accepted_dynamic_range.as_ref(), managed.remote_asn) {
+            self.end_dead_lettered_pending(peer_addr);
             return;
         }
-        if let Some(peer) = self.peers.get(&peer_key) {
-            peer.handle()
-                .set_desired_graceful_shutdown(prev.graceful_shutdown);
-        }
+        (managed.handle()).set_desired_graceful_shutdown(prev.graceful_shutdown);
+        let Some(prev) = self.take_dead_lettered_pending(peer_addr) else {
+            return;
+        };
         let Some(managed) = self.peers.get_mut(&peer_key) else {
             return;
         };

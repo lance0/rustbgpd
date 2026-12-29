@@ -12,11 +12,13 @@
 //!
 //! The manager, the transaction controller, the RIB and the sessions are the
 //! real ones. The clock stands still except where a step moves it.
+mod intent;
 mod reference;
 
 use super::transactions::{Daemon, run};
 use super::walk::{Client, Random};
 use super::*;
+use crate::config_transaction_control::ConfigTransactionController;
 use crate::peer_manager::tests::unnumbered;
 use reference::{
     Action, Candidate, DYNAMIC, Event, Held, Kind, PORT, Seconds, Settings, Undo, View, World,
@@ -25,6 +27,7 @@ use rustbgpd_api::peer_types::{
     AdminDownReason, ConfigEvent, ConfigPersistAck, ConfigPersistCommitOutcome,
 };
 use rustbgpd_api::proto;
+use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_transport::SessionTaskExitNotice;
 use rustbgpd_wire::{
     ExtendedNextHopFamily, Ipv4NlriEntry, MpReachNlri, MpUnreachNlri, NlriEntry,
@@ -123,12 +126,16 @@ impl Draw {
 fn event(random: &mut Draw) -> NeighborEvent {
     let name = random.name();
     let routes = [0, 1, 2, MAX_ROUTES, MAX_ROUTES][random.below(5)];
-    let event = match random.below(12) {
+    let event = match random.below(14) {
         0..=3 => Event::Connect(routes),
         4..=6 => Event::Announce(routes),
         7 | 8 => Event::Enable,
         9 => Event::Disable,
         10 => Event::Close,
+        11 | 12 => Event::Drain {
+            on: random.below(3) > 0,
+            all: random.below(3) == 0,
+        },
         _ => Event::Crash,
     };
     let event = match random.below(5) {
@@ -616,6 +623,88 @@ impl Link {
 }
 
 type ManagerCall = Box<dyn FnOnce(&mut PeerManager) + Send>;
+type AbortResult = Result<proto::AbortConfigTransactionResponse, ConfigTransactionApplyError>;
+type ManagerCalls = Arc<Mutex<VecDeque<ManagerCall>>>;
+
+/// Calls the manager makes one by one, each at its next `Ping`.
+fn take_calls(mgr: &mut PeerManager) -> ManagerCalls {
+    let calls = ManagerCalls::default();
+    mgr.test_command_hook = Some(Arc::new({
+        let calls = Arc::clone(&calls);
+        move |mgr, command| {
+            if matches!(command, PeerManagerCommand::Ping { .. }) {
+                let call = calls.lock().unwrap().pop_front();
+                if let Some(call) = call {
+                    call(mgr);
+                }
+            }
+        }
+    }));
+    calls
+}
+
+/// End the task of `peer`'s session as a panic does.
+fn crash(mgr: &mut PeerManager, peer: &PeerKey) {
+    let Some(managed) = mgr.peers.get(peer) else {
+        return;
+    };
+    let session = SessionIdentity::primary(managed.session_id());
+    let notices = Some(mgr.session_notify_tx.clone());
+    let exit = SessionTaskExitNotice::new(notices, session, peer.address);
+    tokio::spawn(async move {
+        let _exit = exit;
+        std::panic::resume_unwind(Box::new("injected session panic"));
+    });
+}
+
+/// Reload `desired` as SIGHUP does. `false` when it was rejected without
+/// effect.
+async fn reload(
+    peers: &mpsc::Sender<PeerManagerCommand>,
+    internal: &mpsc::Sender<InternalCommand>,
+    rib: &mpsc::Sender<RibUpdate>,
+    desired: Config,
+) -> Checked<bool> {
+    use crate::reload::{
+        HonorRedrive, SighupReloadOutcome, SighupReloadPlan, reload_config_with_tcp_ao,
+    };
+    let baseline = crate::reload::runtime_config_snapshot(peers).await?;
+    let listeners = baseline.global.telemetry.clone();
+    let plan = SighupReloadPlan {
+        baseline_runtime: baseline,
+        desired: crate::AcceptedConfigSnapshot::from_config_for_test(desired),
+        honor_redrive: HonorRedrive::default(),
+        running_cluster_id: None,
+    };
+    let reload = reload_config_with_tcp_ao(
+        plan,
+        listeners.grpc_tcp.as_ref(),
+        listeners.grpc_uds.as_ref(),
+        peers,
+        Some(internal),
+        Some(rib),
+        None,
+        None,
+        None,
+        None,
+    );
+    match Box::pin(reload).await {
+        SighupReloadOutcome::Acknowledged(authority) => {
+            let (ack, adopted) = oneshot::channel();
+            let adopt = InternalCommand::ReplaceConfigSnapshot {
+                config: Box::new(authority.runtime),
+                deletions: authority.deletions,
+                ack: Some(ack),
+            };
+            internal.send(adopt).await.unwrap();
+            adopted.await.unwrap().map(|()| true)
+        }
+        SighupReloadOutcome::CleanNoEffect(_) => Ok(false),
+        SighupReloadOutcome::RecoveryFenced { error, .. } => {
+            Err(format!("the reload is fenced: {error}"))
+        }
+    }
+}
 
 /// The messages still to pass, where to tell that one is held, and what lets
 /// it go.
@@ -667,12 +756,101 @@ impl Tap {
     }
 }
 
+async fn add_neighbors(mgr: &mut PeerManager, config: &Config) {
+    for neighbor in &config.neighbors {
+        let resolved = config.resolve_neighbor(neighbor).unwrap();
+        let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
+        mgr.add_peer(config).await.unwrap();
+    }
+}
+
+fn run_daemon(
+    mgr: PeerManager,
+    rib_tx: mpsc::Sender<RibUpdate>,
+    rib_task: tokio::task::JoinHandle<()>,
+) -> Daemon {
+    let (_, updates) = mpsc::channel(1);
+    run(Retained {
+        mgr,
+        rib_tx,
+        rib_task,
+        observer: Observer {
+            updates,
+            routes: BTreeSet::new(),
+            withdrawn: BTreeSet::new(),
+        },
+        source_peer: observer_peer(),
+    })
+}
+
+fn held(reason: AdminDownReason) -> Held {
+    match reason {
+        AdminDownReason::Operator => Held::Operator,
+        AdminDownReason::ConfigAdminDown => Held::Config,
+        AdminDownReason::MaxPrefixLatched => Held::Limit,
+        AdminDownReason::SessionCrashLatched => Held::Crash,
+    }
+}
+
+/// Apply `desired`, with a confirmation timer or without.
+async fn apply_request(
+    daemon: &Daemon,
+    desired: &Config,
+    confirm: bool,
+) -> proto::ApplyConfigTransactionRequest {
+    let candidate_toml = document(desired);
+    let timeout = u32::try_from(CONFIRM).unwrap();
+    proto::ApplyConfigTransactionRequest {
+        expected_runtime_snapshot_token: daemon.token(&candidate_toml).await,
+        candidate_toml,
+        confirm_id: if confirm { "walk" } else { "" }.to_owned(),
+        confirm_timeout_seconds: if confirm { timeout } else { 0 },
+        ..Default::default()
+    }
+}
+
+/// Save the file of a rollback and wait for its end: that of `abort`, or of
+/// the confirmation timer. Returns the file.
+async fn reverted(
+    controller: &ConfigTransactionController,
+    events: &mut mpsc::Receiver<ConfigEvent>,
+    abort: Option<tokio::task::JoinHandle<AbortResult>>,
+) -> Checked<String> {
+    let Some(ConfigEvent::ConfigTransactionCommitted {
+        candidate_toml,
+        ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
+        ..
+    }) = events.recv().await
+    else {
+        return Err("a rollback stages the prior file".to_owned());
+    };
+    let _ = staged.send(Ok(()));
+    let publish = commit.await.map_err(|_| "the rollback ended early")?;
+    let _ = publish.send(ConfigPersistCommitOutcome::PublishedDurable);
+    if let Some(abort) = abort {
+        let aborted = abort.await.unwrap();
+        aborted.map_err(|error| format!("abort: {error}"))?;
+        return Ok(candidate_toml);
+    }
+    let status = controller.status_fn();
+    loop {
+        use proto::ConfigTransactionConfirmationStatus as Status;
+        let request = proto::GetConfigTransactionStatusRequest::default();
+        let record = status(request).await.map_err(|error| format!("{error}"))?;
+        match record.confirmation.unwrap().status() {
+            Status::Pending => tokio::task::yield_now().await,
+            Status::AutoReverted => return Ok(candidate_toml),
+            other => return Err(format!("the timeout ended as {other:?}")),
+        }
+    }
+}
+
 struct Walk {
     daemon: Daemon,
     metrics: BgpMetrics,
     aggregate: bool,
     tap: Tap,
-    calls: Arc<Mutex<VecDeque<ManagerCall>>>,
+    calls: ManagerCalls,
     links: BTreeMap<&'static str, Link>,
     /// How often the interface-only neighbor was found.
     found: u16,
@@ -725,37 +903,11 @@ impl Walk {
         let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(initial.clone());
         let tap = Tap::default();
         mgr.rib_tx = tap.between(rib_tx.clone());
-        let calls: Arc<Mutex<VecDeque<ManagerCall>>> = Arc::default();
-        mgr.test_command_hook = Some(Arc::new({
-            let calls = Arc::clone(&calls);
-            move |mgr, command| {
-                if matches!(command, PeerManagerCommand::Ping { .. }) {
-                    let call = calls.lock().unwrap().pop_front();
-                    if let Some(call) = call {
-                        call(mgr);
-                    }
-                }
-            }
-        }));
-        for neighbor in &initial.neighbors {
-            let resolved = initial.resolve_neighbor(neighbor).unwrap();
-            let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
-            mgr.add_peer(config).await.unwrap();
-        }
+        let calls = take_calls(&mut mgr);
+        add_neighbors(&mut mgr, &initial).await;
         let metrics = mgr.metrics.clone();
         let (mgr, port) = unnumbered::attach_bound_port(mgr).await;
-        let (_, updates) = mpsc::channel(1);
-        let daemon = run(Retained {
-            mgr,
-            rib_tx,
-            rib_task,
-            observer: Observer {
-                updates,
-                routes: BTreeSet::new(),
-                withdrawn: BTreeSet::new(),
-            },
-            source_peer: observer_peer(),
-        });
+        let daemon = run_daemon(mgr, rib_tx, rib_task);
         Self {
             daemon,
             metrics,
@@ -821,6 +973,18 @@ impl Walk {
                     let _ = done.await.unwrap();
                 }));
             }
+            Event::Drain { on, all } => {
+                self.asked.push(tokio::spawn(async move {
+                    let (reply, done) = oneshot::channel();
+                    let command = PeerManagerCommand::SetGracefulShutdown {
+                        peer: (!all).then_some(peer),
+                        enabled: on,
+                        reply,
+                    };
+                    peers.send(command).await.unwrap();
+                    let _ = done.await.unwrap();
+                }));
+            }
             Event::Connect(routes) if link.is_none() => {
                 let link = Link::connect(&peers, &self.metrics, from, routes);
                 self.links.insert(name, link);
@@ -846,18 +1010,7 @@ impl Walk {
                     self.call(move |mgr| mgr.handle_discovery_event(found));
                 }
             }
-            Event::Crash if link.is_some() => self.call(move |mgr| {
-                let Some(managed) = mgr.peers.get(&peer) else {
-                    return;
-                };
-                let session = SessionIdentity::primary(managed.session_id());
-                let notices = Some(mgr.session_notify_tx.clone());
-                let exit = SessionTaskExitNotice::new(notices, session, peer.address);
-                tokio::spawn(async move {
-                    let _exit = exit;
-                    std::panic::resume_unwind(Box::new("injected session panic"));
-                });
-            }),
+            Event::Crash if link.is_some() => self.call(move |mgr| crash(mgr, &peer)),
             Event::Connect(_) | Event::Crash => {}
         }
     }
@@ -869,7 +1022,7 @@ impl Walk {
         match event {
             Event::Connect(_) => !up,
             Event::Announce(_) | Event::Close | Event::Crash => up,
-            Event::Enable | Event::Disable => true,
+            Event::Enable | Event::Disable | Event::Drain { .. } => true,
             Event::Lose => self.carrier,
             Event::Find => !self.carrier,
         }
@@ -927,17 +1080,13 @@ impl Walk {
             } else {
                 (!unbound).then(|| row("ipv4_unicast"))
             };
-            let held = info.admin_down_reason.map(|reason| match reason {
-                AdminDownReason::Operator => Held::Operator,
-                AdminDownReason::ConfigAdminDown => Held::Config,
-                AdminDownReason::MaxPrefixLatched => Held::Limit,
-                AdminDownReason::SessionCrashLatched => Held::Crash,
-            });
+            let held = info.admin_down_reason.map(held);
             if info.enabled != held.is_none() {
                 return Err(format!("{name} is enabled: {}, {held:?}", info.enabled));
             }
             let view = View {
                 held,
+                drained: info.graceful_shutdown_advertise_intent,
                 limit,
                 restart: info.max_prefix_restart_seconds,
                 hold: hold_time,
@@ -1084,6 +1233,10 @@ impl Walk {
             Some((name, event)) => unique((0..=parts.len()).flat_map(|at| {
                 let worlds = then(&all(before.clone(), &parts[..at]), |w| w.event(name, event));
                 let mut ends = all(worlds, &parts[at..]);
+                if name == DYNAMIC && matches!(event, Event::Connect(_)) {
+                    // A range accepts nobody while a rollback, too, is staged.
+                    ends.extend(all(before.clone(), parts));
+                }
                 if let Event::Connect(routes) = event {
                     // Its routes can arrive later than the connection.
                     for later in at..=parts.len() {
@@ -1184,55 +1337,15 @@ impl Walk {
         next: &Candidate,
         desired: Config,
     ) -> Checked<bool> {
-        use crate::reload::{
-            HonorRedrive, SighupReloadOutcome, SighupReloadPlan, reload_config_with_tcp_ao,
-        };
-        let baseline = crate::reload::runtime_config_snapshot(&self.daemon.peers).await?;
-        let listeners = baseline.global.telemetry.clone();
-        let plan = SighupReloadPlan {
-            baseline_runtime: baseline,
-            desired: crate::AcceptedConfigSnapshot::from_config_for_test(desired.clone()),
-            honor_redrive: HonorRedrive::default(),
-            running_cluster_id: None,
-        };
+        let slots = self.occupy(change.busy).await;
         let (peers, internal, rib) = (
             self.daemon.peers.clone(),
             self.daemon.internal.clone(),
             self.daemon.rib_tx.clone(),
         );
-        let reload = async {
-            let reload = reload_config_with_tcp_ao(
-                plan,
-                listeners.grpc_tcp.as_ref(),
-                listeners.grpc_uds.as_ref(),
-                &peers,
-                Some(&internal),
-                Some(&rib),
-                None,
-                None,
-                None,
-                None,
-            );
-            match Box::pin(reload).await {
-                SighupReloadOutcome::Acknowledged(authority) => {
-                    let (ack, adopted) = oneshot::channel();
-                    let adopt = InternalCommand::ReplaceConfigSnapshot {
-                        config: Box::new(authority.runtime),
-                        deletions: authority.deletions,
-                        ack: Some(ack),
-                    };
-                    internal.send(adopt).await.unwrap();
-                    adopted.await.unwrap().map(|()| true)
-                }
-                SighupReloadOutcome::CleanNoEffect(_) => Ok(false),
-                SighupReloadOutcome::RecoveryFenced { error, .. } => {
-                    Err(format!("the reload is fenced: {error}"))
-                }
-            }
-        };
+        let reload = Box::pin(reload(&peers, &internal, &rib, desired.clone()));
         let begin = |world: World| world.begin(next, Kind::Reload);
         let failing = change.fails.is_some();
-        let slots = self.occupy(change.busy).await;
         let done = if failing && slots.is_some() {
             // The session has not taken the stop when it is taken back.
             self.during(None, reload, &[]).await?
@@ -1263,19 +1376,7 @@ impl Walk {
         next: &Candidate,
         desired: Config,
     ) -> Checked<bool> {
-        let candidate_toml = document(&desired);
-        let confirm_id = if change.confirm { "walk" } else { "" }.to_owned();
-        let request = proto::ApplyConfigTransactionRequest {
-            expected_runtime_snapshot_token: self.daemon.token(&candidate_toml).await,
-            candidate_toml,
-            confirm_id,
-            confirm_timeout_seconds: if change.confirm {
-                u32::try_from(CONFIRM).unwrap()
-            } else {
-                0
-            },
-            ..Default::default()
-        };
+        let request = apply_request(&self.daemon, &desired, change.confirm).await;
         let mut apply = tokio::spawn(self.daemon.controller.clone().apply(request));
         let (_, idle) = mpsc::channel(1);
         let mut events = std::mem::replace(&mut self.daemon.persist, idle);
@@ -1386,35 +1487,7 @@ impl Walk {
             self.now += 1;
             self.worlds = then(&self.worlds, |world| world.pass(1));
         }
-        let status = controller.status_fn();
-        let revert = async {
-            let Some(ConfigEvent::ConfigTransactionCommitted {
-                candidate_toml,
-                ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
-                ..
-            }) = events.recv().await
-            else {
-                return Err("a rollback stages the prior file".to_owned());
-            };
-            let _ = staged.send(Ok(()));
-            let publish = commit.await.map_err(|_| "the rollback ended early")?;
-            let _ = publish.send(ConfigPersistCommitOutcome::PublishedDurable);
-            if let Some(abort) = abort {
-                let aborted = abort.await.unwrap();
-                aborted.map_err(|error| format!("abort: {error}"))?;
-                return Ok(candidate_toml);
-            }
-            loop {
-                use proto::ConfigTransactionConfirmationStatus as Status;
-                let request = proto::GetConfigTransactionStatusRequest::default();
-                let record = status(request).await.map_err(|error| format!("{error}"))?;
-                match record.confirmation.unwrap().status() {
-                    Status::Pending => tokio::task::yield_now().await,
-                    Status::AutoReverted => return Ok(candidate_toml),
-                    other => return Err(format!("the timeout ended as {other:?}")),
-                }
-            }
-        };
+        let revert = reverted(&controller, &mut events, abort);
         let saved = self.during(during, revert, &[&undo]).await;
         self.daemon.persist = events;
         self.saved = saved?;
@@ -1446,6 +1519,26 @@ impl Walk {
 
 /// Run `steps`, or say which one ends in a state the documents don't allow.
 fn walk(steps: &[Step], aggregate: bool, settles: Duration) -> Result<(), (usize, String)> {
+    on_paused_clock(settles, async |progress, stuck| {
+        let mut walk = Box::pin(Walk::new(aggregate, progress, settles)).await;
+        for (index, step) in steps.iter().enumerate() {
+            let result = tokio::select! {
+                result = Box::pin(walk.step(step)) => result,
+                () = stuck.notified() => Err("the step is stuck".into()),
+            };
+            result.map_err(|error| (index, error))?;
+        }
+        walk.daemon.rib_task.abort();
+        Ok(())
+    })
+}
+
+/// Run `run` with a clock that only moves where `run` moves it. It counts its
+/// progress, and is told when there was none for four times `settles`.
+fn on_paused_clock<T>(
+    settles: Duration,
+    run: impl AsyncFnOnce(Arc<AtomicUsize>, Arc<Notify>) -> T,
+) -> T {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -1471,32 +1564,21 @@ fn walk(steps: &[Step], aggregate: bool, settles: Duration) -> Result<(), (usize
             }
         }
     });
-    let result = runtime.block_on(async {
-        let mut walk = Box::pin(Walk::new(aggregate, progress, settles)).await;
-        for (index, step) in steps.iter().enumerate() {
-            let result = tokio::select! {
-                result = Box::pin(walk.step(step)) => result,
-                () = stuck.notified() => Err("the step is stuck".into()),
-            };
-            result.map_err(|error| (index, error))?;
-        }
-        walk.daemon.rib_task.abort();
-        Ok(())
-    });
+    let result = runtime.block_on(run(progress, stuck));
     drop(done);
     runtime.shutdown_background();
     result
 }
 
 /// Drop steps the failure does not need.
-fn shorten(mut steps: Vec<Step>, aggregate: bool) -> Vec<Step> {
+fn shorten<S: Clone>(mut steps: Vec<S>, fails: impl Fn(&[S]) -> bool) -> Vec<S> {
     let mut size = steps.len().div_ceil(2);
     loop {
         let mut at = 0;
         while at < steps.len() {
             let mut fewer = steps.clone();
             fewer.drain(at..(at + size).min(steps.len()));
-            if walk(&fewer, aggregate, SETTLE_AGAIN).is_err() {
+            if fails(&fewer) {
                 steps = fewer;
             } else {
                 at += size;
@@ -1519,7 +1601,9 @@ fn failure(seed: u64, steps: usize) -> Option<String> {
     let aggregate = seed.is_multiple_of(3);
     let (at, mut error) = walk(&history, aggregate, SETTLE).err()?;
     history.truncate(at + 1);
-    let mut shorter = shorten(history.clone(), aggregate);
+    let mut shorter = shorten(history.clone(), |steps| {
+        walk(steps, aggregate, SETTLE_AGAIN).is_err()
+    });
     if let Err((at, again)) = walk(&shorter, aggregate, SETTLE) {
         shorter.truncate(at + 1);
         error = again;
@@ -1533,14 +1617,15 @@ fn failure(seed: u64, steps: usize) -> Option<String> {
     Some(report + &error)
 }
 
+/// Run `failure` for many seeds, and fail with what it reports.
 /// `RUSTBGPD_RUN_WALK_SEED` is the first seed, `RUSTBGPD_RUN_WALK_SEEDS` how
 /// many follow and `RUSTBGPD_RUN_WALK_STEPS` the length of each history. Each
 /// thread stops at its first failure.
-#[test]
-fn random_histories_leave_every_neighbor_as_documented() {
+fn no_seed_fails(seeds: u64, steps: u64, failure: impl Fn(u64, usize) -> Option<String> + Sync) {
     let first = number("RUSTBGPD_RUN_WALK_SEED", 1);
-    let seeds = first..first + number("RUSTBGPD_RUN_WALK_SEEDS", 80);
-    let steps = usize::try_from(number("RUSTBGPD_RUN_WALK_STEPS", 60)).unwrap();
+    let seeds = first..first + number("RUSTBGPD_RUN_WALK_SEEDS", seeds);
+    let steps = usize::try_from(number("RUSTBGPD_RUN_WALK_STEPS", steps)).unwrap();
+    let failure = &failure;
     let failed: Vec<_> = std::thread::scope(|scope| {
         let threads = (0..4).map(|offset| {
             let mut seeds = seeds.clone().skip(offset).step_by(4);
@@ -1552,6 +1637,11 @@ fn random_histories_leave_every_neighbor_as_documented() {
             .collect()
     });
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+#[test]
+fn random_histories_leave_every_neighbor_as_documented() {
+    no_seed_fails(80, 60, failure);
 }
 
 /// Three routes exceed both limits. Ten seconds into the stop the same

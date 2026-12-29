@@ -1300,6 +1300,7 @@ impl PeerManager {
                         learned_address: None,
                     },
                 );
+                info.graceful_shutdown_advertise_intent = port.graceful_shutdown;
                 // A refused binding is where discovery stands: an address
                 // was learned and admission turned it away.
                 if discovery == NeighborDiscoveryState::AwaitingDiscovery

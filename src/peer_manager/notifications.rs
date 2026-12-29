@@ -1832,7 +1832,6 @@ impl PeerManager {
         peer: &PeerKey,
         other_as: bool,
     ) -> Option<NotificationRetirement> {
-        self.dead_letter_pending_for(peer.address);
         let managed = self.peers.remove(peer)?;
         let (primary, primary_id, mut managed) = managed.into_parts();
         let end_retention = primary.session_end_retention();
@@ -1945,8 +1944,13 @@ impl PeerManager {
             self.register_session(session_id, peer_key);
             self.seed_peer_truth_metrics(peer_key, false);
             self.publish_peer_info_metric(peer_key);
+            self.mark_unadmitted_disabled_dynamic(peer_key);
             info!(peer = %peer_addr, "retained dynamic peer disabled after terminal block or failed RIB retirement fence");
-        } else if !spoiled && self.resume_retained_dynamic(peer_key, end_retention) {
+            self.release_dynamic_bfd(peer_addr);
+            return;
+        }
+        self.dead_letter_pending_for(peer_addr, &managed);
+        if !spoiled && self.resume_retained_dynamic(peer_key, end_retention) {
             // A reconnect that never reached Established: the
             // retention it waited on stands, unchanged.
         } else if !spoiled

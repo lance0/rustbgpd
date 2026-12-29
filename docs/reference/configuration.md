@@ -2753,6 +2753,8 @@ Dynamic peers:
   its routes go, and the static neighbor starts with its own settings. A runtime
   graceful-shutdown drain on the dynamic peer carries over. It belongs to that
   session, so undoing the change does not drain the router's next dynamic peer.
+  A prefix-limit or crash latch on the dynamic peer ends, and undoing the change
+  does not bring it back: the router can connect again.
   A dynamic peer that an operator disabled gives way only to a rollback, and the
   static neighbor is then disabled too. A new static neighbor there is refused:
   enable the dynamic peer first.
