@@ -340,6 +340,9 @@ cargo build --locked -p rustbgpd -p rustbgpctl -p rs-config-render -p birdwatche
 
 Do not use `--workspace`: the scale harnesses are workspace members and
 feature unification would build the daemon with `rustbgpd-rib/bench-internals`.
+Build binaries and packages in the `release.yml` Rust 1.95 Bullseye container,
+or the Dockerfile builder image, when the host has a newer glibc; a host build
+on a newer glibc fails to start on Debian 12 and Rocky 9.
 
 ### Slow config storage
 
@@ -1162,6 +1165,10 @@ differences:
   matches the tag, so for the stable release merge the candidate sections into
   `## [X.Y.Z]`; its notes then cover everything since the last stable release.
   The metric release-note check does the same: it ignores candidate tags.
+- **Library crates.** Their manifests, changelogs and dated headings stay as
+  they are for the stable release; the candidate does not publish them, and
+  `just gate-release --mode release` defers the dated-heading and released
+  README wording checks until the workspace version has no prerelease part.
 - **After the tag.** Skip steps 13 and 14, and publish the library crates with
   the stable release. Confirm that "latest" did not move:
 

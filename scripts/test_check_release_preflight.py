@@ -71,6 +71,32 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertEqual(mode, "release")
         self.assertEqual(statuses, ["ok"] * 6 + ["skipped [--heavy]"] * 3)
 
+    def test_candidate_defers_crate_dates_until_the_stable_release(self):
+        manifest = RELEASE_TREE["Cargo.toml"].replace('"1.2.3"', '"1.2.3-rc.1"')
+        changelog = RELEASE_TREE["CHANGELOG.md"].replace("[1.2.3]", "[1.2.3-rc.1]")
+        candidate = self.tree(
+            **{
+                "Cargo.toml": manifest,
+                "CHANGELOG.md": changelog,
+                "crates/wire/CHANGELOG.md": STAGING["crates/wire/CHANGELOG.md"],
+                "crates/wire/README.md": STAGING["crates/wire/README.md"],
+            }
+        )
+        self.assertEqual(
+            check.crate_release_errors(candidate, check.publishable_crates(candidate)), []
+        )
+        self.assertEqual(self.statuses(candidate, "release")[1][:6], ["ok"] * 6)
+        # The stable release still requires both.
+        stable = self.tree(
+            **{
+                "crates/wire/CHANGELOG.md": STAGING["crates/wire/CHANGELOG.md"],
+                "crates/wire/README.md": STAGING["crates/wire/README.md"],
+            }
+        )
+        self.assertEqual(
+            len(check.crate_release_errors(stable, check.publishable_crates(stable))), 2
+        )
+
     def test_candidate_version_needs_its_own_changelog_section(self):
         manifest = RELEASE_TREE["Cargo.toml"].replace('"1.2.3"', '"1.2.3-rc.1"')
         changelog = RELEASE_TREE["CHANGELOG.md"].replace("[1.2.3]", "[1.2.3-rc.1]")

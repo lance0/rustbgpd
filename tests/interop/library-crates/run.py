@@ -37,7 +37,7 @@ def blocks(path):
 
 
 def consumer(work):
-    decode, encode, codec, negotiate = blocks(work / 'wire/README.md')
+    decode, classify, encode, codec, negotiate = blocks(work / 'wire/README.md')
     origin, errors = blocks(work / 'rpki/README.md')
     if blocks(work / 'fsm/README.md'):
         raise ValueError('add the new FSM snippet to the consumer')
@@ -59,6 +59,7 @@ def consumer(work):
 
     for name, source, exercise in [
         ('wire_decode', decode, 'handle(decode_update::capture()).unwrap();'),
+        ('wire_classify', classify, ''),
         ('wire_encode', encode, 'assert_eq!(bytes[18], 1);'),
         ('wire_negotiate', negotiate, 'negotiate(&Capability::RouteRefresh);'),
         ('origin', origin, ''),

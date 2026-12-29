@@ -10,7 +10,8 @@ some of them only after the tag is pushed:
     guide, and the required root workspace pin, must name the manifest
     version of the crate it depends on;
     and on a release commit the heading must be dated and the crate README
-    must no longer call the version prepared;
+    must no longer call the version prepared; a release candidate defers those
+    two checks because the library crates are published with the stable release;
   - the changelog fragments under `changelog.d/`, which must assemble cleanly
     and, on a release commit, must already have been assembled into the root
     `CHANGELOG.md` by `scripts/assemble-changelog.py`;
@@ -202,6 +203,11 @@ def version_copy_errors(root: Path, crates: dict[str, tuple[str, str]]) -> list[
 
 
 def crate_release_errors(root: Path, crates: dict[str, tuple[str, str]]) -> list[str]:
+    # Library crates are published with the stable release, not with a
+    # candidate, so their dated headings and released README wording are
+    # checked once the workspace version has no prerelease part.
+    if "-" in workspace_version(root):
+        return []
     errors = []
     for crate in crates:
         heading = top_heading(root, crate)
