@@ -80,20 +80,6 @@ pub fn audit_decision_for_path(path: &str) -> GrpcAuthAuditDecision {
     audit_lookup_for_path(path).decision
 }
 
-/// RPCs that carry the authorizing principal into the owned config
-/// transaction. Only these admitted calls get a `ResolvedPrincipal` request
-/// extension; other calls skip the label copy.
-pub(super) fn records_config_principal(path: &str) -> bool {
-    matches!(
-        path,
-        "/rustbgpd.v1.ConfigService/ApplyConfigTransaction"
-            | "/rustbgpd.v1.ConfigService/StreamApplyConfigTransaction"
-            | "/rustbgpd.v1.ConfigService/AbortConfigTransaction"
-            | "/rustbgpd.v1.ConfigService/RollbackConfigTransaction"
-            | "/gnmi.gNMI/Set"
-    )
-}
-
 /// Whether a call changes the saved configuration or acts on neighbors, and so
 /// has to wait until the configured neighbors are registered. Route injection,
 /// EVPN runtime control, daemon control and transaction plans do neither. A

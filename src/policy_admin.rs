@@ -2872,6 +2872,7 @@ peer_group = "G"
             let ack = Some(ConfigPersistAck::Staged {
                 staged: staged_tx,
                 commit: commit_rx,
+                principal: None,
             });
             let event = match kind {
                 CatalogKind::Policy => ConfigEvent::DeletePolicy {
@@ -2931,6 +2932,7 @@ peer_group = "G"
                 ack: Some(ConfigPersistAck::Staged {
                     staged: staged_tx,
                     commit: commit_rx,
+                    principal: None,
                 }),
             })
             .await

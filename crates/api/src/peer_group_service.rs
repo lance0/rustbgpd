@@ -6,16 +6,16 @@ use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 
 use crate::actor_read::peer_manager_read;
-use crate::audit::{set_peer_group_summary, set_request_summary};
-use crate::authz::AuthTier;
+use crate::audit::{set_peer_group_summary, set_request_summary, set_request_target};
+use crate::authz::{AuthTier, ResolvedPrincipal};
 use crate::health_probe::DaemonGate;
 use crate::neighbor_service::{
     family_to_string, parse_families_proto, parse_remove_private_as_proto,
 };
 use crate::owner_publication::dispatch_configured_owner_publication;
 use crate::peer_types::{
-    AddPathDefinition, ConfigEvent, ConfiguredOwnerPublicationOperation, OwnedCatalogMutation,
-    OwnedCatalogMutationOutcome, PeerGroupDefinition, PeerManagerCommand,
+    AddPathDefinition, ConfigEvent, ConfigEventPermit, ConfiguredOwnerPublicationOperation,
+    OwnedCatalogMutation, OwnedCatalogMutationOutcome, PeerGroupDefinition, PeerManagerCommand,
     PolicyStatementDefinition,
 };
 use crate::policy_helpers::proto_statement_to_input;
@@ -375,7 +375,7 @@ impl PeerGroupService {
         kind: RuntimeConfigOperationKind,
         operation_name: &'static str,
         intent: PeerGroupMutationIntent,
-        persist_permit: Option<mpsc::OwnedPermit<ConfigEvent>>,
+        persist_permit: Option<ConfigEventPermit>,
     ) -> Result<(), Status> {
         let peer_mgr_tx = self.peer_mgr_tx.clone();
         let config_mutation_gate = self.config_mutation_gate.clone();
@@ -465,7 +465,7 @@ async fn owned_peer_group_mutation_body(
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     actor_timeout: Duration,
     intent: PeerGroupMutationIntent,
-    persist_permit: Option<mpsc::OwnedPermit<ConfigEvent>>,
+    persist_permit: Option<ConfigEventPermit>,
 ) -> OwnedRuntimeConfigOutcome<(), Status> {
     let pre_effect_deadline = owned
         .as_ref()
@@ -735,6 +735,7 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let summary = {
             let req = request.get_ref();
             let definition = req.definition.as_ref();
@@ -765,7 +766,7 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
         let allow_passwordless_create =
             definition.md5_password.is_none() && definition.md5_password_set.is_none();
         let definition = proto_definition_to_input(definition)?;
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
 
         self.execute_owned_peer_group_mutation(
             RuntimeConfigOperationKind::PeerGroupSet,
@@ -790,12 +791,14 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("name", &request.get_ref().name)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         if req.name.trim().is_empty() {
             return Err(Status::invalid_argument("name is required"));
         }
 
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         self.execute_owned_peer_group_mutation(
             RuntimeConfigOperationKind::PeerGroupDelete,
             "PeerGroupService.DeletePeerGroup",
@@ -814,6 +817,16 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[
+                ("peer", &req.address),
+                ("interface", &req.interface),
+                ("peer_group", &req.peer_group),
+            ],
+        );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         let (address, interface) =
             membership_selector(&req.address, &req.interface, self.roster.as_ref())?;
@@ -821,7 +834,7 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
             return Err(Status::invalid_argument("peer_group is required"));
         }
 
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         self.execute_owned_peer_group_mutation(
             RuntimeConfigOperationKind::NeighborPeerGroupSet,
             "PeerGroupService.SetNeighborPeerGroup",
@@ -844,11 +857,17 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[("peer", &req.address), ("interface", &req.interface)],
+        );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         let (address, interface) =
             membership_selector(&req.address, &req.interface, self.roster.as_ref())?;
 
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         self.execute_owned_peer_group_mutation(
             RuntimeConfigOperationKind::NeighborPeerGroupClear,
             "PeerGroupService.ClearNeighborPeerGroup",
@@ -926,13 +945,13 @@ mod tests {
     async fn config_persistence_admission_failures_are_unavailable() {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
-        let error = reserve_config_event_slot(Some(tx)).await.unwrap_err();
+        let error = reserve_config_event_slot(Some(tx), None).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "config persistence unavailable");
 
         let (tx, _rx) = mpsc::channel(1);
         let _permit = tx.clone().reserve_owned().await.unwrap();
-        let error = reserve_config_event_slot(Some(tx)).await.unwrap_err();
+        let error = reserve_config_event_slot(Some(tx), None).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(
             error.message(),
@@ -2114,7 +2133,7 @@ mod tests {
                     kind,
                     "test group mutation",
                     intent,
-                    Some(permit),
+                    Some(ConfigEventPermit::new(permit, None)),
                 )
                 .await
             });
@@ -2125,7 +2144,7 @@ mod tests {
                 | ConfigEvent::ClearNeighborPeerGroup { ack, .. } => ack.unwrap(),
                 _ => panic!("expected group persistence"),
             };
-            let crate::peer_types::ConfigPersistAck::Staged { staged, commit } = ack else {
+            let crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. } = ack else {
                 panic!("expected two-phase persistence");
             };
             assert!(matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)));
@@ -2394,7 +2413,7 @@ mod tests {
         let (config_tx, mut config_rx) = mpsc::channel(4);
         let svc = PeerGroupService::new(AuthTier::OperatorOnly, peer_tx, Some(config_tx), None);
         let (mut call, ack) = staged_delete_call(svc, &mut config_rx).await;
-        let crate::peer_types::ConfigPersistAck::Staged { staged, commit } = ack else {
+        let crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. } = ack else {
             panic!("expected staged persistence")
         };
         staged.send(Ok(())).unwrap();
@@ -2435,7 +2454,7 @@ mod tests {
             coordinator.clone(),
         );
         let (call, ack) = staged_delete_call(svc, &mut config_rx).await;
-        let crate::peer_types::ConfigPersistAck::Staged { staged, commit } = ack else {
+        let crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. } = ack else {
             panic!("expected staged persistence")
         };
         staged.send(Ok(())).unwrap();
@@ -2502,7 +2521,7 @@ mod tests {
                     PeerGroupMutationIntent::Delete {
                         name: "rr-clients".to_string(),
                     },
-                    Some(permit),
+                    Some(ConfigEventPermit::new(permit, None)),
                 )
             },
         )
@@ -2510,7 +2529,7 @@ mod tests {
         // Handshake: the stage is acknowledged, so the owner's remaining
         // pre-effect wait is the send into the full peer-manager queue.
         let Some(ConfigEvent::DeletePeerGroup {
-            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         else {

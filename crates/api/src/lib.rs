@@ -15,6 +15,8 @@
 pub mod accept_backoff;
 mod actor_read;
 mod audit;
+#[cfg(test)]
+mod audit_target_tests;
 pub mod authz;
 pub mod authz_principal;
 pub mod authz_runtime;

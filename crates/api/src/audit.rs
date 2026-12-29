@@ -1,6 +1,7 @@
 //! Helpers for ADR-0064 gRPC audit request summaries.
 
-use std::sync::{Arc, Mutex};
+use std::fmt::{Display, Write as _};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tonic::Request;
 
@@ -11,6 +12,9 @@ const REDACTED: &str = "<redacted>";
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GrpcAuditHandle {
     inner: Arc<Mutex<Option<GrpcRequestSummary>>>,
+    /// What a mutating request names, kept when the handler replaces its
+    /// summary.
+    target: Arc<OnceLock<GrpcRequestSummary>>,
 }
 
 impl GrpcAuditHandle {
@@ -20,12 +24,21 @@ impl GrpcAuditHandle {
         *guard = Some(summary);
     }
 
-    /// Return the current request summary, if a typed handler set one.
+    /// Return the target and the current request summary, if a typed handler
+    /// set either.
     pub(crate) fn summary(&self) -> Option<GrpcRequestSummary> {
-        self.inner
+        let summary = self
+            .inner
             .lock()
             .expect("audit summary mutex poisoned")
-            .clone()
+            .clone();
+        match (self.target.get(), summary) {
+            (Some(target), Some(summary)) => Some(GrpcRequestSummary::new(format!(
+                "{} {}",
+                target.value, summary.value
+            ))),
+            (target, summary) => summary.or_else(|| target.cloned()),
+        }
     }
 }
 
@@ -53,6 +66,37 @@ pub(crate) fn set_request_summary<T>(request: &Request<T>, summary: GrpcRequestS
     if let Some(handle) = request.extensions().get::<GrpcAuditHandle>() {
         handle.set_summary(summary);
     }
+}
+
+/// Record what a mutating request names, as space-separated `name=value`
+/// fields. Handlers call this before they validate the request, so a refused
+/// or failed call names its target too. Never pass credentials or free text.
+///
+/// The first field is always present; later ones are left out when empty. An
+/// IP address is written in its canonical form, and a value that could be read
+/// as several fields is quoted.
+pub(crate) fn set_request_target<T>(request: &Request<T>, fields: &[(&str, &dyn Display)]) {
+    let Some(handle) = request.extensions().get::<GrpcAuditHandle>() else {
+        return;
+    };
+    let mut target = String::new();
+    for (index, (name, value)) in fields.iter().enumerate() {
+        let value = value.to_string();
+        let value = value.trim();
+        if index > 0 && value.is_empty() {
+            continue;
+        }
+        let value = value
+            .parse::<std::net::IpAddr>()
+            .map_or_else(|_| safe_summary_value(value), |address| address.to_string());
+        let separator = if index > 0 { " " } else { "" };
+        let _ = if value.contains(|c: char| c.is_whitespace() || c == '=' || c == '"') {
+            write!(target, "{separator}{name}={value:?}")
+        } else {
+            write!(target, "{separator}{name}={value}")
+        };
+    }
+    let _ = handle.target.set(GrpcRequestSummary::new(target));
 }
 
 /// Return a bounded, log-safe field value for non-secret identifiers.

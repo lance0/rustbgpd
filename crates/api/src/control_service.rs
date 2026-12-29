@@ -6,6 +6,7 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use crate::actor_read::{peer_manager_read, rib_manager_read};
+use crate::audit::set_request_target;
 use crate::authz::AuthTier;
 use crate::health_probe::{CoreReadinessError, CoreReadinessProbe, DaemonGate};
 use crate::neighbor_observation::RIB_SNAPSHOT_TIMEOUT;
@@ -277,6 +278,7 @@ impl proto::control_service_server::ControlService for ControlService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("cancel", &request.get_ref().cancel)]);
         let gate = self
             .gate
             .as_ref()
@@ -321,6 +323,9 @@ impl proto::control_service_server::ControlService for ControlService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        // The reason is free text: the audit record says only that one was given.
+        let reason_present = !request.get_ref().reason.is_empty();
+        set_request_target(&request, &[("reason_present", &reason_present)]);
         let reason = request.into_inner().reason;
         info!(reason = %reason, "shutdown requested via gRPC");
 
@@ -331,11 +336,12 @@ impl proto::control_service_server::ControlService for ControlService {
 
     async fn trigger_mrt_dump(
         &self,
-        _request: Request<proto::TriggerMrtDumpRequest>,
+        request: Request<proto::TriggerMrtDumpRequest>,
     ) -> Result<Response<proto::TriggerMrtDumpResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("request", &"empty")]);
         let trigger_tx = self
             .mrt_trigger_tx
             .as_ref()

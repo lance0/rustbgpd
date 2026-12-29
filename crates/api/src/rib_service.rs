@@ -10,6 +10,8 @@ use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 
 use crate::actor_read::{KnownPeerQueries, neighbor_rib_peer, rib_manager_read};
+use crate::audit::set_request_target;
+use crate::authz::ResolvedPrincipal;
 use crate::import_roster::ImportRosterReader;
 use crate::peer_types::PeerKey;
 use crate::proto;
@@ -330,10 +332,20 @@ fn parse_optional_peer_filter(
 /// and persists the accepted set — all under a coordinator lock shared with the
 /// SIGHUP reload path so concurrent edits can't interleave.
 pub enum FibTableControlRequest {
-    /// Create-or-replace a table by name (upsert); carries the full definition.
-    Set(proto::FibTableConfig),
+    /// Create-or-replace a table by name (upsert).
+    Set {
+        /// The full definition.
+        table: proto::FibTableConfig,
+        /// Caller to record in the configuration history.
+        principal: Option<std::sync::Arc<str>>,
+    },
     /// Remove a table by name.
-    Delete { name: String },
+    Delete {
+        /// The table's name.
+        name: String,
+        /// Caller to record in the configuration history.
+        principal: Option<std::sync::Arc<str>>,
+    },
     /// Read the current accepted table set + runtime availability.
     List,
 }
@@ -4330,13 +4342,22 @@ impl proto::rib_service_server::RibService for RibService {
         if let Some(status) = crate::server::read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let table = request.get_ref().table.as_ref();
+        set_request_target(
+            &request,
+            &[
+                ("table", &table.map_or("", |table| &table.name)),
+                ("table_id", &table.map_or(0, |table| table.table_id)),
+            ],
+        );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let table = request
             .into_inner()
             .table
             .ok_or_else(|| Status::invalid_argument("set_fib_table: missing table definition"))?;
         dispatch_fib_table_control(
             self.fib_table_control.as_ref(),
-            FibTableControlRequest::Set(table),
+            FibTableControlRequest::Set { table, principal },
         )
         .await
     }
@@ -4348,6 +4369,8 @@ impl proto::rib_service_server::RibService for RibService {
         if let Some(status) = crate::server::read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("table", &request.get_ref().name)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let name = request.into_inner().name;
         if name.trim().is_empty() {
             return Err(Status::invalid_argument(
@@ -4356,7 +4379,7 @@ impl proto::rib_service_server::RibService for RibService {
         }
         dispatch_fib_table_control(
             self.fib_table_control.as_ref(),
-            FibTableControlRequest::Delete { name },
+            FibTableControlRequest::Delete { name, principal },
         )
         .await
     }

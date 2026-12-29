@@ -1864,11 +1864,14 @@ async fn persist_acknowledged(
     mutation_tx: &mpsc::Sender<ConfigMutation>,
     candidate: Arc<AcceptedConfigSnapshot>,
     ack: ConfigPersistAck,
-    principal: Option<Arc<str>>,
 ) -> AckedPersistOutcome {
-    let (reply, staged_commit) = match ack {
-        ConfigPersistAck::Immediate(reply) => (reply, false),
-        ConfigPersistAck::Staged { staged, commit } => {
+    let (reply, principal, staged_commit) = match ack {
+        ConfigPersistAck::Immediate(reply) => (reply, None, false),
+        ConfigPersistAck::Staged {
+            staged,
+            commit,
+            principal,
+        } => {
             let (stage_ack_tx, stage_ack_rx) = oneshot::channel();
             if mutation_tx
                 .send(ConfigMutation::StageConfigAck(
@@ -1902,7 +1905,7 @@ async fn persist_acknowledged(
                 let _ = mutation_tx.send(ConfigMutation::DiscardStagedConfig).await;
                 return AckedPersistOutcome::Rejected;
             };
-            (reply, true)
+            (reply, principal, true)
         }
     };
 
@@ -2106,11 +2109,7 @@ pub(crate) async fn run_config_bridge_accepted(
                             error!("dropping config event without persistence acknowledgement");
                             continue;
                         };
-                        let principal = match event {
-                            ConfigEvent::ConfigTransactionCommitted { principal, .. } => principal,
-                            _ => None,
-                        };
-                        match persist_acknowledged(&mutation_tx, Arc::clone(&candidate), ack, principal).await {
+                        match persist_acknowledged(&mutation_tx, Arc::clone(&candidate), ack).await {
                             AckedPersistOutcome::Settled { outcome, reply } => {
                                 // The candidate is on disk; adopt it as the bridge snapshot.
                                 if matches!(
@@ -18885,7 +18884,6 @@ peer_group = "secure"
                 &closed_tx,
                 Arc::clone(&received_event),
                 ConfigPersistAck::immediate(oneshot::channel().0),
-                None,
             )
             .await,
         );
@@ -18899,8 +18897,8 @@ peer_group = "secure"
                 ConfigPersistAck::Staged {
                     staged: oneshot::channel().0,
                     commit: commit_rx,
+                    principal: None,
                 },
-                None,
             )
             .await
         });
@@ -19178,10 +19176,10 @@ peer_group = "secure"
             let (commit, commit_rx) = oneshot::channel();
             let event = ConfigEvent::ConfigTransactionCommitted {
                 candidate_toml,
-                principal: None,
                 ack: Some(ConfigPersistAck::Staged {
                     staged,
                     commit: commit_rx,
+                    principal: None,
                 }),
             };
             (event, staged_rx, commit)
@@ -19211,7 +19209,6 @@ peer_group = "secure"
         event_tx
             .send(ConfigEvent::ConfigTransactionCommitted {
                 candidate_toml: candidate_toml.clone(),
-                principal: None,
                 ack: Some(ConfigPersistAck::immediate(ack_tx)),
             })
             .await
@@ -19295,7 +19292,6 @@ remote_asn = 65002
         event_tx
             .send(ConfigEvent::ConfigTransactionCommitted {
                 candidate_toml,
-                principal: None,
                 ack: Some(ConfigPersistAck::immediate(ack_tx)),
             })
             .await
@@ -19368,7 +19364,6 @@ remote_asn = 65002
                 event_tx
                     .send(ConfigEvent::ConfigTransactionCommitted {
                         candidate_toml: running,
-                        principal: None,
                         ack: Some(ConfigPersistAck::immediate(ack)),
                     })
                     .await
@@ -21302,8 +21297,8 @@ hold_time = 90
                 ConfigPersistAck::Staged {
                     staged: staged_tx,
                     commit: commit_rx,
+                    principal: None,
                 },
-                None,
             )
             .await;
             persister.await.unwrap();

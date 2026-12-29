@@ -247,7 +247,7 @@ pub(super) async fn persist(
     before_publish: impl Future<Output = bool>,
 ) {
     let Some(ConfigEvent::ConfigTransactionCommitted {
-        ack: Some(ConfigPersistAck::Staged { staged, commit }),
+        ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
         ..
     }) = events.recv().await
     else {

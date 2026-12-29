@@ -15,7 +15,7 @@ use tonic::{Request, Response, Status};
 use crate::actor_read::{
     neighbor_rib_peer, peer_manager_operator_read, peer_manager_read, rib_manager_read,
 };
-use crate::audit::{GrpcAuditHandle, GrpcRequestSummary};
+use crate::audit::{GrpcAuditHandle, GrpcRequestSummary, set_request_target};
 use crate::health_probe::DaemonGate;
 use crate::import_roster::{
     DatasetCaptureError, ImportCaptureProgress, ImportRosterReader, capture_datasets,
@@ -23,12 +23,12 @@ use crate::import_roster::{
 };
 use rustbgpd_rib::export_roster::{ExportCaptureError, ExportRosterReader, capture_export};
 
-use crate::authz::AuthTier;
+use crate::authz::{AuthTier, ResolvedPrincipal};
 use crate::peer_types::{
-    ConfigEvent, EnqueuedOperatorQuery, NamedPolicyDefinition, OwnedCatalogMutation,
-    OwnedCatalogMutationOutcome, PeerKey, PeerManagerCommand, PeerManagerOperatorQuery,
-    PolicyStatementDefinition, ValidationPolicyDimensionSnapshot, ValidationPolicyDisposition,
-    ValidationPolicyScopeSnapshot,
+    ConfigEvent, ConfigEventPermit, EnqueuedOperatorQuery, NamedPolicyDefinition,
+    OwnedCatalogMutation, OwnedCatalogMutationOutcome, PeerKey, PeerManagerCommand,
+    PeerManagerOperatorQuery, PolicyStatementDefinition, ValidationPolicyDimensionSnapshot,
+    ValidationPolicyDisposition, ValidationPolicyScopeSnapshot,
 };
 use crate::policy_helpers::{proto_statement_to_input, validate_policy_action};
 use crate::proto;
@@ -769,7 +769,7 @@ impl PolicyService {
         operation_name: &'static str,
         mutation: OwnedCatalogMutation,
         event: ConfigEvent,
-        persist_permit: Option<mpsc::OwnedPermit<ConfigEvent>>,
+        persist_permit: Option<ConfigEventPermit>,
     ) -> Result<(), Status> {
         let peer_mgr_tx = self.peer_mgr_tx.clone();
         let gate = self.config_mutation_gate.clone();
@@ -836,7 +836,7 @@ async fn owned_policy_mutation_body(
     actor_timeout: Duration,
     mutation: OwnedCatalogMutation,
     event: ConfigEvent,
-    persist_permit: Option<mpsc::OwnedPermit<ConfigEvent>>,
+    persist_permit: Option<ConfigEventPermit>,
 ) -> OwnedRuntimeConfigOutcome<(), Status> {
     let pre_effect_deadline = owned
         .as_ref()
@@ -1158,6 +1158,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("name", &request.get_ref().name)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         if req.name.trim().is_empty() {
             return Err(Status::invalid_argument("name is required"));
@@ -1167,7 +1169,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             .ok_or_else(|| Status::invalid_argument("definition is required"))?;
         let definition = proto_definition_to_input(definition)?;
 
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let name = req.name;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::PolicySet,
@@ -1195,12 +1197,14 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("name", &request.get_ref().name)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         if req.name.trim().is_empty() {
             return Err(Status::invalid_argument("name is required"));
         }
 
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let name = req.name;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::PolicyDelete,
@@ -1270,6 +1274,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("name", &request.get_ref().name)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         if req.name.trim().is_empty() {
             return Err(Status::invalid_argument("name is required"));
@@ -1283,7 +1289,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             peer_groups: definition.peer_groups,
         };
 
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let name = req.name;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::NeighborSetSet,
@@ -1311,12 +1317,14 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("name", &request.get_ref().name)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         if req.name.trim().is_empty() {
             return Err(Status::invalid_argument("name is required"));
         }
 
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let name = req.name;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::NeighborSetDelete,
@@ -1351,8 +1359,11 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let policies = request.get_ref().policy_names.join(",");
+        set_request_target(&request, &[("policies", &policies)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let policy_names = req.policy_names;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::GlobalImportChainSet,
@@ -1378,8 +1389,11 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let policies = request.get_ref().policy_names.join(",");
+        set_request_target(&request, &[("policies", &policies)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let policy_names = req.policy_names;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::GlobalExportChainSet,
@@ -1400,12 +1414,14 @@ impl proto::policy_service_server::PolicyService for PolicyService {
 
     async fn clear_global_import_chain(
         &self,
-        _request: Request<proto::ClearGlobalImportChainRequest>,
+        request: Request<proto::ClearGlobalImportChainRequest>,
     ) -> Result<Response<proto::ClearGlobalImportChainResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        set_request_target(&request, &[("request", &"empty")]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::GlobalImportChainClear,
             "PolicyService.ClearGlobalImportChain",
@@ -1420,12 +1436,14 @@ impl proto::policy_service_server::PolicyService for PolicyService {
 
     async fn clear_global_export_chain(
         &self,
-        _request: Request<proto::ClearGlobalExportChainRequest>,
+        request: Request<proto::ClearGlobalExportChainRequest>,
     ) -> Result<Response<proto::ClearGlobalExportChainResponse>, Status> {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        set_request_target(&request, &[("request", &"empty")]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::GlobalExportChainClear,
             "PolicyService.ClearGlobalExportChain",
@@ -1480,6 +1498,15 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let policies = request.get_ref().policy_names.join(",");
+        set_request_target(
+            &request,
+            &[
+                ("peer", &request.get_ref().address),
+                ("policies", &policies),
+            ],
+        );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         let key = crate::peer_selector::require_neighbor(
             "address",
@@ -1495,7 +1522,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 "policy_names must not be empty; use ClearNeighborImportChain",
             ));
         }
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let policy_names = req.policy_names;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::NeighborImportChainSet,
@@ -1525,6 +1552,15 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let policies = request.get_ref().policy_names.join(",");
+        set_request_target(
+            &request,
+            &[
+                ("peer", &request.get_ref().address),
+                ("policies", &policies),
+            ],
+        );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         let key = crate::peer_selector::require_neighbor(
             "address",
@@ -1540,7 +1576,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 "policy_names must not be empty; use ClearNeighborExportChain",
             ));
         }
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let policy_names = req.policy_names;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::NeighborExportChainSet,
@@ -1570,6 +1606,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("peer", &request.get_ref().address)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         let key = crate::peer_selector::require_neighbor(
             "address",
@@ -1578,7 +1616,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             self.import_roster.as_ref(),
         )?;
         let (address, interface) = (key.address, key.interface);
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::NeighborImportChainClear,
             "PolicyService.ClearNeighborImportChain",
@@ -1605,6 +1643,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("peer", &request.get_ref().address)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         let key = crate::peer_selector::require_neighbor(
             "address",
@@ -1613,7 +1653,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             self.import_roster.as_ref(),
         )?;
         let (address, interface) = (key.address, key.interface);
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         self.execute_owned_policy_mutation(
             RuntimeConfigOperationKind::NeighborExportChainClear,
             "PolicyService.ClearNeighborExportChain",
@@ -3554,13 +3594,13 @@ mod tests {
     async fn config_persistence_admission_failures_are_unavailable() {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
-        let error = reserve_config_event_slot(Some(tx)).await.unwrap_err();
+        let error = reserve_config_event_slot(Some(tx), None).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "config persistence unavailable");
 
         let (tx, _rx) = mpsc::channel(1);
         let _permit = tx.clone().reserve_owned().await.unwrap();
-        let error = reserve_config_event_slot(Some(tx)).await.unwrap_err();
+        let error = reserve_config_event_slot(Some(tx), None).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(
             error.message(),
@@ -9465,7 +9505,7 @@ policy client-x {
         .with_runtime_config_settlement(watchdog.clone(), DaemonGate::new());
         // Handshake: the persister received the stage and never answers it.
         let (call, ack) = staged_policy_delete(svc, &mut config_rx).await;
-        let crate::peer_types::ConfigPersistAck::Staged { staged, commit } = ack else {
+        let crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. } = ack else {
             panic!("expected staged persistence")
         };
         // The 60 s budget leaves a 6 s margin; the bound here is only a
@@ -9523,7 +9563,7 @@ policy client-x {
         let (config_tx, mut config_rx) = mpsc::channel(4);
         let svc = PolicyService::new(AuthTier::OperatorOnly, peer_tx, Some(config_tx), None);
         let (mut call, ack) = staged_policy_delete(svc, &mut config_rx).await;
-        let crate::peer_types::ConfigPersistAck::Staged { staged, commit } = ack else {
+        let crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. } = ack else {
             panic!("expected staged persistence")
         };
         staged.send(Ok(())).unwrap();
@@ -9548,7 +9588,7 @@ policy client-x {
 
     fn owned_policy_delete_body(
         peer_tx: mpsc::Sender<PeerManagerCommand>,
-        persist_permit: Option<mpsc::OwnedPermit<ConfigEvent>>,
+        persist_permit: Option<ConfigEventPermit>,
     ) -> impl FnOnce(
         OwnedRuntimeConfigOperation,
     ) -> std::pin::Pin<
@@ -9585,13 +9625,13 @@ policy client-x {
         let permit = config_tx.reserve_owned().await.unwrap();
         let (join, operation, _watchdog, terminal) = spawn_owned_body(
             RuntimeConfigOperationKind::PolicyDelete,
-            owned_policy_delete_body(peer_tx, Some(permit)),
+            owned_policy_delete_body(peer_tx, Some(ConfigEventPermit::new(permit, None))),
         )
         .await;
         // Handshake: the stage is acknowledged, so the owner's remaining
         // pre-effect wait is the send into the full peer-manager queue.
         let Some(ConfigEvent::DeletePolicy {
-            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         else {

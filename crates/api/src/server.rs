@@ -1106,16 +1106,11 @@ const STAGE_TIMED_OUT: &str = "config persistence did not stage the candidate in
 /// acknowledgement misses the deadline. The caller has not mutated anything
 /// at that point, and must not.
 pub(crate) async fn stage_runtime_config_event_typed(
-    permit: tokio::sync::mpsc::OwnedPermit<crate::peer_types::ConfigEvent>,
+    permit: crate::peer_types::ConfigEventPermit,
     pre_effect_deadline: Option<tokio::time::Instant>,
     build_event: impl FnOnce(crate::peer_types::ConfigPersistAck) -> crate::peer_types::ConfigEvent,
 ) -> Result<StagedConfigWrite, RuntimeConfigStageError> {
-    let (staged_tx, staged_rx) = tokio::sync::oneshot::channel();
-    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
-    permit.send(build_event(crate::peer_types::ConfigPersistAck::Staged {
-        staged: staged_tx,
-        commit: commit_rx,
-    }));
+    let (staged_rx, commit_tx) = permit.stage(build_event);
     crate::runtime_config_settlement::before_pre_effect_deadline(pre_effect_deadline, staged_rx)
         .await
         .ok_or(RuntimeConfigStageError::TimedOut)?
@@ -1643,7 +1638,8 @@ pub const CONFIG_PERSIST_RESERVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) async fn reserve_config_event_slot(
     config_tx: Option<mpsc::Sender<ConfigEvent>>,
-) -> Result<Option<mpsc::OwnedPermit<ConfigEvent>>, Status> {
+    principal: Option<Arc<str>>,
+) -> Result<Option<crate::peer_types::ConfigEventPermit>, Status> {
     let Some(tx) = config_tx else {
         return Ok(None);
     };
@@ -1655,7 +1651,9 @@ pub(crate) async fn reserve_config_event_slot(
         })?
         .map_err(|_| Status::unavailable("config persistence unavailable"))?;
 
-    Ok(Some(permit))
+    Ok(Some(crate::peer_types::ConfigEventPermit::new(
+        permit, principal,
+    )))
 }
 
 impl Interceptor for AuthInterceptor {
@@ -5610,7 +5608,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stalled_stage_acknowledgement_ends_clean_at_the_pre_effect_deadline() {
         let (config_tx, mut config_rx) = mpsc::channel(1);
-        let permit = config_tx.reserve_owned().await.unwrap();
+        let permit = reserve_config_event_slot(Some(config_tx), None)
+            .await
+            .unwrap()
+            .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let stage = tokio::spawn(stage_runtime_config_event_typed(
             permit,
@@ -5622,7 +5623,7 @@ mod tests {
         ));
         // Handshake: the persister received the stage and never answers it.
         let Some(crate::peer_types::ConfigEvent::FibTablesReplaced {
-            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         else {

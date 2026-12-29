@@ -25,7 +25,7 @@ use rustbgpd_evpn::{
 };
 use tonic::{Request, Response, Status};
 
-use crate::audit::{apply_evpn_runtime_summary, set_request_summary};
+use crate::audit::{apply_evpn_runtime_summary, set_request_summary, set_request_target};
 use crate::authz::AuthTier;
 use crate::proto;
 use crate::route_distinguisher::format_rd;
@@ -794,6 +794,8 @@ impl proto::evpn_service_server::EvpnService for EvpnService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(&request, &[("vni", &req.vni), ("mac", &req.mac)]);
         let req = request.into_inner();
         let vni = EvpnInstanceId::new(req.vni)
             .map_err(|err| Status::invalid_argument(format!("invalid VNI: {err}")))?;
@@ -849,6 +851,8 @@ impl proto::evpn_service_server::EvpnService for EvpnService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(&request, &[("esi", &req.esi), ("drained", &req.drained)]);
         let req = request.into_inner();
         let esi = parse_esi(&req.esi)
             .map_err(|err| Status::invalid_argument(format!("invalid ESI {}: {err}", req.esi)))?;

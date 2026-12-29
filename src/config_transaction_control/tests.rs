@@ -3,9 +3,10 @@ use crate::config::FibTableConfig;
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use crate::test_support::{assert_tier_authorized_test_config, tier_authorized_uds_test_config};
 use rustbgpd_api::peer_types::{
-    CatalogMutationError, ConfigPersistError, FibTableSnapshot, PolicySnapshotApplyError,
-    RestoredPolicySnapshot, RuntimeConfigDiff, RuntimeConfigTransactionCandidate,
-    RuntimeConfigTransactionPlan, RuntimeConfigTransactionPlanError,
+    CatalogMutationError, ConfigPersistAck, ConfigPersistError, FibTableSnapshot,
+    PolicySnapshotApplyError, RestoredPolicySnapshot, RuntimeConfigDiff,
+    RuntimeConfigTransactionCandidate, RuntimeConfigTransactionPlan,
+    RuntimeConfigTransactionPlanError,
 };
 use rustbgpd_api::rib_service::FibTableControlError;
 use rustbgpd_policy::PolicyAction;
@@ -610,14 +611,14 @@ fn runtime_config_coordinator_inventory_is_complete_and_closed() {
         (settlement, "watchdog.register_owned(", 1),
         (fib, ".acquire()", 0),
         (neighbor, "self.execute_owned_neighbor_mutation(", 4),
-        (neighbor, "reserve_config_event_slot(self.config_tx.clone()).await?", 4),
+        (neighbor, "reserve_config_event_slot(self.config_tx.clone(), principal).await?", 4),
         (server, "runtime_config_lock.acquire()", 0),
         (server, ".with_runtime_config_settlement(", 6),
         (server, "PeerGroupService::with_runtime_config_coordinator(", 2),
         (peer_group, "self.execute_owned_peer_group_mutation(", 4),
-        (peer_group, "reserve_config_event_slot(self.config_tx.clone()).await?", 4),
+        (peer_group, "reserve_config_event_slot(self.config_tx.clone(), principal).await?", 4),
         (policy, "self.execute_owned_policy_mutation(", 12),
-        (policy, "reserve_config_event_slot(self.config_tx.clone()).await?", 12),
+        (policy, "reserve_config_event_slot(self.config_tx.clone(), principal).await?", 12),
     ];
     for (source, shape, count) in inventory {
         assert_eq!(source.matches(shape).count(), count, "{shape}");
@@ -2477,7 +2478,7 @@ where
         else {
             panic!("expected a persistence request");
         };
-        let ConfigPersistAck::Staged { staged, commit } = ack else {
+        let ConfigPersistAck::Staged { staged, commit, .. } = ack else {
             panic!("a live policy transaction stages before applying");
         };
         let _ = staged.send(Ok(()));
@@ -3754,7 +3755,7 @@ async fn reject_config_transaction_publishes(mut config_rx: mpsc::Receiver<Confi
 /// acknowledge the stage, wait for the executor's commit, and answer it
 /// `NotPublished(message)`.
 async fn fail_publish(ack: ConfigPersistAck, message: &str) {
-    let ConfigPersistAck::Staged { staged, commit } = ack else {
+    let ConfigPersistAck::Staged { staged, commit, .. } = ack else {
         panic!("config transactions must stage before applying")
     };
     let _ = staged.send(Ok(()));
@@ -3768,7 +3769,7 @@ async fn fail_publish(ack: ConfigPersistAck, message: &str) {
 /// Drive one staged handshake to a lost commit acknowledgement: acknowledge
 /// the stage, wait for the executor's commit, then drop its reply channel.
 async fn lose_commit_ack(ack: ConfigPersistAck) {
-    let ConfigPersistAck::Staged { staged, commit } = ack else {
+    let ConfigPersistAck::Staged { staged, commit, .. } = ack else {
         panic!("config transactions must stage before applying")
     };
     let _ = staged.send(Ok(()));
@@ -3802,6 +3803,7 @@ async fn staged_transaction_bridge(
     let ConfigPersistAck::Staged {
         staged,
         commit: commit_rx,
+        ..
     } = ack
     else {
         panic!("config transactions must stage before applying")
@@ -5870,16 +5872,16 @@ remote_asn = 65010
     let (config_tx, mut config_rx) = mpsc::channel(8);
     let ack_task = tokio::spawn(async move {
         for expected in ["deployer", "on-call"] {
-            let Some(ConfigEvent::ConfigTransactionCommitted {
-                principal,
-                ack: Some(ack),
-                ..
-            }) = config_rx.recv().await
+            let Some(ConfigEvent::ConfigTransactionCommitted { ack: Some(ack), .. }) =
+                config_rx.recv().await
             else {
                 panic!("missing transaction for {expected}")
             };
-            assert!(ack.accept().await, "expected a published snapshot");
+            let ConfigPersistAck::Staged { principal, .. } = &ack else {
+                panic!("config transactions must stage before applying")
+            };
             assert_eq!(principal.as_deref(), Some(expected));
+            assert!(ack.accept().await, "expected a published snapshot");
         }
     });
     let control = TypedTransactionFakeControl::default();
@@ -9001,7 +9003,7 @@ async fn peer_session_reshape_lost_stage_acknowledgement_is_clean_and_unapplied(
         else {
             panic!("the transaction must stage its candidate")
         };
-        let ConfigPersistAck::Staged { staged, commit } = ack else {
+        let ConfigPersistAck::Staged { staged, commit, .. } = ack else {
             panic!("config transactions must stage before applying")
         };
         drop(staged);
@@ -9244,7 +9246,7 @@ async fn peer_session_reshape_rpc_cancellation_after_stage_still_commits() {
     let (config_tx, mut config_rx) = mpsc::channel(1);
     let bridge = tokio::spawn(async move {
         let Some(ConfigEvent::ConfigTransactionCommitted {
-            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         else {
@@ -10209,7 +10211,7 @@ async fn revert_does_not_wait_for_a_hung_check_of_the_config_files() {
     tokio::spawn(async move {
         while let Some(ConfigEvent::ConfigTransactionCommitted {
             candidate_toml,
-            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         {
@@ -10310,7 +10312,7 @@ async fn a_stop_during_an_undo_that_dropped_an_edit_does_not_block_the_next_star
             let mut undo = false;
             while let Some(ConfigEvent::ConfigTransactionCommitted {
                 candidate_toml,
-                ack: Some(ConfigPersistAck::Staged { staged, commit }),
+                ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
                 ..
             }) = config_rx.recv().await
             {
@@ -11260,7 +11262,7 @@ async fn failed_publication_undoes(edit: &str, seen: bool) {
     let original = before.clone();
     tokio::spawn(async move {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
-            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         {
@@ -11452,7 +11454,7 @@ async fn modify_with_refused_edits_in_place(
     let (config_tx, mut config_rx) = mpsc::channel(8);
     tokio::spawn(async move {
         if let Some(ConfigEvent::ConfigTransactionCommitted {
-            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         {
@@ -14109,7 +14111,7 @@ async fn stalled_transaction_stage_acknowledgement_ends_clean_at_the_pre_effect_
     });
     // Handshake: the persister received the stage and never answers it.
     let Some(ConfigEvent::ConfigTransactionCommitted {
-        ack: Some(ConfigPersistAck::Staged { staged, commit }),
+        ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
         ..
     }) = config_rx.recv().await
     else {
@@ -14784,7 +14786,7 @@ async fn enumerated_transaction_persister(
 ) {
     let Some(ConfigEvent::ConfigTransactionCommitted {
         candidate_toml,
-        ack: Some(ConfigPersistAck::Staged { staged, commit }),
+        ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
         ..
     }) = rx.recv().await
     else {
@@ -15787,7 +15789,7 @@ async fn config_transaction_delete_rollback_restarts_once_when_deadline_passes_d
         else {
             panic!("expected staged transaction commit");
         };
-        let ConfigPersistAck::Staged { staged, commit } = ack else {
+        let ConfigPersistAck::Staged { staged, commit, .. } = ack else {
             panic!("expected staged ack");
         };
         let _ = staged.send(Ok(()));

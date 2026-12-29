@@ -4494,6 +4494,13 @@ journalctl -u rustbgpd -o cat --since -24h \
       and (.fields.tier == "mutating" or .fields.tier == "operator_only"))]
       | group_by(.fields.principal)
       | map({principal: .[0].fields.principal, count: length})'
+
+# Who changed one neighbor, or everyone's session (peer=all), and how.
+journalctl -u rustbgpd -o cat --since -24h \
+  | jq -R 'fromjson? | select(.target == "grpc_authz"
+      and (.fields.request_summary | split(" ")
+        | any(. == "peer=192.0.2.10" or . == "peer=all")))
+      | {timestamp} + (.fields | {principal, method, result, request_summary})'
 ```
 
 TLS handshake failures occur before request authorization and increment

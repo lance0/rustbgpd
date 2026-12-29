@@ -463,7 +463,7 @@ async fn retired_paths_reach_unimplemented_for_any_authenticated_caller() {
 }
 
 #[tokio::test]
-async fn resolved_principal_extension_rides_only_recording_paths() {
+async fn resolved_principal_extension_rides_only_mutating_calls() {
     let context = tier_test_context(
         "tcp://127.0.0.1:50051",
         AuthTier::OperatorOnly,
@@ -489,7 +489,11 @@ async fn resolved_principal_extension_rides_only_recording_paths() {
             Some("ops.example"),
         ),
         ("/gnmi.gNMI/Set", Some("ops.example")),
-        ("/rustbgpd.v1.ConfigService/ConfirmConfigTransaction", None),
+        (
+            "/rustbgpd.v1.NeighborService/AddNeighbor",
+            Some("ops.example"),
+        ),
+        ("/rustbgpd.v1.NeighborService/ListNeighbors", None),
         ("/gnmi.gNMI/Get", None),
     ] {
         let captured = Arc::new(Mutex::new(None));
