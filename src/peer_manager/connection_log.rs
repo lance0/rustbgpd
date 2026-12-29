@@ -23,13 +23,20 @@ const SOURCES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 macro_rules! connection_log {
     ($manager:expr, $peer:expr, $level:ident, $($line:tt)*) => {
         if $manager.connection_log.quiet($peer) {
-            tracing::debug!($($line)*);
+            $crate::peer_manager::connection_log::write(|| tracing::debug!($($line)*));
         } else {
-            tracing::$level!($($line)*);
+            $crate::peer_manager::connection_log::write(|| tracing::$level!($($line)*));
         }
     };
 }
 pub(super) use connection_log;
+
+/// Write a line in a stack frame of its own. In an unoptimized build each
+/// line written in place keeps its slots in the caller's frame, also when it
+/// is not written, and nested collisions poll those frames inside each other.
+pub(super) fn write(line: impl FnOnce()) {
+    line();
+}
 
 /// Counts each source's connections in its current window.
 pub(super) struct ConnectionLog {

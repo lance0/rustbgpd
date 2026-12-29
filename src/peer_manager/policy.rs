@@ -3234,15 +3234,16 @@ impl PeerManager {
             cohort_targets, remainder_targets, "partitioned resolved policy snapshot"
         );
 
-        let Some(cohort_result) = self
-            .try_apply_export_only_policy_cohort(
+        let Some(cohort_result) = super::boxed(|| {
+            self.try_apply_export_only_policy_cohort(
                 &cohort,
                 context,
                 require_clean_convergence,
                 phases,
                 None,
             )
-            .await
+        })
+        .await
         else {
             // Defensive invariant fallback: no mutation occurs before this
             // helper returns `None`, so preserve original authoritative order.
@@ -4243,14 +4244,15 @@ impl PeerManager {
         let prestaged = if preparation.is_none() {
             false
         } else {
-            let prepared = self
-                .prepare_cohort_destination(
+            let prepared = super::boxed(|| {
+                self.prepare_cohort_destination(
                     preparation,
                     self.rib_peer_of(&peer_keys[0]),
                     targets[0].export_policy.clone(),
                     context,
                 )
-                .await;
+            })
+            .await;
             let outcome = match prepared {
                 // A timeout can drop an already queued success. The RIB
                 // can't see that loss. Settle this batch before any session
