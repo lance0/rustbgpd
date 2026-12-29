@@ -1,0 +1,105 @@
+# Cilium v1.20.6 BGP control plane resources for an external rustbgpd router.
+# First install Cilium with the BGP control plane, then run:
+#   kubectl label nodes --all bgp=enabled
+#   kubectl -n kube-system create secret generic bgp-auth-md5 \
+#     --from-literal=password=change-me
+# Apply with kubectl apply -f cilium.yaml. For one router, remove tor-b and tor-b-v6.
+apiVersion: cilium.io/v2
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: services
+spec:
+  allowFirstLastIPs: "No"
+  blocks:
+  - cidr: 198.51.100.0/24
+  - cidr: 2001:db8:100::/64
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPClusterConfig
+metadata:
+  name: cilium-bgp
+spec:
+  nodeSelector:
+    matchLabels:
+      bgp: enabled
+  bgpInstances:
+  - name: "65010"
+    localASN: 65010
+    peers:
+    - name: tor-a
+      peerASN: 65000
+      peerAddress: 172.31.250.10
+      peerConfigRef:
+        name: cilium-peer-v4
+    - name: tor-a-v6
+      peerASN: 65000
+      peerAddress: fd00:250::10
+      peerConfigRef:
+        name: cilium-peer-v6
+    - name: tor-b
+      peerASN: 65000
+      peerAddress: 172.31.250.11
+      peerConfigRef:
+        name: cilium-peer-v4
+    - name: tor-b-v6
+      peerASN: 65000
+      peerAddress: fd00:250::11
+      peerConfigRef:
+        name: cilium-peer-v6
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPPeerConfig
+metadata:
+  name: cilium-peer-v4
+spec:
+  timers:
+    connectRetryTimeSeconds: 5
+    holdTimeSeconds: 30
+    keepAliveTimeSeconds: 10
+  authSecretRef: bgp-auth-md5
+  gracefulRestart:
+    enabled: true
+    restartTimeSeconds: 120
+  families:
+  - afi: ipv4
+    safi: unicast
+    advertisements:
+      matchLabels:
+        advertise: bgp
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPPeerConfig
+metadata:
+  name: cilium-peer-v6
+spec:
+  timers:
+    connectRetryTimeSeconds: 5
+    holdTimeSeconds: 30
+    keepAliveTimeSeconds: 10
+  authSecretRef: bgp-auth-md5
+  gracefulRestart:
+    enabled: true
+    restartTimeSeconds: 120
+  families:
+  - afi: ipv6
+    safi: unicast
+    advertisements:
+      matchLabels:
+        advertise: bgp
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: bgp-advertisements
+  labels:
+    advertise: bgp
+spec:
+  advertisements:
+  - advertisementType: Service
+    service:
+      addresses:
+      - LoadBalancerIP
+    selector:
+      matchLabels:
+        advertise: bgp
+  - advertisementType: PodCIDR

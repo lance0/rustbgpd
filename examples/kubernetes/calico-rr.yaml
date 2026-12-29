@@ -1,0 +1,43 @@
+# Calico v3.33.1 BGP peers for an external rustbgpd route reflector.
+# First create the password and let calico-node read it. Use the namespace
+# where calico-node runs:
+#   kubectl -n kube-system create secret generic calico-bgp-md5 \
+#     --from-literal=password=change-me
+#   kubectl -n kube-system create role calico-bgp-md5 --verb=get,list,watch \
+#     --resource=secrets --resource-name=calico-bgp-md5
+#   kubectl -n kube-system create rolebinding calico-bgp-md5 \
+#     --role=calico-bgp-md5 --serviceaccount=kube-system:calico-node
+# Use these two objects instead of the two BGPPeer objects in calico-tor.yaml.
+# Keep the BGPConfiguration object from that file.
+# Apply with calicoctl apply -f calico-rr.yaml.
+apiVersion: projectcalico.org/v3
+kind: BGPPeer
+metadata:
+  name: rr-v4
+spec:
+  peerIP: 172.31.250.11
+  asNumber: 65010
+  nodeSelector: all()
+  sourceAddress: UseNodeIP
+  password:
+    secretKeyRef:
+      name: calico-bgp-md5
+      key: password
+  maxRestartTime: 120s
+  keepaliveTime: 10s
+---
+apiVersion: projectcalico.org/v3
+kind: BGPPeer
+metadata:
+  name: rr-v6
+spec:
+  peerIP: fd00:250::11
+  asNumber: 65010
+  nodeSelector: all()
+  sourceAddress: UseNodeIP
+  password:
+    secretKeyRef:
+      name: calico-bgp-md5
+      key: password
+  maxRestartTime: 120s
+  keepaliveTime: 10s
