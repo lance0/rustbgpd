@@ -181,6 +181,7 @@ covered by later CI receipts). Procedures and results:
 
 | Receipt | Proves | Peer stack |
 |---------|--------|------------|
+| [Mixed-vendor eight-hour run (2026-12-29)](interop.md#mixed-vendor-eight-hour-run-2026-12-29) | Eight-hour mixed-vendor route-server and EVPN route-reflector run on development commit `36f54b9575` (before 1.0, not a release), seed `20261229`, 118 operations of 13 kinds: 0 panics, 0 `ERROR` logs, 0 table mismatches, 0 unexpected flaps, 0/354 red post-op `rbgp doctor` checks, flat daemon RSS/FDs/threads, 0/30,986 and 27/30,938 lost on the two exchange probes (all 27 during two `rs-frr1` restarts), and dual-homed ES loss traced to missing bridge-port `learning off` in our lab script ([JSON](artifacts/interop/vendor-day-20261229/result.json)) | Nokia SR Linux 26.7.2 + cJunos Evolved 25.2R1.8-EVO + FRR 10.7.1 + BIRD 2.20.1 + BIRD 3.4.1 + GoBGP 4.12.0 (local only) |
 | [M119](artifacts/interop/m119-evpn-bundle-vtep-20261010T124729Z/README.md) | VLAN-aware bundle VTEP vendor import, fresh-ARP forwarding, per-tag withdrawal/restore | SR Linux 25.10.1-399 (local only) |
 | [M120](artifacts/interop/m120-evpn-bundle-irb-20261011T045852Z/README.md) | Interface-less IRB on VLAN-aware bundle members: separate L3VNI, routed forwarding, selective withdrawal and restoration | SR Linux 25.10.1-399 (local only) |
 | [M126](../tests/interop/m126-fastnetmon-rtbh/README.md) | FastNetMon RTBH through `rustbgpd-gobgp-bridge`: ban, unban and restart cases for an IPv4 /32 and an IPv6 /128, control plane only | FastNetMon Community 1.2.9 + FRR 10.7.1 |
