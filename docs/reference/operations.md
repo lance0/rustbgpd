@@ -5353,7 +5353,10 @@ by interface:
 `rpki.invalid_route_policy` and `aspa.invalid_route_policy` are advisory compiled-policy
 disposition proofs. Green requires a complete, nonempty response whose aggregate and every
 applicable scope are enforced; it does not claim readiness/currentness, traffic, intent,
-FIB state, or runtime enforcement. ASPA-invalid validation is not applicable to iBGP
+FIB state, or runtime enforcement. A scope is enforced when no path through its import
+chain can accept an invalid route: a loop, a modification or an evaluation error ahead of
+the check does not matter, but a term that may accept the route does, such as one for
+authorized blackhole routes. ASPA-invalid validation is not applicable to iBGP
 scopes, so those scopes report `NOT_APPLICABLE` and do not block green when an eBGP scope
 enforces the deny. A response with only not-applicable scopes is yellow and says so,
 rather than reporting that every scope denies ASPA-invalid routes. Missing or uncertain

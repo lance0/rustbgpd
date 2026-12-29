@@ -1063,6 +1063,45 @@ async fn validation_policy_posture_enforced_behind_computed_comparison() {
     }
 }
 
+/// The visit limit is shared by every scope. A large route server whose import
+/// policy has the size of the rendered one must get an answer for each peer.
+#[tokio::test]
+async fn validation_policy_posture_covers_a_large_route_server() {
+    use rustbgpd_api::peer_types::ValidationPolicyDisposition::Enforced;
+    use rustbgpd_policy::{NamedPolicy, rpol::compile_rpol, sets::SetStore};
+
+    let rejects = (0..15)
+        .map(|n| format!("term r{n} {{ if route.med == {n} {{ reject }} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = format!(
+        "asn-set bad {{ 64512 }}
+         policy import {{
+             term path {{
+                 for asn in route.as-path {{
+                     if route.as-path.len >= 33 {{ break }}
+                     if asn in bad {{ reject }}
+                 }}
+             }}
+             {rejects}
+             term rpki {{ if route.rpki == invalid {{ reject }} }}
+             term aspa {{ if route.aspa == invalid {{ reject }} }}
+         }}"
+    );
+    let policy = Arc::new(compile_rpol(&source, &mut SetStore::new()).unwrap());
+    let chain = PolicyChain::from_named(vec![NamedPolicy::from_rpol("import".into(), policy)]);
+    let mut manager = test_peer_manager();
+    for host in 0..2_000_u32 {
+        let peer = IpAddr::V4(Ipv4Addr::from(0x0A00_0001 + host));
+        insert_test_managed_peer(&mut manager, peer, stalled_policy_query_handle(), false);
+        manager.peers.get_mut(&key(peer)).unwrap().import_policy = Some(chain.clone());
+    }
+    let snapshot = manager.validation_policy_posture();
+    assert_eq!(snapshot.scopes.len(), 2_000);
+    assert_eq!(snapshot.rpki_invalid.disposition, Enforced);
+    assert_eq!(snapshot.aspa_invalid.disposition, Enforced);
+}
+
 /// ASPA validation does not apply to iBGP (draft-ietf-sidrops-aspa-verification-34
 /// §6.2): every iBGP-learned route is `Unknown`, so an ASPA-invalid deny on an
 /// iBGP session can never match. An iBGP session must not keep the ASPA posture

@@ -1767,19 +1767,23 @@ pub enum ValidationDimension {
 /// Proven disposition of an invalid route under a compiled import chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationDisposition {
-    /// Every reachable evaluation rejects the route cleanly.
+    /// Every reachable evaluation rejects the route, by a verdict or by an
+    /// evaluation error.
     Enforced,
-    /// Every reachable evaluation permits the route cleanly.
+    /// Every reachable evaluation permits the route.
     Unenforced,
-    /// The disposition depends on unrelated input or a reachable error path.
+    /// The disposition depends on unrelated input or on whether an action
+    /// fails, or the visit limit ended the walk.
     Unknown,
 }
 
 const TRUTH_FALSE: u8 = 1;
 const TRUTH_TRUE: u8 = 2;
+/// The visit limit ended the walk here, so nothing is proven.
 const TRUTH_FAULT: u8 = 4;
 const OUTCOME_PERMIT: u8 = 1;
 const OUTCOME_DENY: u8 = 2;
+/// Like [`TRUTH_FAULT`].
 const OUTCOME_FAULT: u8 = 4;
 
 fn consume_visit(visits: &mut usize, limit: usize) -> bool {
@@ -1872,6 +1876,70 @@ fn clean_modifications(modifications: &RouteModifications) -> bool {
         && modifications.set_med_computed.is_none()
 }
 
+/// What walking `terms` can do to the invalid route, and whether the walk can
+/// run past the last term. A loop body is walked once: no analyzed guard
+/// depends on the loop element, so every iteration has the same outcomes.
+fn term_outcomes(
+    terms: &[Term],
+    dimension: ValidationDimension,
+    visits: &mut usize,
+    limit: usize,
+) -> (u8, bool) {
+    let mut outcomes = 0;
+    for term in terms {
+        let truth = guard_truth(&term.guard, dimension, visits, limit);
+        if truth & TRUTH_FAULT != 0 {
+            outcomes |= OUTCOME_FAULT;
+        }
+        let mut falls_through = truth & TRUTH_FALSE != 0;
+        if truth & TRUTH_TRUE != 0 {
+            if !consume_visit(visits, limit) {
+                return (outcomes | OUTCOME_FAULT, false);
+            }
+            // An evaluation error denies the route. Every action is listed,
+            // so a new one cannot pass as harmless.
+            match &term.action {
+                // Loop control ends this pass of the body, which the loop
+                // counts as running past it. Outside a loop it is an error.
+                TermAction::Deny | TermAction::Break | TermAction::ContinueLoop => {
+                    outcomes |= OUTCOME_DENY;
+                }
+                TermAction::Permit(mods) | TermAction::Done(mods) => {
+                    outcomes |= OUTCOME_PERMIT;
+                    if !clean_modifications(mods) {
+                        outcomes |= OUTCOME_DENY;
+                    }
+                }
+                TermAction::Continue(mods) => {
+                    if !clean_modifications(mods) {
+                        outcomes |= OUTCOME_DENY;
+                    }
+                    falls_through = true;
+                }
+                // The source may be empty, so the walk can always run past
+                // the loop; too many iterations are an error.
+                TermAction::ForEach(node) => {
+                    outcomes |=
+                        OUTCOME_DENY | term_outcomes(&node.body, dimension, visits, limit).0;
+                    falls_through = true;
+                }
+                TermAction::Bind { .. }
+                | TermAction::CommunityVar { .. }
+                | TermAction::RemoveLargeCommunityAdmin { .. }
+                | TermAction::RemoveAllCommunities { .. }
+                | TermAction::RemoveCommunitiesInSet { .. } => {
+                    outcomes |= OUTCOME_DENY;
+                    falls_through = true;
+                }
+            }
+        }
+        if !falls_through {
+            return (outcomes, false);
+        }
+    }
+    (outcomes, true)
+}
+
 fn policy_outcomes(
     policy: &CompiledPolicy,
     dimension: ValidationDimension,
@@ -1881,46 +1949,15 @@ fn policy_outcomes(
     if !consume_visit(visits, limit) {
         return OUTCOME_FAULT;
     }
-    let mut pending = true;
-    let mut outcomes = 0;
-    for term in &policy.terms {
-        if !pending {
-            break;
-        }
-        let truth = guard_truth(&term.guard, dimension, visits, limit);
-        outcomes |= if truth & TRUTH_FAULT != 0 {
-            OUTCOME_FAULT
-        } else {
-            0
-        };
-        let false_reachable = truth & TRUTH_FALSE != 0;
-        if truth & TRUTH_TRUE != 0 {
-            if consume_visit(visits, limit) {
-                match &term.action {
-                    TermAction::Deny => outcomes |= OUTCOME_DENY,
-                    TermAction::Permit(mods) | TermAction::Done(mods)
-                        if clean_modifications(mods) =>
-                    {
-                        outcomes |= OUTCOME_PERMIT;
-                    }
-                    TermAction::Continue(mods) if clean_modifications(mods) => {}
-                    _ => outcomes |= OUTCOME_FAULT,
-                }
-            } else {
-                outcomes |= OUTCOME_FAULT;
-            }
-        }
-        pending = false_reachable
-            || (truth & TRUTH_TRUE != 0
-                && matches!(&term.action, TermAction::Continue(mods) if clean_modifications(mods)));
-    }
-    if pending {
-        outcomes |= match policy.default_action {
-            PolicyAction::Permit => OUTCOME_PERMIT,
-            PolicyAction::Deny => OUTCOME_DENY,
-        };
+    let (outcomes, falls_through) = term_outcomes(&policy.terms, dimension, visits, limit);
+    if !falls_through {
+        return outcomes;
     }
     outcomes
+        | match policy.default_action {
+            PolicyAction::Permit => OUTCOME_PERMIT,
+            PolicyAction::Deny => OUTCOME_DENY,
+        }
 }
 
 #[cfg(test)]
@@ -2152,7 +2189,7 @@ mod validation_posture_tests {
     }
 
     #[test]
-    fn validation_posture_is_unknown_for_reachable_data_errors_and_loops() {
+    fn validation_posture_follows_actions_that_can_fail_and_loops() {
         let dataset = policy(
             vec![(
                 MatchExpr::InDataset {
@@ -2191,10 +2228,11 @@ mod validation_posture_tests {
             )],
             PolicyAction::Deny,
         );
+        // The error denies the route and so does the default action.
         for candidate in [reachable_error, reachable_loop] {
             assert_eq!(
                 disposition(vec![candidate], ValidationDimension::Rpki),
-                ValidationDisposition::Unknown
+                ValidationDisposition::Enforced
             );
         }
 

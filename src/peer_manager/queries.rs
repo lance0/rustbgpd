@@ -8,7 +8,9 @@ use rustbgpd_policy::ir::{ValidationDimension, ValidationDisposition};
 use super::PeerManager;
 
 const MAX_SCOPES: usize = 4096;
-const MAX_IR_VISITS: usize = 100_000;
+/// Shared by all scopes: room for [`MAX_SCOPES`] chains of about 60 visits per
+/// dimension. A visit takes a few nanoseconds.
+const MAX_IR_VISITS: usize = 500_000;
 
 impl PeerManager {
     pub(super) fn validation_policy_posture(&self) -> ValidationPolicyPostureSnapshot {

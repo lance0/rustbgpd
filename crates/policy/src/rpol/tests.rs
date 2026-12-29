@@ -16865,8 +16865,8 @@ fn an_empty_branch_keeps_its_else_from_running() {
 
 /// A computed comparison with a missing operand is false, so one ahead of
 /// the invalid check leaves an invalid route either rejected early or
-/// rejected by the check. One that can accept the route, or an action that
-/// can fail, keeps the posture unknown.
+/// rejected by the check. An action that fails there denies the route too.
+/// One that can accept the route keeps the posture unknown.
 #[test]
 fn posture_sees_past_a_computed_comparison() {
     use crate::ir::{ValidationDimension, ValidationDisposition};
@@ -16922,9 +16922,327 @@ fn posture_sees_past_a_computed_comparison() {
                 posture(&format!(
                     "term first {{ if {computed} {{ set med route.origin-as }} }} {check}"
                 )),
-                ValidationDisposition::Unknown,
+                ValidationDisposition::Enforced,
                 "{state}: action can fail behind {computed}"
             );
         }
     }
+}
+
+/// A loop or an action that can fail may reject an invalid route early, but
+/// only an `accept` or `done` can let it out ahead of the check. As in a
+/// configured chain, a source with several policies is a chain in source
+/// order: `accept` continues with the next member.
+#[test]
+fn posture_sees_past_what_cannot_accept_the_route() {
+    use crate::ir::{ValidationDimension, ValidationDisposition};
+
+    let decls = "asn-set bad { 64512 }\ncommunity-set tags { 65000:1 }\n";
+    for (state, dimension) in [
+        ("route.rpki", ValidationDimension::Rpki),
+        ("route.aspa", ValidationDimension::Aspa),
+    ] {
+        let posture = |policies: &str| {
+            compile_ok(&format!("{decls}{policies}"))
+                .invalid_validation_disposition(dimension, &mut 0, 100_000)
+        };
+        let check = format!("term check {{ if {state} == invalid {{ reject }} }}");
+        for first in [
+            "for asn in route.as-path { if route.as-path.len >= 33 { break } if asn in bad { reject } }",
+            "for asn in route.as-path { if asn in bad { reject } else { continue } }",
+            "for asn in route.as-path { reject }",
+            "for c in route.communities { if c in tags { remove community c } }",
+            "for asn in bad { for c in route.communities { if c == 65000:1 { reject } } }",
+            "let m = route.med + 1; if m >= 10 { reject }",
+            "set med route.origin-as",
+            "remove large-community 65000:*:*",
+            "remove community *",
+            "remove community in tags",
+        ] {
+            assert_eq!(
+                posture(&format!("policy p {{ term first {{ {first} }} {check} }}")),
+                ValidationDisposition::Enforced,
+                "{state}: {first}"
+            );
+            // Without the check nothing denies every invalid route.
+            assert_eq!(
+                posture(&format!("policy p {{ term first {{ {first} }} }}")),
+                ValidationDisposition::Unknown,
+                "{state}: only {first}"
+            );
+        }
+        for first in [
+            "for asn in route.as-path { if asn in bad { accept } }",
+            "for asn in route.as-path { if asn in bad { done } }",
+            "for asn in bad { for c in route.communities { if c == 65000:1 { accept } } }",
+            "for asn in route.as-path { if asn in bad { reject } accept }",
+            "for asn in route.as-path { if asn in bad { break } accept }",
+            "if route.communities in tags { accept }",
+        ] {
+            let accepts = format!("policy p {{ term first {{ {first} }} {check} }}");
+            assert_eq!(
+                posture(&accepts),
+                ValidationDisposition::Unknown,
+                "{state}: {first}"
+            );
+            // A later member still sees a route the first one accepts, and a
+            // member after the check never sees an invalid one.
+            for chain in [
+                format!("{accepts} policy q {{ {check} }}"),
+                format!("policy q {{ {check} }} {accepts}"),
+            ] {
+                assert_eq!(posture(&chain), ValidationDisposition::Enforced, "{chain}");
+            }
+        }
+        // The loop may not run at all, or may stop before the element that
+        // would be rejected, so a check only inside it proves nothing.
+        for body in [
+            format!("if {state} == invalid {{ reject }}"),
+            format!("if asn in bad {{ break }} if {state} == invalid {{ reject }}"),
+        ] {
+            assert_eq!(
+                posture(&format!(
+                    "policy p {{ term only {{ for asn in route.as-path {{ {body} }} }} }}"
+                )),
+                ValidationDisposition::Unknown,
+                "{state}: {body}"
+            );
+        }
+    }
+}
+
+/// Random chains from every statement form the posture walk knows, against
+/// random invalid routes: no route may be permitted where the walk says
+/// enforced, or denied where it says unenforced.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the program generator is only used by this test"
+)]
+#[test]
+fn posture_agrees_with_evaluation_on_random_chains() {
+    use crate::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
+    use crate::ir::{ValidationDimension, ValidationDisposition};
+    use rustbgpd_wire::{AsPath, AsPathSegment, AspaValidation, LargeCommunity};
+    use std::fmt::Write as _;
+
+    /// `SplitMix64`.
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            usize::try_from((z ^ (z >> 31)) % bound as u64).unwrap()
+        }
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len())]
+        }
+    }
+
+    fn guard(random: &mut Random, depth: usize) -> String {
+        if depth > 0 && random.below(3) == 0 {
+            let left = guard(random, depth - 1);
+            let right = guard(random, depth - 1);
+            return match random.below(3) {
+                0 => format!("({left} && {right})"),
+                1 => format!("({left} || {right})"),
+                _ => format!("!({left})"),
+            };
+        }
+        random
+            .pick(&[
+                "route.rpki == invalid",
+                "route.rpki == invalid",
+                "route.rpki != valid",
+                "route.rpki == not-found",
+                "route.aspa == invalid",
+                "route.aspa == invalid",
+                "route.aspa != unknown",
+                "route.med >= 5",
+                "route.origin-as in bad",
+                "route.origin-as >= 3",
+                "route.as-path.len >= 3",
+                "route.communities in tags",
+                "route.communities has 65000:2",
+                "route.prefix in members",
+                "route.origin-as in origins",
+            ])
+            .to_owned()
+    }
+
+    /// The statements of one body. An `if` body cannot hold a `for`.
+    fn body(random: &mut Random, depth: usize, in_loop: bool, in_if: bool) -> String {
+        let mut out = String::new();
+        for _ in 0..=random.below(3) {
+            match random.below(match (depth, in_if) {
+                (0, _) => 9,
+                (_, true) => 13,
+                _ => 17,
+            }) {
+                0..=2 => {
+                    let verdicts: &[&str] = if in_loop {
+                        &["reject", "reject", "accept", "done", "break", "continue"]
+                    } else {
+                        &["reject", "reject", "accept", "done"]
+                    };
+                    // A deciding statement ends its body.
+                    out.push_str(random.pick(verdicts));
+                    return out;
+                }
+                3..=8 => out.push_str(random.pick(&[
+                    "set local-pref 200; ",
+                    "set med route.origin-as; ",
+                    "prepend as path-first 1; ",
+                    "add community 65000:2; ",
+                    "remove large-community 65000:*:*; ",
+                    "remove community *; ",
+                    "remove community in tags; ",
+                    "remove community not in tags; ",
+                    "let m = route.origin-as; if m == 2 { reject } ",
+                ])),
+                9..=12 => {
+                    let _ = write!(
+                        out,
+                        "if {} {{ {} }} ",
+                        guard(random, 1),
+                        body(random, depth - 1, in_loop, true)
+                    );
+                    if random.below(3) == 0 {
+                        let _ = write!(
+                            out,
+                            "else {{ {} }} ",
+                            body(random, depth - 1, in_loop, true)
+                        );
+                    }
+                }
+                _ => {
+                    let form = random.below(3);
+                    let inner = body(random, depth - 1, true, form == 0);
+                    let _ = match form {
+                        0 => write!(
+                            out,
+                            "for a in route.as-path {{ if a in bad {{ {inner} }} }} "
+                        ),
+                        1 => write!(
+                            out,
+                            "for c in route.communities {{ if c in tags {{ remove community c }} {inner} }} "
+                        ),
+                        _ => write!(out, "for a in bad {{ {inner} }} "),
+                    };
+                }
+            }
+        }
+        out
+    }
+
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::new(DatasetHandle::new(
+        "origins",
+        DatasetKind::Asn,
+        DatasetData::Asn(crate::sets::AsnSet::new([1, 4])),
+    )));
+    let chains: usize = std::env::var("POSTURE_CHAINS").map_or(4_000, |n| n.parse().unwrap());
+    let mut random = Random(0x5EED);
+    let (mut compiled, mut enforced, mut enforced_with_loop, mut unenforced) = (0, 0, 0, 0);
+    for _ in 0..chains {
+        let mut source = String::from(
+            "asn-set bad { 2, 3 }\ncommunity-set tags { 65000:1 }\n\
+             prefix-set members { 192.0.2.0/24 }\ndataset asn-set origins\n",
+        );
+        let members = 1 + random.below(3);
+        for member in 0..members {
+            let default =
+                random.pick(&["", "", "default-action accept ", "default-action reject "]);
+            let _ = write!(source, "policy p{member} {{ {default}");
+            for term in 0..=random.below(3) {
+                let _ = write!(
+                    source,
+                    "term t{term} {{ {} }} ",
+                    body(&mut random, 3, false, false)
+                );
+            }
+            source.push_str("}\n");
+        }
+        let Ok(file) = RpolFile::parse(&source) else {
+            continue;
+        };
+        let mut store = SetStore::new();
+        let chain = crate::PolicyChain::from_named(
+            (0..members)
+                .map(|member| {
+                    let name = format!("p{member}");
+                    let policy = file
+                        .compile_policy_bound(&name, &[], &mut store, &bindings)
+                        .unwrap()
+                        .unwrap();
+                    crate::NamedPolicy::from_rpol(name, Arc::new(policy))
+                })
+                .collect(),
+        );
+        compiled += 1;
+        for dimension in [ValidationDimension::Rpki, ValidationDimension::Aspa] {
+            let action = match chain
+                .compiled()
+                .invalid_validation_disposition(dimension, &mut 0, 100_000)
+            {
+                ValidationDisposition::Enforced => {
+                    enforced += 1;
+                    enforced_with_loop += usize::from(source.contains("for "));
+                    PolicyAction::Deny
+                }
+                ValidationDisposition::Unenforced => {
+                    unenforced += 1;
+                    PolicyAction::Permit
+                }
+                ValidationDisposition::Unknown => continue,
+            };
+            for _ in 0..40 {
+                let asns: Vec<u32> = (0..random.below(5))
+                    .map(|_| random.pick(&[1, 2, 3, 4]))
+                    .collect();
+                let path = AsPath {
+                    segments: vec![AsPathSegment::AsSequence(asns.clone())],
+                };
+                let communities: Vec<u32> = (0..random.below(3))
+                    .map(|_| (65000 << 16) | random.pick(&[1, 2, 3]))
+                    .collect();
+                let mut route = RouteContext {
+                    prefix: Some(v4(random.pick(&[192, 198]), 0, 2, 0, 24)),
+                    communities: &communities,
+                    large_communities: &[LargeCommunity::new(65000, 1, 1)],
+                    as_path: Some(&path),
+                    as_path_len: asns.len(),
+                    origin_asn: asns.last().copied(),
+                    validation_state: random.pick(&[
+                        RpkiValidation::Valid,
+                        RpkiValidation::Invalid,
+                        RpkiValidation::NotFound,
+                    ]),
+                    aspa_state: random.pick(&[
+                        AspaValidation::Valid,
+                        AspaValidation::Invalid,
+                        AspaValidation::Unknown,
+                    ]),
+                    med: random.pick(&[None, Some(1), Some(9)]),
+                    ..route_ctx(v4(192, 0, 2, 0, 24), &[], RpkiValidation::Invalid)
+                };
+                match dimension {
+                    ValidationDimension::Rpki => route.validation_state = RpkiValidation::Invalid,
+                    ValidationDimension::Aspa => route.aspa_state = AspaValidation::Invalid,
+                }
+                assert_eq!(
+                    chain.evaluate(&route).action,
+                    action,
+                    "{dimension:?}\n{source}{route:?}"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "{chains} chains, {compiled} compiled, {enforced} enforced \
+         ({enforced_with_loop} with a loop), {unenforced} unenforced"
+    );
+    assert!(compiled * 3 > chains, "{compiled} of {chains} compiled");
+    assert!(enforced_with_loop > 20 && unenforced > 20);
 }
