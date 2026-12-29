@@ -498,7 +498,7 @@ async fn unrecognized_receipt_status_fails_closed_after_printing() {
 #[tokio::test]
 async fn status_names_confirm_and_abort_once_the_window_is_open() {
     let server = test_support::spawn_mock_server(None).await;
-    for (deadline, json, hint) in [(1800, false, true), (0, false, false), (1800, true, false)] {
+    for (deadline, json, hint) in [(1800, false, true), (1800, true, false)] {
         *server.state.config_status_confirmation.lock().await =
             Some(proto::ConfigTransactionConfirmation {
                 status: proto::ConfigTransactionConfirmationStatus::Pending as i32,
@@ -526,6 +526,50 @@ async fn status_names_confirm_and_abort_once_the_window_is_open() {
         );
         assert_eq!(stderr.is_empty(), !hint, "{stderr}");
     }
+
+    // Pending without a deadline is still applying: neither action is valid yet.
+    *server.state.config_status_confirmation.lock().await =
+        Some(proto::ConfigTransactionConfirmation {
+            status: proto::ConfigTransactionConfirmationStatus::Pending as i32,
+            confirm_id: "deploy-1".to_string(),
+            human_text: "Confirmed config transaction is applying.".to_string(),
+            ..Default::default()
+        });
+    let output = run(&server.addr, &["config", "status"]).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "still applying; check rbgp -s {} config status",
+            server.addr
+        )),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("config confirm") && !stderr.contains("config abort"),
+        "{stderr}"
+    );
+
+    // An ambiguous outcome keeps its ID but needs a restart, not confirm or abort.
+    *server.state.config_status_confirmation.lock().await =
+        Some(proto::ConfigTransactionConfirmation {
+            status: proto::ConfigTransactionConfirmationStatus::None as i32,
+            confirm_id: "deploy-1".to_string(),
+            human_text: "Confirmed config transaction failed with an ambiguous outcome."
+                .to_string(),
+            ..Default::default()
+        });
+    let output = run(&server.addr, &["config", "status"]).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("outcome is unknown: restart rustbgpd"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("config confirm") && !stderr.contains("config abort"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
@@ -535,7 +579,7 @@ async fn history_distinguishes_newest_from_running_and_prompts_for_preview() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("newest, not necessarily running"));
     assert!(text.contains("Row 1 is not necessarily"));
-    assert!(text.contains("rbgp config diff --history N"));
+    assert!(text.contains(&format!("rbgp -s {} config diff --history N", server.addr)));
 }
 
 #[tokio::test]

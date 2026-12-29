@@ -5181,7 +5181,9 @@ async fn run_config(
                 commands::config::status(connection, json, &connection_options()).await
             }
             ConfigAction::LastReload => commands::config::last_reload(connection, json).await,
-            ConfigAction::History => commands::config::history(connection, json).await,
+            ConfigAction::History => {
+                commands::config::history(connection, json, &connection_options()).await
+            }
             ConfigAction::Rollback {
                 index,
                 expected_runtime_snapshot_token,
