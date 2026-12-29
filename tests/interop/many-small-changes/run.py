@@ -83,12 +83,12 @@ def reads(lab):
                 getattr(stub, name)(request, timeout=2)
             except grpc.RpcError as e:
                 # Absent keys and disabled optional services still have to answer.
-                # So does a check whose cache has not delivered its first table.
-                waiting = (e.code() == grpc.StatusCode.UNAVAILABLE
-                           and "no authoritative" in (e.details() or ""))
-                if not waiting and e.code() not in (
-                        grpc.StatusCode.NOT_FOUND, grpc.StatusCode.FAILED_PRECONDITION,
-                        grpc.StatusCode.UNIMPLEMENTED):
+                allowed = (grpc.StatusCode.NOT_FOUND, grpc.StatusCode.FAILED_PRECONDITION,
+                           grpc.StatusCode.UNIMPLEMENTED)
+                # Every network here has a cache, so a missing table is only not there yet.
+                if 'no authoritative' in (e.details() or ''):
+                    allowed = (grpc.StatusCode.UNAVAILABLE,)
+                if e.code() not in allowed:
                     raise AssertionError((name, e.code(), e.details())) from e
             assert time.monotonic() - start < 2, name
 

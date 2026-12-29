@@ -177,8 +177,9 @@ certificate, so `--tls-ca` alone works only with a TLS proxy in front of it.
 The desired file is a JSON array. Every entry needs `prefix` (CIDR, host bits
 are masked) and `next_hop`; the other optional fields are `path_id`, `origin`,
 `as_path`, `local_pref`, `med`, `communities`, `extended_communities` and
-`large_communities`, matching `AddPathRequest`. The controller reads the file
-once on every reconcile, so editing it changes the next pass without a restart.
+`large_communities`, matching `AddPathRequest`. A number of the wrong type or
+range makes the file invalid. The controller reads the file once on every
+reconcile, so editing it changes the next pass without a restart.
 An empty array is a valid list that withdraws every owned route; it is refused
 unless `--allow-empty` is given. On the first start an invalid, missing or
 refused empty file exits nonzero. While the controller is running, an invalid,
@@ -210,10 +211,11 @@ On every pass the controller:
 4. Renews the lease at the end of the pass, or, on `GENERATION_NOT_LIVE` or
    no live generation, replays the full desired list. A leased add extends the
    deadline to `max(current, now + lease_seconds)`, but deletes, unchanged
-   turns and retry waits do not. During a long add or delete turn the loop
-   renews the lease whenever one third of `--lease-seconds` has passed since
-   the last renewal, so a turn longer than the lease does not expire its
-   routes.
+   turns and retry waits do not. The controller therefore renews a lease it
+   finds at startup at once, and then before any call or wait once one third of
+   `--lease-seconds` has passed since the last renewal, also between the pages
+   of a listing. One call can block for `--timeout` (default 5 seconds), so
+   keep that below half the lease.
 5. Signs off the replay with `MarkReplayComplete(owner, incarnation)` once
    per daemon incarnation when every add and delete in the pass succeeded. A
    refused route defers the signal until a later pass applies it. On
@@ -227,9 +229,10 @@ compares it with the desired attributes and owner; on a delete it reads the key
 back and requires its absence. A lost answer that cannot be resolved leaves a
 transient failure for the next pass.
 
-A route the daemon refuses for good (`INVALID_ARGUMENT`, `ALREADY_EXISTS`, or
-`FAILED_PRECONDITION` other than the lease `GENERATION_NOT_LIVE` and
-`INCARNATION_MISMATCH` cases) does not end the loop. The controller prints the
+A route the daemon refuses (`INVALID_ARGUMENT`, `ALREADY_EXISTS`,
+`RESOURCE_EXHAUSTED` for a lease limit, or `FAILED_PRECONDITION` other than the
+lease `GENERATION_NOT_LIVE` and `INCARNATION_MISMATCH` cases) does not end the
+loop. The controller prints the
 route and error, continues with the other routes, counts it in the summary
 line as `refused=N`, and retries it only when its desired entry changes or
 after `--refused-retry-seconds` (default 300). `--once` returns 1 if any route

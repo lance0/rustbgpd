@@ -144,13 +144,20 @@ def client_missing(pfx, lan, cname, kind, cid):
 
 def score_udp(pdir, t0, t1):
     time.sleep(0.15)
-    sent, recv, cut = {}, {}, t1 - 25_000_000
+    sent, recv, last, cut = {}, {}, {}, t1 - 25_000_000
     for _, _, cid in CLIENTS:
         sb, rb = (pdir / f"s_{cid}.bin").read_bytes(), (pdir / f"r_{cid}.bin").read_bytes()
         for _, dst, fam, seq, ts in REC.iter_unpack(sb[: len(sb) // REC.size * REC.size]):
-            if t0 <= ts < cut: sent.setdefault((cid, dst, fam), set()).add(seq)
+            if t0 <= ts < cut:
+                sent.setdefault((cid, dst, fam), set()).add(seq)
+                last[cid, dst, fam] = ts
         for _, src, fam, seq, ts in REC.iter_unpack(rb[: len(rb) // REC.size * REC.size]):
             if t0 <= ts <= t1 + 200_000_000: recv.setdefault((src, cid, fam), set()).add(seq)
+    # A probe that stopped has nothing to lose, so every stream must send up to the end.
+    ids = [c for _, _, c in CLIENTS]
+    silent = [(a, b, f) for a in ids for b in ids for f in (4, 6)
+              if a != b and last.get((a, b, f), 0) < cut - 1_000_000_000]
+    if silent: raise AssertionError(f"probe streams stopped (source, destination, family): {silent}")
     return sum(len(seqs - recv.get(k, set())) for k, seqs in sent.items())
 
 

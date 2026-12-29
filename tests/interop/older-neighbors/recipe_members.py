@@ -102,13 +102,18 @@ def rtbh(r, a, b):
     config = config.replace('\nfamilies = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]', '\n' + dual)
     r.write(config.replace('2001:db8::1', r.local6).replace('"10.0.0.1"', f'"{a.ip}"')
             .replace('"10.0.0.2"', f'"{b.ip}"'))
+    r.exec('cat >/lab/unicast-only.rpol',
+           (ROOT / 'examples/ddos-mitigation/unicast-only.rpol').read_text())
     for edge in (a, b):
         edge.write(f'''router id {edge.ip};
+flow6 table rules;
 protocol device {{}}
+protocol static {{ flow6; route flow6 {{ dst 2001:db8:4::1/128; next header 17; }}; }}
 protocol static {{ ipv6; route 2001:db8:1::1/128 blackhole; route 2001:db8:2::/64 blackhole; }}
 protocol bgp exchange {{
     local as 65001; neighbor {r.ip} as 65500;
     ipv6 {{ import all; export filter {{ bgp_community.add((65535,666)); accept; }}; }};
+    flow6 {{ import all; export filter {{ bgp_community.add((65535,666)); accept; }}; }};
 }}
 ''')
         edge.launch(BIRD)
@@ -127,6 +132,11 @@ protocol bgp exchange {{
             denied = json.loads(r.exec(f'rbgp -j rib received {edge.ip} --rejected'))
             assert [(x['prefix'], x['reason_detail']) for x in denied['rejected_routes']] == [
                 ('2001:db8:2::/64', 'blackhole-host-routes')], denied
+            # The edge's FlowSpec rule for one host carries BLACKHOLE too, and still stays out.
+            assert not json.loads(r.exec(f'rbgp -j flowspec received {edge.ip} -a ipv6_flowspec'))
+            stats = json.loads(r.exec(f'rbgp -j policy stats --direction import --neighbor {edge.ip}'))
+            hits = {(t['policy'], t['term']): t['hits'] for t in stats['chains'][0]['terms']}
+            assert hits['unicast-only', 'rest'] == 1, hits
 
     settle(check)
 

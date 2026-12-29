@@ -74,10 +74,10 @@ address = "10.0.0.100:5000"
 monitor = ["rib_in_pre", "rib_out_post"]
 
 # --- RTBH safety guard ---
-# Keep import policy strict at the edge: allow only exact host routes tagged
-# with BLACKHOLE, explicitly reject broader BLACKHOLE-tagged prefixes so
-# `rbgp policy explain` names this guard, and default-deny everything else
-# (non-BLACKHOLE unicast routes and inbound FlowSpec from edge routers) so
+# Keep import policy strict at the edge. `unicast-only` first rejects inbound
+# FlowSpec from edge routers. This guard then allows only exact host routes
+# tagged with BLACKHOLE, explicitly rejects broader BLACKHOLE-tagged prefixes
+# so `rbgp policy explain` names it, and default-denies all other routes so
 # this mitigation speaker cannot accidentally import or re-advertise normal
 # routing tables. The global honor_blackhole knob above still appends the
 # implicit RFC 7999 scoping rule after this chain, so accepted BLACKHOLE
@@ -124,7 +124,9 @@ action = "deny"
 default_action = "permit"
 
 [policy]
-import_chain = ["blackhole-host-routes"]
+# The file must be next to this one.
+rpol_files = ["unicast-only.rpol"]
+import_chain = ["unicast-only", "blackhole-host-routes"]
 export_chain = ["distribute-mitigation"]
 
 # Import-decision explain, on. The import chain above rejects blackhole

@@ -235,6 +235,12 @@ fn mitigation_example_allows_injection_and_mirrors_outbound_updates() {
     for view in ["rib_in_pre", "rib_out_post"] {
         assert!(views.iter().any(|v| v.as_str() == Some(view)), "{view}");
     }
+    let guard = "unicast-only.rpol";
+    fs::copy(
+        repo_root().join("examples/ddos-mitigation").join(guard),
+        dir.path().join(guard),
+    )
+    .expect("copy the policy file the example loads");
     let path = dir.path().join("mitigation.toml");
     fs::write(&path, enabled).expect("write enabled example");
     let (code, stdout, stderr) = run(&["--check", "--strict", path.to_str().expect("UTF-8")]);

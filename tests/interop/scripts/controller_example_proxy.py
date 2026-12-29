@@ -60,6 +60,8 @@ def main():
 
     def forward_error(context, error):
         if error.code() is not grpc.StatusCode.CANCELLED:
+            # The controller reads ErrorInfo from the grpc-status-details-bin trailer.
+            context.set_trailing_metadata(error.trailing_metadata() or ())
             context.abort(error.code(), error.details() or "")
 
     def unary(path, method):
@@ -96,8 +98,11 @@ def main():
                 return
             call = channel.unary_stream(path, request_serializer=lambda b: b,
                                         response_deserializer=lambda b: b)
+            responses = call(request, metadata=auth_metadata(context))
+            # A quiet watch blocks below; a client that leaves must release it.
+            if not context.add_callback(responses.cancel):
+                responses.cancel()
             try:
-                responses = call(request, metadata=auth_metadata(context))
                 responses.initial_metadata()
                 context.send_initial_metadata(())
                 for response in responses:

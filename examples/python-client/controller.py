@@ -47,6 +47,7 @@ ROUTE_REFUSALS = (
     grpc.StatusCode.INVALID_ARGUMENT,
     grpc.StatusCode.ALREADY_EXISTS,
     grpc.StatusCode.FAILED_PRECONDITION,
+    grpc.StatusCode.RESOURCE_EXHAUSTED,
 )
 LEASE_CASES = {"GENERATION_NOT_LIVE", "INCARNATION_MISMATCH"}
 
@@ -102,9 +103,14 @@ def wait_for_retry(stop: threading.Event, delay: float, on_wait=None) -> None:
 
 
 def rpc(call, stop, retry_codes=READ_RETRY, on_wait=None):
-    """Run one idempotent RPC, retrying only the listed transient statuses."""
+    """Run one idempotent RPC, retrying only the listed transient statuses.
+
+    on_wait runs before every attempt and while waiting for the next one.
+    """
     delay = 0.5
     for attempt in range(RETRY_ATTEMPTS):
+        if on_wait is not None:
+            on_wait()
         try:
             return call()
         except grpc.RpcError as error:
@@ -131,6 +137,14 @@ def same_address(left: str, right: str) -> bool:
     return (a.is_unspecified and b.is_unspecified) or a == b
 
 
+def large_community(value) -> str:
+    """Spell a large community as the daemon lists it, without leading zeros."""
+    parts = [int(part) for part in str(value).split(":")]
+    if len(parts) != 3 or not all(0 <= part < 2**32 for part in parts):
+        raise ValueError(f"invalid large community {value!r}")
+    return ":".join(map(str, parts))
+
+
 def load_desired(args) -> dict:
     raw = json.loads(Path(args.desired).read_text(encoding="utf-8"))
     if not isinstance(raw, list):
@@ -153,23 +167,20 @@ def load_desired(args) -> dict:
                 "prefix": prefix,
                 "length": length,
                 "next_hop": next_hop,
-                "path_id": int(entry.get("path_id", 0)),
-                "origin": int(entry.get("origin", 0)),
-                "as_path": [int(v) for v in entry.get("as_path", [])],
-                "communities": sorted(int(v) for v in entry.get("communities", [])),
-                "extended_communities": sorted(
-                    int(v) for v in entry.get("extended_communities", [])
-                ),
+                "path_id": entry.get("path_id") or 0,
+                "origin": entry.get("origin") or 0,
+                "as_path": list(entry.get("as_path") or []),
+                "communities": sorted(entry.get("communities") or []),
+                "extended_communities": sorted(entry.get("extended_communities") or []),
                 "large_communities": sorted(
-                    str(v) for v in entry.get("large_communities", [])
+                    large_community(v) for v in entry.get("large_communities") or []
                 ),
-                "local_pref": (
-                    None if entry.get("local_pref") is None else int(entry["local_pref"])
-                ),
-                "med": None if entry.get("med") is None else int(entry["med"]),
+                "local_pref": entry.get("local_pref"),
+                "med": entry.get("med"),
             }
+            add_request(item)  # protobuf checks the type and range of every number
         except (TypeError, ValueError) as error:
-            raise ValueError(f"invalid desired route: {error}") from error
+            raise ValueError(f"invalid desired route {entry['prefix']}: {error}") from error
         key = (prefix, length, item["path_id"])
         if key in desired:
             raise ValueError(f"duplicate desired route key {key}")
@@ -216,16 +227,19 @@ def fingerprint(item: dict) -> str:
     return json.dumps(item, sort_keys=True, separators=(",", ":"))
 
 
-def list_leased_keys(channel, args, stop):
+def list_leased_keys(channel, args, stop, renewer=None):
+    """Return the owner's keys and those its live lease holds; renewer adopts that lease."""
     stub = rustbgpd_pb2_grpc.InjectionServiceStub(channel)
-    owned, live, generation, token, remaining_ms = set(), set(), None, "", None
+    owned, live, token = set(), set(), ""
     while True:
         request = rustbgpd_pb2.ListLeasedKeysRequest(
             owner=args.owner, page_size=PAGE_SIZE, page_token=token
         )
         try:
             response = rpc(
-                lambda request=request: stub.ListLeasedKeys(request, timeout=args.timeout), stop
+                lambda request=request: stub.ListLeasedKeys(request, timeout=args.timeout),
+                stop,
+                on_wait=renewer.renew if renewer is not None else None,
             )
         except grpc.RpcError as error:
             if error.code() is not grpc.StatusCode.ABORTED:
@@ -233,13 +247,15 @@ def list_leased_keys(channel, args, stop):
             print("lease listing changed; restarting walk", file=sys.stderr, flush=True)
             owned.clear()
             live.clear()
-            generation, token, remaining_ms = None, "", None
+            token = ""
             continue
         generation = (
             (response.generation.incarnation, response.generation.sequence)
             if response.HasField("generation")
             else None
         )
+        if renewer is not None:
+            renewer.adopt(generation)
         for row in response.keys:
             if row.WhichOneof("key") != "path":
                 print("ignoring non-unicast leased key", file=sys.stderr, flush=True)
@@ -251,10 +267,9 @@ def list_leased_keys(channel, args, stop):
                 row.generation.sequence,
             ) == generation:
                 live.add(key)
-                remaining_ms = max(remaining_ms or 0, row.lease_remaining_ms)
         token = response.next_page_token
         if not token:
-            return owned, live, generation, remaining_ms
+            return owned, live
 
 
 def list_local_routes(channel, args, stop, prefix=None, length=0, on_wait=None) -> dict:
@@ -370,23 +385,30 @@ def apply_delete(channel, args, stop, key, on_wait=None):
 
 
 class LeaseRenewer:
-    def __init__(self, injection, args, stop, generation, remaining_ms):
+    """Renews the lease every third of its length, also inside slow reads and long turns."""
+
+    def __init__(self, injection, args, stop):
         self.injection, self.args, self.stop = injection, args, stop
-        self.generation = generation
-        remaining = remaining_ms / 1000.0 if remaining_ms is not None else args.lease_seconds
-        self.next_renewal = time.monotonic() + max(
-            0.0, remaining - args.lease_seconds * 2.0 / 3.0
-        )
+        self.generation, self.next_renewal = None, 0.0
+
+    def adopt(self, generation):
+        """Take over a lease that a listing found; its age is unknown, so renew it at once."""
+        if generation != self.generation:
+            self.generation, self.next_renewal = generation, 0.0
 
     def added(self, generation):
-        if generation is not None:
-            self.generation = generation
-            self.next_renewal = time.monotonic() + self.args.lease_seconds / 3.0
+        """Take the lease an add joined; a new one means the old one's routes are gone."""
+        previous = self.generation
+        self.adopt(generation)
+        if previous not in (None, generation):
+            print("lease generation changed; replaying desired state",
+                  file=sys.stderr, flush=True)
+            raise ReplayNeeded
 
     def renew(self, force=False):
-        if self.generation is None:
-            return
-        if not force and time.monotonic() < self.next_renewal:
+        # Count from before the call: the daemon may have renewed long before it answered.
+        now = time.monotonic()
+        if self.generation is None or (now < self.next_renewal and not force):
             return
         lease = rustbgpd_pb2.LeaseGeneration(
             incarnation=self.generation[0], sequence=self.generation[1]
@@ -404,21 +426,20 @@ class LeaseRenewer:
             if error.code() in UNKNOWN_OUTCOME:
                 print(f"lease renewal answer unknown ({describe(error)}); will retry",
                       file=sys.stderr, flush=True)
-                self.next_renewal = time.monotonic() + self.args.lease_seconds / 6.0
+                self.next_renewal = now + self.args.lease_seconds / 6.0
                 return
             if (error.code() is grpc.StatusCode.FAILED_PRECONDITION
                     and error_reason(error) == "GENERATION_NOT_LIVE"):
                 print("lease generation ended; replaying desired state",
                       file=sys.stderr, flush=True)
+                self.generation = None
                 raise ReplayNeeded from error
-            raise
-        self.next_renewal = time.monotonic() + self.args.lease_seconds / 3.0
+            # Not an RpcError: the call this renewal interrupted would take it as its own.
+            raise RuntimeError(f"lease renewal failed: {describe(error)}") from error
+        self.next_renewal = now + self.args.lease_seconds / 3.0
 
 
 def reconcile(channel, args, stop, state, dry_run=False) -> int:
-    control = rustbgpd_pb2_grpc.ControlServiceStub(channel)
-    injection = rustbgpd_pb2_grpc.InjectionServiceStub(channel)
-
     # Read the desired file once per turn; keep the last good list if it is unusable.
     try:
         desired = load_desired(args)
@@ -431,136 +452,134 @@ def reconcile(channel, args, stop, state, dry_run=False) -> int:
     else:
         state["desired"] = desired
 
-    force_replay = False
+    replay = False
     for _ in range(3):
-        # Read the incarnation before replaying so MarkReplayComplete names this process.
-        liveness = rustbgpd_pb2.CheckLivenessRequest()
-        incarnation = rpc(
-            lambda liveness=liveness: control.CheckLiveness(liveness, timeout=args.timeout), stop
-        ).incarnation
-
-        # Read the live lease and local owned routes so the diff starts from daemon state.
-        owned, live, generation, remaining_ms = list_leased_keys(channel, args, stop)
-        routes = list_local_routes(channel, args, stop)
-        owned |= set(routes)
-        adds = {
-            key: item
-            for key, item in desired.items()
-            if force_replay or key not in routes or key not in live
-            or not route_matches(routes[key], item)
-        }
-        deletes = sorted(owned - set(desired))
-
-        if dry_run:
-            for key in sorted(adds):
-                print(f"would add/replace {fmt_key(key)}")
-            for key in deletes:
-                print(f"would delete {fmt_key(key)}")
-            print(f"plan: {len(adds)} add/replace, {len(deletes)} delete, "
-                  f"{len(desired) - len(adds)} unchanged")
-            return 0
-
-        # Track per-key refusals so an unchanged refused route is not retried every pass.
-        refused_state = state.setdefault("refused", {})
-        planned = {key: ("add", fingerprint(item)) for key, item in adds.items()}
-        planned.update({key: ("delete", "delete") for key in deletes})
-        for key in list(refused_state):
-            entry = refused_state[key]
-            if planned.get(key) != (entry["op"], entry["fingerprint"]):
-                refused_state.pop(key, None)
-
-        # Renew inside the mutation loop once a third of the lease has elapsed.
-        renewer = LeaseRenewer(injection, args, stop, generation, remaining_ms)
-        refused_count = 0
-        actions = [(key, "add", adds[key]) for key in sorted(adds)]
-        actions += [(key, "delete", None) for key in deletes]
         try:
-            for key, operation, item in actions:
-                item_fingerprint = fingerprint(item) if item is not None else "delete"
-                entry = refused_state.get(key)
-                if (entry is not None and entry["op"] == operation
-                        and entry["fingerprint"] == item_fingerprint
-                        and time.monotonic() - entry["last_attempt"]
-                        < args.refused_retry_seconds):
-                    refused_count += 1
-                    continue
-                renewer.renew()
-                try:
-                    if operation == "add":
-                        _, new_generation = apply_add(
-                            channel, args, stop, key, item, renewer.renew
-                        )
-                        renewer.added(new_generation)
-                    else:
-                        apply_delete(channel, args, stop, key, renewer.renew)
-                except RouteRefused as refusal:
-                    print(f"{operation} {fmt_key(key)} refused: {describe(refusal.error)}",
-                          file=sys.stderr, flush=True)
-                    refused_state[key] = {
-                        "op": operation,
-                        "fingerprint": item_fingerprint,
-                        "last_attempt": time.monotonic(),
-                    }
-                    refused_count += 1
-                else:
-                    refused_state.pop(key, None)
-                pace(args, stop, renewer.renew)
+            return reconcile_once(channel, args, stop, state, desired, replay, dry_run)
         except ReplayNeeded:
-            force_replay = True
-            continue
-
-        # Renew at the end so an unchanged turn still extends the lease.
-        if renewer.generation is None and desired and not refused_count:
-            print("no live lease; replaying desired state", file=sys.stderr, flush=True)
-            force_replay = True
-            continue
-        if renewer.generation is not None:
-            try:
-                renewer.renew(force=True)
-            except ReplayNeeded:
-                force_replay = True
-                continue
-
-        # Record one replay-complete signal per incarnation only after every add and
-        # delete in the pass succeeded.
-        if not refused_count and state.get("signalled_incarnation") != incarnation:
-            request = rustbgpd_pb2.MarkReplayCompleteRequest(
-                owner=args.owner, incarnation=incarnation
-            )
-            try:
-                response = rpc(
-                    lambda request=request: injection.MarkReplayComplete(
-                        request, timeout=args.timeout
-                    ),
-                    stop,
-                    (UNAVAILABLE, grpc.StatusCode.INTERNAL),
-                    renewer.renew,
-                )
-            except grpc.RpcError as error:
-                if (error.code() is grpc.StatusCode.FAILED_PRECONDITION
-                        and error_reason(error) == "INCARNATION_MISMATCH"):
-                    print("incarnation changed during replay; replaying again",
-                          file=sys.stderr, flush=True)
-                    force_replay = True
-                    continue
-                raise
-            state["signalled_incarnation"] = incarnation
-            outcome = rustbgpd_pb2.ReplayCompleteOutcome.Name(response.outcome)
-            awaiting = f" awaiting={','.join(response.awaiting)}" if response.awaiting else ""
-            print(f"replay complete: {outcome}{awaiting}", flush=True)
-
-        # Print a summary line with the refused route count.
-        if adds or deletes or refused_count or not state.get("printed_sync"):
-            print(f"reconciled: desired={len(desired)} sent={len(adds)} "
-                  f"deleted={len(deletes)} refused={refused_count}", flush=True)
-            state["printed_sync"] = True
-        return refused_count
+            replay = True
     raise TransientError("state did not settle after repeated lease or incarnation changes")
+
+
+def reconcile_once(channel, args, stop, state, desired, replay, dry_run) -> int:
+    control = rustbgpd_pb2_grpc.ControlServiceStub(channel)
+    injection = rustbgpd_pb2_grpc.InjectionServiceStub(channel)
+    # One renewer for the whole run keeps the lease alive through slow reads too.
+    renewer = None if dry_run else state.setdefault(
+        "renewer", LeaseRenewer(injection, args, stop))
+    on_wait = renewer.renew if renewer is not None else None
+
+    # Read the incarnation before replaying so MarkReplayComplete names this process.
+    liveness = rustbgpd_pb2.CheckLivenessRequest()
+    incarnation = rpc(
+        lambda: control.CheckLiveness(liveness, timeout=args.timeout), stop, on_wait=on_wait
+    ).incarnation
+
+    # Read the live lease and local owned routes so the diff starts from daemon state.
+    owned, live = list_leased_keys(channel, args, stop, renewer)
+    routes = list_local_routes(channel, args, stop, on_wait=on_wait)
+    owned |= set(routes)
+    adds = {
+        key: item
+        for key, item in desired.items()
+        if replay or key not in routes or key not in live
+        or not route_matches(routes[key], item)
+    }
+    deletes = sorted(owned - set(desired))
+
+    if dry_run:
+        for key in sorted(adds):
+            print(f"would add/replace {fmt_key(key)}")
+        for key in deletes:
+            print(f"would delete {fmt_key(key)}")
+        print(f"plan: {len(adds)} add/replace, {len(deletes)} delete, "
+              f"{len(desired) - len(adds)} unchanged")
+        return 0
+
+    # Track per-key refusals so an unchanged refused route is not retried every pass.
+    refused_state = state.setdefault("refused", {})
+    planned = {key: ("add", fingerprint(item)) for key, item in adds.items()}
+    planned.update({key: ("delete", "delete") for key in deletes})
+    for key in list(refused_state):
+        entry = refused_state[key]
+        if planned.get(key) != (entry["op"], entry["fingerprint"]):
+            refused_state.pop(key, None)
+
+    refused_count = 0
+    actions = [(key, "add", adds[key]) for key in sorted(adds)]
+    actions += [(key, "delete", None) for key in deletes]
+    for key, operation, item in actions:
+        item_fingerprint = fingerprint(item) if item is not None else "delete"
+        entry = refused_state.get(key)
+        if (entry is not None and entry["op"] == operation
+                and entry["fingerprint"] == item_fingerprint
+                and time.monotonic() - entry["last_attempt"]
+                < args.refused_retry_seconds):
+            refused_count += 1
+            continue
+        try:
+            if operation == "add":
+                _, new_generation = apply_add(
+                    channel, args, stop, key, item, renewer.renew
+                )
+                renewer.added(new_generation)
+            else:
+                apply_delete(channel, args, stop, key, renewer.renew)
+        except RouteRefused as refusal:
+            print(f"{operation} {fmt_key(key)} refused: {describe(refusal.error)}",
+                  file=sys.stderr, flush=True)
+            refused_state[key] = {
+                "op": operation,
+                "fingerprint": item_fingerprint,
+                "last_attempt": time.monotonic(),
+            }
+            refused_count += 1
+        else:
+            refused_state.pop(key, None)
+        pace(args, stop, renewer.renew)
+
+    # Renew at the end so an unchanged turn still extends the lease.
+    if renewer.generation is None and desired and not refused_count:
+        print("no live lease; replaying desired state", file=sys.stderr, flush=True)
+        raise ReplayNeeded
+    renewer.renew(force=True)
+
+    # Record one replay-complete signal per incarnation only after every add and
+    # delete in the pass succeeded.
+    if not refused_count and state.get("signalled_incarnation") != incarnation:
+        request = rustbgpd_pb2.MarkReplayCompleteRequest(
+            owner=args.owner, incarnation=incarnation
+        )
+        try:
+            response = rpc(
+                lambda: injection.MarkReplayComplete(request, timeout=args.timeout),
+                stop,
+                (UNAVAILABLE, grpc.StatusCode.INTERNAL),
+                renewer.renew,
+            )
+        except grpc.RpcError as error:
+            if (error.code() is grpc.StatusCode.FAILED_PRECONDITION
+                    and error_reason(error) == "INCARNATION_MISMATCH"):
+                print("incarnation changed during replay; replaying again",
+                      file=sys.stderr, flush=True)
+                raise ReplayNeeded from error
+            raise
+        state["signalled_incarnation"] = incarnation
+        outcome = rustbgpd_pb2.ReplayCompleteOutcome.Name(response.outcome)
+        awaiting = f" awaiting={','.join(response.awaiting)}" if response.awaiting else ""
+        print(f"replay complete: {outcome}{awaiting}", flush=True)
+
+    # Print a summary line with the refused route count.
+    if adds or deletes or refused_count or not state.get("printed_sync"):
+        print(f"reconciled: desired={len(desired)} sent={len(adds)} "
+              f"deleted={len(deletes)} refused={refused_count}", flush=True)
+        state["printed_sync"] = True
+    return refused_count
 
 
 def withdraw_owned(channel, args) -> None:
     try:
-        owned, _, _, _ = list_leased_keys(channel, args, threading.Event())
+        owned, _ = list_leased_keys(channel, args, threading.Event())
         stub = rustbgpd_pb2_grpc.InjectionServiceStub(channel)
         removed = 0
         for prefix, length, path_id in sorted(owned):

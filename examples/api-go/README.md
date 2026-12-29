@@ -60,7 +60,8 @@ For TCP with a client certificate, a bearer token, or both:
 ```
 
 Always give `--tls-ca` with a remote daemon. Without it the connection is
-plaintext and exposes the token.
+plaintext, so the client then refuses `--token-file` unless the target is
+`localhost` or a loopback address.
 
 The bearer token is read once and attached as `authorization: Bearer <token>`
 outgoing metadata on every unary call and on the watch stream. With
