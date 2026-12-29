@@ -9,7 +9,9 @@ endpoint paths and response shapes match the removed in-daemon
 view is served from the daemon's reject-retention store and the noexport view
 from a live-ladder dry run of the export decision. Coverage is honest, not
 complete: IPv4/IPv6 unicast single-table only (no VPN/EVPN views, no
-`/routes/dump`).
+`/routes/dump`). Configure an Alice-LG source as `type = single_table`; the
+adapter does not serve the `/protocols`, `/routes/pipe/filtered`, or
+pipe-count endpoints Alice's `type = multi_table` mode needs.
 
 Rationale: the daemon's durable API identity is **gRPC + `rbgp`**.
 Partial compatibility with someone else's REST API inside daemon core
@@ -409,9 +411,12 @@ a production figure.
 Alice-LG identifies why a route was filtered by matching a large community
 against its rejection config (the BIRD/arouteserver convention). The adapter
 appends one synthesized triplet `64496:65520:<id>` per route — global
-administrator `64496` (RFC 5398 documentation ASN, can never collide with a
-community the route actually carried on the wire), function `65520` (the
-arouteserver reject-reason function value), and a stable id per reason token:
+administrator `64496` (RFC 5398 documentation ASN, reserved by the adapter at
+this edge), function `65520` (the arouteserver reject-reason function value),
+and a stable id per reason token. Wire-supplied large communities in the
+adapter-owned `64496:65520` namespace are removed before the synthesized
+triplet is appended, so a member cannot forge a displayed reason; unrelated
+wire communities are preserved:
 
 | Reason token         | Large community  | Meaning                                        |
 |----------------------|------------------|------------------------------------------------|
@@ -474,12 +479,12 @@ export staging body the live path executes, so the reason cannot drift from
 the real decision. Precisely what the view contains:
 
 - **All unicast export-ladder suppressions**, not only NO_EXPORT-community
-  routes: split horizon, iBGP/RFC 4456 reflection rules, family negotiation,
-  RFC 9494 LLGR-stale handling, RFC 5291 ORF, well-known `NO_ADVERTISE` /
+  routes: split horizon, iBGP/RFC 4456 reflection rules, RFC 9494 LLGR-stale handling, RFC 5291 ORF, well-known `NO_ADVERTISE` /
   `NO_EXPORT`, route-server control communities, conditional advertisement,
   export-policy denial, RFC 9234 OTC egress suppression, outbound prefix
   limits, and routes the session cannot encode. Each route names its stopping
-  gate.
+  gate. Routes of a family that the peer did not negotiate are left out, as in
+  BIRD, which has no channel for that family.
 - **Prefix-granular**: a prefix with any advertised path is "exported" —
   an Add-Path peer's partially-suppressed extra paths are not reported.
 - **IPv4/IPv6 unicast, single-best candidates only** (Loc-RIB best routes
@@ -489,6 +494,9 @@ the real decision. Precisely what the view contains:
 - If the snapshot diff races an in-flight advertisement (the explain says
   the route *would* be advertised), the route is dropped from the view —
   it never fabricates a "not exported" claim.
+- Wire-supplied large communities in the adapter-owned `64496:65521`
+  namespace are removed before the synthesized noexport reason is appended,
+  so a member cannot forge a displayed reason.
 
 **Cost:** each request pages the Loc-RIB and peer Adj-RIB-Out, with each
 adapter walk's matching and returned rows bounded by `--max-scan-routes`, then makes one `ExplainAdvertisedRoute` call per suppressed prefix. Native query CPU work remains separate. Retained memory
@@ -502,8 +510,9 @@ to the same generation, however, so churn between them can make the diff
 incomplete. The per-prefix `ExplainAdvertisedRoute` re-check drops candidates
 that would be advertised, so the race cannot fabricate a "not exported" claim;
 the re-check cannot recover a route omitted by the cross-snapshot diff.
-Alice-LG's `[noexport] load_on_demand` (its default) fits this — the view is
-only computed when an operator opens it. Do not poll it as a metrics endpoint;
+Alice-LG 6.2.0 defaults `[noexport] load_on_demand` to `false`; set
+`load_on_demand = true` so the view is only computed when an operator opens
+it. Do not poll it as a metrics endpoint;
 for very large or fast-changing Loc-RIBs, use a caching proxy and expect the
 current per-request implementation to be expensive until a bulk RPC exists.
 
@@ -518,7 +527,7 @@ reject-reason function `65520`, distinct so the `[rejection_reasons]` and
 |------------------|------------------|--------------------------------------------------|
 | `split_horizon`  | `64496:65521:1`  | Route originated from the target peer            |
 | `rr_reflection`  | `64496:65521:2`  | iBGP split-horizon / RFC 4456 reflection rules   |
-| `family`         | `64496:65521:3`  | Peer did not negotiate the route's AFI/SAFI      |
+| `family`         | `64496:65521:3`  | Reserved, not shown: AFI/SAFI not negotiated     |
 | `llgr`           | `64496:65521:4`  | RFC 9494 LLGR-stale suppression                  |
 | `orf`            | `64496:65521:5`  | RFC 5291 outbound route filter                   |
 | `rt_membership`  | `64496:65521:6`  | RFC 4684 RT-Constrain membership gate            |
@@ -541,7 +550,6 @@ load_on_demand = true
 64496:65521:0 = Route was not exported
 64496:65521:1 = Route originated from this peer (split horizon)
 64496:65521:2 = Route reflection rules (RFC 4456)
-64496:65521:3 = Address family not negotiated
 64496:65521:4 = Long-lived stale route (RFC 9494)
 64496:65521:5 = Outbound route filter (RFC 5291)
 64496:65521:6 = RT membership (RFC 4684)
@@ -556,7 +564,11 @@ load_on_demand = true
 | route `interface` | `""` | Interface identity is not exposed for these routes. |
 | route `metric` | `0` | Sentinel only; this is not an IGP metric. |
 | filtered route `bgp.origin` | `""` | ORIGIN is not retained for rejected routes. |
-| accepted route `bgp.med` | number when present | The adapter follows Bird's Eye 2.1.0. [Alice-LG 6.2.0](https://github.com/alice-lg/alice-lg/blob/e9fa175d00eb192cb09fe1b460bb53a54398fc34/pkg/sources/birdwatcher/parsers.go#L286) reads a decimal string instead, so even a nonzero MED displays as `0` there. Check `rbgp rib received PEER --json` for the value and whether the attribute was present. |
+| filtered route `primary` | `false` | Rejected routes are not Loc-RIB best; BIRD's filtered table marks its sole entry with a best-route star, while the adapter does not claim one. |
+| status `last_reboot`, `last_reconfig` | RFC3339 UTC | Pinned Bird's Eye consumers parse these with the RFC3339 layout; Alice-LG's BIRD-style `servertime_short` and `servertime_ext` layouts expect BIRD's space-separated timestamps, so under a BIRD layout Alice parses both as zero time: Last Reboot is hidden and Last Reconfig renders year 0001. Protocol `state_changed`, `current_server`, and route `age` use BIRD's space-separated format. |
+| `api.cache_status`, top-level `ttl` and `cached_at` | omitted | The adapter reads live daemon state per request and has no cache, so it does not emit cache timestamps or a TTL; the pinned Bird's Eye API contract has the same omission. Alice-LG's Go response then carries its zero-value `api` timestamps, which can render as an invalid or very old cache time in the route-server status panel. |
+| accepted route `bgp.otc` | omitted | `Route` in the gRPC API carries no RFC 9234 OTC attribute field, so the adapter cannot render a per-route OTC value; Alice-LG's details modal shows it only when present and greater than zero. |
+| accepted and noexport route `bgp.med` | number when present | The adapter follows Bird's Eye 2.1.0. [Alice-LG 6.2.0](https://github.com/alice-lg/alice-lg/blob/e9fa175d00eb192cb09fe1b460bb53a54398fc34/pkg/sources/birdwatcher/parsers.go#L286) reads a decimal string instead, so even a nonzero MED displays as `0` there. Check `rbgp rib received PEER --json` for the value and whether the attribute was present. |
 | filtered route `bgp.local_pref`, `bgp.med` | `"100"`, omitted | Not retained for rejected routes: `local_pref` renders the effective default (the same rule the accepted views apply to a route without the attribute) and `med` is omitted. An explicit wire value on the rejected announcement is lost. |
 | route `bgp.ext_communities` | rendered | Accepted, exact, and noexport routes carry every extended community as birdwatcher's `[kind, key, value]` string triple parsed from BIRD 2.0.12 text: `rt` / `ro` for the transitive two-octet-AS, IPv4-address, and four-octet-AS families (key and value split per family), `unknown 0x<type><subtype>` (the 16-bit type and subtype field) for other subtypes or non-transitive variants of those families, and `generic` with the two 32-bit halves in hex for every other type (opaque, EVPN, RFC 8097 origin validation state). Alice-LG converts the two values with `Atoi`, so an IPv4 key or a hex half reads as `0` there, exactly as behind a real birdwatcher. Filtered routes carry none (rejects retain no extended communities). |
 

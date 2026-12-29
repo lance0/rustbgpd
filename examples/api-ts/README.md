@@ -1,8 +1,10 @@
 # TypeScript gRPC client example
 
-One read-only program over a rustbgpd Unix socket: paged neighbor listing,
-filtered best-route paging, best-path explanation of the first match, and
-metrics. It is an example, not a package, and is not part of CI.
+One read-only program over a rustbgpd Unix socket or TCP listener: it opens an
+event watch, pages neighbors, pages filtered best routes, explains the first
+match, and then prints events until interrupted. It reopens the watch and
+refreshes the snapshot after a stream gap, a disconnect, or a daemon restart.
+It is an example, not a package, and is not part of CI.
 
 ## Generate the stubs outside the checkout
 
@@ -27,14 +29,15 @@ npx tsc --strict --noEmit --target ES2022 --module NodeNext \
 ```
 
 The `-I /usr/include` entry supplies `google/protobuf/field_mask.proto` on
-Linux. Keep the `@bufbuild/protoc-gen-es` and `@bufbuild/protobuf` versions
-aligned: the generated code imports runtime helpers from the matching major
-version.
+Linux. Keep `@bufbuild/protoc-gen-es` and `@bufbuild/protobuf` at the same
+version: the generated code imports runtime helpers that may be newer than an
+older minor release.
 
 ## Run
 
-Set `SOCKET` to the absolute path of the daemon's Unix socket. The default
-filter is `198.51.100.0/24`.
+From the same temporary directory, set `SOCKET` to the absolute path of the
+daemon's Unix socket. The default filter is `198.51.100.0/24`. It prints the
+snapshot and then follows route events until interrupted with Ctrl-C.
 
 ```bash
 npx tsx main.ts --socket "$SOCKET"
@@ -48,25 +51,55 @@ operator-level local trust is acceptable; for a least-privilege read-only
 client, connect to a dedicated listener capped at `max_tier = "sensitive_read"`
 with an `observer` principal.
 
+For TCP with a client certificate, a bearer token, or both:
+
+```bash
+npx tsx main.ts --target rustbgpd.example.net:50051 \
+  --tls-ca /etc/controller/server-ca.pem \
+  --tls-cert /etc/controller/client.pem \
+  --tls-key /etc/controller/client.key \
+  --token-file /etc/controller/grpc.token
+```
+
+Always give `--tls-ca` with a remote daemon. Without it the connection is
+plaintext and exposes the token.
+
+The bearer interceptor sets `authorization: Bearer <token>` on every request,
+including the watch stream. With `--tls-ca`, the transport uses an `https://`
+base URL and passes `ca`, `cert` and `key` in `nodeOptions`; an `http://` base
+URL ignores TLS node options. `--tls-cert` and `--tls-key` must be supplied
+together. See the [API reference](../../docs/reference/api.md) for listener
+and error details.
+
 ## What to copy into a controller
 
-- Reuse one transport per daemon and set an explicit `timeoutMs` on every
-  unary call. Keep `baseUrl: "http://localhost"` with `nodeOptions.path`
-  strictly for local Unix sockets (never plaintext remote TCP). For TCP
-  listeners use `https://`, pass the CA, client certificate and key in
-  `nodeOptions` for TLS/mutual TLS, keep the 30-second interval / 20-second
-  timeout HTTP/2 keepalive, and add an interceptor that sets
-  `authorization: Bearer <token>` when bearer authentication is configured.
-  See the [API reference](../../docs/reference/api.md) for listener and error details.
+- Reuse one transport per daemon. Set `timeoutMs` on every unary call (5
+  seconds here); never set a deadline or `defaultTimeoutMs` on the long-lived
+  `WatchEvents` stream. For TCP listeners keep the 30-second interval /
+  20-second timeout HTTP/2 keepalive.
 - Keep `uint64` and `fixed64` values such as lease generations as `bigint`.
   Convert them to decimal strings for JSON, not to `number`.
 - Match failures by `ConnectError.code` and, for rich refusals,
   `error.details` / `error.findDetails(...)`: the detail is
   `google.rpc.ErrorInfo` with `domain = "rustbgpd"` and a stable `reason`.
   Do not parse the human-readable message.
-- Paged listings return an opaque `next_page_token`. Pass it back verbatim
-  and restart from an empty token after `ABORTED` (`WALK_INVALIDATED`); never
-  synthesize or reuse a token across a different scope or filter.
-- A write client must send an owner on leased-routes withdrawal; an owner
-  mismatch is `FAILED_PRECONDITION` with `OWNER_MISMATCH`, and an unowned key
-  with a named owner is `KEY_UNOWNED`.
+- The example retries `UNAVAILABLE`, `DEADLINE_EXCEEDED` and
+  `RESOURCE_EXHAUSTED` on idempotent reads with backoff (four attempts).
+  `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `INTERNAL`, `PERMISSION_DENIED`,
+  `UNAUTHENTICATED` and `UNIMPLEMENTED` are final and exit nonzero. Check the
+  per-service error answers in the [API reference](../../docs/reference/api.md)
+  when a method lists a transient condition for one of those codes; do not
+  retry `INTERNAL` or `FAILED_PRECONDITION` blindly.
+- Paged listings return an opaque `next_page_token`. Pass it back verbatim;
+  after `ABORTED` (`WALK_INVALIDATED`) discard the partial result and restart
+  from an empty token. Never synthesize or reuse a token across a different
+  scope or filter. `ExplainBestPath` can answer `NOT_FOUND` for a route
+  withdrawn after the listing; print it as no matching route rather than an
+  error.
+- `WatchEvents` is a live stream with no backfill or durable cursor. Start the
+  call and wait for its response headers (sent after the daemon subscribes to
+  every requested source) before reading state. On
+  `BgpEventType.STREAM_LAGGED`, reopen the stream and refresh the snapshot.
+  When the stream ends or returns `UNAVAILABLE`, reconnect with backoff and
+  refresh the snapshot; do not treat any event as a complete history. Final
+  status codes end the program.

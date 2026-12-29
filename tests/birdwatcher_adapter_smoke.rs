@@ -697,19 +697,17 @@ fn assert_same_peer_snapshot(
             .expect("state_changed field");
         let timestamp = value.as_str().expect("state_changed must be a string");
         assert!(
-            timestamp.len() == 25
+            timestamp.len() == 19
                 && timestamp
                     .bytes()
                     .enumerate()
                     .all(|(index, byte)| match index {
                         4 | 7 => byte == b'-',
-                        10 => byte == b'T',
-                        13 | 16 | 22 => byte == b':',
-                        19 => byte == b'+',
+                        10 => byte == b' ',
+                        13 | 16 => byte == b':',
                         _ => byte.is_ascii_digit(),
-                    })
-                && timestamp.ends_with("+00:00"),
-            "state_changed must be an RFC3339 UTC timestamp: {timestamp:?}"
+                    }),
+            "state_changed must be a BIRD space-separated timestamp: {timestamp:?}"
         );
         epoch_from_timestamp(timestamp)
     });
@@ -731,23 +729,20 @@ fn peer_snapshot_comparison_allows_only_timestamp_rounding() {
         "protocol": "pb_0001_as65020",
         "neighbor_as": 65020,
         "routes": {"imported": 0},
-        "state_changed": "2026-12-31T23:59:59+00:00",
+        "state_changed": "2026-12-31 23:59:59",
     });
     let mut detail = inventory.clone();
-    detail["state_changed"] = "2027-01-01T00:00:00+00:00".into();
+    detail["state_changed"] = "2027-01-01 00:00:00".into();
     assert_same_peer_snapshot(&inventory, &detail, Duration::ZERO);
     let mut later = detail.clone();
-    later["state_changed"] = "2027-01-01T00:00:01+00:00".into();
+    later["state_changed"] = "2027-01-01 00:00:01".into();
     assert_same_peer_snapshot(&inventory, &later, Duration::from_secs(1));
 
     for (field, value) in [
         ("protocol", serde_json::json!("another-peer")),
         ("neighbor_as", serde_json::json!(65021)),
         ("routes", serde_json::json!({"imported": 1})),
-        (
-            "state_changed",
-            serde_json::json!("2027-01-01T00:00:01+00:00"),
-        ),
+        ("state_changed", serde_json::json!("2027-01-01 00:00:01")),
         ("state_changed", serde_json::json!("not a timestamp")),
         ("state_changed", serde_json::Value::Null),
     ] {
@@ -1682,8 +1677,10 @@ fn adapter_serves_birdwatcher_shaped_status_peer_accepted_filtered_and_noexport_
     assert!(
         protocols["protocols"]["pb_0001_as65020"]["state_changed"]
             .as_str()
-            .is_some_and(|value| value.ends_with("+00:00")),
-        "live inventory state_changed must carry an RFC3339 UTC offset: {protocols}"
+            .is_some_and(|value| value.len() == 19
+                && !value.contains('T')
+                && epoch_from_timestamp(value) > 0),
+        "live inventory state_changed must carry a BIRD space-separated timestamp: {protocols}"
     );
 
     // A configured peer with no live session has no retention store —
