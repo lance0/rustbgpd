@@ -2303,9 +2303,10 @@ a config file on that disk are refused. `sudo rbgp doctor` names the problem. Fi
 the disk before you restart:
 
 - If `/var/lib/rustbgpd` is read-only, the daemon does not start. The journal
-  shows `Read-only file system` for `grpc.sock`.
-- If it is full or read-only, neighbors can drop the routes at the stop, even
-  after a successful `rbgp prepare-restart`.
+  says that the directory is not writable: `Read-only file system`.
+- If it is full or read-only, `rbgp prepare-restart` fails and names the error.
+  A stop now would make neighbors with plain graceful restart drop the routes.
+  Daemons up to v0.90.4 report success all the same.
 
 ## Package upgrade and rollback
 
@@ -2464,7 +2465,8 @@ once on VPN, labeled and BGP-LS route listings.
    systemctl is-active rustbgpd # expected: inactive
    ```
 
-   If `rbgp prepare-restart` fails, the daemon keeps running; fix the cause first.
+   If `rbgp prepare-restart` fails, the daemon keeps running; fix the cause first,
+   for example a [full or read-only disk](#full-or-read-only-disk).
    Run it before each normal restart. Without it, a neighbor with plain
    graceful restart removes the routes on receipt of the shutdown notification.
    Its retry delay and the time to replay the routes determine how long
@@ -2687,6 +2689,7 @@ processes is unsupported even when their configuration files differ.
 | Path | Purpose | Survives restart |
 |---|---|---|
 | `gr-restart.toml` | Graceful Restart coordination marker. With GR enabled, the daemon attempts to write it at shutdown. A valid, unexpired marker allows the next process to set the R-bit in OPEN. | Yes |
+| `stream-plan-v1/` | Private folder for the candidates of `rbgp config plan` and `rbgp config apply`, each in a file that is unlinked before it is written. A crash can leave an empty `.candidate-*` file, which is never read. | Yes, but plan tokens do not; created again at start if missing |
 | `warm-bundle-v1/` | Optional owner-private shutdown checkpoint (`manifest.json` plus a content-addressed MRT artifact). Published only when `warm_cache_checkpoint_on_shutdown = true`; not restored on startup. | Yes |
 | `<runtime_state_dir>/commit-confirm-journal.json` | Retired locator-free v1/v2 authority; secret-bearing normalized TOML. Its presence makes v0.65.0 and every later release refuse boot untouched. | Until recovery with rustbgpd v0.64.0 or operator-proven terminal deletion |
 | `<runtime_state_dir>/commit-confirm-v3-prior.toml` | Fixed v3 raw accepted prior; secret-bearing normalized TOML. Published first. | Until terminal cleanup; safe residue may remain |

@@ -4012,6 +4012,66 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
     }
 }
 
+/// With a state directory that cannot be written, a stop sends every neighbor
+/// a Cease and a start cannot make its socket. Both must say so.
+#[test]
+fn an_unwritable_state_directory_refuses_a_prepared_restart_and_is_named_at_the_start() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let temp = private_tempdir();
+    let (mut daemon, _) = start_sources_and_keepers(temp.path(), 0, 0);
+    let runtime = temp.path().join("runtime");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let marker = runtime.join("gr-restart.toml");
+    std::fs::write(&marker, "an earlier marker").unwrap();
+    let grpc = format!("unix://{}", runtime.join("grpc.sock").display());
+
+    rbgp_ok(&daemon, &grpc, &["prepare-restart"]);
+    set_mode(0o500);
+    let refused = rbgp(&grpc, &["prepare-restart"]);
+    let text = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{text}");
+    for part in [
+        marker.to_str().unwrap(),
+        "Permission denied",
+        "no restart is prepared",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    rbgp_ok(&daemon, &grpc, &["prepare-restart", "--cancel"]);
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "an earlier marker"
+    );
+    assert!(!runtime.join("gr-restart-check.toml").exists());
+
+    // With the socket of the killed daemon, and without one.
+    daemon.child.kill().unwrap();
+    daemon.child.wait().unwrap();
+    for socket in ["left behind", "none"] {
+        if socket == "none" {
+            set_mode(0o700);
+            std::fs::remove_file(runtime.join("grpc.sock")).unwrap();
+            set_mode(0o500);
+        }
+        let mut daemon = spawn_daemon(temp.path(), &temp.path().join("rustbgpd.toml"));
+        let status = daemon.wait_within(Duration::from_secs(60));
+        let logs = daemon.logs();
+        assert_eq!(status.code(), Some(1), "{socket}: {logs}");
+        assert!(
+            logs.contains(
+                "(by default `runtime_state_dir`) is not writable: Permission denied (os error 13)"
+            ),
+            "{socket}: {logs}"
+        );
+        assert!(!logs.contains("/proc/self/fd"), "{socket}: {logs}");
+    }
+    set_mode(0o700);
+}
+
 #[test]
 fn unknown_gr_marker_version_cold_starts_with_restart_state_clear() {
     let temp = private_tempdir();
