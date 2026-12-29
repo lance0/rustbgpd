@@ -15,16 +15,18 @@ use sha2::{Digest, Sha256};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/ixp-manager-v1-supported.json");
 const SECRET: &str = "activation-secret-must-not-escape";
-/// The fake daemon's reload ledger: a preinitialized outcome row set and
-/// process identity, with no settlement owner registered.
+/// The fake daemon's reload ledger: a preinitialized outcome row set,
+/// coalesced signal counter and process identity, with no settlement owner
+/// registered.
 const METRICS: &str = "# TYPE process_start_time_seconds gauge
 process_start_time_seconds 1700000000
 # TYPE bgp_sighup_reload_outcomes_total counter
-bgp_sighup_reload_outcomes_total{outcome=\"coalesced\"} 0
 bgp_sighup_reload_outcomes_total{outcome=\"complete\"} 3
 bgp_sighup_reload_outcomes_total{outcome=\"known_partial\"} 0
 bgp_sighup_reload_outcomes_total{outcome=\"rejected_no_effect\"} 0
 bgp_sighup_reload_outcomes_total{outcome=\"task_failed\"} 0
+# TYPE bgp_sighup_signals_coalesced_total counter
+bgp_sighup_signals_coalesced_total 0
 ";
 const SETTLING: &str = "bgp_runtime_config_settlement_active{fence_reason=\"none\",kind=\"sighup_reload\",phase=\"mutating\",response_attached=\"detached\"} 1";
 /// Settle window every `Rig::run` activation is given. The fake daemon
@@ -205,9 +207,10 @@ case "$(cat "$root/activation-mode")" in
     cp "$root/metrics" "$root/metrics.next"
     edit() {{ sed "$1" "$root/metrics.next" > "$root/metrics.new" && mv "$root/metrics.new" "$root/metrics.next"; }}
     count() {{ edit "s/outcome=\"$1\"}} 0/outcome=\"$1\"}} 1/"; }}
+    coalesce() {{ edit 's/^bgp_sighup_signals_coalesced_total 0$/bgp_sighup_signals_coalesced_total 1/'; }}
     case "$(cat "$root/activation-mode")" in
       no-effect-rejected|repoint-*) count rejected_no_effect ;;
-      no-effect-coalesced) count rejected_no_effect; count coalesced ;;
+      no-effect-coalesced) count rejected_no_effect; coalesce ;;
       no-effect-restarted)
         count rejected_no_effect
         edit 's/^process_start_time_seconds .*/process_start_time_seconds 1700000100/' ;;

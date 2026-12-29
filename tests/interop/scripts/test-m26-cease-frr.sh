@@ -63,16 +63,14 @@ frr_state() {
 }
 
 max_prefix_metric_value() {
-    grpc_metrics | python3 -c '
-import json, re, sys
-text = json.load(sys.stdin).get("prometheusText", "")
-values = [float(match.group(1)) for match in re.finditer(
-    r"^bgp_max_prefix_exceeded_total(?:\{[^}]*\})?\s+([0-9.eE+-]+)$",
-    text,
-    re.MULTILINE,
-)]
-print(int(sum(values)))
-' 2>/dev/null || echo 0
+    # The ceasing peer has only the aggregate accepted bound; the counter must
+    # carry the failed bound's peer, family and stage labels.
+    local value
+    value=$(metric_series 'bgp_max_prefix_exceeded_total{family="aggregate",peer="10.0.0.2",stage="accepted"}')
+    case "$value" in
+        ''|absent|error) echo 0 ;;
+        *) echo "$value" ;;
+    esac
 }
 
 wait_latched_down() {
@@ -322,9 +320,9 @@ test_max_prefix_metric() {
     local value
     value=$(max_prefix_metric_value)
     if [ "$value" -ge 1 ]; then
-        ok "bgp_max_prefix_exceeded_total incremented (value=$value)"
+        ok "bgp_max_prefix_exceeded_total{family=\"aggregate\",peer=\"10.0.0.2\",stage=\"accepted\"} incremented (value=$value)"
     else
-        fail "bgp_max_prefix_exceeded_total did not increment"
+        fail "bgp_max_prefix_exceeded_total{family=\"aggregate\",peer=\"10.0.0.2\",stage=\"accepted\"} did not increment"
     fi
 }
 

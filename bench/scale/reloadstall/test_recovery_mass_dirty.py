@@ -1768,9 +1768,10 @@ class DatasetReloadTests(unittest.TestCase):
 
     @staticmethod
     def outcomes(complete, **others):
-        return "".join(f'bgp_sighup_reload_outcomes_total{{outcome="{outcome}"}} '
+        body = "".join(f'bgp_sighup_reload_outcomes_total{{outcome="{outcome}"}} '
                        f'{complete if outcome == "complete" else others.get(outcome, 0)}\n'
                        for outcome in receipt.RELOAD_OUTCOMES)
+        return body + f'{receipt.COALESCED_SIGNALS} {others.get("coalesced", 0)}\n'
 
     def campaign(self, cohort="dataset-delta", mode=None, statuses=(), bar_failure=None, full_pass=...):
         """A complete synthetic measured campaign; no daemon, harness or clock runs."""
@@ -1831,7 +1832,7 @@ class DatasetReloadTests(unittest.TestCase):
             (leg / f"daemon-operation-{generation}.jsonl").write_bytes(log[start:])
             operations.append({"generation": generation, "trigger_monotonic_seconds": trigger,
                                "complete_monotonic_seconds": trigger + 1, "fold": fold,
-                               "outcome_deltas": {outcome: int(outcome == "complete") for outcome in receipt.RELOAD_OUTCOMES},
+                               "outcome_deltas": {outcome: int(outcome == "complete") for outcome in receipt.RELOAD_COUNTERS},
                                "last_reload": last, "daemon_log_bytes": {"start": start, "end": len(log)},
                                "reevaluations": receipt.reevaluations(log[start:].decode()),
                                "sighup_to_complete_seconds": 1.0, "sighup_to_fold_seconds": 1.5,
@@ -1934,11 +1935,14 @@ class DatasetReloadTests(unittest.TestCase):
                 shutil.rmtree(self.root / "campaign")
 
     def test_reload_outcome_and_applied_bars(self):
-        before = {outcome: 3 for outcome in receipt.RELOAD_OUTCOMES}
+        before = {outcome: 3 for outcome in receipt.RELOAD_COUNTERS}
         self.assertEqual(receipt.outcome_failure(before, before)[1], None)
         self.assertEqual(receipt.outcome_failure(before, {**before, "complete": 4})[1], None)
         self.assertEqual(receipt.outcome_failure(before, {**before, "known_partial": 4})[1],
                          "SIGHUP reload outcome known_partial +1")
+        self.assertEqual(receipt.outcome_failure(before, {**before, "coalesced": 4})[1],
+                         "SIGHUP reload signals coalesced +1")
+        self.assertEqual(receipt.reload_outcomes(self.outcomes(1, coalesced=1))["coalesced"], 1)
         self.assertIn("completed 2 reloads", receipt.outcome_failure(before, {**before, "complete": 5})[1])
         with self.assertRaisesRegex(ValueError, "regressed"):
             receipt.outcome_failure(before, {**before, "task_failed": 2})
@@ -1964,7 +1968,7 @@ class DatasetReloadTests(unittest.TestCase):
     def test_await_reload_reports_exit_70_bad_outcome_and_broken_fold(self):
         fail_stop, alive, ended, errors = self.processes("wrong dataset verdict marker")
         with (self.root / "records").open("w+") as records:
-            before = {outcome: 0 for outcome in receipt.RELOAD_OUTCOMES}
+            before = {outcome: 0 for outcome in receipt.RELOAD_COUNTERS}
             deadline = time.monotonic() + 30
             self.assertEqual(receipt.await_reload(fail_stop, alive, records, 1, before, deadline, False, errors)["failure"],
                              "daemon exited with status 70 (fail-stop)")
@@ -1989,7 +1993,7 @@ class DatasetReloadTests(unittest.TestCase):
             records.write("dataset_reload_fold " + json.dumps({"generation": "b", "exact_fold": True}) + "\n")
             records.flush()
             records.seek(0)
-            before = {outcome: 0 for outcome in receipt.RELOAD_OUTCOMES}
+            before = {outcome: 0 for outcome in receipt.RELOAD_COUNTERS}
             with mock.patch.object(receipt, "http_metrics", return_value=self.outcomes(1)):
                 observed = receipt.await_reload(alive, ended, records, 1, before, time.monotonic() + 30, False, errors)
         self.assertEqual(observed["failure"], "exact fold or session continuity failed: wrong dataset verdict marker")
@@ -1998,7 +2002,7 @@ class DatasetReloadTests(unittest.TestCase):
         _, alive, ended, errors = self.processes("instrument: unexpected controller arm")
         with (self.root / "records").open("w+") as records, \
                 mock.patch.object(receipt, "http_metrics", return_value=self.outcomes(0)):
-            before = {outcome: 0 for outcome in receipt.RELOAD_OUTCOMES}
+            before = {outcome: 0 for outcome in receipt.RELOAD_COUNTERS}
             with self.assertRaisesRegex(ValueError, "harness ended during reload"):
                 receipt.await_reload(alive, ended, records, 1, before, time.monotonic() + 30, False, errors)
 
@@ -2292,7 +2296,7 @@ class DatasetReloadTests(unittest.TestCase):
 
     def test_outcome_landing_after_the_reload_wait_is_a_fail(self):
         # complete +1 was seen by the wait; known_partial +1 lands before the after scrape.
-        before = {outcome: 0 for outcome in receipt.RELOAD_OUTCOMES}
+        before = {outcome: 0 for outcome in receipt.RELOAD_COUNTERS}
         late = self.outcomes(1, known_partial=1)
         failure = "SIGHUP reload outcome known_partial +1"
         self.assertEqual(receipt.outcome_failure(before, receipt.reload_outcomes(late))[1], failure)

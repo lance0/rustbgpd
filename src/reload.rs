@@ -13741,7 +13741,6 @@ tcp_ao = [
         assert_eq!(
             outcomes,
             std::collections::BTreeSet::from([
-                "coalesced",
                 "complete",
                 "known_partial",
                 "rejected_no_effect",

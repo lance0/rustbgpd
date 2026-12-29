@@ -2005,8 +2005,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance, peer) (rate(bgp_max_prefix_exceeded_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}} max-prefix {{peer}}",
+          "expr": "sum by (instance, peer, family, stage) (rate(bgp_max_prefix_exceeded_total{instance=~\"$instance\",peer=~\"$peer\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} max-prefix {{peer}} {{family}}/{{stage}}",
           "refId": "A"
         },
         {
@@ -2530,6 +2530,15 @@
           "expr": "sum by (instance, outcome) (rate(bgp_sighup_reload_outcomes_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} sighup/{{outcome}}",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(bgp_sighup_signals_coalesced_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} sighup/coalesced signals",
+          "refId": "C"
         }
       ]
     },

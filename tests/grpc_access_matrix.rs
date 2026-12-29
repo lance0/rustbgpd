@@ -236,6 +236,36 @@ fn handled_summaries(log: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+/// Check actual decision records, not the message text or log level.
+fn assert_audit_json_selectors(logs: [&str; 2]) {
+    let inventory: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/reference/v1-stable-surface.json")).unwrap();
+    let audit = &inventory["audit_decisions"];
+    let mut tiers = std::collections::BTreeSet::new();
+    let mut results = std::collections::BTreeSet::new();
+    for line in logs.into_iter().flat_map(str::lines) {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if row["target"] == audit["target"] && row["fields"]["path"].is_string() {
+            tiers.insert(row["fields"]["tier"].as_str().unwrap().to_owned());
+            results.insert(row["fields"]["result"].as_str().unwrap().to_owned());
+        }
+    }
+    for (key, seen) in [("fields.tier", tiers), ("fields.result", results)] {
+        let listed: std::collections::BTreeSet<String> = audit[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            seen, listed,
+            "{key} values must equal the inventory in both directions"
+        );
+    }
+}
+
 /// Change the configuration once per service that saves it, as two callers,
 /// and return who the history names, newest first.
 async fn saved_changes(operator: Channel, automation: Channel) -> Vec<Option<String>> {
@@ -405,11 +435,12 @@ async fn every_rpc_answers_each_caller_as_the_inventory_says() {
         .filter(|(path, tier)| *tier >= 2 && !UNKNOWN.contains(&path.as_str()))
         .map(|(path, _)| path)
         .collect();
+    let log = fs::read_to_string(open.dir.path().join("log")).unwrap();
+    let limited_log = fs::read_to_string(limited.dir.path().join("log")).unwrap();
+    assert_audit_json_selectors([&log, &limited_log]);
     let mut seen = std::collections::BTreeSet::new();
     let mut unnamed = std::collections::BTreeSet::new();
-    for (path, summary) in
-        handled_summaries(&fs::read_to_string(open.dir.path().join("log")).unwrap())
-    {
+    for (path, summary) in handled_summaries(&log) {
         if !mutating.contains(&path) {
             continue;
         }

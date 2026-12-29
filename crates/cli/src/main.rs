@@ -1514,7 +1514,8 @@ enum NeighborAction {
         /// Description
         #[arg(long)]
         description: Option<String>,
-        /// Hold time in seconds
+        /// Hold time in seconds (0 inherits the peer-group or default hold
+        /// time; unlike TOML, does not disable the timer)
         #[arg(long)]
         hold_time: Option<u32>,
         /// Minimum hold time accepted from the peer (3..=65535)
@@ -1524,7 +1525,8 @@ enum NeighborAction {
         /// the hold time; default: max(480, 2 x hold time))
         #[arg(long)]
         send_hold_time: Option<u32>,
-        /// Max prefix limit
+        /// Max prefix limit (0 inherits the peer-group limit; unlike TOML,
+        /// does not impose a zero bound)
         #[arg(long)]
         max_prefixes: Option<u32>,
         /// Peer group to assign atomically when adding the neighbor
@@ -2957,6 +2959,13 @@ fn reject_rib_status_filters(
         if command == "fib" {
             return Err(CliError::Argument(format!(
                 "rib fib does not support parent route filters; put FIB status filters after `fib`, for example `{binary_name} rib fib --prefix 203.0.113.0/24`"
+            )));
+        }
+        if (command == "vpn" || command == "labeled")
+            && (filters.prefix.is_some() || filters.longer)
+        {
+            return Err(CliError::Argument(format!(
+                "put --prefix and --longer after `{command}`; they filter `rib {command}`, for example `{binary_name} rib {command} --prefix 203.0.113.0/24 --longer`"
             )));
         }
         return Err(CliError::Argument(format!(
@@ -9200,6 +9209,37 @@ printf '%s\n' "${COMPREPLY[@]}"
     }
 
     #[test]
+    fn neighbor_add_help_spells_out_zero_semantics() {
+        let mut command = cli_command(BINARY_NAME);
+        let add = command
+            .find_subcommand_mut("neighbor")
+            .unwrap()
+            .find_subcommand_mut("add")
+            .unwrap();
+        let short = add.render_help().to_string();
+        let long = add.render_long_help().to_string();
+        for help in [short, long] {
+            let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                help.contains(
+                    "Hold time in seconds (0 inherits the peer-group or default hold time; unlike TOML, does not disable the timer)"
+                ),
+                "help was: {help}"
+            );
+            assert!(
+                help.contains(
+                    "Max prefix limit (0 inherits the peer-group limit; unlike TOML, does not impose a zero bound)"
+                ),
+                "help was: {help}"
+            );
+            assert!(
+                help.contains("send hold time in seconds (0 disables"),
+                "help was: {help}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_neighbor_show() {
         let cli = Cli::try_parse_from(["rbgp", "neighbor", "10.0.0.1"]).unwrap();
         if let Command::Neighbor {
@@ -10678,6 +10718,41 @@ printf '%s\n' "${COMPREPLY[@]}"
                 .contains("`rbgp rib fib --prefix 203.0.113.0/24`"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn rib_vpn_and_labeled_prefix_filters_are_placed_after_the_view() {
+        for command in ["vpn", "labeled"] {
+            for (prefix, longer) in [(Some("203.0.113.0/24".to_string()), false), (None, true)] {
+                let err = reject_rib_status_filters(
+                    BINARY_NAME,
+                    command,
+                    RibStatusFilterArgs {
+                        family: &None,
+                        prefix: &prefix,
+                        longer,
+                        explain: false,
+                        explain_peer: &None,
+                        origin_asn: None,
+                        community: &[],
+                        large_community: &[],
+                        rpki_state: &None,
+                        aspa_state: &None,
+                        as_path_contains: None,
+                    },
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.contains(&format!("put --prefix and --longer after `{command}`")),
+                    "unexpected error: {err}"
+                );
+                assert!(
+                    !err.contains(&format!("use `rbgp rib {command}`")),
+                    "unfiltered hint returned: {err}"
+                );
+            }
+        }
     }
 
     #[test]

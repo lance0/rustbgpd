@@ -181,8 +181,8 @@ does not settle on the target within `--settle-seconds`, the verb exits 5
 step 1. The exception is a target provably not applied: the activation command
 did not start, or the daemon rejected the reload without runtime effect (the
 same `rbgp metrics` proof `activate` uses: one new `rejected_no_effect` outcome
-from the same process and no settlement in progress, checked again after
-`current` is re-pointed back). The verb then restores `current` to the
+from the same process, no new coalesced notification, and no settlement in progress,
+checked again after `current` is re-pointed back). The verb then restores `current` to the
 generation it rolled away from and exits 2 (`daemon rejected the rollback
 reload without runtime effect; current restored, nothing changed; the daemon
 log names the reason`; the daemon's `SIGHUP reload rejected without runtime

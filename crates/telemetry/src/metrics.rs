@@ -667,10 +667,24 @@ fn set_or_remove(gauge: &IntGaugeVec, labels: &[&str], count: i64) {
 /// family label, `stage` is `accepted` (after import policy) or `received`
 /// (before it).
 fn max_prefix_label_values<'a>(peer: &'a str, family: &'a str, stage: &'a str) -> [&'a str; 3] {
-    debug_assert!(
-        matches!(stage, "accepted" | "received"),
-        "max-prefix stage must be accepted or received: {stage:?}"
-    );
+    debug_assert!(matches!(
+        (family, stage),
+        ("ipv4_unicast" | "ipv6_unicast", "accepted" | "received")
+            | (
+                "aggregate"
+                    | "l3vpn_ipv4_unicast"
+                    | "l3vpn_ipv6_unicast"
+                    | "ipv4_labeled_unicast"
+                    | "ipv6_labeled_unicast"
+                    | "l2vpn_evpn"
+                    | "ipv4_flowspec"
+                    | "ipv6_flowspec"
+                    | "rtc"
+                    | "linkstate"
+                    | "linkstate_vpn",
+                "accepted"
+            )
+    ));
     [peer, family, stage]
 }
 
@@ -865,25 +879,20 @@ const PEER_MANAGER_OPERATOR_QUERY_SEAMS: [&str; 5] = [
     "rollback",
 ];
 
-/// Closed outcome vocabulary for settled SIGHUP reloads and for signals
-/// coalesced into a follow-up reload.
+/// Closed outcome vocabulary for settled SIGHUP reload tasks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SighupReloadOutcome {
     Complete,
     KnownPartial,
     RejectedNoEffect,
-    /// A signal received while another reload owned the lane. It is served
-    /// by one follow-up reload, whose own outcome is counted separately.
-    Coalesced,
     TaskFailed,
 }
 
 impl SighupReloadOutcome {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 4] = [
         Self::Complete,
         Self::KnownPartial,
         Self::RejectedNoEffect,
-        Self::Coalesced,
         Self::TaskFailed,
     ];
 
@@ -893,7 +902,6 @@ impl SighupReloadOutcome {
             Self::Complete => "complete",
             Self::KnownPartial => "known_partial",
             Self::RejectedNoEffect => "rejected_no_effect",
-            Self::Coalesced => "coalesced",
             Self::TaskFailed => "task_failed",
         }
     }
@@ -1239,6 +1247,7 @@ struct BgpMetricsInner {
     grpc_credential_reloads: IntCounterVec,
     grpc_tls_handshake_failures: IntCounterVec,
     sighup_reload_outcomes: IntCounterVec,
+    sighup_signals_coalesced: IntCounter,
     config_transaction_lifecycle: IntCounterVec,
 
     // ── Policy ──────────────────────────────────────────────────
@@ -2188,7 +2197,7 @@ impl BgpMetrics {
         let sighup_reload_outcomes = IntCounterVec::new(
             Opts::new(
                 "bgp_sighup_reload_outcomes_total",
-                "SIGHUP reload tasks by bounded terminal outcome, plus signals coalesced into a follow-up reload (outcome coalesced).",
+                "SIGHUP reload tasks by bounded terminal outcome.",
             ),
             &["outcome"],
         )
@@ -2196,6 +2205,11 @@ impl BgpMetrics {
         for outcome in SighupReloadOutcome::ALL {
             sighup_reload_outcomes.with_label_values(&[outcome.as_str()]);
         }
+        let sighup_signals_coalesced = IntCounter::new(
+            "bgp_sighup_signals_coalesced_total",
+            "SIGHUP notifications the daemon receives during a reload. Several signals can arrive as one notification.",
+        )
+        .expect("valid metric definition");
 
         let config_transaction_lifecycle = IntCounterVec::new(
             Opts::new(
@@ -2209,9 +2223,9 @@ impl BgpMetrics {
         let max_prefix_exceeded = PeerCounterVec::new(
             Opts::new(
                 "bgp_max_prefix_exceeded_total",
-                "Number of times a peer exceeded its max-prefix limit",
+                "Max-prefix shutdowns for this peer, family and stage; the per-prefix Add-Path receive cap is not counted.",
             ),
-            &["peer"],
+            &["peer", "family", "stage"],
         )
         .expect("valid metric definition");
 
@@ -4298,6 +4312,9 @@ impl BgpMetrics {
             .register(Box::new(sighup_reload_outcomes.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(sighup_signals_coalesced.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(config_transaction_lifecycle.clone()))
             .expect("metric not already registered");
         registry
@@ -4984,6 +5001,7 @@ impl BgpMetrics {
             grpc_credential_reloads,
             grpc_tls_handshake_failures,
             sighup_reload_outcomes,
+            sighup_signals_coalesced,
             config_transaction_lifecycle,
             max_prefix_usage,
             max_prefix_limit,
@@ -5628,7 +5646,7 @@ impl BgpMetrics {
         // identity: a failed start must not leave zero series behind for
         // a peer that was never installed.
         let _ = self.0.send_hold_expirations.remove_label_values(&[peer]);
-        let _ = self.0.max_prefix_exceeded.remove_label_values(&[peer]);
+        self.0.max_prefix_exceeded.reap_peer(peer);
         self.0.session_flaps.reap_peer(peer);
         self.0.session_established.reap_peer(peer);
         self.0.bmp_source_drops.reap_peer(peer);
@@ -5797,15 +5815,17 @@ impl BgpMetrics {
     /// zero series, `increase()` cannot see the increment that creates a
     /// series, and the peer's first event never fires the alert.
     ///
-    /// Both counters are written only by the session and the peer manager,
+    /// These counters are written only by the session and the peer manager,
     /// which are reaped together when the neighbor is deleted;
+    /// `bgp_max_prefix_exceeded_total` carries family and stage labels and is
+    /// seeded per configured bound through
+    /// [`Self::sync_max_prefix_exceeded_bounds`];
     /// `bgp_outbound_route_drops_total` is RIB-written and is seeded where
     /// the RIB binds the session's source context, after any earlier
     /// deletion under the label was handled (the same ordering
     /// `bgp_exact_export_rejections_total` relies on).
     pub fn seed_per_peer_alert_counters(&self, peer: &str) {
         let _ = self.0.send_hold_expirations.with_label_values(&[peer]);
-        let _ = self.0.max_prefix_exceeded.with_label_values(&[peer]);
         let _ = self.0.session_flaps.with_label_values(&[peer]);
         let _ = self.0.session_established.with_label_values(&[peer]);
     }
@@ -6577,12 +6597,17 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Record one SIGHUP signal disposition or retained task outcome.
+    /// Record one SIGHUP reload task terminal outcome.
     pub fn record_sighup_reload_outcome(&self, outcome: SighupReloadOutcome) {
         self.0
             .sighup_reload_outcomes
             .with_label_values(&[outcome.as_str()])
             .inc();
+    }
+
+    /// Record one SIGHUP notification the daemon received during a reload.
+    pub fn record_sighup_signal_coalesced(&self) {
+        self.0.sighup_signals_coalesced.inc();
     }
 
     /// Record a confirmed config transaction lifecycle transition.
@@ -6609,9 +6634,43 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Record a max-prefix-exceeded event for a peer.
-    pub fn record_max_prefix_exceeded(&self, peer: &str) {
-        self.0.max_prefix_exceeded.with_label_values(&[peer]).inc();
+    /// Align `bgp_max_prefix_exceeded_total` series for `peer` with the
+    /// configured bounds: seed each configured bound at zero and remove
+    /// series for bounds no longer configured. An existing count for a bound
+    /// that stays configured is preserved.
+    pub fn sync_max_prefix_exceeded_bounds<'a, I>(&self, peer: &str, bounds: I)
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+        I::IntoIter: Clone,
+    {
+        let counters = &self.0.max_prefix_exceeded;
+        let bounds = bounds.into_iter();
+        // Only this peer's previously configured bounds can disappear.
+        // Replay the small scope iterator rather than copying label strings.
+        let removed = counters.take_by(peer, |child| {
+            let metric = child.metric();
+            let label = |name: &str| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.name() == name)
+                    .map(prometheus::proto::LabelPair::value)
+            };
+            let pair = label("family").zip(label("stage"));
+            !bounds.clone().any(|bound| Some(bound) == pair)
+        });
+        counters.reap_entries(&removed);
+        for (family, stage) in bounds {
+            counters.with_label_values(&max_prefix_label_values(peer, family, stage));
+        }
+    }
+
+    /// Record one max-prefix shutdown for the failed peer, family and stage.
+    pub fn record_max_prefix_exceeded(&self, peer: &str, family: &str, stage: &str) {
+        self.0
+            .max_prefix_exceeded
+            .with_label_values(&max_prefix_label_values(peer, family, stage))
+            .inc();
     }
 
     /// Count one net-new Add-Path ID attempted beyond the cap. Repeated
@@ -6648,24 +6707,6 @@ impl BgpMetrics {
         usage: usize,
         limit: Option<u32>,
     ) {
-        debug_assert!(matches!(
-            (family, stage),
-            ("ipv4_unicast" | "ipv6_unicast", "accepted" | "received")
-                | (
-                    "aggregate"
-                        | "l3vpn_ipv4_unicast"
-                        | "l3vpn_ipv6_unicast"
-                        | "ipv4_labeled_unicast"
-                        | "ipv6_labeled_unicast"
-                        | "l2vpn_evpn"
-                        | "ipv4_flowspec"
-                        | "ipv6_flowspec"
-                        | "rtc"
-                        | "linkstate"
-                        | "linkstate_vpn",
-                    "accepted"
-                )
-        ));
         let labels = max_prefix_label_values(peer, family, stage);
         let usage = i64::try_from(usage).unwrap_or(i64::MAX);
         self.0
@@ -10891,6 +10932,30 @@ mod tests {
     }
 
     #[test]
+    fn sighup_signals_coalesced_is_a_plain_counter() {
+        let m = BgpMetrics::new();
+        let initial = gather_text(&m);
+        assert!(initial.contains("bgp_sighup_signals_coalesced_total 0"));
+        assert!(!initial.contains("outcome=\"coalesced\""));
+
+        m.record_sighup_signal_coalesced();
+        m.record_sighup_signal_coalesced();
+        let text = gather_text(&m);
+        assert!(text.contains("bgp_sighup_signals_coalesced_total 2"));
+        assert!(!text.contains("outcome=\"coalesced\""));
+        for outcome in [
+            "complete",
+            "known_partial",
+            "rejected_no_effect",
+            "task_failed",
+        ] {
+            assert!(text.contains(&format!(
+                "bgp_sighup_reload_outcomes_total{{outcome=\"{outcome}\"}} 0"
+            )));
+        }
+    }
+
+    #[test]
     fn config_transaction_lifecycle_counter_uses_bounded_labels() {
         let m = BgpMetrics::new();
         m.record_config_transaction_lifecycle("confirm", "success");
@@ -12451,14 +12516,41 @@ mod tests {
     #[test]
     fn max_prefix_exceeded_counter() {
         let m = BgpMetrics::new();
-        m.record_max_prefix_exceeded("10.0.0.1");
-        m.record_max_prefix_exceeded("10.0.0.1");
+        m.record_max_prefix_exceeded("10.0.0.1", "aggregate", "accepted");
+        m.record_max_prefix_exceeded("10.0.0.1", "aggregate", "accepted");
+        m.record_max_prefix_exceeded("10.0.0.1", "ipv6_unicast", "received");
 
-        let val =
-            m.0.max_prefix_exceeded
-                .with_label_values(&["10.0.0.1"])
-                .get();
-        assert_eq!(val, 2);
+        let text = gather_text(&m);
+        assert!(text.contains(
+            r#"bgp_max_prefix_exceeded_total{family="aggregate",peer="10.0.0.1",stage="accepted"} 2"#
+        ));
+        assert!(text.contains(
+            r#"bgp_max_prefix_exceeded_total{family="ipv6_unicast",peer="10.0.0.1",stage="received"} 1"#
+        ));
+    }
+
+    #[test]
+    fn sync_max_prefix_exceeded_bounds_preserves_kept_and_reaps_removed() {
+        let m = BgpMetrics::new();
+        m.sync_max_prefix_exceeded_bounds(
+            "10.0.0.1",
+            [("aggregate", "accepted"), ("ipv6_unicast", "received")],
+        );
+        m.record_max_prefix_exceeded("10.0.0.1", "aggregate", "accepted");
+
+        m.sync_max_prefix_exceeded_bounds(
+            "10.0.0.1",
+            [("aggregate", "accepted"), ("ipv4_unicast", "accepted")],
+        );
+
+        let text = gather_text(&m);
+        assert!(text.contains(
+            r#"bgp_max_prefix_exceeded_total{family="aggregate",peer="10.0.0.1",stage="accepted"} 1"#
+        ));
+        assert!(text.contains(
+            r#"bgp_max_prefix_exceeded_total{family="ipv4_unicast",peer="10.0.0.1",stage="accepted"} 0"#
+        ));
+        assert!(!text.contains(r#"family="ipv6_unicast""#));
     }
 
     #[test]
@@ -13033,7 +13125,7 @@ mod tests {
         m.set_outbound_prefix_capacity(peer, "ipv4_unicast", 5, Some(8), true);
         m.record_outbound_prefix_blocked(peer, "ipv4_unicast", 2);
         m.record_orf_capacity_rejection(peer, "ipv4_unicast");
-        m.record_max_prefix_exceeded(peer);
+        m.record_max_prefix_exceeded(peer, "aggregate", "accepted");
         populate_recent_peer_families(m, peer);
         m.record_outbound_route_drop(peer);
         m.record_outbound_eor_deferral(peer);
@@ -13622,7 +13714,11 @@ mod tests {
         let m = BgpMetrics::new();
         let peer = "10.0.0.1";
         m.set_max_prefix_capacity(peer, "aggregate", "accepted", 80, Some(100));
-        m.record_max_prefix_exceeded(peer);
+        m.sync_max_prefix_exceeded_bounds(
+            peer,
+            [("aggregate", "accepted"), ("ipv6_unicast", "received")],
+        );
+        m.record_max_prefix_exceeded(peer, "aggregate", "accepted");
 
         m.reap_max_prefix_capacity(peer);
 
@@ -13630,7 +13726,12 @@ mod tests {
         assert!(!text.contains("bgp_max_prefix_usage"));
         assert!(!text.contains("bgp_max_prefix_limit"));
         assert!(!text.contains("bgp_max_prefix_headroom"));
-        assert!(text.contains(r#"bgp_max_prefix_exceeded_total{peer="10.0.0.1"} 1"#));
+        assert!(text.contains(
+            r#"bgp_max_prefix_exceeded_total{family="aggregate",peer="10.0.0.1",stage="accepted"} 1"#
+        ));
+        assert!(text.contains(
+            r#"bgp_max_prefix_exceeded_total{family="ipv6_unicast",peer="10.0.0.1",stage="received"} 0"#
+        ));
     }
 
     /// ADR-0113: a family that becomes unlimited must DROP its numeric
@@ -13761,8 +13862,8 @@ mod tests {
         // for two peers each.
         m.set_gr_active("10.0.0.1", true);
         m.set_gr_active("10.0.0.2", true);
-        m.record_max_prefix_exceeded("10.0.0.1");
-        m.record_max_prefix_exceeded("10.0.0.2");
+        m.record_max_prefix_exceeded("10.0.0.1", "aggregate", "accepted");
+        m.record_max_prefix_exceeded("10.0.0.2", "aggregate", "accepted");
         m.record_state_transition("10.0.0.1", "idle", "connect");
         m.record_state_transition("10.0.0.1", "open_confirm", "established");
         m.record_state_transition("10.0.0.2", "idle", "connect");
@@ -13777,7 +13878,9 @@ mod tests {
             "reaped peer still present in exposition:\n{text}"
         );
         assert!(text.contains(r#"bgp_gr_active_peers{peer="10.0.0.2"} 1"#));
-        assert!(text.contains(r#"bgp_max_prefix_exceeded_total{peer="10.0.0.2"} 1"#));
+        assert!(text.contains(
+            r#"bgp_max_prefix_exceeded_total{family="aggregate",peer="10.0.0.2",stage="accepted"} 1"#
+        ));
         assert!(text.contains(r#"peer="10.0.0.2""#));
         assert!(text.contains("bgp_fib_routes_installed_total 1"));
     }

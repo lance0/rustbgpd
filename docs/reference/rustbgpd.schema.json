@@ -2078,7 +2078,11 @@
         "default_action": {
           "description": "Default action when no statement matches: `\"permit\"` (default) or `\"deny\"`.",
           "type": "string",
-          "default": "permit"
+          "default": "permit",
+          "enum": [
+            "permit",
+            "deny"
+          ]
         },
         "statements": {
           "description": "Policy statements evaluated in order; first match wins.",
@@ -2342,6 +2346,12 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "shutdown",
+            "block",
+            "warning",
+            null
           ]
         },
         "max_prefix_restart_seconds": {
@@ -2595,6 +2605,12 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "remove",
+            "all",
+            "replace",
+            null
           ]
         },
         "required_families": {
@@ -3039,6 +3055,12 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "shutdown",
+            "block",
+            "warning",
+            null
           ]
         },
         "max_prefix_restart_seconds": {
@@ -3268,6 +3290,12 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "remove",
+            "all",
+            "replace",
+            null
           ]
         },
         "required_families": {
@@ -3558,7 +3586,11 @@
       "properties": {
         "action": {
           "description": "Action when the statement matches: `\"permit\"` or `\"deny\"`.",
-          "type": "string"
+          "type": "string",
+          "enum": [
+            "permit",
+            "deny"
+          ]
         },
         "ge": {
           "description": "Minimum prefix length (inclusive) for the `prefix` match.",

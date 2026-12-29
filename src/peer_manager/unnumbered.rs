@@ -40,7 +40,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use futures::StreamExt as _;
 use rustbgpd_api::peer_types::{PeerKey, PeerLifecycleError};
 use rustbgpd_fsm::SessionState;
-use rustbgpd_transport::handle::RibRegistrationState;
+use rustbgpd_transport::handle::{ImportLimits, RibRegistrationState};
 use rustbgpd_transport::{PeerCommandError, PeerHandle, StateQueryOutcome};
 use tracing::{debug, error, info, warn};
 
@@ -1245,14 +1245,14 @@ impl PeerManager {
             neighbor.description.as_deref().unwrap_or(&label),
             neighbor.peer_group.as_deref().unwrap_or(""),
         );
-        let retain = neighbor.retain_pre_policy.or_else(|| {
-            config
-                .peer_groups
-                .get(neighbor.peer_group.as_deref()?)?
-                .retain_pre_policy
-        });
-        self.metrics
-            .set_import_retained_routes(&label, retain.unwrap_or(false).then_some(0));
+        if let Ok(resolved) = config.resolve_unbound_interface_neighbor(neighbor) {
+            let tc = &resolved.transport_config;
+            let limits = ImportLimits::from(tc);
+            self.metrics
+                .sync_max_prefix_exceeded_bounds(&label, limits.configured_max_prefix_bounds());
+            self.metrics
+                .set_import_retained_routes(&label, tc.retain_pre_policy.then_some(0));
+        }
     }
 
     /// One row per interface-only neighbor with no bound peer, for neighbor

@@ -631,12 +631,15 @@ and series. Metrics fall into three classes:
   [term-name rulings](rpol-language.md#term-name-rulings): a lowering change
   that keeps the source term and its final statement never renames the
   bare row or another statement's rows.
-- **Metrics:** stable names and metric types remain; existing label names and
-  meanings are not removed or reinterpreted. New bounded labels and metrics
-  are additive. Diagnostic series are exempt.
+- **Metrics:** stable names, types and label meanings stay fixed; floor
+  series keep exactly their label keys, so publish new dimensions on separate
+  metrics and add bounded values only where documented.
+  Other series may gain bounded labels; diagnostic series are exempt.
 - **Events / JSON:** existing event kinds and fields retain their meaning. New
-  optional fields and event kinds are additive. Consumers must ignore unknown
-  fields.
+  optional fields and event kinds are additive. Ignore unknown fields, keep
+  unknown enum numbers when forwarding, and reconcile affected state rather
+  than treating an unknown kind or missing `oneof` payload as a known default.
+  Check server support before sending new filters.
 
 After the v1.0 tag freezes the inventory, breaking changes to that surface
 require a new contract major, a CHANGELOG entry, a migration guide, and a

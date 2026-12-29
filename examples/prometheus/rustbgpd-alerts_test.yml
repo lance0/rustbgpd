@@ -429,7 +429,7 @@ tests:
         values: "7x22"
       - series: 'bgp_sighup_reload_outcomes_total{outcome="rejected_no_effect", instance="edge5:9179"}'
         values: "0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
-      - series: 'bgp_sighup_reload_outcomes_total{outcome="coalesced", instance="edge6:9179"}'
+      - series: 'bgp_sighup_signals_coalesced_total{instance="edge6:9179"}'
         values: "0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
     alert_rule_test:
       - eval_time: 2m
@@ -760,9 +760,9 @@ tests:
   # ── BgpMaxPrefixLimitExceeded ─────────────────────────────────
   - interval: 1m
     input_series:
-      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.5", instance="edge1:9179"}'
+      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.5", family="ipv4_unicast", stage="accepted", instance="edge1:9179"}'
         values: "0 0 0 1 1 1 1 1 1 1"
-      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.6", instance="edge1:9179"}'
+      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.6", family="aggregate", stage="accepted", instance="edge1:9179"}'
         values: "0x9"
     alert_rule_test:
       - eval_time: 5m
@@ -771,12 +771,14 @@ tests:
           - exp_labels:
               severity: critical
               peer: 192.0.2.5
+              family: ipv4_unicast
+              stage: accepted
               instance: edge1:9179
             exp_annotations:
-              summary: "Peer 192.0.2.5 exceeded its max-prefix limit"
+              summary: "Peer 192.0.2.5 exceeded its max-prefix limit (ipv4_unicast, accepted)"
               description: >-
-                Peer 192.0.2.5 on edge1:9179 breached a configured
-                max-prefix ceiling in the last 10 minutes; the
+                Peer 192.0.2.5 on edge1:9179 breached the ipv4_unicast
+                (accepted) max-prefix bound in the last 10 minutes; the
                 session was torn down with a Cease / Maximum Number of
                 Prefixes Reached NOTIFICATION.
 
@@ -789,7 +791,7 @@ tests:
   # the `or ignoring` fallback are both pinned.
   - interval: 1m
     input_series:
-      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.40", instance="edge1:9179"}'
+      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.40", family="aggregate", stage="accepted", instance="edge1:9179"}'
         values: "0 1x40"
       - series: 'bgp_max_prefix_latched{peer="192.0.2.40", interface="", instance="edge1:9179"}'
         values: "0 1x40"
@@ -797,7 +799,7 @@ tests:
         values: "1x41"
       - series: 'bgp_max_prefix_latched{peer="192.0.2.41", interface="", instance="edge1:9179"}'
         values: "0x41"
-      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.42", instance="edge1:9179"}'
+      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.42", family="ipv4_unicast", stage="accepted", instance="edge1:9179"}'
         values: "0 1x40"
       - series: 'bgp_max_prefix_latched{peer="192.0.2.42", interface="", instance="edge1:9179"}'
         values: "0 1 1 1 0x37"

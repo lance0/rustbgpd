@@ -548,6 +548,26 @@ async fn per_family_max_prefix_limits_enforce_independently() {
         max_prefix_cease_data(Afi::Ipv4, Safi::Unicast, 2).as_slice(),
         "Cease/1 data must carry the exceeding family's AFI, SAFI, and bound"
     );
+    assert_eq!(
+        counter_value(
+            &session.metrics,
+            "bgp_max_prefix_exceeded_total",
+            &session.peer_label,
+            "ipv4_unicast",
+        ),
+        Some(1.0),
+        "the shutdown counter names the failed accepted per-family bound"
+    );
+    assert_eq!(
+        counter_value(
+            &session.metrics,
+            "bgp_max_prefix_exceeded_total",
+            &session.peer_label,
+            "ipv4_unicast_received",
+        ),
+        None,
+        "the failed accepted bound must not occupy the received stage"
+    );
     // Session reset clears per-family accounting like the aggregate's.
     assert_eq!(session.known_unicast_v4, 0);
     assert_eq!(session.known_unicast_v6, 0);
@@ -1730,6 +1750,16 @@ async fn received_limit_notification_marks_the_received_bound() {
     ));
     let notification = read_until_notification(&mut server).await;
     assert_eq!(notification.subcode, cease_subcode::MAX_PREFIXES);
+    assert_eq!(
+        counter_value(
+            &session.metrics,
+            "bgp_max_prefix_exceeded_total",
+            &session.peer_label,
+            "ipv4_unicast_received",
+        ),
+        Some(1.0),
+        "the shutdown counter names the failed received bound"
+    );
 }
 
 pub(super) fn counter_value(
@@ -2937,14 +2967,18 @@ async fn ordinary_max_prefix_shutdown_counts_but_path_cap_does_not() {
     let (mut session, mut rib_rx, _notify_rx, _server) = notifying_session(config).await;
     install_dual_stack_session(&mut session, false);
     let exceeded = |session: &PeerSession| {
-        counter_samples(&session.metrics, "bgp_max_prefix_exceeded_total")
-            .into_iter()
-            .find_map(|(labels, value)| {
-                (labels.get("peer").map(String::as_str) == Some(session.peer_label.as_str()))
-                    .then_some(value)
-            })
-            .unwrap_or(0.0)
+        counter_value(
+            &session.metrics,
+            "bgp_max_prefix_exceeded_total",
+            &session.peer_label,
+            "aggregate",
+        )
+        .unwrap_or(0.0)
     };
+    session
+        .metrics
+        .sync_max_prefix_exceeded_bounds(&session.peer_label, [("aggregate", "accepted")]);
+    assert_eq!(exceeded(&session), 0.0);
     session
         .process_update(ipv4_announce(v4_prefix(1), 0, false))
         .await;
@@ -2955,6 +2989,12 @@ async fn ordinary_max_prefix_shutdown_counts_but_path_cap_does_not() {
         .await;
     assert!(session.stop_requested);
     assert_eq!(exceeded(&session), 1.0);
+    session.reap_max_prefix_capacity_metrics();
+    assert_eq!(
+        exceeded(&session),
+        1.0,
+        "max-prefix shutdown history survives the session capacity reap"
+    );
 
     let (mut vpn_session, _rib_rx) =
         vpn_labeled_add_path_session(crate::config::MaxPrefixAction::Shutdown, 2);
@@ -2962,9 +3002,10 @@ async fn ordinary_max_prefix_shutdown_counts_but_path_cap_does_not() {
         .process_update(vpn_or_labeled_update(true, 0..3))
         .await;
     assert!(vpn_session.stop_requested);
-    assert_eq!(
-        exceeded(&vpn_session),
-        0.0,
+    assert!(
+        counter_samples(&vpn_session.metrics, "bgp_max_prefix_exceeded_total")
+            .iter()
+            .all(|(_, value)| *value == 0.0),
         "a per-prefix Add-Path receive cap is not counted for VPN either"
     );
 }

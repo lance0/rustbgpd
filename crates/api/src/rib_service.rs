@@ -315,6 +315,13 @@ fn explain_advertised_error_status(error: ExplainAdvertisedRouteError) -> Status
     }
 }
 
+/// `ErrorInfo.reason` of `ExplainBestPath` when the scoped peer is not
+/// registered with the RIB.
+const EXPLAIN_PEER_NOT_REGISTERED: &str = "PEER_NOT_REGISTERED";
+/// `ErrorInfo.reason` of `ExplainBestPath` when the prefix has no candidate
+/// paths in any Adj-RIB-In.
+const EXPLAIN_NO_PATHS: &str = "NO_PATHS";
+
 /// An optional neighbor selector (see [`crate::peer_selector`]).
 fn parse_optional_peer_filter(
     field: &str,
@@ -3552,28 +3559,42 @@ impl proto::rib_service_server::RibService for RibService {
     ) -> Result<Response<proto::ExplainBestPathResponse>, Status> {
         let req = request.into_inner();
         let prefix = parse_prefix_request(&req.prefix, req.prefix_length)?;
-        let key = parse_optional_peer_filter("peer_address", &req.peer_address, self.roster())?;
-        let roster_pending = self.initial_roster_pending();
+        let roster_pending = !req.peer_address.is_empty() && self.initial_roster_pending();
+        let not_found = |reason: &str, message| {
+            if roster_pending {
+                crate::actor_read::roster_pending()
+            } else {
+                crate::injection_service::status_with_reason(tonic::Code::NotFound, reason, message)
+            }
+        };
+        // A wrong interface can miss in the roster before the RIB sees
+        // the request. Keep the diagnostic naming the configured scopes.
+        let key = parse_optional_peer_filter("peer_address", &req.peer_address, self.roster())
+            .map_err(|status| match status.code() {
+                tonic::Code::NotFound => {
+                    not_found(EXPLAIN_PEER_NOT_REGISTERED, status.message().to_owned())
+                }
+                _ => status,
+            })?;
         let peer = self.optional_rib_peer(key.as_ref()).await?;
         let explain = self
             .query_explain_best_path(prefix, peer)
             .await?
             .ok_or_else(|| {
-                if roster_pending {
-                    return crate::actor_read::roster_pending();
-                }
-                Status::not_found(format!(
-                    "peer {} not registered with this RIB",
-                    req.peer_address
-                ))
+                not_found(
+                    EXPLAIN_PEER_NOT_REGISTERED,
+                    format!("peer {} not registered with this RIB", req.peer_address),
+                )
             })?;
-        // No paths in any Adj-RIB-In for this prefix: there is nothing
-        // to explain, so say so instead of returning an empty trace.
+        // No candidates in this view. Keep the message older clients match.
         if explain.best.is_none() && explain.candidates.is_empty() {
-            return Err(Status::not_found(format!(
-                "no paths for prefix {}/{} in any Adj-RIB-In",
-                req.prefix, req.prefix_length
-            )));
+            return Err(not_found(
+                EXPLAIN_NO_PATHS,
+                format!(
+                    "no paths for prefix {}/{} in any Adj-RIB-In",
+                    req.prefix, req.prefix_length
+                ),
+            ));
         }
         let mut response = explain_best_path_to_proto(explain);
         response.peer_interface = crate::peer_selector::interface_of(key.as_ref());
@@ -9136,35 +9157,125 @@ mod tests {
             validation_ranking: rustbgpd_rib::ValidationRanking::Off,
         };
 
-        let status = make_explain_best_path_service(Some(explanation))
-            .explain_best_path(Request::new(explain_best_path_request()))
+        let known = crate::actor_read::mock_known_peer_queries(
+            "192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+        );
+        let gate = known.daemon_gate.clone();
+        gate.arm_initial_roster();
+        let svc = make_explain_best_path_service(Some(explanation)).with_known_peer_queries(known);
+        let scoped = proto::ExplainBestPathRequest {
+            peer_address: "192.0.2.1".into(),
+            ..explain_best_path_request()
+        };
+        let pending = svc
+            .explain_best_path(Request::new(scoped.clone()))
             .await
             .unwrap_err();
+        assert_eq!(pending.code(), tonic::Code::Unavailable);
+        gate.complete_initial_roster();
+        for request in [scoped, explain_best_path_request()] {
+            let status = svc
+                .explain_best_path(Request::new(request))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound);
+            assert!(
+                status
+                    .message()
+                    .starts_with("no paths for prefix 10.0.0.0/24"),
+                "unexpected message: {}",
+                status.message()
+            );
+            assert_eq!(
+                crate::injection_service::error_info_reason(&status, tonic::Code::NotFound),
+                "NO_PATHS"
+            );
+        }
+    }
 
+    #[tokio::test]
+    async fn explain_best_path_wrong_interface_reports_the_missing_peer() {
+        let mut known = crate::actor_read::mock_known_peer_queries(
+            "fe80::1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+        );
+        let (_, publication) = tokio::sync::watch::channel(None);
+        let mut peer = crate::import_roster::test_support::peer("fe80::1", publication);
+        peer.key.interface = Some("eth0".into());
+        let roster = crate::import_roster::test_support::publisher(vec![peer], vec![]);
+        known.roster = Some(roster.reader());
+        let gate = known.daemon_gate.clone();
+        gate.arm_initial_roster();
+        let svc = make_explain_best_path_service(None).with_known_peer_queries(known);
+        let request = |address: &str| {
+            Request::new(proto::ExplainBestPathRequest {
+                peer_address: address.into(),
+                ..explain_best_path_request()
+            })
+        };
+
+        let invalid = svc.explain_best_path(request("fe80::1")).await.unwrap_err();
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+        let pending = svc
+            .explain_best_path(request("fe80::1%eth1"))
+            .await
+            .unwrap_err();
+        assert_eq!(pending.code(), tonic::Code::Unavailable);
+        gate.complete_initial_roster();
+        let status = svc
+            .explain_best_path(request("fe80::1%eth1"))
+            .await
+            .unwrap_err();
         assert_eq!(status.code(), tonic::Code::NotFound);
-        assert!(
-            status.message().contains("no paths for prefix 10.0.0.0/24"),
-            "unexpected message: {}",
-            status.message()
+        assert_eq!(
+            status.message(),
+            "neighbor fe80::1%eth1 not found; configured: fe80::1%eth0"
+        );
+        assert_eq!(
+            crate::injection_service::error_info_reason(&status, tonic::Code::NotFound),
+            "PEER_NOT_REGISTERED"
         );
     }
 
     #[tokio::test]
     async fn explain_best_path_unknown_peer_is_not_found() {
-        // Manager replies None for an unregistered peer scope.
-        let status = make_explain_best_path_service(None)
-            .explain_best_path(Request::new(proto::ExplainBestPathRequest {
-                peer_address: "192.0.2.99".to_string(),
-                ..explain_best_path_request()
-            }))
-            .await
-            .unwrap_err();
+        // The roster resolves the peer, but it leaves before the RIB
+        // checks outbound registration. The reply still names the peer.
+        let address = "192.0.2.99";
+        let mut known = crate::actor_read::mock_known_peer_queries(
+            address.parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+        );
+        let (_, publication) = tokio::sync::watch::channel(None);
+        let peer = crate::import_roster::test_support::peer(address, publication);
+        let mut roster = crate::import_roster::test_support::publisher(vec![peer], vec![]);
+        known.roster = Some(roster.reader());
+        let (tx, mut rx) = mpsc::channel(1);
+        let svc = RibService::new(tx).with_known_peer_queries(known);
+        let request = svc.explain_best_path(Request::new(proto::ExplainBestPathRequest {
+            peer_address: address.into(),
+            ..explain_best_path_request()
+        }));
+        let (result, ()) = tokio::join!(request, async {
+            let Some(RibUpdate::ExplainBestPath { peer, reply, .. }) = rx.recv().await else {
+                panic!("expected a scoped explanation");
+            };
+            assert_eq!(peer, Some(PeerId::from_addr(address.parse().unwrap())));
+            roster.publish(vec![], Arc::from([]));
+            reply.send(None).unwrap();
+        });
+        let status = result.unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::NotFound);
         assert!(
             status.message().contains("192.0.2.99"),
             "unexpected message: {}",
             status.message()
+        );
+        assert_eq!(
+            crate::injection_service::error_info_reason(&status, tonic::Code::NotFound),
+            "PEER_NOT_REGISTERED"
         );
     }
 
@@ -10236,6 +10347,12 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(best.code(), code, "{best:?}");
+            if code == tonic::Code::NotFound {
+                assert_eq!(
+                    crate::injection_service::error_info_reason(&best, tonic::Code::NotFound),
+                    "PEER_NOT_REGISTERED"
+                );
+            }
             let advertised = svc
                 .explain_advertised_route(Request::new(proto::ExplainAdvertisedRouteRequest {
                     peer_address: "192.0.2.99".into(),

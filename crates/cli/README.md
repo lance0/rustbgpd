@@ -275,7 +275,7 @@ rbgp dynamic-neighbor add 10.0.0.0/24 --peer-group ix-members
 rbgp dynamic-neighbor delete 10.0.0.0/24
 
 rbgp peer-group list                       # manage [[peer_groups]] entries
-rbgp peer-group set <name> --from-file group.json
+rbgp peer-group set <name> --from-file group.json   # full definition; see below
 rbgp peer-group delete <name>               # remove the group; fails if absent or still referenced
 rbgp peer-group attach <addr> --group <name>   # bind a neighbor to a group
 rbgp peer-group detach <addr>                  # unbind
@@ -290,6 +290,33 @@ rbgp rpki validate 192.0.2.0/24 64496       # complete verdict + bounded coverin
 rbgp rpki aspa 64496                     # merged providers, presence and truncation
 rbgp rpki verify-path --role peer --neighbor-asn 64496 "64496 64497"
 rbgp rpki caches                             # configured caches + accepted RTR epochs
+```
+
+`rbgp peer-group set NAME --from-file FILE` replaces the named group with the
+complete JSON definition in `FILE`; use the original definition file, not the
+output of `rbgp --json peer-group get NAME`. That view is not an editable
+export: it contains `name` and inline policy counts
+(`inline_import_policy_count`, `inline_export_policy_count`), not the
+statements. `peer-group set` rejects those unknown keys; stripping them and
+writing the rest would replace the inline policies with empty lists. A
+complete definition file looks like this:
+
+```json
+{
+  "families": ["ipv4_unicast", "ipv6_unicast"],
+  "required_families": ["ipv4_unicast"],
+  "hold_time": 90,
+  "max_prefix_restart_seconds": 300,
+  "route_server_client": true,
+  "import_policy": [
+    {
+      "action": "permit",
+      "prefix": "198.51.100.0/24",
+      "ge": 24,
+      "le": 24
+    }
+  ]
+}
 ```
 
 In `rpki caches`, `Expire(s)` is the lifetime of the retained data, not the

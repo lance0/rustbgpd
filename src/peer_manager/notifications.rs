@@ -1,4 +1,5 @@
 use rustbgpd_api::peer_types::{PeerKey, SESSION_CRASH_LATCHED, SESSION_CRASHED_AT};
+use rustbgpd_transport::handle::ImportLimits;
 use rustbgpd_transport::{
     PeerHandle, SessionIdentity, SessionLifecycleNotification, SessionNotification,
 };
@@ -1937,12 +1938,13 @@ impl PeerManager {
                 self.fleet_ingest.clone(),
             );
             managed.enabled = false;
+            let limits = ImportLimits::from(&managed.transport_config);
             self.peers.insert(
                 peer_key.clone(),
                 ManagedPeer::new(handle, session_id, managed),
             );
             self.register_session(session_id, peer_key);
-            self.seed_peer_truth_metrics(peer_key, false);
+            self.seed_peer_truth_metrics(peer_key, false, &limits);
             self.publish_peer_info_metric(peer_key);
             self.mark_unadmitted_disabled_dynamic(peer_key);
             info!(peer = %peer_addr, "retained dynamic peer disabled after terminal block or failed RIB retirement fence");

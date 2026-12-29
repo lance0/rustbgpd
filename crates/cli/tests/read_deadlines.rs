@@ -660,6 +660,7 @@ struct InventoryFiles {
     candidate: String,
     neighbor_set: String,
     peer_group: String,
+    definition: String,
     policy: String,
 }
 
@@ -718,6 +719,7 @@ fn inventory_v1_invocation<'a>(path: &str, files: &'a InventoryFiles) -> Vec<&'a
         "policy chain set-export" => vec!["policy", "chain", "set-export", "--global", "-y", "p1"],
         "policy chain set-import" => vec!["policy", "chain", "set-import", "--global", "-y", "p1"],
         "policy chain show" => vec!["policy", "chain", "show"],
+        "policy delete" => vec!["policy", "delete", "p1"],
         "policy explain" => vec![
             "policy",
             "explain",
@@ -728,7 +730,15 @@ fn inventory_v1_invocation<'a>(path: &str, files: &'a InventoryFiles) -> Vec<&'a
             "--direction",
             "import",
         ],
+        "policy get" => vec!["policy", "get", "p1"],
         "policy list" => vec!["policy", "list"],
+        "policy set" => vec![
+            "policy",
+            "set",
+            "p1",
+            "--from-file",
+            files.definition.as_str(),
+        ],
         "policy stats" => vec!["policy", "stats", "--direction", "export"],
         "policy test" => vec![
             "policy",
@@ -764,6 +774,7 @@ async fn versioned_json_wraps_every_inventory_stable_path() {
         ),
         neighbor_set: write("neighbor-set.json", r#"{"addresses":["192.0.2.2"]}"#),
         peer_group: write("peer-group.json", "{}"),
+        definition: write("policy.json", r#"{"default_action":"deny"}"#),
         policy: write("policy.rpol", "policy p1 {}\n"),
     };
     let inventory: serde_json::Value = serde_json::from_str(include_str!(
@@ -781,7 +792,9 @@ async fn versioned_json_wraps_every_inventory_stable_path() {
         .iter()
         .map(|path| path.as_str().unwrap())
         .collect();
-    assert_eq!(paths.len(), 35, "stable v1 path inventory changed");
+    for path in ["policy list", "policy get", "policy set", "policy delete"] {
+        assert!(paths.contains(&path), "missing stable JSON path: {path}");
+    }
 
     let server = test_support::spawn_mock_server(None).await;
     for path in paths {

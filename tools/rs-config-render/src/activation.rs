@@ -858,15 +858,17 @@ mod unix {
     }
 
     /// The daemon's reload ledger from `rbgp metrics`: process identity, every
-    /// `bgp_sighup_reload_outcomes_total` row, and whether any runtime-config
-    /// settlement owner is registered. The daemon records each observed SIGHUP
-    /// exactly once (a terminal outcome, or `coalesced` when it arrives during
-    /// another reload, whose one follow-up reload then records its own; a
-    /// fenced reload stays registered), and reads the candidate files only
-    /// while registered.
+    /// `bgp_sighup_reload_outcomes_total` row, the
+    /// `bgp_sighup_signals_coalesced_total` count when present, and whether any
+    /// runtime-config settlement owner is registered. The daemon counts
+    /// SIGHUP notifications it receives during a reload. Several signals can
+    /// arrive as one notification. Each settled reload, including a follow-up,
+    /// records its own outcome. A fenced reload stays registered. The daemon
+    /// reads the candidate files only while registered.
     struct Reloads {
         process_start: f64,
         outcomes: BTreeMap<String, u64>,
+        coalesced_signals: Option<u64>,
         settling: bool,
     }
 
@@ -884,6 +886,7 @@ mod unix {
         }
         let mut process_start = None;
         let mut outcomes = BTreeMap::new();
+        let mut coalesced_signals = None;
         let mut settling = false;
         for line in std::str::from_utf8(&bytes).ok()?.lines() {
             let Some((series, value)) = line.rsplit_once(' ') else {
@@ -896,6 +899,8 @@ mod unix {
                 .and_then(|rest| rest.strip_suffix("\"}"))
             {
                 outcomes.insert(outcome.to_owned(), value.parse().ok()?);
+            } else if series == "bgp_sighup_signals_coalesced_total" {
+                coalesced_signals = Some(value.parse().ok()?);
             } else if series.starts_with("bgp_runtime_config_settlement_active{") {
                 settling |= value != "0";
             }
@@ -905,6 +910,7 @@ mod unix {
             .then_some(Reloads {
                 process_start: process_start?,
                 outcomes,
+                coalesced_signals,
                 settling,
             })
     }
@@ -922,7 +928,10 @@ mod unix {
         };
         let mut expected = before.outcomes.clone();
         *expected.entry("rejected_no_effect".to_owned()).or_default() += 1;
-        !after.settling && after.process_start == before.process_start && after.outcomes == expected
+        !after.settling
+            && after.process_start == before.process_start
+            && after.outcomes == expected
+            && after.coalesced_signals == before.coalesced_signals
     }
 
     /// Whether an unsettled attempt provably left the runtime untouched: the

@@ -664,7 +664,12 @@ impl PeerManager {
         );
     }
 
-    pub(super) fn seed_peer_truth_metrics(&self, peer: &PeerKey, enabled: bool) {
+    pub(super) fn seed_peer_truth_metrics(
+        &self,
+        peer: &PeerKey,
+        enabled: bool,
+        limits: &ImportLimits,
+    ) {
         let peer_label = self.peer_metric_label(peer);
         let interface = peer.interface.as_deref().unwrap_or("");
         self.metrics
@@ -683,10 +688,12 @@ impl PeerManager {
         self.metrics
             .seed_session_task_crashes(&peer_label, interface);
         // Same class (an `increase(... > 0)` alert that cannot see the
-        // increment that creates a series) for the send-hold, max-prefix
-        // and outbound-drop event counters: seeded at 0 so every first
-        // event pages, not just the second one.
+        // increment that creates a series) for the send-hold and
+        // outbound-drop event counters and each configured max-prefix bound:
+        // seeded at 0 so every first event pages, not just the second one.
         self.metrics.seed_per_peer_alert_counters(&peer_label);
+        self.metrics
+            .sync_max_prefix_exceeded_bounds(&peer_label, limits.configured_max_prefix_bounds());
         if self.bmp_tx.is_some() {
             self.metrics.seed_bmp_peer_source_drops(&peer_label);
         }
@@ -703,8 +710,9 @@ impl PeerManager {
         should_start: bool,
         handle: PeerHandle,
         context: &'static str,
+        limits: &ImportLimits,
     ) -> Result<PeerHandle, PeerCommandError> {
-        self.seed_peer_truth_metrics(peer, enabled);
+        self.seed_peer_truth_metrics(peer, enabled, limits);
         #[cfg(test)]
         let forced_failure = should_start && std::mem::take(&mut self.fail_next_peer_start);
         #[cfg(not(test))]
@@ -2216,6 +2224,7 @@ impl PeerManager {
         let withhold = enabled
             && (self.bfd_should_withhold(&peer_key)
                 || self.bfd_failure_holds_replacement(&peer_key));
+        let limits = ImportLimits::from(&transport);
         let handle = match self
             .provision_new_peer_session(
                 &peer_key,
@@ -2223,6 +2232,7 @@ impl PeerManager {
                 enabled && !withhold,
                 handle,
                 "static peer start failure",
+                &limits,
             )
             .await
         {
@@ -2870,6 +2880,7 @@ impl PeerManager {
             }
             *remaining -= 1;
         }
+        let limits = import_limits(&config);
         let (
             knobs_changed,
             export_knobs_changed,
@@ -2895,7 +2906,7 @@ impl PeerManager {
             (
                 ((managed.import_policy == config.import_policy
                     && !managed.import_install_unknown)
-                    && ImportLimits::from(tc) != import_limits(&config))
+                    && ImportLimits::from(tc) != limits)
                     || tc.gr_stale_routes_time != config.gr_stale_routes_time
                     || tc.gr_peer_restart_time_max != config.gr_peer_restart_time_max
                     || tc.retain_pre_policy != config.retain_pre_policy

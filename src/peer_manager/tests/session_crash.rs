@@ -6,6 +6,7 @@ use super::*;
 
 use rustbgpd_api::peer_types::{AdminDownReason, PeerInfo};
 use rustbgpd_rib::RibManager;
+use rustbgpd_transport::handle::ImportLimits;
 use rustbgpd_transport::{SessionIdentity, SessionTaskExitNotice, TransportError};
 use rustbgpd_wire::{Afi, Safi};
 
@@ -137,7 +138,7 @@ pub(super) fn manager_with_peer() -> PeerManager {
     // The provisioning path seeds the exact peer-identity gauges (including
     // the crash latch at 0); the direct-insert helper bypasses it.
     let enabled = mgr.peers[&key(PEER)].enabled;
-    mgr.seed_peer_truth_metrics(&key(PEER), enabled);
+    mgr.seed_peer_truth_metrics(&key(PEER), enabled, &ImportLimits::default());
     mgr
 }
 

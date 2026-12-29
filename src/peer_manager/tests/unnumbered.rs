@@ -7,6 +7,7 @@ use std::net::Ipv6Addr;
 use rustbgpd_api::peer_types::AdminDownReason;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_rib::{PeerId, PeerRetention};
+use rustbgpd_transport::handle::ImportLimits;
 use rustbgpd_transport::{LinkSnapshot, LinkState as KernelLink};
 use tokio::sync::watch;
 
@@ -5971,6 +5972,28 @@ async fn unbound_policy_gauges_follow_effective_policy_and_deletion() {
 }
 
 #[tokio::test]
+async fn unbound_limit_series_follow_edits_without_an_endpoint() {
+    let mut h = harness_with(&["swp1"], &[], "max_prefixes = 10\n", "", None);
+    let count = |h: &Harness| {
+        sample(
+            h,
+            "bgp_max_prefix_exceeded_total",
+            &[
+                ("peer", "interface:swp1"),
+                ("family", "aggregate"),
+                ("stage", "accepted"),
+            ],
+        )
+    };
+    assert_eq!(count(&h), Some(0.0));
+    h.reload(config_with(&port_stanza("swp1", ""))).await;
+    assert_eq!(count(&h), None);
+    h.reload(config_with(&port_stanza("swp1", "max_prefixes = 5\n")))
+        .await;
+    assert_eq!(count(&h), Some(0.0));
+}
+
+#[tokio::test]
 async fn unbound_peer_metrics_exist_before_first_discovery() {
     let h = harness_with(&["swp1"], &[], "retain_pre_policy = true\n", "", None);
     let peer = [("peer", "interface:swp1")];
@@ -6219,7 +6242,14 @@ async fn a_failed_endpoint_start_keeps_the_neighbors_identity_series() {
     assert_eq!(down(&h), Some(1.0));
     let failed = h
         .mgr
-        .provision_new_peer_session(&swp1_key(3), true, true, closed_peer_handle(), "test start")
+        .provision_new_peer_session(
+            &swp1_key(3),
+            true,
+            true,
+            closed_peer_handle(),
+            "test start",
+            &ImportLimits::default(),
+        )
         .await;
     assert!(failed.is_err(), "the closed session cannot start");
     // Mutation-red: reaping on this path drops the down counter.

@@ -68,13 +68,15 @@ To validate a config from the command line without the daemon:
 taplo check --schema file://$PWD/docs/reference/rustbgpd.schema.json /etc/rustbgpd/config.toml
 ```
 
-Note that the schema checks structure, types, and some enum values. It takes
-any string for the others: policy `action`, `default_action` and `match_*`
-states, `log_level`, `max_prefix_action`, `remove_private_as`, `families`,
-`df_algorithm` and `redundancy_mode`. These and the semantic rules
-(ASN/hold-time ranges, cross-field requirements, name references) are
-enforced only by `rustbgpd --check`. Run both for full coverage. To
-check import policy against recorded routes before a member connects, see
+Note that the schema checks structure, types, and some enum values, including
+policy `action` and `default_action` (`permit`, `deny`), `max_prefix_action`
+(`shutdown`, `block`, `warning`), and `remove_private_as` (`remove`, `all`,
+`replace`). It takes any string for the others: policy `match_*` states,
+`log_level`, `families`, `df_algorithm` and `redundancy_mode`. Those and the
+semantic rules (ASN/hold-time ranges, cross-field requirements, name
+references) are enforced only by `rustbgpd --check`. Run both for full
+coverage. To check import policy against recorded routes before a member
+connects, see
 [offline import check](../how-to/offline-import-check.md).
 
 Every table in the schema rejects unknown keys, and a typo'd key is
@@ -8295,8 +8297,8 @@ caches or collectors. `[evpn_core_isolation]` has separate startup rules. The
 [reload matrix](reload-matrix.md#sighup-reload-routes) has the full table and
 the [operations guide](operations.md#configuration-reload-sighup) the
 settlement detail. `rbgp reload` sends the signal and waits for that reload's
-outcome, exiting non-zero unless it is `complete`; a signal received during
-another reload is served by one follow-up reload. After a signal,
+outcome, exiting non-zero unless it is `complete`. One follow-up reload
+serves all SIGHUP notifications the daemon receives during a reload. After a signal,
 `rbgp config last-reload` shows the latest
 recorded outcome, route, bounded applied/unapplied effect receipt, and fields
 observed to require a daemon restart. For a complete reload, it also reports

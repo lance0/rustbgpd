@@ -5,7 +5,7 @@
 //! raised state clean. Member 9's outbound IPv4 limit withholds a net-new
 //! prefix at the exact count and releases it when the maximum is raised.
 use super::super::super::{
-    counter_samples, max_prefix::counter_value, max_prefix_cease_data, read_until_notification,
+    max_prefix::counter_value, max_prefix_cease_data, read_until_notification,
 };
 use super::super::ledger::Key;
 use super::*;
@@ -184,10 +184,11 @@ impl Day {
 }
 
 fn max_prefix_exceeded(session: &PeerSession) -> f64 {
-    counter_samples(&session.metrics, "bgp_max_prefix_exceeded_total")
-        .into_iter()
-        .find(|(labels, _)| {
-            labels.get("peer").map(String::as_str) == Some(session.peer_label.as_str())
-        })
-        .map_or(0.0, |(_, value)| value)
+    counter_value(
+        &session.metrics,
+        "bgp_max_prefix_exceeded_total",
+        &session.peer_label,
+        "ipv6_unicast",
+    )
+    .unwrap_or(0.0)
 }

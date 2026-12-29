@@ -1,5 +1,6 @@
 use super::*;
 use rustbgpd_rib::PeerId;
+use rustbgpd_transport::handle::ImportLimits;
 
 /// Number of metric series in the registry whose `peer` label equals
 /// `peer` (exact match), across all families.
@@ -141,7 +142,9 @@ async fn assert_new_peer_start_truth_is_seeded(peer: PeerKey) {
     let interface = peer.interface.as_deref().unwrap_or("");
     let (handle, gate, observed) =
         blocked_truth_observing_start_handle(metrics.clone(), peer.clone());
-    let provision = mgr.provision_new_peer_session(&peer, true, true, handle, "test start");
+    let limits = ImportLimits::default();
+    let provision =
+        mgr.provision_new_peer_session(&peer, true, true, handle, "test start", &limits);
     tokio::pin!(provision);
     tokio::select! {
         biased;
@@ -197,7 +200,12 @@ fn truth_provisioning_seeds_increase_alert_counters_at_zero() {
     let mgr = test_peer_manager();
     let metrics = mgr.metrics.clone();
     let peer_key = key("192.0.2.77".parse().unwrap());
-    mgr.seed_peer_truth_metrics(&peer_key, true);
+    let limits = ImportLimits {
+        max_prefixes: Some(100),
+        max_prefixes_received_ipv4: Some(100),
+        ..ImportLimits::default()
+    };
+    mgr.seed_peer_truth_metrics(&peer_key, true, &limits);
 
     for family_name in [
         "bgp_send_hold_expirations_total",
@@ -209,6 +217,39 @@ fn truth_provisioning_seeds_increase_alert_counters_at_zero() {
             "{family_name} must be seeded at 0 per peer"
         );
     }
+    assert_eq!(
+        peer_counter_labeled_value(
+            &metrics,
+            "bgp_max_prefix_exceeded_total",
+            "192.0.2.77",
+            "aggregate",
+            "accepted",
+        ),
+        Some(0.0),
+        "the configured aggregate bound must be seeded at 0"
+    );
+    assert_eq!(
+        peer_counter_labeled_value(
+            &metrics,
+            "bgp_max_prefix_exceeded_total",
+            "192.0.2.77",
+            "ipv4_unicast",
+            "received",
+        ),
+        Some(0.0),
+        "the configured received bound must be seeded at 0"
+    );
+    assert_eq!(
+        peer_counter_labeled_value(
+            &metrics,
+            "bgp_max_prefix_exceeded_total",
+            "192.0.2.77",
+            "ipv6_unicast",
+            "accepted",
+        ),
+        None,
+        "an unconfigured bound must not create a zero series"
+    );
     assert_eq!(
         peer_counter_value(&metrics, "bgp_outbound_route_drops_total", "192.0.2.77"),
         None,
@@ -227,6 +268,34 @@ fn truth_provisioning_seeds_increase_alert_counters_at_zero() {
             "{family_name} must be reaped with the peer"
         );
     }
+}
+
+/// The value of one `(peer, family, stage)` counter series, or `None` when
+/// the series does not exist.
+pub(super) fn peer_counter_labeled_value(
+    metrics: &BgpMetrics,
+    family_name: &str,
+    peer: &str,
+    family: &str,
+    stage: &str,
+) -> Option<f64> {
+    metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .find(|family| family.name() == family_name)
+        .and_then(|series| {
+            series.get_metric().iter().find_map(|metric| {
+                let has = |name: &str, value: &str| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == name && label.value() == value)
+                };
+                (has("peer", peer) && has("family", family) && has("stage", stage))
+                    .then(|| metric.get_counter().get_value())
+            })
+        })
 }
 
 /// The `counter{peer="…"} 0` value of one per-peer family, or `None` when
@@ -291,7 +360,11 @@ async fn failed_start_exact_reaps_provisional_truth_and_preserves_scoped_sibling
     let address = "fe80::1".parse().unwrap();
     let failed = scoped_key(address, "eth0");
     let dropped = Arc::new(AtomicU32::new(0));
-    mgr.seed_peer_truth_metrics(&scoped_key(address, "eth1"), false);
+    let limits = ImportLimits {
+        max_prefixes: Some(10),
+        ..ImportLimits::default()
+    };
+    mgr.seed_peer_truth_metrics(&scoped_key(address, "eth1"), false, &limits);
 
     assert!(
         mgr.provision_new_peer_session(
@@ -299,7 +372,8 @@ async fn failed_start_exact_reaps_provisional_truth_and_preserves_scoped_sibling
             true,
             true,
             stalled_shutdown_peer_handle(dropped.clone()).await,
-            "test failed start"
+            "test failed start",
+            &limits,
         )
         .await
         .is_err()
@@ -348,6 +422,19 @@ async fn failed_start_exact_reaps_provisional_truth_and_preserves_scoped_sibling
             peer_counter_value(&metrics, family, "fe80::1%eth1"),
             Some(0.0),
             "{family} must survive for the scoped sibling"
+        );
+    }
+    for (peer, expected) in [("fe80::1%eth0", None), ("fe80::1%eth1", Some(0.0))] {
+        assert_eq!(
+            peer_counter_labeled_value(
+                &metrics,
+                "bgp_max_prefix_exceeded_total",
+                peer,
+                "aggregate",
+                "accepted",
+            ),
+            expected,
+            "only the sibling keeps its seeded max-prefix bound series"
         );
     }
 
@@ -728,7 +815,7 @@ async fn peer_presence_idle_dynamic_release_after_shutdown_preserves_scoped_sibl
     mgr.unregister_session(89);
     mgr.peers.insert(stale.clone(), managed);
     mgr.register_session(89, &stale);
-    mgr.seed_peer_truth_metrics(&stale, false);
+    mgr.seed_peer_truth_metrics(&stale, false, &ImportLimits::default());
 
     let mut sibling_config = make_config(address, 65002);
     sibling_config.interface = Some("eth1".to_string());
@@ -2152,4 +2239,98 @@ async fn bmp_peer_source_drops_seeded_only_when_bmp_configured() {
             "deleting peer must reap bmp_source_drops_total ({reason})"
         );
     }
+}
+
+fn refusing_runtime_limit_handle() -> PeerHandle {
+    let (commands, mut queue) = mpsc::channel::<PeerCommand>(8);
+    let task = tokio::spawn(async move {
+        while let Some(command) = queue.recv().await {
+            match command {
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Err(
+                        rustbgpd_transport::PeerCommandError::PendingRibAdmission,
+                    ));
+                }
+                PeerCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(commands, task)
+}
+
+async fn hot_apply_limits(
+    mgr: &mut PeerManager,
+    config: PeerManagerNeighborConfig,
+) -> Result<bool, rustbgpd_api::peer_types::PeerLifecycleError> {
+    let change = rustbgpd_transport::ImportPolicyInstall::Change;
+    let mut window = super::super::policy::CleanStateQueryWindow::default();
+    mgr.hot_update_peer_in_place(
+        config,
+        change,
+        false,
+        &mut window,
+        OperatorReadAdmission::Served,
+    )
+    .await
+}
+
+/// Removing a configured bound reaps its seeded zero series instead of
+/// leaving a series that names no configured bound until deletion.
+#[tokio::test]
+async fn removed_max_prefix_bound_reaps_seeded_exceeded_series() {
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8));
+    mgr.add_peer_with_admin_state(make_config(addr, 65002), false)
+        .await
+        .unwrap();
+    let count = |mgr: &PeerManager| {
+        peer_counter_labeled_value(
+            &mgr.metrics,
+            "bgp_max_prefix_exceeded_total",
+            "10.0.0.8",
+            "ipv4_unicast",
+            "accepted",
+        )
+    };
+    let mut with_bound = super::admin_down::forward_config(&mgr, addr);
+    with_bound.max_prefixes_ipv4 = Some(10);
+    hot_apply_limits(&mut mgr, with_bound).await.unwrap();
+    assert_eq!(count(&mgr), Some(0.0), "seed the bound while idle");
+    mgr.metrics
+        .record_max_prefix_exceeded("10.0.0.8", "ipv4_unicast", "accepted");
+    let mut lower = super::admin_down::forward_config(&mgr, addr);
+    lower.max_prefixes_ipv4 = Some(5);
+    hot_apply_limits(&mut mgr, lower.clone()).await.unwrap();
+    assert_eq!(count(&mgr), Some(1.0), "lowering retains the last count");
+    let mut without_bound = super::admin_down::forward_config(&mgr, addr);
+    without_bound.max_prefixes_ipv4 = None;
+    hot_apply_limits(&mut mgr, without_bound).await.unwrap();
+    assert_eq!(count(&mgr), None, "a removed bound leaves no series");
+    hot_apply_limits(&mut mgr, lower).await.unwrap();
+    assert_eq!(count(&mgr), Some(0.0), "re-adding starts a new series");
+}
+
+/// An update the session refused never applied its limit, so it must not
+/// seed a zero series for the bound it did not install.
+#[tokio::test]
+async fn failed_max_prefix_update_does_not_seed_exceeded_series() {
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+    insert_test_managed_peer(&mut mgr, addr, refusing_runtime_limit_handle(), false);
+    let mut with_bound = super::admin_down::forward_config(&mgr, addr);
+    with_bound.max_prefixes_ipv4 = Some(10);
+    assert!(hot_apply_limits(&mut mgr, with_bound).await.is_err());
+    assert_eq!(
+        peer_counter_labeled_value(
+            &mgr.metrics,
+            "bgp_max_prefix_exceeded_total",
+            "10.0.0.9",
+            "ipv4_unicast",
+            "accepted",
+        ),
+        None,
+        "a refused update must not seed the unapplied bound"
+    );
 }

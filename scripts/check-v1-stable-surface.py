@@ -987,17 +987,20 @@ METRIC_TYPES = {"Counter": "counter", "Gauge": "gauge", "Histogram": "histogram"
 
 @lru_cache(maxsize=None)
 def metric_definition(source: str, name: str) -> tuple[str, list[str]] | None:
-    """Return (type, label names) for one `XxxVec::new(Opts::new("name", ...), &[...])`."""
+    """Return the type and label keys of a scalar counter or metric vector."""
     matches = list(
         re.finditer(
-            rf"\b(\w+)::new\(\s*(?:Histogram)?Opts::new\(\s*\"{re.escape(name)}\"",
+            rf'\b(?:(IntCounter)::new\(\s*|(\w+)::new\(\s*(?:Histogram)?Opts::new\(\s*)'
+            rf'"{re.escape(name)}"',
             source,
         )
     )
     if len(matches) != 1:
         return None
     match = matches[0]
-    kind = next((value for key, value in METRIC_TYPES.items() if key in match.group(1)), None)
+    if match.group(1):
+        return "counter", []
+    kind = next((value for key, value in METRIC_TYPES.items() if key in match.group(2)), None)
     # The help string ends at `",`; the first `), &[...]` after it is the label list.
     labels = re.compile(r"\"\s*,?\s*\)\s*,\s*&\[([^\]]*)\]").search(source, match.end())
     if kind is None or labels is None or "::new(" in source[match.end() : labels.start()]:
@@ -1753,7 +1756,12 @@ def check_diagnostic_series(section: dict, source: str) -> None:
     if not isinstance(patterns, list) or not patterns:
         fail("metrics.diagnostic_series must list at least one name pattern")
     require_sorted_unique(patterns, "metrics.diagnostic_series")
-    registered = set(re.findall(r"(?:Histogram)?Opts::new\(\s*\"(\w+)\"", source))
+    registered = set(
+        re.findall(
+            r'(?:IntCounter::new\(\s*|(?:Histogram)?Opts::new\(\s*)"(\w+)"',
+            source,
+        )
+    )
     pinned = {entry["name"] for key in METRIC_SERIES_KEYS for entry in section[key]}
     for pattern in patterns:
         if not any(fnmatch.fnmatchcase(name, pattern) for name in registered):
@@ -1788,7 +1796,7 @@ def check_metric_series(
         require_sorted_unique(labels, f"{label}.labels")
         found = metric_definition(source, name)
         if found is None:
-            fail(f"pinned metric {name} disappeared or is not one labeled definition")
+            fail(f"pinned metric {name} disappeared or is not one metric definition")
         kind, defined_labels = found
         if kind != entry.get("type"):
             fail(f"pinned metric {name} changed type: inventory {entry.get('type')!r}, source {kind!r}")

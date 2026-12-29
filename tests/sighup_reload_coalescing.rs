@@ -286,6 +286,18 @@ fn reload_outcome_count(addr: SocketAddr, outcome: &str) -> u64 {
         .unwrap()
 }
 
+fn coalesced_signal_count(addr: SocketAddr) -> u64 {
+    let response = http_get(addr, "/metrics");
+    let series = "bgp_sighup_signals_coalesced_total ";
+    response
+        .lines()
+        .find_map(|line| line.strip_prefix(series))
+        .unwrap_or_else(|| panic!("missing {series}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
 /// Wait on the counter itself: each signal is observed before the next step.
 fn wait_for_outcome_count(daemon: &mut Daemon, addr: SocketAddr, outcome: &str, count: u64) {
     let deadline = Instant::now() + WAIT;
@@ -299,6 +311,27 @@ fn wait_for_outcome_count(daemon: &mut Daemon, addr: SocketAddr, outcome: &str, 
         assert!(
             Instant::now() < deadline,
             "{outcome} never reached {count}\n{}",
+            daemon.log()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_coalesced_signal_count(daemon: &mut Daemon, addr: SocketAddr, count: u64) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let current = coalesced_signal_count(addr);
+        assert!(
+            current <= count,
+            "coalesced signals passed {count}: {current}"
+        );
+        if current == count {
+            return;
+        }
+        daemon.assert_running();
+        assert!(
+            Instant::now() < deadline,
+            "coalesced signals never reached {count}\n{}",
             daemon.log()
         );
         thread::sleep(Duration::from_millis(20));
@@ -433,7 +466,7 @@ fn exercise(first_valid: bool, extra: u64, via_rbgp: bool) {
         } else {
             fixture.daemon.signal(Signal::SIGHUP);
         }
-        wait_for_outcome_count(&mut fixture.daemon, fixture.metrics, "coalesced", count);
+        wait_for_coalesced_signal_count(&mut fixture.daemon, fixture.metrics, count);
     }
     // Written after reload 1 read the file: only a follow-up can apply it.
     fixture.write(&with_neighbors(
@@ -468,7 +501,7 @@ fn exercise(first_valid: bool, extra: u64, via_rbgp: bool) {
         reload_outcome_count(fixture.metrics, "complete"),
         expected_complete
     );
-    assert_eq!(reload_outcome_count(fixture.metrics, "coalesced"), extra);
+    assert_eq!(coalesced_signal_count(fixture.metrics), extra);
     assert_eq!(
         reload_outcome_count(fixture.metrics, "rejected_no_effect"),
         u64::from(!first_valid)
@@ -564,7 +597,7 @@ fn shutdown_drops_a_pending_follow_up_instead_of_starting_it() {
         fixture.daemon.signal(Signal::SIGHUP);
         let mut reload_one = fixture.daemon.wait_for_hold(Hold::Read);
         fixture.daemon.signal(Signal::SIGHUP);
-        wait_for_outcome_count(&mut fixture.daemon, fixture.metrics, "coalesced", 1);
+        wait_for_coalesced_signal_count(&mut fixture.daemon, fixture.metrics, 1);
         reload_one.write_all(&[1]).expect("release reload 1");
         let mut settled = fixture.daemon.wait_for_hold(Hold::Settled);
         request_shutdown(&fixture.grpc_addr);
@@ -690,7 +723,7 @@ fn a_signal_queued_before_a_follow_up_starts_is_served_by_it() {
     fixture.daemon.signal(Signal::SIGHUP);
     let mut reload_one = fixture.daemon.wait_for_hold(Hold::Read);
     fixture.daemon.signal(Signal::SIGHUP);
-    wait_for_outcome_count(&mut fixture.daemon, fixture.metrics, "coalesced", 1);
+    wait_for_coalesced_signal_count(&mut fixture.daemon, fixture.metrics, 1);
     reload_one.write_all(&[1]).expect("release reload 1");
     let mut settled = fixture.daemon.wait_for_hold(Hold::Settled);
     fixture.daemon.signal(Signal::SIGHUP);
@@ -707,7 +740,7 @@ fn a_signal_queued_before_a_follow_up_starts_is_served_by_it() {
         .write_all(&[1])
         .expect("release follow-up reload");
     let mut follow_up_settled = fixture.daemon.wait_for_hold(Hold::Settled);
-    assert_eq!(reload_outcome_count(fixture.metrics, "coalesced"), 1);
+    assert_eq!(coalesced_signal_count(fixture.metrics), 1);
     assert_eq!(reload_outcome_count(fixture.metrics, "complete"), 2);
     request_shutdown(&fixture.grpc_addr);
     follow_up_settled

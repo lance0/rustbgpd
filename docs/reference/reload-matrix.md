@@ -1044,8 +1044,8 @@ the retry keeps its routes and the original restart deadline.
 Nothing retries a left-behind peer on a timer. The next SIGHUP does, even with
 the file unchanged, so the operator action is to fix the cause and send
 SIGHUP again (or run `rbgp reload`). After a `known_partial` honor step, each
-later sequential-route SIGHUP, including the follow-up reload for a SIGHUP
-coalesced during another reload, runs that step again with the unchanged knob
+later sequential-route reload, including a follow-up for coalesced SIGHUP
+notifications, runs that step again with the unchanged knob
 value. The re-drive retargets only the EBGP peers whose installed chains
 differ from the running config or are unknown, or that still owe a Route
 Refresh, an export apply, or the removal of retained routes; every other peer
@@ -1367,8 +1367,8 @@ Both diff commands follow `diff`(1). `rustbgpd --diff` exits 0 for no
 actionable changes, 1 for actionable changes and 2 for a load error.
 `rbgp config diff` exits 0 for no changes, 1 for changes and 2 for an error.
 
-A SIGHUP that arrives while a reload is running is coalesced into one
-follow-up reload that re-reads the file after the running reload settles; see
+One follow-up reload serves all SIGHUP notifications the daemon receives
+during a reload. It re-reads the file after the running reload settles; see
 [Configuration reload](operations.md#configuration-reload-sighup).
 
 `rustbgpd --diff` calls into the same `ConfigDiff` machinery and route

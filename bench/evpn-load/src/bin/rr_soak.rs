@@ -74,13 +74,13 @@ const ROUTE_TARGET: u64 = 0x0002_FC00_0000_0064;
 const ENCAP_VXLAN: u64 = 0x030C_0000_0000_0008;
 const L2_VNI: u32 = 10_100;
 const L3_VNI: u32 = 50_000;
-const RELOAD_OUTCOMES: [&str; 5] = [
+const RELOAD_OUTCOMES: [&str; 4] = [
     "complete",
     "known_partial",
     "rejected_no_effect",
-    "coalesced",
     "task_failed",
 ];
+const COALESCED_SIGNALS: &str = "bgp_sighup_signals_coalesced_total";
 
 #[derive(Parser, Debug)]
 #[command(name = "evpn-rr-soak")]
@@ -995,8 +995,8 @@ async fn fetch_metrics(addr: SocketAddr) -> anyhow::Result<String> {
     Ok(text)
 }
 
-fn reload_outcomes(body: &str) -> anyhow::Result<[u64; 5]> {
-    let mut out = [0; 5];
+fn reload_outcomes(body: &str) -> anyhow::Result<([u64; 4], u64)> {
+    let mut out = [0; 4];
     for (slot, outcome) in out.iter_mut().zip(RELOAD_OUTCOMES) {
         let series = format!("bgp_sighup_reload_outcomes_total{{outcome=\"{outcome}\"}} ");
         let line = body
@@ -1005,10 +1005,16 @@ fn reload_outcomes(body: &str) -> anyhow::Result<[u64; 5]> {
             .ok_or_else(|| anyhow::anyhow!("missing {series}"))?;
         *slot = line[series.len()..].trim().parse::<u64>()?;
     }
-    Ok(out)
+    let series = format!("{COALESCED_SIGNALS} ");
+    let line = body
+        .lines()
+        .find(|line| line.starts_with(&series))
+        .ok_or_else(|| anyhow::anyhow!("missing {series}"))?;
+    let coalesced = line[series.len()..].trim().parse::<u64>()?;
+    Ok((out, coalesced))
 }
 
-async fn issue_reload(args: &Args, n: u32) -> anyhow::Result<[u64; 5]> {
+async fn issue_reload(args: &Args, n: u32) -> anyhow::Result<([u64; 4], u64)> {
     let metrics = args
         .metrics
         .ok_or_else(|| anyhow::anyhow!("reload without --metrics"))?;
@@ -1034,7 +1040,7 @@ async fn issue_reload(args: &Args, n: u32) -> anyhow::Result<[u64; 5]> {
     Ok(before)
 }
 
-async fn settle_reload(metrics: SocketAddr, n: u32, before: [u64; 5]) -> anyhow::Result<()> {
+async fn settle_reload(metrics: SocketAddr, n: u32, before: ([u64; 4], u64)) -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let after = fetch_metrics(metrics)
@@ -1042,7 +1048,7 @@ async fn settle_reload(metrics: SocketAddr, n: u32, before: [u64; 5]) -> anyhow:
             .and_then(|body| reload_outcomes(&body))
             .map_err(|error| anyhow::anyhow!("reload {n} settlement evidence: {error}"))?;
         for (index, outcome) in RELOAD_OUTCOMES.iter().enumerate() {
-            let Some(delta) = after[index].checked_sub(before[index]) else {
+            let Some(delta) = after.0[index].checked_sub(before.0[index]) else {
                 anyhow::bail!("reload {n}: outcome counter {outcome} decreased");
             };
             if index > 0 && delta > 0 {
@@ -1052,7 +1058,13 @@ async fn settle_reload(metrics: SocketAddr, n: u32, before: [u64; 5]) -> anyhow:
                 anyhow::bail!("reload {n}: multiple completions for one SIGHUP");
             }
         }
-        if after[0] > before[0] {
+        let Some(coalesced_delta) = after.1.checked_sub(before.1) else {
+            anyhow::bail!("reload {n}: coalesced signal counter decreased");
+        };
+        if coalesced_delta > 0 {
+            anyhow::bail!("reload {n}: daemon coalesced {coalesced_delta} SIGHUP signal(s)");
+        }
+        if after.0[0] > before.0[0] {
             println!("reload {n} complete");
             return Ok(());
         }
@@ -1807,14 +1819,26 @@ mod tests {
 
     #[test]
     fn reload_outcomes_require_every_series() {
-        let body = RELOAD_OUTCOMES
-            .iter()
-            .map(|o| format!("bgp_sighup_reload_outcomes_total{{outcome=\"{o}\"}} 3"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(reload_outcomes(&body).unwrap(), [3; 5]);
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for outcome in RELOAD_OUTCOMES {
+            writeln!(
+                body,
+                "bgp_sighup_reload_outcomes_total{{outcome=\"{outcome}\"}} 3"
+            )
+            .unwrap();
+        }
+        writeln!(body, "{COALESCED_SIGNALS} 2").unwrap();
+        assert_eq!(reload_outcomes(&body).unwrap(), ([3; 4], 2));
         let missing = body.replace("task_failed", "other");
         assert!(reload_outcomes(&missing).is_err());
+        let missing_coalesced = body.replace(COALESCED_SIGNALS, "other");
+        assert!(reload_outcomes(&missing_coalesced).is_err());
+        let old_outcome = body.replace(
+            COALESCED_SIGNALS,
+            "bgp_sighup_reload_outcomes_total{outcome=\"coalesced\"}",
+        );
+        assert!(reload_outcomes(&old_outcome).is_err());
     }
 
     fn soak_args(daemon: SocketAddr) -> Args {

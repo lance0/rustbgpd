@@ -723,7 +723,7 @@ pub enum SessionLifecycleNotification {
 }
 
 /// Inbound admission settings that must move with a changed import chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ImportLimits {
     /// Aggregate accepted prefixes.
     pub max_prefixes: Option<u32>,
@@ -769,6 +769,25 @@ impl ImportLimits {
         config.max_prefixes_family = self.max_prefixes_family;
         config.max_prefix_action = self.max_prefix_action;
         config.max_prefix_warning_percent = self.max_prefix_warning_percent;
+    }
+
+    /// The `(family, stage)` label pairs of every configured inbound
+    /// max-prefix bound, for reconciling event series before enforcement.
+    pub fn configured_max_prefix_bounds(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &'static str)> + Clone + '_ {
+        use crate::session::MaxPrefixScope as Scope;
+        Scope::ALL.into_iter().filter_map(|scope| {
+            let bound = match scope {
+                Scope::Aggregate => self.max_prefixes,
+                Scope::Ipv4 => self.max_prefixes_ipv4,
+                Scope::Ipv6 => self.max_prefixes_ipv6,
+                Scope::Ipv4Received => self.max_prefixes_received_ipv4,
+                Scope::Ipv6Received => self.max_prefixes_received_ipv6,
+                Scope::Family(family) => self.max_prefixes_family.get(family),
+            };
+            bound.map(|_| (scope.family_label(), scope.stage()))
+        })
     }
 }
 

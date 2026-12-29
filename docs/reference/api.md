@@ -363,7 +363,7 @@ The API uses gRPC status codes consistently across services:
 | `UNAUTHENTICATED` | Listener authentication failed: missing bearer token, non-ASCII authorization metadata, or a token mismatch | Fix the credentials; do not retry unchanged |
 | `PERMISSION_DENIED` | The request reached a read-only listener but called a mutating RPC, the RPC method tier exceeds the listener `max_tier` ceiling, the principal is unmapped in tier mode, or the principal's role is below the method tier | Have an operator change the listener tier or `[security.grpc.roles]`; do not retry unchanged |
 | `INVALID_ARGUMENT` | Client-supplied request data is malformed, missing, out of range, uses an unsupported enum value, or combines incompatible filters | Fix the request; do not retry unchanged |
-| `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route. On `ExplainAdvertisedRoute`, a configured neighbor whose session is not Established also returns `NOT_FOUND` (`peer not registered for outbound updates`) | Fix the request. For a repeated delete, the object is already gone. For `ExplainAdvertisedRoute`, `GetNeighborState` tells an unknown neighbor from one that is down |
+| `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route. On `ExplainAdvertisedRoute`, a configured neighbor whose session is not Established also returns `NOT_FOUND` (`peer not registered for outbound updates`). On `ExplainBestPath`, the `google.rpc.ErrorInfo` reason is `PEER_NOT_REGISTERED` for an unregistered scoped peer or `NO_PATHS` when the requested view has no candidate for the prefix | Fix the request. For a repeated delete, the object is already gone. For `ExplainAdvertisedRoute`, `GetNeighborState` tells an unknown neighbor from one that is down. For `ExplainBestPath`, check the global view and whether import policy denied the route (`rbgp rib received PEER --rejected`) |
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range | The existing object can have other settings: read it before you treat the call as done |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, the daemon restarted or another change came first. Add such a change to your [candidate's source](#configservice), or the candidate undoes it. Then plan again and check the listed changes before you apply. Otherwise the message names what must change first; do not retry unchanged unless the method's section below lists the condition as transient |
 | `ABORTED` | A listing or policy dry run lost its consistency check, or a later `PrepareRestart` or cancel superseded this call. | For `WALK_INVALIDATED` (the routes, policy, dataset, session or lease changed, or the daemon restarted), discard partial results and restart the walk. On unicast route lists, `live_paging` allows table changes. For `PrepareRestart`, check who changed the preparation. |
@@ -2625,7 +2625,9 @@ route changes through `EventService.WatchEvents`.
 
 | Answer | Methods | When, and what to do |
 |--------|---------|----------------------|
-| `NOT_FOUND` | `ExplainAdvertisedRoute`, `ExplainBestPath` | The neighbor is unknown or has no session, or there is no such path. |
+| `NOT_FOUND` | `ExplainAdvertisedRoute` | The neighbor is unknown or has no session, or there is no such path. |
+| `NOT_FOUND` `PEER_NOT_REGISTERED` | `ExplainBestPath` | The scoped `peer_address` is unknown or has no outbound registration. |
+| `NOT_FOUND` `NO_PATHS` | `ExplainBestPath` | The requested view has no candidate paths for the prefix. |
 | `NOT_FOUND` | `LookupBestPath` | No best route covers the prefix. |
 | `FAILED_PRECONDITION` | `ListAdvertisedRoutes`, `ListAdvertisedEvpnRoutes`, `ListVpnRibRoutes`, `ExplainAdvertisedRoute` | The neighbor is being brought up to date, so the daemon does not know what it holds. Retry. |
 | `FAILED_PRECONDITION` | `ExplainAdvertisedRoute` | `source` needs a session that sends Add-Path. A VPN or labeled explain does not support one. |
@@ -3015,10 +3017,18 @@ unchanged. Unknown `peer_address` → `NOT_FOUND`. Import explain is available v
 `PolicyService.ExplainImportPolicy` (ADR-0073), including structured
 statement/term traces for matched policies.
 
-For `ExplainBestPath`, a scoped `peer_address` naming an unknown peer or a
-configured peer with no outbound registration returns `NOT_FOUND` (`peer ...
-not registered with this RIB`), and a prefix with no retained candidates
-returns `NOT_FOUND`.
+For `ExplainBestPath`, match the `google.rpc.ErrorInfo` reason
+(`domain: "rustbgpd"`) on `NOT_FOUND`. Older daemons send only the code and
+message, which remain unchanged for older clients.
+
+- `PEER_NOT_REGISTERED`: the peer is unknown, the link-local address is on
+  another interface, or the peer has no outbound registration.
+- `NO_PATHS`: the requested view has no candidates. A route can still be in
+  Adj-RIB-In while selection is deferred or when split horizon or reflection
+  rules exclude it from a peer's ORR view.
+
+Before the initial configured-peer roster is installed, a peer-scoped call
+that would return `NOT_FOUND` returns `UNAVAILABLE` instead.
 
 In `ExplainBestPath`, each `BestPathCandidate` compares the candidate to the selected path, not to the next candidate in the list. `vs_best_ordering` is `better`, `equal`, or `worse` from the candidate's point of view. `vs_best_detail` gives the decisive values candidate-first (for example, `local_pref 100 < 200`; an unknown ORR cost reads `unreachable`). Read `vs_best_reason` for the machine-readable step, not the wording of the detail. A retained `srv6_sid_invalid` candidate reports `worse` and a diagnostic instead of two values, even if there is no eligible best route.
 
