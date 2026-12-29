@@ -50,7 +50,7 @@ release's API, decode-acceptance and encode-behavior changes are in the
 | 5291 | Outbound Route Filtering (ORF) capability (code 3) + ORF-carrying Route Refresh |
 | 5292 | Address-Prefix ORF-Type (64), with the legacy pre-standard type (128) decoded for interoperability |
 | 5492 | BGP capabilities |
-| 5512 | Tunnel Encapsulation extended-community layout (4-byte reserved + 2-byte value) used by the EVPN VXLAN encap sub-type |
+| 5512 | BGP Encapsulation Extended Community layout (4-byte reserved + 2-byte tunnel type) used for the EVPN VXLAN tunnel type (8) |
 | 5701 | IPv6 Address Specific Extended Community attribute (type 25): typed, lossless `Ipv6ExtendedCommunities` or the received Partial-preserving `Ipv6ExtendedCommunitiesPartial` variant over twenty-octet `Ipv6ExtendedCommunity` values, retaining unknown types and reserved bits; empty or non-multiple-of-20 payloads are malformed |
 | 6396 §4.3.4 | MRT `TABLE_DUMP_V2` RIB-entry `MP_REACH_NLRI` next-hop decoder (`mrt` module): accepts the reduced next-hop-only form and the full RFC 4760 form collectors also write; rejects malformed next-hop lengths, truncation, AFI/length mismatches, and trailing octets. Codec only — record framing and the peer index table live in the reader |
 | 6514 §5 | PMSI Tunnel attribute (path attribute type 22): base tunnel-type and identifier semantics, with canonical `PmsiTunnel` and received Partial-preserving `PmsiTunnelPartial` variants. The EVPN-VXLAN ingress-replication form encodes the label field as the raw 24-bit VNI per RFC 8365 §5.1.3 |
@@ -73,12 +73,12 @@ release's API, decode-acceptance and encode-behavior changes are in the
 | 8365 | EVPN over VXLAN encapsulation |
 | 8538 | Notification GR (N-bit) |
 | 8584 §2.2 | DF Election Extended Community (type 0x06, subtype 0x06): decode + construct of the algorithm / capabilities / DF-preference fields |
-| 8654 | Extended messages (up to 65535 bytes). `encode_message_with_limit()` and the per-message `encode_with_limit()` helpers (on `NotificationMessage` / `RouteRefreshMessage`) encode against a caller-supplied size ceiling; the default `encode()` keeps the 4096-byte base limit |
+| 8654 | Extended messages (up to 65535 bytes). `encode_message_with_limit()` and the per-message `encode_with_limit()` helpers (on `UpdateMessage`, `NotificationMessage`, and `RouteRefreshMessage`) encode against a caller-supplied size ceiling; the default `encode()` keeps the 4096-byte base limit |
 | 8669 | BGP Prefix-SID attribute (type 40): generic TLV framing validation with attribute-discard on malformed framing; values are retained opaquely |
 | 8950 | Extended next hop (IPv4 NLRI over IPv6 NH); optional acceptance of a link-local-primary `MP_REACH_NLRI` next-hop for unnumbered peers via `UpdateValidationOptions` |
 | 8955/8956 | FlowSpec: 13 component types, numeric/bitmask operators; VPN FlowSpec (SAFI 134, RFC 8955 §8) for both AFIs via `VpnFlowSpecRule`; IPv6 prefix offsets use the RFC 8956 pattern-length framing and reject invalid offset bounds; §4-compliant `NEXT_HOP` handling (the irrelevant-next-hop case is accepted, not rejected); `FlowSpecRule::validate_encoded_len` rejects rules above the 12-bit `MAX_FLOWSPEC_NLRI_RULE_LEN` (4095 bytes) before they reach the wire; the traffic-rate action helpers read negative, negative-zero, and NaN rates as zero without changing raw attribute bytes; `FlowSpecAction::TrafficAction::terminal` is the §7.3 Terminal Action bit as carried on the wire, so `true` means later FlowSpec rules are still evaluated and `false` means evaluation stops at this rule (the field documentation through `0.21.0` stated the reverse; encoding and decoding never changed) |
 | 9003 | Administrative Shutdown Communication (obsoletes RFC 8203) |
-| 9012 | BGP Encapsulation extended community (§4.1) — VXLAN sub-type used by EVPN encap |
+| 9012 | BGP Encapsulation extended community (§4.1) — VXLAN tunnel type (8) used by EVPN encap |
 | 9072 | Extended Optional Parameters Length for BGP OPEN: classic encoding through 255 optional-parameter octets, extended aggregate and per-parameter lengths above that boundary, and permissive extended-format receive at smaller lengths |
 | 9135 | EVPN integrated routing for IRB |
 | 9136 | EVPN Type 5: IP Prefix advertisement |

@@ -51,23 +51,24 @@ impl std::fmt::Display for Message {
     }
 }
 
-/// Decode a complete BGP message from a buffer.
+/// Decode one complete BGP message from the front of a buffer.
 ///
-/// The buffer must contain exactly one complete message (header + body).
+/// The buffer must contain at least the full declared message (header +
+/// body); trailing bytes are left untouched.
 /// [`peek_message_length`](crate::header::peek_message_length) reports
 /// the declared length as soon as the header is available. Wait for that
 /// many bytes, then split off the frame before calling this function.
 ///
 /// `max_message_len` is the negotiated maximum: 4096 normally, or 65535
-/// when Extended Messages (RFC 8654) has been negotiated. OPEN and KEEPALIVE
-/// are excluded from the extension and remain capped at 4096.
+/// when Extended Messages (RFC 8654) has been negotiated. OPEN stays capped
+/// at 4096 and KEEPALIVE must be exactly 19 bytes.
 ///
 /// Decoding can advance the buffer even on error.
 ///
 /// # Errors
 ///
-/// Returns a [`DecodeError`] if the header is malformed or the message body
-/// fails validation for its type.
+/// Returns a [`DecodeError`] if the header or body is incomplete, the header
+/// is malformed, or the message body fails validation for its type.
 pub fn decode_message(buf: &mut Bytes, max_message_len: u16) -> Result<Message, DecodeError> {
     let header = BgpHeader::decode(buf, max_message_len)?;
     let body_len = usize::from(header.length) - HEADER_LEN;
@@ -96,9 +97,12 @@ pub fn decode_message(buf: &mut Bytes, max_message_len: u16) -> Result<Message, 
     }
 }
 
-/// Encode a BGP message into a newly allocated `BytesMut`.
+/// Encode a BGP message into a newly allocated `BytesMut` using the standard
+/// 4096-byte BGP message limit.
 ///
 /// Returns the complete wire-format message including the 19-byte header.
+/// Use [`encode_message_with_limit`] for a negotiated Extended Messages
+/// ceiling (RFC 8654).
 ///
 /// # Errors
 ///
@@ -137,9 +141,9 @@ pub fn encode_message(msg: &Message) -> Result<BytesMut, EncodeError> {
 /// Encode a BGP message with a custom maximum message length.
 ///
 /// Same as [`encode_message`] but uses `max_message_len` for UPDATE,
-/// NOTIFICATION, and ROUTE-REFRESH size validation (RFC 8654 §3: Extended
-/// Messages apply to every message type except OPEN and KEEPALIVE, which
-/// always use the standard 4096-byte limit).
+/// NOTIFICATION, and ROUTE-REFRESH size validation (RFC 8654 §4: Extended
+/// Messages apply to every message type except OPEN and KEEPALIVE; OPEN
+/// stays capped at 4096 bytes and KEEPALIVE is always 19 bytes).
 ///
 /// # Errors
 ///
@@ -165,7 +169,7 @@ pub fn encode_message_with_limit(
             n.encode_with_limit(&mut buf, max_message_len)?;
         }
         Message::Open(o) => {
-            // RFC 8654 §3: OPEN is never extended — always 4096.
+            // RFC 8654 §4: OPEN is never extended — always 4096.
             o.encode(&mut buf)?;
         }
         Message::Update(u) => {
@@ -209,7 +213,7 @@ mod tests {
         assert_eq!(decoded, msg);
     }
 
-    // RFC 8654 §3: the extended limit applies to NOTIFICATION and
+    // RFC 8654 §4: the extended limit applies to NOTIFICATION and
     // ROUTE-REFRESH, not just UPDATE — and the standard 4096-byte limit
     // must still bound them when Extended Messages was not negotiated.
 
@@ -287,7 +291,7 @@ mod tests {
 
     #[test]
     fn open_never_uses_extended_limit() {
-        // RFC 8654 §3: OPEN is excluded from Extended Messages — an
+        // RFC 8654 §4: OPEN is excluded from Extended Messages — an
         // oversized OPEN must fail even with the extended limit.
         let msg = Message::Open(OpenMessage {
             version: BGP_VERSION,

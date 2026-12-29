@@ -10,7 +10,7 @@
 //! MP_REACH/MP_UNREACH dispatch in [`crate::attribute`] accepts SAFI 4
 //! and routes announce/withdraw NLRI (plain and RFC 7911 Add-Path forms)
 //! through this codec. Route identity is the IP prefix alone (RFC 8277
-//! §2.3 implicit-replace is per-prefix); the label stack is route data,
+//! §2.5 implicit-replace is per-prefix); the label stack is route data,
 //! matching the SAFI 128 decision.
 
 use std::fmt;
@@ -81,7 +81,7 @@ pub struct LabeledNlriEntry {
 
 impl LabeledNlri {
     /// Return the route-key identity for this NLRI: the prefix alone.
-    /// Labels are route data (RFC 8277 §2.3 implicit-replace is
+    /// Labels are route data (RFC 8277 §2.5 implicit-replace is
     /// per-prefix), matching the SAFI 128 VPN decision.
     #[must_use]
     pub const fn key(&self) -> Prefix {
@@ -124,8 +124,9 @@ impl LabeledNlri {
 }
 
 /// Decode announce-mode labeled-unicast NLRI bytes for the selected family
-/// (`MP_REACH_NLRI`, RFC 8277 §2.2): per entry, a one-octet bit length, a
-/// BOS-terminated label stack, then the prefix.
+/// (`MP_REACH_NLRI`, RFC 8277 §§2.2–2.3): per entry, a one-octet bit
+/// length, a BOS-terminated label stack, then the prefix. Host bits past
+/// the prefix length are masked off.
 ///
 /// # Errors
 ///
@@ -201,7 +202,7 @@ pub fn encode_labeled_nlri(
 /// BOS-terminated label stack instead. Ignoring reserved bits, 0x800000 and
 /// 0x000000 denote one field; other values are S-bit-walked like announce
 /// mode. Labels are ignored either way; decoded entries have an empty
-/// `labels` vec.
+/// `labels` vec. Host bits past the prefix length are masked off.
 ///
 /// # Errors
 ///
@@ -289,7 +290,8 @@ pub fn encode_labeled_withdraw_nlri(
 /// Decode Add-Path labeled-unicast NLRI bytes (RFC 7911 §3).
 ///
 /// Wire format per entry: `[4-byte path_id BE]` prepended to the ordinary
-/// RFC 8277 NLRI (`len | label stack | prefix`).
+/// RFC 8277 NLRI (`len | label stack | prefix`). Host bits past the prefix
+/// length are masked off.
 ///
 /// # Errors
 ///

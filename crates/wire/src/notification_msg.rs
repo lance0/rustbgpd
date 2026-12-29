@@ -6,6 +6,8 @@ use crate::header::{BgpHeader, MessageType};
 use crate::notification::NotificationCode;
 
 /// A decoded BGP NOTIFICATION message (RFC 4271 §4.5).
+///
+/// Unknown error codes are preserved via [`NotificationCode::Unknown`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationMessage {
     /// Error code identifying the type of error.
@@ -19,11 +21,12 @@ pub struct NotificationMessage {
 impl NotificationMessage {
     /// Decode a NOTIFICATION message body from a buffer.
     /// The header must already be consumed; `body_len` is
-    /// `header.length - HEADER_LEN`.
+    /// `header.length - HEADER_LEN`. `body_len` must be at least 2; any
+    /// remaining bytes become `data` without validation.
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::MalformedField`] if the body is too short, or
+    /// Returns [`DecodeError::MalformedField`] if `body_len` is less than 2, or
     /// [`DecodeError::Incomplete`] if the buffer has fewer bytes than `body_len`.
     pub fn decode(buf: &mut impl Buf, body_len: usize) -> Result<Self, DecodeError> {
         if body_len < 2 {
@@ -56,7 +59,7 @@ impl NotificationMessage {
     }
 
     /// Encode a NOTIFICATION message body into a buffer.
-    /// Does NOT write the header — call this after encoding the header.
+    /// Does NOT write the header and does not check the message length.
     pub fn encode_body(&self, buf: &mut impl BufMut) {
         buf.put_u8(self.code.as_u8());
         buf.put_u8(self.subcode);
@@ -74,9 +77,10 @@ impl NotificationMessage {
         self.encode_with_limit(buf, crate::constants::MAX_MESSAGE_LEN)
     }
 
-    /// Encode with a custom maximum message length. RFC 8654 §3: Extended
+    /// Encode with a custom maximum message length. RFC 8654 §4: Extended
     /// Messages apply to every message type except OPEN and KEEPALIVE, so a
     /// NOTIFICATION may use the extended 65535-byte limit when negotiated.
+    /// `max_message_len` is the total message length, including the header.
     ///
     /// # Errors
     ///

@@ -26,18 +26,24 @@ fn malformed(detail: String) -> DecodeError {
 /// next hop, plus the link-local address when the next hop is the 32-octet
 /// global + link-local pair (RFC 2545 §3).
 ///
-/// Two encodings are accepted, told apart by the first octet: a next-hop
-/// length is never 0, so a leading 0 can only be the high octet of AFI 1 or 2
-/// — the discriminator bgpdump, bgpkit-parser, and mrtparse also use.
+/// Two encodings are accepted, told apart by the first octet: the accepted
+/// next-hop lengths are 4, 16, and 32, so a leading 0 is treated as the high
+/// octet of a full-form AFI — the discriminator bgpdump, bgpkit-parser, and
+/// mrtparse also use.
 ///
 /// - Reduced form (RFC 6396 §4.3.4): next-hop length, next hop.
-/// - Full form (RFC 4760 §3): AFI, SAFI, next-hop length, next hop, and an
-///   optional single reserved octet whose value is ignored.
+/// - Full form (RFC 4760 §3): AFI, SAFI, next-hop length, next hop, and the
+///   reserved octet, which may be present or omitted here and whose value is
+///   ignored.
+///
+/// The 32-octet form returns its first 16 octets as the global next hop and
+/// its last 16 as the link-local address.
 ///
 /// Everything else is rejected: a next-hop length other than 4, 16, or 32; a
-/// truncated next hop; a full-form AFI that disagrees with the next-hop length
-/// (AFI 1 requires 4, AFI 2 requires 16 or 32); and any octets past the next
-/// hop beyond that one reserved octet.
+/// truncated next hop; a full-form AFI other than 1 (IPv4) or 2 (IPv6), or an
+/// AFI that disagrees with the next-hop length (AFI 1 requires 4, AFI 2
+/// requires 16 or 32); and any octets past the next hop beyond that one
+/// reserved octet.
 ///
 /// # Errors
 ///

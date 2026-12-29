@@ -21,6 +21,8 @@ pub enum Origin {
 }
 impl Origin {
     /// Create from a raw byte value.
+    ///
+    /// Returns `None` for values other than 0, 1, or 2.
     #[must_use]
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -31,6 +33,7 @@ impl Origin {
         }
     }
 }
+/// Format with the RFC 4271 names `IGP`, `EGP`, and `INCOMPLETE`.
 impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -61,12 +64,13 @@ pub struct Aggregator {
     pub asn: u32,
     /// BGP identifier of the speaker that formed the aggregate.
     pub router_id: Ipv4Addr,
-    /// Whether the received compatibility attribute carried the Partial bit.
+    /// Whether the received attribute carried the Partial bit.
     pub partial: bool,
 }
 impl AsPath {
-    /// Count the total number of ASNs in the path for best-path comparison.
-    /// `AS_SET` counts as 1 regardless of size (RFC 4271 §9.1.2.2).
+    /// Return the `AS_PATH` length used for best-path comparison: each
+    /// `AS_SEQUENCE` ASN counts as one, and each `AS_SET` segment counts as
+    /// one regardless of its size (RFC 4271 §9.1.2.2).
     #[must_use]
     pub fn len(&self) -> usize {
         self.segments
@@ -77,7 +81,8 @@ impl AsPath {
             })
             .sum()
     }
-    /// Returns `true` if the path has no segments.
+    /// Returns `true` if the path has no segments. A path containing an empty
+    /// segment is not empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
@@ -108,9 +113,9 @@ impl AsPath {
     }
     /// Extract the origin ASN from the `AS_PATH`.
     ///
-    /// The origin AS is the last ASN in the rightmost `AS_SEQUENCE` segment.
-    /// Returns `None` if the path has no `AS_SEQUENCE` segments or all
-    /// `AS_SEQUENCE` segments are empty.
+    /// The origin AS is the last ASN in the rightmost non-empty `AS_SEQUENCE`
+    /// segment. Returns `None` if the path has no non-empty `AS_SEQUENCE`
+    /// segment.
     #[must_use]
     pub fn origin_asn(&self) -> Option<u32> {
         self.segments.iter().rev().find_map(|seg| match seg {
@@ -144,7 +149,9 @@ impl AsPath {
     /// `AS_SET` segments produce `{ASN1 ASN2}` (curly braces, space-separated).
     /// Multiple segments are space-separated.
     ///
-    /// Examples: `"65001 65002"`, `"65001 {65003 65004}"`, `""` (empty path).
+    /// Empty `AS_SEQUENCE` segments contribute nothing, and an empty
+    /// `AS_SET` renders as `{}`. Examples: `"65001 65002"`,
+    /// `"65001 {65003 65004}"`, `""` (empty path).
     #[must_use]
     pub fn to_aspath_string(&self) -> String {
         let mut parts = Vec::new();
@@ -166,7 +173,7 @@ impl AsPath {
 }
 /// Returns `true` if the given ASN falls in a private-use range.
 ///
-/// Private ranges (RFC 5398 + RFC 6996):
+/// Private-use ranges (RFC 6996 §5):
 /// - 16-bit: 64512–65534
 /// - 32-bit: 4200000000–4294967294
 #[must_use]
@@ -196,7 +203,8 @@ pub struct MpReachNlri {
     /// second IPv6 address for inspection. Validation and encoding require
     /// that address to be in `fe80::/10`.
     pub link_local_next_hop: Option<Ipv6Addr>,
-    /// Announced NLRI entries.
+    /// IPv4/IPv6 unicast NLRI entries announced. Empty for families carried
+    /// in the family-specific vectors below.
     pub announced: Vec<NlriEntry>,
     /// `FlowSpec` NLRI rules (RFC 8955). Populated only when `safi == FlowSpec`.
     pub flowspec_announced: Vec<crate::flowspec::FlowSpecRule>,
@@ -212,7 +220,7 @@ pub struct MpReachNlri {
     /// for SAFI 4. Carries an RFC 7911 Add-Path path ID per entry; for
     /// non-Add-Path peers, `path_id` is always 0.
     pub labeled_announced: Vec<crate::labeled::LabeledNlriEntry>,
-    /// RT-Constrain NLRI entries (RFC 4684). Populated only for SAFI 132.
+    /// RT-Constrain NLRI entries (RFC 4684). Populated only for IPv4 SAFI 132.
     pub rtc_announced: Vec<crate::rtc::RtcNlri>,
     /// VPN `FlowSpec` NLRI rules (RFC 8955 §8 / RFC 8956). Populated only
     /// for AFI 1/2 / SAFI 134.
@@ -228,7 +236,8 @@ pub struct MpUnreachNlri {
     pub afi: Afi,
     /// Sub-address family.
     pub safi: Safi,
-    /// Withdrawn NLRI entries.
+    /// IPv4/IPv6 unicast NLRI entries withdrawn. Empty for families carried
+    /// in the family-specific vectors below.
     pub withdrawn: Vec<NlriEntry>,
     /// `FlowSpec` NLRI rules withdrawn (RFC 8955). Populated only when `safi == FlowSpec`.
     pub flowspec_withdrawn: Vec<crate::flowspec::FlowSpecRule>,
@@ -244,7 +253,7 @@ pub struct MpUnreachNlri {
     /// Populated only for SAFI 4. Carries an RFC 7911 Add-Path path ID per
     /// entry; for non-Add-Path peers, `path_id` is always 0.
     pub labeled_withdrawn: Vec<crate::labeled::LabeledNlriEntry>,
-    /// RT-Constrain NLRI entries withdrawn (RFC 4684). Populated only for SAFI 132.
+    /// RT-Constrain NLRI entries withdrawn (RFC 4684). Populated only for IPv4 SAFI 132.
     pub rtc_withdrawn: Vec<crate::rtc::RtcNlri>,
     /// VPN `FlowSpec` NLRI rules withdrawn (RFC 8955 §8). Populated only for
     /// AFI 1/2 / SAFI 134.
@@ -300,7 +309,7 @@ fn unsupported_mp_nlri_family(attribute: &'static str, afi: Afi, safi: Safi) -> 
 /// RFC 4360 Extended Community — 8-byte value stored as `u64`.
 ///
 /// Wire layout: type (1) + sub-type (1) + value (6).
-/// Bit 6 of the type byte: 0 = transitive, 1 = non-transitive.
+/// Bit 6 of the type byte (0x40): 0 = transitive, 1 = non-transitive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExtendedCommunity(u64);
 /// Decoded DF Election Extended Community (RFC 8584 / RFC 9785).
@@ -310,8 +319,9 @@ pub struct DfElectionExtendedCommunity {
     pub algorithm_id: u8,
     /// Two-octet capability bitmap.
     pub capabilities: u16,
-    /// DF Preference. Defined only for RFC 9785 preference algorithms;
-    /// `None` for DefaultModulo/HRW where the trailing bytes are reserved.
+    /// DF Preference, `Some` only for the RFC 9785 highest-preference and
+    /// lowest-preference algorithms (IDs 2 and 3). `None` for
+    /// DefaultModulo/HRW where the trailing bytes are reserved.
     pub preference: Option<u16>,
 }
 impl ExtendedCommunity {
@@ -359,14 +369,18 @@ impl ExtendedCommunity {
     }
     /// Decode as Route Target (sub-type 0x02).
     ///
-    /// Returns `(global_admin, local_admin)` as raw u32 values. The
-    /// interpretation of `global_admin` depends on the type byte:
-    /// - Type 0x00 (2-octet AS specific): global = ASN (fits u16), local = u32
-    /// - Type 0x01 (IPv4 address specific): global = IPv4 addr as u32, local = u16
-    /// - Type 0x02 (4-octet AS specific): global = ASN (u32), local = u16
+    /// Returns `(global_admin, local_admin)` as raw u32 values. Accepted type
+    /// bytes are 0x00, 0x01, and 0x02 (2-octet AS, IPv4 address, 4-octet AS)
+    /// and their non-transitive forms 0x40, 0x41, and 0x42. The interpretation
+    /// of `global_admin` depends on the type byte:
+    /// - 0x00 / 0x40 (2-octet AS specific): global = ASN (fits u16), local = u32
+    /// - 0x01 / 0x41 (IPv4 address specific): global = IPv4 addr as u32, local = u16
+    /// - 0x02 / 0x42 (4-octet AS specific): global = ASN (u32), local = u16
     ///
-    /// Callers that need to distinguish these encodings (e.g. for display as
-    /// `RT:192.0.2.1:100` vs `RT:65001:100`) must also check [`type_byte()`](Self::type_byte).
+    /// Returns `None` for any other subtype or type byte. Callers that need to
+    /// distinguish these encodings (e.g. for display as `RT:192.0.2.1:100` vs
+    /// `RT:65001:100`) must also check [`type_byte()`](Self::type_byte()) with
+    /// the non-transitive bit `0x40` masked off.
     #[must_use]
     pub fn route_target(self) -> Option<(u32, u32)> {
         if self.subtype() != 0x02 {
@@ -376,10 +390,12 @@ impl ExtendedCommunity {
     }
     /// Decode as Route Origin (sub-type 0x03).
     ///
-    /// Same layout as [`route_target()`](Self::route_target) — returns raw
-    /// `(global_admin, local_admin)` with the same type-byte-dependent
-    /// interpretation. Check [`type_byte()`](Self::type_byte) to distinguish
-    /// 2-octet AS, IPv4-address, and 4-octet AS encodings.
+    /// Uses the same type-byte layouts and non-transitive forms as
+    /// [`route_target()`](Self::route_target) and returns raw
+    /// `(global_admin, local_admin)`. Returns `None` for any other subtype or
+    /// unrecognized type byte; check [`type_byte()`](Self::type_byte()) with
+    /// `0x40` masked off to distinguish 2-octet AS, IPv4-address, and 4-octet
+    /// AS encodings.
     #[must_use]
     pub fn route_origin(self) -> Option<(u32, u32)> {
         if self.subtype() != 0x03 {
@@ -404,7 +420,8 @@ impl ExtendedCommunity {
     /// and Juniper all emit zeros in practice; rejecting non-zero reserves
     /// would break interop in the rare case an unknown implementation
     /// re-purposes those bytes. Consumers should treat the returned
-    /// `tunnel_type` as the semantic signal.
+    /// `tunnel_type` as the semantic signal. Returns `None` for any other
+    /// type or subtype.
     #[must_use]
     pub fn as_bgp_encapsulation(self) -> Option<u16> {
         if self.type_byte() != 0x03 || self.subtype() != 0x0C {
@@ -427,7 +444,8 @@ impl ExtendedCommunity {
     ///
     /// Returns `(sticky, sequence_number)`. The sticky bit (bit 0 of the
     /// flags byte) marks the MAC as non-movable; receivers must not displace
-    /// a sticky MAC with a higher-sequence non-sticky advertisement.
+    /// a sticky MAC with a higher-sequence non-sticky advertisement. Returns
+    /// `None` for any other type or subtype.
     #[must_use]
     pub fn as_mac_mobility(self) -> Option<(bool, u32)> {
         if self.type_byte() != 0x06 || self.subtype() != 0x00 {
@@ -450,7 +468,8 @@ impl ExtendedCommunity {
     /// Type 0x06, subtype 0x01.
     ///
     /// Returns `(single_active, label)`. The single-active flag (bit 0 of
-    /// the flags byte) signals single-active multi-homing mode.
+    /// the flags byte) signals single-active multi-homing mode. Returns
+    /// `None` for any other type or subtype.
     #[must_use]
     pub fn as_esi_label(self) -> Option<(bool, u32)> {
         if self.type_byte() != 0x06 || self.subtype() != 0x01 {
@@ -488,7 +507,7 @@ impl ExtendedCommunity {
     /// Type 0x06, subtype 0x02.
     ///
     /// Returns the 6-byte MAC address that serves as the import target for
-    /// Type 4 ES routes.
+    /// Type 4 ES routes. Returns `None` for any other type or subtype.
     #[must_use]
     pub fn as_es_import_rt(self) -> Option<[u8; 6]> {
         if self.type_byte() != 0x06 || self.subtype() != 0x02 {
@@ -503,7 +522,8 @@ impl ExtendedCommunity {
         Self(raw)
     }
     /// Decode as DF Election Extended Community (RFC 8584 §2.2,
-    /// updated by RFC 9785 §3). Type 0x06, subtype 0x06.
+    /// updated by RFC 9785 §3). Type 0x06, subtype 0x06. Returns `None` for
+    /// any other type or subtype.
     #[must_use]
     pub fn as_df_election(self) -> Option<DfElectionExtendedCommunity> {
         if self.type_byte() != 0x06 || self.subtype() != 0x06 {
@@ -539,7 +559,8 @@ impl ExtendedCommunity {
     /// Decode as Link Bandwidth Extended Community (RFC 10005 §2): transitive
     /// or non-transitive two-octet-AS-specific, exact type `0x00` or `0x40`,
     /// subtype `0x04`. Returns the raw `(asn, bytes_per_sec)` payload; receiver
-    /// policy is applied by the consumer.
+    /// policy is applied by the consumer. Returns `None` for any other type or
+    /// subtype.
     #[must_use]
     pub fn as_link_bandwidth(self) -> Option<(u16, f32)> {
         if !matches!(self.type_byte(), 0x00 | 0x40) || self.subtype() != 0x04 {
@@ -560,10 +581,11 @@ impl ExtendedCommunity {
         let raw = u64::from_be_bytes([0x40, 0x04, a[0], a[1], bw[0], bw[1], bw[2], bw[3]]);
         Self(raw)
     }
-    /// Decode as Router MAC Extended Community (RFC 9135 §4.1).
+    /// Decode as Router MAC Extended Community (RFC 9135 §8.1).
     /// Type 0x06, subtype 0x03.
     ///
-    /// Returns the 6-byte router MAC used for symmetric IRB.
+    /// Returns the 6-byte router MAC used for symmetric IRB, or `None` for any
+    /// other type or subtype.
     #[must_use]
     pub fn as_router_mac(self) -> Option<[u8; 6]> {
         if self.type_byte() != 0x06 || self.subtype() != 0x03 {
@@ -571,7 +593,7 @@ impl ExtendedCommunity {
         }
         Some(self.value_bytes())
     }
-    /// Construct a Router MAC Extended Community (RFC 9135 §4.1).
+    /// Construct a Router MAC Extended Community (RFC 9135 §8.1).
     #[must_use]
     pub fn router_mac(mac: [u8; 6]) -> Self {
         let raw = u64::from_be_bytes([0x06, 0x03, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
@@ -583,7 +605,8 @@ impl ExtendedCommunity {
     /// senders. rustbgpd is deliberately stricter than the RFC's "ignored by
     /// the receivers": advertisements with non-zero value bytes are treated
     /// as non-matches rather than silently accepted — downstream policy and
-    /// validation consumers treat this accessor as semantic truth.
+    /// validation consumers treat this accessor as semantic truth. Returns
+    /// `false` for any other type or subtype.
     #[must_use]
     pub fn as_default_gateway(self) -> bool {
         self.type_byte() == 0x03 && self.subtype() == 0x0D && self.value_bytes() == [0u8; 6]
@@ -622,6 +645,9 @@ impl ExtendedCommunity {
         }
     }
 }
+/// Format known origin-validation states as `OV_VALID`, `OV_NOT_FOUND`, and
+/// `OV_INVALID`; route targets and origins as `RT:`/`RO:` (IPv4 text for
+/// IPv4-address-specific types); everything else as `0x` plus 16 hex digits.
 impl fmt::Display for ExtendedCommunity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // RFC 8097 origin-validation states render by their well-known
@@ -706,8 +732,10 @@ impl fmt::Display for LargeCommunity {
 }
 /// A known path attribute or raw preserved bytes.
 ///
-/// Known attributes are decoded into typed variants. Unknown attributes
-/// are preserved as `RawAttribute` for pass-through with the Partial bit.
+/// Known attributes are decoded into typed variants. Unrecognized attributes
+/// are preserved as `RawAttribute` for pass-through except optional
+/// non-transitive ones, which are ignored; on re-advertisement, optional
+/// transitive attributes gain the Partial bit.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PathAttribute {
@@ -719,7 +747,8 @@ pub enum PathAttribute {
     Aggregator(Aggregator),
     /// RFC 4271 §5.1.6 `ATOMIC_AGGREGATE` (type 6): well-known discretionary,
     /// zero-length. A speaker that aggregates sets it; a speaker propagating
-    /// a route that carries it must not remove it (§9.1.4).
+    /// a route that carries it SHOULD NOT remove it and MUST NOT advertise a
+    /// more specific NLRI (§5.1.6).
     AtomicAggregate,
     /// `NEXT_HOP` attribute (type 3).
     NextHop(Ipv4Addr),
@@ -806,9 +835,11 @@ impl PathAttribute {
             Self::Unknown(raw) => raw.type_code,
         }
     }
-    /// Return the base flags for encoding. Typed attributes do not retain
-    /// the received Extended Length bit; the encoder sets it as needed.
-    /// `Unknown` preserves the raw flags, including Extended Length.
+    /// Return the attribute flags. Partial is included when retained
+    /// (`Aggregator::partial` or a `*Partial` variant), and typed attributes do
+    /// not report Extended Length. `Unknown` returns the stored flags; the
+    /// encoder clears the unused low bits, sets Extended Length when needed,
+    /// and sets Partial on optional transitive ones.
     #[must_use]
     pub fn flags(&self) -> u8 {
         match self {
@@ -850,6 +881,7 @@ impl PathAttribute {
     }
 
     /// RFC 1997 community values, independent of the received Partial bit.
+    /// Returns `None` for any other variant.
     #[inline]
     #[must_use]
     pub fn communities(&self) -> Option<&[u32]> {
@@ -860,7 +892,8 @@ impl PathAttribute {
     }
 
     /// Mutable RFC 1997 community values, preserving the typed variant and
-    /// therefore the received Partial bit.
+    /// therefore the received Partial bit. Returns `None` for any other
+    /// variant.
     #[inline]
     pub fn communities_mut(&mut self) -> Option<&mut Vec<u32>> {
         match self {
@@ -869,7 +902,8 @@ impl PathAttribute {
         }
     }
 
-    /// RFC 4360 extended-community values, independent of Partial.
+    /// RFC 4360 extended-community values, independent of Partial. Returns
+    /// `None` for any other variant.
     #[inline]
     #[must_use]
     pub fn extended_communities(&self) -> Option<&[ExtendedCommunity]> {
@@ -881,7 +915,8 @@ impl PathAttribute {
         }
     }
 
-    /// Mutable RFC 4360 extended-community values, preserving Partial.
+    /// Mutable RFC 4360 extended-community values, preserving Partial. Returns
+    /// `None` for any other variant.
     #[inline]
     pub fn extended_communities_mut(&mut self) -> Option<&mut Vec<ExtendedCommunity>> {
         match self {
@@ -892,7 +927,8 @@ impl PathAttribute {
         }
     }
 
-    /// RFC 5701 twenty-octet community values, independent of Partial.
+    /// RFC 5701 twenty-octet community values, independent of Partial. Returns
+    /// `None` for any other variant.
     #[inline]
     #[must_use]
     pub fn ipv6_extended_communities(&self) -> Option<&[Ipv6ExtendedCommunity]> {
@@ -903,7 +939,8 @@ impl PathAttribute {
         }
     }
 
-    /// RFC 8092 large-community values, independent of Partial.
+    /// RFC 8092 large-community values, independent of Partial. Returns `None`
+    /// for any other variant.
     #[inline]
     #[must_use]
     pub fn large_communities(&self) -> Option<&[LargeCommunity]> {
@@ -913,7 +950,8 @@ impl PathAttribute {
         }
     }
 
-    /// Mutable RFC 8092 large-community values, preserving Partial.
+    /// Mutable RFC 8092 large-community values, preserving Partial. Returns
+    /// `None` for any other variant.
     #[inline]
     pub fn large_communities_mut(&mut self) -> Option<&mut Vec<LargeCommunity>> {
         match self {
@@ -922,7 +960,8 @@ impl PathAttribute {
         }
     }
 
-    /// RFC 9234 Only-to-Customer ASN, independent of Partial.
+    /// RFC 9234 Only-to-Customer ASN, independent of Partial. Returns `None`
+    /// for any other variant.
     #[inline]
     #[must_use]
     pub fn only_to_customer(&self) -> Option<u32> {
@@ -932,7 +971,8 @@ impl PathAttribute {
         }
     }
 
-    /// RFC 6514 PMSI Tunnel value, independent of Partial.
+    /// RFC 6514 PMSI Tunnel value, independent of Partial. Returns `None` for
+    /// any other variant.
     #[inline]
     #[must_use]
     pub fn pmsi_tunnel(&self) -> Option<&crate::pmsi::PmsiTunnel> {
@@ -945,9 +985,9 @@ impl PathAttribute {
 /// Raw attribute preserved for pass-through (RFC 4271 §5).
 ///
 /// Unknown optional transitive attributes are preserved and gain the Partial
-/// bit (0x20) on re-advertisement. Unknown optional non-transitive attributes
-/// are ignored by the decoders and defensive encoder; known non-transitive
-/// attributes use their typed variants.
+/// bit (0x20) on re-advertisement. Unknown or unsupported optional
+/// non-transitive attributes are ignored by the decoders and defensive
+/// encoder; recognized attributes with a typed variant use that variant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RawAttribute {
     /// Attribute flags byte (optional, transitive, partial, extended-length).
@@ -1005,6 +1045,15 @@ fn dedup_large_communities(communities: &mut Vec<LargeCommunity>) {
 /// The Extended Length flag determines 1-byte vs 2-byte length.
 ///
 /// `four_octet_as` controls whether AS numbers in `AS_PATH` are 2 or 4 bytes.
+/// `add_path_families` lists the `(AFI, SAFI)` pairs negotiated for RFC 7911
+/// Add-Path; matching unicast, VPN, and labeled-unicast NLRI decode a 4-byte
+/// path ID, while BGP-LS and RT-Constrain reject Add-Path families.
+///
+/// An empty `buf` returns an empty list. Unknown or unsupported optional
+/// non-transitive attributes and unrecognized EVPN NLRI types are omitted;
+/// RFC 6793 `AS4_PATH`/`AS4_AGGREGATOR` attributes are folded into the
+/// canonical path and aggregator; duplicate large communities are collapsed
+/// to first-seen order.
 ///
 /// # Errors
 ///
@@ -1017,10 +1066,13 @@ pub fn decode_path_attributes(
     Ok(decode_path_attributes_counted(buf, four_octet_as, add_path_families)?.0)
 }
 
-/// Like [`decode_path_attributes`] but also returns the number of BGP-LS NLRIs
-/// dropped for noncanonical descriptors (RFC 9552). The count lets the
-/// session layer observe an otherwise-silent recoverable discard; it never
-/// includes fatal framing/length errors, which still surface as `Err`.
+/// Like [`decode_path_attributes`] but also returns the number of known
+/// BGP-LS NLRIs dropped for noncanonical descriptors (RFC 9552 §8.2.2) from
+/// both `MP_REACH_NLRI` and `MP_UNREACH_NLRI`. The count lets the session
+/// layer observe an otherwise-silent recoverable discard; it never includes
+/// fatal framing/length errors, which still surface as `Err`.
+///
+/// Parameters and normalization follow [`decode_path_attributes`].
 ///
 /// # Errors
 ///
@@ -1166,7 +1218,8 @@ pub struct RevisedAttributeDecode {
     /// may be retained here for observation alongside its treat-as-withdraw
     /// disposition.
     pub attributes: Vec<PathAttribute>,
-    /// BGP-LS NLRIs dropped for noncanonical descriptors (RFC 9552).
+    /// BGP-LS NLRIs dropped for noncanonical descriptors (RFC 9552 §8.2.2)
+    /// across all MP attributes.
     pub bgpls_nlri_discarded: u32,
     /// Malformed attributes recovered without aborting the decode, each with
     /// its RFC 7606 disposition. Empty means the UPDATE was clean.
@@ -1174,25 +1227,24 @@ pub struct RevisedAttributeDecode {
     /// A duplicated attribute type contributes at most one record per cause
     /// (duplicate, prohibited AS-set, AS 0), however often it repeats.
     pub malformed: Vec<MalformedAttribute>,
-    /// Discarded duplicate occurrences represented by an earlier duplicate
-    /// record of the same type rather than by a record of their own. When
-    /// every cause is attribute-discard, `malformed.len() +
-    /// coalesced_duplicates` is the number of discarded occurrences.
+    /// Later duplicate occurrences of a type that already has a duplicate
+    /// record, counted instead of recorded individually.
     pub coalesced_duplicates: u32,
 }
 /// Decode path attributes with RFC 7606 revised error handling.
 ///
-/// Unlike [`decode_path_attributes`], a malformed attribute does not abort
-/// the decode: the offending attribute is isolated (its length field is
-/// self-consistent, so the remaining attributes can still be located) and
-/// recorded in [`RevisedAttributeDecode::malformed`] with its RFC 7606 §7
+/// Unlike [`decode_path_attributes`], a malformed attribute value whose
+/// framing is intact does not abort the decode: the offending attribute is
+/// isolated and the remaining attributes are still located, with the error
+/// recorded in [`RevisedAttributeDecode::malformed`] and its RFC 7606 §7
 /// disposition. The caller applies the strongest recorded disposition
 /// (§3 (h)).
 ///
-/// Differences from the legacy decoder, all per RFC 7606:
+/// Differences from the legacy decoder, all per RFC 7606 unless noted:
 ///
 /// - §3 (g): a duplicate attribute type keeps the first occurrence and
-///   discards the rest; duplicate `MP_REACH_NLRI`/`MP_UNREACH_NLRI` is fatal.
+///   discards the rest (a duplicate `COMMUNITY_CONTAINER` is
+///   treat-as-withdraw); duplicate `MP_REACH_NLRI`/`MP_UNREACH_NLRI` is fatal.
 /// - §4: an attribute whose length overruns the section is treat-as-withdraw
 ///   (the NLRI field was already located from the UPDATE section lengths),
 ///   and attribute parsing stops. A visible `MP_REACH_NLRI` or
@@ -1202,19 +1254,24 @@ pub struct RevisedAttributeDecode {
 ///   with a length other than 6/8 (by the 4-octet-AS negotiation) are
 ///   attribute-discard. The legacy decoder surfaces both length errors as
 ///   `DecodeError` instead.
+/// - RFC 9252 §7: a malformed recognized `SRv6` Service TLV in `PREFIX_SID` is
+///   treat-as-withdraw, stronger than the generic RFC 8669 §6 attribute
+///   discard.
 /// - RFC 9552 §8.2.2: malformed TLV framing inside Attribute 29 is
 ///   attribute-discard; the attribute is omitted while the NLRI remains
 ///   available to the caller.
 ///
-/// `is_ibgp` selects the internal-neighbor branch of
+/// `four_octet_as` controls whether AS numbers in `AS_PATH`/`AGGREGATOR` are
+/// 2 or 4 bytes; `add_path_families` lists the `(AFI, SAFI)` pairs negotiated
+/// for RFC 7911 Add-Path. `is_ibgp` selects the internal-neighbor branch of
 /// [`malformed_attr_disposition`] for `LOCAL_PREF` / `ORIGINATOR_ID` /
 /// `CLUSTER_LIST`.
 ///
 /// # Errors
 ///
 /// Returns `Err` only for session-reset-class problems: a malformed or
-/// duplicated `MP_REACH_NLRI`/`MP_UNREACH_NLRI` (§7.11 — the NLRI cannot be
-/// reliably located).
+/// duplicated `MP_REACH_NLRI`/`MP_UNREACH_NLRI` (§7.11/§7.12 and §3 (j) —
+/// the NLRI cannot be reliably located).
 pub fn decode_path_attributes_revised(
     buf: &[u8],
     four_octet_as: bool,
@@ -3330,8 +3387,16 @@ fn encode_vpn_mp_next_hop(mp: &MpReachNlri, buf: &mut Vec<u8>) {
 ///
 /// `four_octet_as` controls whether AS numbers in `AS_PATH` are 2 or 4 bytes.
 ///
-/// When `add_path_mp` is true, `MP_REACH_NLRI` and `MP_UNREACH_NLRI` NLRI
-/// entries include 4-byte path IDs per RFC 7911.
+/// When `add_path_mp` is true, IPv4/IPv6 unicast, VPNv4/VPNv6, and
+/// IPv4/IPv6 labeled-unicast `MP_REACH_NLRI`/`MP_UNREACH_NLRI` entries
+/// include 4-byte path IDs per RFC 7911. `FlowSpec`, EVPN, BGP-LS, and
+/// RT-Constrain entries do not carry path IDs.
+///
+/// Unknown optional non-transitive attributes, assigned optional
+/// non-transitive attributes without a typed codec, and raw
+/// `AS4_PATH`/`AS4_AGGREGATOR` sidecars are omitted; RFC 6793 compatibility
+/// sidecars are synthesized from canonical `AS_PATH` and `AGGREGATOR` when
+/// needed. Duplicate large communities are encoded once in first-seen order.
 ///
 /// # Errors
 ///

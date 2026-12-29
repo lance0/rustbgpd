@@ -37,7 +37,8 @@ long-lived graceful restart, extended messages, Extended Next Hop, BGP Role,
 Outbound Route Filtering, Enhanced Route Refresh, and experimental Link-Local
 Next Hop) is handled during OPEN exchange. Paths-Limit is applied
 only to matching negotiated Add-Path send families; negotiated state exposes
-the peer-advertised and effective family-local limits.
+the peer-advertised limits (`peer_paths_limits`) and the effective limits for
+negotiated send families (`effective_add_path_send_limits`).
 
 ## Compatibility
 
@@ -82,8 +83,8 @@ wire decode results to its callers, so also read the
   limit, defaulting to `0` (disabled); the OPEN advertises it only when
   Add-Path receive is enabled
 - **`PeerConfig::min_hold_time`** — minimum hold time accepted from the peer
-  (`Option<u16>`, default `None`); when configured, an OPEN proposing a lower
-  or zero hold time is rejected with Unacceptable Hold Time
+  (`Option<u16>`, default `None`); when set to a non-zero value, an OPEN
+  proposing a lower or zero hold time is rejected with Unacceptable Hold Time
 - **`PeerConfig::required_families`** — configured families whose negotiation
   is mandatory (`Vec<(Afi, Safi)>`, default empty); an OPEN missing any of
   them is rejected with Unsupported Capability, and an empty list preserves

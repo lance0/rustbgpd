@@ -8,20 +8,33 @@ use rustbgpd_wire::{Afi, DecodeError, NotificationMessage, OpenMessage, Safi};
 #[non_exhaustive]
 pub enum Event {
     // ── Admin ──────────────────────────────────────────
-    /// Operator requests the session be started.
+    /// Operator requests the session be started. Ignored outside `Idle`.
     ManualStart,
     /// Operator requests the session be torn down.
-    /// Optional reason is included in the Cease NOTIFICATION data (RFC 9003).
+    ///
+    /// In `OpenSent`, `OpenConfirm`, and `Established`, sends Cease/2
+    /// (`Administrative Shutdown`) with `reason` in the data field; in
+    /// `Connect` and `Active` tears down silently, and in `Idle` is ignored.
     ManualStop {
-        /// Optional shutdown reason for RFC 9003 Cease NOTIFICATION.
+        /// Optional pre-encoded RFC 9003 Shutdown Communication data
+        /// (including its length octet) carried in Cease/2.
         reason: Option<Bytes>,
     },
     /// Configuration reset that must purge routes retained by Graceful Restart.
+    ///
+    /// Emits `Action::SessionDown` in every state; in `OpenSent`,
+    /// `OpenConfirm`, and `Established` it also sends Cease/4
+    /// (`Administrative Reset`) with `reason` in the data field.
     AdministrativeReset {
-        /// RFC 9003 shutdown communication carried in Cease/4.
+        /// Optional pre-encoded RFC 9003 Shutdown Communication data
+        /// (including its length octet) carried in Cease/4.
         reason: Option<Bytes>,
     },
     /// A genuine BFD Down transition requests session teardown (RFC 9384).
+    ///
+    /// In `OpenSent`, `OpenConfirm`, and `Established`, sends Cease/10
+    /// (`BFD Down`); in `Connect` and `Active` tears down silently, and in
+    /// `Idle` is ignored.
     BfdDown,
 
     // ── Timer ─────────────────────────────────────────
@@ -56,7 +69,8 @@ pub enum Event {
         /// Subsequent address family identifier.
         safi: Safi,
     },
-    /// UPDATE validation failed — send NOTIFICATION and tear down.
+    /// UPDATE validation failed — in `Established`, send the enclosed
+    /// NOTIFICATION and tear down.
     UpdateValidationError(NotificationMessage),
     /// The wire decoder failed to parse an incoming message.
     DecodeError(DecodeError),

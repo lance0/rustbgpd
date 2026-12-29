@@ -2,7 +2,7 @@
 //!
 //! VRP table management, ASPA table management, RTR protocol (RFC 8210)
 //! client, and multi-cache aggregation for RPKI origin validation (RFC 6811)
-//! and ASPA path verification (draft-ietf-sidrops-aspa-verification).
+//! and ASPA path verification (draft-ietf-sidrops-aspa-verification-34).
 //!
 //! # Components
 //!
@@ -39,7 +39,9 @@
 //!   dropped when a full replacement completes, when the expire
 //!   interval passes without a fresh End of Data, or at once after a
 //!   corrupt Prefix PDU, a conflicting session ID in an unsolicited or
-//!   duplicate response, or a fatal Error Report from the cache.
+//!   duplicate response, or a fatal Error Report from the cache. A changed
+//!   session ID in the answer to a Serial Query, or Error Report code 0, keeps
+//!   the held data until a Reset Query replaces it or it expires.
 //! - **ASPA (v2)** — 8210bis replacement semantics: an announce replaces
 //!   the customer ASN's entire provider set; a withdraw (empty provider
 //!   set on the wire) removes the customer ASN.
@@ -128,9 +130,11 @@ pub fn rpki_origin(path: Option<&rustbgpd_wire::AsPath>, own_as: Option<u32>) ->
 /// keeps its own copy as the authoritative backstop.
 #[derive(Debug, Clone, Default)]
 pub struct ValidationSnapshot {
-    /// Current VRP table for origin validation (RFC 6811).
+    /// Current VRP table for origin validation (RFC 6811); `None` means no
+    /// table is loaded.
     pub vrp_table: Option<Arc<VrpTable>>,
-    /// Current ASPA table for path verification.
+    /// Current ASPA table for path verification; `None` means no table is
+    /// loaded.
     pub aspa_table: Option<Arc<AspaTable>>,
 }
 
@@ -165,7 +169,7 @@ impl ValidationSnapshot {
     /// computed from an unrelated AS path.
     ///
     /// Returns `Unknown` if no ASPA table is loaded or no `AS_PATH` is
-    /// present.
+    /// present. A present but empty `AS_PATH` is `Invalid`.
     #[must_use]
     pub fn validate_aspa(
         &self,
@@ -177,6 +181,9 @@ impl ValidationSnapshot {
     }
 
     /// Detailed form of [`Self::validate_aspa`] for bounded diagnostics.
+    ///
+    /// Returns the same verdict as [`Self::validate_aspa`], plus the first
+    /// proven `NotProviderPlus` hop when an `Invalid` verdict comes from one.
     #[must_use]
     pub fn validate_aspa_detailed(
         &self,

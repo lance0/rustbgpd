@@ -22,6 +22,10 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   consumer could use the new VRPs with the old ASPAs, a pair that never
   existed. Install both halves in one step. A manager now also reports ASPA
   changes even if you use only VRPs; ignore `aspas` if you do not use them.
+  To upgrade, replace
+  `VrpManager::new(attachment, vrp_tx).with_aspa_tx(aspa_tx)` with
+  `VrpManager::new(attachment, tx)`, and read `vrps` and `aspas` from each
+  update.
 - `VrpManager` logs a panic in an observer as `VRP manager observer panicked;
   keeping the applied state`. Before, it logged that it continued with its
   state as before the message, although the message was already applied.

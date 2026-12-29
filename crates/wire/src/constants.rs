@@ -201,13 +201,16 @@ pub mod attr_type {
 
 /// Path attribute flag bits (RFC 4271 §4.3).
 pub mod attr_flags {
-    /// Bit 7: attribute is optional (vs. well-known).
+    /// High-order bit (RFC 4271 bit 0, `0x80`): attribute is optional
+    /// (vs. well-known).
     pub const OPTIONAL: u8 = 0x80;
-    /// Bit 6: attribute is transitive.
+    /// Second high-order bit (RFC 4271 bit 1, `0x40`): attribute is transitive.
     pub const TRANSITIVE: u8 = 0x40;
-    /// Bit 5: attribute is partial (incomplete transitive).
+    /// Third high-order bit (RFC 4271 bit 2, `0x20`): attribute is partial
+    /// (incomplete transitive).
     pub const PARTIAL: u8 = 0x20;
-    /// Bit 4: attribute length is 2 bytes (vs. 1 byte).
+    /// Fourth high-order bit (RFC 4271 bit 3, `0x10`): attribute length is
+    /// 2 bytes (vs. 1 byte).
     pub const EXTENDED_LENGTH: u8 = 0x10;
 }
 

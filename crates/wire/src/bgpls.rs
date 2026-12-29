@@ -1,9 +1,8 @@
-//! BGP-LS NLRI codec (RFC 9552).
+//! BGP-LS NLRI and TLV codec (RFC 9552).
 //!
-//! The daemon's ADR-0077 receive/API slice uses this module from
-//! `MP_REACH_NLRI` / `MP_UNREACH_NLRI` dispatch while keeping BGP-LS objects
-//! opaque. Reflection/export and local topology production are separate daemon
-//! features, not wire-crate behavior.
+//! Decodes and encodes Link-State NLRIs for AFI 16388 / SAFI 71 and BGP-LS VPN
+//! NLRIs for SAFI 72, plus TLV sequences. Unknown NLRI types, unknown TLVs, and
+//! TLV values are preserved as opaque bytes.
 
 use bytes::Bytes;
 use std::fmt::Write as _;
@@ -107,6 +106,9 @@ pub struct BgpLsNlri {
 impl BgpLsNlri {
     /// Construct an NLRI after checking that it can be encoded.
     ///
+    /// Only the encoded length is checked; payload structure and TLV ordering
+    /// are not validated.
+    ///
     /// # Errors
     ///
     /// Returns `EncodeError` when the combined route distinguisher and payload
@@ -136,6 +138,9 @@ impl BgpLsNlri {
     }
 
     /// Return the BGP-LS Protocol-ID for known base NLRI types.
+    ///
+    /// Returns `None` for unknown NLRI types or payloads shorter than the
+    /// 9-byte known-NLRI header.
     #[must_use]
     pub fn protocol_id(&self) -> Option<u8> {
         if self.nlri_type.is_known() && self.payload.len() >= KNOWN_NLRI_MIN_PAYLOAD_LEN {
@@ -146,6 +151,9 @@ impl BgpLsNlri {
     }
 
     /// Return the BGP-LS Instance Identifier for known base NLRI types.
+    ///
+    /// Returns `None` for unknown NLRI types or payloads shorter than the
+    /// 9-byte known-NLRI header.
     #[must_use]
     pub fn identifier(&self) -> Option<u64> {
         if self.nlri_type.is_known() && self.payload.len() >= KNOWN_NLRI_MIN_PAYLOAD_LEN {
@@ -158,6 +166,9 @@ impl BgpLsNlri {
     }
 
     /// Return the descriptor TLV bytes for known base NLRI types.
+    ///
+    /// Returns `None` for unknown NLRI types or payloads shorter than the
+    /// 9-byte known-NLRI header.
     #[must_use]
     pub fn descriptor_bytes(&self) -> Option<&[u8]> {
         if self.nlri_type.is_known() && self.payload.len() >= KNOWN_NLRI_MIN_PAYLOAD_LEN {
@@ -169,12 +180,14 @@ impl BgpLsNlri {
 
     /// Decode descriptor TLVs for known base NLRI types.
     ///
-    /// Unknown NLRI types are intentionally opaque and return `None`.
+    /// Unknown NLRI types and payloads shorter than the 9-byte known-NLRI
+    /// header are intentionally opaque and return `Ok(None)`.
     ///
     /// # Errors
     ///
     /// Returns `DecodeError` for truncated or noncanonical descriptors,
-    /// including unordered or duplicate Node Descriptor sub-TLVs.
+    /// including unordered or duplicate Node Descriptor sub-TLVs, and for
+    /// outer descriptor TLVs out of canonical type/length/value order.
     pub fn descriptor_tlvs(&self) -> Result<Option<Vec<BgpLsTlv>>, DecodeError> {
         let Some(bytes) = self.descriptor_bytes() else {
             return Ok(None);
@@ -214,9 +227,14 @@ pub struct BgpLsNlriKey {
 
 /// Decode one or more BGP-LS AFI 16388 / SAFI 71 NLRIs.
 ///
+/// Unknown NLRI types are returned with their payload bytes unchanged. Known
+/// NLRIs whose descriptor TLVs are not in RFC 9552 canonical order, or whose
+/// Node Descriptor sub-TLVs are truncated, duplicated, or unordered, are
+/// dropped from the returned list rather than treated as errors.
+///
 /// # Errors
 ///
-/// Returns `DecodeError` if an NLRI header, known-NLRI payload, or known-NLRI
+/// Returns `DecodeError` if an NLRI header, known-NLRI payload, or outer
 /// descriptor TLV is structurally truncated.
 pub fn decode_bgpls_nlri(input: &[u8]) -> Result<Vec<BgpLsNlri>, DecodeError> {
     Ok(decode_bgpls_nlri_inner(input, false)?.0)
@@ -237,10 +255,14 @@ pub(crate) fn decode_bgpls_nlri_counted(
 
 /// Decode one or more BGP-LS AFI 16388 / SAFI 72 VPN NLRIs.
 ///
+/// The 8-byte route distinguisher is split into `route_distinguisher` and
+/// excluded from `payload`. Recoverable noncanonical descriptors are dropped
+/// as in [`decode_bgpls_nlri`].
+///
 /// # Errors
 ///
 /// Returns `DecodeError` if an NLRI header, route distinguisher,
-/// known-NLRI payload, or known-NLRI descriptor TLV is structurally truncated.
+/// known-NLRI payload, or outer descriptor TLV is structurally truncated.
 pub fn decode_bgpls_vpn_nlri(input: &[u8]) -> Result<Vec<BgpLsNlri>, DecodeError> {
     Ok(decode_bgpls_nlri_inner(input, true)?.0)
 }
@@ -260,8 +282,7 @@ pub(crate) fn decode_bgpls_vpn_nlri_counted(
 /// Encode BGP-LS NLRIs into `out`.
 ///
 /// NLRIs with `route_distinguisher = Some(_)` are encoded using the VPN shape
-/// from RFC 9552 §5.2. The caller remains responsible for placing the bytes in
-/// the matching SAFI; this module is not connected to MP-BGP dispatch.
+/// from RFC 9552 §5.2. The caller must place the bytes in the matching SAFI.
 ///
 /// # Errors
 ///
@@ -279,6 +300,8 @@ pub fn encode_bgpls_nlri(routes: &[BgpLsNlri], out: &mut Vec<u8>) -> Result<(), 
 }
 
 /// Decode a sequence of BGP-LS TLVs.
+///
+/// This checks framing only; it does not enforce canonical TLV ordering.
 ///
 /// # Errors
 ///

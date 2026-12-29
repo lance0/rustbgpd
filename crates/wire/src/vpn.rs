@@ -15,7 +15,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use crate::error::{DecodeError, EncodeError};
 use crate::evpn::RouteDistinguisher;
 
-/// AFI for `VPNv4` labeled NLRI (RFC 4364 §4.3.1).
+/// AFI for `VPNv4` labeled NLRI (RFC 4364 §4.3.4).
 pub const VPNV4_AFI: u16 = 1;
 /// AFI for `VPNv6` labeled NLRI (RFC 4659 §3.2).
 pub const VPNV6_AFI: u16 = 2;
@@ -81,7 +81,8 @@ impl fmt::Display for VpnAddressFamily {
 pub struct MplsLabelEntry {
     /// The 20-bit MPLS label value.
     pub label: u32,
-    /// The 3-bit traffic-class field. RFC 8277 NLRI decode and encode it as zero.
+    /// The 3-bit traffic-class field. RFC 8277 reserves these bits; NLRI
+    /// decode and encode treat them as zero.
     pub traffic_class: u8,
     /// Bottom-of-stack bit.
     pub bottom_of_stack: bool,
@@ -124,6 +125,8 @@ impl MplsLabelEntry {
 
     /// Encode this entry as a raw 24-bit wire value.
     ///
+    /// Unlike the NLRI encoders, this preserves `traffic_class`.
+    ///
     /// # Errors
     ///
     /// Returns [`EncodeError::ValueOutOfRange`] if the public fields contain
@@ -161,7 +164,7 @@ pub enum VpnPrefix {
 }
 
 impl VpnPrefix {
-    /// Create a canonical VPN-IPv4 prefix.
+    /// Create a canonical VPN-IPv4 prefix, masking off host bits below `len`.
     ///
     /// # Errors
     ///
@@ -179,7 +182,7 @@ impl VpnPrefix {
         })
     }
 
-    /// Create a canonical VPN-IPv6 prefix.
+    /// Create a canonical VPN-IPv6 prefix, masking off host bits below `len`.
     ///
     /// # Errors
     ///
@@ -335,7 +338,9 @@ impl VpnNlri {
     }
 }
 
-/// Decode `VPNv4` NLRI bytes.
+/// Decode announce-mode `VPNv4` NLRI bytes (`MP_REACH_NLRI`, BOS-terminated
+/// label stack). Host bits past the prefix length are masked off; use
+/// [`decode_vpn_withdraw_nlri`] for withdrawals.
 ///
 /// # Errors
 ///
@@ -345,7 +350,9 @@ pub fn decode_vpnv4_nlri(buf: &[u8]) -> Result<Vec<VpnNlri>, DecodeError> {
     decode_vpn_nlri(buf, VpnAddressFamily::V4)
 }
 
-/// Decode `VPNv6` NLRI bytes.
+/// Decode announce-mode `VPNv6` NLRI bytes (`MP_REACH_NLRI`, BOS-terminated
+/// label stack). Host bits past the prefix length are masked off; use
+/// [`decode_vpn_withdraw_nlri`] for withdrawals.
 ///
 /// # Errors
 ///
@@ -355,7 +362,10 @@ pub fn decode_vpnv6_nlri(buf: &[u8]) -> Result<Vec<VpnNlri>, DecodeError> {
     decode_vpn_nlri(buf, VpnAddressFamily::V6)
 }
 
-/// Decode `VPNv4` or `VPNv6` NLRI bytes for the selected family.
+/// Decode announce-mode `VPNv4` or `VPNv6` NLRI bytes for the selected
+/// family (`MP_REACH_NLRI`, BOS-terminated label stack). Host bits past the
+/// prefix length are masked off; use [`decode_vpn_withdraw_nlri`] for
+/// withdrawals.
 ///
 /// # Errors
 ///
@@ -398,7 +408,8 @@ pub fn decode_vpn_nlri(
     Ok(entries)
 }
 
-/// Encode `VPNv4` NLRI bytes.
+/// Encode announce-mode `VPNv4` NLRI bytes (`MP_REACH_NLRI`). Use
+/// [`encode_vpn_withdraw_nlri`] for withdrawals.
 ///
 /// # Errors
 ///
@@ -408,7 +419,8 @@ pub fn encode_vpnv4_nlri(entries: &[VpnNlri], buf: &mut Vec<u8>) -> Result<(), E
     encode_vpn_nlri(entries, VpnAddressFamily::V4, buf)
 }
 
-/// Encode `VPNv6` NLRI bytes.
+/// Encode announce-mode `VPNv6` NLRI bytes (`MP_REACH_NLRI`). Use
+/// [`encode_vpn_withdraw_nlri`] for withdrawals.
 ///
 /// # Errors
 ///
@@ -418,7 +430,9 @@ pub fn encode_vpnv6_nlri(entries: &[VpnNlri], buf: &mut Vec<u8>) -> Result<(), E
     encode_vpn_nlri(entries, VpnAddressFamily::V6, buf)
 }
 
-/// Encode `VPNv4` or `VPNv6` NLRI bytes for the selected family.
+/// Encode announce-mode `VPNv4` or `VPNv6` NLRI bytes for the selected
+/// family (`MP_REACH_NLRI`). Use [`encode_vpn_withdraw_nlri`] for
+/// withdrawals.
 ///
 /// On error, `buf` is restored to its original length.
 ///
@@ -443,10 +457,11 @@ pub fn encode_vpn_nlri(
     Ok(())
 }
 
-/// Decode Add-Path `VPNv4`/`VPNv6` NLRI bytes (RFC 7911 §3).
+/// Decode announce-mode Add-Path `VPNv4`/`VPNv6` NLRI bytes (RFC 7911 §3).
 ///
 /// Wire format per entry: `[4-byte path_id BE]` prepended to the ordinary
-/// RFC 8277 NLRI (`len | label stack | RD | prefix`).
+/// RFC 8277 announce-mode NLRI (`len | label stack | RD | prefix`). Host
+/// bits past the prefix length are masked off.
 ///
 /// # Errors
 ///
@@ -552,8 +567,9 @@ fn split_vpn_nlri_value<'a>(
     Ok((&rest[..value_len], total_len_bits, &rest[value_len..]))
 }
 
-/// Encode Add-Path `VPNv4`/`VPNv6` NLRI bytes (RFC 7911 §3): each entry's
-/// 4-octet path ID is prepended to the ordinary RFC 8277 NLRI encoding.
+/// Encode announce-mode Add-Path `VPNv4`/`VPNv6` NLRI bytes (RFC 7911
+/// §3): each entry's 4-octet path ID is prepended to the ordinary RFC 8277
+/// announce-mode NLRI encoding.
 ///
 /// On error, `buf` is restored to its original length.
 ///
@@ -620,6 +636,7 @@ pub const VPN_WITHDRAW_COMPATIBILITY: [u8; MPLS_LABEL_ENTRY_LEN] = [0x80, 0x00, 
 /// label stack instead. Ignoring reserved bits, 0x800000 and 0x000000
 /// denote one field; other values are S-bit-walked like announce mode.
 /// Labels are ignored either way; decoded entries have an empty `labels` vec.
+/// Host bits past the prefix length are masked off.
 ///
 /// # Errors
 ///

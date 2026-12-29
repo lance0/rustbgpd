@@ -25,7 +25,7 @@
 //!
 //! RFC 8955 §4.2 states the matching requirement directly: an NLRI containing
 //! an unknown component type "is considered malformed", handled per §10
-//! (RFC 7606). `decode_component` implements exactly that.
+//! (RFC 7606). The decoder returns an error for it.
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -43,22 +43,26 @@ use crate::nlri::{Ipv4Prefix, Ipv6Prefix};
 pub const MAX_FLOWSPEC_NLRI_RULE_LEN: usize = 0x0FFF;
 
 // ---------------------------------------------------------------------------
-// Numeric operator — RFC 8955 §3.1 Figure 2
+// Numeric operator — RFC 8955 §4.2.1.1 Figure 2
 // ---------------------------------------------------------------------------
 
 /// A single numeric comparison term with operator flags and a value.
 ///
 /// Multiple terms are combined with AND/OR logic per the `and_bit` flag;
-/// the `end_of_list` flag terminates the operator list for a component.
+/// the `end_of_list` flag marks the last term in the list. On encoding,
+/// `end_of_list` is set only on the final term and `and_bit` is ignored on the
+/// first term, as RFC 8955 §4.2.1.1 requires. Values are encoded at the
+/// narrowest width (1, 2, 4, or 8 bytes) that fits.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "fields directly model RFC 8955 numeric operator flag bits"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NumericMatch {
-    /// Last term in this operator list.
+    /// Last term in this operator list; set by the encoder on the final term.
     pub end_of_list: bool,
-    /// If true, AND with the previous term; otherwise OR.
+    /// If true, AND with the previous term; otherwise OR. Ignored on the
+    /// first term.
     pub and_bit: bool,
     /// Less-than comparison flag.
     pub lt: bool,
@@ -71,15 +75,20 @@ pub struct NumericMatch {
 }
 
 /// A single bitmask comparison term.
+///
+/// As with [`NumericMatch`], the encoder sets `end_of_list` only on the final
+/// term, ignores `and_bit` on the first term (RFC 8955 §4.2.1.2), and writes
+/// `value` in the narrowest of 1 or 2 bytes that fits.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "fields directly model RFC 8955 bitmask operator flag bits"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BitmaskMatch {
-    /// Last term in this operator list.
+    /// Last term in this operator list; set by the encoder on the final term.
     pub end_of_list: bool,
-    /// If true, AND with the previous term; otherwise OR.
+    /// If true, AND with the previous term; otherwise OR. Ignored on the
+    /// first term.
     pub and_bit: bool,
     /// Negate the match result.
     pub not_bit: bool,
@@ -179,7 +188,8 @@ impl FlowSpecComponent {
 /// A complete `FlowSpec` NLRI rule — an ordered set of match components.
 ///
 /// Components must be sorted by ascending type code. A rule may contain at
-/// most one component of each type.
+/// most one component of each type. [`FlowSpecRule::validate`] checks these
+/// conditions, and a rule must have at least one component to decode.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FlowSpecRule {
     /// Ordered match components (ascending type code).
@@ -217,6 +227,8 @@ impl FlowSpecRule {
 
     /// Return this rule's encoded `FlowSpec` NLRI payload length, excluding
     /// the one- or two-byte `FlowSpec` rule length prefix.
+    ///
+    /// This does not validate prefixes or component order.
     #[must_use]
     pub fn encoded_len(&self, afi: Afi) -> usize {
         let mut rule_bytes = Vec::new();
@@ -226,6 +238,10 @@ impl FlowSpecRule {
 
     /// Validate that this rule can be represented by `FlowSpec`'s 12-bit rule
     /// length field.
+    ///
+    /// Checks prefix validity for `afi` (including IPv6 offset bounds) and the
+    /// encoded length. This does not check component order or reject an empty
+    /// rule; call [`FlowSpecRule::validate`] for those.
     ///
     /// # Errors
     ///
@@ -314,7 +330,7 @@ pub enum FlowSpecAction {
         /// Rate limit in bytes per second.
         rate: f32,
     },
-    /// Traffic-rate-packets (type 0x800c, RFC 8955 Appendix A).
+    /// Traffic-rate-packets (type 0x800c, RFC 8955 §7.2).
     TrafficRatePackets {
         /// Informational ASN.
         asn: u16,
@@ -329,9 +345,10 @@ pub enum FlowSpecAction {
         /// `FlowSpec` rules; when unset, stop evaluation after this rule.
         terminal: bool,
     },
-    /// Traffic-marking (type 0x8009): set DSCP value.
+    /// Traffic-marking (type 0x8009, RFC 8955 §7.5): set DSCP value.
     TrafficMarking {
-        /// DSCP value to mark on matching packets.
+        /// DSCP value to mark on matching packets. Only the low 6 bits are
+        /// encoded; higher bits are cleared.
         dscp: u8,
     },
     /// Redirect 2-octet AS (type 0x8008).
@@ -355,11 +372,13 @@ pub enum FlowSpecAction {
         /// Local administrator value.
         value: u16,
     },
-    /// Redirect directly to an IPv4 target (type 0x010c), independently of VRF redirect.
+    /// Redirect to an IPv4 target (type 0x010c, RFC 10085), independently of
+    /// VRF redirect.
     RedirectToIp {
         /// Target address carried inside the action community.
         addr: Ipv4Addr,
-        /// Mirror matching packets when set; divert the originals otherwise.
+        /// When set, redirect copies and forward the originals normally; when
+        /// unset, redirect the original traffic.
         copy: bool,
     },
 }
@@ -450,7 +469,8 @@ impl crate::attribute::ExtendedCommunity {
     /// sections 7.1 and 7.2. NaN and negative zero are also canonicalized to
     /// positive zero as a local choice. Positive rates, including positive
     /// infinity, are preserved. This normalization applies to this typed
-    /// constructor, not raw extended-community attribute encoding.
+    /// constructor, not raw extended-community attribute encoding. Reserved
+    /// bits in the encoded community are zero.
     #[must_use]
     pub fn from_flowspec_action(action: &FlowSpecAction) -> Self {
         let mut bytes = [0u8; 8];
@@ -526,10 +546,13 @@ impl crate::attribute::ExtendedCommunity {
 }
 
 impl crate::attribute::Ipv6ExtendedCommunity {
-    /// Decode the current-draft IPv6 redirect-to-IP action (type 0x000c).
+    /// Decode the IPv6 redirect-to-IP action (RFC 10085, type 0x000c).
     ///
-    /// Receiving speakers ignore the reserved local-administrator bits. The
-    /// underlying community retains them for lossless observation and propagation.
+    /// Returns `(target_address, copy)` where `copy` is the C bit: when set,
+    /// matching traffic is copied to the target and the original is forwarded
+    /// normally. Receiving speakers ignore the reserved local-administrator
+    /// bits; the underlying community retains them for lossless observation
+    /// and propagation.
     #[must_use]
     pub fn as_flowspec_redirect_to_ip(&self) -> Option<(std::net::Ipv6Addr, bool)> {
         let bytes = self.as_bytes();
@@ -541,7 +564,8 @@ impl crate::attribute::Ipv6ExtendedCommunity {
         Some((std::net::Ipv6Addr::from(address), bytes[19] & 1 != 0))
     }
 
-    /// Originate one IPv6 redirect-to-IP action, clearing all reserved bits.
+    /// Originate one IPv6 redirect-to-IP action (RFC 10085, type 0x000c),
+    /// setting the C bit to `copy` and clearing all reserved bits.
     #[must_use]
     pub fn from_flowspec_redirect_to_ip(addr: std::net::Ipv6Addr, copy: bool) -> Self {
         let mut bytes = [0_u8; 20];
@@ -558,8 +582,16 @@ impl crate::attribute::Ipv6ExtendedCommunity {
 
 /// Decode one or more `FlowSpec` NLRI rules from wire bytes.
 ///
-/// Each rule is length-prefixed: 1-byte length if < 0xF0 (240),
-/// otherwise 2-byte big-endian length with first byte ≥ 0xF0.
+/// Each rule is length-prefixed: 1-byte length if < 0xF0 (240), otherwise a
+/// 2-byte big-endian extended value with high nibble `0xF` and the length in
+/// the low 12 bits (RFC 8955 §4.1). An empty input yields an empty list.
+///
+/// Decoding normalizes values: the first operator's AND bit is cleared,
+/// operator values use the narrowest fitting width on re-encode, DSCP and
+/// fragment reserved bits are masked, and prefix host/padding bits are cleared.
+/// Rules are rejected if they have no components, have duplicate or
+/// out-of-order component types, or use a component type invalid for `afi`
+/// (such as type 13 on IPv4).
 ///
 /// # Errors
 ///
@@ -577,7 +609,8 @@ pub fn decode_flowspec_nlri(buf: &[u8], afi: Afi) -> Result<Vec<FlowSpecRule>, D
 /// Decode VPN `FlowSpec` NLRIs with the IPv4 or IPv6 component grammar.
 ///
 /// The RFC 8955 §8 length includes the eight-octet Route Distinguisher.
-/// IPv6 components follow RFC 8956.
+/// IPv6 components follow RFC 8956. The RD is kept as raw octets. Rule
+/// normalization matches [`decode_flowspec_nlri`].
 ///
 /// # Errors
 ///
@@ -645,6 +678,10 @@ fn decode_validated_rule(value: &[u8], afi: Afi) -> Result<FlowSpecRule, DecodeE
 
 /// Encode `FlowSpec` NLRI rules to wire bytes.
 ///
+/// Does not check component ordering or reject empty rules; call
+/// [`FlowSpecRule::validate`] first if the input is not already canonical.
+/// On error, `buf` retains its original contents.
+///
 /// # Errors
 ///
 /// Returns [`EncodeError`] for an invalid prefix or if any rule exceeds the
@@ -663,6 +700,9 @@ pub fn try_encode_flowspec_nlri(
 }
 
 /// Encode VPN `FlowSpec` NLRIs with the IPv4 or IPv6 component grammar.
+///
+/// Does not check component ordering or reject empty rules. On error, `buf`
+/// retains its original contents.
 ///
 /// # Errors
 ///

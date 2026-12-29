@@ -29,12 +29,12 @@ use crate::nlri::{Ipv4Prefix, Ipv6Prefix};
 // Core primitive types
 // ---------------------------------------------------------------------------
 
-/// Ethernet Tag ID — 32-bit namespace identifier within an EVI (RFC 7432 §7.1).
+/// Ethernet Tag ID — 32-bit namespace identifier within an EVI (RFC 7432 §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EthernetTagId(pub u32);
 
 impl EthernetTagId {
-    /// `MAX_ET` (RFC 7432 §7.1) — Ethernet Tag 0xFFFFFFFF marks EAD-per-ES routes.
+    /// `MAX_ET` (RFC 7432 §6) — Ethernet Tag 0xFFFFFFFF, used by EAD-per-ES routes.
     pub const MAX_ET: Self = Self(0xFFFF_FFFF);
 
     /// Returns `true` if this tag equals `MAX_ET` (EAD per-ES discriminator).
@@ -87,13 +87,14 @@ impl fmt::Display for MacAddress {
 ///
 /// ESI type is encoded in the first byte; the remaining 9 bytes carry the
 /// type-specific value. The codec stores ESIs opaquely — consumers that
-/// need to interpret the ESI type (single-active, LACP-derived, etc.) must
-/// do so on the raw bytes.
+/// need to interpret the ESI type (LACP-derived, MSTP, etc.) must do so on
+/// the raw bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EthernetSegmentIdentifier(pub [u8; 10]);
 
 impl EthernetSegmentIdentifier {
-    /// ESI Type 0 (all zero) — used when a CE is single-homed.
+    /// Reserved ESI 0 (all ten bytes zero) — denotes a single-homed site
+    /// (RFC 7432 §5).
     pub const ZERO: Self = Self([0u8; 10]);
 
     /// Construct from a raw 10-byte array.
@@ -214,8 +215,8 @@ pub enum RouteDistinguisherParseError {
     /// The administrator field could not be parsed as either an ASN
     /// (`u32`) or an IPv4 address.
     InvalidAdministrator(String),
-    /// The assigned-number field could not be parsed as a non-negative
-    /// integer in the range required for the inferred RD type.
+    /// The assigned-number field could not be parsed as an unsigned integer
+    /// (`u64`).
     InvalidAssignedNumber(String),
     /// The assigned-number value exceeded the per-RD-type maximum
     /// (`u32::MAX` for type 0, `u16::MAX` for types 1 and 2).
@@ -369,11 +370,11 @@ impl MplsLabel {
         self.0
     }
 
-    /// Interpret this field as a VXLAN VNI (RFC 8365 §5).
+    /// Interpret this field as a VXLAN VNI (RFC 8365 §5.1.3).
     ///
     /// The label field on the wire is `(label << 4) | (TC << 1) | S` when
-    /// used for MPLS, but for VXLAN the full 24 bits are the VNI. Both
-    /// uses call this accessor; it's up to the caller to know the encap.
+    /// used for MPLS, but for VXLAN the full 24 bits are the VNI; use
+    /// [`Self::as_mpls_label`] when the encapsulation is MPLS.
     #[must_use]
     pub const fn as_vni(&self) -> u32 {
         self.0
@@ -410,7 +411,8 @@ impl fmt::Display for EvpnIpPrefixValue {
 
 /// Type 1: Ethernet Auto-Discovery per-ES route (RFC 7432 §7.1).
 ///
-/// Ethernet Tag field MUST be `MAX_ET`; discriminated from per-EVI by value.
+/// Ethernet Tag field MUST be `MAX_ET` (RFC 7432 §8.2.1); discriminated
+/// from per-EVI by value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EvpnEadPerEs {
     /// Route Distinguisher.
@@ -419,7 +421,8 @@ pub struct EvpnEadPerEs {
     pub esi: EthernetSegmentIdentifier,
     /// Ethernet Tag (must be `MAX_ET` for per-ES).
     pub ethernet_tag: EthernetTagId,
-    /// MPLS label — typically the ESI label for per-ES.
+    /// MPLS label — MUST be 0 in an EAD-per-ES route (RFC 7432 §8.2.1);
+    /// the ESI label travels in an extended community.
     pub label: MplsLabel,
 }
 
@@ -741,7 +744,8 @@ impl EvpnRoute {
 }
 
 /// Identifying subset of an EVPN route — the fields that make two routes
-/// distinct per RFC 7432. Suitable as a `HashMap` key in the RIB.
+/// distinct per RFC 7432 (RFC 9136 for Type 5, RFC 9251 for Type 6).
+/// Suitable as a `HashMap` key in the RIB.
 ///
 /// EAD per-ES and EAD per-EVI share a wire format but get distinct variants
 /// here so the RIB never accidentally collapses them.
@@ -842,7 +846,8 @@ impl EvpnRouteKey {
 /// state — MAC/IP bindings, per-ES mass withdraw and local bias,
 /// ingress-replication flood destinations, and IP prefixes — and may reach
 /// the FDB/VXLAN programmer. Type 4 (Ethernet Segment) drives DF election
-/// only and must never reach it.
+/// only and Type 6 (SMET) carries multicast membership, so neither must
+/// reach it.
 #[must_use]
 pub const fn is_dataplane_route_type(route_type: u8) -> bool {
     matches!(route_type, 1 | 2 | 3 | 5)
@@ -1290,12 +1295,13 @@ fn decode_type6(payload: &[u8]) -> Result<EvpnRoute, DecodeError> {
 /// Each entry is framed as `route_type (1) | length (1) | payload`.
 ///
 /// Unrecognized or unsupported route types (anything outside 1..=6) are
-/// discarded per RFC 7606 §5.4. RFC 9136 §3 confirms that rule for EVPN.
+/// discarded per RFC 7606 §5.4; RFC 9136 §3 applies that rule to Type 5.
 /// Truncation and per-type malformed payloads still error.
 ///
 /// This is structural decoding, shared by announcements and withdrawals.
-/// Canonical Type 6 flags, zero-ESI Type 4 keys, and Type 5 routes with
-/// both ESI and gateway set are retained even when invalid for announcement.
+/// Invalid Type 6 flag profiles, zero-ESI Type 4 keys, and Type 5 routes
+/// with both ESI and gateway set are retained even when invalid for
+/// announcement. Type 5 prefixes are canonicalized by masking host bits.
 /// A Type 2 route with MAC Address Length 0 is an error here: no
 /// [`EvpnRoute`] represents it. The revised UPDATE parser drops it and
 /// treats the UPDATE as withdraw (RFC 9135 §9.1.1).

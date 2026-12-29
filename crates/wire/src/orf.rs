@@ -56,7 +56,8 @@ impl OrfType {
         }
     }
 
-    /// Whether this type uses the RFC 5292 Address-Prefix entry encoding.
+    /// Whether this type uses the RFC 5292-style Address-Prefix entry
+    /// encoding (including the legacy type 128).
     #[must_use]
     pub fn is_address_prefix(self) -> bool {
         matches!(self, Self::AddressPrefix | Self::AddressPrefixLegacy)
@@ -135,9 +136,12 @@ pub struct OrfCapEntry {
 /// ROUTE-REFRESH When-to-refresh octet (RFC 5291 §4). Unknown values preserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WhenToRefresh {
-    /// Re-run the outbound advertisement sweep immediately.
+    /// Re-advertise the peer's Adj-RIB-Out routes for this AFI/SAFI
+    /// immediately after applying the filter.
     Immediate,
-    /// Install the filter now but defer the sweep to a later ROUTE-REFRESH.
+    /// Apply the filter now but defer re-advertising the peer's Adj-RIB-Out
+    /// routes for this AFI/SAFI until a later ROUTE-REFRESH for that family is
+    /// received without ORF entries or with `Immediate`.
     Defer,
     /// Any other value, preserved verbatim.
     Unknown(u8),
@@ -172,7 +176,8 @@ pub enum OrfAction {
     Add,
     /// Remove the matching entry from the ORF list.
     Remove,
-    /// Remove all previously installed entries (entry carries only the header).
+    /// Remove all previously installed entries for this ORF-Type (the entry
+    /// carries only the common header byte).
     RemoveAll,
 }
 
@@ -185,10 +190,10 @@ pub enum OrfMatch {
     Deny,
 }
 
-/// A single Address-Prefix ORF entry (RFC 5291 §4 header + RFC 5292 Address-Prefix encoding).
+/// A single Address-Prefix ORF entry (RFC 5291 §4 header + RFC 5292 §3 encoding).
 ///
-/// For [`OrfAction::RemoveAll`], only the action is meaningful — `prefix` is
-/// `None` and the length/sequence fields are zero.
+/// [`OrfAction::RemoveAll`] uses only the common header byte: encoding skips the
+/// sequence, lengths and prefix, and decoding sets them to zero and `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddressPrefixOrf {
     /// Add / Remove / Remove-All.
@@ -197,9 +202,9 @@ pub struct AddressPrefixOrf {
     pub match_: OrfMatch,
     /// Ordering key within the ORF list.
     pub sequence: u32,
-    /// Minimum prefix length (0 = unspecified, RFC 5292 §4).
+    /// Minimum prefix length (0 = unspecified, RFC 5292 §2).
     pub min_len: u8,
-    /// Maximum prefix length (0 = unspecified, RFC 5292 §4).
+    /// Maximum prefix length (0 = unspecified, RFC 5292 §2).
     pub max_len: u8,
     /// The filtered prefix (`None` for Remove-All).
     pub prefix: Option<Prefix>,
@@ -211,15 +216,16 @@ pub struct AddressPrefixOrf {
 pub enum OrfEntries {
     /// Parsed Address-Prefix entries (ORF-Type 64 or 128).
     AddressPrefix(Vec<AddressPrefixOrf>),
-    /// Raw bytes for an ORF-Type this codec does not parse, preserved verbatim
-    /// for lossless round-trip (the caller ignores un-negotiated types).
+    /// Raw bytes for a group whose ORF-Type or address family this codec does
+    /// not parse, preserved verbatim for lossless round-trip (the caller
+    /// ignores un-negotiated types).
     Raw(Bytes),
     /// An Address-Prefix group whose entries could not be parsed (undefined
-    /// Action, prefix length beyond the family, etc.). Per RFC 5291 §6 the
-    /// receiver ignores the malformed entries and removes the previously
-    /// installed ORF list of that type — it does not tear the session down,
-    /// so this is surfaced as data rather than a `DecodeError`. The raw bytes
-    /// are preserved for lossless round-trip.
+    /// Action, truncated entry, or prefix length beyond the family). Per
+    /// RFC 5291 §6 the receiver ignores the malformed entries and removes the
+    /// previously installed ORF list of that type — it does not tear the
+    /// session down, so this is surfaced as data rather than a `DecodeError`.
+    /// The raw bytes are preserved for lossless round-trip.
     Malformed(Bytes),
 }
 
@@ -252,6 +258,9 @@ pub fn capability_value_len(entries: &[OrfCapEntry]) -> usize {
 }
 
 /// Encode the ORF capability value (without the capability code/length header).
+///
+/// The caller must keep the value within the 255-octet capability limit;
+/// [`Capability::encode`](crate::Capability::encode) checks it.
 pub fn encode_capability_value(entries: &[OrfCapEntry], buf: &mut impl BufMut) {
     for entry in entries {
         buf.put_u16(entry.afi as u16);
@@ -268,10 +277,10 @@ pub fn encode_capability_value(entries: &[OrfCapEntry], buf: &mut impl BufMut) {
     }
 }
 
-/// Decode the ORF capability value. Returns `None` on a structural error, so
-/// the caller can preserve the capability as `Capability::Unknown`. A block for
-/// an unrecognized AFI/SAFI is skipped on its own (RFC 5492 §4), keeping the
-/// modeled families.
+/// Decode the ORF capability value. Returns `None` on a structural error
+/// (including an empty value), so the caller can preserve the capability as
+/// `Capability::Unknown`. A block for an unrecognized AFI/SAFI is skipped on
+/// its own, keeping the modeled families.
 #[must_use]
 pub fn decode_capability_value(mut raw: &[u8]) -> Option<Vec<OrfCapEntry>> {
     // RFC 5291 §5: the value carries one or more blocks. An empty value is
@@ -325,9 +334,9 @@ pub fn decode_capability_value(mut raw: &[u8]) -> Option<Vec<OrfCapEntry>> {
 ///
 /// Returns [`DecodeError`] only on genuine framing problems: truncation, or a
 /// group length that overruns the body. A malformed Address-Prefix *entry*
-/// (undefined Action, or a prefix length beyond the address family) does not
-/// error — that group decodes into [`OrfEntries::Malformed`] for the caller to
-/// reset (RFC 5291 §6).
+/// (undefined Action, truncated entry, or a prefix length beyond the address
+/// family) does not error — that group decodes into
+/// [`OrfEntries::Malformed`] for the caller to reset (RFC 5291 §6).
 pub fn decode_route_refresh_orf(
     buf: &mut impl Buf,
     family: Option<(Afi, Safi)>,
@@ -390,8 +399,9 @@ pub fn decode_route_refresh_orf(
 ///
 /// # Errors
 ///
-/// Returns [`crate::error::EncodeError`] if a group's encoded entries exceed
-/// the 16-bit Length field.
+/// Returns [`crate::error::EncodeError`] if an Address-Prefix prefix length
+/// exceeds its family maximum, or if a group's encoded entries exceed the
+/// 16-bit Length field.
 pub fn encode_route_refresh_orf(
     payload: &OrfPayload,
     buf: &mut impl BufMut,

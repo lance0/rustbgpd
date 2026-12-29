@@ -20,7 +20,8 @@ pub enum DecodeError {
     #[error("invalid header marker")]
     InvalidMarker,
 
-    /// Message length field is outside the valid range.
+    /// Message length field is below 19 or above the negotiated session
+    /// maximum.
     #[error("invalid message length {length}")]
     InvalidLength {
         /// The invalid length value from the wire.
@@ -62,13 +63,14 @@ pub enum DecodeError {
     /// A field within the message body is structurally invalid.
     #[error("{message_type}: {detail}")]
     MalformedField {
-        /// Which message type contained the error.
+        /// Message type or context label where the error occurred, such as
+        /// `"OPEN"`, `"UPDATE"`, or `"Prefix-SID"`.
         message_type: &'static str,
         /// Human-readable description of the malformation.
         detail: String,
     },
 
-    /// An optional parameter in OPEN is malformed.
+    /// An optional parameter or capability TLV is malformed.
     #[error("malformed optional parameter at offset {offset}: {detail}")]
     MalformedOptionalParameter {
         /// Start of the enclosing parameter TLV within the optional parameters.
@@ -85,7 +87,8 @@ pub enum DecodeError {
         param_type: u8,
     },
 
-    /// UPDATE withdrawn/attribute/NLRI length fields are inconsistent.
+    /// UPDATE body is too short or its withdrawn/attribute/NLRI length fields
+    /// are inconsistent.
     #[error("UPDATE length mismatch: {detail}")]
     UpdateLengthMismatch {
         /// Human-readable description of the mismatch.
@@ -103,7 +106,8 @@ pub enum DecodeError {
         detail: String,
     },
 
-    /// An attribute header ends before its type code can be read.
+    /// An attribute header is shorter than the two-octet flags plus type-code
+    /// prefix.
     #[error("malformed UPDATE field: truncated attribute header")]
     TruncatedAttributeHeader,
 
@@ -159,8 +163,14 @@ pub enum EncodeError {
 }
 
 impl DecodeError {
-    /// Returns the NOTIFICATION (code, subcode, data) that should be sent
-    /// to the peer when this decode error is encountered.
+    /// Returns the NOTIFICATION (code, subcode, data) associated with this
+    /// decode error.
+    ///
+    /// [`DecodeError::MalformedField`] with `message_type` `"UPDATE"` maps to
+    /// UPDATE Message Error / Malformed Attribute List (subcode 1), and with
+    /// any other label to OPEN Message Error / Unspecific (subcode 0).
+    /// [`DecodeError::Incomplete`] maps to Message Header Error / Bad Message
+    /// Length (subcode 2) with empty data.
     #[must_use]
     pub fn to_notification(&self) -> (NotificationCode, u8, Bytes) {
         match self {

@@ -1,13 +1,9 @@
 //! Typed BGP-LS topology accessors (RFC 9552 / RFC 9107 consumers).
 //!
-//! This is a pure interpretation layer over the opaque [`BgpLsNlri`] codec in
+//! Pure interpretation layer over the opaque [`BgpLsNlri`] codec in
 //! [`crate::bgpls`]: code-point constants, canonical node identity, and
-//! descriptor/attribute value readers. Nothing here touches encode/decode or
-//! route keys, so reflection byte-fidelity is unaffected by construction.
-//!
-//! The BGP-LS Attribute (path attribute type 29) stays
-//! `PathAttribute::Unknown(RawAttribute)` in the daemon; the free functions
-//! below interpret its raw value bytes lazily.
+//! descriptor/attribute value readers over TLV lists. Encoding and decoding
+//! live in [`crate::bgpls`].
 
 use bytes::Bytes;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -18,7 +14,7 @@ use crate::nlri::{Ipv4Prefix, Ipv6Prefix, Prefix};
 
 /// Local Node Descriptors NLRI TLV (RFC 9552 §5.2.1.2).
 pub const BGP_LS_TLV_LOCAL_NODE_DESCRIPTORS: u16 = 256;
-/// Remote Node Descriptors NLRI TLV (RFC 9552 §5.2.1.2).
+/// Remote Node Descriptors NLRI TLV (RFC 9552 §5.2.1.3).
 pub const BGP_LS_TLV_REMOTE_NODE_DESCRIPTORS: u16 = 257;
 /// Link Local/Remote Identifiers link descriptor TLV (RFC 9552 §5.2.2).
 pub const BGP_LS_TLV_LINK_LOCAL_REMOTE_IDENTIFIERS: u16 = 258;
@@ -121,6 +117,9 @@ impl BgpLsNlri {
     }
 
     /// Return the IPv4 interface address link descriptor (TLV 259).
+    ///
+    /// Returns `None` on non-Link NLRIs, an absent TLV, a malformed NLRI, or
+    /// a value that is not 4 bytes.
     #[must_use]
     pub fn link_ipv4_interface_address(&self) -> Option<Ipv4Addr> {
         self.link_descriptor_value(BGP_LS_TLV_IPV4_INTERFACE_ADDRESS, 4)
@@ -128,6 +127,9 @@ impl BgpLsNlri {
     }
 
     /// Return the IPv4 neighbor address link descriptor (TLV 260).
+    ///
+    /// Returns `None` on non-Link NLRIs, an absent TLV, a malformed NLRI, or
+    /// a value that is not 4 bytes.
     #[must_use]
     pub fn link_ipv4_neighbor_address(&self) -> Option<Ipv4Addr> {
         self.link_descriptor_value(BGP_LS_TLV_IPV4_NEIGHBOR_ADDRESS, 4)
@@ -135,6 +137,9 @@ impl BgpLsNlri {
     }
 
     /// Return the IPv6 interface address link descriptor (TLV 261).
+    ///
+    /// Returns `None` on non-Link NLRIs, an absent TLV, a malformed NLRI, or
+    /// a value that is not 16 bytes.
     #[must_use]
     pub fn link_ipv6_interface_address(&self) -> Option<Ipv6Addr> {
         self.link_descriptor_value(BGP_LS_TLV_IPV6_INTERFACE_ADDRESS, 16)
@@ -142,6 +147,9 @@ impl BgpLsNlri {
     }
 
     /// Return the IPv6 neighbor address link descriptor (TLV 262).
+    ///
+    /// Returns `None` on non-Link NLRIs, an absent TLV, a malformed NLRI, or
+    /// a value that is not 16 bytes.
     #[must_use]
     pub fn link_ipv6_neighbor_address(&self) -> Option<Ipv6Addr> {
         self.link_descriptor_value(BGP_LS_TLV_IPV6_NEIGHBOR_ADDRESS, 16)
@@ -149,7 +157,10 @@ impl BgpLsNlri {
     }
 
     /// Return the Link Local/Remote Identifiers descriptor (TLV 258) as a
-    /// `(local, remote)` pair.
+    /// `(local, remote)` pair of big-endian 32-bit values.
+    ///
+    /// Returns `None` on non-Link NLRIs, an absent TLV, a malformed NLRI, or
+    /// a value that is not 8 bytes.
     #[must_use]
     pub fn link_local_remote_ids(&self) -> Option<(u32, u32)> {
         let value = self.link_descriptor_value(BGP_LS_TLV_LINK_LOCAL_REMOTE_IDENTIFIERS, 8)?;
@@ -164,7 +175,8 @@ impl BgpLsNlri {
     /// The value is a 1-byte prefix length in bits followed by the minimal
     /// number of prefix bytes (`ceil(len / 8)`, RFC 9552 §5.2.3.2). Returns
     /// `None` on non-prefix NLRIs, absent TLV, out-of-range length, or a
-    /// non-minimal/truncated value.
+    /// non-minimal/truncated value. Nonzero padding bits in the final octet
+    /// are cleared.
     #[must_use]
     pub fn ip_reachability(&self) -> Option<Prefix> {
         let max_bits: u8 = match self.nlri_type {
@@ -231,8 +243,8 @@ fn metric_u32_be(tlvs: &[BgpLsTlv], type_code: u16) -> Option<u32> {
 /// Return the IGP Metric (TLV 1095, RFC 9552 §5.3.2.4).
 ///
 /// The value is variable-length big-endian: 1 byte (IS-IS small metrics),
-/// 2 bytes (OSPF), or 3 bytes (IS-IS wide metrics). Other lengths return
-/// `None`.
+/// 2 bytes (OSPF), or 3 bytes (IS-IS wide metrics). For the 1-byte form,
+/// only the low 6 bits are used. Other lengths return `None`.
 #[must_use]
 pub fn igp_metric(tlvs: &[BgpLsTlv]) -> Option<u32> {
     let value = attribute_value(tlvs, BGP_LS_TLV_IGP_METRIC)?;
@@ -245,6 +257,8 @@ pub fn igp_metric(tlvs: &[BgpLsTlv]) -> Option<u32> {
 }
 
 /// Return the Prefix Metric (TLV 1155, RFC 9552 §5.3.3.4), 4-byte big-endian.
+///
+/// Returns `None` when the TLV is absent or its value is not 4 bytes.
 #[must_use]
 pub fn prefix_metric(tlvs: &[BgpLsTlv]) -> Option<u32> {
     metric_u32_be(tlvs, BGP_LS_TLV_PREFIX_METRIC)
@@ -253,7 +267,7 @@ pub fn prefix_metric(tlvs: &[BgpLsTlv]) -> Option<u32> {
 /// Return the TE Default Metric (TLV 1092, RFC 9552 §5.3.2.3), 4-byte
 /// big-endian.
 ///
-/// Parsed but unused in ORR v1: link cost comes from the IGP Metric only.
+/// Returns `None` when the TLV is absent or its value is not 4 bytes.
 #[must_use]
 pub fn te_default_metric(tlvs: &[BgpLsTlv]) -> Option<u32> {
     metric_u32_be(tlvs, BGP_LS_TLV_TE_DEFAULT_METRIC)

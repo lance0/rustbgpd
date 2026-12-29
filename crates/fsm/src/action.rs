@@ -16,7 +16,8 @@ use crate::state::SessionState;
 pub enum TimerType {
     /// TCP connect-retry timer (exponential backoff).
     ConnectRetry,
-    /// Hold timer — peer must send KEEPALIVE/UPDATE before expiry.
+    /// Hold timer — reset when the peer sends KEEPALIVE, UPDATE, or
+    /// ROUTE-REFRESH; the session drops if it expires.
     Hold,
     /// Keepalive timer — send KEEPALIVE at this interval.
     Keepalive,
@@ -44,7 +45,7 @@ pub struct NegotiatedSession {
     pub keepalive_interval: u16,
     /// Capabilities the peer advertised.
     pub peer_capabilities: Vec<Capability>,
-    /// Locally configured BGP Role advertised for this eBGP session.
+    /// Locally configured BGP Role advertised in OPEN, if any (RFC 9234).
     pub local_role: Option<BgpRole>,
     /// Peer-advertised BGP Role, if present and valid.
     pub remote_role: Option<BgpRole>,
@@ -54,51 +55,60 @@ pub struct NegotiatedSession {
     pub four_octet_as: bool,
     /// Address families negotiated between both sides.
     pub negotiated_families: Vec<(Afi, Safi)>,
-    /// Whether the peer advertised Graceful Restart capability.
+    /// Whether the peer advertised Graceful Restart with at least one
+    /// GR-listed family that was negotiated and is supported for retention.
     pub peer_gr_capable: bool,
     /// Whether the peer set the R-bit (currently in restart state).
     pub peer_restart_state: bool,
     /// Peer's advertised restart time (seconds).
     pub peer_restart_time: u16,
-    /// Per-family forwarding state from the peer's GR capability.
+    /// Per-family forwarding state from the peer's GR capability, limited to
+    /// negotiated families supported for GR retention.
     pub peer_gr_families: Vec<GracefulRestartFamily>,
     /// Whether the peer advertised Route Refresh capability (RFC 2918).
     pub peer_route_refresh: bool,
     /// Whether the peer advertised Enhanced Route Refresh (RFC 7313).
     pub peer_enhanced_route_refresh: bool,
-    /// Whether both sides support Extended Messages (RFC 8654).
+    /// Whether the peer advertised Extended Messages (RFC 8654); this
+    /// implementation always advertises it.
     pub peer_extended_message: bool,
     /// Both speakers advertised Link-Local Next Hop capability 77.
     pub link_local_next_hop: bool,
     /// Per-AFI/SAFI negotiated Extended Next Hop encoding (RFC 8950).
     ///
     /// The key is the NLRI family, and the value is the negotiated next-hop
-    /// AFI for that family. For this implementation the meaningful negotiated
-    /// mapping is IPv4 unicast -> IPv6.
+    /// AFI for that family. This implementation advertises IPv6 next hops for
+    /// IPv4 unicast and `VPNv4`; only negotiated families are listed.
     pub extended_nexthop_families: HashMap<(Afi, Safi), Afi>,
-    /// Whether both sides support Notification GR (RFC 8538 N-bit).
+    /// Whether both sides advertised the Notification GR N-bit (RFC 8538).
     pub peer_notification_gr: bool,
-    /// LLGR retention eligibility, not capability receipt. False for an
-    /// empty GR list with only zero LLGR times (RFC 9494 §4.2).
+    /// LLGR retention eligibility, not capability receipt: true when
+    /// `peer_llgr_families` is not empty and either `peer_gr_capable` is true
+    /// or some listed stale time is non-zero (RFC 9494 §4.2).
     pub peer_llgr_capable: bool,
-    /// Negotiated families listed in the peer's LLGR capability, including
-    /// zero times. Empty without an accompanying GR capability (§4.5).
+    /// Families in the peer's LLGR capability that were negotiated and are
+    /// supported for retention, including zero-time entries. Empty when the
+    /// peer sent no GR capability (RFC 9494 §4.5).
     pub peer_llgr_families: Vec<LlgrFamily>,
     /// Per-AFI/SAFI Add-Path negotiated mode (RFC 7911).
     ///
-    /// Only families where both sides agree are included. The mode
-    /// indicates what *we* can do: `Receive` means we accept Add-Path
-    /// from the peer, `Send` means we can send Add-Path, `Both` means both.
+    /// Only negotiated families where at least one direction is compatible
+    /// are included. The mode indicates what *we* can do: `Receive` means we
+    /// accept Add-Path from the peer, `Send` means we can send Add-Path,
+    /// `Both` means both.
     pub add_path_families: HashMap<(Afi, Safi), AddPathMode>,
-    /// Peer-advertised experimental Paths-Limit values (first tuple wins).
+    /// Peer-advertised experimental Paths-Limit values; zero entries are
+    /// omitted and the first non-zero tuple per family wins.
     pub peer_paths_limits: HashMap<(Afi, Safi), u16>,
-    /// Effective family-local outbound Add-Path caps after negotiation.
+    /// Effective outbound Add-Path send cap for each family whose negotiated
+    /// mode is `Send` or `Both`: the minimum of `add_path_send_max` (`0`
+    /// meaning unlimited) and the peer's Paths-Limit, if present.
     pub effective_add_path_send_limits: HashMap<(Afi, Safi), u32>,
     /// Families for which we negotiated receiving Address-Prefix ORF entries
     /// from the peer (RFC 5291/5292): we advertised Receive and the peer
-    /// advertised Send, limited to `negotiated_families`. Outbound
-    /// advertisement for these families is gated until the peer sends a Route
-    /// Refresh (RFC 5291 §6).
+    /// advertised Send or Both, limited to `negotiated_families`.
+    /// Outbound advertisement for these families is gated until the peer
+    /// sends a Route Refresh (RFC 5291 §6).
     pub negotiated_orf_recv: Vec<(Afi, Safi)>,
 }
 
@@ -170,23 +180,23 @@ pub enum Action {
     SessionEstablished(Box<NegotiatedSession>),
     /// Run authoritative session-down cleanup.
     ///
-    /// Normally emitted when leaving `Established`. A BFD-triggered teardown
-    /// in `OpenSent` or `OpenConfirm` also emits it after queuing the typed
-    /// Cease notification so transport-side notification state is cleared.
+    /// Normally emitted when leaving `Established`. Also emitted by
+    /// `AdministrativeReset` in every state and by `BfdDown` in `OpenSent`,
+    /// `OpenConfirm`, and `Established`; for those two events it follows the
+    /// Cease notification, when one is sent.
     SessionDown,
     /// A timer-expired event arrived for a timer that should not be
-    /// running in the current state. The FSM ignores it instead of
-    /// tearing the session down (RFC 4271 §8.1 leaves stale-timer
-    /// behavior implementation-defined; tearing down a healthy session
-    /// because of a daemon-side timer-management bug is operationally
-    /// hostile). Daemon-side telemetry hooks this for visibility.
+    /// running in the current state. The FSM emits this and leaves the
+    /// state unchanged instead of treating the stale tick as an FSM error,
+    /// so a daemon-side timer-management bug cannot tear down a healthy
+    /// session. Daemon-side telemetry hooks this for visibility.
     StaleTimerIgnored {
         /// FSM state when the stale timer arrived.
         state: SessionState,
         /// Which timer the daemon delivered.
         timer: TimerType,
     },
-    /// RFC 9234 Role-Mismatch observed at OPEN time — emitted alongside
+    /// RFC 9234 §4.2 Role-Mismatch observed at OPEN time — emitted alongside
     /// `SendNotification(OpenMessage / ROLE_MISMATCH)` so transport can
     /// label `bgp_role_mismatch_total{peer, local_role, remote_role}`
     /// with the configured local role and (where available) the peer's
@@ -216,7 +226,8 @@ pub enum Action {
 pub enum ReceivedRole {
     /// The OPEN carries no Role capability (code 9).
     Absent,
-    /// The first assigned RFC 9234 Role value in the OPEN.
+    /// The first assigned RFC 9234 Role value in the OPEN, reported even if
+    /// unassigned values accompany it.
     Assigned(BgpRole),
     /// The OPEN carries Role capabilities, but none with an assigned value:
     /// each has an unassigned value (5-255) or a length other than 1. Holds

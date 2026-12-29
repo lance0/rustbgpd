@@ -10,14 +10,19 @@ use bytes::{Buf, BufMut, Bytes};
 pub enum Ipv4UnicastMode {
     /// Encode IPv4 announcements/withdrawals in the base UPDATE body NLRI fields.
     Body,
-    /// Encode IPv4 announcements/withdrawals in `MP_REACH_NLRI` /
-    /// `MP_UNREACH_NLRI` attributes instead of the body fields.
+    /// Leave the body withdrawn-routes and NLRI fields empty.
+    ///
+    /// IPv4 announcements and withdrawals must already be carried in
+    /// `MP_REACH_NLRI` / `MP_UNREACH_NLRI` attributes among the supplied
+    /// attributes; the `announced` and `withdrawn` slices passed to the
+    /// builder are ignored.
     MpReach,
 }
 /// A decoded BGP UPDATE message (RFC 4271 §4.3).
 ///
 /// Stores the three variable-length sections as raw `Bytes`.
-/// Call [`parse()`](Self::parse) to decode NLRI and path attributes.
+/// Call [`parse()`](Self::parse) for strict decoding or
+/// [`parse_revised()`](Self::parse_revised) for RFC 7606 error handling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateMessage {
     /// Raw withdrawn routes (NLRI encoding).
@@ -126,6 +131,12 @@ impl UpdateMessage {
     /// `add_path_ipv4` indicates whether the peer is sending Add-Path path IDs
     /// for IPv4 body NLRI (RFC 7911). When false, decoded entries have `path_id = 0`.
     ///
+    /// `add_path_families` lists the `(AFI, SAFI)` families whose MP NLRI carry
+    /// 4-byte Add-Path path IDs (RFC 7911).
+    ///
+    /// This strict decoder returns an error on the first malformed attribute;
+    /// use [`Self::parse_revised`] for RFC 7606 recovery.
+    ///
     /// # Errors
     ///
     /// Returns `DecodeError` if NLRI or attribute data is malformed.
@@ -168,11 +179,13 @@ impl UpdateMessage {
     ///
     /// `is_ibgp` selects the internal-neighbor disposition branch for
     /// `LOCAL_PREF` / `ORIGINATOR_ID` / `CLUSTER_LIST` (§7.5, §7.9, §7.10).
+    /// `four_octet_as`, `add_path_ipv4`, and `add_path_families` have the same
+    /// meaning as in [`parse()`](Self::parse).
     ///
     /// # Errors
     ///
     /// Returns `DecodeError` only for session-reset-class problems: malformed
-    /// or duplicated `MP_REACH_NLRI`/`MP_UNREACH_NLRI` (§7.11), or
+    /// or duplicated `MP_REACH_NLRI`/`MP_UNREACH_NLRI` (§3 (g), §7.11), or
     /// syntactically incorrect body NLRI / Withdrawn Routes fields (§5.3 —
     /// treat-as-withdraw is impossible when the NLRI itself cannot be parsed,
     /// §3 (j)).
@@ -224,8 +237,9 @@ impl UpdateMessage {
     ///
     /// # Errors
     ///
-    /// Returns a fatal decode error and optional attribute type. Body NLRI errors
-    /// have no attribute type.
+    /// Returns [`crate::UpdateDecodeError`] carrying the fatal decode error and,
+    /// when known, the offending attribute type. Body NLRI errors have no
+    /// attribute type.
     pub fn parse_revised_observed_with_error_context(
         &self,
         four_octet_as: bool,
@@ -327,13 +341,21 @@ impl UpdateMessage {
     /// Encodes NLRI, withdrawn routes, and path attributes into the raw
     /// `Bytes` fields that `encode()` expects.
     ///
-    /// When `add_path` is true, path IDs are included in the wire encoding.
-    /// When false, only the prefix is encoded (path IDs are ignored).
+    /// `four_octet_as` selects 2- or 4-octet AS encoding for `AS_PATH` and
+    /// `AGGREGATOR` (deriving `AS4_PATH` / `AS4_AGGREGATOR` when needed). When
+    /// `add_path` is true, 4-byte path IDs are included for body NLRI and MP
+    /// NLRI attributes; when false, only the prefix is encoded (path IDs are
+    /// ignored).
+    ///
+    /// With [`Ipv4UnicastMode::Body`], `announced` and `withdrawn` are encoded
+    /// into the UPDATE body NLRI fields. With [`Ipv4UnicastMode::MpReach`],
+    /// those two slices are ignored and left out of the body; the caller must
+    /// already include the MP attributes.
     ///
     /// # Panics
     ///
-    /// Panics if locally constructed path attributes cannot be encoded. Use
-    /// [`Self::try_build`] when the attributes come from an untrusted or
+    /// Panics if an attribute or NLRI value cannot be encoded. Use
+    /// [`Self::try_build`] when the inputs come from an untrusted or
     /// unchecked source.
     #[must_use]
     pub fn build(
@@ -355,6 +377,10 @@ impl UpdateMessage {
         .expect("structured UPDATE attributes must be validated before build")
     }
     /// Fallible form of [`Self::build`].
+    ///
+    /// Pre-existing `AS4_PATH` / `AS4_AGGREGATOR` attributes and unknown
+    /// optional non-transitive attributes are not encoded; AS4 compatibility
+    /// attributes are derived from `AS_PATH` / `AGGREGATOR` when needed.
     ///
     /// # Errors
     ///
@@ -380,6 +406,10 @@ impl UpdateMessage {
 
     /// Build an `UpdateMessage` from a single-pass iterator of borrowed path
     /// attributes without first materializing a temporary attribute vector.
+    ///
+    /// Attribute order, filtering, and AS4 derivation match
+    /// [`Self::try_build`], including that method's handling of the
+    /// `announced` and `withdrawn` slices in [`Ipv4UnicastMode::MpReach`].
     ///
     /// # Errors
     ///

@@ -132,7 +132,7 @@ pub mod update_subcode {
     pub const MALFORMED_AS_PATH: u8 = 11;
 }
 
-/// Finite State Machine Error subcodes (code 5, RFC 6608 §4).
+/// Finite State Machine Error subcodes (code 5, RFC 6608 §3).
 pub mod fsm_subcode {
     /// Subcode 0: Unspecified Error.
     pub const UNSPECIFIED: u8 = 0;
@@ -144,15 +144,17 @@ pub mod fsm_subcode {
     pub const UNEXPECTED_MESSAGE_IN_ESTABLISHED: u8 = 3;
 }
 
-/// Cease subcodes (code 6, RFC 4486).
+/// Cease subcodes (code 6, RFC 4486 §3, plus later extensions).
 pub mod cease_subcode {
     /// Subcode 1: Maximum Number of Prefixes Reached.
     pub const MAX_PREFIXES: u8 = 1;
-    /// Subcode 2: Administrative Shutdown (RFC 9003).
+    /// Subcode 2: Administrative Shutdown (RFC 4486 §3; shutdown
+    /// communication in RFC 9003 §2).
     pub const ADMINISTRATIVE_SHUTDOWN: u8 = 2;
     /// Subcode 3: Peer De-configured.
     pub const PEER_DECONFIGURED: u8 = 3;
-    /// Subcode 4: Administrative Reset (RFC 9003).
+    /// Subcode 4: Administrative Reset (RFC 4486 §3; shutdown communication
+    /// in RFC 9003 §2).
     pub const ADMINISTRATIVE_RESET: u8 = 4;
     /// Subcode 5: Connection Rejected.
     pub const CONNECTION_REJECTED: u8 = 5;
@@ -160,11 +162,13 @@ pub mod cease_subcode {
     pub const OTHER_CONFIGURATION_CHANGE: u8 = 6;
     /// Subcode 8: Out of Resources.
     pub const OUT_OF_RESOURCES: u8 = 8;
-    /// RFC 4271 §6.8
+    /// Subcode 7: Connection Collision Resolution (RFC 4486 §3; see
+    /// RFC 4271 §6.8).
     pub const CONNECTION_COLLISION_RESOLUTION: u8 = 7;
-    /// RFC 8538
+    /// Subcode 9: Hard Reset, carrying an encapsulated NOTIFICATION
+    /// (RFC 8538 §3).
     pub const HARD_RESET: u8 = 9;
-    /// Subcode 10: BFD Down (RFC 9384).
+    /// Subcode 10: BFD Down (RFC 9384 §3).
     pub const BFD_DOWN: u8 = 10;
 }
 
@@ -236,7 +240,8 @@ impl ShutdownCommunicationError {
 /// Returns `None` unless the length-prefixed field consumes all of `data` and
 /// contains valid UTF-8. RFC 9003 requires malformed data to remain
 /// uninterpreted rather than exposing a partial or replacement-character
-/// reason.
+/// reason. A single zero octet decodes to `Some("")`; an empty slice returns
+/// `None`.
 #[must_use]
 pub fn decode_shutdown_communication(data: &[u8]) -> Option<String> {
     decode_shutdown_communication_strict(data)
@@ -262,6 +267,11 @@ fn decode_shutdown_communication_strict(data: &[u8]) -> Result<&str, ShutdownCom
 /// encapsulated Administrative Shutdown or Administrative Reset is eligible.
 /// Nested Hard Reset envelopes and malformed shutdown data are not
 /// interpreted.
+///
+/// Returns `Ok(None)` when the NOTIFICATION is not an eligible Cease
+/// subcode, when an encapsulated notification is not Administrative Shutdown
+/// or Reset, or when a direct notification has an empty data field. An
+/// explicit zero-length field (`[0]`) returns `Ok(Some(""))`.
 ///
 /// # Errors
 ///
@@ -310,11 +320,10 @@ pub fn extract_shutdown_communication(
 
 /// Human-readable description for a NOTIFICATION code/subcode pair.
 ///
-/// Describes registered values, including codes without named enum variants;
-/// this does not imply protocol support. Reserved/unassigned pairs return
-/// `"Unknown"` or `"Unknown Error Code"`; callers should retain the numeric pair.
-/// The repository's notification registry integration test checks these labels
-/// against `docs/reference/notification-registry.md`.
+/// Describes registered values, including deprecated labels and codes without
+/// named enum variants; this does not imply protocol support. Reserved or
+/// unassigned pairs return `"Unknown"` or `"Unknown Error Code"`; callers
+/// should retain the numeric pair.
 #[must_use]
 pub fn description(code: NotificationCode, subcode: u8) -> &'static str {
     match (code.as_u8(), subcode) {

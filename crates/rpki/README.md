@@ -147,7 +147,9 @@ before connect. TLS and SSH transports are not implemented.
 Transactions are bounded by time, record count, and byte count; validated data
 is retained across reconnects until replacement or expiry. A corrupt Prefix
 PDU, a conflicting session ID in an unsolicited or duplicate response, or a
-fatal Error Report from the cache flushes that cache's data at once.
+fatal Error Report from the cache flushes that cache's data at once. After a
+changed session ID in the answer to a Serial Query, or Error Report code 0,
+the client keeps the data and sends a Reset Query.
 
 ## Public API boundary
 
