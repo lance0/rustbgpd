@@ -1570,6 +1570,18 @@ impl BgpMetrics {
             ))
             .expect("process collector registration");
 
+        let build_info = IntGaugeVec::new(
+            Opts::new("bgp_build_info", "Running rustbgpd version"),
+            &["version"],
+        )
+        .expect("valid metric definition");
+        build_info
+            .with_label_values(&[env!("CARGO_PKG_VERSION")])
+            .set(1);
+        registry
+            .register(Box::new(build_info))
+            .expect("build info registration");
+
         let state_transitions = PeerCounterVec::new(
             Opts::new(
                 "bgp_session_state_transitions_total",
@@ -9862,6 +9874,22 @@ mod tests {
         let mut buf = Vec::new();
         encoder.encode(&families, &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn build_info_reports_only_the_running_version_on_first_scrape() {
+        let text = gather_text(&BgpMetrics::new());
+        assert!(
+            text.lines()
+                .any(|line| line == "# TYPE bgp_build_info gauge")
+        );
+        let mut samples = text
+            .lines()
+            .filter(|line| line.starts_with("bgp_build_info"));
+        let version = env!("CARGO_PKG_VERSION");
+        let expected = format!("bgp_build_info{{version=\"{version}\"}} 1");
+        assert_eq!(samples.next(), Some(expected.as_str()));
+        assert_eq!(samples.next(), None);
     }
 
     #[cfg(target_os = "linux")]

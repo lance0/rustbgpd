@@ -616,6 +616,8 @@ and series. Metrics fall into three classes:
 
 - **Floor:** `metrics.stable_series` enumerates the series route-server and
   route-reflector deployments can build dashboards and alerts on. It covers:
+  - the running daemon version (`bgp_build_info{version}`, always `1`), as
+    shown by `rbgp health`;
   - session state, flaps, teardown reasons, messages and NOTIFICATIONs;
   - received, selected and advertised prefixes per canonical family;
   - max-prefix usage, limits and actions per `family` and `stage`;

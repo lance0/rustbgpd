@@ -1998,7 +1998,8 @@ For native `.deb` and `.rpm` installs, follow the canonical
 It preflights the candidate binary against the live configuration **before**
 the stop, stops rustbgpd cleanly so the restart marker is written, checks the
 package manager's preserved-config files, and verifies the restarted daemon.
-The package hooks do not stop or restart a running service.
+The package hooks do not stop or restart a running service. To check a fleet
+after an upgrade, see the [version query](../how-to/grafana.md#reading-notes).
 
 `rbgp neighbor` (alias `summary`) and single-peer detail now return managed
 sessions even if the RIB times out or is unavailable. The table shows `?` for
@@ -3749,6 +3750,7 @@ one beside it, so `group_left` joins never match two identities for one peer.
 | `bgp_send_hold_expirations_total{peer}` | RFC 9687 send-hold expirations reported by the peer's writer. An expiry on the current connection closes it locally without a NOTIFICATION. An old writer can report an expiry after its session ended for another reason. Check `bgp_session_down_total` for the cause. The shipped `BgpSendHoldExpired` alert is critical on any increase |
 | `bgp_session_down_total{peer,interface,reason}` | Established active-primary sessions that ended. `local_notification` means a locally initiated NOTIFICATION teardown even if best-effort delivery failed; `remote_notification` means a received NOTIFICATION; `local_no_notification` includes forced local close such as send-hold expiry and fast external failover, and the close for a [prepared restart](#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors); `remote_no_notification` means remote TCP close without a NOTIFICATION; the remaining bounded values are `transport_error` and defensive `unknown`. |
 | `bgp_session_state_transitions_total` | FSM state transitions |
+| `bgp_build_info{version}` | One sample with value `1` per daemon. Its only label is the running version shown by `rbgp health` (`GetHealth.daemon_version`). |
 
 The shipped `BgpSessionNotEstablished` alert requires effective administrative
 state 1 and Established state 0 for the same `(instance, peer, interface)` for
