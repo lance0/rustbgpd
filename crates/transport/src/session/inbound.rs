@@ -2345,7 +2345,7 @@ impl PeerSession {
     /// The receiving interface for a link-local primary next hop or a
     /// link-local companion; export forwards a companion only on that link.
     /// The next hop of routes in an UPDATE's body.
-    pub(super) fn body_next_hop(&self, attributes: &[PathAttribute]) -> IpAddr {
+    pub(super) fn body_next_hop(attributes: &[PathAttribute]) -> IpAddr {
         attributes
             .iter()
             .find_map(|a| {
@@ -2355,12 +2355,9 @@ impl PeerSession {
                     None
                 }
             })
-            // Validation already treated body NLRI without NEXT_HOP as
-            // withdrawn unless the session address is IPv4 and can stand in.
-            .unwrap_or(match self.peer_ip {
-                IpAddr::V4(v4) => IpAddr::V4(v4),
-                IpAddr::V6(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            })
+            // Only an UPDATE without body NLRI lacks it here: validation
+            // treats body NLRI without NEXT_HOP as withdrawn.
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
     }
 
     /// Whether a received attribute is discarded before policy and the RIB.
@@ -3254,15 +3251,10 @@ impl PeerSession {
                 update.map_or(&[][..], |update| &update.path_attributes[..]),
             )
             .and_then(|()| {
-                // An iBGP peer may omit NEXT_HOP for body NLRI only where the
-                // session's IPv4 address can stand in for it; over IPv6
-                // transport it is a missing well-known attribute (RFC 4271
-                // §5.1.3) and the announcement is treated as withdrawn.
                 rustbgpd_wire::validate::validate_update_attributes_with_context(
                     &parsed.attributes,
                     has_nlri,
                     has_body_nlri,
-                    is_ebgp || !self.peer_ip.is_ipv4(),
                     validation_options,
                 )
                 .map_err(|context| {
@@ -3525,7 +3517,7 @@ impl PeerSession {
             });
         // RFC 4271 §6.3 / RFC 4760 §3. The body and MP_REACH can
         // have different next hops. Reject only the affected announcements.
-        let body_next_hop = self.body_next_hop(&parsed.attributes);
+        let body_next_hop = Self::body_next_hop(&parsed.attributes);
         let is_local = |hop: IpAddr| {
             !hop.is_unspecified()
                 && self.connection.is_some_and(|c| {

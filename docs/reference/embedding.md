@@ -118,8 +118,10 @@ Public surface (re-exported at crate root — `crates/wire/src/lib.rs`):
   Neither splits large prefix lists against `max_message_len`; check
   `UpdateMessage::encoded_len` and pack prefixes into multiple messages before
   calling `encode_with_limit` or `BgpCodec`. For RFC 7606 revised UPDATE
-  handling, pair `UpdateMessage::parse_revised` (`is_ibgp`) with
-  `rustbgpd_wire::validate::validate_update_attributes` (`is_ebgp`).
+  handling, pair `UpdateMessage::parse_revised` with
+  `rustbgpd_wire::validate::validate_update_attributes`. From 0.31 the second
+  function has no session-type argument and reports IPv4 body NLRI without
+  `NEXT_HOP` as `TreatAsWithdraw` on iBGP sessions too: withdraw the routes.
 
 ### 2.2 `pub use` boundary
 

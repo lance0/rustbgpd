@@ -20,7 +20,10 @@ Release-by-release crate changes are recorded in the [changelog](CHANGELOG.md).
 
 `rustbgpd-wire` 0.31 pairs with `rustbgpd-fsm` 0.18 and `rustbgpd-rpki` 0.13.
 Both expose wire types in their public APIs, so upgrade the three crates
-together when exchanging public wire types.
+together when exchanging public wire types. From 0.31 the
+`validate_update_attributes` functions no longer take `is_ebgp`: drop the last
+`bool` from each call. They require `NEXT_HOP` with IPv4 body NLRI on every
+session.
 
 This is an alpha `0.x` crate. Patch releases (`0.x.Y`) carry
 backward-compatible fixes and additions; a breaking API or decode-behavior
@@ -160,9 +163,7 @@ For RFC 7606 revised UPDATE handling, call `UpdateMessage::parse_revised`
 (a fatal `Err` is a session reset), take the strongest disposition from
 `revised.malformed`, and run
 `rustbgpd_wire::validate::validate_update_attributes` when the disposition is
-`None` or `AttributeDiscard`. Note the opposite boolean parameter polarity:
-`parse_revised` takes `is_ibgp`, while `validate_update_attributes` takes
-`is_ebgp`:
+`None` or `AttributeDiscard`. Only `parse_revised` needs the session type:
 
 ```rust
 use rustbgpd_wire::validate::{ErrorDisposition, validate_update_attributes};
@@ -186,7 +187,6 @@ fn classify_update(update: &UpdateMessage, is_ibgp: bool) -> Option<ErrorDisposi
             &revised.update.attributes,
             has_nlri,
             has_body_nlri,
-            !is_ibgp,
         ) {
             disposition = Some(disposition.map_or(err.disposition, |d| d.max(err.disposition)));
         }

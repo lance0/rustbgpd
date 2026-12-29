@@ -216,7 +216,7 @@ fn domain_path_remains_opaque_on_ipv4_unicast() {
     assert_eq!(revised.update.announced[0].prefix, prefix);
     assert!(revised.update.attributes.contains(&domain_path));
     // Framing recognition does not enable RFC 10039 interworking semantics.
-    validate_update_attributes(&revised.update.attributes, true, true, true).unwrap();
+    validate_update_attributes(&revised.update.attributes, true, true).unwrap();
 }
 
 fn assigned_malformed(code: u8) -> Option<(Vec<u8>, ErrorDisposition)> {
@@ -531,7 +531,7 @@ fn assigned_and_unknown_behavior_fences_are_explicit() {
 
     let unknown =
         decode_path_attributes_revised(&attribute(0x40, 200, &[0xaa]), true, false, &[]).unwrap();
-    let error = validate_update_attributes(&unknown.attributes, false, false, true).unwrap_err();
+    let error = validate_update_attributes(&unknown.attributes, false, false).unwrap_err();
     assert_eq!(error.disposition, ErrorDisposition::TreatAsWithdraw);
 }
 

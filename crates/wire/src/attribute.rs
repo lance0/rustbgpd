@@ -4396,12 +4396,8 @@ mod tests {
                 };
                 assert_eq!(mp.next_hop, IpAddr::V6(global));
                 assert_eq!(mp.link_local_next_hop, Some(second));
-                let verdict = crate::validate::validate_update_attributes(
-                    &decoded.attributes,
-                    true,
-                    false,
-                    true,
-                );
+                let verdict =
+                    crate::validate::validate_update_attributes(&decoded.attributes, true, false);
                 if second == local {
                     verdict.unwrap();
                 } else {

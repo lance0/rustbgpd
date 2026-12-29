@@ -36,6 +36,25 @@ pub(crate) fn interface_index(name: &str) -> Option<u32> {
     (index != 0).then_some(index)
 }
 
+/// DSCP CS6 (network control), the precedence `110` that RFC 4271 Appendix E
+/// recommends for BGP connections. The two low bits belong to ECN: Linux
+/// ignores them here and keeps its own for a TCP socket.
+const NETWORK_CONTROL: u32 = 0xC0;
+
+/// Mark the packets of a BGP socket as network control. `addr` selects the
+/// socket's address family and names it in the log. A refusal changes only how
+/// the network queues the packets, so the session goes on without it.
+pub(crate) fn set_network_control(socket: &Socket, addr: SocketAddr) {
+    let result = if addr.is_ipv4() {
+        socket.set_tos_v4(NETWORK_CONTROL)
+    } else {
+        socket.set_tclass_v6(NETWORK_CONTROL)
+    };
+    if let Err(error) = result {
+        tracing::debug!(%addr, %error, "could not set the network control traffic class (CS6)");
+    }
+}
+
 /// Check an idle path without periodic BGP messages: six missed probes at a
 /// ten-second interval expire a blackholed idle path after about two minutes.
 /// Send-hold, not this option, bounds stalled writes.

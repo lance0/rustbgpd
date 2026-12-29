@@ -6,8 +6,8 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 ## 0.31.0 - Unreleased
 
 - Upgrade `rustbgpd-fsm` to 0.18 and `rustbgpd-rpki` to 0.13 if your
-  application exchanges wire types with those crates. No public type or
-  function signature changed.
+  application exchanges wire types with those crates. The types that
+  they exchange did not change.
 
 - **Breaking (decode behavior):** The labeled-unicast and VPN decoders ignore
   the three reserved bits of each label entry (RFC 8277 §2.2), so
@@ -20,6 +20,17 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   only flag error is the Partial bit (RFC 9552 §8.2.2). Before, it reported
   `TreatAsWithdraw`. Keep the routes and drop the attribute. Other wrong flags
   on this attribute still give `TreatAsWithdraw`.
+- **Breaking:** `validate_update_attributes`,
+  `validate_update_attributes_with_options` and
+  `validate_update_attributes_with_context` no longer take `is_ebgp`. Drop the
+  last `bool` from each call. It was the opposite of the `is_ibgp` that
+  `UpdateMessage::parse_revised` takes, so a mix-up compiled.
+- **Breaking (validation behavior):** These functions require `NEXT_HOP`
+  whenever `has_body_nlri` is true, also on iBGP sessions (RFC 4271 §5.1.3). A
+  missing attribute gives subcode 3 (`MISSING_WELLKNOWN`) and
+  `TreatAsWithdraw`, as it did before with `is_ebgp` set. Withdraw the routes;
+  do not use the peer's address as the next hop. UPDATEs with only MP NLRI are
+  not affected.
 - **Breaking (encode behavior):** The labeled-unicast and VPN encoders clear
   the reserved label bits. A nonzero `traffic_class` up to 7 is accepted but
   not sent.

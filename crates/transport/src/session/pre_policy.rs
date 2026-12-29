@@ -421,7 +421,7 @@ impl PeerSession {
                 }
             });
         let (next_hop, link_local_next_hop) = match reach {
-            RetainedReach::Body => (self.body_next_hop(attrs), None),
+            RetainedReach::Body => (Self::body_next_hop(attrs), None),
             RetainedReach::Mp {
                 next_hop,
                 link_local_next_hop,
