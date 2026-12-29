@@ -9,7 +9,7 @@ import time
 import rustbgpd_pb2 as pb
 import rustbgpd_pb2_grpc as rpc
 from layout import asn, ip
-from tables import difference, indexed
+from tables import difference
 import wire
 
 

@@ -91,6 +91,82 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "FlowSpec capacity checks"):
                 candidate.lab(self.root, "flowspec-histories", self.root, {})
 
+    def test_flowspec_histories_without_invalid_probe_do_not_qualify(self):
+        partial = "PREFLIGHT limits=6 unchanged=3 streams=free\nPASS histories=3 elapsed=30.0s\n"
+        with mock.patch.object(candidate, "run", return_value=partial):
+            with self.assertRaisesRegex(ValueError, "FlowSpec input checks"):
+                candidate.lab(self.root, "flowspec-histories", self.root, {})
+
+    def test_flowspec_histories_below_the_invalid_floor_does_not_qualify(self):
+        for invalid in (0, 1, 110):
+            partial = (f"PREFLIGHT invalid={invalid} token=ok\n"
+                       "PREFLIGHT limits=6 unchanged=3 streams=free\n"
+                       "PASS histories=3 elapsed=30.0s\n")
+            with mock.patch.object(candidate, "run", return_value=partial):
+                with self.assertRaisesRegex(ValueError, "FlowSpec input checks"):
+                    candidate.lab(self.root, "flowspec-histories", self.root, {})
+
+    def test_flowspec_histories_accepts_more_than_the_invalid_floor(self):
+        text = ("PREFLIGHT invalid=112 token=ok\n"
+                "PREFLIGHT limits=6 unchanged=3 streams=free\n"
+                "PASS histories=3 elapsed=30.0s\n")
+        with mock.patch.object(candidate, "run", return_value=text):
+            self.assertEqual(candidate.lab(self.root, "flowspec-histories", self.root, {}), "completed")
+
+    def test_flowspec_histories_with_wrong_capacity_counts_do_not_qualify(self):
+        partial = ("PREFLIGHT invalid=111 token=ok\n"
+                   "PREFLIGHT limits=5 unchanged=3 streams=free\n"
+                   "PASS histories=3 elapsed=30.0s\n")
+        with mock.patch.object(candidate, "run", return_value=partial):
+            with self.assertRaisesRegex(ValueError, "FlowSpec capacity checks"):
+                candidate.lab(self.root, "flowspec-histories", self.root, {})
+
+    def test_flowspec_histories_requires_the_three_short_histories(self):
+        partial = ("PREFLIGHT invalid=111 token=ok\n"
+                   "PREFLIGHT limits=6 unchanged=3 streams=free\n"
+                   "PASS histories=2 elapsed=30.0s\n")
+        with mock.patch.object(candidate, "run", return_value=partial):
+            with self.assertRaisesRegex(ValueError, "flowspec-histories"):
+                candidate.lab(self.root, "flowspec-histories", self.root, {})
+
+    def test_observer_histories_requires_the_seed_quiet_floor(self):
+        for points in (0, 1, 228):
+            text = f"PASS observer histories=4 quiet_points={points} lag=1\n"
+            with mock.patch.object(candidate, "run", return_value=text):
+                with self.assertRaisesRegex(ValueError, "observer-histories: .* below 229"):
+                    candidate.lab(self.root, "observer-histories", self.root, {})
+        for points in (229, 400):
+            text = f"PASS observer histories=4 quiet_points={points} lag=1\n"
+            with mock.patch.object(candidate, "run", return_value=text):
+                self.assertEqual(candidate.lab(self.root, "observer-histories", self.root, {}), "completed")
+
+    def test_observer_histories_requires_four_histories_and_lag_probe(self):
+        for line in ("PASS observer histories=3 quiet_points=400 lag=1\n",
+                     "PASS observer histories=4 quiet_points=400 lag=0\n"):
+            with mock.patch.object(candidate, "run", return_value=line):
+                with self.assertRaisesRegex(ValueError, "observer-histories"):
+                    candidate.lab(self.root, "observer-histories", self.root, {})
+
+    def test_everything_on_requires_seed_one_and_full_steps(self):
+        for payload in ({"seed": 2, "steps": 100, "elapsed": 1.0},
+                        {"seed": 1, "steps": 99, "elapsed": 1.0}):
+            with mock.patch.object(candidate, "run", return_value=json.dumps(payload) + "\n"):
+                with self.assertRaisesRegex(ValueError, "everything-on"):
+                    candidate.lab(self.root, "everything-on", self.root, {})
+
+    def test_flowspec_controller_requires_seed_9_and_steps(self):
+        for line in ("PASS seed=8 steps=17 elapsed=1.0s\n",
+                     "PASS seed=9 steps=0 elapsed=1.0s\n"):
+            with mock.patch.object(candidate, "run", return_value=line):
+                with self.assertRaisesRegex(ValueError, "flowspec-controller"):
+                    candidate.lab(self.root, "flowspec-controller", self.root, {})
+
+    def test_flowspec_controller_uses_the_candidate_binaries(self):
+        folder = self.root / "artifacts" / "debug"
+        with mock.patch.object(candidate, "run", return_value="PASS seed=9 steps=17 elapsed=1.0s\n") as run:
+            candidate.lab(self.root, "flowspec-controller", folder, {})
+        self.assertEqual(run.call_args.args[1][-2:], ["--bin-dir", str(folder)])
+
     def test_flowspec_histories_uses_the_candidate_binaries(self):
         folder = self.root / "artifacts" / "debug"
         seen = []

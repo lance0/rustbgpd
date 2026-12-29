@@ -140,7 +140,7 @@ def parse_open(body, details=False):
     else:
         width = 1
     _need(size == len(options.data) - options.pos, "OPEN parameter length mismatch")
-    families, both = set(), set()
+    families, family_pairs, both = set(), set(), set()
     add_path = {}
     mp = refresh_ok = enhanced = False
     asn = gr_value = role = None
@@ -154,6 +154,7 @@ def parse_open(body, details=False):
                 _need(len(value) == 4, "invalid MP capability")
                 mp = True
                 pair = unpack("!HxB", value)
+                family_pairs.add(pair)
                 if pair in _NAMES:
                     families.add(_NAMES[pair])
             elif code == 2:
@@ -215,6 +216,7 @@ def parse_open(body, details=False):
         enhanced=enhanced,
         hold=hold,
         add_path=add_path,
+        family_pairs=family_pairs,
     )
     if role is not None:
         extra["role"] = role

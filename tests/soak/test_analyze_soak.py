@@ -426,8 +426,33 @@ class M33AnalyzerContracts(unittest.TestCase):
         self.assertIn('--sample-interval-sec "$SAMPLE_INTERVAL"', runner)
         self.assertIn('"monitor_observe_sec"', runner)
         self.assertIn('"soak_seconds"', runner)
-        self.assertIn("next_sample=$SOAK_START", runner)
-        self.assertNotIn('sleep "$SAMPLE_INTERVAL"', runner)
+
+    # Destructive proof: doubling the interval or dropping the increment
+    # changes the measured sample times.
+    def test_m33_sampler_takes_samples_at_successive_sample_times(self):
+        runner = (HERE / "run-m33-soak.sh").read_text()
+        start = runner.index("run_m33_sampler() {")
+        sampler = runner[start:runner.index("\n}\n", start) + 3]
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = """
+                source "$1"
+                SOAK_START=1000
+                SAMPLE_INTERVAL=60
+                CSV=samples.csv
+                SAMPLER_RUN_FLAG=running
+                touch running
+                timeout() { echo '1MiB / 1GiB|1.0%'; }
+                parse_mem_to_mb() { echo 1; }
+                sample_metrics() {
+                    sleep 1
+                    if [[ $(date +%s) -ge 1120 ]]; then rm running; fi
+                    echo '10 20 0 0 1 1 1'
+                }
+            """
+            subprocess.run(["bash", "-c", harness + sampler + "run_m33_sampler", "bash",
+                            HERE.resolve() / "sample-clock.sh"], cwd=tmp, timeout=5, check=True)
+            with (Path(tmp) / "samples.csv").open() as samples:
+                self.assertEqual([row[0] for row in csv.reader(samples)], ["1000", "1060", "1120"])
 
 
 if __name__ == "__main__":

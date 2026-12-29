@@ -287,8 +287,32 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         self.assertIn('"soak_seconds": $REQUESTED_DURATION_SEC', runner)
         self.assertIn('--duration-sec "$REQUESTED_DURATION_SEC"', runner)
         self.assertIn('--sample-interval-sec "$SAMPLE_INTERVAL"', runner)
-        self.assertIn("next_sample_unix=$((START_UNIX + WARMUP_SEC))", runner)
-        self.assertNotIn('sleep "$SAMPLE_INTERVAL"', runner)
+
+    # Destructive proof: doubling the interval or dropping the increment
+    # changes the measured sample times.
+    def test_runner_samples_at_successive_times_from_warmup(self):
+        runner = (HERE / "run-gate9-slice6-soak.sh").read_text()
+        start = runner.index("gate9_soak_loop() {")
+        loop = runner[start:runner.index("\n}\n", start) + 3]
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = """
+                source "$1"
+                START_UNIX=1000
+                WARMUP_SEC=4
+                SAMPLE_INTERVAL=3
+                END_UNIX=1013
+                NEXT_CHURN_UNIX=2000
+                SAMPLES_CSV=samples.csv
+                prom_scrape() { sleep 1; }
+                container_rss_mb() { echo 20; }
+                prom_extract() { echo 1; }
+                bgp_session_up() { echo 1; }
+                tenant_present() { echo 1; }
+            """
+            subprocess.run(["bash", "-c", harness + loop + "gate9_soak_loop", "bash",
+                            HERE.resolve() / "sample-clock.sh"], cwd=tmp, timeout=5, check=True)
+            with (Path(tmp) / "samples.csv").open() as samples:
+                self.assertEqual([row[0] for row in csv.reader(samples)], ["1004", "1007", "1010"])
 
 
 if __name__ == "__main__":
