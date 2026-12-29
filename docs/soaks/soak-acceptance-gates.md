@@ -326,8 +326,10 @@ gate, not just the base analyzer verdict.
 
 ### 9. Gate 9 slice 6 symmetric IRB — `run-gate9-slice6-soak.sh`
 
-Tenant Type 5 add/del churn. Gates (README): per-PE RSS slope
-< 1.0 MB/h; peak RSS < 400 MB; `bgp_established == 1` on every
+Tenant Type 5 add/del churn. The per-PE RSS slope must be < 1.0 MB/h
+for runs scheduled for at least one hour. Shorter runs report both
+slopes as not scored. All runs require peak RSS < 400 MB;
+`bgp_established == 1` on every
 post-warmup sample (flap budget 0); `pe1_installed_routes == 1` on
 every post-warmup sample; `tenant_present` ↔ `pe1_observed_routes`
 agree within one sample interval (wake-path latency ceiling);

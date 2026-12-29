@@ -17,10 +17,10 @@ FIELDS = [
 ]
 
 
-def good_rows():
+def good_rows(count=10):
     rows = []
     tenant = 1
-    for index in range(10):
+    for index in range(count):
         # The runner sleeps through warmup before its first sample, so
         # elapsed starts at WARMUP_SEC (120) rather than 0.
         elapsed = 120 + index * 60
@@ -81,7 +81,11 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         self.assertIsNotNone(report)
         self.assertEqual(report["verdict"], "pass")
         gates = {gate["name"]: gate for gate in report["gates"]}
-        self.assertTrue(all(gate["pass"] for gate in gates.values()), report)
+        for name, gate in gates.items():
+            if name.endswith("_rss_slope"):
+                self.assertIsNone(gate["pass"])
+            else:
+                self.assertTrue(gate["pass"], report)
         self.assertEqual(report["max_cycle"], 4)
 
     def test_empty_evidence_fails(self):
@@ -177,19 +181,32 @@ class Gate9AnalyzerContracts(unittest.TestCase):
             [name for name, gate in gates.items() if not gate["pass"]],
             ["tenant_observed_agreement"], report)
 
-    def test_rss_slope_growth_fails(self):
-        rows = good_rows()
+    def test_rss_slope_growth_scored_only_from_one_hour(self):
+        rows = good_rows(58)  # 120..3540; covers both planned stops
         for index, row in enumerate(rows):
-            row["pe1_rss_mb"] = str(20 + index * 10)
-        result, report = run_analyzer(rows, *self.default_args())
+            row["pe1_rss_mb"] = str(20 + index * 0.1)
+        result, report = run_analyzer(
+            rows, "--duration-sec", "3599", "--sample-interval-sec", "60")
+        self.assertEqual(result.returncode, 0, report)
+        self.assertGreater(report["rss_slope_mb_per_hour"]["pe1"], 1)
+        gates = {gate["name"]: gate for gate in report["gates"]}
+        for node in ("pe1", "pe2"):
+            self.assertIsNone(gates[f"{node}_rss_slope"]["pass"])
+            self.assertIn("not scored", gates[f"{node}_rss_slope"]["detail"])
+
+        result, report = run_analyzer(
+            rows, "--duration-sec", "3600", "--sample-interval-sec", "60")
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["pe1_rss_slope"]["pass"])
         self.assertTrue(gates["pe2_rss_slope"]["pass"])
 
-    def test_short_run_unevaluated_slope_fails(self):
-        rows = good_rows()[:4]
-        result, report = run_analyzer(rows, *self.default_args())
+    def test_hour_run_with_too_few_slope_samples_fails(self):
+        rows = good_rows(4)
+        for index, row in enumerate(rows):
+            row["elapsed_sec"] = str(120 + index * 900)
+        result, report = run_analyzer(
+            rows, "--duration-sec", "3600", "--sample-interval-sec", "900")
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         for node in ("pe1", "pe2"):
@@ -204,7 +221,7 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 1, report)
         gates = {gate["name"]: gate for gate in report["gates"]}
         self.assertFalse(gates["pe2_rss_peak"]["pass"])
-        self.assertTrue(gates["pe2_rss_slope"]["pass"])
+        self.assertIsNone(gates["pe2_rss_slope"]["pass"])
 
     def test_post_warmup_bgp_and_installed_must_hold(self):
         for scenario, field in (

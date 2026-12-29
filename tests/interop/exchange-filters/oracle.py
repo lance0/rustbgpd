@@ -15,7 +15,7 @@ MARTIANS = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.
             '2002::/24', '2002:a00::/24', '2002:7f00::/24', '2002:ac10::/28', '2002:c0a8::/32', '2002:e000::/20',
             '2002:ff00::/24', 'fc00::/7', 'fe80::/10', 'fec0::/10', 'ff00::/8')
 CONTROLS = {0, 1, 101, 102, 103}
-VALID, NOT_FOUND, INVALID = range(3)  # in order of preference
+VALID, NOT_FOUND, INVALID = range(3)
 
 
 def covers(outer, net):
@@ -151,9 +151,9 @@ class Reference:
         for m in c.members:
             self.early += [(m.ip, p, route) for p, route in self.sent.get(m.ip, {}).items()
                            if accept(c, m, p, route) is not None]
-            for p, state in self.admitted(c, m).items():
+            for p in self.admitted(c, m):
                 route = c.routes[m.ip][p]
-                rank = state, len(route['path']), route['med'], c.members.index(m)
+                rank = len(route['path']), route['med'], c.members.index(m)
                 candidates.setdefault(p, []).append((rank, m, route))
         best, tables = set(), {m.ip: {} for m in c.members if not m.down}
         for p, rows in candidates.items():

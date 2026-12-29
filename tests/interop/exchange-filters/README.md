@@ -36,6 +36,9 @@ the [member controls](../../../docs/cookbook/route-server.md#member-set-control-
 the [best-path order](../../../docs/explanation/design.md) and
 [prefix limits](../../../docs/adr/0108-per-family-max-prefix-limits.md), not the
 generated policy.
+The rendered configurations leave `rank_by_validation` off. Both references
+apply RPKI and ASPA filters without giving accepted paths a preference bonus
+for their validation state.
 
 ## Feature exchanges
 

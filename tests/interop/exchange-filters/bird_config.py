@@ -37,8 +37,6 @@ function hygiene(int asn; ip hop) -> bool {{
     if {ar} && (net.len < {shortest}
         || bgp_path ~ [ 0, 23456, 64496..65551, 4200000000..4294967295 ]) then return false;
     preference = 100;
-    if roa_check(RPKI) = ROA_VALID then preference = 120;
-    if roa_check(RPKI) = ROA_UNKNOWN then preference = 110;
     return true;
 }}
 """

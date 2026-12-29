@@ -8,11 +8,9 @@ import tempfile
 import yaml
 
 
+from images import PROMETHEUS
+
 RULES = Path(__file__).resolve().parents[3] / "examples/prometheus"
-PROMETHEUS = (
-    "prom/prometheus:v3.17.0@"
-    "sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c"
-)
 
 
 def seconds(duration):

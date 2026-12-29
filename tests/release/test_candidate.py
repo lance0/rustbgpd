@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,25 @@ class CandidateTests(unittest.TestCase):
             saved = root / name / nested / "0"
             self.assertEqual((saved / "tables.jsonl").read_text(), "evidence")
             self.assertFalse((saved / "control").exists())
+
+    def test_lab_receipts_identify_the_driver_images(self):
+        interop = candidate.HERE.parent / "interop"
+        monitoring = runpy.run_path(str(interop / "monitoring/images.py"))
+        session = {runpy.run_path(str(interop / "session-options" / adapter))["IMAGE"]
+                   for adapter in ("gopeer.py", "bird.py", "frr.py")}
+        for lab, expected in [
+            ("session-options", session),
+            ("monitoring", set(monitoring["IMAGES"])),
+            ("exchange-filters", {"python:3-slim", monitoring["BIRD"]}),
+            ("reflector-features", {"python:3-slim", monitoring["BIRD"]}),
+        ]:
+            images = {}
+            with self.subTest(lab=lab), mock.patch.object(
+                candidate, "output", side_effect=lambda *args: json.dumps([{"Id": args[-1]}])
+            ), mock.patch.object(candidate, "run", side_effect=ValueError("driver started")):
+                with self.assertRaisesRegex(ValueError, "driver started"):
+                    candidate.lab(self.root, lab, self.root, images)
+                self.assertEqual(set(images), expected)
 
     def test_partial_boundary_run_cannot_pass_on_successful_exit(self):
         with mock.patch.object(candidate, "run", return_value="partial.py case_one\n"), \

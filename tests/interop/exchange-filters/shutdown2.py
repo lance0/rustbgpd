@@ -16,11 +16,11 @@ def configure(c, data):
         }
 
 
-def rank(c, m, route, state):
+def rank(c, m, route):
     """LOCAL_PREF 0 on tagged routes, before AS path length."""
     tagged = getattr(c, 'honor', False) and GSHUT in route.get('comm', ())
     pref = 0 if tagged else 100
-    return state, -pref, len(route['path']), route.get('med', 0), c.members.index(m)
+    return -pref, len(route['path']), route.get('med', 0), c.members.index(m)
 
 
 def export(c, target, route, out, prefix):
@@ -34,8 +34,7 @@ def bird(c, m):
     """BIRD import honor and per-target maintenance drain export code."""
     imp = ''
     if getattr(c, 'honor', False):
-        imp = ('    preference = (preference - 100) * 201 + 100;\n'
-               '    if (65535, 0) ~ bgp_community then preference = preference - 100;')
+        imp = '    if (65535, 0) ~ bgp_community then preference = 0;'
     exp = ('    bgp_community.add((65535, 0));'
            if m.ip in getattr(c, 'drain', ()) else '')
     return imp, exp

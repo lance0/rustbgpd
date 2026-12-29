@@ -360,11 +360,12 @@ groups:
           severity: critical
         annotations:
           summary: >-
-            Peer {{ $labels.peer }} exceeded its max-prefix limit
-            ({{ $labels.family }}, {{ $labels.stage }})
+            Peer {{ $labels.peer }} exceeded its max-prefix limit{{ if $labels.family }}
+            ({{ $labels.family }}, {{ $labels.stage }}){{ end }}
           description: >-
-            Peer {{ $labels.peer }} on {{ $labels.instance }} breached the
-            {{ $labels.family }} ({{ $labels.stage }}) max-prefix bound in the
+            Peer {{ $labels.peer }} on {{ $labels.instance }} breached
+            {{ if $labels.family }}the {{ $labels.family }} ({{ $labels.stage }})
+            max-prefix bound{{ else }}a configured max-prefix ceiling{{ end }} in the
             last 10 minutes; the session was torn down with a Cease / Maximum
             Number of Prefixes Reached NOTIFICATION.
 

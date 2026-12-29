@@ -762,12 +762,25 @@ tests:
     input_series:
       - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.5", family="ipv4_unicast", stage="accepted", instance="edge1:9179"}'
         values: "0 0 0 1 1 1 1 1 1 1"
+      # A pre-upgrade breach remains in the ten-minute window after restart.
+      - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.5", instance="edge1:9179"}'
+        values: "0 1 stale"
       - series: 'bgp_max_prefix_exceeded_total{peer="192.0.2.6", family="aggregate", stage="accepted", instance="edge1:9179"}'
         values: "0x9"
     alert_rule_test:
       - eval_time: 5m
         alertname: BgpMaxPrefixLimitExceeded
         exp_alerts:
+          - exp_labels:
+              severity: critical
+              peer: 192.0.2.5
+              instance: edge1:9179
+            exp_annotations:
+              summary: "Peer 192.0.2.5 exceeded its max-prefix limit"
+              description: >-
+                Peer 192.0.2.5 on edge1:9179 breached a configured max-prefix
+                ceiling in the last 10 minutes; the session was torn down with
+                a Cease / Maximum Number of Prefixes Reached NOTIFICATION.
           - exp_labels:
               severity: critical
               peer: 192.0.2.5

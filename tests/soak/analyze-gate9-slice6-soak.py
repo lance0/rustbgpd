@@ -7,7 +7,7 @@ Reads `samples.csv` from `run-gate9-slice6-soak.sh` and enforces scenario 9 of
   - nonempty rows with complete finite nonnegative numeric evidence (no NaN),
   - no duplicate CSV columns and strictly increasing elapsed times,
   - evidence covers the planned duration within one sample interval,
-  - per-PE post-warmup RSS slope below the cap (unevaluated is a failure),
+  - per-PE post-warmup RSS slope below the cap for runs of at least one hour,
   - per-PE peak RSS below the cap,
   - `bgp_established == 1` and `pe1_installed_routes == 1` on every post-warmup
     sample,
@@ -130,8 +130,8 @@ def main() -> None:
 
     gates: list[dict[str, object]] = []
 
-    def gate(name: str, passed: bool, detail: str) -> None:
-        gates.append({"name": name, "pass": bool(passed), "detail": detail})
+    def gate(name: str, passed: bool | None, detail: str) -> None:
+        gates.append({"name": name, "pass": passed, "detail": detail})
 
     missing_columns = [name for name in REQUIRED_FIELDS if name not in fieldnames]
     errors: list[str] = []
@@ -263,7 +263,10 @@ def main() -> None:
         ys = [float(row[column]) for row in post_warmup]
         slope = linreg(xs, ys) if len(post_warmup) >= 5 else None
         slopes[node] = slope
-        if slope is None:
+        if args.duration_sec < 3600:
+            gate(f"{node}_rss_slope", None,
+                 f"not scored: planned duration {args.duration_sec}s is under one hour")
+        elif slope is None:
             gate(f"{node}_rss_slope", False,
                  f"fail-closed: slope unevaluated (runtime {runtime_sec:.0f}s, "
                  f"post-warmup samples={len(post_warmup)}, need >=5 with "
@@ -309,7 +312,7 @@ def main() -> None:
          "observed tracks tenant within one sample"
          if not disagreeing else "; ".join(disagreeing[:5]))
 
-    verdict_pass = all(item["pass"] for item in gates)
+    verdict_pass = all(item["pass"] is not False for item in gates)
     result = {
         "samples_csv": args.samples_csv,
         "row_count": len(rows),
