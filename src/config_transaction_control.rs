@@ -54,15 +54,16 @@ use rustbgpd_telemetry::BgpMetrics;
 use tracing::{error, info, warn};
 
 use crate::config::{
-    AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, Neighbor,
+    AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, EvpnActors, Neighbor,
     TRANSACTION_CONFIG_FILE_SECTION, TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION,
     TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
     TRANSACTION_NEIGHBOR_DELETE_SECTION, TRANSACTION_NEIGHBOR_MODIFY_SECTION,
     TRANSACTION_NEXT_SESSION_SECTIONS, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
     TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
     TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
-    TRANSACTION_SESSION_RESHAPE_SECTION, describe_neighbor_changes, diff_config_with,
-    diff_neighbors, normalized_discard_path_attributes, transaction_keeps_session,
+    TRANSACTION_SESSION_RESHAPE_SECTION, describe_neighbor_changes, diff_config_running,
+    diff_config_with, diff_neighbors, normalized_discard_path_attributes,
+    transaction_keeps_session,
 };
 use crate::fib_table_control::{
     FibTableControlDeps, FibTransactionReplaceOutcome, read_current_tables,
@@ -92,6 +93,8 @@ pub struct ConfigTransactionController {
     metrics: BgpMetrics,
     state: Arc<Mutex<ConfirmedState>>,
     accepted_rx: Option<watch::Receiver<Arc<AcceptedConfigSnapshot>>>,
+    /// EVPN actors the daemon started with, for diff classification.
+    evpn_actors: Option<EvpnActors>,
     peer_mgr_internal_tx: Option<mpsc::Sender<InternalCommand>>,
     confirm_v3_launch: Option<crate::confirm_journal::v3::LaunchIdentity>,
     state_directory: Option<Arc<crate::PinnedRuntimeStateDirectory>>,
@@ -194,7 +197,7 @@ struct RevertCheck {
 
 /// Validate both configs with the files that they name. An edit is dropped
 /// only if that helps: not if the running config fails for the same reason.
-fn check_revertible(accepted: &Config, running: &Config) -> RevertCheck {
+fn check_revertible(accepted: &Config, running: &Config, evpn_actors: EvpnActors) -> RevertCheck {
     let error = |config: &Config| config.validate().err().map(|error| error.to_string());
     let accepted_error = error(accepted);
     let running_error = accepted_error.as_ref().and_then(|_| error(running));
@@ -204,8 +207,11 @@ fn check_revertible(accepted: &Config, running: &Config) -> RevertCheck {
             invalid: accepted_error,
         };
     }
-    let changes = crate::config::classify_config_transaction_v1(&crate::config::diff_config(
-        running, accepted,
+    let changes = crate::config::classify_config_transaction_v1(&diff_config_running(
+        running,
+        accepted,
+        evpn_actors,
+        |_, _| false,
     ));
     RevertCheck {
         dropped: accepted_error.map(|error| (error, changes.into_sections().join(", "))),
@@ -484,6 +490,7 @@ impl ConfigTransactionController {
             metrics,
             state: Arc::new(Mutex::new(ConfirmedState::default())),
             accepted_rx: None,
+            evpn_actors: None,
             peer_mgr_internal_tx: None,
             confirm_v3_launch: None,
             state_directory: None,
@@ -508,6 +515,7 @@ impl ConfigTransactionController {
             metrics,
             state: Arc::new(Mutex::new(ConfirmedState::default())),
             accepted_rx: Some(accepted_rx),
+            evpn_actors: None,
             peer_mgr_internal_tx: None,
             confirm_v3_launch: None,
             state_directory: None,
@@ -536,6 +544,17 @@ impl ConfigTransactionController {
     pub(crate) fn with_preloaded_planner(mut self, tx: mpsc::Sender<InternalCommand>) -> Self {
         self.peer_mgr_internal_tx = Some(tx);
         self
+    }
+
+    /// Bind the EVPN actors the daemon started with for diff classification.
+    #[must_use]
+    pub(crate) fn with_evpn_actors(mut self, actors: EvpnActors) -> Self {
+        self.evpn_actors = Some(actors);
+        self
+    }
+
+    fn evpn_actors_for(&self, config: &Config) -> EvpnActors {
+        self.evpn_actors.unwrap_or_else(|| EvpnActors::of(config))
     }
 
     #[must_use]
@@ -1185,7 +1204,12 @@ impl ConfigTransactionController {
                     if response.status == i32::from(proto::ConfigTransactionPlanStatus::Noop)
                         && let Some((accepted, document, _)) = accepted_change
                         && !crate::config::classify_config_transaction_v1(
-                            &crate::config::diff_config(accepted.config_ref(), &document),
+                            &diff_config_running(
+                                accepted.config_ref(),
+                                &document,
+                                self_.evpn_actors_for(accepted.config_ref()),
+                                |_, _| false,
+                            ),
                         )
                         .is_noop()
                     {
@@ -1333,9 +1357,10 @@ impl ConfigTransactionController {
             Err(_) => Err("an earlier check of the config files has not finished".to_string()),
             Ok(permit) => {
                 let (accepted, running) = (Arc::clone(accepted), Arc::clone(running));
+                let evpn_actors = self.evpn_actors_for(accepted.config_ref());
                 let check = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    check_revertible(accepted.config_ref(), running.config_ref())
+                    check_revertible(accepted.config_ref(), running.config_ref(), evpn_actors)
                 });
                 match tokio::time::timeout(limit, check).await {
                     Ok(checked) => checked.map_err(|error| error.to_string()),

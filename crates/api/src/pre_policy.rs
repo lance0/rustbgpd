@@ -208,12 +208,13 @@ pub(crate) fn families_without_end_of_rib(afi: Option<Afi>, page: &PrePolicyPage
         .collect()
 }
 
-/// The page in the form a dry run evaluates.
+/// The page in the form a dry run evaluates, keeping the neighbor table the
+/// page was read with.
 pub(crate) fn dry_run_page(page: PrePolicyPage) -> rustbgpd_rib::RoutePage {
     rustbgpd_rib::RoutePage {
         routes: page.routes.into_iter().map(|row| row.route).collect(),
         has_more: page.has_more,
-        peer_scope: rustbgpd_rib::PeerScope::capture(),
+        peer_scope: page.peer_scope,
         ..Default::default()
     }
 }
@@ -403,6 +404,7 @@ mod tests {
             families: vec![family(Afi::Ipv4), family(Afi::Ipv6)],
             routes,
             has_more: false,
+            peer_scope: rustbgpd_rib::PeerScope::capture(),
             version: PrePolicyVersion::new((1, 1), None),
             peer_asn: Some(65_002),
             peer_group: None,
@@ -417,6 +419,16 @@ mod tests {
     /// A service whose one neighbor's session serves `state` page by page.
     /// `later` answers every page after the first instead.
     fn service(state: &Arc<Mutex<PrePolicyPage>>, later: Option<PrePolicyPage>) -> PolicyService {
+        service_for_neighbor(PEER, state, later)
+    }
+
+    /// A service whose neighbor `neighbor` has one session serving `state`
+    /// page by page. `later` answers every page after the first instead.
+    fn service_for_neighbor(
+        neighbor: &'static str,
+        state: &Arc<Mutex<PrePolicyPage>>,
+        later: Option<PrePolicyPage>,
+    ) -> PolicyService {
         let (session_tx, mut session_rx) = mpsc::channel(4);
         let reader = PrePolicyReader::new(&session_tx);
         let state = Arc::clone(state);
@@ -449,7 +461,7 @@ mod tests {
                 let _ = reply.send(page);
             }
         });
-        service_for(PEER, reader)
+        service_for(neighbor, reader)
     }
 
     /// A service with one neighbor. The peer manager is asked for the reader
@@ -742,6 +754,46 @@ policy member { term rest { set local-pref 200; accept } }
             assert_eq!(response.routes_evaluated, 1);
             assert_eq!(response.attributes_changed, changed, "{installed} {ipv6:?}");
         }
+    }
+
+    /// A sample keeps the endpoint its page was read with when the neighbor
+    /// rebinds before the comparison converts and evaluates the page; the
+    /// peer context still matches the source key and the interface.
+    #[tokio::test]
+    async fn import_comparison_samples_keep_the_page_endpoint_across_a_rebind() {
+        let moving = rustbgpd_rib::PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            "fe80::1".parse().unwrap(),
+            Some("eth0"),
+        ));
+        let mut route = row(v4(1), true, vec![]);
+        route.route.peer = moving;
+        route.route.aspa_context = rustbgpd_rib::route::AspaContextId::intern_scoped(
+            rustbgpd_wire::AspaValidationContext::default(),
+            Some("eth0"),
+        );
+        let mut page = whole_page(vec![route]);
+        page.chain =
+            Some(installed_rpol_chain("policy p { term t { accept } }", &["p"]).compiled_shared());
+        let state = Arc::new(Mutex::new(page));
+        let svc = service_for_neighbor("fe80::1%eth0", &state, None);
+        assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
+            "fe80::99".parse().unwrap(),
+            Some("eth1"),
+        )));
+        let mut request = import_request(
+            "policy new { term t { if peer.asn == 65002 { reject } } \
+             term rest { accept } }",
+            &["new"],
+        );
+        request.peer = "fe80::1%eth0".into();
+        let response = compare(svc, request).await.unwrap();
+        assert!(response.compiled, "{}", response.diagnostics);
+        assert_eq!(response.routes_evaluated, 1);
+        assert_eq!(response.newly_rejected, 1);
+        let sample = &response.newly_rejected_routes[0];
+        assert_eq!(sample.peer, "fe80::1");
+        assert_eq!(sample.peer_interface, "eth0");
+        assert!(moving.release());
     }
 
     /// Paths of one prefix are told apart by their path ID.

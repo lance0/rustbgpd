@@ -642,6 +642,8 @@ impl RibManager {
         per_client_best: bool,
         source: Option<crate::update::RouteSourceIdentity>,
         snapshot: Option<&dyn crate::update::ExactExportSnapshot>,
+        local_candidate_path_id: Option<u32>,
+        local_candidate_stop: &mut Option<&'static str>,
     ) -> ExplainAdvertisedRoute {
         use crate::best_path::{
             BestPathReason, best_path_cmp_orr, best_path_cmp_orr_with_reason,
@@ -656,6 +658,7 @@ impl RibManager {
             prefix,
             next_hop: None,
             path_id: 0,
+            add_path_send_max,
             route_peer: None,
             route_path_id: None,
             route_peer_interface: None,
@@ -762,9 +765,7 @@ impl RibManager {
         // One dataset pin answers the whole query: choosing a per-client
         // candidate and explaining it cannot see different dataset versions.
         let conditional_frame = conditional.and_then(ConditionalGate::export_frame);
-        let owned_export_frame = export_pol
-            .filter(|chain| conditional_frame.is_none() && !chain.compiled().datasets.is_empty())
-            .map(super::pin_export_chain_frame);
+        let owned_export_frame = super::pin_export_chain_frame(export_pol, conditional_frame);
         let export_frame = conditional_frame.or(owned_export_frame.as_ref());
         let best = if let Some(source) = source {
             let held = local_only
@@ -943,6 +944,13 @@ impl RibManager {
             // and OTC egress — the same walk
             // `distribute_multipath_prefix(send_max = 1)` performs
             // live, with one recorded verdict per denied candidate.
+            // The aggregate ladder can contain stops for different siblings.
+            // Remember which one applied to the injected path during this walk.
+            let mut record_stop = |route: &crate::route::Route, code: &'static str| {
+                if route.peer == LOCAL_PEER && local_candidate_path_id == Some(route.path_id) {
+                    *local_candidate_stop = Some(code);
+                }
+            };
             let mut suppressed = 0_usize;
             let mut best_stop: Option<(&crate::route::Route, &'static str, usize)> = None;
             let mut ranked: Vec<&crate::route::Route> = multipath_candidates(
@@ -961,6 +969,7 @@ impl RibManager {
                 llgr,
                 |route, stop| {
                     let (rung, code, mut why) = stop.explanation();
+                    record_stop(route, code);
                     if matches!(stop, CandidateStop::NoAdvertise) {
                         why = super::no_advertise_stop_detail(interpret_rfc1997, why);
                     }
@@ -1040,6 +1049,7 @@ impl RibManager {
                 let conditional_verdict = ConditionalGate::evaluate(conditional, &ctx);
                 if conditional_verdict.suppresses() {
                     let step = conditional_verdict.step();
+                    record_stop(candidate, step.code);
                     explain.reasons.push(ExplainReason {
                         code: step.code,
                         message: format!(
@@ -1064,6 +1074,7 @@ impl RibManager {
                                 &modified.attributes,
                                 interpret_rfc1997,
                             ) {
+                                record_stop(candidate, "no_advertise_policy_suppressed");
                                 if first_no_advertise_suppression.is_none() {
                                     first_no_advertise_suppression = Some((
                                         candidate,
@@ -1086,6 +1097,7 @@ impl RibManager {
                             }
                             super::otc_egress_blocked(&modified, target_local_role)
                         } else {
+                            record_stop(candidate, "policy_denied");
                             if first_denied_candidate.is_none() {
                                 first_denied_candidate = Some(candidate);
                             }
@@ -1105,6 +1117,7 @@ impl RibManager {
                     None => super::otc_egress_blocked(candidate, target_local_role),
                 };
                 if otc_blocked {
+                    record_stop(candidate, "otc_egress_blocked");
                     first_otc_blocked.get_or_insert((index, candidate));
                     continue;
                 }

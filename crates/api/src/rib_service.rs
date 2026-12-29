@@ -635,7 +635,7 @@ impl RibService {
 
     /// Received `FlowSpec` rows as listed, each local rule annotated with
     /// its lease. A page's rows render the source address of the page's RIB
-    /// turn; a whole-view reply's rows the current one.
+    /// turn; a whole-view reply's rows the RIB turn that built it.
     fn received_flowspec_rows_to_proto(
         &self,
         rows: &[ReceivedFlowSpecRoute],
@@ -3043,6 +3043,7 @@ fn explain_to_proto(explain: ExplainAdvertisedRoute) -> proto::ExplainAdvertised
             .next_hop
             .map_or_else(String::new, |nh| nh.to_string()),
         path_id: explain.path_id,
+        add_path_send_max: explain.add_path_send_max,
         route_peer_address: explain
             .route_peer
             .map_or_else(String::new, |peer| peers.display(peer)),
@@ -3670,12 +3671,12 @@ impl proto::rib_service_server::RibService for RibService {
                 }
             })
             .await?;
-            self.require_known_peer_if_empty(&key, matched.is_empty())
+            self.require_known_peer_if_empty(&key, matched.routes.is_empty())
                 .await?;
             return Ok(Response::new(proto::ListFlowSpecResponse {
                 routes: Vec::new(),
                 received_routes: self
-                    .received_flowspec_rows_to_proto(&matched, &PeerScope::capture()),
+                    .received_flowspec_rows_to_proto(&matched.routes, &matched.peer_scope),
                 received_view: true,
                 advertised_view: false,
                 ..Default::default()
@@ -3702,14 +3703,15 @@ impl proto::rib_service_server::RibService for RibService {
         })
         .await?;
         if let Some(key) = &advertised_key {
-            self.require_known_peer_if_empty(key, matched.is_empty())
+            self.require_known_peer_if_empty(key, matched.routes.is_empty())
                 .await?;
         }
 
-        let peers = PeerScope::capture();
+        let peers = &matched.peer_scope;
         let routes = matched
+            .routes
             .iter()
-            .map(|route| flowspec_route_to_proto_in(route, &peers))
+            .map(|route| flowspec_route_to_proto_in(route, peers))
             .collect();
 
         Ok(Response::new(proto::ListFlowSpecResponse {
@@ -5391,6 +5393,7 @@ mod tests {
     use bytes::Bytes;
 
     use rustbgpd_rib::AttrSet;
+    use rustbgpd_rib::update::FlowSpecQueryRows;
     use rustbgpd_wire::{
         Aggregator, AsPath, Ipv4Prefix, Ipv6Prefix, RawAttribute, bgpls::decode_bgpls_vpn_nlri,
     };
@@ -5788,10 +5791,16 @@ mod tests {
                         }));
                     }
                     RibUpdate::QueryReceivedFlowSpecRoutes { reply, .. } => {
-                        let _ = reply.send(Vec::new());
+                        let _ = reply.send(FlowSpecQueryRows {
+                            routes: Vec::new(),
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        });
                     }
                     RibUpdate::QueryAdvertisedFlowSpecRoutes { reply, .. } => {
-                        let _ = reply.send(Vec::new());
+                        let _ = reply.send(FlowSpecQueryRows {
+                            routes: Vec::new(),
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        });
                     }
                     RibUpdate::ExplainEvpnRoute {
                         key,
@@ -10062,9 +10071,19 @@ mod tests {
                     AttrSet::edit(&mut row.attributes, |attrs| {
                         attrs.push(PathAttribute::Communities(vec![(65000 << 16) | 0x002a]));
                     });
-                    reply.send(vec![row]).unwrap();
+                    reply
+                        .send(FlowSpecQueryRows {
+                            routes: vec![row],
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        })
+                        .unwrap();
                 } else {
-                    reply.send(Vec::new()).unwrap();
+                    reply
+                        .send(FlowSpecQueryRows {
+                            routes: Vec::new(),
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        })
+                        .unwrap();
                 }
             }
         });
@@ -10168,6 +10187,7 @@ mod tests {
                             snapshots: Vec::new(),
                             retained: Vec::new(),
                             comparison: None,
+                            peer_scope: rustbgpd_rib::PeerScope::capture(),
                         });
                     }
                     _ => panic!("unexpected RIB command"),
@@ -10269,7 +10289,12 @@ mod tests {
             row.route.afi = Afi::Ipv6;
             assert!(!filter(&row));
             row.route.afi = Afi::Ipv4;
-            reply.send(vec![row]).unwrap();
+            reply
+                .send(FlowSpecQueryRows {
+                    routes: vec![row],
+                    peer_scope: rustbgpd_rib::PeerScope::default(),
+                })
+                .unwrap();
         });
         let response = svc
             .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest {
@@ -10384,7 +10409,12 @@ mod tests {
             };
             assert_eq!(peer, PeerId::from_addr("2001:db8::1".parse().unwrap()));
             assert!(filter.unwrap()(&row));
-            reply.send(vec![row]).unwrap();
+            reply
+                .send(FlowSpecQueryRows {
+                    routes: vec![row],
+                    peer_scope: rustbgpd_rib::PeerScope::default(),
+                })
+                .unwrap();
         });
         let response = svc
             .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest {
@@ -10500,14 +10530,24 @@ mod tests {
                 panic!("ordinary listing must use selected query")
             };
             assert!(filter.is_some());
-            reply.send(Vec::new()).unwrap();
+            reply
+                .send(FlowSpecQueryRows {
+                    routes: Vec::new(),
+                    peer_scope: rustbgpd_rib::PeerScope::default(),
+                })
+                .unwrap();
             let RibUpdate::QueryReceivedFlowSpecRoutes { filter, reply, .. } =
                 rx.recv().await.unwrap()
             else {
                 panic!("expected received query")
             };
             assert!(filter.is_some());
-            reply.send(Vec::new()).unwrap();
+            reply
+                .send(FlowSpecQueryRows {
+                    routes: Vec::new(),
+                    peer_scope: rustbgpd_rib::PeerScope::default(),
+                })
+                .unwrap();
         });
         for received in [false, true] {
             let response = svc
@@ -11391,6 +11431,7 @@ mod tests {
                     prefix,
                     next_hop: None,
                     path_id: 1,
+                    add_path_send_max: 1,
                     route_peer: selected.map(|source| source.peer),
                     route_path_id: selected.map(|source| source.path_id),
                     route_peer_interface: selected.map(|_| "eth0".into()),
@@ -11576,6 +11617,7 @@ mod tests {
             prefix: Prefix::V4(Ipv4Prefix::new("203.0.113.0".parse().unwrap(), 24)),
             next_hop: Some("198.51.100.1".parse().unwrap()),
             path_id: 0,
+            add_path_send_max: 2,
             route_peer: Some(PeerId::from_addr("198.51.100.2".parse().unwrap())),
             route_path_id: Some(0),
             route_peer_interface: None,
@@ -11666,6 +11708,7 @@ mod tests {
         let resp = call.await.unwrap().unwrap().into_inner();
         assert_eq!(resp.decision, proto::ExplainDecision::Advertise as i32);
         assert_eq!(resp.peer_address, "192.0.2.1");
+        assert_eq!(resp.add_path_send_max, 2);
         assert_eq!(resp.route_peer_address, "198.51.100.2");
         assert_eq!(resp.route_type, "external");
         assert_eq!(resp.reasons.len(), 1);

@@ -741,6 +741,46 @@ fn informational_communities_follow_ixp_manager_v7_4() {
 }
 
 #[test]
+fn ixp_manager_version_accepts_canonical_large_patches_and_bounds_numeric_text() {
+    for version in [
+        "7.4.0",
+        "7.4.65536",
+        "7.5.0",
+        "7.5.65536",
+        "7.5.18446744073709551615",
+    ] {
+        let mut input = value();
+        *input.pointer_mut("/ixp_manager/version").unwrap() = serde_json::json!(version);
+        let rendered = rendered(&input).expect(version);
+        assert_eq!(rendered.metadata["input"]["ixp_manager_version"], version);
+    }
+    let mut refused = vec![
+        "7.3.0",
+        "7.6.0",
+        "7.5",
+        "7.5.",
+        "7.5.0-rc1",
+        "7.50.0",
+        "17.5.0",
+        "7.5.-1",
+        "7.5.+1",
+        "7.5.00",
+        "7.5.01",
+        "7.5. 1",
+        "7.5.18446744073709551616",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    refused.push(format!("7.5.{}", "9".repeat(64)));
+    for version in refused {
+        let mut input = value();
+        *input.pointer_mut("/ixp_manager/version").unwrap() = serde_json::json!(version);
+        assert!(rendered(&input).is_err(), "{version} unexpectedly rendered");
+    }
+}
+
+#[test]
 fn strict_schema_completion_and_refusal_matrix_fail_closed() {
     let forged: RenderBinding = serde_json::from_value(serde_json::json!({
         "router_handle": "b2-rs1-lan1-ipv4",

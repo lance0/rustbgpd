@@ -3879,6 +3879,18 @@ impl EvpnActors {
             && (self.svi_mac || !needed.svi_mac)
             && (self.ip_vrf || !needed.ip_vrf)
     }
+
+    /// Whether a reload-applied EVPN change from `old` to `new` needs an actor
+    /// that this startup inventory does not have. The reload and its preview
+    /// both use this check, so they classify the edit the same way.
+    pub(crate) fn missing_for(
+        self,
+        change: EvpnRuntimeChangeClass,
+        old: &Config,
+        new: &Config,
+    ) -> bool {
+        change.is_reload_applied() && !self.cover(old, new)
+    }
 }
 
 /// Per-neighbor impact derived from inheritance / chain resolution.
@@ -5184,6 +5196,7 @@ impl SighupReloadFamilies {
             dataset_bindings: diff.policy.datasets_changed,
             dynamic_ranges: diff.dynamic_neighbors_reload_applied_changed,
             evpn_runtime: diff.managed_svd_binding_changes.is_empty()
+                && !diff.evpn_actor_missing
                 && (diff.evpn_instances_changed
                     || diff.evpn_ip_vrfs_changed
                     || diff.ethernet_segments_changed
@@ -6783,6 +6796,11 @@ pub fn diff_config_running(
     } else {
         EvpnRuntimeChangeClass::RestartRequired
     };
+    let evpn_actor_missing = managed_svd_binding_changes.is_empty()
+        && evpn_actors.missing_for(evpn_runtime_change_class, old, &reload_new);
+    if evpn_actor_missing {
+        evpn_runtime_change_class = EvpnRuntimeChangeClass::RestartRequired;
+    }
     if evpn_runtime_change_class.is_restart_required() {
         copy_evpn_runtime_fields(&mut reload_new, old);
     }
@@ -6799,17 +6817,6 @@ pub fn diff_config_running(
                 .map(|e| pinned_config_error(&e))
         })
         .or_else(|| fib_table_handoff_error(&reload_new, old));
-    // The coordinator refuses the edit only after the checks above, and the
-    // reload then checks the rest of the file with the running EVPN tables.
-    let evpn_actor_missing =
-        evpn_runtime_change_class.is_reload_applied() && !evpn_actors.cover(old, &reload_new);
-    let reload_validation_error = if evpn_actor_missing && reload_validation_error.is_none() {
-        evpn_runtime_change_class = EvpnRuntimeChangeClass::RestartRequired;
-        copy_evpn_runtime_fields(&mut reload_new, old);
-        (reload_new.validate_structure().err()).map(|error| pinned_config_error(&error))
-    } else {
-        reload_validation_error
-    };
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
     let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
@@ -7498,15 +7505,9 @@ pub(crate) fn fib_table_handoff_error(new: &Config, running: &Config) -> Option<
         if running.evpn_ip_vrfs.iter().any(runs) {
             return None;
         }
-        let first = if running.evpn_ip_vrfs.is_empty() {
-            ". If the daemon started without an IP-VRF, the first one needs a restart: change \
-             both with a restart"
-        } else {
-            ""
-        };
         Some(format!(
             "evpn_ip_vrfs[{}]: the running [[fib_tables]] entry {:?} still uses table_id {}. \
-             Move or remove that entry in one reload and add the IP-VRF in the next one{first}",
+             Move or remove that entry in one reload and add the IP-VRF in the next one",
             vrf.name, table.name, vrf.table_id
         ))
     })

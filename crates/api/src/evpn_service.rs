@@ -20,8 +20,8 @@ use rustbgpd_evpn::{
     BridgeVlan, BumEnforcementTable, DfAlgorithm, DuplicateMacKey, EthernetSegmentIdentifier,
     EvpnInstance, EvpnInstanceId, EvpnInstanceTable, EvpnRuntimeLifecycle, EvpnRuntimeModel,
     EvpnRuntimeMutationState, EvpnRuntimePlan, EvpnRuntimeSnapshot, FdbNexthopDataplaneStatus,
-    InstanceDataplaneStatus, InstanceState, IpVrfDataplaneStatus, MacAddress, ManagedNetdevStatus,
-    SameEsiBiasTable, parse_esi,
+    InstanceDataplaneStatus, InstanceState, InstanceStatusSnapshot, IpVrfDataplaneStatus,
+    MacAddress, ManagedNetdevStatus, SameEsiBiasTable, parse_esi,
 };
 use tonic::{Request, Response, Status};
 
@@ -37,11 +37,11 @@ pub type OriginatedLocalMacCountFn = Arc<dyn Fn(u32) -> u64 + Send + Sync + 'sta
 /// Read-side hook for the latest per-L2VNI readiness snapshot.
 ///
 /// The daemon subscribes to `DataplaneReport.instance_status` and
-/// keeps the most recent rows in a shared watch channel; this closure
-/// returns a clone of that snapshot every call. Tests can inject a
-/// deterministic snapshot.
-pub type InstanceStatusSnapshotFn =
-    Arc<dyn Fn() -> Vec<InstanceDataplaneStatus> + Send + Sync + 'static>;
+/// `DataplaneReport.instance_definitions` together and keeps the most
+/// recent pair in a shared watch channel; this closure returns a clone
+/// of that snapshot every call. Tests can inject a deterministic
+/// snapshot.
+pub type InstanceStatusSnapshotFn = Arc<dyn Fn() -> InstanceStatusSnapshot + Send + Sync + 'static>;
 pub type UnscopedApplyFailureSnapshotFn =
     Arc<dyn Fn() -> rustbgpd_evpn::CurrentApplyFailureSummary + Send + Sync + 'static>;
 
@@ -269,7 +269,7 @@ impl EvpnService {
         Self {
             max_tier: AuthTier::OperatorOnly,
             originated_local_mac_count: Arc::new(|_| 0),
-            instance_status_snapshot: Arc::new(Vec::new),
+            instance_status_snapshot: Arc::new(InstanceStatusSnapshot::default),
             unscoped_apply_failure_snapshot: Arc::new(
                 rustbgpd_evpn::CurrentApplyFailureSummary::default,
             ),
@@ -306,7 +306,7 @@ impl EvpnService {
         Self {
             max_tier: AuthTier::OperatorOnly,
             originated_local_mac_count,
-            instance_status_snapshot: Arc::new(Vec::new),
+            instance_status_snapshot: Arc::new(InstanceStatusSnapshot::default),
             unscoped_apply_failure_snapshot: Arc::new(
                 rustbgpd_evpn::CurrentApplyFailureSummary::default,
             ),
@@ -415,7 +415,7 @@ impl EvpnService {
         Self {
             max_tier,
             originated_local_mac_count,
-            instance_status_snapshot: Arc::new(Vec::new),
+            instance_status_snapshot: Arc::new(InstanceStatusSnapshot::default),
             unscoped_apply_failure_snapshot: Arc::new(
                 rustbgpd_evpn::CurrentApplyFailureSummary::default,
             ),
@@ -559,7 +559,7 @@ impl proto::evpn_service_server::EvpnService for EvpnService {
         _request: Request<proto::ListEvpnInstancesRequest>,
     ) -> Result<Response<proto::ListEvpnInstancesResponse>, Status> {
         let snapshot = (self.instance_status_snapshot)();
-        let by_vni = instance_status_index(&snapshot);
+        let by_vni = instance_status_index(&snapshot.statuses);
         let mut drops_by_vni =
             index_l2_remote_route_drop_counts(&(self.l2_remote_route_drop_counts_snapshot)());
         let model = (self.runtime_model)();
@@ -568,9 +568,13 @@ impl proto::evpn_service_server::EvpnService for EvpnService {
             .sorted()
             .into_iter()
             .map(|inst| {
+                let status = by_vni
+                    .get(&inst.id)
+                    .copied()
+                    .filter(|_| snapshot.definitions.get(inst.id) == Some(inst));
                 evpn_instance_to_proto(
                     inst,
-                    by_vni.get(&inst.id).copied(),
+                    status,
                     (self.originated_local_mac_count)(inst.id.as_u32()),
                     drops_by_vni.remove(&inst.id.as_u32()).unwrap_or_default(),
                 )
@@ -1376,6 +1380,26 @@ mod tests {
             .unwrap();
     }
 
+    fn instance_with_binding(
+        vni: u32,
+        bridge: Option<&str>,
+        bridge_vlan: Option<u32>,
+    ) -> EvpnInstance {
+        let inst = EvpnInstance::new(
+            EvpnInstanceId::new(vni).unwrap(),
+            rd(&format!("65000:{vni}")),
+            vec![rt(&format!("65000:{vni}"))],
+            ip("10.0.0.1"),
+            bridge.map(String::from),
+            false,
+        )
+        .unwrap();
+        match bridge_vlan {
+            Some(vlan) => inst.with_bridge_vlan(Some(BridgeVlan::new(vlan).unwrap())),
+            None => inst,
+        }
+    }
+
     fn service_with_duplicate_mac_clear(
         max_tier: crate::authz::AuthTier,
         duplicate_mac_clear: Option<DuplicateMacClearFn>,
@@ -1677,27 +1701,32 @@ mod tests {
             )
             .unwrap();
 
-        let svc = EvpnService::new(Arc::new(table)).with_instance_status_snapshot(Arc::new(|| {
-            vec![
-                InstanceDataplaneStatus {
-                    vni: EvpnInstanceId::new(300).unwrap(),
-                    state: InstanceState::Ready,
-                    message: None,
-                    bridge_mac: Some(MacAddress::new([0x02, 0, 0, 0, 0, 3])),
-                    current_apply_failure_count: 2,
-                    latest_permanent_apply_error: Some("kernel rejected FDB update".into()),
-                },
-                InstanceDataplaneStatus {
-                    vni: EvpnInstanceId::new(400).unwrap(),
-                    state: InstanceState::NotReady,
-                    message: Some(
-                        "bridge br400 is VLAN-aware (vlan_filtering=1); not supported".into(),
-                    ),
-                    bridge_mac: None,
-                    current_apply_failure_count: 0,
-                    latest_permanent_apply_error: None,
-                },
-            ]
+        let table = Arc::new(table);
+        let definitions = Arc::clone(&table);
+        let svc = EvpnService::new(table).with_instance_status_snapshot(Arc::new(move || {
+            InstanceStatusSnapshot {
+                statuses: vec![
+                    InstanceDataplaneStatus {
+                        vni: EvpnInstanceId::new(300).unwrap(),
+                        state: InstanceState::Ready,
+                        message: None,
+                        bridge_mac: Some(MacAddress::new([0x02, 0, 0, 0, 0, 3])),
+                        current_apply_failure_count: 2,
+                        latest_permanent_apply_error: Some("kernel rejected FDB update".into()),
+                    },
+                    InstanceDataplaneStatus {
+                        vni: EvpnInstanceId::new(400).unwrap(),
+                        state: InstanceState::NotReady,
+                        message: Some(
+                            "bridge br400 is VLAN-aware (vlan_filtering=1); not supported".into(),
+                        ),
+                        bridge_mac: None,
+                        current_apply_failure_count: 0,
+                        latest_permanent_apply_error: None,
+                    },
+                ],
+                definitions: Arc::clone(&definitions),
+            }
         }));
 
         let resp = svc
@@ -1733,6 +1762,114 @@ mod tests {
             proto::EvpnInstanceReadinessState::EvpnInstanceReadinessNotReady as i32
         );
         assert!(resp.instances[3].not_ready_reason.contains("VLAN-aware"));
+    }
+
+    #[tokio::test]
+    async fn list_evpn_instances_hides_status_for_superseded_definition() {
+        let mut reported_table = EvpnInstanceTable::new();
+        reported_table
+            .insert(instance_with_binding(100, Some("br100"), Some(10)))
+            .unwrap();
+        reported_table
+            .insert(instance_with_binding(200, Some("br200"), None))
+            .unwrap();
+        let reported = Arc::new(reported_table);
+
+        let mut current_table = EvpnInstanceTable::new();
+        current_table
+            .insert(instance_with_binding(100, Some("br200"), Some(30)))
+            .unwrap();
+        current_table
+            .insert(instance_with_binding(200, None, None))
+            .unwrap();
+        let current = Arc::new(current_table);
+        let svc = EvpnService::new(current).with_instance_status_snapshot(Arc::new(move || {
+            InstanceStatusSnapshot {
+                statuses: vec![
+                    InstanceDataplaneStatus {
+                        vni: EvpnInstanceId::new(100).unwrap(),
+                        state: InstanceState::Ready,
+                        message: None,
+                        bridge_mac: Some(MacAddress::new([0x02, 0, 0, 0, 1, 0])),
+                        current_apply_failure_count: 2,
+                        latest_permanent_apply_error: Some("kernel rejected FDB update".into()),
+                    },
+                    InstanceDataplaneStatus {
+                        vni: EvpnInstanceId::new(200).unwrap(),
+                        state: InstanceState::Ready,
+                        message: None,
+                        bridge_mac: Some(MacAddress::new([0x02, 0, 0, 0, 2, 0])),
+                        current_apply_failure_count: 1,
+                        latest_permanent_apply_error: Some("stale bridge failure".into()),
+                    },
+                ],
+                definitions: Arc::clone(&reported),
+            }
+        }));
+
+        let resp = svc
+            .list_evpn_instances(Request::new(proto::ListEvpnInstancesRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(resp.instances.len(), 2);
+        assert_eq!(
+            resp.instances[0].readiness_state,
+            proto::EvpnInstanceReadinessState::EvpnInstanceReadinessUnknown as i32
+        );
+        assert_eq!(resp.instances[0].not_ready_reason.len(), 0);
+        assert_eq!(resp.instances[0].current_apply_failure_count, 0);
+        assert_eq!(resp.instances[0].latest_permanent_apply_error.len(), 0);
+        assert_eq!(
+            resp.instances[1].readiness_state,
+            proto::EvpnInstanceReadinessState::EvpnInstanceReadinessUnbound as i32
+        );
+        assert_eq!(resp.instances[1].not_ready_reason.len(), 0);
+        assert_eq!(resp.instances[1].current_apply_failure_count, 0);
+        assert_eq!(resp.instances[1].latest_permanent_apply_error.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn list_evpn_instances_hides_candidate_status_before_commit() {
+        let mut current_table = EvpnInstanceTable::new();
+        current_table
+            .insert(instance_with_binding(100, Some("br100"), Some(10)))
+            .unwrap();
+        let mut candidate_table = EvpnInstanceTable::new();
+        candidate_table
+            .insert(instance_with_binding(100, Some("br200"), Some(30)))
+            .unwrap();
+        let candidate = Arc::new(candidate_table);
+        let current = Arc::new(current_table);
+        let svc = EvpnService::new(current).with_instance_status_snapshot(Arc::new(move || {
+            InstanceStatusSnapshot {
+                statuses: vec![InstanceDataplaneStatus {
+                    vni: EvpnInstanceId::new(100).unwrap(),
+                    state: InstanceState::NotReady,
+                    message: Some("candidate bridge not ready".into()),
+                    bridge_mac: None,
+                    current_apply_failure_count: 3,
+                    latest_permanent_apply_error: Some("candidate failure".into()),
+                }],
+                definitions: Arc::clone(&candidate),
+            }
+        }));
+
+        let resp = svc
+            .list_evpn_instances(Request::new(proto::ListEvpnInstancesRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(resp.instances.len(), 1);
+        assert_eq!(
+            resp.instances[0].readiness_state,
+            proto::EvpnInstanceReadinessState::EvpnInstanceReadinessUnknown as i32
+        );
+        assert_eq!(resp.instances[0].not_ready_reason.len(), 0);
+        assert_eq!(resp.instances[0].current_apply_failure_count, 0);
+        assert_eq!(resp.instances[0].latest_permanent_apply_error.len(), 0);
     }
 
     #[tokio::test]

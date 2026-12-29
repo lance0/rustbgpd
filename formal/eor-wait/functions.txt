@@ -1,9 +1,9 @@
-reviewed: 44cd86317b528f4a
+reviewed: f487124294cf3aeb
 src/main.rs eor_grace_config 287cb5ce02f7f03d
 crates/rib/src/manager/eor_sources.rs RibManager::with_eor_source_wait 08dc877b1257db8b
 crates/rib/src/manager/eor_sources.rs RibManager::change_eor_sources 529c0f1d2c0319c1
 crates/rib/src/manager/eor_sources.rs RibManager::eor_sources_held d74d04c6eabf0320
-crates/rib/src/manager/eor_sources.rs RibManager::eor_source_up 7b57b52614989651
+crates/rib/src/manager/eor_sources.rs RibManager::eor_source_up 424b2577632856b1
 crates/rib/src/manager/eor_sources.rs RibManager::eor_source_down f10ac38a1c27452e
 crates/rib/src/manager/eor_sources.rs RibManager::eor_source_synced 26d92cc6cd51e423
 crates/rib/src/manager/eor_sources.rs RibManager::eor_source_deleted d7dcea152962e0fe

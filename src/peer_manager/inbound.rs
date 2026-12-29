@@ -442,7 +442,14 @@ impl PeerManager {
                 Ok(Some(keyring)) => transport_config.tcp_ao = Some(keyring),
                 Ok(None) => {}
                 Err(error) => {
-                    warn!(peer = %peer_addr, error, "rejecting desired-generation TCP-AO collision candidate without an exact deletion projection");
+                    connection_log!(
+                        self,
+                        &peer_key,
+                        warn,
+                        peer = %peer_addr,
+                        error,
+                        "rejecting desired-generation TCP-AO collision candidate without an exact deletion projection"
+                    );
                     return false;
                 }
             }
@@ -473,7 +480,14 @@ impl PeerManager {
         );
 
         if let Err(e) = handle.start_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT).await {
-            warn!(peer = %peer_addr, error = %e, "failed to start inbound collision candidate");
+            connection_log!(
+                self,
+                &peer_key,
+                warn,
+                peer = %peer_addr,
+                error = %e,
+                "failed to start inbound collision candidate"
+            );
             let _ = self
                 .shutdown_handle_bounded(peer_addr, "inbound candidate start failure", handle)
                 .await;
@@ -491,7 +505,13 @@ impl PeerManager {
             "PeerManager is a single-task actor; starting a candidate must not reenter handlers"
         );
         if managed.pending_inbound.is_some() {
-            info!(peer = %peer_addr, "collision candidate appeared while starting another, dropping newer inbound");
+            connection_log!(
+                self,
+                &peer_key,
+                info,
+                peer = %peer_addr,
+                "collision candidate appeared while starting another, dropping newer inbound"
+            );
             let _ = self
                 .shutdown_handle_bounded(peer_addr, "inbound candidate duplicate", handle)
                 .await;
@@ -595,13 +615,21 @@ impl PeerManager {
         tcp_ao_generation: Option<TcpAoRotationGeneration>,
     ) {
         let peer_ip = peer_addr.ip();
+        let mut peer_key = self.inbound_peer_key(peer_addr);
         if !tcp_ao_accept_generation_valid(
             tcp_ao_info.is_some(),
             tcp_ao_generation,
             &self.tcp_ao_rotation,
         ) {
+            let source = peer_key
+                .clone()
+                .unwrap_or_else(|| PeerKey::new(peer_ip, None));
+            self.connection_log.accept(&source);
             if tcp_ao_info.is_some() {
-                warn!(
+                connection_log!(
+                    self,
+                    &source,
+                    warn,
                     peer = %peer_ip,
                     accepted_generation = tcp_ao_generation.map(TcpAoRotationGeneration::as_u64),
                     desired_generation = self.tcp_ao_rotation.desired.as_u64(),
@@ -610,12 +638,17 @@ impl PeerManager {
                     "rejecting protected inbound connection outside the valid TCP-AO generation fence"
                 );
             } else {
-                warn!(peer = %peer_ip, "rejecting inbound connection with inconsistent TCP-AO generation metadata");
+                connection_log!(
+                    self,
+                    &source,
+                    warn,
+                    peer = %peer_ip,
+                    "rejecting inbound connection with inconsistent TCP-AO generation metadata"
+                );
             }
             return;
         }
         let accepted_generation = tcp_ao_generation.unwrap_or(self.tcp_ao_generation);
-        let mut peer_key = self.inbound_peer_key(peer_addr);
         if let Some(key) = &peer_key {
             if let SocketAddr::V6(v6) = peer_addr
                 && v6.ip().is_unicast_link_local()
@@ -700,18 +733,17 @@ impl PeerManager {
             // unconfigured-source classification but before any
             // session-spawn work. Static neighbors never reach this
             // arm, so a flapping configured peer is exempt by path.
+            let dynamic_peer_key = PeerKey::new(peer_ip, None);
             if self.match_dynamic_range(peer_ip).is_some() {
                 if !self.admit_dynamic_accept(peer_ip) {
                     return;
                 }
-                self.connection_log.accept(&PeerKey::new(peer_ip, None));
+                self.connection_log.accept(&dynamic_peer_key);
             }
             // Check dynamic peer limit; a retained identity already counts,
             // and one kept only while it may hold our routes gives way once
             // the accept passes its other checks.
-            let retained = self
-                .retained_dynamic
-                .contains_key(&PeerKey::new(peer_ip, None));
+            let retained = self.retained_dynamic.contains_key(&dynamic_peer_key);
             let at_limit =
                 !retained && self.dynamic_peer_count >= self.dynamic_neighbor_limit as usize;
             if let Some(range) = self.match_dynamic_range(peer_ip) {
@@ -731,7 +763,10 @@ impl PeerManager {
 
                 // Look up the peer group to build the config
                 let Some(group) = self.current_config.peer_groups.get(&range.peer_group) else {
-                    warn!(
+                    connection_log!(
+                        self,
+                        &dynamic_peer_key,
+                        warn,
                         peer = %peer_ip,
                         peer_group = %range.peer_group,
                         "dynamic neighbor peer_group not found, dropping"
@@ -747,7 +782,6 @@ impl PeerManager {
                 let peer_group_name = range.peer_group.clone();
                 let accepted_dynamic_range = range.accepted_attribution();
                 let mut accepted_tcp_ao_keyring = range.tcp_ao.clone();
-                let dynamic_peer_key = PeerKey::new(peer_ip, None);
 
                 // Resolve the dynamic neighbor config from the peer group
                 // `remote_asn` here is the range's configured value, so an
@@ -763,7 +797,10 @@ impl PeerManager {
                 ) {
                     Ok(r) => r,
                     Err(e) => {
-                        warn!(
+                        connection_log!(
+                            self,
+                            &dynamic_peer_key,
+                            warn,
                             peer = %peer_ip,
                             error = %e,
                             "failed to resolve dynamic neighbor config, dropping"
@@ -814,7 +851,14 @@ impl PeerManager {
                 {
                     Ok(admission) => admission,
                     Err(error) => {
-                        warn!(peer = %peer_ip, %error, "dynamic configured-owner capture failed");
+                        connection_log!(
+                            self,
+                            &dynamic_peer_key,
+                            warn,
+                            peer = %peer_ip,
+                            %error,
+                            "dynamic configured-owner capture failed"
+                        );
                         return;
                     }
                 };
@@ -844,7 +888,10 @@ impl PeerManager {
                         Ok(Some(keyring)) => accepted_tcp_ao_keyring = Some(keyring),
                         Ok(None) => {}
                         Err(error) => {
-                            warn!(
+                            connection_log!(
+                                self,
+                                &dynamic_peer_key,
+                                warn,
                                 peer = %peer_ip,
                                 error,
                                 "rejecting desired-generation dynamic TCP-AO accept without an exact deletion projection"
@@ -865,7 +912,10 @@ impl PeerManager {
                         tcp_ao_selected_owner,
                         tcp_ao_info.as_ref(),
                     ) else {
-                        warn!(
+                        connection_log!(
+                            self,
+                            &dynamic_peer_key,
+                            warn,
                             peer = %peer_ip,
                             "protected dynamic TCP-AO accept lacks selected-owner metadata, dropping"
                         );
@@ -874,7 +924,10 @@ impl PeerManager {
                     if let Err(error) =
                         reconcile_selected_owner_metadata(keyring, selected_owner, accepted)
                     {
-                        warn!(
+                        connection_log!(
+                            self,
+                            &dynamic_peer_key,
+                            warn,
                             peer = %peer_ip,
                             error,
                             "failed to reconcile protected dynamic TCP-AO accept, dropping"
@@ -1100,9 +1153,18 @@ impl PeerManager {
         // normally; the hold's eventual release starts the session via the
         // normal up→start path.
         let Some(peer_key) = peer_key else {
-            warn!(peer = %peer_ip, "inbound peer lookup missing before BFD gate, dropping");
+            let source = PeerKey::new(peer_ip, None);
+            self.connection_log.accept(&source);
+            connection_log!(
+                self,
+                &source,
+                warn,
+                peer = %peer_ip,
+                "inbound peer lookup missing before BFD gate, dropping"
+            );
             return;
         };
+        self.connection_log.accept(&peer_key);
         // ADR-0142 GTSM: an interface-only neighbor's connection may have been
         // accepted under another selector than its peer's: before the listener
         // had one (an inbound learning, or a SYN queued across the binding), or
@@ -1123,13 +1185,19 @@ impl PeerManager {
                 None => Ok(()),
             };
             if let Err(error) = applied {
-                warn!(peer = %peer_key, %error, "rejecting inbound connection: GTSM TTL policy could not be installed");
+                connection_log!(
+                    self,
+                    &peer_key,
+                    warn,
+                    peer = %peer_key,
+                    %error,
+                    "rejecting inbound connection: GTSM TTL policy could not be installed"
+                );
                 return;
             }
         }
         let remote_addr = peer_addr;
         let peer_addr = peer_key.address;
-        self.connection_log.accept(&peer_key);
         if self.bfd_withholding(&peer_addr) {
             connection_log!(
                 self,
@@ -1377,7 +1445,13 @@ impl PeerManager {
                 } else {
                     // Shouldn't happen; the live candidate can still notify
                     // us once it receives the peer OPEN.
-                    warn!(peer = %peer_addr, "OpenConfirm but no negotiated peer identity, waiting for inbound candidate notification");
+                    connection_log!(
+                        self,
+                        &peer_key,
+                        warn,
+                        peer = %peer_addr,
+                        "OpenConfirm but no negotiated peer identity, waiting for inbound candidate notification"
+                    );
                 }
             }
         }
@@ -1619,7 +1693,10 @@ impl PeerManager {
                 ) =>
             {
                 let failures = primary.map_or(0, |state| state.notification_idle_failures);
-                info!(
+                connection_log!(
+                    self,
+                    peer_key,
+                    info,
                     peer = %peer_addr,
                     primary_state = primary_state.as_str(),
                     rule = "graceful_restart_reconnect",
@@ -1736,7 +1813,13 @@ impl PeerManager {
             return false;
         }
         if self.restart_reconnect_pending(peer_key) && !self.dynamic_takeover_admitted(peer_key) {
-            info!(peer = %peer_key, "the member's range or settings changed while its reconnect was pending; dropping the reconnect");
+            connection_log!(
+                self,
+                peer_key,
+                info,
+                peer = %peer_key,
+                "the member's range or settings changed while its reconnect was pending; dropping the reconnect"
+            );
             self.drop_collision_candidate(peer_key, "unadmitted restart reconnect")
                 .await;
             return false;
@@ -1837,7 +1920,14 @@ impl PeerManager {
                     .await
             }
             Err(error) => {
-                warn!(peer = %peer_key.address, %error, "collision candidate did not accept the current session settings; keeping the primary");
+                connection_log!(
+                    self,
+                    peer_key,
+                    warn,
+                    peer = %peer_key.address,
+                    %error,
+                    "collision candidate did not accept the current session settings; keeping the primary"
+                );
                 Err(error)
             }
         };
@@ -1855,13 +1945,26 @@ impl PeerManager {
             // was resolved, so it wins and the claimed candidate is closed.
             Ok(true) => true,
             Ok(false) => {
-                info!(peer = %peer_key.address, "collision candidate fell to Idle before promotion; keeping the primary");
+                connection_log!(
+                    self,
+                    peer_key,
+                    info,
+                    peer = %peer_key.address,
+                    "collision candidate fell to Idle before promotion; keeping the primary"
+                );
                 false
             }
             // A timed-out command may still be handled later, so a live
             // candidate is closed as a collision loser.
             Err(error) => {
-                warn!(peer = %peer_key.address, %error, "collision candidate did not confirm promotion; keeping the primary");
+                connection_log!(
+                    self,
+                    peer_key,
+                    warn,
+                    peer = %peer_key.address,
+                    %error,
+                    "collision candidate did not confirm promotion; keeping the primary"
+                );
                 true
             }
         };
@@ -1925,7 +2028,10 @@ impl PeerManager {
                 | rustbgpd_transport::PeerCommandError::ReplyDropped,
             ) => true,
             Ok(false) if matches!(retirement, PrimaryRetirement::GracefulRestart) => {
-                info!(
+                connection_log!(
+                    self,
+                    peer_key,
+                    info,
                     peer = %peer_key.address,
                     rule = "graceful_restart_reconnect",
                     "collision: primary no longer an established graceful-restart session, dropping inbound"
@@ -1934,7 +2040,10 @@ impl PeerManager {
                 false
             }
             Ok(false) => {
-                info!(
+                connection_log!(
+                    self,
+                    peer_key,
+                    info,
                     peer = %peer_key.address,
                     primary_state = "established",
                     rule = "primary_established",
@@ -1944,7 +2053,14 @@ impl PeerManager {
                 false
             }
             Err(error) => {
-                warn!(peer = %peer_key.address, %error, "collision: primary did not confirm it can be replaced; keeping the primary");
+                connection_log!(
+                    self,
+                    peer_key,
+                    warn,
+                    peer = %peer_key.address,
+                    %error,
+                    "collision: primary did not confirm it can be replaced; keeping the primary"
+                );
                 self.retiring_sessions.remove(&session_id);
                 false
             }
@@ -2107,7 +2223,10 @@ impl PeerManager {
             return;
         };
         if managed.session_id() != expected_session_id {
-            warn!(
+            connection_log!(
+                self,
+                peer_key,
+                warn,
                 peer = %peer_key.address,
                 expected_session_id,
                 current_session_id = managed.session_id(),
@@ -2125,7 +2244,10 @@ impl PeerManager {
         {
             // Missing gauges are safer than allowing a collision loser to
             // publish or reap the winner's shared peer label.
-            warn!(
+            connection_log!(
+                self,
+                peer_key,
+                warn,
                 peer = %peer_key.address,
                 session_id = expected_session_id,
                 %error,
@@ -2151,7 +2273,13 @@ impl PeerManager {
             .await;
         match dumped {
             Ok(false) => {
-                info!(peer = %peer_key.address, "primary established before its replacement, dropping inbound");
+                connection_log!(
+                    self,
+                    peer_key,
+                    info,
+                    peer = %peer_key.address,
+                    "primary established before its replacement, dropping inbound"
+                );
                 true
             }
             Ok(true)
@@ -2160,7 +2288,14 @@ impl PeerManager {
                 | rustbgpd_transport::PeerCommandError::ReplyDropped,
             ) => false,
             Err(error) => {
-                warn!(peer = %peer_key.address, %error, "primary did not confirm it can be replaced, dropping inbound");
+                connection_log!(
+                    self,
+                    peer_key,
+                    warn,
+                    peer = %peer_key.address,
+                    %error,
+                    "primary did not confirm it can be replaced, dropping inbound"
+                );
                 true
             }
         }
@@ -2191,7 +2326,14 @@ impl PeerManager {
             match self.deletion_accept_keyring(&peer_key, is_dynamic, tcp_ao_generation) {
                 Ok(projected) => projected,
                 Err(error) => {
-                    warn!(peer = %peer_addr, error, "rejecting desired-generation TCP-AO replacement without an exact deletion projection");
+                    connection_log!(
+                        self,
+                        &peer_key,
+                        warn,
+                        peer = %peer_addr,
+                        error,
+                        "rejecting desired-generation TCP-AO replacement without an exact deletion projection"
+                    );
                     return;
                 }
             }
@@ -2295,7 +2437,14 @@ impl PeerManager {
             .start_inbound_timeout(notification_idle_failures, PEER_LIFECYCLE_COMMAND_TIMEOUT)
             .await
         {
-            warn!(peer = %peer_addr, error = %e, "failed to start inbound session");
+            connection_log!(
+                self,
+                &peer_key,
+                warn,
+                peer = %peer_addr,
+                error = %e,
+                "failed to start inbound session"
+            );
         } else {
             connection_log!(
                 self,

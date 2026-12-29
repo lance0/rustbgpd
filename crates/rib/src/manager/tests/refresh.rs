@@ -2859,6 +2859,81 @@ fn an_operator_refresh_brackets_every_negotiated_family() {
     assert_eq!(announced, [Prefix::V4(prefix)]);
 }
 
+/// Capability 70 alone brackets an operator refresh; the 2+70 conjunction
+/// remains the wait-after-our-request rule.
+#[test]
+fn operator_refresh_markers_follow_enhanced_capability_70_alone() {
+    use super::lifecycle::{test_peer_up, test_routes_received};
+    use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
+
+    for (basic_route_refresh, enhanced_route_refresh) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+        register_test_peer(&mut manager, peer_v4(source), 0);
+        manager.handle_update(test_routes_received(
+            peer_v4(source),
+            vec![make_route(prefix, source)],
+        ));
+        drain_route_chunks(&mut manager);
+
+        let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+        let (sender, mut output) = mpsc::channel(64);
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id: 7,
+            peer_restart_state: false,
+            peer_gr_helper: false,
+            peer_restart_time: 0,
+            peer_gr_families: vec![],
+            peer_enhanced_refresh: basic_route_refresh && enhanced_route_refresh,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        if enhanced_route_refresh && !basic_route_refresh {
+            manager.handle_update(RibUpdate::SetPeerEnhancedRouteRefresh {
+                peer,
+                session_id: 7,
+            });
+        }
+        manager.handle_update(test_peer_up(peer, 7, sender));
+        while manager.registration_runnable() {
+            manager.advance_pending_initial_registration();
+        }
+        while output.try_recv().is_ok() {}
+
+        command_refresh(&mut manager, peer);
+        while manager.deferred_refresh_pending() {
+            manager.resync_dirty_peers_bounded();
+        }
+        let mut markers = Vec::new();
+        let mut announced = Vec::new();
+        while let Ok(update) = output.try_recv() {
+            announced.extend(update.announce.iter().map(|route| route.prefix));
+            markers.extend(update.refresh_markers);
+        }
+        let expected: Vec<_> = if enhanced_route_refresh {
+            vec![
+                (Afi::Ipv4, Safi::Unicast, BoRR),
+                (Afi::Ipv4, Safi::Unicast, EoRR),
+            ]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            markers, expected,
+            "basic={basic_route_refresh}, enhanced={enhanced_route_refresh}"
+        );
+        assert!(
+            announced.contains(&Prefix::V4(prefix)),
+            "basic={basic_route_refresh}, enhanced={enhanced_route_refresh}"
+        );
+    }
+}
+
 /// The peer's own first request opens a family with an outbound filter, not
 /// the operator's command. Later the command sends what the filter permits.
 #[test]

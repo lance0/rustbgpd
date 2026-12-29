@@ -259,6 +259,7 @@ pub(super) fn ungrouped_snapshot_response(
         snapshots,
         comparison: None,
         retained: Vec::new(),
+        peer_scope: rustbgpd_rib::PeerScope::capture(),
     }
 }
 

@@ -1720,6 +1720,7 @@ pub(crate) fn explain_to_json(
         prefix: format!("{}/{}", explain.prefix, explain.prefix_length),
         next_hop: explain.next_hop.clone(),
         path_id: explain.path_id,
+        add_path_send_max: explain.add_path_send_max,
         route_peer_address: explain.route_peer_address.clone(),
         route_type: explain.route_type.clone(),
         reasons: explain
@@ -1841,6 +1842,27 @@ pub(crate) fn advertised_path_id_line(
     } else {
         (explain.path_id != 0).then(|| format!("Path ID: {}", explain.path_id))
     }
+}
+
+/// A stopped unsourced best candidate can still leave other Add-Path paths
+/// sendable to the same peer. Only report it when a candidate was selected:
+/// family and no-candidate stops do not establish that any path is sent, and
+/// a missing eBGP export policy (RFC 8212) denies every path.
+fn other_paths_hint(
+    explain: &crate::proto::ExplainAdvertisedRouteResponse,
+) -> Option<&'static str> {
+    (explain.source.is_none()
+        && explain.decision == ExplainDecision::Deny as i32
+        && !explain.route_peer_address.is_empty()
+        && explain.add_path_send_max > 1
+        && !explain
+            .gates
+            .iter()
+            .any(|step| step.code == "rfc8212_missing_export_policy"))
+    .then_some(
+        "Other paths for this prefix can still be sent to this peer; use \
+         `--source-peer <addr> --source-path-id <id>` to explain each candidate.",
+    )
 }
 
 /// No route is left to advertise: import policy may have denied it.
@@ -2011,6 +2033,9 @@ fn print_explain_advertised(
     if let Some(hint) = missing_candidate_hint(explain) {
         outln!("{hint}")?;
     } else if unicast && let Some(hint) = unicast_next_hop_hint(explain) {
+        outln!("{hint}")?;
+    }
+    if let Some(hint) = other_paths_hint(explain) {
         outln!("{hint}")?;
     }
     if let Some(mods) = explain.modifications.as_ref()
@@ -4931,6 +4956,7 @@ mod tests {
             prefix_length: 24,
             next_hop: "192.0.2.1".into(),
             path_id: 31,
+            add_path_send_max: 4,
             route_peer_address: "192.0.2.2".into(),
             route_type: "ebgp".into(),
             reasons: vec![crate::proto::ExplainReason {
@@ -4995,7 +5021,8 @@ mod tests {
             serde_json::to_value(explain_to_json(&resp)).unwrap(),
             serde_json::json!({
                 "decision": "advertise", "peer_address": "fe80::1%eth0", "prefix": "203.0.113.0/24",
-                "next_hop": "192.0.2.1", "path_id": 31, "route_peer_address": "192.0.2.2", "route_type": "ebgp",
+                "next_hop": "192.0.2.1", "path_id": 31, "add_path_send_max": 4,
+                "route_peer_address": "192.0.2.2", "route_type": "ebgp",
                 "reasons": [{"code": "permit", "message": "matched export"}],
                 "modifications": {
                     "set_local_pref": 0, "set_med": 32, "set_next_hop": "192.0.2.3",
@@ -5048,6 +5075,64 @@ mod tests {
         }
         assert!(explain(ExplainDecision::Deny, "policy_denied").is_none());
         assert!(explain(ExplainDecision::Advertise, "").is_none());
+    }
+
+    #[test]
+    fn other_paths_hint_only_follows_a_stopped_unsourced_best_with_multiple_paths() {
+        let stopped = || crate::proto::ExplainAdvertisedRouteResponse {
+            decision: ExplainDecision::Deny as i32,
+            route_peer_address: "198.51.100.2".into(),
+            add_path_send_max: 2,
+            ..Default::default()
+        };
+        let hint = other_paths_hint(&stopped()).unwrap();
+        assert!(hint.contains("Other paths for this prefix can still be sent"));
+        assert!(hint.contains("--source-peer <addr> --source-path-id <id>"));
+
+        // Unlimited Add-Path send is still multiple paths.
+        let mut response = stopped();
+        response.add_path_send_max = u32::MAX;
+        assert!(other_paths_hint(&response).is_some());
+
+        // The CLI hint is limited to effective caps that allow multiple paths.
+        for send_max in [0, 1] {
+            let mut response = stopped();
+            response.add_path_send_max = send_max;
+            assert!(other_paths_hint(&response).is_none());
+        }
+
+        // RFC 8212: without an export policy no path is sent to this peer.
+        let mut response = stopped();
+        response.gates = vec![crate::proto::ExportGateStep {
+            code: "rfc8212_missing_export_policy".into(),
+            ..Default::default()
+        }];
+        assert!(other_paths_hint(&response).is_none());
+
+        // An explicit source already names the candidate; a stop is final
+        // for that path and does not describe the peer's other paths.
+        let mut response = stopped();
+        response.source = Some(crate::proto::RouteSourceIdentity {
+            peer_address: "198.51.100.7".into(),
+            path_id: 0,
+            ..Default::default()
+        });
+        assert!(other_paths_hint(&response).is_none());
+
+        // No stopped best: either advertised, no candidate selected, or a
+        // response state that does not identify a stopped candidate.
+        let mut response = stopped();
+        response.decision = ExplainDecision::Advertise as i32;
+        assert!(other_paths_hint(&response).is_none());
+        response.decision = ExplainDecision::NoBestRoute as i32;
+        assert!(other_paths_hint(&response).is_none());
+        response.decision = ExplainDecision::UnsupportedFamily as i32;
+        assert!(other_paths_hint(&response).is_none());
+        response.decision = ExplainDecision::Unspecified as i32;
+        assert!(other_paths_hint(&response).is_none());
+        let mut response = stopped();
+        response.route_peer_address.clear();
+        assert!(other_paths_hint(&response).is_none());
     }
 
     #[test]

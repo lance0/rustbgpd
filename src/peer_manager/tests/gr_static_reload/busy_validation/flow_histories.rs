@@ -276,13 +276,15 @@ impl Side {
                 filter: None,
                 reply,
             })
-            .await;
+            .await
+            .routes;
         let selected = self
             .ask(|reply| RibUpdate::QueryFlowSpecRoutes {
                 filter: None,
                 reply,
             })
-            .await;
+            .await
+            .routes;
         let peer = self.mgr.rib_peer_of(&key(SINK));
         let advertised = self
             .ask(|reply| RibUpdate::QueryAdvertisedFlowSpecRoutes {
@@ -290,7 +292,8 @@ impl Side {
                 filter: None,
                 reply,
             })
-            .await;
+            .await
+            .routes;
         let identify = |route: &FlowSpecRoute| {
             (0..RULES)
                 .find(|&rule| afi(rule) == route.afi && nlri(rule) == route.rule)

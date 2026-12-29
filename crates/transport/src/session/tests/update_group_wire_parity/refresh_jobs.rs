@@ -61,6 +61,28 @@ async fn connect(
     enhanced: impl Into<Option<bool>>,
     tag: u32,
 ) {
+    let enhanced = enhanced.into();
+    connect_with_capabilities(
+        run,
+        addr,
+        id,
+        afi,
+        enhanced.is_some(),
+        enhanced.unwrap_or(false),
+        tag,
+    )
+    .await;
+}
+
+async fn connect_with_capabilities(
+    run: &mut Run,
+    addr: Ipv4Addr,
+    id: u64,
+    afi: Afi,
+    route_refresh: bool,
+    enhanced_route_refresh: bool,
+    tag: u32,
+) {
     let mut peer = PeerConfig::new(LOCAL_ASN, 65_002, CLUSTER_ID);
     // The trailing fence is always IPv4, even for an IPv6 answer.
     peer.families = vec![(Afi::Ipv4, Safi::Unicast)];
@@ -74,7 +96,8 @@ async fn connect(
         config,
         policy(tag),
         SessionIdentity::primary(id),
-        enhanced.into(),
+        route_refresh,
+        enhanced_route_refresh,
     )
     .await;
 }
@@ -672,6 +695,47 @@ async fn rfc7313_operator_refresh_brackets_the_table_for_an_enhanced_peer() {
     Capture::read(&mut run.receivers[0])
         .await
         .check(afi, &[BORR, (Announce, 0..1), EORR]);
+}
+
+/// RFC 7313 section 4 applies when the peer advertised Enhanced Route Refresh
+/// (capability 70), with or without basic Route Refresh (capability 2).
+#[tokio::test]
+async fn operator_refresh_markers_follow_enhanced_route_refresh_capability_alone() {
+    for (route_refresh, enhanced_route_refresh) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let (mut run, mut m) = Run::unstarted(true);
+        let afi = Afi::Ipv4;
+        seed(&mut m, afi, C, 0..1);
+        connect_with_capabilities(
+            &mut run,
+            A,
+            1,
+            afi,
+            route_refresh,
+            enhanced_route_refresh,
+            OLD,
+        )
+        .await;
+        m.bench_drain_primary_updates();
+        settle(&mut run, &mut m).await;
+        Capture::read(&mut run.receivers[0])
+            .await
+            .check(afi, &[(Announce, 0..1), EOR]);
+
+        let mut accepted = refresh_out(&run, true).await;
+        m.bench_drain_primary_updates();
+        accepted.try_recv().unwrap().unwrap();
+        settle(&mut run, &mut m).await;
+        let expected: Vec<Segment> = if enhanced_route_refresh {
+            vec![BORR, (Announce, 0..1), EORR]
+        } else {
+            vec![(Announce, 0..1)]
+        };
+        Capture::read(&mut run.receivers[0])
+            .await
+            .check(afi, &expected);
+    }
 }
 
 /// `EoRR` makes the peer delete what we did not send since `BoRR`, so it may

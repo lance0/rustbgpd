@@ -3001,6 +3001,16 @@ struct HelperStaleExempt {
     gate_blocked: Vec<(Afi, Safi)>,
 }
 
+/// Capability 70 lets us send markers. Waiting for them after a request
+/// also requires capability 2, which lets us make the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EnhancedRefresh {
+    #[default]
+    None,
+    MarkersOnly,
+    Bidirectional,
+}
+
 #[derive(Clone, Debug, Default)]
 struct PeerSelectionDeferralContext {
     peer_restart_state: bool,
@@ -3009,10 +3019,7 @@ struct PeerSelectionDeferralContext {
     /// Zero skips the GR phase when the session is lost (RFC 9494 §4.2).
     peer_restart_time: u16,
     peer_gr_families: Vec<rustbgpd_wire::GracefulRestartFamily>,
-    /// Peer negotiated both basic and enhanced route refresh (RFC 7313). Collision
-    /// failback only arms a `BoRR`/`EoRR` convergence wait when the
-    /// survivor can actually produce the pair.
-    peer_enhanced_refresh: bool,
+    enhanced_refresh: EnhancedRefresh,
     /// The new OPEN's LLGR families; re-derives the LLGR promotion config of
     /// a peer that re-establishes during retention.
     peer_llgr_families: Vec<rustbgpd_wire::LlgrFamily>,
@@ -7375,11 +7382,20 @@ impl RibManager {
                         peer_gr_helper,
                         peer_restart_time,
                         peer_gr_families,
-                        peer_enhanced_refresh,
+                        enhanced_refresh: if peer_enhanced_refresh {
+                            EnhancedRefresh::Bidirectional
+                        } else {
+                            EnhancedRefresh::None
+                        },
                         peer_llgr_families,
                         local_llgr_stale_time,
                     },
                 );
+            }
+            RibUpdate::SetPeerEnhancedRouteRefresh { peer, session_id } => {
+                if let Some(context) = self.pending_peer_gr_context.get_mut(&(peer, session_id)) {
+                    context.enhanced_refresh = EnhancedRefresh::MarkersOnly;
+                }
             }
             RibUpdate::InjectRoute { route, reply } => {
                 self.with_selection_readiness(|manager| manager.handle_inject_route(route, reply));
@@ -8144,7 +8160,7 @@ impl RibManager {
                 self.retire_exact_export_rejections([ExactExportKey::Evpn(key)]);
             }
             RibUpdate::QueryFlowSpecRoutes { filter, reply } => {
-                queries::send_filtered_rows(self.loc_rib.iter_flowspec(), filter.as_ref(), reply);
+                queries::send_flowspec_rows(self.loc_rib.iter_flowspec(), filter.as_ref(), reply);
             }
             RibUpdate::QueryAdvertisedFlowSpecRoutes {
                 peer,
@@ -8154,7 +8170,10 @@ impl RibManager {
                 if let Some(rows) =
                     self.collect_advertised_flowspec(peer, filter.as_ref(), || reply.is_closed())
                 {
-                    let _ = reply.send(rows);
+                    let _ = reply.send(crate::update::FlowSpecQueryRows {
+                        routes: rows,
+                        peer_scope: crate::PeerScope::capture(),
+                    });
                 }
             }
             RibUpdate::QueryReceivedFlowSpecRoutes {

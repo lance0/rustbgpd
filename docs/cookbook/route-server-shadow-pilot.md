@@ -30,7 +30,7 @@ express it at all. Decide this first:
 |---|---|---|
 | None — you author members and policy | The hand-written [shadow config](#the-shadow-config) below: `examples/route-server/config.toml` reshaped, `rustbgpd --check --strict` on every revision | `export_chain = ["shadow-receive-only"]`, a deny-all TOML policy |
 | arouteserver `general.yml`/`clients.yml` | The [IXP filter pipeline](ixp-filter-pipeline.md) render with a site-local overlay: `rs-config-render … --extra-rpol shadow-receive-only.rpol --merge-toml shadow-hooks.toml` → `--check --strict` → swap → SIGHUP ([below](#the-same-posture-from-arouteserver-data)) | The overlay's deny-all `.rpol` policy, which the renderer places before the generated transparent export on every member's chain (after any renderer-generated RPKI/ASPA export guard) and attests in `render-receipt.json` |
-| IXP Manager v7.4 | **Not from the IXP Manager path.** `rs-config-render --input-format ixp-manager-v2` refuses the site-local overlays, the Foil export has no receive-only knob, and the activation helper publishes only unmodified receipted candidates — so a candidate rendered from IXP Manager is always a production-posture, transparent route server. The pilot itself is the hand-written shadow (or the arouteserver overlay, if the site also runs arouteserver). What the IXP Manager path contributes to a pilot is a standing **render-and-check dry run** of your real member export ([below](#ixp-manager-sites-the-dry-run-that-is-also-evidence)) | The hand-written deny-all chain; the IXP Manager candidate is rendered, checked, and kept — never activated — during the pilot |
+| IXP Manager v7.4 or v7.5 | **Not from the IXP Manager path.** `rs-config-render --input-format ixp-manager-v2` refuses the site-local overlays, the Foil export has no receive-only knob, and the activation helper publishes only unmodified receipted candidates — so a candidate rendered from IXP Manager is always a production-posture, transparent route server. The pilot itself is the hand-written shadow (or the arouteserver overlay, if the site also runs arouteserver). What the IXP Manager path contributes to a pilot is a standing **render-and-check dry run** of your real member export ([below](#ixp-manager-sites-the-dry-run-that-is-also-evidence)) | The hand-written deny-all chain; the IXP Manager candidate is rendered, checked, and kept — never activated — during the pilot |
 
 Whichever mode, the shadow runs on its own host with the daemon shipped in
 the release tarball or package ([`deployment.md`](../how-to/deployment.md)), and
@@ -337,7 +337,7 @@ every member's as `["shadow-receive-only", "rs-transparent-export"]`
 
 ### IXP Manager sites: the dry run that is also evidence
 
-An IXP Manager v7.4 site runs the zero-blast-radius shadow hand-written,
+An IXP Manager v7.4 or v7.5 site runs the zero-blast-radius shadow hand-written,
 as above. Separately, and from day one, run the
 [IXP Manager recipe](ixp-manager-route-server.md)'s render step against
 your real export — fetch the Foil JSON, `rs-config-render

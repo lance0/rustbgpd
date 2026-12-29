@@ -1711,9 +1711,11 @@ L2VNI/IP-VRF/ES shapes, additive build-up, atomic tenant teardown,
 `rustbgpd --diff` is shape-aware: supported EVPN edits appear under
 Reload-applied, while unsupported mixed edits or L3VNI/device/table IP-VRF
 identity changes, and the first L2VNI, the first `advertise_svi_mac`, or the
-first IP-VRF, remain restart-required or rejected. An actor that failed to
-start and an actor convergence failure are runtime outcomes; those pin back to
-the committed runtime model and are logged. `apply_bum_enforcement` remains
+first IP-VRF, remain restart-required or rejected. If a required EVPN
+actor was not part of the startup configuration, SIGHUP keeps the running
+EVPN tables, reports the pending restart, and can apply independent edits.
+An actor that failed to start or fails during convergence is a separate
+runtime failure. `apply_bum_enforcement` remains
 restart-required because it is a Gate 8b dataplane actor startup flag.
 
 `[[fib_tables]]` is the exception to those restart-required tables: when the
@@ -3771,9 +3773,9 @@ counter still counts every drop with one of the reasons above.
 For each configured neighbor or address in a dynamic range, the first ten
 connections in ten seconds get the usual session logs. After a
 `peer connects repeatedly` WARN, further connections log session events at
-DEBUG until they reach Established. This limit does not cover all peer manager
-messages: collision promotion and timeout decisions, for example, can still
-log at INFO or WARN. When the ten seconds end, one line has the number of
+DEBUG until they reach Established. The same limit covers peer-manager
+admission, collision promotion and timeout messages. When the ten seconds
+end, one line has the number of
 quiet connections in `suppressed`. Many addresses in a
 dynamic range each get their own ten: to limit the connections themselves,
 enable
@@ -6028,13 +6030,13 @@ exportable routes through the live export path
 the session. Useful when a peer is suspected of having missed or dropped
 advertisements and you want to reconverge it without a flap.
 
-If the peer advertised Route Refresh and Enhanced Route Refresh (RFC 7313),
-the routes of each negotiated address family go out between a
-Beginning-of-RIB-Refresh and an End-of-RIB-Refresh marker, as if the peer had
-asked for them. At the second marker the peer drops every route of the family
-that was not sent again, so the command also removes a route that the peer
-should not have. A family is sent only after its End-of-RIB. After a restart
-that can take until the
+If the peer advertised Enhanced Route Refresh (RFC 7313, capability 70),
+with or without basic Route Refresh (capability 2), the routes of each
+negotiated address family go out between a Beginning-of-RIB-Refresh and an
+End-of-RIB-Refresh marker, as if the peer had asked for them. At the second
+marker the peer drops every route of the family that was not sent again, so
+the command also removes a route that the peer should not have. A family is
+sent only after its End-of-RIB. After a restart that can take until the
 [restart window](configuration.md#planned-restart-window) ends. A family that
 waits for the peer's first ORF or ROUTE-REFRESH message is left out. If the
 peer asks for a family itself before the command's routes go out, it gets them
@@ -6042,12 +6044,15 @@ once. If that is the family's first table in this session, it goes out without
 refresh markers and ends with End-of-RIB.
 
 "Outbound refresh scheduled" means that the resend is queued, not that it is
-finished. It can wait for a full writer, for a paged resend or for End-of-RIB.
-A new session drops it: the peer then gets its whole table anyway. The count of
+finished. It can wait for a full writer, for End-of-RIB, for a paged resend,
+or for a deferral such as a selection hold or missing admission proof. A new
+session drops it: the peer then gets its whole table anyway. The count of
 `bgp_messages_sent_total{type="route_refresh"}` for the peer rises by two for
-each family that is sent. All tables of one peer go out in one turn of the RIB
-task, which takes longer the more routes they have. To refresh many peers, run
-the command for one peer at a time and let its count rise before the next.
+each family that is sent. Each due family's table is built in one turn of the
+RIB task, and all of one peer's due tables can go out in that same turn
+unless a deferral or a full writer holds a family back; that turn takes
+longer the more routes they have. To refresh many peers, run the command for
+one peer at a time and let its count rise before the next.
 
 Any other peer gets its routes again without markers. It keeps a route that
 rustbgpd does not know it has. To remove one, reset the session.
@@ -7271,9 +7276,11 @@ all-peers toggle:
 - a dynamic neighbor whose last session went down with an operator intent
   still pending (graceful shutdown, an unfired route refresh or export
   change), through its dead-letter entry. That table holds at most
-  `dynamic_neighbor_limit` entries and evicts the oldest when full. Deleting
-  a static neighbor configured at the same address since then drops the entry
-  too. A dynamic neighbor without an entry, including an evicted one, is
+  `dynamic_neighbor_limit` entries and evicts the oldest when full. If you
+  later configure a static neighbor at that address, removing it drops the
+  entry when the removal commits. A rolled-back deletion or a successful
+  replacement at the same address keeps the entry. A dynamic neighbor
+  without an entry, including an evicted one, is
   accepted as a new peer with no graceful-shutdown intent; re-run
   `rbgp gshut --all` after it reconnects.
 

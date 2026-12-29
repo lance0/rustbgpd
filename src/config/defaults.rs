@@ -14,6 +14,31 @@ fn keep<T: Copy + PartialEq>(next: &mut Option<T>, running: Option<T>, default: 
     }
 }
 
+/// Keep an absent table and its empty spelling interchangeable. A nondefault
+/// setting still counts, even before the first cache or collector is added.
+pub(super) fn keep_empty_tables(next: &mut Cow<'_, Config>, prior: &Config) {
+    if let Some(rpki) = next.rpki.as_ref().xor(prior.rpki.as_ref())
+        && rpki.cache_servers.is_empty()
+        && !rpki.local_revalidation
+        && rpki.max_records_per_cache() == rustbgpd_rpki::DEFAULT_MAX_CACHE_RECORDS as u64
+        && rpki.max_records_total() == rustbgpd_rpki::DEFAULT_MAX_TOTAL_RECORDS as u64
+    {
+        next.to_mut().rpki.clone_from(&prior.rpki);
+    }
+    if let Some(bmp) = next.bmp.as_ref().xor(prior.bmp.as_ref())
+        && bmp.collectors.is_empty()
+        && bmp.sys_descr.is_empty()
+        && (bmp.sys_name.is_empty() || bmp.sys_name == DEFAULT_BMP_SYS_NAME)
+    {
+        next.to_mut().bmp.clone_from(&prior.bmp);
+    }
+    if let Some(dialout) = next.gnmi_dialout.as_ref().xor(prior.gnmi_dialout.as_ref())
+        && dialout.targets.is_empty()
+    {
+        next.to_mut().gnmi_dialout.clone_from(&prior.gnmi_dialout);
+    }
+}
+
 /// `candidate`, with the running form of each setting that means the same in
 /// both. A comparison then sees no change where a file only writes out a
 /// default value, or leaves one out again.
@@ -22,6 +47,7 @@ fn keep<T: Copy + PartialEq>(next: &mut Option<T>, running: Option<T>, default: 
 /// peer groups do not: `NeighborComparison` resolves them.
 pub(crate) fn keep_running_form<'a>(candidate: &'a Config, running: &Config) -> Cow<'a, Config> {
     let mut result = Cow::Borrowed(candidate);
+    keep_empty_tables(&mut result, running);
 
     let mut global = candidate.global.clone();
     keep_global(&mut global, candidate, running);

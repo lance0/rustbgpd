@@ -2880,17 +2880,39 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // startup-managed VRF can still own a table the file gives to the FIB.
     let binding_changes = config::managed_svd_binding_changes(current, &new_config);
     let svd_pinned = !binding_changes.is_empty();
+    // `ApplyEvpnRuntime` may hold EVPN tables that the peer-manager snapshot
+    // does not carry; compare and pin against the committed model.
+    let mut running = current.clone();
+    if let Some(apply) = evpn_runtime_apply {
+        apply.copy_committed_evpn_fields_to(&mut running);
+    }
+    let mut evpn_restart_pinned = false;
     if svd_pinned {
         for change in &binding_changes {
             progress.pending_restart(change);
             error!("{change} requires restart; keeping the committed EVPN runtime model");
         }
-        if let Some(apply) = evpn_runtime_apply {
-            apply.copy_committed_evpn_fields_to(&mut new_config);
-        } else {
-            copy_evpn_runtime_fields(&mut new_config, current);
-        }
+        copy_evpn_runtime_fields(&mut new_config, &running);
         progress.pending_evpn_restart(&new_config, &desired_config);
+        evpn_restart_pinned = true;
+    }
+    if !evpn_restart_pinned && config::evpn_runtime_config_changed(&new_config, &running) {
+        let evpn_change_class = config::classify_evpn_runtime_change(&running, &new_config);
+        let evpn_actors = match evpn_runtime_apply {
+            Some(apply) => apply.evpn_actors(),
+            None => config::EvpnActors::of(&running),
+        };
+        if evpn_actors.missing_for(evpn_change_class, &running, &new_config) {
+            error!(
+                "EVPN runtime config differs but needs an actor that the daemon starts only \
+                 for its startup configuration; restart rustbgpd to apply [[evpn_instances]], \
+                 [[evpn_ip_vrfs]], [[ethernet_segments]], or [evpn_core_isolation] edits. \
+                 The running EVPN tables stay until then."
+            );
+            progress.pending_evpn_restart(&running, &desired_config);
+            copy_evpn_runtime_fields(&mut new_config, &running);
+            evpn_restart_pinned = true;
+        }
     }
     if config::pin_managed_netdevs(&mut new_config, current) {
         progress.pending_restart("[managed_netdevs]");
@@ -3026,11 +3048,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // An EVPN change that waits for a restart leaves the running tables in
     // place. `diff_config_with` checks the same; what only the coordinator can
     // refuse is checked after its answer.
-    let mut running = current.clone();
-    if let Some(apply) = evpn_runtime_apply {
-        // `ApplyEvpnRuntime` does not update the snapshot in `current`.
-        apply.copy_committed_evpn_fields_to(&mut running);
-    }
     let conflict = if !config::evpn_runtime_config_changed(&new_config, &running) {
         None
     } else if evpn_runtime_apply.is_none()
@@ -3111,8 +3128,10 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         progress.pending_restart("[[fib_tables]]");
     }
     let dynamic_neighbors_changed = new_config.dynamic_neighbors != current.dynamic_neighbors;
+    // Against the snapshot, as in the preview: a change that only
+    // `ApplyEvpnRuntime` made is no edit of the file.
     let evpn_runtime_pending =
-        !svd_pinned && config::evpn_runtime_config_changed(&new_config, current);
+        !evpn_restart_pinned && config::evpn_runtime_config_changed(&new_config, current);
     // A repair is not an EVPN table change: it must not enter
     // `evpn_runtime_pending`, which also decides the route and would reject a
     // neighbor or policy reload. The sequential path still plans the step,
@@ -3702,7 +3721,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         let attempt = apply
             .apply_config_if_changed(
                 &new_config,
-                move |new, live| !svd_pinned && config::evpn_runtime_config_changed(new, live),
+                move |new, live| {
+                    !evpn_restart_pinned && config::evpn_runtime_config_changed(new, live)
+                },
                 svd_pinned,
                 move || {
                     if let Some(operation) = evpn_operation.as_ref() {
@@ -3723,7 +3744,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             EvpnRuntimeReloadTerminal::Unchanged => {
                 // ApplyEvpnRuntime may have committed other EVPN changes
                 // since the peer-manager snapshot. Never replay that snapshot.
-                if svd_pinned && config::evpn_runtime_config_changed(&new_config, &attempt.baseline)
+                if evpn_restart_pinned
+                    && config::evpn_runtime_config_changed(&new_config, &attempt.baseline)
                 {
                     copy_evpn_runtime_fields(&mut new_config, &attempt.baseline);
                     progress.pending_evpn_restart(&new_config, &desired_config);
@@ -3819,14 +3841,14 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 );
             }
         }
-    } else if config::evpn_runtime_config_changed(&new_config, current) {
-        progress.pending_evpn_restart(current, &new_config);
+    } else if !evpn_restart_pinned && config::evpn_runtime_config_changed(&new_config, &running) {
+        progress.pending_evpn_restart(&running, &new_config);
         error!(
             "EVPN runtime config differs but the ADR-0063 coordinator is unavailable; \
              restart rustbgpd to apply [[evpn_instances]], [[evpn_ip_vrfs]], or \
              [[ethernet_segments]] edits."
         );
-        copy_evpn_runtime_fields(&mut new_config, current);
+        copy_evpn_runtime_fields(&mut new_config, &running);
         evpn_held = true;
     }
     if !policy_diff.has_changes()
@@ -5727,6 +5749,7 @@ async fn acknowledge_partial(
 
 #[cfg(test)]
 mod tests {
+    mod evpn_actors;
     mod limit_histories;
 
     use std::fmt::Write as _;
@@ -10953,13 +10976,27 @@ hold_time = 90
                 "EVPN runtime tables",
             ),
         ] {
-            let candidate = if family == "honor knobs" {
-                member_edit.replace("asn = 65001", "asn = 65001\nhonor_graceful_shutdown = true")
+            let (initial, candidate) = if family == "evpn runtime" {
+                let initial = format!(
+                    "{}\n[[evpn_instances]]\nvni = 200\nrd = \"65000:200\"\n\
+                     route_targets = [\"65000:200\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
+                    baseline_toml()
+                );
+                let candidate = format!(
+                    "{}\n[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
+                     route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
+                    initial.replace("hold_time = 90", "hold_time = 45")
+                );
+                (initial, candidate)
+            } else if family == "honor knobs" {
+                let candidate = member_edit
+                    .replace("asn = 65001", "asn = 65001\nhonor_graceful_shutdown = true");
+                (baseline_toml().to_string(), candidate)
             } else {
-                format!("{member_edit}{extra}")
+                (baseline_toml().to_string(), format!("{member_edit}{extra}"))
             };
             let (outcome, tags, calls) =
-                drive_generation(baseline_toml(), &candidate, GenerationReply::Applied).await;
+                drive_generation(&initial, &candidate, GenerationReply::Applied).await;
             let SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure)) = &outcome
             else {
                 panic!("{family}: expected a clean preflight rejection");
@@ -18170,7 +18207,14 @@ peer_group = "secure"
                 "[rpki]\nmax_records_per_cache = 4000000\nmax_records_total = 10000000\n",
             )
             .replace("[bmp]\n", "[bmp]\nsys_name = \"rustbgpd\"\n");
-        for (from, to) in [(&old, &new), (&new, &old)] {
+        let absent = baseline_toml();
+        let empty = format!("{absent}\n[bmp]\n[rpki]\n[gnmi_dialout]\n");
+        for (from, to) in [
+            (old.as_str(), new.as_str()),
+            (&new, &old),
+            (absent, &empty),
+            (&empty, absent),
+        ] {
             let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
             let (mut outcomes, _tags) =
                 drive_reloads_traced(from, to, 1, Some(Arc::clone(&trace))).await;
@@ -18178,6 +18222,7 @@ peer_group = "secure"
             let trace = trace.lock().unwrap();
             assert!(trace.pending_restart_required_fields.is_empty());
             assert!(trace.planned.is_empty(), "{:?}", trace.planned);
+            assert!(!trace.dialout_targets_pending);
         }
     }
 
@@ -20564,29 +20609,37 @@ enforcement = "tier"
         assert!(trace.lock().unwrap().applied.is_empty());
     }
 
+    fn evpn_rpc_fib_file(vrf: &str, table: u32) -> String {
+        format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n{vrf}\n\
+             [[fib_tables]]\nname = \"edge\"\ntable_id = {table}\nmetric = 200\n"
+        )
+    }
+
     /// `ApplyEvpnRuntime` already added the IP-VRF from the same valid file, and
     /// the runtime snapshot does not follow that RPC. The reload that takes the
     /// FIB off the table must still go through, also if the coordinator refuses
     /// another EVPN edit of the file.
     #[tokio::test]
     async fn reload_takes_the_fib_off_the_table_of_an_ip_vrf_that_already_runs() {
-        let file = |vrf: &str, table: u32| {
-            format!(
-                "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
-                 [global.telemetry]\nlog_format = \"json\"\n{vrf}\n\
-                 [[fib_tables]]\nname = \"edge\"\ntable_id = {table}\nmetric = 200\n"
-            )
-        };
-        let initial = load_config_from_toml("evpn-rpc-start", &file("", 5000));
-        let desired = file(BLUE_IP_VRF, 6000);
+        let initial = load_config_from_toml("evpn-rpc-start", &evpn_rpc_fib_file("", 5000));
+        let desired = evpn_rpc_fib_file(BLUE_IP_VRF, 6000);
         let more = "\n[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
                     route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n";
+        // The RPC can add a VRF and the reload can try a new L2VNI only if
+        // their actors started. Remove the startup rows before the RPC.
+        let startup = load_config_from_toml("evpn-rpc-actors", &(desired.clone() + more));
+        let with_vrf = load_config_from_toml("evpn-rpc-vrf", &desired);
         for (refused, reloaded) in [(false, desired.clone()), (true, desired.clone() + more)] {
             let refusal = crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::Failed(
                 rustbgpd_evpn::EvpnRuntimeConvergeError::new("rollback acknowledged"),
             );
             let (apply, coordinator) =
-                evpn_reload_apply_sequence(&initial, vec![Ok(()), Err(refusal)]);
+                evpn_reload_apply_sequence(&startup, vec![Ok(()), Ok(()), Ok(()), Err(refusal)]);
+            apply.apply_config(&with_vrf).await.unwrap();
+            apply.apply_config(&initial).await.unwrap();
+            assert!(coordinator.lock().unwrap().model().ip_vrfs().is_empty());
             apply
                 .apply_request(
                     &rustbgpd_api::proto::ApplyEvpnRuntimeRequest {
@@ -20622,14 +20675,56 @@ enforcement = "tier"
                 command = fib_rx.recv() => assert!(command.is_some()),
             }
         }
+    }
 
-        // Without that RPC, such a daemon can take the first IP-VRF only at a start.
-        let refusal = config::diff_config(&initial, &load_config_from_toml("to", &desired))
+    #[tokio::test]
+    async fn only_a_live_ip_vrf_add_competes_with_the_fib_on_reload() {
+        let initial = load_config_from_toml("evpn-fib-start", &evpn_rpc_fib_file("", 5000));
+        let desired = evpn_rpc_fib_file(BLUE_IP_VRF, 6000);
+        let with_vrf = load_config_from_toml("evpn-fib-vrf", &desired);
+        // Without the RPC, a live add would race the FIB. With no actor,
+        // the VRF waits for restart and only the FIB moves.
+        let live = config::diff_config_running(
+            &initial,
+            &with_vrf,
+            config::EvpnActors::of(&with_vrf),
+            |_, _| false,
+        );
+        let refusal = live
             .reload_validation_error
             .expect("the FIB still uses the table");
+        assert!(refusal.contains("table_id 5000"), "{refusal}");
+        assert!(!refusal.contains("restart"), "{refusal}");
+        let staged = config::diff_config(&initial, &with_vrf);
+        assert!(staged.evpn_actor_missing);
+        assert_eq!(
+            staged.evpn_runtime_change_class,
+            config::EvpnRuntimeChangeClass::RestartRequired
+        );
+        assert!(staged.fib_tables_changed);
+        assert_eq!(staged.reload_validation_error, None);
+
+        let (apply, coordinator) = evpn_reload_apply(&initial, Ok(()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, desired).unwrap();
+        let (peer_tx, _peer_rx) = mpsc::channel(4);
+        let (fib_tx, mut fib_rx) = mpsc::channel(4);
+        let trace = SighupReloadTraceHandle::default();
+        tokio::select! {
+            outcome = reload_config_recorded(
+                path.to_str().unwrap(), &initial, None, initial.global.telemetry.grpc_uds.as_ref(),
+                &peer_tx, Some(&fib_tx), Some(&apply), Some(trace.clone()),
+            ) => panic!("the FIB should move: {outcome:?}"),
+            command = fib_rx.recv() => assert!(command.is_some()),
+        }
+        assert!(coordinator.lock().unwrap().model().ip_vrfs().is_empty());
         assert!(
-            refusal.contains("the first one needs a restart"),
-            "{refusal}"
+            trace
+                .lock()
+                .unwrap()
+                .pending_restart_required_fields
+                .contains("[[evpn_ip_vrfs]]")
         );
     }
 
@@ -20638,19 +20733,16 @@ enforcement = "tier"
     /// FIB still has to leave first.
     #[tokio::test]
     async fn an_ip_vrf_cannot_take_the_fib_table_that_another_ip_vrf_runs_on() {
-        let file = |vrf: &str, table: u32| {
-            format!(
-                "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
-                 [global.telemetry]\nlog_format = \"json\"\n{vrf}\n\
-                 [[fib_tables]]\nname = \"edge\"\ntable_id = {table}\nmetric = 200\n"
-            )
-        };
-        let initial = load_config_from_toml("evpn-rpc-start", &file("", 5000));
-        let (apply, coordinator) = evpn_reload_apply(&initial, Ok(()));
+        let initial = load_config_from_toml("evpn-rpc-start", &evpn_rpc_fib_file("", 5000));
+        let green = evpn_rpc_fib_file(&BLUE_IP_VRF.replace("blue", "green"), 6000);
+        let startup = load_config_from_toml("evpn-rpc-actors", &green);
+        let (apply, coordinator) = evpn_reload_apply(&startup, Ok(()));
+        apply.apply_config(&initial).await.unwrap();
+        assert!(coordinator.lock().unwrap().model().ip_vrfs().is_empty());
         apply
             .apply_request(
                 &rustbgpd_api::proto::ApplyEvpnRuntimeRequest {
-                    candidate_toml: file(&BLUE_IP_VRF.replace("blue", "green"), 6000),
+                    candidate_toml: green,
                     ..Default::default()
                 },
                 None,
@@ -20659,7 +20751,7 @@ enforcement = "tier"
             .expect("the RPC takes the whole file");
         let generation = coordinator.lock().unwrap().model().generation();
 
-        let desired = file(BLUE_IP_VRF, 6000);
+        let desired = evpn_rpc_fib_file(BLUE_IP_VRF, 6000);
         let trace = SighupReloadTraceHandle::default();
         let message = refused_evpn_fib_reload(&initial, &desired, Some(&apply), &trace).await;
         for detail in ["tenant-blue", "\"edge\"", "table_id 5000", "in one reload"] {

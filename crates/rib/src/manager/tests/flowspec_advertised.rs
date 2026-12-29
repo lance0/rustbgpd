@@ -11,7 +11,7 @@ pub(super) async fn advertised(tx: &mpsc::Sender<RibUpdate>, peer: PeerId) -> Ve
     })
     .await
     .unwrap();
-    rx.await.unwrap()
+    rx.await.unwrap().routes
 }
 
 #[tokio::test]
@@ -161,7 +161,7 @@ fn advertised_flowspec_filters_before_clone_and_cancels_filtered_walk() {
             filter: Some(Box::new(move |row| row.afi == afi)),
             reply,
         });
-        let rows = rx.try_recv().unwrap();
+        let rows = rx.try_recv().unwrap().routes;
         assert_eq!(rows.len(), 300);
         assert!(
             rows.iter()
@@ -247,4 +247,66 @@ fn advertised_flowspec_retains_prior_until_full_channel_withdrawal_commits() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Legacy unpaged `FlowSpec` queries return the peer table as of their RIB
+/// turn, so a response held across a neighbor rebind keeps its endpoints.
+#[test]
+fn unpaged_flowspec_queries_capture_endpoints_before_a_rebind() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = PeerId::allocate(crate::PeerEndpoint::new(
+        "fe80::1".parse().unwrap(),
+        Some("swp1"),
+    ));
+    let mut route = make_flowspec_route(Ipv4Addr::UNSPECIFIED);
+    route.peer = peer;
+    let key = route.selection_key();
+    manager
+        .loc_rib
+        .recompute_flowspec(key.clone(), std::iter::once(&route));
+    let mut received_rib = AdjRibIn::new(peer);
+    received_rib.insert_flowspec(route.clone());
+    manager.ribs.insert(peer, received_rib);
+    let mut advertised_rib = crate::adj_rib_out::AdjRibOut::new(peer);
+    advertised_rib.insert_flowspec(route);
+    manager.adj_ribs_out.insert(peer, advertised_rib);
+
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryFlowSpecRoutes {
+        filter: None,
+        reply,
+    });
+    let selected = rx.try_recv().unwrap();
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryAdvertisedFlowSpecRoutes {
+        peer,
+        filter: None,
+        reply,
+    });
+    let advertised = rx.try_recv().unwrap();
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryReceivedFlowSpecRoutes {
+        peer,
+        filter: None,
+        reply,
+    });
+    let received = rx.try_recv().unwrap();
+
+    assert!(peer.rebind(crate::PeerEndpoint::new(
+        "fe80::9".parse().unwrap(),
+        Some("swp1"),
+    )));
+    for scope in [
+        &selected.peer_scope,
+        &advertised.peer_scope,
+        &received.peer_scope,
+    ] {
+        assert_eq!(scope.display(peer), "fe80::1");
+    }
+    assert_eq!(selected.routes[0].peer, peer);
+    assert_eq!(advertised.routes[0].peer, peer);
+    assert_eq!(received.routes[0].route.peer, peer);
+    assert_eq!(crate::PeerScope::capture().display(peer), "fe80::9");
+    assert!(peer.release());
 }

@@ -143,7 +143,7 @@ fn row(page: &RouteExportPage, peer: PeerId) -> &PeerRouteExport {
     page.routes
         .iter()
         .flat_map(|route| &route.peers)
-        .find(|row| row.peer == peer)
+        .find(|row| row.peer == peer.addr())
         .unwrap()
 }
 
@@ -489,6 +489,197 @@ fn per_client_best_policy_deny_is_export_policy() {
     assert_eq!(row(&page, target).reason, "export_rule");
 }
 
+/// Tag that a condition stops before export policy.
+const CONDITION_TAG: u32 = (65_000 << 16) + 100;
+/// Tag that export policy permits and marks with `NO_ADVERTISE`.
+const NO_ADVERTISE_TAG: u32 = (65_000 << 16) + 300;
+/// Tag that export policy permits unchanged.
+const PERMIT_TAG: u32 = (65_000 << 16) + 400;
+
+/// An injected route and its optional sibling toward a per-client-best peer.
+/// Export policy denies a route without one of the tags above.
+fn per_client_stops(
+    local: Vec<PathAttribute>,
+    sibling: Option<(Vec<PathAttribute>, u32)>,
+) -> (RouteExportPage, crate::update::ExplainAdvertisedRoute) {
+    use crate::{ConditionalAdvertiseIf, ConditionalAdvertisement, ConditionalAdvertisementSet};
+    use rustbgpd_policy::sets::PrefixSetEntry;
+    use std::time::Duration;
+
+    let prefix = v4_prefix();
+    let Prefix::V4(p) = prefix else {
+        unreachable!()
+    };
+    let target = PeerId::from_addr(v4(6));
+    let source = Ipv4Addr::new(198, 51, 100, 9);
+    let tagged_policy = || {
+        rpol_chain(
+            "policy tagged { term t { if route.communities has 65000:100 { accept } } \
+             term rest { reject } }",
+            "tagged",
+        )
+    };
+    let export_policy = rpol_chain(
+        "policy export { \
+         term mark { if route.communities has 65000:300 { add community 65535:65282; accept } } \
+         term pass { if route.communities has 65000:400 { accept } } \
+         term tagged { if route.communities has 65000:100 { accept } } \
+         term rest { reject } }",
+        "export",
+    );
+    let with = |mut route: Route, added: Vec<PathAttribute>| {
+        AttrSet::edit(&mut route.attributes, |attrs| attrs.extend(added));
+        route
+    };
+    let set = ConditionalAdvertisementSet {
+        definitions: vec![ConditionalAdvertisement {
+            name: Arc::from("backup"),
+            advertise_policy: tagged_policy(),
+            advertise_if: ConditionalAdvertiseIf::Present,
+            condition_prefixes: vec![PrefixSetEntry::exact(Prefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::new(198, 51, 100, 1),
+                32,
+            )))],
+            condition_policy: None,
+            settle_time: Duration::from_secs(5),
+            retiring: false,
+        }],
+        attachments: [(target.addr().into(), vec![Arc::from("backup")])]
+            .into_iter()
+            .collect(),
+    };
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_conditional_advertisements(set);
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer: target,
+        session_id: 0,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
+    let _target_rx = peer_up_with(
+        &mut manager,
+        target,
+        ipv4_sendable(),
+        Some(export_policy),
+        0,
+        64,
+        true,
+    );
+    let _source_rx = peer_up(&mut manager, peer_v4(source), ipv4_sendable(), None, 0, 64);
+    inject(&mut manager, with(local_route(prefix, 0), local));
+    let sibling = sibling
+        .map(|(added, pref)| with(make_multipath_route(p, source, vec![65020], pref), added));
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: peer_v4(source),
+        announced: sibling.into_iter().collect(),
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    let page = query(&mut manager, prefix, 0, None, 10).unwrap();
+    let (reply, mut explained) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer: target,
+        prefix,
+        rd: None,
+        labeled: false,
+        source: None,
+        reply,
+    });
+    (page, explained.try_recv().unwrap().unwrap())
+}
+
+#[test]
+fn per_client_best_conditional_and_policy_keeps_candidate_cause() {
+    for (local_tagged, sibling_tagged, sibling_pref) in [
+        (true, false, 50),
+        (true, false, 200),
+        (false, true, 50),
+        (false, true, 200),
+        (true, true, 100),
+        (false, false, 100),
+    ] {
+        let added = |tagged: bool| {
+            tagged
+                .then(|| PathAttribute::Communities(vec![CONDITION_TAG]))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let (page, explanation) = per_client_stops(
+            added(local_tagged),
+            Some((added(sibling_tagged), sibling_pref)),
+        );
+        let export = row(&page, PeerId::from_addr(v4(6)));
+        assert_eq!(export.disposition, RouteExportDisposition::Withheld);
+        let conditional = "conditional_advertisement_suppressed";
+        let policy = "per_client_all_denied";
+        let expected = if local_tagged {
+            ("export_rule", conditional)
+        } else {
+            ("export_policy", policy)
+        };
+        assert_eq!((export.reason.as_str(), export.explain_code), expected);
+        assert_eq!(explanation.decision, crate::update::ExplainDecision::Deny);
+        let has = |gate, code| {
+            explanation
+                .gates
+                .iter()
+                .any(|step| step.gate == gate && step.code == code)
+        };
+        assert_eq!(
+            has("conditional_advertisement", conditional),
+            local_tagged || sibling_tagged
+        );
+        assert_eq!(has("best_route", policy), !local_tagged || !sibling_tagged);
+    }
+}
+
+/// Whatever stops the sibling, and at either rank, the injected path keeps
+/// the reason it has alone.
+#[test]
+fn per_client_best_reason_ignores_a_stopped_sibling() {
+    let communities = |tag| vec![PathAttribute::Communities(vec![tag])];
+    let stops = [
+        ("condition", communities(CONDITION_TAG)),
+        ("policy", vec![]),
+        ("policy NO_ADVERTISE", communities(NO_ADVERTISE_TAG)),
+        ("NO_EXPORT", communities(rustbgpd_wire::COMMUNITY_NO_EXPORT)),
+        (
+            "OTC",
+            vec![
+                PathAttribute::Communities(vec![PERMIT_TAG]),
+                PathAttribute::OnlyToCustomer(64_512),
+            ],
+        ),
+    ];
+    let target = PeerId::from_addr(v4(6));
+    for (local_stop, local) in &stops {
+        let (alone, _) = per_client_stops(local.clone(), None);
+        let alone = row(&alone, target);
+        assert_eq!(alone.disposition, RouteExportDisposition::Withheld);
+        for (sibling_stop, sibling) in &stops {
+            for pref in [50, 200] {
+                let (page, explained) =
+                    per_client_stops(local.clone(), Some((sibling.clone(), pref)));
+                assert_eq!(explained.decision, crate::update::ExplainDecision::Deny);
+                let both = row(&page, target);
+                assert_eq!(
+                    (both.disposition, both.reason.as_str()),
+                    (alone.disposition, alone.reason.as_str()),
+                    "local {local_stop}, sibling {sibling_stop} at {pref}: {}",
+                    both.explain_code,
+                );
+            }
+        }
+    }
+}
+
 /// A family the session did not negotiate stays withheld while that peer
 /// resynchronizes another family: no resync can export it.
 #[test]
@@ -617,7 +808,7 @@ fn peers_of(page: &RouteExportPage) -> Vec<IpAddr> {
     page.routes
         .iter()
         .flat_map(|route| &route.peers)
-        .map(|row| row.peer.addr())
+        .map(|row| row.peer)
         .collect()
 }
 
@@ -1160,33 +1351,22 @@ fn add_path_source_explain_keeps_one_dataset_pin() {
     assert_eq!(explain.statements[0].term_name.as_deref(), Some("listed"));
 }
 
-/// The rank walk also keeps the old dataset when the refresh admits a
-/// higher-ranked sibling. Under the refreshed dataset the sibling would
-/// take the only Add-Path slot and push the source beyond `send_max`.
-#[test]
-fn add_path_source_rank_keeps_snapshot_when_dataset_admits_a_sibling() {
-    use crate::manager::distribution::AFTER_EXPORT_EXPLAIN_WALK;
+const LOCAL_TAG: u32 = 65_000 << 16 | 1;
+const PREFERRED_TAG: u32 = 65_000 << 16 | 2;
 
-    let source_tag = 65_000 << 16 | 1;
-    let sibling_tag = 65_000 << 16 | 2;
-    let (chain, handle) = tagged_dataset_chain(&[source_tag]);
-    let (mut manager, _tx) = manager();
-    let add_path = PeerId::from_addr(v4(2));
-    let source = Ipv4Addr::new(10, 0, 0, 9);
-    let _add_path_rx = peer_up(&mut manager, add_path, ipv4_sendable(), Some(chain), 1, 64);
-    let _source_rx = peer_up(&mut manager, peer_v4(source), ipv4_sendable(), None, 0, 64);
+fn install_tagged_pair(manager: &mut RibManager, source: Ipv4Addr) {
     let prefix = v4_prefix();
     let Prefix::V4(p) = prefix else {
         unreachable!()
     };
     let mut local = local_route(prefix, 0);
     AttrSet::edit(&mut local.attributes, |attrs| {
-        attrs.push(PathAttribute::Communities(vec![source_tag]));
+        attrs.push(PathAttribute::Communities(vec![LOCAL_TAG]));
     });
-    inject(&mut manager, local);
+    inject(manager, local);
     let mut sibling = make_route_with_lp(p, source, 200);
     AttrSet::edit(&mut sibling.attributes, |attrs| {
-        attrs.push(PathAttribute::Communities(vec![sibling_tag]));
+        attrs.push(PathAttribute::Communities(vec![PREFERRED_TAG]));
     });
     manager.handle_update(RibUpdate::RoutesReceived {
         peer: peer_v4(source),
@@ -1199,7 +1379,50 @@ fn add_path_source_rank_keeps_snapshot_when_dataset_admits_a_sibling() {
         evpn_withdrawn: vec![],
         validated_with: None,
     });
-    drain_route_chunks(&mut manager);
+    drain_route_chunks(manager);
+}
+
+/// Each version permits just one path. If the rank walk refreshes its
+/// snapshot halfway through, the local candidate gets an impossible rank 2.
+#[test]
+fn best_path_ranks_keep_one_export_dataset_snapshot() {
+    use crate::manager::distribution::AFTER_EXPORT_EXPLAIN_WALK;
+
+    let (chain, handle) = tagged_dataset_chain(&[PREFERRED_TAG]);
+    let (mut manager, _tx) = manager();
+    let peer = PeerId::from_addr(v4(2));
+    let source = Ipv4Addr::new(10, 0, 0, 9);
+    let _rx = peer_up(&mut manager, peer, ipv4_sendable(), Some(chain), 2, 64);
+    let _source_rx = peer_up(&mut manager, peer_v4(source), ipv4_sendable(), None, 0, 64);
+    install_tagged_pair(&mut manager, source);
+    AFTER_EXPORT_EXPLAIN_WALK.set(Some(Box::new(move || {
+        handle.refresh(community_dataset(&[LOCAL_TAG]));
+    })));
+    let (during, _) = explain_ranks_and_adj_rib_out(&mut manager, peer, v4_prefix());
+    assert!(AFTER_EXPORT_EXPLAIN_WALK.take().is_none());
+    assert!(
+        during.is_empty(),
+        "only the best route was permitted: {during:?}"
+    );
+    let (after, _) = explain_ranks_and_adj_rib_out(&mut manager, peer, v4_prefix());
+    assert_eq!(after.get(&LOCAL_PEER), Some(&1));
+}
+
+/// The rank walk also keeps the old dataset when the refresh admits a
+/// higher-ranked sibling. Under the refreshed dataset the sibling would
+/// take the only Add-Path slot and push the source beyond `send_max`.
+#[test]
+fn add_path_source_rank_keeps_snapshot_when_dataset_admits_a_sibling() {
+    use crate::manager::distribution::AFTER_EXPORT_EXPLAIN_WALK;
+
+    let (chain, handle) = tagged_dataset_chain(&[LOCAL_TAG]);
+    let (mut manager, _tx) = manager();
+    let add_path = PeerId::from_addr(v4(2));
+    let source = Ipv4Addr::new(10, 0, 0, 9);
+    let _add_path_rx = peer_up(&mut manager, add_path, ipv4_sendable(), Some(chain), 1, 64);
+    let _source_rx = peer_up(&mut manager, peer_v4(source), ipv4_sendable(), None, 0, 64);
+    let prefix = v4_prefix();
+    install_tagged_pair(&mut manager, source);
     assert_eq!(
         manager.adj_ribs_out[&add_path]
             .get(&prefix, 1)
@@ -1210,7 +1433,7 @@ fn add_path_source_rank_keeps_snapshot_when_dataset_admits_a_sibling() {
 
     let refresh = Arc::clone(&handle);
     AFTER_EXPORT_EXPLAIN_WALK.set(Some(Box::new(move || {
-        refresh.refresh(community_dataset(&[source_tag, sibling_tag]));
+        refresh.refresh(community_dataset(&[LOCAL_TAG, PREFERRED_TAG]));
     })));
     let (reply, mut explained) = oneshot::channel();
     manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
@@ -1257,7 +1480,7 @@ fn listed(page: &RouteExportPage) -> Vec<(usize, bool, Vec<IpAddr>)> {
             (
                 route.key,
                 route.found,
-                route.peers.iter().map(|row| row.peer.addr()).collect(),
+                route.peers.iter().map(|row| row.peer).collect(),
             )
         })
         .collect()
@@ -1609,7 +1832,7 @@ fn page_selection_holds_at_most_page_size_plus_one_destinations() {
                 EXPORT_SELECTION_HIGH_WATER.get()
             );
             for route in &page.routes {
-                listed_rows.extend(route.peers.iter().map(|row| (route.key, row.peer.addr())));
+                listed_rows.extend(route.peers.iter().map(|row| (route.key, row.peer)));
             }
             resume = resume_of(&page);
             if resume.is_none() {
@@ -1669,6 +1892,34 @@ fn query_rule(
         reply,
     });
     rx.try_recv().unwrap()
+}
+
+#[test]
+fn export_pages_keep_the_destination_across_a_rebind() {
+    use crate::PeerEndpoint;
+
+    let (mut manager, _tx) = manager();
+    let original = "fe80::1".parse().unwrap();
+    let moved = "fe80::2".parse().unwrap();
+    let peer = PeerId::allocate_interface_only(PeerEndpoint::new(original, Some("eth0")));
+    let mut families = ipv4_sendable();
+    families.extend(ipv4_flowspec_sendable());
+    let _rx = peer_up(&mut manager, peer, families, None, 0, 64);
+    let prefix = v4_prefix();
+    inject(&mut manager, local_route(prefix, 0));
+    let rule = local_rule(&[]);
+    let key = rule.selection_key();
+    inject_rule(&mut manager, rule);
+    let unicast = query(&mut manager, prefix, 0, None, 10).unwrap();
+    let flowspec = query_rule(&mut manager, &key, None, None, 10).unwrap();
+
+    assert!(peer.rebind(PeerEndpoint::new(moved, Some("eth0"))));
+    for page in [unicast, flowspec] {
+        assert_eq!(peers_of(&page), [original]);
+    }
+    let current = query(&mut manager, prefix, 0, None, 10).unwrap();
+    assert_eq!(peers_of(&current), [moved]);
+    assert!(peer.release());
 }
 
 /// The `FlowSpec` rule's destination prefix, for a prefix deny.
@@ -1818,6 +2069,7 @@ fn received_flowspec_selected(
     });
     rx.try_recv()
         .unwrap()
+        .routes
         .into_iter()
         .map(|row| (row.route.selection_key(), row.selected))
         .collect()

@@ -25,6 +25,7 @@ use filters::{
 };
 
 use crate::actor_read::{peer_manager_operator_read, peer_manager_read, rib_manager_read};
+use crate::health_probe::DaemonGate;
 use crate::peer_types::{
     EnqueuedOperatorQuery, PeerManagerCommand, PeerManagerOperatorQuery, SessionEvent,
 };
@@ -129,6 +130,8 @@ pub struct EventService {
     metrics: BgpMetrics,
     /// Published managed-peer roster for scoped neighbor selectors.
     roster: Option<crate::import_roster::ImportRosterReader>,
+    /// Startup roster boundary for scoped neighbor selectors.
+    initial_roster_gate: Option<DaemonGate>,
 }
 
 impl EventService {
@@ -224,6 +227,7 @@ impl EventService {
             shutdown: None,
             metrics,
             roster: None,
+            initial_roster_gate: None,
         }
     }
 
@@ -240,6 +244,13 @@ impl EventService {
         roster: crate::import_roster::ImportRosterReader,
     ) -> Self {
         self.roster = Some(roster);
+        self
+    }
+
+    /// Use the daemon's startup roster boundary for scoped neighbor selectors.
+    #[must_use]
+    pub(crate) fn with_initial_roster_gate(mut self, gate: DaemonGate) -> Self {
+        self.initial_roster_gate = Some(gate);
         self
     }
 
@@ -300,7 +311,22 @@ impl EventService {
         request: Request<proto::WatchEventsRequest>,
     ) -> Result<impl Stream<Item = Result<proto::BgpEvent, Status>> + use<>, Status> {
         let req = request.into_inner();
-        let filter = parse_watch_events_filter(&req, self.roster.as_ref())?;
+        let initial_roster_pending = self
+            .initial_roster_gate
+            .as_ref()
+            .is_some_and(DaemonGate::initial_roster_pending);
+        // The manager publishes an empty roster before registration. Its
+        // version alone cannot tell us whether the scope can be checked.
+        let filter = match parse_watch_events_filter(&req, self.roster.as_ref()) {
+            Ok(filter) => filter,
+            Err(status) if initial_roster_pending && status.code() == tonic::Code::NotFound => {
+                return Err(crate::actor_read::roster_pending());
+            }
+            Err(status) => return Err(status),
+        };
+        if initial_roster_pending && filter.has_scoped_peer() {
+            return Err(crate::actor_read::roster_pending());
+        }
         // Reserve before subscribing to any source. Admission failure or
         // cancellation drops the permit here; success moves it into the stream.
         let permit = self
@@ -2216,6 +2242,84 @@ mod tests {
             }],
             Vec::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn watch_events_scoped_neighbor_filter_waits_for_startup_roster() {
+        use crate::health_probe::DaemonGate;
+        use crate::import_roster::{ImportRosterPeer, ImportRosterPublisher};
+
+        let (rib_tx, _) = spawn_fake_rib();
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let mut roster = ImportRosterPublisher::new();
+        roster.publish(Vec::new(), Vec::new().into());
+        let gate = DaemonGate::new();
+        gate.arm_initial_roster();
+        let service = EventService::new(rib_tx, peer_tx)
+            .with_peer_roster(roster.reader())
+            .with_initial_roster_gate(gate.clone());
+        let scoped = |address: &str| {
+            Request::new(proto::WatchEventsRequest {
+                neighbor_address: address.to_string(),
+                categories: vec![proto::EventCategory::Route as i32],
+                ..Default::default()
+            })
+        };
+
+        let status = service
+            .watch_events(scoped("fe80::1%eth1"))
+            .await
+            .map(drop)
+            .expect_err("scoped selector must wait for the startup roster");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+
+        // Malformed selectors keep their validation answer during startup.
+        let status = service
+            .watch_events(scoped("fe80::1"))
+            .await
+            .map(drop)
+            .expect_err("bare link-local selector stays invalid");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+        // General and unscoped watches remain admitted during startup.
+        drop(
+            service
+                .watch_events(Request::new(watch_event_request(
+                    WatchEventAdmission::Route,
+                )))
+                .await
+                .unwrap(),
+        );
+        drop(service.watch_events(scoped("192.0.2.1")).await.unwrap());
+
+        roster.publish(
+            vec![ImportRosterPeer {
+                key: crate::peer_types::PeerKey::new(
+                    "fe80::1".parse().unwrap(),
+                    Some("eth1".into()),
+                ),
+                session_id: 1,
+                publication: tokio::sync::watch::channel(None).1,
+                rib_peer: rustbgpd_transport::RibPeerSlot::default(),
+            }],
+            Vec::new().into(),
+        );
+        // A conflicting scope stays retryable until registration completes.
+        let status = service
+            .watch_events(scoped("fe80::1%eth0"))
+            .await
+            .map(drop)
+            .expect_err("conflicting scope waits for roster registration");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        gate.complete_initial_roster();
+
+        drop(service.watch_events(scoped("fe80::1%eth1")).await.unwrap());
+        let status = service
+            .watch_events(scoped("fe80::1%eth0"))
+            .await
+            .map(drop)
+            .expect_err("a scope configured on another interface is not found");
+        assert_eq!(status.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]

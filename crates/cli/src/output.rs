@@ -853,6 +853,10 @@ pub struct JsonExplainAdvertisedRoute {
     pub next_hop: String,
     #[serde(skip_serializing_if = "is_zero")]
     pub path_id: u32,
+    /// Effective Add-Path send cap for this prefix and peer; absent when
+    /// Add-Path send is not active.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub add_path_send_max: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub route_peer_address: String,
     #[serde(skip_serializing_if = "String::is_empty")]

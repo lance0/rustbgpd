@@ -1299,7 +1299,8 @@ pub struct ServeConfig {
     /// accepted by the RIB, keyed by VNI.
     pub evpn_originated_local_mac_count: OriginatedLocalMacCountFn,
     /// Live snapshot reader for the most recent
-    /// `DataplaneReport.instance_status` rows. Returns an empty Vec
+    /// `DataplaneReport.instance_status` rows and the instance
+    /// definitions they were produced for. Returns an empty snapshot
     /// before the reconcile actor's first pass or when the dataplane
     /// actor is absent.
     pub evpn_instance_status_snapshot: InstanceStatusSnapshotFn,
@@ -2338,6 +2339,7 @@ async fn run_tcp_listener(
         )
         .with_shutdown(shutdown_rx.clone())
         .with_peer_roster(import_roster.clone())
+        .with_initial_roster_gate(daemon_gate.clone())
         .with_operator_queries(peer_mgr_operator_tx.clone()),
         interceptor.clone(),
     ));
@@ -2633,6 +2635,7 @@ async fn run_uds_listener(
         )
         .with_shutdown(shutdown_rx.clone())
         .with_peer_roster(import_roster.clone())
+        .with_initial_roster_gate(daemon_gate.clone())
         .with_operator_queries(peer_mgr_operator_tx.clone()),
         interceptor.clone(),
     ));

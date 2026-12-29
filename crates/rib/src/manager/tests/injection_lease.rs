@@ -1264,7 +1264,7 @@ async fn read_back_captures_tags_with_the_snapshot() {
     })
     .await
     .unwrap();
-    let rows = rx.await.unwrap();
+    let rows = rx.await.unwrap().routes;
     assert_eq!(rows.len(), 1);
     let tag = rows[0].injection.as_ref().expect("owned rule is tagged");
     assert_eq!((&*tag.owner, tag.generation), ("ctl", g));

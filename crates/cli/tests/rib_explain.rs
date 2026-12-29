@@ -10,6 +10,125 @@ use rustbgpd_api::proto;
 )]
 mod test_support;
 
+#[test]
+fn advertised_explain_help_names_the_unsourced_candidate_and_source_flags() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rbgp"))
+        .args(["rib", "advertised", "--help"])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8(output.stdout).unwrap();
+    let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        "Without --source-peer and --source-path-id",
+        "the ORR vantage winner for an ORR peer",
+        "otherwise the Loc-RIB best",
+        "not a verdict on every path the peer can receive",
+        "another ranked path can still be sent",
+    ] {
+        assert!(normalized.contains(text), "help omitted {text:?}:\n{help}");
+    }
+    assert!(help.contains("--source-peer"), "{help}");
+    assert!(help.contains("--source-path-id"), "{help}");
+}
+
+/// A stopped unsourced best can leave another Add-Path candidate sendable.
+/// The hint names the CLI's real paired source flags, and appears only for
+/// a selected candidate when effective Add-Path send allows multiple paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advertised_explain_hints_other_paths_only_for_stopped_unsourced_best() {
+    let server = test_support::spawn_mock_server(None).await;
+    let stopped = |send_max: u32| proto::ExplainAdvertisedRouteResponse {
+        decision: proto::ExplainDecision::Deny as i32,
+        peer_address: "192.0.2.1".into(),
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        route_peer_address: "198.51.100.2".into(),
+        add_path_send_max: send_max,
+        gates: vec![proto::ExportGateStep {
+            gate: "export_policy".into(),
+            code: "policy_denied".into(),
+            verdict: proto::ExportGateVerdict::Stop as i32,
+            detail: "export policy denied this route".into(),
+        }],
+        ..Default::default()
+    };
+    let hint = "Other paths for this prefix can still be sent to this peer; \
+                use `--source-peer <addr> --source-path-id <id>` to explain each \
+                candidate.";
+    let run = |json: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command.args(["--addr", &server.addr]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args([
+                "rib",
+                "--prefix",
+                "203.0.113.0/24",
+                "advertised",
+                "192.0.2.1",
+                "--explain",
+            ])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    for (send_max, expected) in [(2, true), (u32::MAX, true), (1, false), (0, false)] {
+        *server.state.explain_advertised_response.lock().await = Some(stopped(send_max));
+        let text = run(false);
+        assert_eq!(text.contains(hint), expected, "{send_max}: {text}");
+        if expected {
+            assert_eq!(text.matches("Other paths for this prefix").count(), 1);
+        } else {
+            assert!(!text.contains("Other paths for this prefix"), "{text}");
+        }
+    }
+
+    // JSON carries the effective Add-Path cap without the human-only hint.
+    *server.state.explain_advertised_response.lock().await = Some(stopped(2));
+    let json = run(true);
+    assert!(!json.contains("Other paths for this prefix"), "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["add_path_send_max"], 2);
+
+    // An explicitly selected source already describes its own candidate.
+    let mut with_source = stopped(2);
+    with_source.source = Some(proto::RouteSourceIdentity {
+        peer_address: "198.51.100.7".into(),
+        path_id: 0,
+        ..Default::default()
+    });
+    *server.state.explain_advertised_response.lock().await = Some(with_source);
+    assert!(!run(false).contains(hint));
+
+    // No selected candidate (unavailable or no-candidate answer) promises no
+    // other path: route_peer_address is empty for those responses.
+    let mut no_candidate = stopped(2);
+    no_candidate.route_peer_address.clear();
+    *server.state.explain_advertised_response.lock().await = Some(no_candidate);
+    assert!(!run(false).contains(hint));
+
+    // An advertised best is not stopped.
+    let mut advertised = stopped(2);
+    advertised.decision = proto::ExplainDecision::Advertise as i32;
+    *server.state.explain_advertised_response.lock().await = Some(advertised);
+    assert!(!run(false).contains(hint));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advertised_explain_shows_deny_validation_in_text_and_json() {
     let server = test_support::spawn_mock_server(None).await;

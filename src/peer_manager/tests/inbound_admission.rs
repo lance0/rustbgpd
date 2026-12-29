@@ -1138,6 +1138,75 @@ async fn a_failed_static_removal_preserves_dynamic_intent_until_commit() {
     rib.abort();
 }
 
+/// A transaction can still be undone after its delete, when it fails, is
+/// aborted or is not confirmed in time. Only its commit ends the intent.
+#[tokio::test]
+async fn an_undone_static_delete_keeps_dead_lettered_intent_in_place() {
+    use crate::peer_manager::TransactionConfigScope::{Full, FullRestore};
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    for end in ["failed apply", "aborted trial", "commit", "return on trial"] {
+        let mut mgr = dynamic_test_manager();
+        let (addr, client) = accept_loopback_dynamic(&mut mgr).await;
+        set_all_dead_lettered_intent(&mut mgr, addr);
+        remove_dynamic_peer_to_dead_letter(&mut mgr, addr).await;
+        drop(client);
+        let later = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+        let saved = mgr.dead_lettered_pending[&addr].clone();
+        mgr.dead_lettered_pending.insert(later, saved.clone());
+        mgr.dead_lettered_pending_order.push_back(later);
+
+        let without = mgr.current_config.clone();
+        let mut with_static = without.clone();
+        let neighbor = format!("address = \"{addr}\"\nremote_asn = 65099\n");
+        with_static
+            .neighbors
+            .push(toml::from_str(&neighbor).unwrap());
+        mgr.current_config = with_static.clone();
+        mgr.add_peer(make_config(addr, 65099)).await.unwrap();
+
+        let trial = mgr
+            .configured_owner_publication(Publication::Begin)
+            .await
+            .unwrap();
+        mgr.stage_transaction_config(without, Full).await.unwrap();
+        mgr.delete_peer_runtime(key(addr), false).await.unwrap();
+        if end != "failed apply" {
+            mgr.finish_snapshot_stage();
+        }
+        if end == "return on trial" {
+            let (returned, _client) = accept_loopback_dynamic(&mut mgr).await;
+            assert_no_dead_lettered_intent(&mgr, returned);
+            // What this session leaves behind is its own.
+            set_all_dead_lettered_intent(&mut mgr, addr);
+            remove_dynamic_peer_to_dead_letter(&mut mgr, addr).await;
+            Box::pin(mgr.finish_limit_trial(trial, false)).await;
+            let (returned, _client) = accept_loopback_dynamic(&mut mgr).await;
+            assert_all_dead_lettered_intent(&mgr, returned);
+            continue;
+        }
+        let undone = end != "commit";
+        if end == "aborted trial" {
+            mgr.stage_transaction_config(with_static, FullRestore)
+                .await
+                .unwrap();
+        }
+        if undone {
+            mgr.add_peer(make_config(addr, 65099)).await.unwrap();
+            mgr.finish_snapshot_stage();
+        }
+        Box::pin(mgr.finish_limit_trial(trial, undone)).await;
+        if undone {
+            assert_eq!(mgr.dead_lettered_pending_order, [addr, later], "{end}");
+            assert_eq!(mgr.dead_lettered_pending[&addr], saved, "{end}");
+        } else {
+            assert_eq!(mgr.dead_lettered_pending_order, [later], "{end}");
+            let (returned, _client) = accept_loopback_dynamic(&mut mgr).await;
+            assert_no_dead_lettered_intent(&mgr, returned);
+        }
+    }
+}
+
 /// Taking back the add of a static neighbor puts things back as they were: the
 /// mark saved for the dynamic neighbor stays, whichever edit is undone.
 #[tokio::test]
@@ -1186,6 +1255,69 @@ async fn an_undone_static_add_keeps_a_dead_lettered_graceful_shutdown() {
         assert_eq!(returned, peer_addr, "{undo}");
         assert_all_dead_lettered_intent(&mgr, peer_addr);
     }
+}
+
+/// A changed static neighbor whose rebuild fails is removed for good. Its
+/// removal ends the intent dead-lettered for a dynamic neighbor at the same
+/// address, so a later reconnect starts without it.
+#[tokio::test]
+async fn a_failed_changed_peer_replacement_ends_dead_lettered_intent() {
+    use rustbgpd_api::peer_types::{
+        PeerReconcileAuthority, PeerReconcileEffect, ReconcileFailureKind,
+    };
+
+    let (mut mgr, addr) = dead_lettered_dynamic_peer_under_static_neighbor().await;
+    let peer = key(addr);
+    let mut changed = make_config(addr, 65099);
+    changed.hold_time = Some(30);
+    mgr.fail_next_peer_start = true;
+    let result = Box::pin(mgr.reconcile_peers(Vec::new(), Vec::new(), vec![changed])).await;
+
+    assert!(!mgr.fail_next_peer_start);
+    assert!(!mgr.peers.contains_key(&peer));
+    assert_eq!(result.authority, PeerReconcileAuthority::Known);
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].kind, ReconcileFailureKind::ChangeAdd);
+    assert_eq!(
+        result.effects,
+        [PeerReconcileEffect::RemovedForFailedReplacement(peer)]
+    );
+    assert!(
+        !mgr.dead_lettered_pending.contains_key(&addr),
+        "the failed replacement ends the dead-lettered intent"
+    );
+
+    let mut partial = mgr.current_config.clone();
+    partial
+        .neighbors
+        .retain(|neighbor| neighbor.address.parse::<IpAddr>() != Ok(addr));
+    mgr.replace_current_config(partial);
+    let (returned, _client) = accept_loopback_dynamic(&mut mgr).await;
+    assert_eq!(returned, addr);
+    assert_no_dead_lettered_intent(&mgr, addr);
+}
+
+/// A changed static neighbor that is rebuilt in place still configures the
+/// address, so it keeps the intent dead-lettered there.
+#[tokio::test]
+async fn a_completed_changed_peer_replacement_keeps_dead_lettered_intent() {
+    use rustbgpd_api::peer_types::{PeerReconcileAuthority, PeerReconcileEffect};
+
+    let (mut mgr, addr) = dead_lettered_dynamic_peer_under_static_neighbor().await;
+    let peer = key(addr);
+    let saved = mgr.dead_lettered_pending[&addr].clone();
+    let mut changed = make_config(addr, 65099);
+    changed.hold_time = Some(30);
+    let result = Box::pin(mgr.reconcile_peers(Vec::new(), Vec::new(), vec![changed])).await;
+
+    assert_eq!(result.authority, PeerReconcileAuthority::Known);
+    assert_eq!(result.failures, []);
+    assert_eq!(
+        result.effects,
+        [PeerReconcileEffect::Replaced(peer.clone())]
+    );
+    assert!(mgr.peers.contains_key(&peer));
+    assert_eq!(mgr.dead_lettered_pending[&addr], saved);
 }
 
 /// An all-peers graceful-shutdown clear also clears the intent dead-lettered
@@ -1355,6 +1487,22 @@ async fn accept_loopback_dynamic(mgr: &mut PeerManager) -> (IpAddr, TcpStream) {
         "loopback dynamic peer must be admitted"
     );
     (peer_addr, client_stream)
+}
+
+async fn dead_lettered_dynamic_peer_under_static_neighbor() -> (PeerManager, IpAddr) {
+    let mut mgr = dynamic_test_manager();
+    let (addr, client) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, addr).await;
+    drop(client);
+    let mut config = mgr.current_config.clone();
+    config
+        .neighbors
+        .push(toml::from_str(&format!("address = \"{addr}\"\nremote_asn = 65099\n")).unwrap());
+    mgr.current_config = config;
+    mgr.add_peer(make_config(addr, 65099)).await.unwrap();
+    assert!(mgr.dead_lettered_pending.contains_key(&addr));
+    (mgr, addr)
 }
 
 fn set_all_dead_lettered_intent(mgr: &mut PeerManager, peer_addr: IpAddr) {
@@ -1996,6 +2144,252 @@ async fn repeated_connections_of_one_peer_are_reported_ten_times() {
         .await;
     assert!(mgr.peers.contains_key(&key(member)));
     assert_eq!(count("accepted dynamic neighbor"), 1);
+}
+
+/// One source repeating a connection must not repeat every line of it:
+/// admission, promotion and the delayed timeout all use its one connection
+/// allowance.
+#[tokio::test(start_paused = true)]
+async fn repeated_connection_lines_of_one_source_are_reported_ten_times() {
+    let (log, _guard) = crate::test_support::capture_json_log();
+    let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let count = |message: &str| {
+        crate::test_support::json_log_rows(&log)
+            .into_iter()
+            .filter(|row| {
+                row["fields"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(message)
+            })
+            .count()
+    };
+
+    // Admission: a disabled neighbor drops each inbound connection.
+    let mut mgr = test_peer_manager();
+    insert_test_managed_peer(&mut mgr, peer, closed_peer_handle(), false);
+    mgr.peers.get_mut(&key(peer)).unwrap().enabled = false;
+    for _ in 0..25 {
+        let (server_stream, _client_stream) = localhost_inbound_stream().await;
+        mgr.handle_inbound(server_stream, sock(peer), None, None)
+            .await;
+    }
+    assert_eq!(count("inbound connection for disabled peer"), 10);
+
+    // Promotion: a pending candidate that cannot accept the current settings.
+    let mut mgr = test_peer_manager();
+    insert_test_managed_peer(&mut mgr, peer, closed_peer_handle(), false);
+    for session_id in 2..27 {
+        attach_test_pending_inbound(&mut mgr, peer, closed_peer_handle(), session_id);
+        mgr.connection_log.accept(&key(peer));
+        assert!(!mgr.promote_pending_inbound(&key(peer), 0).await);
+    }
+    assert_eq!(
+        count("collision candidate did not accept the current session settings"),
+        10
+    );
+    assert_eq!(count("collision candidate did not confirm promotion"), 10);
+
+    // Delayed collision timeout after BackToIdle.
+    let mut mgr = test_peer_manager();
+    insert_test_managed_peer_with_asn(&mut mgr, peer, 65002, stalled_policy_query_handle(), false);
+    for session_id in 2..27 {
+        attach_test_pending_inbound(
+            &mut mgr,
+            peer,
+            backoff_session_handle(
+                peer,
+                SessionState::OpenConfirm,
+                0,
+                0,
+                Arc::new(BackoffSessionCounters::default()),
+            ),
+            session_id,
+        );
+        mgr.connection_log.accept(&key(peer));
+        mgr.handle_session_notification(SessionNotification::BackToIdle {
+            session_id: 1,
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr: peer,
+        })
+        .await;
+        assert!(mgr.peers[&key(peer)].pending_inbound.is_none());
+    }
+    assert_eq!(count("primary state query timed out after BackToIdle"), 10);
+}
+
+/// A connection refused before admission still spends the source's connection
+/// allowance: the TCP-AO generation fence stops warning after ten refusals.
+#[tokio::test(start_paused = true)]
+async fn repeated_tcp_ao_fence_refusals_of_one_source_are_reported_ten_times() {
+    let (log, _guard) = crate::test_support::capture_json_log();
+    let mut manager = dynamic_tcp_ao_test_manager(true);
+    let old_generation = rustbgpd_transport::TcpAoRotationGeneration::STARTUP;
+    let new_generation = old_generation.next().expect("generation advances");
+    manager.tcp_ao_generation = new_generation;
+    manager.tcp_ao_rotation.applied = new_generation;
+    manager.tcp_ao_rotation.desired = new_generation;
+    manager.tcp_ao_rotation.phase = rustbgpd_transport::TcpAoRotationPhase::Idle;
+    let source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+    for _ in 0..25 {
+        let (server_stream, _client_stream) = localhost_inbound_stream().await;
+        manager
+            .handle_inbound(
+                server_stream,
+                sock(source),
+                Some(dynamic_tcp_ao_snapshot("127.0.0.0".parse().unwrap(), 8)),
+                Some(old_generation),
+            )
+            .await;
+    }
+    assert!(manager.peers.is_empty());
+    let fence_lines = crate::test_support::json_log_rows(&log)
+        .into_iter()
+        .filter(|row| {
+            row["fields"]["message"].as_str().unwrap().starts_with(
+                "rejecting protected inbound connection outside the valid TCP-AO generation fence",
+            )
+        })
+        .count();
+    assert_eq!(fence_lines, 10);
+}
+
+/// A delayed `BackToIdle` event belongs to the session's scoped connection
+/// identity, not to a bare address key the source never used.
+#[tokio::test(start_paused = true)]
+async fn delayed_collision_timeout_uses_the_scoped_connection_identity() {
+    let (log, _guard) = crate::test_support::capture_json_log();
+    let address = IpAddr::V6("fe80::1".parse().unwrap());
+    let peer_key = scoped_key(address, "eth0");
+    let bare_key = key(address);
+    let count = || {
+        crate::test_support::json_log_rows(&log)
+            .into_iter()
+            .filter(|row| {
+                row["fields"]["message"].as_str().is_some_and(|message| {
+                    message.starts_with("primary state query timed out after BackToIdle")
+                })
+            })
+            .count()
+    };
+    let timed_out = |quiet_key: &PeerKey| {
+        let mut mgr = test_peer_manager();
+        insert_test_managed_peer_for_key(
+            &mut mgr,
+            &peer_key,
+            65002,
+            stalled_policy_query_handle(),
+            false,
+        );
+        mgr.peers.get_mut(&peer_key).unwrap().pending_inbound = Some(PendingInbound {
+            recovery_reset: None,
+            restart_reconnect: false,
+            handle: backoff_session_handle(
+                address,
+                SessionState::OpenConfirm,
+                0,
+                0,
+                Arc::new(BackoffSessionCounters::default()),
+            ),
+            session_id: 2,
+        });
+        mgr.register_session(2, &peer_key);
+        for _ in 0..11 {
+            mgr.connection_log.accept(quiet_key);
+        }
+        mgr
+    };
+
+    let mut mgr = timed_out(&peer_key);
+    mgr.handle_session_notification(SessionNotification::BackToIdle {
+        session_id: 1,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: address,
+    })
+    .await;
+    assert_eq!(count(), 0, "the scoped identity is quiet");
+
+    let mut mgr = timed_out(&bare_key);
+    mgr.handle_session_notification(SessionNotification::BackToIdle {
+        session_id: 1,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: address,
+    })
+    .await;
+    assert_eq!(count(), 1, "only the bare identity is quiet");
+}
+
+/// A delayed promotion after `BackToIdle` uses the same scoped identity.
+#[tokio::test]
+async fn delayed_collision_promotion_uses_the_scoped_connection_identity() {
+    let (log, _guard) = crate::test_support::capture_json_log();
+    let address = IpAddr::V6("fe80::1".parse().unwrap());
+    let peer_key = scoped_key(address, "eth0");
+    let bare_key = key(address);
+    let count = || {
+        crate::test_support::json_log_rows(&log)
+            .into_iter()
+            .filter(|row| {
+                row["fields"]["message"].as_str().is_some_and(|message| {
+                    message.starts_with(
+                        "existing session went idle, promoting inbound collision candidate",
+                    )
+                })
+            })
+            .count()
+    };
+    let promoted = |quiet_key: &PeerKey| {
+        let mut mgr = test_peer_manager();
+        insert_test_managed_peer_for_key(
+            &mut mgr,
+            &peer_key,
+            65002,
+            fake_peer_handle(
+                address,
+                SessionState::Idle,
+                None,
+                Arc::new(FakePeerCounters::default()),
+            ),
+            false,
+        );
+        mgr.peers.get_mut(&peer_key).unwrap().pending_inbound = Some(PendingInbound {
+            recovery_reset: None,
+            restart_reconnect: false,
+            handle: backoff_session_handle(
+                address,
+                SessionState::OpenConfirm,
+                0,
+                0,
+                Arc::new(BackoffSessionCounters::default()),
+            ),
+            session_id: 2,
+        });
+        mgr.register_session(2, &peer_key);
+        for _ in 0..11 {
+            mgr.connection_log.accept(quiet_key);
+        }
+        mgr
+    };
+
+    let mut mgr = promoted(&peer_key);
+    mgr.handle_session_notification(SessionNotification::BackToIdle {
+        session_id: 1,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: address,
+    })
+    .await;
+    assert_eq!(mgr.peers[&peer_key].session_id(), 2);
+    assert_eq!(count(), 0, "the scoped identity is quiet");
+
+    let mut mgr = promoted(&bare_key);
+    mgr.handle_session_notification(SessionNotification::BackToIdle {
+        session_id: 1,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: address,
+    })
+    .await;
+    assert_eq!(mgr.peers[&peer_key].session_id(), 2);
+    assert_eq!(count(), 1, "only the bare identity is quiet");
 }
 
 /// The collision verdict is a line of the connection too.

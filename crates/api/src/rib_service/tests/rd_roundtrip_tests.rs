@@ -223,6 +223,7 @@ async fn rd_output_round_trips_vpn_explain_and_filter() {
                             prefix,
                             next_hop: None,
                             path_id: 0,
+                            add_path_send_max: 0,
                             route_peer: None,
                             route_path_id: None,
                             route_peer_interface: None,

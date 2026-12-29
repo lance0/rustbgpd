@@ -444,7 +444,7 @@ generations/55de8d9cf767c58ce9b197129f69b2a776aa54bad6542385c4e5be924d8e460a
 Whichever you chose decides the callback: kept means `updated`, rolled back
 means `release-update-lock`.
 
-**The callbacks** are the same v7.4 endpoints, same handle, same API key in
+**The callbacks** are the same v7.4/v7.5 endpoints, same handle, same API key in
 the same header. Keep the key out of argv with a mode-0600 header file:
 
 ```bash

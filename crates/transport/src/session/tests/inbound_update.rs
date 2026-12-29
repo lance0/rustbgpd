@@ -1956,7 +1956,7 @@ async fn flowspec_rules_from_one_max_size_update_share_one_attribute_set() {
                 })
                 .await
                 .unwrap();
-            let rows = response.await.unwrap();
+            let rows = response.await.unwrap().routes;
             if rows.len() == rules {
                 break rows;
             }
@@ -1974,7 +1974,7 @@ async fn flowspec_rules_from_one_max_size_update_share_one_attribute_set() {
         })
         .await
         .unwrap();
-    let received = response.await.unwrap();
+    let received = response.await.unwrap().routes;
     assert_eq!(received.len(), rules);
 
     let stored: Vec<&Arc<AttrSet>> = received

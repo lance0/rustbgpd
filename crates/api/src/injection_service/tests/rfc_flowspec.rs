@@ -178,7 +178,7 @@ async fn inject_and_export(
     })
     .await
     .unwrap();
-    let mut committed = result.await.unwrap();
+    let mut committed = result.await.unwrap().routes;
     assert_eq!(committed.len(), 1);
     drop((service, rib, tx));
     task.await.unwrap();

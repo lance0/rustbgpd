@@ -17,7 +17,9 @@ use crate::flowspec_validation::{self as feasibility, Feasibility, MoreSpecificC
 use crate::loc_rib::LocRib;
 use crate::prefix_map::FamilyPrefixMap;
 use crate::route::{FlowSpecKey, FlowSpecRoute, RouteOrigin};
-use crate::update::{FlowSpecValidationStatus, ReceivedFlowSpecRoute, RibRowFilter};
+use crate::update::{
+    FlowSpecQueryRows, FlowSpecValidationStatus, ReceivedFlowSpecRoute, RibRowFilter,
+};
 
 const VALIDATION_VISITS_PER_TURN: usize = 256;
 const DEPENDENCY_RULES_PER_TURN: usize = 16;
@@ -567,10 +569,13 @@ impl RibManager {
         &self,
         peer: PeerId,
         filter: Option<&RibRowFilter<ReceivedFlowSpecRoute>>,
-        reply: tokio::sync::oneshot::Sender<Vec<ReceivedFlowSpecRoute>>,
+        reply: tokio::sync::oneshot::Sender<FlowSpecQueryRows<ReceivedFlowSpecRoute>>,
     ) {
         if let Some(rows) = self.collect_received_flowspec(peer, filter, || reply.is_closed()) {
-            let _ = reply.send(rows);
+            let _ = reply.send(FlowSpecQueryRows {
+                routes: rows,
+                peer_scope: crate::PeerScope::capture(),
+            });
         }
     }
 

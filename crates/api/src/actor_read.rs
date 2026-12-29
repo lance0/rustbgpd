@@ -103,7 +103,19 @@ impl KnownPeerQueries {
                 |reply| PeerManagerOperatorQuery::HasPeerAddress { address, reply },
             )
             .await?;
+            // HasPeerAddress covers every interface. A reload may have
+            // moved this address since the caller parsed its selector. An
+            // address the roster does not list yet stays known.
             let interface = key.interface.as_deref();
+            let managed = managed
+                && self.roster.as_ref().is_none_or(|roster| {
+                    let roster = roster.load();
+                    let neighbors = roster
+                        .peers()
+                        .iter()
+                        .map(|peer| (peer.key.address, peer.key.interface.as_deref()));
+                    crate::peer_selector::require_current_scope(key, neighbors).is_ok()
+                });
             Ok::<_, Status>(
                 managed
                     || retained_rib_peer(&self.rib, address, interface)
@@ -144,6 +156,9 @@ pub(crate) async fn neighbor_rib_peer(
 }
 
 /// The identity the RIB retains for GR/LLGR at `address`.
+///
+/// The endpoint is resolved through the reply's captured peer table, so a
+/// later rebind or slot reuse cannot change which interface matched.
 async fn retained_rib_peer(
     rib: &mpsc::Sender<RibUpdate>,
     address: IpAddr,
@@ -156,8 +171,16 @@ async fn retained_rib_peer(
         reply,
     })
     .await?;
-    let mut retained = reply.retained.iter().map(|snapshot| snapshot.peer);
-    Ok(retained.find(|peer| peer.interface().as_deref() == interface))
+    let peer_scope = reply.peer_scope;
+    Ok(reply
+        .retained
+        .iter()
+        .map(|snapshot| snapshot.peer)
+        .find(|peer| {
+            peer_scope.endpoint(*peer).is_some_and(|endpoint| {
+                endpoint.addr == address && endpoint.interface.as_deref() == interface
+            })
+        }))
 }
 
 /// Send one read-only request to the RIB manager and await its reply.
@@ -231,6 +254,7 @@ pub(crate) fn mock_known_peer_queries(managed: IpAddr, retained: IpAddr) -> Know
                 snapshots: Vec::new(),
                 retained: (address == retained).then_some(row).into_iter().collect(),
                 comparison: None,
+                peer_scope: rustbgpd_rib::PeerScope::capture(),
             });
         }
     });
@@ -289,6 +313,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn empty_page_rechecks_the_managed_interface_after_a_reload() {
+        use crate::import_roster::test_support::{peer, publisher};
+
+        let address = "fe80::1".parse().unwrap();
+        let scoped = |interface: &str| PeerKey::new(address, Some(interface.into()));
+        let mut neighbor = peer("fe80::1", tokio::sync::watch::channel(None).1);
+        neighbor.key = scoped("eth0");
+        let mut roster = publisher(vec![neighbor.clone()], vec![]);
+        let mut known = mock_known_peer_queries(address, "192.0.2.2".parse().unwrap());
+        known.roster = Some(roster.reader());
+        let selector = crate::peer_selector::require_neighbor(
+            "neighbor",
+            "fe80::1%eth0",
+            "",
+            known.roster.as_ref(),
+        )
+        .unwrap();
+        known.require_known(&selector).await.unwrap();
+
+        neighbor.key = scoped("eth1");
+        roster.publish(vec![neighbor], vec![].into());
+        let err = known.require_known(&selector).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(err.message(), "neighbor fe80::1%eth0 not found");
+        known.require_known(&scoped("eth1")).await.unwrap();
+
+        // A neighbor added during a reload is managed before the roster that
+        // lists it is published: an empty table, not an unknown neighbor.
+        roster.publish(vec![], vec![].into());
+        known.require_known(&scoped("eth0")).await.unwrap();
+    }
+
     /// A retained peer answers for its own interface only: the check reads
     /// the interface of the selector, not just the address.
     #[tokio::test]
@@ -310,6 +367,7 @@ mod tests {
                     snapshots: Vec::new(),
                     retained: vec![crate::test_support::neighbor_rib_snapshot(peer)],
                     comparison: None,
+                    peer_scope: rustbgpd_rib::PeerScope::capture(),
                 });
             }
         });
@@ -325,6 +383,48 @@ mod tests {
         let error = known.require_known(&scoped("eth1")).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::NotFound);
         assert_eq!(error.message(), "neighbor fe80::1%eth1 not found");
+    }
+
+    /// A retained peer is matched through the interface captured with the RIB
+    /// reply, not a later rebind of its handle. Break-to-red: resolving the
+    /// handle after the await checks the rebound interface and rejects the
+    /// retained peer.
+    #[tokio::test]
+    async fn retained_peer_is_known_by_capture_time_interface_after_rebind() {
+        let old_addr: IpAddr = "fe80::1".parse().unwrap();
+        let new_addr: IpAddr = "fe80::2".parse().unwrap();
+        let (peer_manager, mut peer_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(PeerManagerCommand::HasPeerAddress { reply, .. }) = peer_rx.recv().await
+            {
+                let _ = reply.send(false);
+            }
+        });
+        let (rib, mut rib_rx) = mpsc::channel(8);
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(old_addr, Some("eth0")));
+        tokio::spawn(async move {
+            while let Some(RibUpdate::QueryNeighborRibSnapshots { reply, .. }) = rib_rx.recv().await
+            {
+                let peer_scope = rustbgpd_rib::PeerScope::capture();
+                assert!(peer.rebind(rustbgpd_rib::PeerEndpoint::new(new_addr, Some("eth1"))));
+                let _ = reply.send(rustbgpd_rib::NeighborRibSnapshotResponse {
+                    snapshots: Vec::new(),
+                    retained: vec![crate::test_support::neighbor_rib_snapshot(peer)],
+                    comparison: None,
+                    peer_scope,
+                });
+            }
+        });
+        let known = KnownPeerQueries {
+            peer_manager,
+            operator_lane: None,
+            rib,
+            daemon_gate: DaemonGate::new(),
+            roster: None,
+        };
+        let selector = PeerKey::new(old_addr, Some("eth0".into()));
+        known.require_known(&selector).await.unwrap();
+        assert!(peer.release());
     }
 
     /// Load-bearing: the whole existence check shares one

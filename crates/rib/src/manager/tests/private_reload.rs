@@ -1116,7 +1116,7 @@ fn an_injected_route_is_pending_until_the_pages_are_read() {
             });
         let page = page.try_recv().unwrap().unwrap();
         let mut rows = page.routes.into_iter().flat_map(|route| route.peers);
-        let row = rows.find(|row| row.peer == world.peer(0)).unwrap();
+        let row = rows.find(|row| row.peer == world.peer(0).addr()).unwrap();
         (row.disposition, row.reason)
     };
     assert_eq!(export(&mut world).0, RouteExportDisposition::Committed);

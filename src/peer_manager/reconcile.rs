@@ -191,6 +191,7 @@ impl PeerManager {
                 effects.push(PeerReconcileEffect::RemovedForFailedReplacement(
                     addr.clone(),
                 ));
+                self.take_dead_lettered_pending(addr.address);
                 self.set_bfd_peer_disabled(addr.address, true);
                 self.reap_deleted_peer_metric_series_for_key(&addr);
             } else {

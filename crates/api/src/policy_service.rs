@@ -2450,16 +2450,18 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                     })
             })
             .await?;
+            let export_peers = export_roster.peer_scope();
             out.extend(chains.into_iter().map(|chain| {
                 proto::PolicyChainStats {
                     peer_address: chain
                         .peer
-                        .map_or_else(|| "global".to_string(), |peer| peer.to_string()),
-                    // The chain's own neighbor handle supplies the scope, so
-                    // neighbors sharing a link-local address stay apart.
+                        .map_or_else(|| "global".to_string(), |peer| export_peers.display(peer)),
+                    // The roster's publication scope supplies the endpoint,
+                    // so neighbors sharing a link-local address stay apart
+                    // and a later rebind cannot rename the row.
                     peer_interface: chain
                         .peer
-                        .and_then(rustbgpd_rib::PeerId::endpoint)
+                        .and_then(|peer| export_peers.endpoint(peer))
                         .and_then(|endpoint| endpoint.interface)
                         .map(|interface| interface.to_string())
                         .unwrap_or_default(),
@@ -8437,6 +8439,87 @@ policy client-x {
         for handle in handles {
             assert!(handle.release());
         }
+    }
+
+    /// Export rows keep the endpoint published in the roster when the
+    /// neighbor rebinds before the request reads it.
+    #[tokio::test]
+    async fn get_policy_stats_export_rows_keep_the_published_endpoint() {
+        let chain = stats_export_chain();
+        let moving = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            "fe80::1".parse().unwrap(),
+            Some("eth0"),
+        ));
+        let mut export = ExportRosterPublisher::new();
+        export.publish(vec![(moving, Some(Arc::clone(chain.hit_counters())))], None);
+        let (roster, _publication) = stats_roster();
+        let (peer_tx, _) = mpsc::channel::<PeerManagerCommand>(1);
+        let svc = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None)
+            .with_import_roster(roster.reader())
+            .with_export_roster(export.reader());
+        assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
+            "fe80::99".parse().unwrap(),
+            Some("eth1"),
+        )));
+        let resp = PolicyServiceRpc::get_policy_stats(
+            &svc,
+            Request::new(proto::GetPolicyStatsRequest {
+                allow_partial: false,
+                peer_address: String::new(),
+                direction: "export".to_string(),
+            }),
+        )
+        .await
+        .expect("stats query succeeds")
+        .into_inner();
+        assert_eq!(resp.chains.len(), 1);
+        assert_eq!(resp.chains[0].peer_address, "fe80::1");
+        assert_eq!(resp.chains[0].peer_interface, "eth0");
+        assert!(moving.release());
+    }
+
+    /// A rebind while the export capture waits on a busy error lock does not
+    /// relabel the row when the capture completes and converts it.
+    #[tokio::test]
+    async fn get_policy_stats_export_rows_keep_the_published_endpoint_during_capture() {
+        use std::task::{Context, Waker};
+
+        let chain = stats_export_chain();
+        let counters = chain.hit_counters();
+        let moving = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
+            "fe80::1".parse().unwrap(),
+            Some("eth0"),
+        ));
+        let mut export = ExportRosterPublisher::new();
+        export.publish(vec![(moving, Some(Arc::clone(counters)))], None);
+        let (roster, _publication) = stats_roster();
+        let (peer_tx, _) = mpsc::channel::<PeerManagerCommand>(1);
+        let svc = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None)
+            .with_import_roster(roster.reader())
+            .with_export_roster(export.reader());
+        let held = counters.hold_error_lock_for_test();
+        let mut request = Box::pin(PolicyServiceRpc::get_policy_stats(
+            &svc,
+            Request::new(proto::GetPolicyStatsRequest {
+                allow_partial: false,
+                peer_address: String::new(),
+                direction: "export".to_string(),
+            }),
+        ));
+        let first = request
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(first.is_pending(), "the capture waits on the error lock");
+        assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
+            "fe80::99".parse().unwrap(),
+            Some("eth1"),
+        )));
+        drop(held);
+        let resp = request.await.expect("stats query succeeds").into_inner();
+        assert_eq!(resp.chains.len(), 1);
+        assert_eq!(resp.chains[0].peer_address, "fe80::1");
+        assert_eq!(resp.chains[0].peer_interface, "eth0");
+        assert!(moving.release());
     }
 
     /// The import direction reads the session's published counters and

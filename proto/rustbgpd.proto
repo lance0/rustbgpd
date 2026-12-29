@@ -2775,6 +2775,17 @@ service RibService {
   // encoding: LOCAL_PREF can be present for an eBGP peer, which never receives
   // it, and the local ASN is not yet prepended.
   rpc ListAdvertisedRoutes(ListRoutesRequest) returns (ListRoutesResponse);
+  // Dry-run the export decision for one prefix to one peer. Without `source`,
+  // the trace explains one selected candidate: the peer's per-vantage ORR
+  // winner when it has a resolved vantage, otherwise the Loc-RIB best (or the
+  // first policy-permitted candidate for a per-client-best peer without
+  // Add-Path send). That is not a verdict on every path the peer may receive:
+  // when a unicast peer has negotiated Add-Path send (`add_path_send_max > 0`),
+  // live export can still send another ranked candidate after this candidate
+  // stops, even when the effective cap is one. Use `source` to explain one
+  // exact Adj-RIB-In path, or
+  // `ExplainBestPath` with `peer_address` for the ranked candidates and their
+  // outbound path IDs.
   rpc ExplainAdvertisedRoute(ExplainAdvertisedRouteRequest) returns (ExplainAdvertisedRouteResponse);
   rpc ExplainBestPath(ExplainBestPathRequest) returns (ExplainBestPathResponse);
   // Outside-v1 global point lookup. Unlike ExplainBestPath's exact query,
@@ -3155,6 +3166,15 @@ enum ExplainDecision {
 
 // VPN and labeled unicast return FAILED_PRECONDITION when the requested
 // family uses Add-Path send: the export ladder describes a single best path.
+//
+// Without `source`, the response describes one selected candidate only: the
+// peer's per-vantage ORR winner when it has a resolved vantage, otherwise the
+// Loc-RIB best (or the first policy-permitted candidate for a per-client-best
+// peer without Add-Path send). For a unicast peer with negotiated Add-Path
+// send (`add_path_send_max > 0`), a stop on that candidate does not mean the
+// peer receives no path for the prefix: live export can still send another
+// ranked candidate, even when the effective cap is one. Pass `source` to
+// explain one exact Adj-RIB-In path.
 message ExplainAdvertisedRouteRequest {
   // A neighbor whose session is down returns NOT_FOUND, like an unknown one.
   string peer_address = 1;
@@ -3170,9 +3190,10 @@ message ExplainAdvertisedRouteRequest {
   // Mutually exclusive with rd.
   bool labeled = 5;
   // Optional RFC 7911 Adj-RIB-In identity. When present, explain this
-  // exact source path instead of the Loc-RIB winner. Supported only for
-  // negotiated IPv4/IPv6 unicast Add-Path send; `path_id = 0` is a real
-  // source identity and is therefore distinct from this field being absent.
+  // exact source path instead of the selected best candidate (the ORR winner
+  // or Loc-RIB best described on the RPC). Supported only for negotiated
+  // IPv4/IPv6 unicast Add-Path send; `path_id = 0` is a real source identity
+  // and is therefore distinct from this field being absent.
   RouteSourceIdentity source = 6;
 }
 
@@ -3280,7 +3301,15 @@ message OrrExplainCandidate {
   string peer_interface = 6;
 }
 
+// `decision` and the gate ladder describe one candidate: the requested
+// `source`, or without `source` the selected best candidate (the ORR winner
+// or Loc-RIB best). A stop on that candidate does not establish that the peer
+// receives no path for the prefix: with Add-Path send negotiated
+// (`add_path_send_max > 0`), live export can still send another ranked
+// candidate, even when the effective cap is one.
 message ExplainAdvertisedRouteResponse {
+  // Decision for the single explained candidate, not a verdict on every path
+  // the peer receives.
   ExplainDecision decision = 1;
   string peer_address = 2;
   string prefix = 3;
@@ -3328,9 +3357,10 @@ message ExplainAdvertisedRouteResponse {
   // 0x plus 16 hex digits. Empty for unicast.
   string rd = 16;
   // Echo of the requested Adj-RIB-In source identity. Absent for a
-  // winner-oriented query (no request source). `path_id` above is the
-  // independently assigned outbound Add-Path ID, not a rank. It is zero
-  // before assignment; a later egress denial can retain the attempted ID.
+  // winner-oriented query (no request source); decision then describes that
+  // selected best candidate only. `path_id` above is the independently
+  // assigned outbound Add-Path ID, not a rank. It is zero before assignment;
+  // a later egress denial can retain the attempted ID.
   RouteSourceIdentity source = 17;
   // Scope of the target peer_address (echoed from the request) and of
   // route_peer_address (recorded with the selected route); empty for
@@ -3346,6 +3376,10 @@ message ExplainAdvertisedRouteResponse {
   // was evaluated. Uses ImportExplainStatementStep's fields and semantics
   // (including unmatched_statements and term_traces).
   repeated ImportExplainStatementStep statements = 21;
+  // Effective Add-Path send limit for this unicast family, even if a gate
+  // stops the candidate. Zero without Add-Path send or on older daemons;
+  // 4294967295 means unlimited. This is not a count of advertised paths.
+  uint32 add_path_send_max = 22;
 }
 
 message ExplainBestPathRequest {
@@ -4311,7 +4345,7 @@ service InjectionService {
   // returns ABORTED when, since the walk's first page, the route's content
   // changed (including its removal), a peer joined or left the Established
   // set, or an Established peer's export policy, a dataset it or an
-  // attached conditional advertisement reads, or another of its export
+  // attached conditional advertisement's advertise_policy reads, or another of its export
   // settings changed: outbound prefix limits, conditional advertisement,
   // peer group, Add-Path send limits, exported families, ORF state or the
   // session's outbound encoding profile. Restart

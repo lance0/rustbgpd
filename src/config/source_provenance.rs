@@ -630,6 +630,11 @@ impl AcceptedConfigSnapshot {
         config.source_file_target = Some(source_file_target);
         after_capture();
         if let Some(prior) = prior {
+            // History compares normalized documents, not reload plans. Keep
+            // the prior spelling without losing the new file's digest or mtime.
+            let mut next = std::borrow::Cow::Owned(config);
+            super::defaults::keep_empty_tables(&mut next, &prior.config);
+            config = next.into_owned();
             config
                 .policy
                 .rpol
@@ -889,6 +894,50 @@ mod tests {
     const MAIN_RPOL: &str =
         "import \"lib.rpol\"\nimport \"a-child.rpol\"\npolicy outbound { term rest { accept } }\n";
     const LIB_RPOL: &str = "dataset asn-set customers\npolicy inbound {\n  term customer { if route.origin-as in customers { accept } }\n  term rest { reject }\n}\n";
+
+    // The benchmark library has no `config_history` in its test build; the
+    // daemon target runs this test.
+    #[cfg(not(feature = "bench-internals"))]
+    #[test]
+    fn reload_of_empty_tables_keeps_history_and_adopts_the_new_file() {
+        use crate::config_history::{RecordOutcome, record_accepted};
+
+        let base = tier_authorized_uds_test_config(
+            "[global]\nasn = 65000\nrouter_id = '192.0.2.1'\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = 'json'\n",
+        );
+        let tables = format!("{base}\n[bmp]\n[rpki]\n[gnmi_dialout]\n");
+        for (old, new) in [(&base, &tables), (&tables, &base)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("router.toml");
+            let history = dir.path().join("history");
+            fs::write(&path, old).unwrap();
+            let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+            record_accepted(&history, &prior).unwrap();
+
+            fs::write(&path, new).unwrap();
+            let reload = |prior: &AcceptedConfigSnapshot| {
+                AcceptedConfigSnapshot::load_for_reload(
+                    &path,
+                    prior,
+                    &prior.policy.dataset_bindings,
+                )
+                .unwrap()
+            };
+            let next = reload(&prior);
+            assert_ne!(prior.read_sha256(), next.read_sha256());
+            assert_eq!(
+                record_accepted(&history, &next).unwrap(),
+                RecordOutcome::Deduplicated { evicted: 0 }
+            );
+
+            fs::write(&path, new.replace("65000", "65001")).unwrap();
+            assert_eq!(
+                record_accepted(&history, &reload(&next)).unwrap(),
+                RecordOutcome::Recorded { evicted: 0 }
+            );
+        }
+    }
 
     fn fixture(dir: &Path) -> PathBuf {
         fs::write(dir.join("policy.rpol"), MAIN_RPOL).expect("main rpol");

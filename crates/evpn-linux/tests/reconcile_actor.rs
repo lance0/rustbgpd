@@ -2086,6 +2086,58 @@ async fn failed_probe_does_not_resurrect_verdict_after_remove_readd() {
     h.shutdown().await;
 }
 
+// A report's status rows belong to the instance definitions that
+// produced them. A live definition edit during an unreadable pass must
+// publish the new definitions with a fresh row, not the prior Ready.
+#[tokio::test(start_paused = true)]
+async fn changed_definition_report_pairs_new_definitions_with_fresh_row() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let original = one_instance_table(instance_with_bridge_vlan(100, "br100", 10, "10.0.0.1"));
+    h.intent_tx
+        .send(intent(1, original.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let first = wait_for_generation(&mut h, 1).await;
+    assert_eq!(
+        first.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::Ready
+    );
+    assert_eq!(
+        first.instance_definitions.get(vni(100)),
+        original.get(vni(100))
+    );
+
+    h.handle.inject_probe_dump_failure();
+    let edited = one_instance_table(instance_with_bridge_vlan(100, "br200", 30, "10.0.0.1"));
+    h.intent_tx
+        .send(intent(2, edited.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let skipped = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        skipped.instance_definitions.get(vni(100)),
+        edited.get(vni(100))
+    );
+    assert_ne!(
+        skipped.instance_definitions.get(vni(100)),
+        original.get(vni(100))
+    );
+    assert_eq!(
+        skipped.instance_status[0].state,
+        rustbgpd_evpn::InstanceState::NotReady,
+        "a changed pass definition carried the prior definition's row"
+    );
+    assert_eq!(skipped.instance_status[0].bridge_mac, None);
+    assert!(
+        skipped.instance_status[0]
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("not yet probed")),
+        "edited definition must report that it was never probed: {:?}",
+        skipped.instance_status[0].message
+    );
+    h.shutdown().await;
+}
+
 // Negative control for LAN-3831: a real NotReady verdict — the kernel
 // reported a topology that no longer matches — must still drain.
 #[tokio::test(start_paused = true)]

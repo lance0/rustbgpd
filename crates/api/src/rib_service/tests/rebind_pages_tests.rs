@@ -3,6 +3,7 @@
 //! or its continuation cursor to the new address.
 
 use super::*;
+use rustbgpd_rib::update::FlowSpecQueryRows;
 
 fn neighbor(addr: &str, interface: &str) -> PeerId {
     PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(
@@ -552,10 +553,111 @@ async fn flowspec_rows_name_the_interface_of_link_local_neighbors() {
         };
         shared.tx.send(query).await.unwrap();
         let rows = rx.await.unwrap();
-        let row = received_flowspec_route_to_proto_in(&rows[0], &PeerScope::capture());
+        let row = received_flowspec_route_to_proto_in(&rows.routes[0], &rows.peer_scope);
         let interface = peer.interface().unwrap().to_string();
         assert_eq!(source(row.route.unwrap()), ("fe80::1".into(), interface));
     }
     assert_eq!(selected[0], selected[1]);
     shared.finish(selected.remove(0)).await;
+}
+
+/// Unpaged `FlowSpec` views render every row through the peer table of the
+/// actor reply, not one captured after the reply when a neighbor moved.
+#[tokio::test]
+async fn unpaged_flowspec_views_use_the_reply_peer_snapshot() {
+    let moving = neighbor("fe80::1", "swp1");
+    let old_scope = PeerScope::capture();
+    let mut route = flowspec_observation_route(vec![]);
+    route.peer = moving;
+    let received = ReceivedFlowSpecRoute {
+        route: route.clone(),
+        selected: true,
+        validation: FlowSpecValidationStatus::Disabled,
+        reason: None,
+        pending: false,
+        injection: None,
+    };
+    assert!(moving.rebind(rustbgpd_rib::PeerEndpoint::new(
+        "fe80::9".parse().unwrap(),
+        Some("swp1"),
+    )));
+
+    let (tx, mut rx) = mpsc::channel(1);
+    let actor = tokio::spawn(async move {
+        let selected = FlowSpecQueryRows {
+            routes: vec![route],
+            peer_scope: old_scope.clone(),
+        };
+        let received = FlowSpecQueryRows {
+            routes: vec![received],
+            peer_scope: old_scope,
+        };
+        for _ in 0..3 {
+            match rx.recv().await.unwrap() {
+                RibUpdate::QueryFlowSpecRoutes { reply, .. }
+                | RibUpdate::QueryAdvertisedFlowSpecRoutes { reply, .. } => {
+                    reply.send(selected.clone()).unwrap();
+                }
+                RibUpdate::QueryReceivedFlowSpecRoutes { reply, .. } => {
+                    reply.send(received.clone()).unwrap();
+                }
+                _ => panic!("unexpected RIB read"),
+            }
+        }
+    });
+    let publication = tokio::sync::watch::channel(None).1;
+    let roster = crate::import_roster::test_support::publisher(
+        vec![crate::import_roster::ImportRosterPeer {
+            key: PeerKey::new("fe80::1".parse().unwrap(), Some("swp1".to_string())),
+            session_id: 1,
+            publication,
+            rib_peer: rustbgpd_transport::RibPeerSlot::assigned(moving),
+        }],
+        Vec::new(),
+    );
+    let (peer_manager, _) = mpsc::channel(1);
+    let known = KnownPeerQueries {
+        peer_manager,
+        operator_lane: None,
+        rib: tx.clone(),
+        daemon_gate: crate::health_probe::DaemonGate::new(),
+        roster: Some(roster.reader()),
+    };
+    let service = RibService::new(tx).with_known_peer_queries(known);
+
+    for (request, received) in [
+        (proto::ListFlowSpecRequest::default(), false),
+        (
+            proto::ListFlowSpecRequest {
+                advertised_peer_address: "fe80::1%swp1".into(),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            proto::ListFlowSpecRequest {
+                received_peer_address: "fe80::1%swp1".into(),
+                ..Default::default()
+            },
+            true,
+        ),
+    ] {
+        let response = service
+            .list_flow_spec_routes(Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        let row = if received {
+            response.received_routes[0].route.as_ref().unwrap()
+        } else {
+            &response.routes[0]
+        };
+        assert_eq!(
+            (row.peer_address.as_str(), row.peer_interface.as_str()),
+            ("fe80::1", "swp1")
+        );
+    }
+
+    actor.await.unwrap();
+    assert!(moving.release());
 }

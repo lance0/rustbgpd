@@ -2084,26 +2084,33 @@ fn gnmi_set_after_a_partial_reload_keeps_the_edits_that_do_not_run() {
 
     let temp = tempfile::tempdir().expect("failed to create temp dir");
     let lab = lab(temp.path());
+    let ip_vrf = "[[evpn_ip_vrfs]]\nname = \"tenant-blue\"\nvni = 5000\nrd = \"65000:5000\"\n\
+                  route_targets = [\"65000:5000\"]\nlocal_vtep_ip = \"10.0.0.1\"\n\
+                  router_mac = \"02:00:00:00:00:01\"\nvrf_device = \"vrf-blue\"\n\
+                  l3vxlan_device = \"vni5000\"\ntable_id = 5000\n\n[global.telemetry]\n";
+    let start = std::fs::read_to_string(&lab.config_path).unwrap();
+    let start = start.replace("[global.telemetry]\n", ip_vrf);
+    std::fs::write(&lab.config_path, start).unwrap();
     let daemon = lab.spawn("daemon.stderr.log");
+    // A running IP-VRF cannot move to another table.
+    let moved = ip_vrf.replace("table_id = 5000", "table_id = 5001");
     lab.edit_and_reload(
         &daemon,
-        "[global.telemetry]\n",
-        "honor_graceful_shutdown = true\n\n\
-         [[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
-         route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n\n[global.telemetry]\n",
+        ip_vrf,
+        &format!("honor_graceful_shutdown = true\n\n{moved}"),
         "known_partial",
     );
-    let evpn = lab.effective()["evpn_instances"].clone();
+    let evpn = lab.effective()["evpn_ip_vrfs"].clone();
     let diff = lab.config_answer("diff");
     assert_eq!(
-        diff["restart_required"]["evpn_instances_changed"], true,
-        "a reload refused the first L2VNI: {diff}"
+        diff["restart_required"]["evpn_ip_vrfs_changed"], true,
+        "a reload refused the other table: {diff}"
     );
 
     lab.gnmi_set(Some("203.0.113.1"), None);
     let accepted = std::fs::read_to_string(&lab.config_path).unwrap();
-    assert!(accepted.contains("vni = 100"), "{accepted}");
-    assert_eq!(lab.effective()["evpn_instances"], evpn);
+    assert!(accepted.contains("table_id = 5001"), "{accepted}");
+    assert_eq!(lab.effective()["evpn_ip_vrfs"], evpn);
     assert_eq!(lab.config_answer("diff"), diff);
 
     let commit = Action::Commit(CommitRequest::default());

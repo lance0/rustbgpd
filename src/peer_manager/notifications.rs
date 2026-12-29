@@ -1539,7 +1539,13 @@ impl PeerManager {
                                     self.metrics.record_inbound_connection_drop(
                                         rustbgpd_telemetry::reason_labels::InboundConnectionDropReason::SessionStateUnknown,
                                     );
-                                    info!(peer = %peer_addr, "primary state query timed out after BackToIdle; dropping inbound collision candidate");
+                                    connection_log!(
+                                        self,
+                                        &peer_key,
+                                        info,
+                                        peer = %peer_addr,
+                                        "primary state query timed out after BackToIdle; dropping inbound collision candidate"
+                                    );
                                     self.queue_notification_retirement(
                                         &peer_key,
                                         pending.session_id,
@@ -1553,7 +1559,13 @@ impl PeerManager {
                             }
                         };
                         if promoted {
-                            info!(peer = %peer_addr, "existing session went idle, promoting inbound collision candidate");
+                            connection_log!(
+                                self,
+                                &peer_key,
+                                info,
+                                peer = %peer_addr,
+                                "existing session went idle, promoting inbound collision candidate"
+                            );
                         }
                     } else if let Some(pending) = self
                         .peers
@@ -1569,7 +1581,13 @@ impl PeerManager {
                             retirements,
                         );
                         if withheld {
-                            info!(peer = %peer_addr, "BFD withholding — dropped inbound collision candidate instead of promoting");
+                            connection_log!(
+                                self,
+                                &peer_key,
+                                info,
+                                peer = %peer_addr,
+                                "BFD withholding — dropped inbound collision candidate instead of promoting"
+                            );
                         }
                     }
                 }

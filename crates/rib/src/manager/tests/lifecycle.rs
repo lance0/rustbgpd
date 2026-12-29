@@ -3414,7 +3414,10 @@ async fn ending_session_preserves_newer_staged_registration_context() {
     );
     let record = &manager.live_sessions[&peer][0];
     assert_eq!(record.source_context, Some(context));
-    assert!(record.gr_context.as_ref().unwrap().peer_enhanced_refresh);
+    assert_eq!(
+        record.gr_context.as_ref().unwrap().enhanced_refresh,
+        crate::manager::EnhancedRefresh::Bidirectional
+    );
     assert_eq!(record.rs_control_asn, Some(65001));
     assert_eq!(record.local_role, Some(rustbgpd_wire::BgpRole::Provider));
     assert!(Arc::ptr_eq(

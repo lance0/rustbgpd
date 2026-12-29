@@ -3339,7 +3339,7 @@ mod tests {
                             found: true,
                             peers: vec![
                                 PeerRouteExport {
-                                    peer: PeerId::from_addr("192.0.2.1".parse().unwrap()),
+                                    peer: "192.0.2.1".parse().unwrap(),
                                     peer_interface: None,
                                     disposition: RouteExportDisposition::Withheld,
                                     reason: "family_suppressed:missing_ipv6_next_hop".to_string(),
@@ -3349,7 +3349,7 @@ mod tests {
                                     deny_validation: vec![],
                                 },
                                 PeerRouteExport {
-                                    peer: peer2,
+                                    peer: peer2.addr(),
                                     peer_interface: Some("eth0".into()),
                                     disposition: RouteExportDisposition::Withheld,
                                     reason: "export_policy".to_string(),
@@ -6493,7 +6493,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let local = rx.await.unwrap();
+            let local = rx.await.unwrap().routes;
             let mut encoded = Vec::new();
             try_encode_flowspec_nlri(
                 std::slice::from_ref(&local[0].route.rule),

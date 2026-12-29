@@ -23,6 +23,12 @@ pub(crate) struct WatchEventsFilter {
 }
 
 impl WatchEventsFilter {
+    pub(super) fn has_scoped_peer(&self) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(|peer| peer.interface.is_some())
+    }
+
     pub(super) fn matches_route_event(&self, event: &rustbgpd_rib::RouteEvent) -> bool {
         if !self.wants_route_events() {
             return false;

@@ -14,7 +14,7 @@ rustbgpd replaces only the daemon, via one render step
 
 This is the **ARouteServer-driven** provisioning mode. With no external
 member source, hand-write the [IXP route server](route-server.md) instead;
-with IXP Manager v7.4 as the member database, use the
+with IXP Manager v7.4 or v7.5 as the member database, use the
 [IXP Manager route server](ixp-manager-route-server.md) — the three-way
 fork is in the [cookbook index](README.md#ixp-provisioning-three-modes).
 

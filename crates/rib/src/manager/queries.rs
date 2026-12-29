@@ -279,6 +279,27 @@ pub(super) fn send_filtered_rows<'a, T: Clone + 'a>(
     }
 }
 
+/// [`send_filtered_rows`] for an unpaged `FlowSpec` listing, pairing the
+/// rows with the peer table of the same RIB turn.
+pub(super) fn send_flowspec_rows<'a, T: Clone + 'a>(
+    rows: impl Iterator<Item = &'a T>,
+    filter: Option<&RibRowFilter<T>>,
+    reply: tokio::sync::oneshot::Sender<crate::update::FlowSpecQueryRows<T>>,
+) {
+    if reply.is_closed() {
+        debug!("route listing canceled before materialization");
+        return;
+    }
+    let routes = filter_rows(rows, filter);
+    let peer_scope = crate::PeerScope::capture();
+    if reply
+        .send(crate::update::FlowSpecQueryRows { routes, peer_scope })
+        .is_err()
+    {
+        debug!("query caller dropped before receiving response");
+    }
+}
+
 /// MRT snapshot chunks built on this thread, for the cancellation test.
 #[cfg(test)]
 pub(super) mod mrt_chunks_built {
@@ -323,6 +344,7 @@ fn materialize_neighbor_rib_snapshot(
     mut build_row: impl FnMut(PeerId) -> NeighborRibSnapshot,
     build_comparison: impl FnOnce(PeerId, PeerId) -> UpdateGroupPeerComparison,
 ) -> Option<NeighborRibSnapshotResponse> {
+    let peer_scope = crate::PeerScope::capture();
     let requested: HashSet<PeerId> = if retained_candidates.is_empty() {
         HashSet::new()
     } else {
@@ -343,7 +365,7 @@ fn materialize_neighbor_rib_snapshot(
         let asked = match include_retained {
             RetainedRows::None => false,
             RetainedRows::All => true,
-            RetainedRows::At(address) => peer.addr() == address,
+            RetainedRows::At(address) => peer_scope.addr(peer) == address,
         };
         if !asked || requested.contains(&peer) || peer.is_superseded() {
             continue;
@@ -364,6 +386,7 @@ fn materialize_neighbor_rib_snapshot(
         snapshots,
         comparison,
         retained,
+        peer_scope,
     })
 }
 
@@ -2759,8 +2782,8 @@ impl RibManager {
     /// counted twice. Any page,
     /// including the first, is refused when the policy version moves while
     /// its rows are evaluated. Removing a route and restoring identical
-    /// content between pages leaves the walk valid: every disposition is a
-    /// function of that content.
+    /// content between pages leaves the walk valid. Competing routes and
+    /// delivery progress are sampled anew on each page.
     fn local_route_export_page(
         &mut self,
         keys: &[Option<(Prefix, u32)>],
@@ -2820,7 +2843,9 @@ impl RibManager {
             managed,
             resume,
             page_size,
-            |manager, peer, rule| manager.local_flowspec_export(peer, rule),
+            |manager, peer, destination, rule| {
+                manager.local_flowspec_export(peer, destination, rule)
+            },
         );
         if reply.send(page).is_err() {
             debug!("query caller dropped before receiving response");
@@ -2837,7 +2862,7 @@ impl RibManager {
         managed: Option<Vec<ExportDestination>>,
         resume: Option<(RouteExportCursor, RouteExportVersion)>,
         page_size: usize,
-        mut export: impl FnMut(&mut Self, PeerId, &R) -> PeerRouteExport,
+        mut export: impl FnMut(&mut Self, PeerId, &ExportCandidate, &R) -> PeerRouteExport,
     ) -> Result<RouteExportPage, RouteExportPageError> {
         let (cursor, expected) = resume.unzip();
         if expected.is_some_and(|expected| expected != version)
@@ -2909,13 +2934,8 @@ impl RibManager {
             entry.peers = remaining[..take]
                 .iter()
                 .map(|candidate| match candidate.peer {
-                    Some(peer) => export(self, peer, route),
-                    // A row label only, pinned once per address; S3
-                    // gives export rows the managed neighbor's own handle.
-                    None => not_established_export(
-                        PeerId::from_addr(candidate.addr),
-                        candidate.scope.clone(),
-                    ),
+                    Some(peer) => export(self, peer, candidate, route),
+                    None => not_established_export(candidate.addr, candidate.scope.clone()),
                 })
                 .collect();
             listed.push(entry);
@@ -3054,18 +3074,59 @@ impl RibManager {
         hasher.finish()
     }
 
+    /// An Add-Path peer explains the exact source. A per-client walk
+    /// explains its winner, but can also report why the local path lost.
+    fn explain_local_export(
+        &mut self,
+        peer: PeerId,
+        prefix: Prefix,
+        source: crate::update::RouteSourceIdentity,
+    ) -> (ExplainAdvertisedRoute, Option<&'static str>) {
+        let add_path = self.add_path_send_max_for_prefix(peer, &prefix) > 0;
+        let mut stop = None;
+        let explanation = self.explain_unicast_export_probed(
+            peer,
+            prefix,
+            add_path.then_some(source),
+            (!add_path).then_some(source.path_id),
+            &mut stop,
+        );
+        (explanation, stop)
+    }
+
+    /// A conditional stop can belong to a sibling. For a local policy
+    /// denial use the terminal rung that describes the policy verdict.
+    fn local_export_stop<'a>(
+        explanation: &'a ExplainAdvertisedRoute,
+        local_stop: Option<&'static str>,
+    ) -> Option<&'a crate::update::ExportGateStep> {
+        let mut stops = explanation
+            .gates
+            .iter()
+            .filter(|step| step.verdict == crate::update::ExportGateVerdict::Stop);
+        let first = stops.next()?;
+        if local_stop == Some("policy_denied") && first.gate == "conditional_advertisement" {
+            return stops.next().or(Some(first));
+        }
+        Some(first)
+    }
+
     /// The export disposition of the local `route` toward one registered
     /// peer. Committed means the explain found an identical entry for this
     /// exact source in the peer's Adj-RIB-Out (or its group view); a route
     /// from any other source, or another local path ID, never counts.
-    fn local_route_export(&mut self, peer: PeerId, route: &crate::route::Route) -> PeerRouteExport {
+    fn local_route_export(
+        &mut self,
+        peer: PeerId,
+        destination: &ExportCandidate,
+        route: &crate::route::Route,
+    ) -> PeerRouteExport {
         use RouteExportDisposition::{Committed, Pending, Withheld};
         let prefix = route.prefix;
         let family = prefix_family(&prefix);
-        let peer_interface = self.session_peer_scope(peer).peer_interface();
         let row = |disposition, reason: &str, explain_code, detail: String| PeerRouteExport {
-            peer,
-            peer_interface: peer_interface.clone(),
+            peer: destination.addr,
+            peer_interface: destination.scope.clone(),
             disposition,
             reason: reason.to_string(),
             explain_code,
@@ -3114,20 +3175,16 @@ impl RibManager {
                 "outbound delivery to this peer is resynchronizing".to_string(),
             );
         }
-        // An Add-Path send peer explains this exact source at its outbound
-        // rank; any other peer explains its own selected route.
-        let add_path = self.add_path_send_max_for_prefix(peer, &prefix) > 0;
-        let explanation = self.explain_unicast_export(peer, prefix, add_path.then_some(source));
-        let stop = explanation
-            .gates
-            .iter()
-            .find(|step| step.verdict == crate::update::ExportGateVerdict::Stop);
-        let (code, stop_detail) =
-            stop.map_or(("", String::new()), |step| (step.code, step.detail.clone()));
-        let other_source = !add_path
+        let (explanation, local_candidate_stop) = self.explain_local_export(peer, prefix, source);
+        let stop = Self::local_export_stop(&explanation, local_candidate_stop);
+        let code = stop.map_or("", |step| step.code);
+        let other_source = explanation.source.is_none()
             && explanation.route_peer.is_some()
             && (explanation.route_peer, explanation.route_path_id)
-                != (Some(LOCAL_PEER), Some(route.path_id));
+                != (Some(LOCAL_PEER), Some(route.path_id))
+            // A per-client winner passed OTC egress in the walk: this stop
+            // means that no path is selected, and quotes the first OTC one.
+            && (local_candidate_stop.is_none() || code != "otc_egress_blocked");
         if other_source {
             row(
                 Withheld,
@@ -3154,10 +3211,13 @@ impl RibManager {
                 )
             }
         } else {
-            let (disposition, reason) = self.stopped_export_reason(peer, route, &explanation, code);
+            let cause = local_candidate_stop.unwrap_or(code);
+            let (disposition, reason) =
+                self.stopped_export_reason(peer, route, &explanation, cause);
+            let detail = stop.map_or_else(String::new, |step| step.detail.clone());
             PeerRouteExport {
-                deny_validation: explanation.deny_validation.clone(),
-                ..row(disposition, &reason, code, stop_detail)
+                deny_validation: explanation.deny_validation,
+                ..row(disposition, &reason, code, detail)
             }
         }
     }
@@ -3168,14 +3228,14 @@ impl RibManager {
     fn local_flowspec_export(
         &self,
         peer: PeerId,
+        destination: &ExportCandidate,
         rule: &crate::route::FlowSpecRoute,
     ) -> PeerRouteExport {
         use RouteExportDisposition::{Committed, Pending, Withheld};
         let family = rule.family();
-        let peer_interface = self.session_peer_scope(peer).peer_interface();
         let row = |disposition, reason: &str, explain_code, detail: String| PeerRouteExport {
-            peer,
-            peer_interface: peer_interface.clone(),
+            peer: destination.addr,
+            peer_interface: destination.scope.clone(),
             disposition,
             reason: reason.to_string(),
             explain_code,
@@ -3296,20 +3356,6 @@ impl RibManager {
         let reason = match code {
             "orf_pending" => return (RouteExportDisposition::Pending, code.to_string()),
             "family_not_sendable" => "family_not_negotiated".to_string(),
-            // The prefix-wide stop can include a suppressed sibling. Only
-            // attribute a policy denial to a local path that reached policy.
-            "per_client_none_exportable"
-                if !distribution::multipath_candidate_suppressed(
-                    route,
-                    self.peer_is_ebgp.get(&peer).copied().unwrap_or(true),
-                    self.rfc1997_export(peer),
-                    self.rs_control_context(peer),
-                    prefix_family(&route.prefix),
-                    self.peer_advertised_llgr_families.get(&peer),
-                ) =>
-            {
-                "export_policy".to_string()
-            }
             "policy_denied" | "rfc8212_missing_export_policy" | "per_client_all_denied" => {
                 "export_policy".to_string()
             }
@@ -3964,15 +4010,30 @@ impl RibManager {
     /// — with its advertised-state diff materialized from the group's
     /// `adv(m)` view (lane substitution included) instead of the empty
     /// private Adj-RIB-Out.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the explain path mirrors the complete live unicast gate ladder"
-    )]
     fn explain_unicast_export(
         &mut self,
         peer: PeerId,
         prefix: Prefix,
         source: Option<crate::update::RouteSourceIdentity>,
+    ) -> ExplainAdvertisedRoute {
+        let mut local_candidate_stop = None;
+        self.explain_unicast_export_probed(peer, prefix, source, None, &mut local_candidate_stop)
+    }
+
+    /// [`Self::explain_unicast_export`] that also records the stop of the
+    /// local path `local_candidate_path_id` through a per-client-best
+    /// aggregation, without evaluating that path a second time.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the explain path mirrors the complete live unicast gate ladder"
+    )]
+    fn explain_unicast_export_probed(
+        &mut self,
+        peer: PeerId,
+        prefix: Prefix,
+        source: Option<crate::update::RouteSourceIdentity>,
+        local_candidate_path_id: Option<u32>,
+        local_candidate_stop: &mut Option<&'static str>,
     ) -> ExplainAdvertisedRoute {
         let family = prefix_family(&prefix);
         if self
@@ -3981,6 +4042,7 @@ impl RibManager {
             .is_some_and(|gated| gated.contains(&family))
         {
             let mut explanation = Self::orf_gated_explain(peer, prefix, None);
+            explanation.add_path_send_max = self.add_path_send_max_for_prefix(peer, &prefix);
             explanation.source = source;
             return explanation;
         }
@@ -4081,6 +4143,8 @@ impl RibManager {
                 per_client_best,
                 source.or(frozen_source),
                 snapshot.as_deref(),
+                local_candidate_path_id,
+                local_candidate_stop,
             );
             explanation.source = source;
             explanation.update_group_id = member_of.map(|gid| gid as u64);
@@ -4625,6 +4689,9 @@ impl RibManager {
                 // The live gate: `None` while every attached definition
                 // advertises, the same verdicts otherwise.
                 let conditional = self.conditional_gate(peer_addr, false, export_pol);
+                let gate_frame = conditional.as_ref().and_then(ConditionalGate::export_frame);
+                let owned_frame = distribution::pin_export_chain_frame(export_pol, gate_frame);
+                let export_frame = gate_frame.or(owned_frame.as_ref());
                 let mut filtered: Vec<&crate::route::Route> = all_candidates
                     .iter()
                     .filter(|route| crate::srv6::unicast_eligible(route))
@@ -4720,10 +4787,7 @@ impl RibManager {
                     if ConditionalGate::evaluate(conditional.as_ref(), &ctx).suppresses() {
                         continue;
                     }
-                    let result = match (
-                        conditional.as_ref().and_then(ConditionalGate::export_frame),
-                        export_pol,
-                    ) {
+                    let result = match (export_frame, export_pol) {
                         (Some(frame), Some(chain)) => {
                             frame
                                 .evaluate_with_attribution(chain.compiled(), &ctx, None)
@@ -4732,6 +4796,10 @@ impl RibManager {
                         (None, Some(chain)) => chain.compiled().evaluate(&ctx),
                         (_, None) => PolicyResult::permit(),
                     };
+                    #[cfg(test)]
+                    if let Some(hook) = distribution::AFTER_EXPORT_EXPLAIN_WALK.take() {
+                        hook();
+                    }
                     if result.action != PolicyAction::Permit {
                         continue;
                     }
@@ -5905,7 +5973,7 @@ fn local_routes_fingerprint(routes: &[Option<crate::route::Route>]) -> u64 {
 
 /// The row of a managed peer with no session registered for outbound
 /// updates: nothing is exported to it, and no explain runs.
-fn not_established_export(peer: PeerId, peer_interface: Option<Arc<str>>) -> PeerRouteExport {
+fn not_established_export(peer: IpAddr, peer_interface: Option<Arc<str>>) -> PeerRouteExport {
     PeerRouteExport {
         peer,
         peer_interface,

@@ -2193,7 +2193,7 @@ impl FlowSpecValidationRig {
                     })
                     .await
                     .unwrap();
-                let rows = rows.await.unwrap();
+                let rows = rows.await.unwrap().routes;
                 assert_eq!(rows.len(), 1);
                 if !rows[0].pending {
                     return (

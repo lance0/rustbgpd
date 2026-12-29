@@ -281,7 +281,7 @@ sudo -u rustbgpd /usr/local/bin/rs-config-render ixp-manager-lifecycle run \
   --activation-arg reload-or-restart --activation-arg rustbgpd@rs1-ipv4
 ```
 
-The helper uses the exact v7.4 lock, Foil configuration, updated, and release
+The helper uses the exact v7.4/v7.5 lock, Foil configuration, updated, and release
 endpoints. HTTPS platform roots are required; redirects, proxies, URL
 credentials, and path-prefixed origins are disabled. Requests send the API key
 only in the credential header. A synced private journal precedes each remote

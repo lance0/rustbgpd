@@ -236,7 +236,21 @@ can keep its ID when its rank changes, and a replacement BLACKHOLE path
 can take the previous discard path's ID. A candidate stopped before ID
 assignment or beyond `send_max` shows 0. A later OTC or exact-wire denial
 keeps the attempted ID, so read the decision to see whether the path passed.
-Omit the flags to explain the winner.
+Omit the flags to explain the selected candidate.
+
+Without the source flags, the explanation covers one selected candidate only:
+the per-vantage ORR winner for an ORR peer, otherwise the Loc-RIB best (a
+per-client-best peer without Add-Path send explains its first permitted
+candidate). That is not a verdict on every path the peer can receive. With
+Add-Path send negotiated, live export ranks candidates and can still send
+another path after the explained one stops, even when the effective cap is
+one; a `[STOP]` on the best candidate does not by itself mean the prefix is
+withheld. The text output adds one line when that candidate is stopped,
+effective Add-Path send allows more than one path (`add_path_send_max > 1`),
+and the candidate was selected; it says other paths can still be sent and
+names `--source-peer` and `--source-path-id` to explain each candidate. You
+can also list all ranked candidates and their outbound path IDs with
+`rbgp rib --prefix <cidr> --explain --explain-peer <peer>`.
 
 <a id="orr-why-two-clients-received-different-winners"></a>
 ### ORR client differences
@@ -261,6 +275,11 @@ uses code `orr_vantage_best`, and the reasons include
 resolves to its own address; different clients can therefore select different
 winners for the same prefix. Run the advertised explanation once per client,
 then use `--explain-peer <client>` for the candidate-by-candidate comparison.
+Without a source selector, this advertised explanation reports the per-vantage
+winner alone. If that winner is stopped, an ORR peer without Add-Path send
+receives no path, but an ORR peer with Add-Path send negotiated can still
+receive a lower-ranked candidate, even when the effective cap is one; use
+`--source-peer` and `--source-path-id` to inspect each candidate.
 
 <a id="import-explain--the-per-session-decision-cache"></a>
 ## Import explain

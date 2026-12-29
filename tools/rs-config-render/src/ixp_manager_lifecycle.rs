@@ -627,6 +627,8 @@ mod unix {
     fn new_journal(origin: &str, handle: &str, binding: &Binding) -> Journal {
         Journal {
             schema: JOURNAL_SCHEMA.to_owned(),
+            // v1 readers require a supported version even before the first
+            // request. Only a journal with a receipt identifies an export.
             ixp_manager_version: "7.4.0".to_owned(),
             origin: origin.to_owned(),
             router_handle: handle.to_owned(),
