@@ -9,11 +9,12 @@ compatibility contract is described in `docs/reference/stability.md`. That contr
 security scope.
 
 Memory safety is largely handled by the language. Every workspace crate root carries `#![deny(unsafe_code)]`. Shipped
-code opts out in exactly three places, each listed in `SECURITY.md`:
+code opts out in four places, each listed in `SECURITY.md`:
 
 - the Linux socket-option module in `crates/transport` (TCP MD5, TCP-AO, GTSM);
 - the exit-only watchdog in `crates/api` (`runtime_config_settlement`);
-- one `setsockopt` in the daemon's `bfd_runtime`.
+- one `setsockopt` in the daemon's `bfd_runtime`;
+- ICMPv6 filtering and reactor registration in the daemon's `ra_discovery::runtime`.
 
 Memory-safety findings in those modules are welcome. Expect most real findings elsewhere to be panics, hangs, unbounded
 work or allocation, authorization mistakes and protocol-logic errors.

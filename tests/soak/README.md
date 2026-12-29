@@ -107,9 +107,9 @@ Reuses the M33 topology and binaries exactly — no Rust code changes.
 The point: M33 itself runs for ~3 minutes. That's enough to gate "the RR
 reflects 50k routes," but not enough to detect slow leaks in the attribute
 intern table, the secondary prefix index, the per-peer Prometheus label
-set, or anywhere else state can quietly accumulate. A clean 24-hour soak
-is a v1.0 prerequisite for honestly claiming "no leaks under sustained
-churn."
+set, or anywhere else state can quietly accumulate. This scale soak is
+separate from the [four candidate soaks](../../docs/project/release-checklist.md#10-candidate).
+The EVPN reflector candidate soak uses `soak-evpn-rr`, not M33.
 
 ## Run
 
@@ -225,7 +225,7 @@ the growth is in cache or kmem and is not an application leak.
 
 ## What this harness is NOT
 
-- Not in CI. Runs manually. Run twice manually before tagging 1.0.
+- Not in CI. Run it manually.
 - No SQLite/database. One CSV per run; the directory is the audit trail.
 - No live dashboard, no alerting, no notification.
 - No multi-host coordination. Single host, single soak at a time.
@@ -234,7 +234,7 @@ the growth is in cache or kmem and is not an application leak.
 
 ## When to run
 
-- **Before every minor-version tag** (e.g., before 0.10.0, 1.0.0).
+- **Before reporting sustained M33 churn results.**
 - **After any significant change to RIB internals** (intern table,
   prefix index, distribution hot path, GR/LLGR sweep paths).
 - **After dependency bumps** (tokio major, hashbrown / smallvec major)
