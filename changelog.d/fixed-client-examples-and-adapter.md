@@ -4,7 +4,8 @@
   reading state, reconnect with backoff after `STREAM_LAGGED` gaps, stream
   ends, `UNAVAILABLE` and daemon restarts, retry transient read statuses,
   fail final statuses, restart `ABORTED` route walks, and show bearer-token
-  and mTLS connection setup. See the
+  and mTLS connection setup. They refuse to send a token to another host
+  without TLS. See the
   [Go](../examples/api-go/README.md) and
   [TypeScript](../examples/api-ts/README.md) examples.
 - The Birdwatcher adapter now emits BIRD's space-separated protocol

@@ -146,6 +146,97 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(controller.load_desired(
                 argparse.Namespace(desired=str(path), allow_empty=True)), {})
 
+    def test_load_desired_normalizes_large_communities_and_rejects_bad_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.json"
+            args = argparse.Namespace(desired=str(path), allow_empty=False)
+
+            def load(attributes):
+                path.write_text('[{"prefix": "198.51.100.0/24", "next_hop": "192.0.2.1", '
+                                + attributes + "}]", encoding="utf-8")
+                return controller.load_desired(args)[("198.51.100.0", 24, 0)]
+
+            item = load('"large_communities": ["065001:01:02"]')
+            self.assertEqual(item["large_communities"], ["65001:1:2"])
+            for attributes in (
+                '"med": -1', '"med": 4294967296', '"med": 1e309', '"med": "10"', '"med": 1.5',
+                '"local_pref": -1', '"path_id": -1', '"origin": 4294967296',
+                '"as_path": "65001"', '"as_path": [-1]', '"communities": [null]',
+                '"extended_communities": [18446744073709551616]',
+                '"large_communities": ["1:2"]', '"large_communities": ["1:2:4294967296"]',
+                '"large_communities": "1:2:3"',
+            ):
+                with self.subTest(attributes=attributes), self.assertRaises(ValueError):
+                    load(attributes)
+
+    def test_lease_is_renewed_during_slow_reads_and_long_delete_turns(self):
+        pb2 = controller.rustbgpd_pb2
+        generation = pb2.LeaseGeneration(incarnation=7, sequence=1)
+        keys = [pb2.LeasedPathKey(prefix=f"198.51.100.{i}", prefix_length=32) for i in range(8)]
+        clock, deadline = [0.0], [5.0]
+
+        def answer(seconds, response):
+            def call(request, timeout):
+                clock[0] += seconds
+                self.assertLess(clock[0], deadline[0], "the lease expired")
+                return response(request)
+            return call
+
+        def renew(request):
+            self.assertEqual(request.generation, generation)
+            deadline[0] = clock[0] + request.lease_seconds
+
+        control, rib, injection = Mock(), Mock(), Mock()
+        control.CheckLiveness = answer(0, lambda _: pb2.CheckLivenessResponse(incarnation=7))
+        injection.ListLeasedKeys = answer(0, lambda _: pb2.ListLeasedKeysResponse(
+            generation=generation, keys=[
+                pb2.LeasedKey(path=key, generation=generation, lease_remaining_ms=5000)
+                for key in keys]))
+        rib.ListReceivedRoutes = answer(2.4, lambda request: pb2.ListRoutesResponse(
+            next_page_token="" if request.page_token else "second"))
+        injection.DeletePath = answer(1, lambda _: pb2.DeletePathResponse())
+        injection.RenewLease = answer(0, renew)
+        injection.MarkReplayComplete = answer(0, lambda _: pb2.MarkReplayCompleteResponse())
+        args = argparse.Namespace(
+            owner="controller", lease_seconds=5, timeout=5.0,
+            mutations_per_second=0, refused_retry_seconds=300,
+        )
+        with patch.object(controller.time, "monotonic", lambda: clock[0]), patch.object(
+            controller, "load_desired", return_value={}
+        ), patch.multiple(
+            controller.rustbgpd_pb2_grpc,
+            ControlServiceStub=Mock(return_value=control),
+            RibServiceStub=Mock(return_value=rib),
+            InjectionServiceStub=Mock(return_value=injection),
+        ), patch("builtins.print"):
+            self.assertEqual(controller.reconcile(object(), args, threading.Event(), {}), 0)
+        self.assertGreater(clock[0], 12)
+
+    def test_renewer_replays_after_a_new_lease_and_ends_on_a_final_error(self):
+        import grpc
+
+        class Final(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.INVALID_ARGUMENT
+
+            def details(self):
+                return "bad lease"
+
+            def trailing_metadata(self):
+                return ()
+
+        injection = Mock()
+        injection.RenewLease.side_effect = Final()
+        args = argparse.Namespace(owner="controller", lease_seconds=5, timeout=1.0)
+        renewer = controller.LeaseRenewer(injection, args, threading.Event())
+        renewer.added((1, 1))
+        renewer.added((1, 1))
+        with patch("builtins.print"), self.assertRaises(controller.ReplayNeeded):
+            renewer.added((1, 2))
+        # An RpcError would count as a refusal of the route being added.
+        with self.assertRaisesRegex(RuntimeError, "lease renewal failed: INVALID_ARGUMENT"):
+            renewer.renew()
+
     def test_route_matches_detects_attribute_and_next_hop_changes(self):
         item = {
             "prefix": "198.51.100.0", "length": 24, "next_hop": "::",
@@ -213,6 +304,8 @@ class ControllerTests(unittest.TestCase):
             FakeRpcError(grpc.StatusCode.INVALID_ARGUMENT)))
         self.assertTrue(controller.route_refusal(
             FakeRpcError(grpc.StatusCode.ALREADY_EXISTS)))
+        self.assertTrue(controller.route_refusal(
+            FakeRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "LEASE_KEY_LIMIT")))
         self.assertTrue(controller.route_refusal(
             FakeRpcError(grpc.StatusCode.FAILED_PRECONDITION, "OWNER_MISMATCH")))
         self.assertFalse(controller.route_refusal(
@@ -298,7 +391,7 @@ class ControllerTests(unittest.TestCase):
                          {first: changed, second: item}],
         ), patch.object(
             controller, "list_leased_keys",
-            return_value=(set(), set(), (1, 1), 60000),
+            return_value=(set(), set()),
         ), patch.object(
             controller, "list_local_routes", return_value={}
         ), patch.object(

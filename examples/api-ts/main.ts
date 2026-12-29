@@ -64,6 +64,9 @@ function parseArgs(argv: string[]): Args {
   if ((tlsCaFile || tlsCertFile || tlsKeyFile) && !target) usage("error: TLS options require --target");
   if (Boolean(tlsCertFile) !== Boolean(tlsKeyFile)) usage("error: --tls-cert and --tls-key must be supplied together");
   if (tlsCertFile && !tlsCaFile) usage("error: --tls-cert and --tls-key require --tls-ca");
+  if (tokenFile && target && !tlsCaFile && !loopback(target)) {
+    usage("error: --token-file requires --tls-ca unless --target is on this host (localhost, 127.0.0.1)");
+  }
   const match = /^([^/]+)\/(\d+)$/.exec(filter);
   if (!match) usage("error: --filter must be PREFIX/LENGTH, for example 198.51.100.0/24");
   const family = isIP(match[1]);
@@ -82,6 +85,11 @@ function parseArgs(argv: string[]): Args {
     tlsCert: tlsCertFile ? readFileSync(tlsCertFile) : undefined,
     tlsKey: tlsKeyFile ? readFileSync(tlsKeyFile) : undefined,
   };
+}
+
+// Whether a plaintext connection to target stays on this host.
+function loopback(target: string): boolean {
+  return /^(localhost|127(\.\d{1,3}){3}|\[::1\]):\d+$/.test(target);
 }
 
 function bearer(token: string): Interceptor {

@@ -1,0 +1,24 @@
+# Edge routers may send this speaker unicast routes only. An import policy
+# also sees a FlowSpec rule, with the rule's destination as its prefix and its
+# communities, so a prefix and community guard alone would accept a rule for
+# one host that carries BLACKHOLE.
+
+policy unicast-only {
+    term unicast { if route.family == ipv4-unicast || route.family == ipv6-unicast { accept } }
+    term rest { reject }
+}
+
+test host-route {
+    route { prefix 192.0.2.1/32; family ipv4-unicast; communities [BLACKHOLE] }
+    expect unicast-only == accept
+}
+
+test host-flowspec {
+    route { prefix 192.0.2.1/32; family ipv4-flowspec; communities [BLACKHOLE] }
+    expect unicast-only == reject
+}
+
+test host-flowspec-ipv6 {
+    route { prefix 2001:db8::1/128; family ipv6-flowspec; communities [BLACKHOLE] }
+    expect unicast-only == reject
+}

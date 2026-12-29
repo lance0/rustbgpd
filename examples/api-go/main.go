@@ -66,6 +66,9 @@ func main() {
 	if *tlsCert != "" && *tlsCA == "" {
 		fail(errors.New("--tls-cert and --tls-key require --tls-ca"))
 	}
+	if *tokenFile != "" && *target != "" && *tlsCA == "" && !loopback(*target) {
+		fail(errors.New("--token-file requires --tls-ca unless --target is on this host (localhost, 127.0.0.1)"))
+	}
 	_, network, err := net.ParseCIDR(*filter)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error: --filter:", err)
@@ -87,6 +90,12 @@ func main() {
 	if err := c.run(*filter, network); err != nil {
 		fail(err)
 	}
+}
+
+// loopback reports whether a plaintext connection to target stays on this host.
+func loopback(target string) bool {
+	host, _, err := net.SplitHostPort(target)
+	return err == nil && (host == "localhost" || net.ParseIP(host).IsLoopback())
 }
 
 func readToken(path string) (string, error) {

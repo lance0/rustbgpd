@@ -62,7 +62,8 @@ npx tsx main.ts --target rustbgpd.example.net:50051 \
 ```
 
 Always give `--tls-ca` with a remote daemon. Without it the connection is
-plaintext and exposes the token.
+plaintext, so the client then refuses `--token-file` unless the target is
+`localhost` or a loopback address.
 
 The bearer interceptor sets `authorization: Bearer <token>` on every request,
 including the watch stream. With `--tls-ca`, the transport uses an `https://`

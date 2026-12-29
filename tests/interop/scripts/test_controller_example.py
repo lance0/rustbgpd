@@ -74,7 +74,11 @@ class Lab:
         self.network, self.cleanup_done = None, False
 
     def __enter__(self):
-        self.setup()
+        try:
+            self.setup()
+        except BaseException:  # Python calls __exit__ only after __enter__ returns
+            self.cleanup(show_logs=True)
+            raise
         return self
 
     def __exit__(self, exc_type, _exc, _tb):
@@ -517,6 +521,28 @@ def case_unavailable(lab):
     assert lab.processes["ctrl-a"][0].poll() is None
 
 
+def case_proxy_transparent(lab):
+    pb2, pb2_grpc = lab.stubs()
+    stub = pb2_grpc.InjectionServiceStub(lab.proxy_channel)
+    try:
+        lab.call(stub.RenewLease, pb2.RenewLeaseRequest(
+            owner="nobody", generation=pb2.LeaseGeneration(incarnation=1, sequence=1),
+            lease_seconds=5))
+    except grpc.RpcError as error:
+        details = dict(error.trailing_metadata()).get("grpc-status-details-bin", b"")
+        assert b"GENERATION_NOT_LIVE" in details, details
+    else:
+        raise AssertionError("renewal of an unknown lease succeeded")
+    # More quiet watches than the proxy has workers, each left by its client.
+    events = pb2_grpc.EventServiceStub(lab.proxy_channel)
+    for _ in range(40):
+        watch = events.WatchEvents(pb2.WatchEventsRequest(
+            categories=[pb2.EVENT_CATEGORY_POLICY]), metadata=lab.meta, timeout=5)
+        watch.initial_metadata()
+        watch.cancel()
+    lab.wait("proxy still forwards after abandoned watches", lab.proxy_ready, 10)
+
+
 def case_event_gap(lab):
     lab.proxy_fault("WatchEvents", "lag", 1)
     lab.start_controller("ctrl-a", "local", "controller-a", "a.json", interval=2,
@@ -806,6 +832,7 @@ CASES = [
     ("route removed by hand is re-added from the event watch", case_hand_delete),
     ("lost add/delete answers are read back", case_lost_answers),
     ("UNAVAILABLE is retried", case_unavailable),
+    ("proxy keeps error details and releases abandoned watches", case_proxy_transparent),
     ("event watch gap reopens and reconciles", case_event_gap),
     ("second controller and ownership refusal", case_second_controller),
     ("controller killed mid-sync restarts and --withdraw-on-exit withdraws", case_mid_sync),

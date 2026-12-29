@@ -1,10 +1,10 @@
-# rpol decision corpus: 320 programs, 2491 cases. Regenerate with
+# rpol decision corpus: 321 programs, 2504 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
 ast.policy.default-action 87
 ast.policy.parameters 44
-ast.stmt.if 775
+ast.stmt.if 784
 ast.stmt.else-if 38
 ast.stmt.else 79
 ast.stmt.nested-if 14
@@ -12,9 +12,9 @@ ast.stmt.for 125
 ast.stmt.call 96
 ast.for.field 104
 ast.for.set 21
-ast.action.accept 1561
+ast.action.accept 1570
 ast.action.done 24
-ast.action.reject 614
+ast.action.reject 618
 ast.action.set-local-pref 211
 ast.action.set-med 344
 ast.action.set-next-hop-self 3
@@ -46,10 +46,10 @@ ast.action.prepend 83
 ast.action.let 76
 ast.action.break 13
 ast.action.continue 3
-ast.expr.or 11
+ast.expr.or 20
 ast.expr.and 61
 ast.expr.not 16
-ast.expr.cmp 390
+ast.expr.cmp 399
 ast.expr.in 168
 ast.expr.ident-in 49
 ast.expr.has 20
@@ -76,12 +76,12 @@ ast.arith.sub 35
 ast.arith.mul 136
 ast.arith.div 11
 ast.arith.rem 11
-ast.cmp.eq 272
+ast.cmp.eq 281
 ast.cmp.ne 50
 ast.cmp.ge 265
 ast.cmp.le 7
 ast.rhs.integer 180
-ast.rhs.identifier 125
+ast.rhs.identifier 134
 ast.rhs.ip 10
 ast.rhs.prefix 61
 ast.rhs.string 9
@@ -106,12 +106,12 @@ ast.field.route.rpki 53
 ast.field.route.aspa 24
 ast.field.route.route-type 5
 ast.field.route.evpn-route-type 10
-ast.field.route.family 39
+ast.field.route.family 48
 ast.field.peer.address 21
 ast.field.peer.asn 16
 ast.field.peer.group 9
-ast.family.ipv4-unicast 41
-ast.family.ipv6-unicast 46
+ast.family.ipv4-unicast 54
+ast.family.ipv6-unicast 52
 ast.family.ipv4-labeled-unicast 22
 ast.family.ipv6-labeled-unicast 21
 ast.family.vpnv4 20
@@ -149,7 +149,7 @@ ast.decl.dataset.asn-set 5
 ast.decl.dataset.community-set 6
 ast.decl.fn 51
 ast.decl.fn.let 41
-ast.decl.test 351
+ast.decl.test 354
 ast.set.community.standard 38
 ast.set.community.large 4
 ast.set.community.route-target 1
@@ -167,8 +167,8 @@ ast.set.pattern-field.private-as 1
 ast.set.asn.range 15
 ast.set.asn.private-as 1
 ast.test.dataset-override 11
-ast.test.route.prefix 310
-ast.test.route.communities 64
+ast.test.route.prefix 313
+ast.test.route.communities 67
 ast.test.route.large-communities 25
 ast.test.route.ext-communities 21
 ast.test.route.as-path 106
@@ -179,15 +179,15 @@ ast.test.route.rpki 14
 ast.test.route.aspa 8
 ast.test.route.route-type 4
 ast.test.route.evpn-route-type 10
-ast.test.route.family 38
+ast.test.route.family 41
 ast.test.peer.address 13
 ast.test.peer.asn 12
 ast.test.peer.local-as 2
 ast.test.peer.group 5
 ast.test.expect.chain 8
 ast.test.expect.with-only 47
-ast.test.expect.accept 226
-ast.test.expect.reject 122
+ast.test.expect.accept 227
+ast.test.expect.reject 124
 ast.test.expect.error 3
 ast.test.with.local-pref 50
 ast.test.with.med 57
@@ -204,7 +204,7 @@ ast.test.with.without.local-pref 7
 ast.test.with.without.med 5
 ast.test.with.without.next-hop 2
 ast.test.with.without.prepend 3
-ir.guard.true 1769
+ir.guard.true 1773
 ir.guard.prefix-in-set 282
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
@@ -232,7 +232,7 @@ ir.guard.route-type-is 13
 ir.guard.route-type-ne 10
 ir.guard.evpn-route-type-is 19
 ir.guard.evpn-route-type-ne 13
-ir.guard.family-is 104
+ir.guard.family-is 117
 ir.guard.family-ne 12
 ir.guard.rpki-is 76
 ir.guard.aspa-is 90
@@ -242,7 +242,7 @@ ir.guard.local-in-asn-set 39
 ir.guard.local-in-community-set 15
 ir.guard.in-dataset 10
 ir.guard.and 379
-ir.guard.or 16
+ir.guard.or 29
 ir.guard.not 122
 ir.value.const 380
 ir.value.community 16
@@ -252,9 +252,9 @@ ir.value.binary 222
 ir.value.min 91
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1503
+ir.action.permit 1512
 ir.action.done 39
-ir.action.deny 562
+ir.action.deny 566
 ir.action.continue 352
 ir.action.bind 213
 ir.action.for-each 137
@@ -1037,6 +1037,8 @@ docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row 
 docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row strip-many-communities large => #3 remove large-community *:*:*
 docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row strip-many-communities rest => #4 accept
 docs/reference/rpol-language.md#f78466098ad857e2 | strip-many-communities | row strip-many-communities standard => #1 remove community *
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | row unicast-only rest => #2 reject
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | row unicast-only unicast => #1 accept
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | row member-a-irr accept-authorized => #1 accept
 examples/manrs-action1/member-a-irr.rpol | member-a-irr | row member-a-irr reject-unauthorized => #2 reject
 examples/policy-filters.rpol | blackhole-hosts | row blackhole-hosts agreed-host => #1 accept with add community 65535:65281
@@ -3215,6 +3217,19 @@ docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m07-defaul
 docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m08-host-routes => permit
 docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m09-evpn => permit
 docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m10-v6-bogon => permit
+examples/ddos-mitigation/unicast-only.rpol | test host-route | unicast-only => permit
+examples/ddos-mitigation/unicast-only.rpol | test host-flowspec | unicast-only => deny
+examples/ddos-mitigation/unicast-only.rpol | test host-flowspec-ipv6 | unicast-only => deny
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m01-v4-transit => permit
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m02-v4-invalid-long => permit
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m03-v6-tagged => permit
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m04-bare => deny
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m05-internal => permit
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m06-local-as-set => permit
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m07-default => permit
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m08-host-routes => permit
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m09-evpn => deny
+examples/ddos-mitigation/unicast-only.rpol | unicast-only | m10-v6-bogon => permit
 examples/manrs-action1/member-a-irr.rpol | test authorized-origin-and-prefix-is-accepted | member-a-irr => permit
 examples/manrs-action1/member-a-irr.rpol | test registered-prefix-with-wrong-origin-is-rejected | member-a-irr => deny
 examples/manrs-action1/member-a-irr.rpol | test registered-origin-with-other-prefix-is-rejected | member-a-irr => deny

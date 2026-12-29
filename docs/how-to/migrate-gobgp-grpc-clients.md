@@ -220,10 +220,10 @@ The loop it uses applies to any language:
    generation keys, withdraw owned keys no longer desired, and leave identical
    keys alone. Repeating an add is safe (`CREATED`, `REPLACED`, `UNCHANGED`).
    Restart an `ABORTED` paged walk from an empty token. A final per-route
-   refusal (`INVALID_ARGUMENT`, `ALREADY_EXISTS`, or `FAILED_PRECONDITION`
-   other than lease-generation errors) should print the route, continue with
-   the other routes, count it in the summary, and retry it only when its entry
-   changes or at a slow interval.
+   refusal (`INVALID_ARGUMENT`, `ALREADY_EXISTS`, `RESOURCE_EXHAUSTED`, or
+   `FAILED_PRECONDITION` other than lease-generation errors) should print the
+   route, continue with the other routes, count it in the summary, and retry it
+   only when its entry changes or at a slow interval.
 4. **Retry what changed nothing; read back what is uncertain.** The
    [error answers](../reference/api.md#injectionservice) distinguish these.
    `UNAVAILABLE` means the RIB did not take the add or delete, so retry it;
