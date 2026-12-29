@@ -118,6 +118,15 @@ def notification_scenarios(
             + up[:1]
             + [segment(local, 179, source, 50000, message(3, 6, 7))],
         ),
+        "pre-Established collision Cease coalesced after OPEN": (
+            allowed(f"{local}:179 -> {source}:50000 code 6/7 before Established"),
+            opened(source)[:2]
+            + [segment(local, 179, source, 50000, message(1), message(3, 6, 7))],
+        ),
+        "pre-Established collision Cease coalesced after OPEN with no other connection": (
+            fail(f"{local}:179 -> {source}:50000 code 6/7 before Established"),
+            [segment(local, 179, source, 50000, message(1), message(3, 6, 7))],
+        ),
         "pre-Established collision Cease with no simultaneous OPEN": (
             fail(f"{local}:179 -> {source}:50000 code 6/7 before Established"),
             up[:1] + [segment(local, 179, source, 50000, message(3, 6, 7))],

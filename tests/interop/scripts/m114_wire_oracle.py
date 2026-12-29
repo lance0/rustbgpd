@@ -77,7 +77,8 @@ def notification_verdict(root: ET.Element) -> str:
     sent: dict[frozenset, set] = {}
     opens: dict[frozenset, list[int]] = {}
     notifications: list[tuple[str, str, str | None, str | None, frozenset, int, str]] = []
-    for index, packet in enumerate(root.iter("packet")):
+    order = 0
+    for packet in root.iter("packet"):
         protos = {p.get("name"): p for p in reversed(list(packet.iter("proto")))}
         ip, tcp = protos.get("ip"), protos.get("tcp")
         ip_src, ip_dst = show(ip, "ip.src"), show(ip, "ip.dst")
@@ -87,6 +88,8 @@ def notification_verdict(root: ET.Element) -> str:
         conn = frozenset(((ip_src or "?", sport or "?"), (ip_dst or "?", dport or "?")))
         senders = sent.setdefault(frozenset((src, dst)), set())
         for bgp in (p for p in packet.iter("proto") if p.get("name") == "bgp"):
+            order += 1
+            index = order
             kind = show(bgp, "bgp.type")
             if (kind == "1" and ip_src and ip_dst and sport and dport
                     and "?" not in ip_src + ip_dst + sport + dport):

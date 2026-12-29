@@ -91,6 +91,21 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "FlowSpec capacity checks"):
                 candidate.lab(self.root, "flowspec-histories", self.root, {})
 
+    def test_flowspec_histories_uses_the_candidate_binaries(self):
+        folder = self.root / "artifacts" / "debug"
+        seen = []
+
+        def fake_run(log, command, **kwargs):
+            seen.append([str(arg) for arg in command])
+            return ("PREFLIGHT invalid=111 token=ok\n"
+                    "PREFLIGHT limits=6 unchanged=3 streams=free\n"
+                    "PASS histories=3 elapsed=1.00s\n")
+
+        with mock.patch.object(candidate, "run", side_effect=fake_run), \
+                mock.patch.object(candidate, "image"):
+            candidate.lab(self.root, "flowspec-histories", folder, {})
+        self.assertEqual(seen[0][-2:], ["--bin-dir", str(folder)])
+
     def test_interrupted_repeat_does_not_leave_the_old_result(self):
         reviewed = mock.Mock(return_value="1 models: no listed function changed")
         self.main("--only", "check-model-functions", run=reviewed)

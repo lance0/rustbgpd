@@ -340,7 +340,18 @@ touch "$SAMPLER_RUN_FLAG"
 
 (
     set +e
+    next_sample=$SOAK_START
     while [ -f "$SAMPLER_RUN_FLAG" ]; do
+        now=$(date +%s)
+        if [ "$now" -lt "$next_sample" ]; then
+            delay=$((next_sample - now))
+            if [ "$delay" -gt 1 ]; then
+                sleep $((delay - 1))
+            else
+                sleep 0.2
+            fi
+            continue
+        fi
         ts=$(date +%s)
         uptime=$((ts - SOAK_START))
 
@@ -379,7 +390,11 @@ touch "$SAMPLER_RUN_FLAG"
             "${sessions_ok:-NaN}" \
             >> "$CSV"
 
-        sleep "$SAMPLE_INTERVAL"
+        next_sample=$((next_sample + SAMPLE_INTERVAL))
+        now=$(date +%s)
+        if [ "$next_sample" -le "$now" ]; then
+            next_sample=$((now + 1))
+        fi
     done
 ) &
 SAMPLER_PID=$!

@@ -399,9 +399,11 @@ def h_restart(lab, world, step):
     lab.ctx["old_gens"] = {
         d: deep_copy(l.generation) for d, l in world.leases.items() if not l.guarded
     }
-    all_windows = [w.window for ws in world.windows.values() for w in ws]
-    if all_windows:
-        lab.ctx["old_window"] = deep_copy(all_windows[-1])
+    g60 = lab.ctx.get("win", {}).get("g60")
+    if g60 is not None:
+        lab.ctx["old_window"] = deep_copy(g60)
+    else:
+        lab.ctx.pop("old_window", None)
     if prepared:
         res = lab.prepare_restart_rpc()
         assert res.code == "OK", (res.code, res.reason, res.details)
@@ -460,8 +462,14 @@ def h_expire_lease(lab, world, step):
 
 def h_channel_loss(lab, world, step):
     index = step[1]
+    lab.close_controller_channel(index)
+    return f"Controller channel {index} closed"
+
+
+def h_channel_reconnect(lab, world, step):
+    index = step[1]
     lab.restart_controller_channel(index)
-    return f"Controller channel {index} closed and reopened"
+    return f"Controller channel {index} reopened"
 
 
 def h_config_tx(lab, world, step):
@@ -474,16 +482,20 @@ def h_config_tx(lab, world, step):
                        pb.PlanConfigTransactionRequest(candidate_toml=candidate))
     assert plan.status == pb.CONFIG_TRANSACTION_PLAN_STATUS_COMMITTABLE, plan
     confirm_id = "hist-tx" if mode in ("confirm", "abort", "timeout") else ""
+    timeout = 5 if mode == "timeout" else 0
     req = pb.ApplyConfigTransactionRequest(
         candidate_toml=candidate,
         expected_runtime_snapshot_token=plan.runtime_snapshot_token,
         confirm_id=confirm_id,
-        confirm_timeout_seconds=1 if mode == "timeout" else 0,
+        confirm_timeout_seconds=timeout,
     )
     applied = lab.call_ok("ApplyConfigTransaction", lab.cfg.ApplyConfigTransaction, req)
     assert applied.status == pb.CONFIG_TRANSACTION_PLAN_STATUS_COMMITTABLE, applied
     assert applied.committed_sections, applied
     world.policy_on = target
+    if mode in ("abort", "timeout"):
+        # The candidate policy must be live while confirmation is pending.
+        lab.check(world)
     if mode == "confirm":
         reply = lab.call_ok("ConfirmConfigTransaction", lab.cfg.ConfirmConfigTransaction,
                             pb.ConfirmConfigTransactionRequest(confirm_id=confirm_id))
@@ -495,7 +507,7 @@ def h_config_tx(lab, world, step):
         world.policy_on = old
         lab.policy_on = old
     elif mode == "timeout":
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + timeout + 8
         while True:
             reply = lab.call_ok("GetConfigTransactionStatus",
                                 lab.cfg.GetConfigTransactionStatus,
@@ -595,8 +607,9 @@ def h_lost(lab, world, step):
         if lease is None:
             world.leases[display] = LeaseRecord(display, owner, True, gen, seconds, capped)
         else:
+            assert lease.generation == gen, (
+                "live guarded retry returned another generation", lease.generation, gen)
             lease.deadline = max(lease.deadline, capped)
-            lease.generation = gen
         world.rules[key] = RuleRecord(req, "guarded", display, revision, gen)
         return f"LostAddGuardedFlowSpec {owner} retry -> UNCHANGED"
     raise AssertionError(kind)
@@ -755,7 +768,8 @@ def invalid_cases():
     add("delete-absent", "DeleteFlowSpec",
         pb.DeleteFlowSpecRequest(afi_safi=3, components=[dst]), "NOT_FOUND")
     add("delete-absent-allow", "DeleteFlowSpec",
-        pb.DeleteFlowSpecRequest(afi_safi=3, components=[dst], allow_missing=True), "OK")
+        pb.DeleteFlowSpecRequest(afi_safi=3, components=[dst], allow_missing=True), "OK",
+        fn=check_flow_delete_not_present)
     good_lease = pb.InjectionLease(owner="badprobe", lease_seconds=30)
     good_rule = pb.AddFlowSpecRequest(afi_safi=3, components=[dst])
     add("leased-missing-rule", "AddLeasedFlowSpec",
@@ -851,7 +865,8 @@ def invalid_cases():
                                         admission_revision=1), "INVALID_ARGUMENT")
     add("delete-guarded-absent", "DeleteGuardedFlowSpec",
         pb.DeleteGuardedFlowSpecRequest(afi_safi=3, components=[dst], owner="badprobe",
-                                        admission_revision=1), "OK")
+                                        admission_revision=1), "OK",
+        fn=check_flow_delete_not_present)
     gen1 = pb.LeaseGeneration(incarnation=1, sequence=1)
     add("renew-guarded-bad-owner", "RenewGuardedLease",
         pb.RenewGuardedLeaseRequest(owner="bad owner", generation=gen1, lease_seconds=30,
@@ -912,11 +927,13 @@ def invalid_cases():
     add("leased-keys-bad-token", "ListLeasedKeys",
         pb.ListLeasedKeysRequest(owner="badprobe", page_token="bad"), "INVALID_ARGUMENT")
     add("leased-keys-unknown-owner", "ListLeasedKeys",
-        pb.ListLeasedKeysRequest(owner="nobody"), "OK")
+        pb.ListLeasedKeysRequest(owner="nobody"), "OK",
+        fn=check_empty_leased_keys)
     add("leases-bad-owner", "ListInjectionLeases",
         pb.ListInjectionLeasesRequest(owner="bad owner"), "INVALID_ARGUMENT")
     add("leases-unknown-owner", "ListInjectionLeases",
-        pb.ListInjectionLeasesRequest(owner="nobody"), "OK")
+        pb.ListInjectionLeasesRequest(owner="nobody"), "OK",
+        fn=check_empty_leases)
     add("path-v4-len33", "AddPath",
         pb.AddPathRequest(prefix="198.51.251.0", prefix_length=33, next_hop="192.0.2.1"),
         "INVALID_ARGUMENT")
@@ -934,8 +951,26 @@ def invalid_cases():
         pb.DeletePathRequest(prefix="198.51.251.0", prefix_length=24, path_id=0), "NOT_FOUND")
     add("delete-path-absent-allow", "DeletePath",
         pb.DeletePathRequest(prefix="198.51.251.0", prefix_length=24, path_id=0,
-                             allow_missing=True), "OK")
+                             allow_missing=True), "OK",
+        fn=check_path_delete_not_present)
     return cases
+
+
+def check_flow_delete_not_present(response):
+    assert response.outcome == pb.FLOW_SPEC_DELETE_OUTCOME_NOT_PRESENT, response
+
+
+def check_path_delete_not_present(response):
+    assert response.outcome == pb.PATH_DELETE_OUTCOME_NOT_PRESENT, response
+
+
+def check_empty_leases(response):
+    assert not response.leases, response
+
+
+def check_empty_leased_keys(response):
+    assert not response.keys and not response.next_page_token, response
+    assert not response.HasField("generation"), response
 
 
 def _stub_fn(lab, method):
@@ -953,8 +988,10 @@ def _stub_fn(lab, method):
 def h_invalid(lab, world, step):
     name = step[1]
     cases = {c[0]: c for c in invalid_cases()}
-    _, method, request, code, reason, _ = cases[name]
-    lab.call_error(method, _stub_fn(lab, method), request, code, reason)
+    _, method, request, code, reason, check = cases[name]
+    res = lab.call_error(method, _stub_fn(lab, method), request, code, reason)
+    if check is not None:
+        check(res.response)
     return f"Invalid {name} -> {code} {reason or ''}"
 
 
@@ -979,6 +1016,7 @@ STEPS = {
     "restart": h_restart,
     "expire_lease": h_expire_lease,
     "channel_loss": h_channel_loss,
+    "channel_reconnect": h_channel_reconnect,
     "config_tx": h_config_tx,
     "add_both": h_add_both,
     "lost": h_lost,
@@ -1180,16 +1218,16 @@ def history(seed):
         steps.append(("add_path", ctrl_b, p_short, short, 5))
         steps.append(("channel_loss", ctrl_b))
         steps.append(("expire_lease", ctrl_a, short, True))
+        steps.append(("channel_reconnect", ctrl_b))
     if seed == 0 or seed % 64 == 0:
         r_wexp, _, _ = fresh_rule()
         steps.append(("window", ctrl_a, "shortwin", 1, "sw1"))
         steps.append(("wait_window", "shortwin"))
         steps.append(("guarded", ctrl_a, r_wexp, "shortwin", 30, "sw1", 31))
         r_life, _, _ = fresh_rule()
-        steps.append(("window", ctrl_b, "life", 1, "life1"))
+        steps.append(("window", ctrl_b, "life", 3, "life1"))
         steps.append(("guarded", ctrl_b, r_life, "life", 5, "life1", 32))
-        if seed == 0:
-            steps.append(("expire_lease", ctrl_b, "guarded:life", False))
+        steps.append(("expire_lease", ctrl_b, "guarded:life", False))
 
     # 9. Daemon restart with and without prepare-restart.
     if seed in (0, 1) or seed % 4 == 0:
@@ -1197,9 +1235,9 @@ def history(seed):
         r_old, _, _ = fresh_rule()
         steps.append(("guarded", ctrl_a, r_old, owner_g, 300, "g60", 41))
         steps.append(("restart", prepared))
+        steps.append(("leased", ctrl_a, fresh_rule()[0], owner_a, 120))
         steps.append(("renew_old", ctrl_a, owner_a, 30))
         steps.append(("guarded_old_window", ctrl_a, fresh_rule()[0], owner_g, 300, 42))
-        steps.append(("leased", ctrl_a, fresh_rule()[0], owner_a, 120))
 
     # 10. Invalid input against the live daemon, then final survivors.
     names = [c[0] for c in invalid_cases()]
@@ -1216,6 +1254,43 @@ def raw_call(method, fn, request, timeout=6):
         return fn(request, timeout=timeout)
     except grpc.RpcError as exc:
         raise AssertionError((method, exc.code().name, exc.details()))
+
+
+def replacement_watch_stream(events, request):
+    deadline = time.monotonic() + 5
+    while True:
+        replacement = events.WatchEvents(request, timeout=5)
+        try:
+            replacement.initial_metadata()
+        except grpc.RpcError as err:
+            info = _info(err)
+            why = info.reason if info else ""
+            assert err.code() == grpc.StatusCode.RESOURCE_EXHAUSTED and (
+                why == "WATCH_EVENTS_STREAM_LIMIT"), (err.code(), why)
+            assert info is not None and info.metadata.get("limit") == "64"
+            assert time.monotonic() < deadline, "watch stream slot was never released"
+            time.sleep(0.05)
+            continue
+        return replacement
+
+
+def capacity_snapshot(api):
+    leases = raw_call("ListInjectionLeases", api.ListInjectionLeases,
+                      pb.ListInjectionLeasesRequest())
+    lease_sig = sorted((e.owner, e.lease_seconds, e.generation.incarnation,
+                        e.generation.sequence) for e in leases.leases)
+    req = pb.ListLeasedKeysRequest(owner="owner0", page_size=1000)
+    rows = []
+    while True:
+        page = raw_call("ListLeasedKeys", api.ListLeasedKeys, req)
+        for k in page.keys:
+            row = deep_copy(k)
+            row.ClearField("lease_remaining_ms")
+            rows.append(row.SerializeToString())
+        if not page.next_page_token:
+            break
+        req.page_token = page.next_page_token
+    return lease_sig, rows
 
 
 def inject_fresh(flab, fworld, world):
@@ -1540,11 +1615,13 @@ def preflight_invalid(args):
         base = preflight_snapshot(lab, owners, path_keys)
         cases = invalid_cases()
         checked = []
-        for name, method, request, code, reason, _ in cases:
+        for name, method, request, code, reason, check in cases:
             got, resp, got_reason, info = raw_result(lab, method, _stub_fn(lab, method), request)
             assert got == code, (name, code, got, got_reason, info)
             if reason is not None:
                 assert got_reason == reason, (name, reason, got_reason)
+            if check is not None:
+                check(resp)
             after = preflight_snapshot(lab, owners, path_keys)
             if after != base:
                 diffs = {k: (base[k], after[k]) for k in base if base[k] != after[k]}
@@ -1616,31 +1693,14 @@ def preflight_invalid(args):
                     "owner-windows", "global-windows", "both-window-limits"}
         assert names == expected, (names, seen)
         # Refused capacity calls must leave the lease table and keys alone.
-        def cap_snapshot():
-            leases = raw_call("ListInjectionLeases", lab2.inj.ListInjectionLeases,
-                              pb.ListInjectionLeasesRequest())
-            lease_sig = sorted((e.owner, e.lease_seconds, e.generation.incarnation,
-                                e.generation.sequence) for e in leases.leases)
-            req = pb.ListLeasedKeysRequest(owner="owner0", page_size=1000)
-            count, first, last = 0, None, None
-            while True:
-                page = raw_call("ListLeasedKeys", lab2.inj.ListLeasedKeys, req)
-                for k in page.keys:
-                    if first is None:
-                        first = k.WhichOneof("key")
-                    last = k.WhichOneof("key")
-                    count += 1
-                if not page.next_page_token:
-                    break
-                req.page_token = page.next_page_token
-            return lease_sig, count, first, last
-        cap_base = cap_snapshot()
+        cap_base = capacity_snapshot(lab2.inj)
         def cap_refuse(name, fn, request, code, reason, limit):
             got, _, why, info = raw_result(lab2, name, fn, request)
             assert (got, why) == (code, reason), (name, got, why, info)
             assert info is not None and info.metadata.get("limit") == str(limit), (
                 name, info)
-            assert cap_snapshot() == cap_base, ("capacity refusal changed state", name)
+            assert capacity_snapshot(lab2.inj) == cap_base, (
+                "capacity refusal changed state", name)
         rule_probe = pb.AddFlowSpecRequest(
             afi_safi=3, components=[_c(1, "203.0.113.240/32"),
                                     _c(4, value="==20000")])
@@ -1682,9 +1742,8 @@ def preflight_invalid(args):
             else:
                 raise AssertionError("65th WatchEvents stream was admitted")
             streams.pop().cancel()
-            replacement = events.WatchEvents(pb.WatchEventsRequest(event_types=[11]),
-                                             timeout=30)
-            replacement.initial_metadata()
+            replacement = replacement_watch_stream(
+                events, pb.WatchEventsRequest(event_types=[11]))
             assert replacement.is_active()
             replacement.cancel()
         finally:
