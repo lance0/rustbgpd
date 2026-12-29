@@ -4503,11 +4503,12 @@ journalctl -u rustbgpd -o cat --since -24h \
       | group_by(.fields.principal)
       | map({principal: .[0].fields.principal, count: length})'
 
-# Who changed one neighbor, or everyone's session (peer=all), and how.
+# Who targeted one neighbor or all sessions (peer=all), including failed calls.
+# Match the first field only. A quoted name can contain spaces and "peer=".
 journalctl -u rustbgpd -o cat --since -24h \
   | jq -R 'fromjson? | select(.target == "grpc_authz"
-      and (.fields.request_summary | split(" ")
-        | any(. == "peer=192.0.2.10" or . == "peer=all")))
+      and ((.fields.request_summary // "") | split(" ")[0]
+        | . == "peer=192.0.2.10" or . == "peer=all"))
       | {timestamp} + (.fields | {principal, method, result, request_summary})'
 ```
 
@@ -7429,7 +7430,7 @@ session machinery:
 > Type 1/4 origination, production-default BUM suppression with opt-out
 > config, ESI-aware Type 2 origination, aliasing projection, and
 > receive-side mass-withdraw filtering. **Gate 9** ships symmetric Interface-less IRB
-> end-to-end in v0.18.0 (RFC 9136 §4.4.2 / ADR-0058):
+> end-to-end in v0.18.0 (RFC 9136 §4.4.1 / ADR-0058):
 > `[[evpn_ip_vrfs]]` config schema + `[[evpn_instances]].ip_vrf`
 > binding, `IpVrfStatus` readiness probe, Linux VRF / L3VXLAN
 > netlink dumps, per-IP-VRF kernel-route observation with

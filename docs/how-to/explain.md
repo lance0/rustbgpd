@@ -191,9 +191,9 @@ peer's outbound prefix limit. A net-new prefix held at capacity ends with
 `[STOP] outbound_prefix_limit`, code `outbound_prefix_limit_reached`, and
 detail naming the family, limit, and current usage. When the candidate stops
 earlier at another gate, such as an export-policy denial, the full limit is
-reported separately in `prefix_admission` so the CLI can still withhold the
-Add-Path hint. An already admitted
-prefix can still be updated at capacity. Grouped peers use their own admitted
+reported separately in the gRPC field `prefix_admission`. The CLI uses it
+to suppress the Add-Path hint but does not print it in JSON. A prefix already
+admitted can still change at capacity. Grouped peers use their own admitted
 advertised view, so explain agrees with `rbgp rib advertised <peer>`.
 
 The daemon can briefly not know which routes a peer holds. This happens when a
@@ -371,11 +371,17 @@ The daemon retains rejected inbound routes per session
 (`[policy.reject_retention]`, bounded LRU) with a canonical reason
 token:
 
-```console
-$ rbgp rib received 198.51.100.2 --rejected
+```bash
+rbgp rib received 198.51.100.2 --rejected
+```
+
+The route-server starter rejects this documentation prefix even without
+a covering ROA:
+
+```text
 Prefix                 PathId   Reason             Detail                       Next Hop           RPKI       ASPA       AS Path
 -----------------------------------------------------------------------------------------------------------------------------------
-203.0.113.0/24         0        policy_reject      member-import                198.51.100.2       invalid    unknown    64500 64501
+203.0.113.0/24         0        policy_reject      reject-special-purpose:reject-non-global 198.51.100.2       not_found  unknown    64501
 ```
 
 Reason tokens: `policy_reject`, `otc_route_leak`,
@@ -388,7 +394,8 @@ member-support workflow around this view is in the
 
 ## The support-ticket workflow
 
-"Member AS64500 says their prefix isn't visible." In order:
+"Member AS64501 says their prefix isn't visible." Stop at the first
+step that explains the result. Use the member's actual prefix:
 
 <!-- rbgp-cli-conformance -->
 ```bash
@@ -406,8 +413,8 @@ rbgp rpki validate 203.0.113.0/24 64501
 # 4. Accepted but another member doesn't see it? Walk the export ladder
 #    toward that member (either spelling; both need a peer registered for
 #    outbound updates, and the second needs no policy.explain config).
-rbgp rib --prefix 203.0.113.0/24 advertised 198.51.100.7 --explain
-rbgp policy explain --neighbor 198.51.100.7 --prefix 203.0.113.0/24 --direction export
+rbgp rib --prefix 203.0.113.0/24 advertised 198.51.100.3 --explain
+rbgp policy explain --neighbor 198.51.100.3 --prefix 203.0.113.0/24 --direction export
 
 # 5. Accepted but lost best-path selection? See what beat it.
 rbgp rib --prefix 203.0.113.0/24 --explain

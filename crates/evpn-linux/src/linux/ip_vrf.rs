@@ -3,7 +3,7 @@
 //! Companion to [`crate::linux::links`]: that module covers
 //! bridge-and-L2-VXLAN topology for L2 EVPN. This one covers the L3
 //! side — VRF master devices and the L3 VXLAN devices enslaved to them
-//! for symmetric Interface-less IRB (RFC 9136 §4.4.2).
+//! for symmetric Interface-less IRB (RFC 9136 §4.4.1).
 //!
 //! The dump is a single pass over every netlink-reported link. We pick
 //! out:

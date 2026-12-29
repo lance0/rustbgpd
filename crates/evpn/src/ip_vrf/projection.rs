@@ -30,9 +30,8 @@
 //! practice the wire route carries a single L3VNI, so a route that
 //! matches multiple IP-VRFs by RT can only land in the one whose
 //! configured L3VNI agrees; the others are recorded with
-//! [`DropReason::L3VniMismatch`]. RFC 9136 §4.4.2 allows the same
-//! prefix in two tenant FIBs when both tenants legitimately claim
-//! the same RT (and same VNI); shared RTs across distinct-VNI
+//! [`DropReason::L3VniMismatch`]. Two tenant FIBs can import the
+//! same prefix when both match the RT and VNI; shared RTs across distinct-VNI
 //! tenants is operator misconfig and the projection surfaces it
 //! rather than silently programming the wrong encap.
 //!
@@ -391,8 +390,7 @@ impl RemoteIpPrefixEntry {
 }
 
 /// Per-IP-VRF imported prefix table. Keyed by `(IpVrfId, prefix)` so
-/// the same prefix can legitimately appear in multiple IP-VRFs (RFC
-/// 9136 §4.4.2 allows the same RT under different tenants).
+/// the same prefix can appear in multiple IP-VRFs.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RemoteIpPrefixTable {
     entries: BTreeMap<(IpVrfId, EvpnIpPrefixValue), RemoteIpPrefixEntry>,
@@ -628,11 +626,8 @@ impl DropReason {
 ///
 /// ## Multi-tenant fan-out
 ///
-/// When a route's RTs intersect multiple IP-VRFs, the route is
-/// imported into every match (one entry per `(IpVrfId, prefix)`).
-/// This mirrors the receiving PE's behavior in RFC 9136 §4.4.2 —
-/// the wire route doesn't know which tenant it's "really" for, so
-/// every matching FIB gets the install.
+/// Check each matching IP-VRF separately. An RT match alone does not
+/// override the L3VNI check (Interface-less model, RFC 9136 §4.4.1).
 ///
 /// ## Several routes for one prefix
 ///

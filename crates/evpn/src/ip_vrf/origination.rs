@@ -4,7 +4,7 @@
 //! Mirrors `crates/evpn/src/origination.rs` (Type 2) and
 //! `crates/evpn/src/origination_es.rs` (Type 1 / Type 4) for the
 //! Gate 9 IRB case. ADR-0058 pins the symmetric Interface-less
-//! RT-5 shape (RFC 9136 §4.4.2); ADR-0087 adds the opt-in GW-IP
+//! RT-5 shape (RFC 9136 §4.4.1); ADR-0087 adds the opt-in GW-IP
 //! overlay-index shape (RFC 9136 §4.1/§4.2). The on-wire fields are:
 //!
 //! - `prefix`: the kernel route key (IPv4 or IPv6).

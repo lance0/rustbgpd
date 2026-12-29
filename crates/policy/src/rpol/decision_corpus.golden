@@ -1,4 +1,4 @@
-# rpol decision corpus: 321 programs, 2504 cases. Regenerate with
+# rpol decision corpus: 322 programs, 2514 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
@@ -14,7 +14,7 @@ ast.for.field 104
 ast.for.set 21
 ast.action.accept 1570
 ast.action.done 24
-ast.action.reject 618
+ast.action.reject 628
 ast.action.set-local-pref 211
 ast.action.set-med 344
 ast.action.set-next-hop-self 3
@@ -204,7 +204,7 @@ ast.test.with.without.local-pref 7
 ast.test.with.without.med 5
 ast.test.with.without.next-hop 2
 ast.test.with.without.prepend 3
-ir.guard.true 1773
+ir.guard.true 1783
 ir.guard.prefix-in-set 282
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
@@ -254,7 +254,7 @@ ir.value.max 11
 ir.value.clamp 11
 ir.action.permit 1512
 ir.action.done 39
-ir.action.deny 566
+ir.action.deny 576
 ir.action.continue 352
 ir.action.bind 213
 ir.action.for-each 137
@@ -840,6 +840,7 @@ docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | customer-in(150) | row cus
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | edge-out | row edge-out no-internal-leak => #1 reject
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | edge-out | row edge-out tag => #2 accept with add community 65000:200
 docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-only | row shadow-receive-only everything => #1 reject
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | row rs-member-export block-all => #1 reject
 docs/perf/artifacts/idle-readiness-checkpoint-2026-10-10/inputs/gen-a.rpol | member-in | row member-in default => #2 accept
 docs/perf/artifacts/idle-readiness-checkpoint-2026-10-10/inputs/gen-a.rpol | member-in | row member-in drop-blocked => #1 reject
 docs/perf/artifacts/idle-readiness-checkpoint-2026-10-10/inputs/gen-a.rpol | member-out | row member-out tag => #1 accept with add community 65400:1000
@@ -2308,6 +2309,16 @@ docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-onl
 docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-only | m08-host-routes => deny
 docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-only | m09-evpn => deny
 docs/cookbook/route-server-shadow-pilot.md#7a27f06c66df4ca8 | shadow-receive-only | m10-v6-bogon => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m01-v4-transit => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m02-v4-invalid-long => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m03-v6-tagged => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m04-bare => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m05-internal => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m06-local-as-set => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m07-default => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m08-host-routes => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m09-evpn => deny
+docs/cookbook/route-server.md#3cd1495414e8e7cb | rs-member-export | m10-v6-bogon => deny
 docs/perf/artifacts/idle-readiness-checkpoint-2026-10-10/inputs/gen-a.rpol | member-in | m01-v4-transit => deny
 docs/perf/artifacts/idle-readiness-checkpoint-2026-10-10/inputs/gen-a.rpol | member-in | m02-v4-invalid-long => permit
 docs/perf/artifacts/idle-readiness-checkpoint-2026-10-10/inputs/gen-a.rpol | member-in | m03-v6-tagged => permit

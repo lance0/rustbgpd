@@ -682,6 +682,73 @@ fn a_reconnect_during_the_second_release_gets_each_route_once() {
     assert_eq!(rig.clients[1].repeats, 0);
 }
 
+/// A restored member asks for a refresh and an export retry before the
+/// second family finishes. Other members must not repeat the shared page.
+#[test]
+fn one_row_release_with_reconnect_and_both_retries() {
+    use super::super::orr_and_held_first_table::PageSizeGuard;
+
+    let _pages = PageSizeGuard::set(1, 1);
+    let families = &[V4, V6];
+    let mut rig = Rig::held(8, 18, families);
+    rig.release_v6(4);
+    rig.settle();
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    rig.advance_past(6);
+    assert_eq!(rig.clients[1].table.len(), 7);
+    assert_eq!(rig.links(), [2, 1]);
+    let old = rig.down(1);
+    rig.m.initial_member_replays.min_routes = Some(1);
+    let new = Client::up(&mut rig.m, old.n, 2, families);
+    rig.clients.insert(1, new);
+    rig.refresh(1);
+    rig.resend(1);
+    rig.check("reconnect with both retries", families);
+    for client in &rig.clients {
+        assert_eq!(client.table.len(), 12);
+        if client.n != old.n {
+            assert_eq!(client.repeats, 0);
+        }
+    }
+}
+
+/// Only one member has a staged limit. Its explanation must follow the
+/// rows that reached its writer, not the group's shared table.
+#[test]
+fn one_row_release_reports_prefix_admission_across_limit_rollback() {
+    use super::super::orr_and_held_first_table::PageSizeGuard;
+    use super::super::outbound_prefix_limits as limits;
+    use crate::update::OUTBOUND_PREFIX_LIMIT_REACHED;
+
+    let _pages = PageSizeGuard::set(1, 1);
+    // Stay above the small-fleet cutoff: an inline release has no gap
+    // between pages in which to stage the limit.
+    let mut rig = Rig::mid_release(8, 18, &[V4, V6]);
+    assert_eq!(rig.clients[1].table.len(), 1);
+    let peer = rig.clients[1].id();
+    let config = limits::limit_config(&[(peer, Some(2), None)], &[]);
+    limits::prepare(&mut rig.m, 1, config).unwrap();
+    limits::stage(&mut rig.m, 1).unwrap();
+    rig.settle();
+    assert_eq!(rig.clients[1].table.len(), 2);
+    assert_eq!(rig.clients[0].table.len(), 8);
+    for &(prefix, _) in rig.clients[0].table.keys() {
+        let sent = rig.clients[1].table.contains_key(&(prefix, 0));
+        let row = limits::explain_export(&mut rig.m, peer, prefix);
+        assert_eq!(row.already_advertised, sent);
+        assert_eq!(
+            row.prefix_admission.map(|step| step.code),
+            (!sent).then_some(OUTBOUND_PREFIX_LIMIT_REACHED)
+        );
+    }
+    limits::apply(&mut rig.m, 1, false).unwrap();
+    rig.check("limit rolled back", &[V4, V6]);
+    for &(prefix, _) in rig.clients[0].table.keys() {
+        let row = limits::explain_export(&mut rig.m, peer, prefix);
+        assert!(row.already_advertised && row.prefix_admission.is_none());
+    }
+}
+
 /// The list is charged once. It goes with the last client that uses it.
 #[test]
 fn the_shared_list_is_charged_once_and_goes_with_its_last_client() {

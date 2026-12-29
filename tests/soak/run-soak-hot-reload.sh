@@ -15,6 +15,7 @@
 #   bash tests/soak/run-soak-hot-reload.sh                    # 24 h
 #   SOAK_SECONDS=600 GAP_SEC=2 SAMPLE_INTERVAL=10 \
 #   bash tests/soak/run-soak-hot-reload.sh                    # smoke
+# A short smoke exits 1: the slope gate needs a full hour in the last quarter.
 #
 # SEED picks another order of operations. DRIVER_ARGS passes more options to
 # the driver, for example --plant route for a run that must fail.

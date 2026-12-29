@@ -1,4 +1,4 @@
-//! Local IP-VRF / L3VNI domain model (Gate 9, RFC 9136 §4.4.2
+//! Local IP-VRF / L3VNI domain model (Gate 9, RFC 9136 §4.4.1
 //! symmetric Interface-less IRB).
 //!
 //! Mirrors the shape of `instance::EvpnInstance` for the L2 side. Pure
@@ -76,7 +76,7 @@ pub enum IpVrfIdError {
 /// resolution (ADR-0087).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OverlayIndexMode {
-    /// RFC 9136 §4.4.2 Interface-less model: Gateway Address zero,
+    /// RFC 9136 §4.4.1 Interface-less model: Gateway Address zero,
     /// Router's MAC extended community carries the inner MAC. The
     /// default — matches every release before ADR-0087.
     #[default]

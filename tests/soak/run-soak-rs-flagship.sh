@@ -25,6 +25,7 @@
 #   RELOAD_INTERVAL_SEC=60 TRIP_INTERVAL_SEC=120 \
 #   TRIP_RESTART_SECONDS=20 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 #   bash tests/soak/run-soak-rs-flagship.sh                  # smoke
+# A short smoke exits 1: the slope gates need a full hour in the last quarter.
 #
 # Output: tests/soak/runs/soak-rs-flagship-<UTC>/
 #   - samples.csv      one row per SAMPLE_INTERVAL

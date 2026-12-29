@@ -10,6 +10,7 @@
 #   SOAK_PEERS=16 SOAK_ROUTES_PER_PEER=20 SOAK_SECONDS=300 \
 #   WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 #   bash tests/soak/run-soak-rr-flagship.sh                  # smoke
+# A short smoke exits 1: the slope gates need a full hour in the last quarter.
 #
 # Output: tests/soak/runs/soak-rr-flagship-<UTC>/
 #   - samples.csv      one row per SAMPLE_INTERVAL

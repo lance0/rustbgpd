@@ -13,6 +13,7 @@
 #   SOAK_SECONDS=600 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 #   MANAGEMENT_DOCTOR_INTERVAL_SEC=60 METRICS_SNAPSHOT_EVERY=3 \
 #   bash tests/soak/run-soak-evpn-rr.sh                      # smoke
+# A short smoke exits 1: the slope gates need a full hour in the last quarter.
 #
 # Output: tests/soak/runs/soak-evpn-rr-<UTC>/
 #   - samples.csv      one row per SAMPLE_INTERVAL

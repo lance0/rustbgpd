@@ -184,6 +184,9 @@ export-policy denial, unless a prefix-level gate (missing required export
 policy or a full outbound prefix limit) blocks every path for the prefix or
 an OTC-blocked best keeps the only slot. This field gives the send limit,
 not the number sent. It is absent without Add-Path send or on older daemons.
+MCP omits `prefix_admission`. To check for a prefix-wide stop even when
+the candidate failed an earlier check, use the
+[`ExplainAdvertisedRoute` RPC](../reference/api.md).
 Use `rbgp_explain_best_path` with `peer_address` for eligibility and
 `rbgp rib --prefix 203.0.113.0/24 advertised 192.0.2.2` for the advertised
 routes. Here the export policy blocks the selected candidate:

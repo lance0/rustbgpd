@@ -164,8 +164,10 @@ Service-user path:
 rustbgpd rr.toml
 ```
 
-For the local non-root lab, apply the overrides and start the daemon in the
-first terminal:
+For a non-root lab, first stop any other lab daemon using port 1179 or
+`/tmp/rustbgpd`. You still need the configured loopback address on the
+host (`10.0.0.1` here, `192.0.2.1` in the fuller example). In the first
+terminal, apply these overrides once to a fresh copy:
 
 ```bash
 sed -i '/^\[global\]/a runtime_state_dir = "/tmp/rustbgpd"' rr.toml
@@ -224,7 +226,7 @@ A peer on the per-peer fallback shows its reason instead of `group:N`:
 rbgp neighbor 10.0.0.11
 ```
 
-Expected lines in the detail output:
+Example lines in the detail output (the timer and group number can vary):
 
 ```text
 ...
@@ -233,7 +235,8 @@ Send Hold Time:           480
 Update Group:             group:0
 ```
 
-Routes and reflection:
+Routes and reflection (have the first client announce `203.0.113.0/24`
+or substitute a prefix it sent):
 
 ```bash
 rbgp rib                                 # Loc-RIB best routes

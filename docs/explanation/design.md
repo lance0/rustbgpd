@@ -615,7 +615,7 @@ controller-driven injection for Type 2 / Type 3. What remains:
   operators who need observe-only behavior set them = `false`
   explicitly.
 - **Symmetric Interface-less IRB:** EVPN symmetric IRB (Type-5 / L3VNI) ships end-to-end in
-  v0.18.0 — RFC 9136 §4.4.2 / ADR-0058. The `[[evpn_ip_vrfs]]`
+  v0.18.0 — RFC 9136 §4.4.1 / ADR-0058. The `[[evpn_ip_vrfs]]`
   config object, `IpVrfStatus` readiness probe, Linux VRF +
   L3VXLAN dumps, per-IP-VRF kernel-route observation, Type 5
   origination via `RibUpdate::InjectEvpn`, remote Type 5 import

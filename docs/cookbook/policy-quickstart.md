@@ -198,8 +198,10 @@ run `rbgp rib received <peer> --rejected`.
 
 ## 4. Hot-swap under traffic
 
-Edit `edge.rpol`, re-run `rbgp policy check`, then reload (or run
-`systemctl reload rustbgpd` / send `SIGHUP`):
+Edit `edge.rpol` and run `rbgp policy check edge.rpol` again. As the
+daemon user or root, run this on the daemon host over the local Unix
+socket. Unlike `systemctl reload rustbgpd` or sending `SIGHUP` directly,
+it waits for the result:
 
 ```bash
 rbgp reload
@@ -212,13 +214,13 @@ soft-reset auto-fire). Peers on unchanged chains are untouched.
 
 ## 5. Explain it afterwards — the trilogy
 
+Enable `[policy.explain] enabled = true`, reload and let the session
+re-establish before asking for an import trace. Have customer A announce
+`203.0.113.0/26` or substitute a prefix you accepted from it.
+
 ```bash
 # Import: why was this prefix permitted/denied from this peer?
-# Per-term trace for .rpol members; backed by the per-session
-# decision cache, which is OPT-IN (ADR-0073) — set
-# `[policy.explain] enabled = true`, reload, and let the session
-# re-establish, or this fails with `import-decision cache is disabled`
-# (`cache_disabled` in `-j`).
+# Without the decision cache: import-decision cache is disabled (cache_disabled in -j).
 rbgp policy explain --neighbor 192.0.2.10 --prefix 203.0.113.0/26 --direction import
 
 # Export: the full gate ladder toward a peer; the export_policy rung
