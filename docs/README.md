@@ -1,8 +1,9 @@
-# rustbgpd documentation
+# rustbgp documentation
 
 > **Document class: CURRENT.** This maintained page reflects the project as it is now; dated sections remain bounded to their stated scope.
 
-Find the guide, reference, or evidence for the task at hand.
+Find guides, references and test results for the `rustbgpd` daemon,
+the `rbgp` command line tool and the rustbgp libraries.
 
 ## Contents
 

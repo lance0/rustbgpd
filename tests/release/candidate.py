@@ -312,6 +312,8 @@ LABS = {
                     r"rrtransport smoke: sessions=2 groups=1 injected=100 "),
     "clear-f": ([*PY, COMPARE.with_name("check_clear_f.py")],
                 r"^Both observers retained A-D at loss and removed it on reconnect before EOR\.$"),
+    "everything-on": (["bash", INTEROP / "everything-on/run.sh"],
+                      r'^[{]"seed": 1, "steps": 100, '),
     "observer-histories": (["bash", INTEROP / "everything-on/run.sh", "--observers"],
                            r"^PASS observer histories=4 quiet_points=[1-9]\d* lag=1$"),
     "operators-at-once": ([*PY, INTEROP / "operators-at-once/run.py", "--count", "32", "--jobs", "2"],
@@ -376,6 +378,9 @@ def lab(root, name, folder, images):
         else:
             text = run(log, command, env=env, seconds=1800)
     require(text, marker, name)
+    if name == "flowspec-histories":
+        require(text, r"^PREFLIGHT invalid=[1-9]\d* token=ok$", "FlowSpec input checks")
+        require(text, r"^PREFLIGHT limits=6 unchanged=3 streams=free$", "FlowSpec capacity checks")
     if name == "documented-limits":
         cases = {f"{path.name} {case}" for path in (INTEROP / name).glob("*.py")
                  for case in re.findall(r"^def (case_\w+)\(", path.read_text(), re.M)}

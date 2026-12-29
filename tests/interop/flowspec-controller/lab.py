@@ -100,7 +100,7 @@ families = {json.dumps([NAMES[f] for f in families])}
         p.connect(self.port)
         self.expected[p.address, 11] += 1
 
-    def start(self, *, connect_peers=True):
+    def start(self):
         self.reloads, self.expired = 0, Counter()
         self.rules.clear()
         self.owners.clear()
@@ -119,9 +119,8 @@ families = {json.dumps([NAMES[f] for f in families])}
         self.controllers = [rpc.InjectionServiceStub(c) for c in self.channels]
         self.http = HTTPConnection('127.0.0.1', self.metrics_port, timeout=4)
         self.watch()
-        if connect_peers:
-            for p in self.peers:
-                self.connect(p)
+        for p in self.peers:
+            self.connect(p)
 
     def stop(self, restart=None):
         if self.stream is not None:

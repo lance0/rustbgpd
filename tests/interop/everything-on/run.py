@@ -233,7 +233,7 @@ def run(args, seed):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--daemon', default='target/ci/rustbgpd')
+    parser.add_argument('--daemon', default=os.getenv('RUSTBGPD_BIN', 'target/ci/rustbgpd'))
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--histories', type=int, default=1)
     parser.add_argument('--jobs', type=int, default=1)

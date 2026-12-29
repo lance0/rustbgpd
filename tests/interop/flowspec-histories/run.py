@@ -51,7 +51,8 @@ bootstrap()
 import grpc
 import rustbgpd_pb2 as pb
 import model as fm
-from lab import Lab, peer_specs, eventually, error_info
+from lab import Lab, peer_specs, eventually
+from refusals import _info, check_limits
 from peer import (IPV4_UNICAST, IPV6_UNICAST, IPV4_FLOWSPEC, IPV6_FLOWSPEC)
 from reference import (World, deep_copy, flow_key, path_key, LOCAL)
 
@@ -1294,8 +1295,7 @@ def list_flow_raw(lab, req):
     rows = []
     while True:
         page = raw_call("ListFlowSpecRoutes", lab.rib.ListFlowSpecRoutes, req)
-        chunk = [x.route for x in page.received_routes] if page.received_view else list(page.routes)
-        rows.extend(chunk)
+        rows.extend((x.route for x in page.received_routes) if page.received_view else page.routes)
         if not page.next_page_token:
             return rows
         req.page_token = page.next_page_token
@@ -1435,8 +1435,8 @@ def raw_result(lab, method, fn, request):
         resp = fn(request, timeout=10)
         return "OK", resp, "", None
     except grpc.RpcError as exc:
-        info, reason = error_info(exc)
-        return exc.code().name, None, reason, info
+        info = _info(exc)
+        return exc.code().name, None, info.reason if info else "", info
 
 
 def strip_remain(obj):
@@ -1451,10 +1451,10 @@ def norm_flow_state(rows):
 
 
 def preflight_snapshot(lab, owners, path_keys):
-    sel = list_flow_raw_page(lab, pb.ListFlowSpecRequest(afi_safi=0, page_size=100))
+    sel = list_flow_raw(lab, pb.ListFlowSpecRequest(afi_safi=0, page_size=100))
     local_req = pb.ListFlowSpecRequest(afi_safi=0, page_size=100,
                                        received_peer_address=LOCAL)
-    local = list_flow_raw_page(lab, local_req)
+    local = list_flow_raw(lab, local_req)
     leases = raw_call("ListInjectionLeases", lab.inj.ListInjectionLeases,
                       pb.ListInjectionLeasesRequest())
     lease_sig = sorted((e.owner, e.lease_seconds, e.generation.incarnation,
@@ -1496,18 +1496,6 @@ def preflight_snapshot(lab, owners, path_keys):
                               for r in local_paths.routes),
         "dispositions": disps,
     }
-
-
-def list_flow_raw_page(lab, req):
-    rows = []
-    while True:
-        page = raw_call("ListFlowSpecRoutes", lab.rib.ListFlowSpecRoutes, req)
-        chunk = ([x.route for x in page.received_routes] if page.received_view
-                 else list(page.routes))
-        rows.extend(chunk)
-        if not page.next_page_token:
-            return rows
-        req.page_token = page.next_page_token
 
 
 def preflight_invalid(args):
@@ -1607,7 +1595,7 @@ def preflight_invalid(args):
     finally:
         lab.stop()
         log.close()
-    # Capacity limits from the shared documented-limits probe.
+    # Fill the limits once, then reuse the full tables to check refusal atomicity.
     d2 = Path(tempfile.mkdtemp(prefix="fsh-limits-"))
     spec2 = spec_for(0)
     log2 = (d2 / "updates").open("w")
@@ -1615,13 +1603,12 @@ def preflight_invalid(args):
     try:
         lab2.start(connect_peers=False)
         import rustbgpd_pb2_grpc as grpc_mod
-        import refusals
         events = grpc_mod.EventServiceStub(lab2.channels[0])
         base_stream = events.WatchEvents(
             pb.WatchEventsRequest(event_types=[11]), timeout=120)
         base_stream.initial_metadata()
         try:
-            seen = refusals.check_limits(lab2.inj, events)
+            seen = check_limits(lab2.inj, events)
         finally:
             base_stream.cancel()
         names = {row[0] for row in seen}
@@ -1688,9 +1675,9 @@ def preflight_invalid(args):
             try:
                 next(extra)
             except grpc.RpcError as err:
-                info, why = error_info(err)
-                assert err.code() == grpc.StatusCode.RESOURCE_EXHAUSTED and (
-                    why == "WATCH_EVENTS_STREAM_LIMIT"), (err.code(), why)
+                info = _info(err)
+                assert err.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+                assert info and info.reason == "WATCH_EVENTS_STREAM_LIMIT", info
                 assert info.metadata.get("limit") == "64"
             else:
                 raise AssertionError("65th WatchEvents stream was admitted")
@@ -1729,10 +1716,10 @@ def main():
     parser.add_argument("--skip-preflight", action="store_true")
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
-    if args.short:
-        args.count = 3 if args.count == 1 else args.count
-    if args.short and args.jobs == 1:
-        args.jobs = 1
+    if not __debug__ or min(args.count, args.jobs) < 1:
+        parser.error("enable assertions and use positive --count and --jobs")
+    if args.short and args.count == 1:
+        args.count = 3
     start = time.monotonic()
     if not args.skip_preflight:
         preflight_invalid(args)

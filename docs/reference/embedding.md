@@ -1,8 +1,8 @@
-# Embedding rustbgpd — the Rust BGP library map
+# Embedding rustbgp libraries
 
 > **Document class: REFERENCE.** This maintained page defines a contract, specification, or reusable procedure; follow any stated version scope.
 
-rustbgpd is not one crate; it is a layered workspace. The bottom layers are
+The rustbgp workspace contains several crates. The bottom layers are
 packaged as daemon-independent crates: a pure BGP message codec
 (`rustbgpd-wire`), a pure RFC 4271 state machine (`rustbgpd-fsm`), and RPKI/RTR
 validation components (`rustbgpd-rpki`). They are consumable by Rust projects —
@@ -484,11 +484,11 @@ pairing.
 
 ## 5. Target consumers beyond prefixd
 
-| # | Consumer | What it does today | What it links from rustbgpd | API surface it needs | Honest read |
+| # | Consumer | What it does today | What it links from rustbgp | API surface it needs | Honest read |
 |---|----------|-------------------|-----------------------------|----------------------|--------------|
 | 1 | **BGP test harness / fuzzer** (à la GoBGP's `internal/testing`, or a Rust peer for FRR interop CI) | Replays PCAPs/MRT, speaks BGP to a device under test, asserts on received UPDATEs | `rustbgpd-wire` (decode/encode), `rustbgpd-fsm` (drive a peer) | `decode_message`, `encode_message`, `Message`/`ParsedUpdate`, `Session::handle_event` | **Highest-leverage, lowest-friction.** Pure codec + pure FSM. No network state, no RIB. The checked-in `examples/peer-loop/` proves this embedding boundary. |
 | 2 | **MRT route collector / analyzer** (the BGPKIT-parser use case) | Reads RFC 6396 dumps, decodes UPDATEs, builds reports; some also synthesize test traffic | `rustbgpd-wire` for decode; optionally `rustbgpd-mrt` later for the dump container | `decode_message`, `ParsedUpdate`, `PathAttribute`, `Prefix`, EVPN/FlowSpec/BGP-LS NLRI types | **Strong fit.** The wire crate encodes and decodes UPDATEs with typed EVPN, FlowSpec, VPN, BGP-LS, PMSI and OTC support. The gap is the MRT container — `rustbgpd-mrt` closes it but is not yet published. |
-| 3 | **k8s BGP sidecar / minimal speaker** (the Cilium-embeds-GoBGP niche, in Rust) | Advertises pod/service CIDRs to a top-of-rack router; needs a *speaker*, not a router | `rustbgpd-wire` + `rustbgpd-fsm` (+ `rustbgpd-rpki` for origin validation) | `Session`, `PeerConfig`, `Action`, `encode_message`, `VrpTable` | **Real but hard.** GoBGP (Apache-2.0) is a Go library as well as a daemon, so Cilium embeds the full library (not just the codec) to get a session runtime + RIB + policy. rustbgpd offers only codec+FSM as a library; the sidecar would have to own the RIB-less "speaker" path itself. These crates do not replace an in-process GoBGP embedding; they are the option for a *Rust-native* sidecar that wants no CGo and a smaller blast radius. |
+| 3 | **k8s BGP sidecar / minimal speaker** (the Cilium-embeds-GoBGP niche, in Rust) | Advertises pod/service CIDRs to a top-of-rack router; needs a *speaker*, not a router | `rustbgpd-wire` + `rustbgpd-fsm` (+ `rustbgpd-rpki` for origin validation) | `Session`, `PeerConfig`, `Action`, `encode_message`, `VrpTable` | **Real but hard.** GoBGP (Apache-2.0) is a Go library as well as a daemon, so Cilium embeds the full library to get a session runtime, RIB and policy. The rustbgp codec and FSM leave the sidecar responsible for the session runtime. They do not replace a full in-process GoBGP speaker. |
 | 4 | **RPKI validator / RTR cache client** (à la Routinator consumer, or a VRP-driven policy gate) | Maintains a VRP table from one or more RTR caches; validates origins | `rustbgpd-rpki` (`VrpTable`, `RtrClient`, `VrpManager`), `rustbgpd-wire` (`RpkiValidation`) | `VrpTable::validate`, `RtrClient` async session, `VrpManager` merge | **Strong fit, resolvable from crates.io today.** Table validation is synchronous; cache acquisition and merging are Tokio-coupled. The validation-state type lives in the compatible wire line. |
 | 5 | **BMP monitor / telemetry sink** (à la OpenBMP, or a Rust BMP collector) | Receives RFC 7854 BMP messages, decodes per-peer UPDATEs, exports metrics | `rustbgpd-wire` (decode embedded UPDATEs), `rustbgpd-bmp` later | `decode_message`, `PathAttribute`, `MpReachNlri` | **Medium.** BMP message framing is small; the value is the embedded UPDATE decode, which `wire` already does. `rustbgpd-bmp` is the container/framing; publish it once a collector asks. |
 
@@ -499,14 +499,14 @@ pairing.
 GoBGP's library distribution model is not just a codec: the *whole daemon* is
 an Apache-2.0 Go library (`github.com/osrg/gobgp`), so Cilium imports the
 package and gets a session runtime + RIB + policy + gRPC server in-process.
-rustbgpd's library offer is the opposite and narrower: a *pure, memory-safe,
+The rustbgp libraries have a narrower scope: a *pure, memory-safe,
 runtime-free codec with no internal-crate dependencies* that any Rust project
 can link without dragging in the daemon stack.
 
 To be the de facto Rust BGP codec, the concrete gaps:
 
 1. **Ship an in-tree embedder as proof.** Done: `examples/peer-loop/` uses
-   `wire + fsm` as its rustbgpd dependencies, opens one TCP session to a
+   `wire + fsm` as its rustbgp dependencies, opens one TCP session to a
    configured peer, drives the FSM to Established, handles the required socket,
    timer, and session actions, and prints successfully parsed UPDATEs; its
    loopback tests assert Established, one UPDATE round-trip, and the
@@ -530,7 +530,7 @@ To be the de facto Rust BGP codec, the concrete gaps:
    `encode_message`, `UpdateMessage::parse`, `UpdateMessage::try_build`.
 5. **Be honest about what the codec is *not*.** It is not a session runtime,
    not a RIB, not a router. The embedder that needs a full in-process router
-   (Cilium) cannot get it from rustbgpd as a library today. The embedder that
+   (Cilium) cannot get it from the rustbgp libraries today. The embedder that
    needs a *codec* or a *pure FSM* — monitors, analyzers, test harnesses,
    minimal speakers, RPKI validators — can, and in Rust, with memory safety and
    no CGo. That is the wedge.

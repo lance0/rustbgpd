@@ -322,7 +322,11 @@ The neighbor check ends with [DynamicIntent.tla](DynamicIntent.tla) and [StaticO
 
 `DynamicIntent` covers a dynamic member's saved pending refresh, export-apply and graceful-shutdown requests (`DeadLetteredPending`) across a configuration transaction: a member drops while outside a trial, a trial removes or narrows the accepting range, admission is closed while the snapshot is staged, another range may claim the address, an abort or timeout stages the undo, and the first matching connection during that undo gets the saved requests before `finish_limit_trial` clears the trial mark. A commit drops entries the trial marked and an undo keeps them with the mark cleared. The model omits remote-ASN and peer-group matching details, request kind (one boolean), eviction at the capacity cap, and retained-identity graceful restart.
 
-`StaticOverMember` covers a transaction that deletes a static neighbor while a router reconnects through the remaining dynamic range at the same address. The operator can disable or drain the member while the trial runs; those commands update the saved static prior. Abort replaces the member with the static neighbor and inherits the saved state. If the replacement cannot start (or another neighbor fails after it), the member is gone and the static neighbor is not restored: the trial's range owns the address again, a fresh member starts enabled, and retry restores the static neighbor with the saved state. Confirmation keeps the static neighbor deleted and discards the saved prior. The model omits BFD, prefix-limit latches, route counts, and other neighbors.
+`StaticOverMember` covers a transaction that deletes a static neighbor while a router reconnects through the remaining dynamic range at the same address. The operator can disable or drain the member while the trial runs; those commands update the saved static prior. Abort replaces the member with the static neighbor and inherits the saved state. If the replacement cannot start (or another neighbor fails after it), the member is gone and the static neighbor is not restored: the trial's range owns the address again, a fresh member starts enabled, and retry restores the static neighbor with the saved state. Confirmation keeps the static neighbor deleted and discards the saved prior.
+
+The saved state here covers only disable and drain. The daemon also restores
+prefix-limit and session-crash records, which the model omits along with BFD,
+route counts and other neighbors.
 
 ### Dynamic properties
 

@@ -186,7 +186,10 @@ an OTC-blocked best keeps the only slot. This field gives the send limit,
 not the number sent. It is absent without Add-Path send or on older daemons.
 When a prefix-level gate blocks every new path for this prefix, the result
 also carries a `prefix_admission` gate step, independent of the candidate's
-earlier stop; it is omitted otherwise and on older daemons.
+earlier stop; it is omitted otherwise and on older daemons. Its `step` is
+one past the length of `gates` for display. It does not mean the daemon
+evaluated another gate: the same stop can already be the last entry in
+`gates`.
 Use `rbgp_explain_best_path` with `peer_address` for eligibility and
 `rbgp rib --prefix 203.0.113.0/24 advertised 192.0.2.2` for the advertised
 routes. Here the export policy blocks the selected candidate:
@@ -282,6 +285,12 @@ results say which case they are in, so the agent does not have to infer it:
   does not mean there were more routes than the request asked to see. The counts
   cover every evaluated route. Compile errors are part of the result. The tool
   does not check TOML configuration.
+- `rbgp_explain_best_path` reports `best_validation_state` and `best_aspa_state`
+  for the winner (empty strings if no path is eligible), and `validation_state`
+  and `aspa_state` on each candidate. `rank_by_validation: false` means only
+  policy acts on those states. A daemon that predates the setting always
+  ranks by validation state; the tool omits the key rather than returning
+  `false` or `null`.
 - `rbgp_explain_import` takes the family from `prefix` when `family` is omitted.
   `cache_disabled`, `no_session` and `evicted` mean that the daemon cannot
   answer, and `not_seen` means there is no recorded decision. None of them is a

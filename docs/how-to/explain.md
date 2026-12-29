@@ -192,11 +192,12 @@ After staging and the exact-wire check, unicast export explain applies the
 peer's outbound prefix limit. A net-new prefix held at capacity ends with
 `[STOP] outbound_prefix_limit`, code `outbound_prefix_limit_reached`, and
 detail naming the family, limit, and current usage. When the candidate stops
-earlier at another gate, such as an export-policy denial, the full limit is
-reported separately in the gRPC field `prefix_admission`. `rbgp -j` prints it
-as an optional `prefix_admission` object in the same shape as a `gates` entry
-and omits the key when neither check blocks admission; the text output uses
-it to suppress the Add-Path hint. A prefix already
+earlier at another gate, such as an export-policy denial, gRPC still reports
+the full limit in `prefix_admission`. A missing required export policy can
+also block the whole prefix. `rbgp -j` prints `prefix_admission` in the same
+shape as a `gates` entry and omits it when neither check blocks admission
+or the daemon predates the field. The text output uses a prefix-wide stop
+to suppress the Add-Path hint. A prefix already
 admitted can still change at capacity. Grouped peers use their own admitted
 advertised view, so explain agrees with `rbgp rib advertised <peer>`.
 

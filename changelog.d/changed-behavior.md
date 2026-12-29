@@ -1,5 +1,15 @@
 ### Changed
 
+- **IPv4 and IPv6 unicast selection now ignores RPKI and ASPA state by
+  default.** An Invalid route can beat a Valid route. Policy still sees both
+  states. See the upgrade notes **before upgrading the first router** and
+  [ADR-0149](../docs/adr/0149-opt-in-validation-ranking.md) for the reason.
+  `ExplainBestPath`, `rbgp` JSON and MCP `rbgp_explain_best_path` report
+  `rank_by_validation`. Older daemons omit it and always rank by validation.
+  `rbgp rib --prefix P --explain` points out differences in state when
+  ranking is off. If a cache is configured and routes can be exported but
+  neither policy nor ranking uses the states, the daemon warns at startup
+  and `rustbgpd --check` prints a note.
 - A route server now passes a sender's `NO_ADVERTISE` to clients with
   [`interpret_rfc1997`](../docs/reference/configuration.md#rfc-1997-no_export-egress-enforcement-interpret_rfc1997)
   off (their default). See the upgrade notes for exceptions and opt-out.

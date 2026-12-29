@@ -1,4 +1,4 @@
-# rustbgpd Roadmap
+# rustbgp roadmap
 
 > **Document class: CURRENT.**
 

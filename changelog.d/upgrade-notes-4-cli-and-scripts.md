@@ -1,8 +1,5 @@
 ### Upgrade notes
 
-- Short [soaks](../tests/soak/README.md) now exit 1 if a required memory
-  slope cannot be measured. Allow the full sampling window.
-
 - **CLI output changes before 1.0.** `--json-version 1` now reports
   `rbgp-json/1.9`. Check scripts that read these commands:
 
@@ -34,7 +31,7 @@
     the result, use the new token for `config last-reload` after rotation
     before signaling again.
   - In `rbgp neighbor ADDRESS`, `GR When Peer Restarts` replaces
-    `Graceful Restart`. The JSON fields are the same.
+    `Graceful Restart`. The JSON key is still `graceful_restart`.
   - `rbgp summary` and `rbgp rib received PEER` print a note on stderr for a
     neighbor with only rejected routes. JSON output has no such note.
   - Link-local addresses now include the interface, for example `fe80::1%eth0`:
@@ -88,3 +85,5 @@
 - **Python example client.** Install its new requirements and generate the
   client code again. It pins gRPC 1.86.1, which needs CPython 3.10 or later
   (before: 3.9).
+- Short [soaks](../tests/soak/README.md) now exit 1 if a required memory
+  slope cannot be measured. Allow the full sampling window.

@@ -21,10 +21,10 @@
 - `rbgp rib --prefix PREFIX advertised PEER --explain` explains one path.
   Without `--source-peer`, it points to other possible Add-Path exports,
   even at a send limit of one. No hint appears if missing export policy or
-  the prefix limit blocks all paths, or OTC takes the only slot. JSON and
-  gRPC add `add_path_send_max` (JSON omits zero). Only gRPC adds
-  `prefix_admission` for a stop that applies to the whole prefix. See
-  [explain](../docs/how-to/explain.md).
+  the prefix limit blocks all paths, or OTC takes the only slot. gRPC,
+  CLI JSON and MCP `rbgp_explain_export` report `add_path_send_max`
+  (both JSON outputs omit zero) and, for a prefix-wide stop, a separate
+  `prefix_admission` gate. See [explain](../docs/how-to/explain.md).
 - `rbgp neighbor PEER` shows the routes sent in each family; the JSON and API
   field is `prefixes_sent_by_family`. `prefixes_sent` still counts unicast only.
   With `--json-version 2`, neighbor and FlowSpec commands report
@@ -37,8 +37,7 @@
   [ribdiff](../docs/how-to/ribdiff.md#compare-vpn-and-evpn-reflection).
 - `rbgp rpki caches` and `ListCaches` show how long each cache's data is kept,
   as `Expire(s)` and `effective_expire_seconds`. This is not the time left.
-  `rustbgpd-mcp` has the new tool `rbgp_list_rpki_caches`, and
-  `rbgp_explain_export` shows nonzero `add_path_send_max` values.
+  `rustbgpd-mcp` adds `rbgp_list_rpki_caches`.
 - When an injection limit or the `WatchEvents` stream limit is reached,
   `RESOURCE_EXHAUSTED` carries an `ErrorInfo` with the limit in
   `metadata["limit"]`. Its reason is `LEASE_OWNER_LIMIT`, `LEASE_KEY_LIMIT`,

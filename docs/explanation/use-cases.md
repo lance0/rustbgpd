@@ -58,13 +58,12 @@ became clear. rustbgpd is that backend — designed from day one for the
 API-driven, FlowSpec-heavy, persistence-required use case that prefixd
 represents.
 
-**Future integration:** rustbgpd is designed to be embeddable. The long-term
-goal is for prefixd to link against rustbgpd's crates directly, eliminating the
-GoBGP sidecar entirely:
+**Future integration:** The long-term goal is for prefixd to link against
+rustbgp libraries directly instead of running a GoBGP sidecar:
 
 ```
 Today:    Detector → prefixd → [gRPC] → GoBGP container → Routers
-Future:   Detector → prefixd (with embedded rustbgpd) → Routers
+Future:   Detector → prefixd (with rustbgp libraries) → Routers
 ```
 
 This removes the separate container and the gRPC hop, and ties BGP state to the
@@ -386,8 +385,8 @@ IXP member C (AS 64503) ──┘
   *permitted* candidate instead of nothing (the BIRD-`secondary`
   equivalent), and `rbgp rib --prefix <prefix> advertised <member> --explain`
   shows the per-candidate verdict ladder
-- **RPKI validation** — drop RPKI-invalid routes, and prefer valid over
-  not-found, by policy
+- **RPKI validation** — use import policy to reject Invalid origins and set
+  `LOCAL_PREF` to 200 for Valid routes and 100 for NotFound routes
 - **Receive-side Prefix ORF** — let members push prefix filters that constrain
   what the route server advertises back to them
 - **Policy chains** — per-member import/export filtering via named policies
