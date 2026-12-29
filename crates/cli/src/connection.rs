@@ -196,12 +196,15 @@ pub(crate) fn connection_lost(status: &Status) -> bool {
 }
 
 /// The code and cause to report if `status` leaves open what the daemon did:
-/// the time ran out, the reply was too large or the connection was lost.
+/// the time ran out, the reply was too large or incomplete, or the connection
+/// was lost.
 pub(crate) fn no_outcome(status: &Status) -> Option<(tonic::Code, Cow<'_, str>)> {
     if status.code() == tonic::Code::DeadlineExceeded {
         Some((status.code(), status.message().into()))
     } else if let Some(cause) = reply_size_error(status) {
         Some((status.code(), cause.into()))
+    } else if crate::grpc_size::response_body_failure(status) {
+        Some((status.code(), status.message().into()))
     } else if connection_lost(status) {
         Some((tonic::Code::Unavailable, CONNECTION_LOST.into()))
     } else {
@@ -904,6 +907,116 @@ mod tests {
         });
         let mut client = Some(client);
         tcp_endpoint(Endpoint::from_static("http://keepalive.test"))
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let io = client.take();
+                async move {
+                    io.map(TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("disconnected"))
+                }
+            }))
+            .await
+            .unwrap()
+    }
+
+    /// A malformed gRPC reply the generated client must decode itself.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum BadReply {
+        HeadersThenCleanEnd,
+        EndInsideFrame,
+        EmptyOk,
+        Undecodable,
+        CompressedFlag,
+        GzipHeader,
+    }
+
+    type ReplyParts<'a> = (&'a [u8], Option<&'a [u8]>, bool, Option<&'a [u8]>);
+    const BAD_HEADERS: &[u8] = b"\x88\x0f\x10\x10application/grpc";
+    const BAD_GZIP_HEADERS: &[u8] =
+        b"\x88\x0f\x10\x10application/grpc\x00\x0dgrpc-encoding\x04gzip";
+    const BAD_TRAILERS_OK: &[u8] = b"\x00\x0bgrpc-status\x010";
+
+    fn h2_frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(9 + payload.len());
+        let len = u32::try_from(payload.len()).expect("test frame fits a u32 length");
+        frame.extend_from_slice(&len.to_be_bytes()[1..]);
+        frame.push(kind);
+        frame.push(flags);
+        frame.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// A raw HTTP/2 server that answers one request with a malformed gRPC
+    /// reply, so the generated client produces the status tonic builds for it.
+    async fn bad_reply_server(reply: BadReply) -> Channel {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut server) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            if server.read_exact(&mut [0; 24]).await.is_err() {
+                return;
+            }
+            if server
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut header = [0; 9];
+            let stream_id = loop {
+                if server.read_exact(&mut header).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                let mut payload = vec![0; len];
+                if server.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+                if id != 0 && matches!(header[3], 0 | 1) && header[4] & 1 != 0 {
+                    break id;
+                }
+            };
+            // (headers, data, data ends the stream, trailers)
+            let (headers, data, ends, trailers): ReplyParts<'_> = match reply {
+                BadReply::HeadersThenCleanEnd => (BAD_HEADERS, None, true, None),
+                BadReply::EndInsideFrame => {
+                    (BAD_HEADERS, Some(&[0, 0, 0, 0, 4, 0x08, 0x01]), true, None)
+                }
+                BadReply::EmptyOk => (BAD_HEADERS, None, false, Some(BAD_TRAILERS_OK)),
+                BadReply::Undecodable => (
+                    BAD_HEADERS,
+                    Some(&[0, 0, 0, 0, 1, 0xff]),
+                    false,
+                    Some(BAD_TRAILERS_OK),
+                ),
+                BadReply::CompressedFlag => (
+                    BAD_HEADERS,
+                    Some(&[1, 0, 0, 0, 0]),
+                    false,
+                    Some(BAD_TRAILERS_OK),
+                ),
+                BadReply::GzipHeader => (
+                    BAD_GZIP_HEADERS,
+                    Some(&[0, 0, 0, 0, 0]),
+                    false,
+                    Some(BAD_TRAILERS_OK),
+                ),
+            };
+            let mut out = h2_frame(1, 0x4, stream_id, headers);
+            if let Some(data) = data {
+                out.extend_from_slice(&h2_frame(0, u8::from(ends), stream_id, data));
+            } else if ends {
+                out.extend_from_slice(&h2_frame(0, 0x1, stream_id, &[]));
+            }
+            if let Some(trailers) = trailers {
+                out.extend_from_slice(&h2_frame(1, 0x5, stream_id, trailers));
+            }
+            let _ = server.write_all(&out).await;
+        });
+        let mut client = Some(client);
+        tcp_endpoint(Endpoint::from_static("http://bad-reply.test"))
             .connect_with_connector(service_fn(move |_: Uri| {
                 let io = client.take();
                 async move {
@@ -2193,6 +2306,53 @@ IQDrU3jS37gW8ktkola5jhwRfFAklY1PMWsj4mJlTTRTXA==\n\
             message.contains("the 4 MiB limit; outcome unknown"),
             "{message}"
         );
+    }
+
+    #[tokio::test]
+    async fn truncated_or_undecodable_replies_are_unknown_outcomes_for_changing_calls() {
+        for reply in [
+            BadReply::HeadersThenCleanEnd,
+            BadReply::EndInsideFrame,
+            BadReply::EmptyOk,
+            BadReply::Undecodable,
+            BadReply::CompressedFlag,
+            BadReply::GzipHeader,
+        ] {
+            let connection = Connection {
+                channel: bad_reply_server(reply).await,
+                token: None,
+                local_process: Arc::default(),
+                tls_client_identity: false,
+            };
+            let mut client = PolicyServiceClient::with_interceptor(
+                connection.channel(),
+                connection.interceptor(),
+            );
+            let status = mutation_rpc(
+                "DeletePolicy",
+                SETTLED_MUTATION_RPC_TIMEOUT,
+                "`rbgp policy get x`",
+                client.delete_policy(crate::proto::DeletePolicyRequest { name: "x".into() }),
+            )
+            .await
+            .unwrap_err();
+            let message = CliError::from(status).to_string();
+            assert!(
+                message.contains("outcome unknown: the daemon may still apply this change"),
+                "{reply:?}: {message}"
+            );
+            assert!(
+                message.contains("verify with `rbgp policy get x`"),
+                "{reply:?}: {message}"
+            );
+            if reply == BadReply::GzipHeader {
+                assert!(
+                    !message.contains("not supported by this daemon"),
+                    "{message}"
+                );
+                assert!(message.contains("compressed"), "{message}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -475,8 +475,10 @@ pub fn map_status(status: &Status) -> ErrorData {
         return tool_error(code, class, &cause);
     }
     // tonic sets a source only on an error it builds itself. The connection
-    // failed then, and the code depends on how far the answer had come.
-    if std::error::Error::source(status).is_some() {
+    // failed then, and the code depends on how far the answer had come. Some
+    // local response failures (a stream cut before its message, frame or final
+    // status, or an unreadable payload) carry no source.
+    if std::error::Error::source(status).is_some() || grpc_size::response_body_failure(status) {
         let class = (
             "transient",
             true,

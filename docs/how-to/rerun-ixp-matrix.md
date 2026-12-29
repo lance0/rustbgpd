@@ -70,7 +70,8 @@ ordinary host-lock jobs and never blocks them.
 
 The matrix ports and run names have a separate exclusive reservation. A second matrix run, whether
 smoke or direct `run-matrix.sh`, is refused with exit code 75 before it touches the first run's
-containers, directories or ports; unrelated shared-lock jobs still coexist with a matrix run.
+containers, directories or ports; a smoke matrix run and a full run's builds still coexist with
+unrelated shared-lock jobs.
 
 ## What it runs
 

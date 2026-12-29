@@ -51,3 +51,22 @@ pub(crate) fn reply_limit(status: &Status) -> Option<usize> {
     }
     decode_limit(status)
 }
+/// A response the client failed to read after the request was sent. Tonic
+/// builds these statuses locally without an error source: a stream that ends
+/// cleanly before a message, a frame or the final status is complete, a
+/// response payload that does not decode, or an unsupported compression.
+pub(crate) fn response_body_failure(status: &Status) -> bool {
+    let message = status.message();
+    [
+        "protocol error: missing grpc-status trailer",
+        "Unexpected EOF decoding stream.",
+        "Missing response message.",
+        "failed to decode Protobuf message: ",
+        "Content is compressed with `",
+        "Error decompressing: ",
+        "protocol error: received message with compressed-flag",
+        "protocol error: received message with invalid compression flag: ",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}

@@ -167,6 +167,10 @@ acquire_rustbgpd_matrix_lock || exit $?
 acquire_rustbgpd_host_lock || exit $?
 log-lock leg "$MATRIX_NAME_PREFIX"
 mkdir -p "$ARTIFACTS_DIR/$1"
+if [ -n "${STUB_MARKER:-}" ]; then
+    : >"$STUB_MARKER"
+    while :; do sleep 1; done
+fi
 [ -z "${STUB_EDIT:-}" ] || echo edited >>bench/scale/headline/summarize.py
 echo "${STUB_STATUS:-pass}" >"$ARTIFACTS_DIR/$1/status"
 EOF
@@ -298,6 +302,30 @@ printf 'fail rc=124 %s\n' "$when" >"$tmp/run/legs/matrix-s2-r1-bird/bird/status"
 stub_kit "$tmp/run"
 [ "$(grep -c 'already has a result, kept' "$tmp/log")" = 8 ]
 if grep -Eq '^(build|leg) ' "$STUB_LOG"; then exit 1; fi
+
+# A run stopped with Ctrl-C exits 130, removes its own names, and leaves the
+# unfinished leg for the next run to set aside and repeat.
+: >"$STUB_LOG"
+rm -f "$tmp/started"
+setsid env PATH="$tmp/stubs:$PATH" RUNS=1 DAEMONS=bird STUB_MARKER="$tmp/started" \
+    "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/interrupted" >"$tmp/log" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do [ -e "$tmp/started" ] && break; sleep 0.05; done
+[ -e "$tmp/started" ]
+kill -INT -- "-$pid"
+rc=0
+wait "$pid" || rc=$?
+[ "$rc" = 130 ]
+[ "$(grep -c '^rm rbgp-rerun-' "$STUB_LOG")" = 3 ]
+[ ! -s "$tmp/interrupted/legs/matrix-s2-r1-bird/bird/status" ]
+: >"$STUB_LOG"
+env PATH="$tmp/stubs:$PATH" RUNS=1 DAEMONS=bird \
+    "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/interrupted" >"$tmp/log" 2>&1 || {
+    cat "$tmp/log" >&2
+    exit 1
+}
+[ "$(grep -c '^leg ' "$STUB_LOG")" = 2 ]
+find "$tmp/interrupted/set-aside" -maxdepth 1 -type d -name 'matrix-s2-r1-bird.*' | grep -q .
 # Another set of legs, input, limit, build or source is another campaign.
 refused manifest.txt "$tmp/run" RUNS=1
 refused manifest.txt "$tmp/run" RUSTBGPD_WORKER_THREADS=4
