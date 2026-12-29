@@ -16,8 +16,6 @@ use crate::connection::Connection;
 use crate::proto::control_service_client::ControlServiceClient;
 use crate::proto::event_service_client::EventServiceClient;
 use crate::proto::global_service_client::GlobalServiceClient;
-use crate::proto::neighbor_service_client::NeighborServiceClient;
-use crate::proto::rib_service_client::RibServiceClient;
 use crate::proto::{
     AddressFamily, BgpEvent, BgpEventType, EventCategory, ExplainAdvertisedRouteResponse,
     GetGlobalRequest, GlobalState, HealthRequest, HealthResponse, ListDynamicNeighborsRequest,
@@ -316,8 +314,7 @@ async fn rib_query_loop(
     mut command_rx: mpsc::UnboundedReceiver<RibQueryCommand>,
     result_tx: mpsc::UnboundedSender<RibQueryResult>,
 ) {
-    let mut client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.rib_listing_client();
     let mut policy = connection.policy_listing_client();
     let mut pending = None;
     loop {
@@ -570,10 +567,7 @@ async fn poll_once(
         + interval;
     let inventory = async {
         let neighbors_freshness = {
-            let mut client = NeighborServiceClient::with_interceptor(
-                connection.channel(),
-                connection.interceptor(),
-            );
+            let mut client = connection.neighbor_listing_client();
             let fetched: Result<(Vec<crate::proto::NeighborState>, &'static str), tonic::Status> =
                 async {
                     let mut rows = Vec::new();
@@ -633,10 +627,7 @@ async fn poll_once(
             if neighbors.is_empty() {
                 if now >= state.next_dynamic_ranges_poll {
                     state.next_dynamic_ranges_poll = now + DYNAMIC_RANGES_POLL_INTERVAL;
-                    let mut client = NeighborServiceClient::with_interceptor(
-                        connection.channel(),
-                        connection.interceptor(),
-                    );
+                    let mut client = connection.neighbor_listing_client();
                     let fetched: Result<usize, tonic::Status> = async {
                         let mut count = 0usize;
                         let mut seen_tokens = std::collections::HashSet::new();
@@ -689,7 +680,7 @@ async fn poll_once(
 
         if now >= state.next_metrics_poll {
             state.next_metrics_poll = now + METRICS_POLL_INTERVAL;
-            let mut client = connection.metrics_client();
+            let mut client = connection.control_listing_client();
             match client.get_metrics(MetricsRequest {}).await {
                 Ok(response) => {
                     state.rpki_vrp_count = parse_vrp_count(&response.into_inner().prometheus_text);

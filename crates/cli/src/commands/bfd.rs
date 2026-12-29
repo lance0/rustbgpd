@@ -3,7 +3,6 @@
 use crate::connection::{Connection, read_rpc};
 use crate::error::CliError;
 use crate::output::{self, outln};
-use crate::proto::bfd_service_client::BfdServiceClient;
 use crate::proto::{BfdSession, BfdSessionState, GetBfdSessionsRequest};
 use serde::Serialize;
 
@@ -59,8 +58,7 @@ fn human_diagnostic(session: &BfdSession) -> String {
 }
 
 async fn fetch(connection: Connection, peer: Option<&str>) -> Result<Vec<BfdSession>, CliError> {
-    let mut client =
-        BfdServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.bfd_listing_client();
     let mut resp = read_rpc(
         "GetBfdSessions",
         client.get_bfd_sessions(GetBfdSessionsRequest {

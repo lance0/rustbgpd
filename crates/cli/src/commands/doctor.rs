@@ -30,12 +30,8 @@ use crate::connection::{
 };
 use crate::error::CliError;
 use crate::output::{self, JsonNeighbor, outln};
-use crate::proto::bfd_service_client::BfdServiceClient;
-use crate::proto::config_service_client::ConfigServiceClient;
 use crate::proto::control_service_client::ControlServiceClient;
-use crate::proto::event_service_client::EventServiceClient;
 use crate::proto::global_service_client::GlobalServiceClient;
-use crate::proto::neighbor_service_client::NeighborServiceClient;
 use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rpki_service_client::RpkiServiceClient;
 use crate::proto::{
@@ -5854,16 +5850,9 @@ async fn run_with_deadlines(
                 connection.channel(),
                 connection.interceptor(),
             );
-            let mut neighbor = NeighborServiceClient::with_interceptor(
-                connection.channel(),
-                connection.interceptor(),
-            );
-            let mut bfd =
-                BfdServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-            let mut events = EventServiceClient::with_interceptor(
-                connection.channel(),
-                connection.interceptor(),
-            );
+            let mut neighbor = connection.neighbor_listing_client();
+            let mut bfd = connection.bfd_listing_client();
+            let mut events = connection.event_listing_client();
             let mut policy = PolicyServiceClient::with_interceptor(
                 connection.channel(),
                 connection.interceptor(),
@@ -5996,7 +5985,7 @@ async fn run_with_deadlines(
             }
 
             // system/metrics.prom.
-            let mut metrics = connection.metrics_client();
+            let mut metrics = connection.control_listing_client();
             match rpc_with_timeout(
                 "GetMetrics",
                 read_budget,
@@ -6177,10 +6166,7 @@ async fn run_with_deadlines(
                 reporter.record(check.name, check.status, check.detail)?;
             }
 
-            let mut config = ConfigServiceClient::with_interceptor(
-                connection.channel(),
-                connection.interceptor(),
-            );
+            let mut config = connection.config_listing_client();
             let status = rpc_with_timeout(
                 "GetConfigTransactionStatus",
                 read_budget,

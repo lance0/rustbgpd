@@ -98,8 +98,7 @@ pub async fn diff(connection: Connection, from_file: &str, json: bool) -> Result
     let candidate_toml = read_candidate_toml(from_file)?;
     let request = DiffRuntimeConfigRequest { candidate_toml };
     preflight_config_request(&request, from_file)?;
-    let mut client =
-        ConfigServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.config_listing_client();
     let resp = rpc_with_timeout(
         "DiffRuntimeConfig",
         mutation_budget(CONFIG_TRANSACTION_RPC_TIMEOUT),
@@ -123,8 +122,7 @@ pub async fn preview_rollback(
     index: u32,
     json: bool,
 ) -> Result<i32, CliError> {
-    let mut client =
-        ConfigServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.config_listing_client();
     let response = rpc_with_timeout(
         "PreviewConfigRollback",
         mutation_budget(CONFIG_TRANSACTION_RPC_TIMEOUT),
@@ -174,8 +172,7 @@ pub async fn plan(
     json: bool,
 ) -> Result<i32, CliError> {
     let candidate_toml = Arc::new(read_candidate_toml(from_file)?);
-    let mut client =
-        ConfigServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.config_listing_client();
     let streamed = rpc_with_timeout(
         "StreamPlanConfigTransaction",
         mutation_budget(CONFIG_TRANSACTION_RPC_TIMEOUT),
@@ -412,8 +409,7 @@ async fn apply_response(
         )));
     }
     let candidate_toml = Arc::new(read_candidate_toml(options.from_file)?);
-    let mut client =
-        ConfigServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.config_listing_client();
     let plan_token = match options.plan_token {
         Some(token) => token.to_string(),
         None => {
@@ -801,8 +797,7 @@ pub async fn confirm(connection: Connection, confirm_id: &str, json: bool) -> Re
 
 pub async fn abort(connection: Connection, confirm_id: &str, json: bool) -> Result<(), CliError> {
     validate_confirm_id(confirm_id)?;
-    let mut client =
-        ConfigServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.config_listing_client();
     let resp = config_transaction_rpc(
         "AbortConfigTransaction",
         "`rbgp config status`",
@@ -830,8 +825,7 @@ pub async fn abort(connection: Connection, confirm_id: &str, json: bool) -> Resu
 }
 
 pub async fn status(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        ConfigServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.config_listing_client();
     let resp = read_rpc(
         "GetConfigTransactionStatus",
         client.get_config_transaction_status(GetConfigTransactionStatusRequest {}),
@@ -1263,8 +1257,7 @@ pub async fn rollback(
             "--confirm-timeout must be <= {MAX_CONFIRM_TIMEOUT_SECONDS}"
         )));
     }
-    let mut client =
-        ConfigServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.config_listing_client();
     let resp = config_transaction_rpc(
         "RollbackConfigTransaction",
         "`rbgp config history`",

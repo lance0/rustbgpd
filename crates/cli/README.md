@@ -777,16 +777,18 @@ to three walks in total. A busy table can cost nearly three full reads.
 A third `ABORTED` or any other page error ends the command without printing
 rules. Older daemons can return the whole listing in one response.
 
-The CLI can decode up to 64 MiB **per response** for FlowSpec, EVPN, VPN,
-labeled, RTC, BGP-LS, topology, pre-policy and rejected-route pages. The same limit
-applies to the single response for `rib blackholes`, `rib fib` without
-`--limit` and `orr`. A larger response fails with `out of range`.
+The CLI can decode up to 64 MiB **per response**, not per walk, for unicast,
+FlowSpec, EVPN, VPN, labeled, RTC, BGP-LS, topology, pre-policy and rejected
+routes. The same limit applies to policy and neighbor catalogs, peer groups,
+BFD sessions, restart reports, FIB tables, config diffs and plan or apply
+receipts, `rib blackholes`, `rib fib` without `--limit` and `orr`.
+A larger response fails with an explanation that names the 64 MiB limit and how
+to narrow the request.
 Full metrics snapshots use the same 64 MiB decode ceiling in `metrics`,
 `doctor`, `top`, and `evpn diagnose`. Doctor includes the complete snapshot
 in its diagnostic bundle and marks the system section partial if the metrics
 RPC fails, including when the snapshot exceeds that ceiling.
 
-Best, accepted and advertised unicast pages keep tonic's 4 MiB default.
 `rib fib --limit N [--page-token T]` returns one bounded page.
 A `received`/`advertised` view, `--limit`, `--page-token`, `--prefix`
 (`vpn`, `labeled`), `--rd` (`vpn`), `--route-target` or `--origin-as` (`rtc`)

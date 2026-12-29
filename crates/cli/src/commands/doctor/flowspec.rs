@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use crate::proto::injection_service_client::InjectionServiceClient;
 use crate::proto::{
     AddressFamily, BatchListFlowSpecExportDispositionsRequest,
     BatchListFlowSpecExportDispositionsResponse, LeasedFlowSpecKey, ListFlowSpecRequest,
@@ -154,8 +153,7 @@ async fn dispositions(
     if keys.is_empty() {
         return Ok(Default::default());
     }
-    let mut client =
-        InjectionServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.injection_listing_client();
     rpc_with_timeout(
         "BatchListFlowSpecExportDispositions",
         read_budget,
@@ -299,5 +297,55 @@ mod tests {
         assert_eq!(policy_checks(&page, edges.clone()).len(), 2);
         page.rules[0].found = false;
         assert!(policy_checks(&page, edges).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispositions_decodes_a_reply_over_four_mebibytes() {
+        use crate::proto::{FlowSpecRouteEntry, ListFlowSpecResponse, PathExportDisposition};
+        use prost::Message as _;
+
+        let server = crate::test_support::spawn_mock_server(None).await;
+        let list = ListFlowSpecResponse {
+            routes: vec![FlowSpecRouteEntry {
+                peer_address: "0.0.0.0".into(),
+                afi_safi: AddressFamily::Ipv4Flowspec.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        *server.state.list_flowspec_response.lock().await =
+            prost::Message::decode(list.encode_to_vec().as_slice()).unwrap();
+        let detail = "policy edge:term denied this route".repeat(150);
+        let response = BatchListFlowSpecExportDispositionsResponse {
+            rules: vec![FlowSpecExportDispositions {
+                key: Some(LeasedFlowSpecKey {
+                    afi_safi: AddressFamily::Ipv4Flowspec.into(),
+                    ..Default::default()
+                }),
+                found: true,
+                peers: (0..1000)
+                    .map(|i| PathExportDispositionEntry {
+                        peer_address: format!("192.0.2.{}", i % 250 + 1),
+                        disposition: PathExportDisposition::Withheld.into(),
+                        reason: "export_policy".into(),
+                        detail: detail.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                error: None,
+            }],
+            ..Default::default()
+        };
+        assert!(response.encoded_len() > 4 * 1024 * 1024);
+        *server.state.batch_flow_spec_export_response.lock().await =
+            Some(prost::Message::decode(response.encode_to_vec().as_slice()).unwrap());
+        let connection = crate::connection::connect(&server.addr, None)
+            .await
+            .unwrap();
+        let page = dispositions(&connection, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(page.rules[0].peers.len(), 1000);
+        assert_eq!(page.rules[0].peers[999].detail, detail);
     }
 }

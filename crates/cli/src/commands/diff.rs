@@ -24,7 +24,6 @@ use crate::connection::Connection;
 use crate::error::CliError;
 use crate::output;
 use crate::proto::global_service_client::GlobalServiceClient;
-use crate::proto::neighbor_service_client::NeighborServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
 use crate::proto::{
     AddressFamily, GetGlobalRequest, ListNeighborsRequest, ListRoutesRequest, Route,
@@ -402,8 +401,7 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
     // max_routes. Start the operator-selected wall-clock budget only when the
     // live query phase begins, then share this one cutoff across every RPC.
     let deadline = live_query_deadline(opts.deadline_seconds)?;
-    let mut neighbor_client =
-        NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut neighbor_client = connection.neighbor_listing_client();
     let mut neighbor_rows = Vec::new();
     let mut seen_neighbor_tokens = HashSet::new();
     let mut neighbor_page_token = String::new();
@@ -436,8 +434,7 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
     .into_inner()
     .asn;
 
-    let mut rib_client =
-        RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut rib_client = connection.rib_listing_client();
     let mut live_capture = LiveCaptureState {
         // One process-local route-page fence spans the entire live capture.
         expected_page_version: None,
@@ -3806,5 +3803,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("live peer 192.0.2.1"), "{err}");
+    }
+
+    /// A wide first row survives the daemon's 3 MiB page budget, so the live
+    /// neighbor listing can exceed tonic's 4 MiB default. The diff must
+    /// decode it through the bounded listing client and stay in sync.
+    #[tokio::test]
+    async fn live_diff_decodes_wide_neighbor_row_over_default_ceiling() {
+        let file = snapshot_file(&[
+            header_line(),
+            route_line("10.0.0.0/24", None),
+            trailer_line(1),
+        ]);
+        let server = server_with_pages(vec![page(vec![live_route("10.0.0.0", 0)], "", 1)]).await;
+        let wide_len = 4 * 1024 * 1024 + 64;
+        let mut wide = neighbor(PEER, PEER_ASN);
+        wide.config.as_mut().unwrap().description = "d".repeat(wide_len);
+        *server.state.list_neighbors_response.lock().await = vec![wide];
+        let (rendered, code) = run_against(&server, &opts(file.path())).await.unwrap();
+        assert_eq!(code, EXIT_IN_SYNC, "output was:\n{rendered}");
+        assert!(rendered.contains("matched 1"), "{rendered}");
     }
 }

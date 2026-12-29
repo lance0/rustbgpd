@@ -193,6 +193,8 @@ pub(crate) struct MockState {
     /// Status served by apply (streamed and unary) and rollback receipts;
     /// 0 serves committable.
     pub(crate) config_apply_status: AtomicUsize,
+    /// When set, both streamed and unary apply receipts serve this response.
+    pub(crate) config_apply_response: Mutex<Option<server_proto::ConfigTransactionApplyResponse>>,
     pub(crate) config_stream_plan_error: Mutex<Option<(Code, String, Vec<u8>)>>,
     pub(crate) config_stream_apply_error: Mutex<Option<(Code, String, Vec<u8>)>>,
     pub(crate) config_confirm_calls: AtomicUsize,
@@ -210,6 +212,8 @@ pub(crate) struct MockState {
     pub(crate) config_rollback_preview_error: Mutex<Option<(Code, String)>>,
     pub(crate) config_rollback_preview_response: Mutex<server_proto::ConfigTransactionPlanResponse>,
     pub(crate) config_rollback_error: Mutex<Option<(Code, String)>>,
+    pub(crate) config_rollback_response:
+        Mutex<Option<server_proto::ConfigTransactionApplyResponse>>,
     pub(crate) last_config_rollback: Mutex<Option<server_proto::RollbackConfigTransactionRequest>>,
     pub(crate) config_effective_calls: AtomicUsize,
     pub(crate) config_effective_error: Mutex<Option<(Code, String)>>,
@@ -228,18 +232,23 @@ pub(crate) struct MockState {
     pub(crate) policy_events_error: Mutex<Option<(Code, String)>>,
     pub(crate) config_confirm_error: Mutex<Option<(Code, String)>>,
     pub(crate) config_abort_error: Mutex<Option<(Code, String)>>,
+    pub(crate) config_abort_response: Mutex<Option<server_proto::AbortConfigTransactionResponse>>,
     pub(crate) config_status_error: Mutex<Option<(Code, String)>>,
     /// Doctor pre-upgrade override: serve this confirmation record instead of
     /// the default "nothing pending" answer.
     pub(crate) config_status_confirmation:
         Mutex<Option<server_proto::ConfigTransactionConfirmation>>,
+    pub(crate) config_status_response: Mutex<Option<server_proto::ConfigTransactionStatusResponse>>,
     pub(crate) config_diff_error: Mutex<Option<(Code, String)>>,
+    pub(crate) config_diff_response: Mutex<Option<server_proto::DiffRuntimeConfigResponse>>,
     // Serve a "candidate matches runtime" diff / noop plan so the CLI
     // detailed exit-code contract (0 = no changes) can be pinned.
     pub(crate) config_diff_no_changes: AtomicBool,
     pub(crate) config_plan_noop: AtomicBool,
+    pub(crate) config_plan_response: Mutex<Option<server_proto::ConfigTransactionPlanResponse>>,
     pub(crate) bfd_error: Mutex<Option<(Code, String)>>,
     pub(crate) bfd_sessions: Mutex<Vec<server_proto::BfdSession>>,
+    pub(crate) prepared_restart: Mutex<Option<server_proto::PrepareRestartResponse>>,
     pub(crate) last_bfd_request: Mutex<Option<server_proto::GetBfdSessionsRequest>>,
     pub(crate) last_config_diff: Mutex<Option<String>>,
     pub(crate) last_config_plan: Mutex<Option<server_proto::PlanConfigTransactionRequest>>,
@@ -252,6 +261,7 @@ pub(crate) struct MockState {
     pub(crate) last_add_neighbor: Mutex<Option<server_proto::AddNeighborRequest>>,
     pub(crate) add_neighbor_error: Mutex<Option<(Code, String)>>,
     pub(crate) last_get_neighbor_state: Mutex<Option<server_proto::GetNeighborStateRequest>>,
+    pub(crate) neighbor_state_response: Mutex<Option<server_proto::NeighborState>>,
     pub(crate) neighbor_rib_status: Mutex<Option<server_proto::NeighborRibStatus>>,
     pub(crate) neighbor_comparison: Mutex<Option<server_proto::UpdateGroupComparison>>,
     pub(crate) neighbor_effective_posture: Mutex<Option<server_proto::EffectiveNeighborPosture>>,
@@ -354,6 +364,8 @@ pub(crate) struct MockState {
     pub(crate) last_list_evpn_page: Mutex<Option<server_proto::ListBestEvpnRoutesRequest>>,
     pub(crate) list_evpn_page_response: Mutex<server_proto::ListBestEvpnRoutesResponse>,
     pub(crate) list_flowspec_response: Mutex<server_proto::ListFlowSpecResponse>,
+    pub(crate) batch_flow_spec_export_response:
+        Mutex<Option<server_proto::BatchListFlowSpecExportDispositionsResponse>>,
     // Later FlowSpec pages, served by the request's page_token.
     pub(crate) list_flowspec_continuations:
         Mutex<HashMap<String, server_proto::ListFlowSpecResponse>>,
@@ -390,6 +402,15 @@ pub(crate) struct MockState {
     pub(crate) explain_evpn_response: Mutex<server_proto::ExplainEvpnRouteResponse>,
     pub(crate) explain_evpn_error: Mutex<Option<(Code, String)>>,
     pub(crate) explain_evpn_read_stall: AtomicBool,
+    // Overrides for the configuration-sized EVPN listings; `None` serves the
+    // small default fixture.
+    pub(crate) list_evpn_instances_response: Mutex<Option<server_proto::ListEvpnInstancesResponse>>,
+    pub(crate) list_ethernet_segments_response:
+        Mutex<Option<server_proto::ListEthernetSegmentsResponse>>,
+    pub(crate) list_ip_vrfs_response: Mutex<Option<server_proto::ListIpVrfsResponse>>,
+    pub(crate) list_managed_netdevs_response:
+        Mutex<Option<server_proto::ListManagedNetdevsResponse>>,
+    pub(crate) list_evpn_nexthops_response: Mutex<Option<server_proto::ListEvpnNexthopsResponse>>,
     pub(crate) last_list_rejected: Mutex<Option<server_proto::ListRejectedRoutesRequest>>,
     // Paged topology requests in order; canned pages are served by request
     // index, and an empty list serves the sample row as one page.
@@ -402,6 +423,7 @@ pub(crate) struct MockState {
     // neighbor_set.rs CLI tests.
     pub(crate) last_set_policy: Mutex<Option<server_proto::SetPolicyRequest>>,
     pub(crate) policy_definition: Mutex<server_proto::PolicyDefinition>,
+    pub(crate) list_policies_response: Mutex<Option<server_proto::ListPoliciesResponse>>,
     pub(crate) last_delete_policy: Mutex<Option<server_proto::DeletePolicyRequest>>,
     pub(crate) last_explain_import: Mutex<Option<server_proto::ExplainImportPolicyRequest>>,
     // LAN-320: when set, `explain_import_policy` answers with one
@@ -411,21 +433,29 @@ pub(crate) struct MockState {
     pub(crate) explain_import_synthetic_outcome: Mutex<Option<server_proto::ImportExplainOutcome>>,
     pub(crate) explain_import_response: Mutex<Option<server_proto::ExplainImportPolicyResponse>>,
     pub(crate) last_test_policy: Mutex<Option<server_proto::TestPolicyRequest>>,
+    pub(crate) test_policy_response: Mutex<Option<server_proto::TestPolicyResponse>>,
     pub(crate) last_compare_policy: Mutex<Option<server_proto::ComparePolicyRequest>>,
+    pub(crate) compare_policy_response: Mutex<Option<server_proto::ComparePolicyResponse>>,
     pub(crate) last_get_policy_stats: Mutex<Option<server_proto::GetPolicyStatsRequest>>,
+    pub(crate) get_policy_stats_response: Mutex<Option<server_proto::GetPolicyStatsResponse>>,
     pub(crate) last_set_neighbor_set: Mutex<Option<server_proto::SetNeighborSetRequest>>,
+    pub(crate) neighbor_set_definition: Mutex<Option<server_proto::NeighborSetDefinition>>,
+    pub(crate) list_neighbor_sets_response: Mutex<Option<server_proto::ListNeighborSetsResponse>>,
     pub(crate) last_delete_neighbor_set: Mutex<Option<server_proto::DeleteNeighborSetRequest>>,
     pub(crate) last_add_dynamic_neighbor: Mutex<Option<server_proto::AddDynamicNeighborRequest>>,
     pub(crate) last_delete_dynamic_neighbor:
         Mutex<Option<server_proto::DeleteDynamicNeighborRequest>>,
     pub(crate) last_set_fib_table: Mutex<Option<server_proto::SetFibTableRequest>>,
     pub(crate) last_delete_fib_table: Mutex<Option<server_proto::DeleteFibTableRequest>>,
+    pub(crate) fib_table_response: Mutex<Option<server_proto::ListFibTablesResponse>>,
     pub(crate) last_set_global_import_chain:
         Mutex<Option<server_proto::SetGlobalImportChainRequest>>,
     pub(crate) last_set_global_export_chain:
         Mutex<Option<server_proto::SetGlobalExportChainRequest>>,
     pub(crate) last_get_neighbor_policy_chains:
         Mutex<Option<server_proto::GetNeighborPolicyChainsRequest>>,
+    pub(crate) global_policy_chains_response: Mutex<Option<server_proto::GlobalPolicyChains>>,
+    pub(crate) neighbor_policy_chains_response: Mutex<Option<server_proto::NeighborPolicyChains>>,
     pub(crate) last_set_neighbor_import_chain:
         Mutex<Option<server_proto::SetNeighborImportChainRequest>>,
     pub(crate) last_set_neighbor_export_chain:
@@ -441,6 +471,7 @@ pub(crate) struct MockState {
     // Peer-group captures used by the peer_group.rs CLI tests.
     pub(crate) last_set_peer_group: Mutex<Option<server_proto::SetPeerGroupRequest>>,
     pub(crate) last_delete_peer_group: Mutex<Option<server_proto::DeletePeerGroupRequest>>,
+    pub(crate) get_peer_group_response: Mutex<Option<server_proto::GetPeerGroupResponse>>,
     pub(crate) last_set_neighbor_peer_group:
         Mutex<Option<server_proto::SetNeighborPeerGroupRequest>>,
     pub(crate) last_clear_neighbor_peer_group:
@@ -591,7 +622,9 @@ pub(crate) async fn spawn_mock_server(auth_token: Option<&str>) -> MockServerHan
     let injection = MockInjectionService {
         state: Arc::clone(&state),
     };
-    let evpn = MockEvpnService;
+    let evpn = MockEvpnService {
+        state: Arc::clone(&state),
+    };
     let event = MockEventService {
         state: Arc::clone(&state),
     };
@@ -691,7 +724,9 @@ pub(crate) async fn spawn_mock_uds_server(
     let injection = MockInjectionService {
         state: Arc::clone(&state),
     };
-    let evpn = MockEvpnService;
+    let evpn = MockEvpnService {
+        state: Arc::clone(&state),
+    };
     let event = MockEventService {
         state: Arc::clone(&state),
     };
@@ -810,21 +845,29 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
         } else {
             configured_status as i32
         };
+        let plan = self
+            .state
+            .config_plan_response
+            .lock()
+            .await
+            .clone()
+            .unwrap_or(server_proto::ConfigTransactionPlanResponse {
+                status,
+                runtime_snapshot_token: "kv1:planned:1".to_string(),
+                diff: None,
+                supported_sections: vec!["[[fib_tables]]".to_string()],
+                unsupported_sections: Vec::new(),
+                restart_required_sections: Vec::new(),
+                human_text: "Config transaction is committable by v1.\n".to_string(),
+                update_group_impact: None,
+            });
+        let plan_token = (plan.status
+            == server_proto::ConfigTransactionPlanStatus::Committable as i32)
+            .then(|| "stream-plan-token".to_string());
         Ok(Response::new(
             server_proto::StreamPlanConfigTransactionResponse {
-                plan: Some(server_proto::ConfigTransactionPlanResponse {
-                    status,
-                    runtime_snapshot_token: "kv1:planned:1".to_string(),
-                    diff: None,
-                    supported_sections: vec!["[[fib_tables]]".to_string()],
-                    unsupported_sections: Vec::new(),
-                    restart_required_sections: Vec::new(),
-                    human_text: "Config transaction is committable by v1.\n".to_string(),
-                    update_group_impact: None,
-                }),
-                plan_token: (status
-                    == server_proto::ConfigTransactionPlanStatus::Committable as i32)
-                    .then(|| "stream-plan-token".to_string()),
+                plan: Some(plan),
+                plan_token,
             },
         ))
     }
@@ -870,6 +913,9 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
             }
         }
         *self.state.last_stream_apply_candidate.lock().await = Some(candidate);
+        if let Some(response) = self.state.config_apply_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(
             server_proto::ConfigTransactionApplyResponse {
                 status: self.state.apply_receipt_status(),
@@ -890,6 +936,9 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
         *self.state.last_config_diff.lock().await = Some(request.into_inner().candidate_toml);
         if let Some((code, message)) = self.state.config_diff_error.lock().await.clone() {
             return Err(Status::new(code, message));
+        }
+        if let Some(response) = self.state.config_diff_response.lock().await.clone() {
+            return Ok(Response::new(response));
         }
         if self.state.config_diff_no_changes.load(Ordering::SeqCst) {
             return Ok(Response::new(server_proto::DiffRuntimeConfigResponse {
@@ -919,6 +968,9 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
     ) -> Result<Response<server_proto::ConfigTransactionPlanResponse>, Status> {
         self.state.config_plan_calls.fetch_add(1, Ordering::SeqCst);
         *self.state.last_config_plan.lock().await = Some(request.into_inner());
+        if let Some(response) = self.state.config_plan_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         if self.state.config_plan_noop.load(Ordering::SeqCst) {
             return Ok(Response::new(server_proto::ConfigTransactionPlanResponse {
                 status: server_proto::ConfigTransactionPlanStatus::Noop as i32,
@@ -957,6 +1009,9 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
     ) -> Result<Response<server_proto::ConfigTransactionApplyResponse>, Status> {
         self.state.config_apply_calls.fetch_add(1, Ordering::SeqCst);
         *self.state.last_config_apply.lock().await = Some(request.into_inner());
+        if let Some(response) = self.state.config_apply_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(
             server_proto::ConfigTransactionApplyResponse {
                 status: self.state.apply_receipt_status(),
@@ -1007,6 +1062,9 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
         if let Some((code, message)) = self.state.config_abort_error.lock().await.clone() {
             return Err(Status::new(code, message));
         }
+        if let Some(response) = self.state.config_abort_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(
             server_proto::AbortConfigTransactionResponse {
                 confirmation: Some(server_proto::ConfigTransactionConfirmation {
@@ -1036,6 +1094,9 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
         }
         if let Some((code, message)) = self.state.config_status_error.lock().await.clone() {
             return Err(Status::new(code, message));
+        }
+        if let Some(response) = self.state.config_status_response.lock().await.clone() {
+            return Ok(Response::new(response));
         }
         if let Some(confirmation) = self.state.config_status_confirmation.lock().await.clone() {
             return Ok(Response::new(
@@ -1147,6 +1208,9 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
         *self.state.last_config_rollback.lock().await = Some(request.into_inner());
         if let Some((code, message)) = self.state.config_rollback_error.lock().await.clone() {
             return Err(Status::new(code, message));
+        }
+        if let Some(response) = self.state.config_rollback_response.lock().await.clone() {
+            return Ok(Response::new(response));
         }
         Ok(Response::new(
             server_proto::ConfigTransactionApplyResponse {
@@ -1348,6 +1412,9 @@ evpn_duplicate_mac_moves_total{vni="100",mac="02:aa:bb:cc:dd:01"} 2
                 server_proto::PrepareRestartResponse::default(),
             ));
         }
+        if let Some(reply) = self.state.prepared_restart.lock().await.take() {
+            return Ok(Response::new(reply));
+        }
         Err(Status::failed_precondition(
             "the last start is not finished",
         ))
@@ -1424,6 +1491,9 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
         request: Request<server_proto::GetNeighborStateRequest>,
     ) -> Result<Response<server_proto::NeighborState>, Status> {
         *self.state.last_get_neighbor_state.lock().await = Some(request.into_inner());
+        if let Some(response) = self.state.neighbor_state_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         let mut response = server_proto::NeighborState {
             learned_peer_address: String::new(),
             discovery_state: 0,
@@ -1893,7 +1963,16 @@ impl rustbgpd_api::proto::injection_service_server::InjectionService for MockInj
         &self,
         _request: Request<server_proto::BatchListFlowSpecExportDispositionsRequest>,
     ) -> Result<Response<server_proto::BatchListFlowSpecExportDispositionsResponse>, Status> {
-        Err(Status::unimplemented("not mocked"))
+        match self
+            .state
+            .batch_flow_spec_export_response
+            .lock()
+            .await
+            .clone()
+        {
+            Some(response) => Ok(Response::new(response)),
+            None => Err(Status::unimplemented("not mocked")),
+        }
     }
 
     async fn list_leased_keys(
@@ -2011,7 +2090,9 @@ impl MockRibService {
     }
 }
 
-struct MockEvpnService;
+struct MockEvpnService {
+    state: Arc<MockState>,
+}
 
 #[tonic::async_trait]
 impl rustbgpd_api::proto::evpn_service_server::EvpnService for MockEvpnService {
@@ -2052,6 +2133,9 @@ impl rustbgpd_api::proto::evpn_service_server::EvpnService for MockEvpnService {
         &self,
         _request: Request<server_proto::ListEvpnInstancesRequest>,
     ) -> Result<Response<server_proto::ListEvpnInstancesResponse>, Status> {
+        if let Some(response) = self.state.list_evpn_instances_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::ListEvpnInstancesResponse {
             instances: vec![server_proto::EvpnInstanceState {
                 vni: 100,
@@ -2080,6 +2164,15 @@ impl rustbgpd_api::proto::evpn_service_server::EvpnService for MockEvpnService {
         &self,
         _request: Request<server_proto::ListManagedNetdevsRequest>,
     ) -> Result<Response<server_proto::ListManagedNetdevsResponse>, Status> {
+        if let Some(response) = self
+            .state
+            .list_managed_netdevs_response
+            .lock()
+            .await
+            .clone()
+        {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::ListManagedNetdevsResponse {
             netdevs: vec![server_proto::ManagedNetdevState {
                 class: server_proto::ManagedNetdevClass::Bridge as i32,
@@ -2112,6 +2205,9 @@ impl rustbgpd_api::proto::evpn_service_server::EvpnService for MockEvpnService {
         &self,
         _request: Request<server_proto::ListEvpnNexthopsRequest>,
     ) -> Result<Response<server_proto::ListEvpnNexthopsResponse>, Status> {
+        if let Some(response) = self.state.list_evpn_nexthops_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::ListEvpnNexthopsResponse {
             groups: vec![server_proto::EvpnFdbNexthopGroup {
                 vni: 100,
@@ -2142,6 +2238,15 @@ impl rustbgpd_api::proto::evpn_service_server::EvpnService for MockEvpnService {
         &self,
         request: Request<server_proto::ListEthernetSegmentsRequest>,
     ) -> Result<Response<server_proto::ListEthernetSegmentsResponse>, Status> {
+        if let Some(response) = self
+            .state
+            .list_ethernet_segments_response
+            .lock()
+            .await
+            .clone()
+        {
+            return Ok(Response::new(response));
+        }
         let filter = request.into_inner().esi;
         let esi = "03:00:00:00:00:00:00:00:00:07";
         let segments = if filter.is_empty() || filter == esi {
@@ -2183,6 +2288,9 @@ impl rustbgpd_api::proto::evpn_service_server::EvpnService for MockEvpnService {
         &self,
         _request: Request<server_proto::ListIpVrfsRequest>,
     ) -> Result<Response<server_proto::ListIpVrfsResponse>, Status> {
+        if let Some(response) = self.state.list_ip_vrfs_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::ListIpVrfsResponse {
             ip_vrfs: Vec::new(),
         }))
@@ -2193,6 +2301,16 @@ impl rustbgpd_api::proto::evpn_service_server::EvpnService for MockEvpnService {
         request: Request<server_proto::GetIpVrfRequest>,
     ) -> Result<Response<server_proto::IpVrfState>, Status> {
         let name = request.into_inner().name;
+        if let Some(vrf) = self
+            .state
+            .list_ip_vrfs_response
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|list| list.ip_vrfs.iter().find(|vrf| vrf.name == name))
+        {
+            return Ok(Response::new(vrf.clone()));
+        }
         Err(Status::not_found(format!("no IP-VRF named {name:?}")))
     }
 
@@ -2992,6 +3110,9 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         let request = request.into_inner();
         let table = request.table.clone().unwrap_or_default();
         *self.state.last_set_fib_table.lock().await = Some(request);
+        if let Some(canned) = self.state.fib_table_response.lock().await.clone() {
+            return Ok(Response::new(canned));
+        }
         Ok(Response::new(server_proto::ListFibTablesResponse {
             tables: vec![table],
             runtime_available: true,
@@ -3003,6 +3124,9 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         request: Request<server_proto::DeleteFibTableRequest>,
     ) -> Result<Response<server_proto::ListFibTablesResponse>, Status> {
         *self.state.last_delete_fib_table.lock().await = Some(request.into_inner());
+        if let Some(canned) = self.state.fib_table_response.lock().await.clone() {
+            return Ok(Response::new(canned));
+        }
         Ok(Response::new(server_proto::ListFibTablesResponse {
             tables: vec![],
             runtime_available: true,
@@ -3013,6 +3137,9 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         &self,
         _request: Request<server_proto::ListFibTablesRequest>,
     ) -> Result<Response<server_proto::ListFibTablesResponse>, Status> {
+        if let Some(canned) = self.state.fib_table_response.lock().await.clone() {
+            return Ok(Response::new(canned));
+        }
         Ok(Response::new(server_proto::ListFibTablesResponse {
             tables: vec![mock_fib_table()],
             runtime_available: true,
@@ -3104,6 +3231,9 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         &self,
         _request: Request<server_proto::ListPoliciesRequest>,
     ) -> Result<Response<server_proto::ListPoliciesResponse>, Status> {
+        if let Some(response) = self.state.list_policies_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::ListPoliciesResponse {
             policies: vec![],
         }))
@@ -3139,6 +3269,9 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         &self,
         _request: Request<server_proto::ListNeighborSetsRequest>,
     ) -> Result<Response<server_proto::ListNeighborSetsResponse>, Status> {
+        if let Some(response) = self.state.list_neighbor_sets_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::ListNeighborSetsResponse {
             neighbor_sets: vec![],
         }))
@@ -3148,9 +3281,16 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         &self,
         request: Request<server_proto::GetNeighborSetRequest>,
     ) -> Result<Response<server_proto::GetNeighborSetResponse>, Status> {
+        let definition = self
+            .state
+            .neighbor_set_definition
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_default();
         Ok(Response::new(server_proto::GetNeighborSetResponse {
             name: request.into_inner().name,
-            definition: Some(server_proto::NeighborSetDefinition::default()),
+            definition: Some(definition),
         }))
     }
 
@@ -3174,6 +3314,15 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         &self,
         _request: Request<server_proto::GetGlobalPolicyChainsRequest>,
     ) -> Result<Response<server_proto::GlobalPolicyChains>, Status> {
+        if let Some(response) = self
+            .state
+            .global_policy_chains_response
+            .lock()
+            .await
+            .clone()
+        {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::GlobalPolicyChains {
             import_policy_names: vec!["g-import".to_string()],
             export_policy_names: vec!["g-export".to_string()],
@@ -3222,6 +3371,15 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
     ) -> Result<Response<server_proto::NeighborPolicyChains>, Status> {
         let request = request.into_inner();
         *self.state.last_get_neighbor_policy_chains.lock().await = Some(request.clone());
+        if let Some(response) = self
+            .state
+            .neighbor_policy_chains_response
+            .lock()
+            .await
+            .clone()
+        {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::NeighborPolicyChains {
             address: request.address,
             import_policy_names: vec!["n-import".to_string()],
@@ -3452,6 +3610,9 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
     ) -> Result<Response<server_proto::GetPolicyStatsResponse>, Status> {
         let req = request.into_inner();
         *self.state.last_get_policy_stats.lock().await = Some(req.clone());
+        if let Some(response) = self.state.get_policy_stats_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         let peer_address = if req.peer_address.is_empty() {
             "10.0.0.2".to_string()
         } else {
@@ -3536,6 +3697,9 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         request: Request<server_proto::TestPolicyRequest>,
     ) -> Result<Response<server_proto::TestPolicyResponse>, Status> {
         *self.state.last_test_policy.lock().await = Some(request.into_inner());
+        if let Some(response) = self.state.test_policy_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::TestPolicyResponse {
             compiled: true,
             diagnostics: String::new(),
@@ -3563,6 +3727,9 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         request: Request<server_proto::ComparePolicyRequest>,
     ) -> Result<Response<server_proto::ComparePolicyResponse>, Status> {
         *self.state.last_compare_policy.lock().await = Some(request.into_inner());
+        if let Some(response) = self.state.compare_policy_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::ComparePolicyResponse {
             compiled: true,
             installed_chain: vec!["rs-hygiene".to_string(), "client-x".to_string()],
@@ -3657,8 +3824,12 @@ impl rustbgpd_api::proto::peer_group_service_server::PeerGroupService for MockPe
         &self,
         request: Request<server_proto::GetPeerGroupRequest>,
     ) -> Result<Response<server_proto::GetPeerGroupResponse>, Status> {
+        let name = request.into_inner().name;
+        if let Some(response) = self.state.get_peer_group_response.lock().await.clone() {
+            return Ok(Response::new(response));
+        }
         Ok(Response::new(server_proto::GetPeerGroupResponse {
-            name: request.into_inner().name,
+            name,
             definition: Some(server_proto::PeerGroupDefinition::default()),
         }))
     }

@@ -136,8 +136,7 @@ fn json_peer_group_summary(pg: &crate::proto::NamedPeerGroup) -> JsonPeerGroupSu
 }
 
 pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
-    let mut client =
-        PeerGroupServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.peer_group_listing_client();
     let mut peer_groups = Vec::new();
     let mut seen_tokens = std::collections::HashSet::new();
     let mut page_token = String::new();
@@ -185,8 +184,7 @@ pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
 }
 
 pub async fn get(connection: Connection, name: &str, json: bool) -> Result<(), CliError> {
-    let mut client =
-        PeerGroupServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut client = connection.peer_group_listing_client();
     let resp = read_rpc(
         "GetPeerGroup",
         client.get_peer_group(GetPeerGroupRequest {

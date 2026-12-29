@@ -1,6 +1,10 @@
 use std::fmt;
 
-use crate::connection::{CONNECTION_LOST, connection_lost};
+use crate::connection::{CONNECTION_LOST, REPLY_TOO_LARGE, connection_lost, reply_too_large};
+
+/// One sentence for a daemon reply above the client decode ceiling.
+const REPLY_TOO_LARGE_HINT: &str = "the daemon reply exceeds the 64 MiB limit; narrow the \
+     request with a filter or --limit where the command has one";
 
 /// The `Connect` failure class for a socket that this user cannot open.
 pub(crate) const PERMISSION_DENIED: &str = "permission denied";
@@ -113,6 +117,13 @@ impl From<tonic::Status> for CliError {
         // What a caller made of a lost connection, with its own advice.
         if s.message().starts_with(CONNECTION_LOST) {
             return CliError::Rpc(s.message().into());
+        }
+        // A changing call wraps the same decode failure with its unknown outcome.
+        if s.message().starts_with(REPLY_TOO_LARGE) {
+            return CliError::Rpc(s.message().into());
+        }
+        if reply_too_large(&s) {
+            return CliError::Rpc(REPLY_TOO_LARGE_HINT.into());
         }
         // tonic's `Code` Display strings are full sentences ("The system is
         // not in a state required for the operation's execution: ..."), so
@@ -479,5 +490,18 @@ mod tests {
     fn internal_falls_back_to_daemon_error_prefix() {
         let err = CliError::from(Status::internal("route processor panicked"));
         assert_eq!(err.to_string(), "daemon error: route processor panicked");
+    }
+
+    #[test]
+    fn decoded_reply_over_the_ceiling_names_the_limit_and_narrowing() {
+        let err = CliError::from(Status::out_of_range(
+            "Error, decoded message length too large: found 67108865 bytes, the limit is: \
+             67108864 bytes",
+        ));
+        assert_eq!(
+            err.to_string(),
+            "the daemon reply exceeds the 64 MiB limit; narrow the request with a filter or \
+             --limit where the command has one"
+        );
     }
 }

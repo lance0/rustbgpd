@@ -1070,8 +1070,9 @@ not touch and they stop following their peer group. A `<redacted>` secret
 is refused. Edit a copy of the daemon's config file, or the source you render
 it from. To add one neighbor, `NeighborService.AddNeighbor` is enough. The two shipped
 full-document consumers (`rbgp config effective` and `rbgp doctor`) accept
-at most 384 MiB of TOML plus its protobuf envelope; other config RPC clients
-retain tonic's 4 MiB decode default.
+at most 384 MiB of TOML plus its protobuf envelope. The CLI accepts up to
+64 MiB per diff, plan, rollback preview, apply or rollback receipt, status
+or abort response. These receive limits do not raise the request limits.
 
 | RPC | Description |
 |-----|-------------|

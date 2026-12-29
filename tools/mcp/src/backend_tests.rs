@@ -876,3 +876,86 @@ async fn list_rejected_reads_one_page_of_the_size_it_returns() {
         assert_eq!(result.truncated_by_limit, 100_000 - u64::from(expected));
     }
 }
+
+const FOUR_MEBIBYTES: usize = 4 * 1024 * 1024;
+
+// Exercise the real decoder without implementing every RPC on two services.
+// The request is empty from the fixture's perspective: prost skips its fields.
+#[derive(Clone)]
+struct WideReply<T>(Arc<T>);
+
+impl tonic::server::NamedService for WideReply<proto::ListRouteEventsResponse> {
+    const NAME: &'static str = "rustbgpd.v1.RibService";
+}
+
+impl<T: Clone> tonic::server::UnaryService<()> for WideReply<T>
+where
+    T: Send + 'static,
+{
+    type Response = T;
+    type Future = std::future::Ready<Result<Response<T>, Status>>;
+
+    fn call(&mut self, _: Request<()>) -> Self::Future {
+        std::future::ready(Ok(Response::new((*self.0).clone())))
+    }
+}
+
+impl<T: prost::Message + Clone + Send + Sync + 'static>
+    tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for WideReply<T>
+{
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        let reply = self.clone();
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<T, ()>::default());
+            Ok(grpc.unary(reply, request).await)
+        })
+    }
+}
+
+async fn wide_reply<T: prost::Message + Clone + Send + Sync + 'static>(response: T) -> RustbgpdMcp
+where
+    WideReply<T>: tonic::server::NamedService,
+{
+    assert!(response.encoded_len() > FOUR_MEBIBYTES);
+    serve(Server::builder().add_service(WideReply(Arc::new(response)))).await
+}
+
+#[tokio::test]
+async fn list_route_events_explains_the_reply_limit_and_narrowing_arguments() {
+    let mcp = wide_reply(proto::ListRouteEventsResponse {
+        events: vec![proto::RouteEvent {
+            peer_address: "192.0.2.1".into(),
+            reason: "r".repeat(FOUR_MEBIBYTES),
+            ..Default::default()
+        }],
+    })
+    .await;
+
+    let error = mcp
+        .list_route_events(Parameters(RouteEventsParams {
+            neighbor_address: "192.0.2.1".into(),
+            family: Family::Unspecified,
+            prefix: String::new(),
+            prefix_length: None,
+            limit: 10,
+        }))
+        .await
+        .err()
+        .expect("a reply above 4 MiB is refused");
+    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert!(error.message.contains("4 MiB"), "{}", error.message);
+    for argument in ["neighbor_address", "prefix", "limit"] {
+        assert!(error.message.contains(argument), "{}", error.message);
+    }
+}
