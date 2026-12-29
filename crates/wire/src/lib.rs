@@ -199,11 +199,11 @@ impl std::str::FromStr for RpkiValidation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum AspaValidation {
-    /// All hops in the `AS_PATH` have authorized provider relationships.
+    /// The path satisfies the upstream or downstream procedure for this role.
     Valid,
-    /// At least one hop has a proven unauthorized provider relationship.
+    /// The path fails a prerequisite or cannot meet the required ramp bounds.
     Invalid,
-    /// Verification could not complete due to missing ASPA records.
+    /// Attestations are insufficient, or validation did not apply or run.
     #[default]
     Unknown,
 }

@@ -4271,7 +4271,7 @@ mod tests {
             communities: vec![community(65001, 666)],
             large_communities: vec!["64496:65520:9".to_string(), "65001:1000:1".to_string()],
             rpki_validation: "not_found".to_string(),
-            aspa_validation: "unverified".to_string(),
+            aspa_validation: "unknown".to_string(),
             // 2026-01-02 03:04:05 UTC
             rejected_at_unix_ns: 1_767_323_045_000_000_000,
             ..Default::default()
@@ -4287,7 +4287,7 @@ mod tests {
         assert_eq!(json["reject_reason"], "policy_reject");
         assert_eq!(json["reject_reason_detail"], "customer-in");
         assert_eq!(json["rpki_validation"], "not_found");
-        assert_eq!(json["aspa_validation"], "unverified");
+        assert_eq!(json["aspa_validation"], "unknown");
         assert_eq!(
             json["bgp"]["as_path"],
             serde_json::json!(["65020", "65030", "65031"])

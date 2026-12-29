@@ -52,6 +52,10 @@ rustbgpd --check --strict rs.toml
 rbgp policy check hygiene.rpol
 ```
 
+The starter already rejects ASPA-invalid paths. For observation first,
+[remove that one policy from the chain](#mark-then-reject-aspa-invalid-paths)
+before starting.
+
 Edit `rs.toml` for your ASN, router ID, RTR cache, and member addresses. Run
 the daemon in one terminal as the deployment guide's `rustbgpd` service user
 with a writable state directory and permission for port 179 (see
@@ -267,6 +271,51 @@ If no invalid route may pass at all, block the members' TCP port 179 until the
 cache is ready. A member without Route Refresh keeps its earlier result until it
 announces the route again or reconnects, unless you set
 [`local_revalidation`](../reference/configuration.md#local-re-evaluation-rfc-9324).
+
+### Mark, then reject ASPA-invalid paths
+
+1. **Mark locally.** In the starter's `rs.toml`, remove just the
+   `"ixp-hygiene",` line from `[policy] import_chain`. In the shipped
+   `hygiene.rpol` that policy only rejects ASPA-invalid paths. Keep the
+   other filters and leave `[rpki] rank_by_validation` off. If you have
+   customized the policy, disable only the `reject-aspa-invalid` term.
+   The daemon marks routes with `aspa_state` without adding a community
+   that would go to members.
+2. **Check the source.** Set `[[rpki.cache_servers]] address` to an RTR v2
+   listener. Keep `role = "route_server"` and `route_server_client = true`
+   on each member. Check and start as in [Quickstart](#quickstart).
+   Changing `[rpki]` on a running daemon requires a restart.
+   Run `rbgp --json rpki caches`: look for `connected: true`,
+   `accepted.protocol_version` of `2` and the expected `accepted.aspa_count`.
+   A v1 cache can have VRPs but no ASPAs. A direct path can still be
+   `valid` with [no provider records](../reference/aspa-conformance.md#cache-state-and-verdicts).
+3. **Inspect before refusing.** For member AS 64501, use the commands below.
+   Substitute the prefix and path from the first command. Check that the
+   failing customer's provider list excludes the next AS toward the member.
+   In this two-AS example the customer is AS 64510. A lone `0`
+   means no providers. Do not reject `unknown` for lack of coverage.
+
+   ```bash
+   rbgp --json rib received 198.51.100.2 --aspa-state invalid
+   rbgp rib --prefix PREFIX --explain
+   rbgp rpki aspa 64510
+   rbgp rpki verify-path --role route_server --neighbor-asn 64501 "64501 64510"
+   ```
+
+4. **Reject.** Restore `"ixp-hygiene",` after `"reject-rpki-invalid",`
+   in the import chain. Check any member-specific chain overrides too.
+   Run `rustbgpd --check --strict rs.toml`, then `rbgp reload`. Verify the
+   member replayed its routes or that you retained pre-policy input.
+   If neither is available, arrange a session reset. Check
+   `rbgp rib received 198.51.100.2 --rejected` for `policy_reject`,
+   `ixp-hygiene:reject-aspa-invalid` and `invalid`. Confirm the path no
+   longer appears in the accepted view. To revert, remove the same chain
+   entry, reload and verify replay again.
+
+For later cache changes, see [local re-evaluation](../reference/configuration.md#local-re-evaluation-rfc-9324)
+and its retention limits. A disconnect does not immediately remove the
+cache's records. On expiry, paths can become `unknown` and pass the deny
+rule again.
 
 <a id="member-set-control-communities-rfc-7947-232--rfc-8195"></a>
 ## Member-set control communities

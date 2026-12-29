@@ -91,7 +91,7 @@ column names the receipt to re-check against the new text.
 |---|---------|-------------|--------|-------------|----------|
 | 1 | §5.1 | Checks that precede ASPA validation when implemented: RFC 9774 treat-as-withdraw for AS_SET / AS_CONFED_SET in AS_PATH or AS4_PATH; the RFC 4271 §6.3 match of the most recently added AS with the neighbor ASN, with the transparent IX route-server exception (RFC 7947) | Implemented | AS_SET / AS_CONFED_SET in AS_PATH or AS4_PATH draws RFC 7606 treat-as-withdraw in the revised inbound decoder on every session and family. The neighbor-AS check is enforced on eligible eBGP IPv4/IPv6-unicast UPDATEs even with no BGP Role configured, before policy or cache state can influence the disposition. The exemption applies only when this speaker has the local `route_server_client` Role; `route_server_client = true` identifies a remote member and remains checked. An RFC 6793 OLD peer is checked against the reconstructed effective AS_PATH, not exempted. Only a peer whose OPEN carries AS_TRANS (23456) without the 4-octet AS capability is checked against the received two-octet AS_PATH, and validation treats its neighbor ASN as unknown. | RFC 9774 segment inspection in `crates/wire/src/attribute.rs` and [RFC 9774 notes](rfc-notes.md#rfc-9774--as_set--as_confed_set-deprecation) · `aspa_first_as_mismatch` in `crates/transport/src/session/inbound.rs` · `crates/transport/src/session/tests/rpki_aspa.rs` · [ADR-0049](../adr/0049-aspa-verification.md) 2026-08-19 and 2026-12-12 amendments |
 | 2 | §5.2–§5.3 | Provider authorization over the Union SPAS | Implemented | Within a cache, an announcement replaces the provider set. Across caches, rustbgpd takes the union and drops AS 0 if any nonzero provider exists. For example, `[0]` and `[65000]` yield `[65000]` in both validation and `rbgp rpki aspa`. A lone `[0]` still means no providers. | `crates/rpki/src/aspa.rs` |
-| 3 | §5.5/§5.6 preamble | Path preparation: AS4_PATH reconstruction, consecutive-duplicate compression, AS_SET makes the path unverifiable (Invalid), empty AS_PATH Invalid, single-hop Valid | Implemented | `compress_as_path` flattens segments and removes consecutive duplicates, returns Invalid on any AS_SET; validation runs on the post-reconstruction effective path. | `crates/rpki/src/aspa_verify.rs` · reconstruction in `crates/transport/src/session/inbound.rs` |
+| 3 | §5, §5.2, §5.5–5.6 | Path preparation: AS4_PATH reconstruction, consecutive-duplicate compression, AS_SET or empty AS_PATH Invalid, single-hop Valid after the first-AS check | Implemented | `compress_as_path` flattens segments and removes consecutive duplicates, returns Invalid on any AS_SET; validation runs on the post-reconstruction effective path. | `crates/rpki/src/aspa_verify.rs` · reconstruction in `crates/transport/src/session/inbound.rs` |
 | 4 | §5.4 | Up-ramp / down-ramp bounds computation | Implemented | Downstream validation computes `max_up_ramp` / `min_up_ramp` / `max_down_ramp` / `min_down_ramp` directly per §5.4. Upstream uses the equivalent pairwise walk; the equivalence to the §5.4 bounds form is exhaustively verified by a 69,210-case synthetic corpus with a bounds-checker reference implementation kept in-tree as a regression oracle, and proved for every path in the Lean model. | `spike_bounds_equivalence_on_synthetic_corpus` in `crates/rpki/src/aspa_verify.rs` · [Lean model](../../formal/aspa/README.md), a local check of §5.2–§5.6, not a CI gate |
 | 5 | §5.5 | Upstream validation (routes from customers, lateral peers, RS, RS-clients); step 2 exempts the neighbor-AS match only on an eBGP session where the receiving router acts as an RS-client | Implemented | Full procedure. Step 2 exempts the neighbor-AS check only when this receiving speaker has the local `route_server_client` Role; eBGP sessions with any other role, with no configured role, or with `route_server_client = true` (remote member) remain checked. Outcomes pinned by unit tests including role/roleless cases and an offline subset of the NIST-BRIO ASPA demo corpus (b7.1.2), and end-to-end against FRR with an RTR v2 cache. | `validation_context` and `verify_upstream_with_context_detailed` in `crates/rpki/src/aspa_verify.rs` · `aspa_first_as_mismatch` in `crates/transport/src/session/inbound.rs` · `aspa_validation_context_exempts_only_local_route_server_client_role`, `aspa_first_as_mismatch_enforced_without_configured_role`, `aspa_first_as_mismatch_exempts_local_route_server_client_role` in `crates/transport/src/session/tests/rpki_aspa.rs` · M27 row in [interop.md](../interop.md) |
 | 6 | §5.6 | Downstream validation (routes from providers) | Implemented | Selected when the local BGP Role is `customer`; §5.4 bounds evaluation with the downstream Invalid/Unknown/Valid inequalities. Proven end-to-end: downstream-Valid and downstream-Invalid verdicts asserted over gRPC in a containerlab topology. | `verify_downstream_detailed` in `crates/rpki/src/aspa_verify.rs` · M59 row in [interop.md](../interop.md) |
@@ -103,6 +103,29 @@ column names the receipt to re-check against the new text.
 | 12 | — (§6.6 until -28) | Causes of Invalid AS_PATH logged: a SHOULD until -28, whose section -29 removed | Implemented | The verifier retains the first proven Not Provider+ hop; first-AS failures log structured warnings; an ASPA cache refresh emits one bounded top-eight Invalid summary; per-route ASPA state and the invalid hop are retained in the rejected-routes store, queryable via `ListRejectedRoutes` / `rbgp rib received <peer> --rejected`. | `verify_detailed` in `crates/rpki/src/aspa_verify.rs` · `crates/transport/src/session/rejected_routes.rs` · rejection table in [operations.md](operations.md) |
 | 13 | Appendix B.2 (§8.4 until -29) | OTC complements ASPA: RECOMMENDED until -29, informative since -30 | Implemented | RFC 9234 Only-to-Customer attribute handling ships alongside Roles. | [ADR-0071](../adr/0071-bgp-roles-otc.md) |
 | 14 | §4, §6.5 | ASPA registration (including RFC 5065 AS Confederation Identifier as CAS) and AS-migration guidance | Not applicable | Operator/CA-side process recommendations with no router implementation requirement. | — |
+
+### Cache state and verdicts
+
+`unknown` is a path verdict, not a cache health check. For an eBGP unicast
+route that passes the checks before ASPA:
+
+| Cache state | What import policy and the RIB see |
+|---|---|
+| No cache configured, or no transfer accepted yet | `unknown`, even for a direct path |
+| Only RTR v1, or v2 with no ASPAs, after End of Data | An empty table. A single AS after removing prepends is `valid`. Upstream paths with more ASes are `unknown`. Downstream, two ASes are also `valid`: the two ramps meet without an attestation. Longer paths are `unknown`. |
+| Ordinary disconnect or reconnect | The last complete contribution stays in use until replacement or expiry. A partial transfer never replaces it. |
+| Replacement, expiry or flush | Recheck against the remaining union. A v1 replacement removes that cache's ASPAs. If no records remain, the table is empty, not uninitialized. |
+
+Only RTR v2 carries ASPA records. Check `rbgp --json rpki caches` for
+`connected` and the last `accepted` transfer's `protocol_version`,
+`aspa_count`, `age_seconds` and `effective_expire_seconds`. The ASPA count
+is the number of customer ASNs, not the number of valid routes.
+
+Section 6.2 excludes sessions inside a confederation. rustbgpd does not
+implement confederation membership. In `AS_PATH`, an `AS_CONFED_SEQUENCE`
+is malformed; in `AS4_PATH`, it is removed before reconstruction.
+`AS_CONFED_SET` in either attribute triggers
+[treat-as-withdraw](rfc-notes.md#rfc-9774--as_set--as_confed_set-deprecation).
 
 ### Received path and import policy
 
@@ -192,7 +215,8 @@ apply before the daemon can exclude Invalid routes by default. The
 penalty that `[rpki] rank_by_validation` enables is local: an Invalid
 path selected elsewhere and learned over iBGP arrives as Unknown.
 
-## ASPA transport over RTR v2 (draft-ietf-sidrops-8210bis-31)
+<a id="aspa-transport-over-rtr-v2-draft-ietf-sidrops-8210bis-31"></a>
+## ASPA transport over RTR v2 (draft-ietf-sidrops-8210bis-32)
 
 | # | Requirement | Status | What exists | Evidence |
 |---|-------------|--------|-------------|----------|
@@ -286,14 +310,10 @@ means:
   upstream/downstream verification on eBGP IPv4/IPv6-unicast ingress,
   with the first-AS precondition, local RS-client-role exemption,
   and iBGP exclusion described above.
-- **Operator-controlled enforcement.** Deploy in observation first:
-  ASPA states are visible per route over gRPC and the CLI, in
-  telemetry (`bgp_aspa_records`,
-  `bgp_validation_import_refreshes_total`), and in the
-  looking-glass filtered view via reject-reason detail. Tag with
-  communities or shift preference through policy next, and move to
-  `match_aspa_validation = "invalid"` deny once ASPA object coverage
-  among your members is understood. Check for the
+- **Operator-controlled enforcement.** [Observe before rejecting](../cookbook/route-server.md#mark-then-reject-aspa-invalid-paths).
+  The CLI and gRPC show per-route verdicts. `bgp_aspa_records` counts merged
+  customers and `bgp_validation_import_refreshes_total` counts re-evaluation
+  work, not verdicts. Check for the
   `route source context table is full` warning and verify that peers can
   replay routes when local retention is unavailable.
 - **An honest §5.7 boundary.** Default rejection enforcement and the

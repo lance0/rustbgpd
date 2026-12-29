@@ -3951,11 +3951,11 @@ impl PeerSession {
         // Compute ASPA state once per UPDATE for the IPv4-unicast body NLRI
         // surface. Other families compute their own state inside the
         // MP_REACH_NLRI handling below — draft-ietf-sidrops-aspa-
-        // verification-27 §6.2 limits verification to IPv4/IPv6 unicast,
+        // verification-34 §6.2 limits validation to IPv4/IPv6 unicast,
         // and `ValidationSnapshot::validate_aspa` returns `Unknown` for
         // every other family.
         //
-        // draft v27 §5.4 step 2 also requires the most-recent AS in `AS_PATH`
+        // Sections 5.5 and 5.6 require the most recent AS in `AS_PATH`
         // to equal the negotiated neighbor ASN, with a transparent-route-
         // server-client exception. The context carries the neighbor ASN
         // unless the peer is known only as AS_TRANS; a configured role selects
@@ -3969,9 +3969,8 @@ impl PeerSession {
                 .and_then(|times| times.get(&(prefix, path_id)).copied())
                 .unwrap_or(now_received_at)
         };
-        // ASPA is an edge-ingress signal. Draft -27 §6.2 says applying it to
-        // iBGP is NOT RECOMMENDED, so rustbgpd deliberately presents Unknown
-        // to import policy and stores Unknown for every iBGP unicast route.
+        // Section 6.2 excludes iBGP. Import policy and the RIB both see
+        // Unknown on these sessions.
         let validate_aspa = |family| {
             if !is_ebgp {
                 return rustbgpd_rpki::AspaVerificationResult {
@@ -4280,7 +4279,7 @@ impl PeerSession {
                         denied_mp.reject(mp);
                         continue;
                     }
-                    // ASPA state for this MP_REACH family. Per draft v27 §6.2,
+                    // ASPA state for this MP_REACH family. Per §6.2,
                     // `ValidationSnapshot::validate_aspa` returns `Unknown` for
                     // anything outside IPv4/IPv6 unicast — so FlowSpec and
                     // EVPN announcements below propagate `Unknown` even when

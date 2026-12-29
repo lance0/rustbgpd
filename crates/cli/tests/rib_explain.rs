@@ -739,6 +739,7 @@ async fn explain_says_when_selection_ignores_validation_state() {
         (Some(false), ("invalid", "unknown"), false),
         (Some(true), ("valid", "unknown"), false),
         (None, ("valid", "unknown"), false),
+        (None, ("invalid", ""), false),
     ] {
         *server.state.explain_best_path_response.lock().await =
             Some(proto::ExplainBestPathResponse {
@@ -774,6 +775,13 @@ async fn explain_says_when_selection_ignores_validation_state() {
                 );
             } else {
                 assert_eq!(text.contains("rank_by_validation is off"), noted, "{text}");
+                let (winner, candidate) = text.split_once("192.0.2.2").unwrap();
+                assert!(winner.contains("ASPA unknown"), "{text}");
+                if other.1.is_empty() {
+                    assert!(!candidate.contains("ASPA"), "{text}");
+                } else {
+                    assert!(candidate.contains(&format!("ASPA {}", other.1)), "{text}");
+                }
             }
         }
     }
