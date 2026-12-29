@@ -25,9 +25,11 @@ Compose project, `rustbgpd-lab-quickstart`, with separate containers and state.
 Run one instance of this lab at a time.
 
 If another process on the host already uses loopback port 50051 or 9179, change
-only the host side of those `ports:` entries in
-`examples/docker-compose/docker-compose.yml` (for example `15051:50051`). The
-commands in this lab run inside the containers and still use 50051 and 9179.
+only the host port of those `ports:` entries in
+`examples/docker-compose/docker-compose.yml`, for example to
+`127.0.0.1:15051:50051`. Keep the `127.0.0.1:` part: without it, other machines
+can reach the API, and the token of this lab is public. The commands in this
+lab run inside the containers and still use 50051 and 9179.
 
 ```bash
 just lab quickstart up

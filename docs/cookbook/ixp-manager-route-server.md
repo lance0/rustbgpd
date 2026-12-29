@@ -583,14 +583,35 @@ replays a pending callback.
 | 6 | one durable `updated` or release callback is still pending — retry only that with `resume` |
 
 These failures exit 2, change nothing and leave no fence: a paused router
-(`pause_updates = 1`), a wrong API key, an update lock that somebody else holds,
-and a damaged `gen-config` answer.
+(`pause_updates = 1`), a wrong API key, and an update lock that somebody else
+holds. A damaged `gen-config` answer or a refused candidate also changes
+nothing, but the helper already holds the update lock and has to release it. If
+IXP Manager accepts the release, the helper exits 2 and leaves no fence.
+Otherwise it exits 6 and keeps the fence until `resume`, shown below, delivers
+the release.
 
 If IXP Manager or its TLS proxy does not answer the lock request, the helper
 exits 5 and leaves the fence, because it can't know whether IXP Manager took the
 lock. The daemon keeps running with its configuration. When IXP Manager is back,
-run `rs-config-render recover release-lock --rolled-back --apply` and then
-`rs-config-render recover clear --apply`.
+release the lock and then clear the fence:
+
+```console
+sudo -u rustbgpd /usr/bin/rs-config-render recover release-lock --rolled-back \
+  --ixp-origin https://ixp.example.net --router-handle rs1-ipv4 \
+  --api-key-file /var/lib/rustbgpd/ixp-manager/api-key \
+  --runtime-state-dir /var/lib/rustbgpd/rs1-ipv4 \
+  --state-dir /var/lib/rustbgpd/rs1-ipv4/activation \
+  --host-state-dir /var/lib/rustbgpd/ixp-manager-host \
+  --rbgp-addr unix:///var/lib/rustbgpd/rs1-ipv4/grpc.sock --apply
+sudo -u rustbgpd /usr/bin/rs-config-render recover clear \
+  --router-handle rs1-ipv4 \
+  --runtime-state-dir /var/lib/rustbgpd/rs1-ipv4 \
+  --state-dir /var/lib/rustbgpd/rs1-ipv4/activation \
+  --host-state-dir /var/lib/rustbgpd/ixp-manager-host \
+  --rbgp-addr unix:///var/lib/rustbgpd/rs1-ipv4/grpc.sock --apply
+```
+
+After exit 6, deliver the pending callback:
 
 ```console
 sudo -u rustbgpd /usr/bin/rs-config-render ixp-manager-lifecycle resume \

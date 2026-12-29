@@ -130,8 +130,9 @@ Preferred posture:
     negotiated P-384.
   - A client that supports neither group, or only TLS 1.2, fails the
     handshake with a `handshake_failure` or `protocol_version` alert. The
-    daemon logs the refusal and counts it in
-    `bgp_grpc_tls_handshake_failures_total{reason="tls_error"}`.
+    daemon logs the refusal (`NoKxGroupsInCommon`) and counts it in
+    `bgp_grpc_tls_handshake_failures_total{reason="tls_error"}`. Python clients
+    need grpcio 1.83 or newer: 1.82.3 and 1.80.0 offer neither group by default.
   - The `grpc_tls_client_certificate` log event carries the negotiated
     `key_exchange_group` of each accepted connection, so a log search shows
     which clients still use P-384.

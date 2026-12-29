@@ -450,10 +450,11 @@ are accepted:
   rules is rejected by both daemons, but rustbgpd reports
   `rs-hygiene:reject-v4-len-outside-window`,
   `rs-hygiene:reject-v6-len-outside-window`, or
-  `rs-hygiene:reject-rpki-invalid` where BIRD tags IRR cause `12`.
+  `rs-hygiene:reject-rpki-invalid` where BIRD tags the IRR cause: `9` for an
+  origin AS or `12` for a prefix that is not in the client's AS-SETs.
 - **Retention cap and `AS_SET`:** `[policy.reject_retention]` keeps up to
   1,024 rejected routes per peer by default and reports any overflow in
-  `evictions_since_reset`; raise `max_routes_per_peer` if a large member
+  `evictions_since_reset`; raise `capacity` if a large member
   triggers bulk rejections (for example, a `never_via_route_servers`
   match). Routes withdrawn at decode for carrying an `AS_SET` (RFC 9774)
   also appear here as `treat_as_withdraw`, whereas BIRD counts them as

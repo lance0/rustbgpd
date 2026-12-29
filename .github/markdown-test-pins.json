@@ -7,7 +7,7 @@
     "crates/mrt/README.md": ["crates/mrt/src/codec.rs"],
     "crates/rpki/README.md": ["crates/rpki/src/rtr_client.rs"],
     "crates/transport/README.md": ["crates/transport/src/session/tests/reject_retention.rs"],
-    "crates/wire/README.md": ["crates/wire/tests/readme_contract.rs"],
+    "crates/wire/README.md": ["crates/wire/src/lib.rs", "crates/wire/tests/readme_contract.rs"],
     "docs/adr/0118-presence-preserving-runtime-neighbor-create.md": ["crates/api/src/neighbor_service.rs"],
     "docs/adr/README.md": ["crates/api/src/neighbor_service.rs"],
     "docs/benchmarks.md": ["crates/rib/src/loc_rib.rs"],

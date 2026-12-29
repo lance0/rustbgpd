@@ -262,9 +262,12 @@ Check these differences before copying the old policy:
 - FRR 10.7.1 ignores route-map attribute changes on reflected routes
   unless `bgp route-reflector allow-outbound-policy` is set, so omit
   those changes in rustbgpd if the old map only filtered routes.
-- If FRR disabled client-to-client reflection, tag client routes on
-  import and deny that tag on export to clients because rustbgpd has
-  no equivalent switch.
+- If FRR disabled client-to-client reflection, use a community instead,
+  because rustbgpd has no equivalent switch. Add it to client routes on
+  import and deny it on export to clients. Use a different community on
+  each reflector, or remove it on export to the other reflectors.
+  Otherwise clients lose the routes that another reflector tagged and
+  sent over a non-client session, which FRR still reflects to them.
 - For FRR `addpath-tx-best-selected 1`, set `send = true` and
   `send_max = 2` to allow the best path and one alternative.
 - GoBGP 4.12.0 can leave a send slot empty when it filters the preferred

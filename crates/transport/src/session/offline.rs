@@ -7,7 +7,7 @@
 //! No socket is opened and nothing outlives the harness. Every check, and
 //! every check added later, therefore applies here without a change.
 
-use super::inbound::{mp_reach_announced_count, raw_mp_reach_encodes_nlri};
+use super::inbound::mp_reach_announced_count;
 use super::{
     Action, Afi, BgpMetrics, Capability, Event, HashMap, HashSet, Ipv4Addr, PATH_CAP_FAMILIES,
     PathAttribute, PeerCommand, PeerSession, PolicyChain, Prefix, RibUpdate, Safi, Session,
@@ -132,9 +132,8 @@ impl NamedRoutes {
                 }
                 // The decoder drops NLRI types it does not know.
                 PathAttribute::MpReachNlri(mp) => {
-                    named.ignored += mp_reach_announced_count(mp).max(usize::from(
-                        raw_mp_reach_encodes_nlri(&update.path_attributes),
-                    ));
+                    named.ignored += mp_reach_announced_count(mp)
+                        .max(usize::from(update.mp_reach_encodes_nlri()));
                 }
                 PathAttribute::MpUnreachNlri(mp) if families.contains(&(mp.afi, mp.safi)) => {
                     let routes = mp.withdrawn.iter();

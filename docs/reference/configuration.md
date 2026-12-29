@@ -870,7 +870,7 @@ Changing the paths requires a restart.
 | `address`    | string | yes*     | --      | Bind IP literal and port, e.g. `[::1]:50051` (required when `enabled = true`) |
 | `max_tier`   | string | no       | `"operator_only"` | ADR-0064 per-method listener cap: `read`, `sensitive_read`, `mutating`, or `operator_only` |
 | `token_file` | string | conditional | --      | Bearer token file. Required unless native mTLS is configured; see [credential file permissions](#grpc-credential-file-permissions) |
-| `principal`  | string | conditional | --      | Stable ADR-0064 audit principal label. Required with `token_file`, and needs a `[security.grpc.roles]` entry |
+| `principal`  | string | conditional | --      | Stable ADR-0064 audit principal label. Required with `token_file` on a listener without mTLS, and needs a `[security.grpc.roles]` entry. Refused with mTLS, where the client certificate supplies the principal |
 | `tls_cert_file` | string | no   | --      | PEM-encoded server certificate (mTLS — requires the two siblings below) |
 | `tls_key_file`  | string | no   | --      | PEM-encoded server private key |
 | `tls_client_ca_file` | string | no | --   | PEM-encoded CA bundle that must sign every client certificate |
@@ -5270,13 +5270,18 @@ dataset swap, and then observes them again. A definition that it neither
 edited nor published a condition dataset for keeps its current state. A
 dataset swap read by an `advertise_policy` re-evaluates the attached neighbors' exports;
 one read by a `condition_policy` re-observes the condition under
-`settle_time`. The exception is a reload that also changes the policy,
-conditional advertisements, export settings, or inbound prefix limits of a
-neighbor that reads a changed dataset, or that removes or replaces a neighbor
-whose conditional advertisement reads one: every condition whose
-`condition_policy` or
-`advertise_policy` reads any dataset changed in that reload is then evaluated
-at once, on every neighbor, and a `settle_time` already running for it ends.
+`settle_time`. The exception is a reload that also does one of these:
+
+- changes the policy, conditional advertisements, or export settings of a
+  neighbor that reads a changed dataset;
+- changes the inbound prefix limits of a neighbor whose import policy reads a
+  changed dataset;
+- removes or replaces a neighbor whose conditional advertisement reads a
+  changed dataset.
+
+Every condition whose `condition_policy` or `advertise_policy` reads any dataset
+changed in that reload is then evaluated at once, on every neighbor, and a
+`settle_time` already running for it ends.
 To keep the delay, change the datasets and the policy in two separate reloads.
 
 Differences from FRR's `advertise-map`: conditions are event-driven rather

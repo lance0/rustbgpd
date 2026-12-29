@@ -1585,7 +1585,7 @@ metadata:
   name: rustbgpd
 spec:
   replicas: 1
-  strategy: {type: Recreate}   # never two daemons with one router ID
+  strategy: {type: Recreate}   # an update stops the old pod first; see Pod replacement
   selector:
     matchLabels: {app: rustbgpd}
   template:
@@ -1767,9 +1767,20 @@ reverted or adopted from its durable state on the next start (see
 [settlement-watchdog.md](settlement-watchdog.md)). On clusters older than
 1.25, the pod-level value applies to liveness kills as well.
 
-**Pod replacement.** With `strategy: Recreate`, Kubernetes stops the old pod
-before it starts the new one. Do not use the default rolling update: it runs the
-old and the new daemon side by side with the same router ID.
+**Pod replacement.** With `strategy: Recreate`, an update of the Deployment
+stops the old pod before it starts the new one. Do not use the default rolling
+update: it runs the old and the new daemon side by side with the same router ID.
+
+`Recreate` covers updates only. If you delete the pod by hand, Kubernetes
+[creates the replacement at once](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#recreate-deployment),
+while the old daemon can still be shutting down for up to the 32-minute grace
+period. To replace the pod without an update, stop it and wait until it is gone:
+
+```bash
+kubectl scale deployment/rustbgpd --replicas=0
+kubectl wait --for=delete pod -l app=rustbgpd --timeout=33m
+kubectl scale deployment/rustbgpd --replicas=1
+```
 
 A clean stop sends a Cease and, with Graceful Restart, writes
 `gr-restart.toml` to the state directory. A container restart inside the pod
@@ -2180,9 +2191,9 @@ Tested client-side commands for BGP key rotation:
   - Juniper cJunos Evolved 25.2R1.8-EVO: `set protocols bgp group <group> authentication-key <new>` (then `commit`)
   - FRR 10.7.1: `neighbor <addr> password <new>`
 - **TCP-AO planned rotation with Juniper cJunos Evolved 25.2R1.8-EVO** (`hmac-sha-1-96` matching `hmac(sha1)`, with `send-id`/`recv-id` reversed relative to rustbgpd):
-  1. Add the successor key with a future `start-time` (receive-only) on Junos (`set security authentication-key-chains key-chain <chain> key <new> secret <secret> start-time <future> algorithm ao ao-attribute send-id <peer-send> recv-id <peer-recv> cryptographic-algorithm hmac-sha-1-96 tcp-ao-option enabled`) and as a non-preferred key on rustbgpd, then reload.
-  2. Mark the old key `deprecated = true` and the successor `preferred = true` on rustbgpd and reload (phase enters `awaiting_peer`). On Junos, move the successor's `start-time` into the past after the old key's `start-time` (`set security authentication-key-chains key-chain <chain> key <new> start-time <past-after-old>`) and commit. Once BGP traffic uses the new key, repeat the identical reload on rustbgpd and wait for `idle` with matching desired and applied generations.
-  3. Delete the old key on rustbgpd with a reload and on Junos (`delete security authentication-key-chains key-chain <chain> key <old>`). In testing, the session stayed Established with zero flaps across all three steps.
+  1. Add the successor key with a future `start-time` (receive-only) on Junos (`set security authentication-key-chains key-chain <chain> key <new> secret <secret> start-time <future> algorithm ao ao-attribute send-id <peer-send> recv-id <peer-recv> cryptographic-algorithm hmac-sha-1-96 tcp-ao-option enabled`, then `commit`). Add it as a non-preferred key on rustbgpd and reload.
+  2. On rustbgpd, remove `preferred = true` from the old key if it has it, mark that key `deprecated = true` and the successor `preferred = true`, and reload. A key that is both preferred and deprecated is refused (phase enters `awaiting_peer`). On Junos, move the successor's `start-time` into the past after the old key's `start-time` (`set security authentication-key-chains key-chain <chain> key <new> start-time <past-after-old>`) and commit. Once BGP traffic uses the new key, repeat the identical reload on rustbgpd and wait for `idle` with matching desired and applied generations.
+  3. Delete the old key on rustbgpd and reload, and delete it on Junos (`delete security authentication-key-chains key-chain <chain> key <old>`, then `commit`). In testing, the session stayed Established with zero flaps across all three steps.
 
 For a CA change, first trust both roots on each side that checks the
 changing certificates. Reload the server and rebuild client channels.

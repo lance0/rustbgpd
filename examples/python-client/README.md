@@ -84,9 +84,12 @@ explicit and greppable.
 
 Native mTLS negotiates TLS 1.3 only, with the `X25519MLKEM768` hybrid
 key-exchange group preferred and P-384 as the only classical group; protocol
-versions, groups and cipher suites have no configuration overrides. grpcio
-1.86.1 negotiated the hybrid group with this listener; a build without ML-KEM
-support negotiates P-384.
+versions, groups and cipher suites have no configuration overrides. Use grpcio
+1.83 or newer, which
+[offers the hybrid group by default](https://github.com/grpc/grpc/releases/tag/v1.83.0);
+1.83.0 and 1.86.1 connected to this listener. 1.82.3 and 1.80.0 failed with
+`SSLV3_ALERT_HANDSHAKE_FAILURE`, and the daemon logged `NoKxGroupsInCommon`.
+Other TLS 1.3 clients without ML-KEM support can connect if they offer P-384.
 A trusted certificate can complete TLS even without a mapped principal, but
 its RPCs then receive `PERMISSION_DENIED` from role authorization.
 
