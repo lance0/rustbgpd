@@ -45,10 +45,11 @@ def expected(s):
     targets = defaultdict(list)
     distance = {}
     for i in s.peers:
-        if i in s.down:
+        if i in s.down and i not in s.restarting:
             continue
-        for f in families(i):
-            targets[f].append(i)
+        if i not in s.down:
+            for f in families(i):
+                targets[f].append(i)
         for (f, key, pid), attrs in s.sent[i].items():
             if accepted(s, i, f, key, attrs):
                 groups[f, key].append((i, pid, attrs))

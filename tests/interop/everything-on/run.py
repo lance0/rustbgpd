@@ -35,14 +35,19 @@ def wait(check, seconds=15):
 
 
 class Lab:
-    def __init__(self, args, root):
+    peer_type = Peer
+    collector_type = BMP
+
+    def __init__(self, args, root, peers=None):
         self.args = args
         self.path = root / 'daemon.toml'
-        n = 60 if args.full else 12
+        if peers is None:
+            peers = range(1, 61 if args.full else 13)
         # Linux loopback /8: simultaneous workers cannot race for a released ephemeral port.
         host = str(IPv4Address(0x7f800000 + os.getpid()))
         self.s = s = SimpleNamespace(root=root, grpc=root / 'api.sock', host=host, bgp=1179, metrics=9179,
-            bmp=11019, rtr=(3323, 3324), n=n, peers=range(1, n + 1), down=set(),
+            bmp=11019, rtr=(3323, 3324), n=len(peers), peers=peers, down=set(), removed=set(),
+            monitors=[['rib_in_pre']], retain=False, restarting=set(),
             policy=False, blocked=False, limit=False, invalid=False, drain=False, local=False)
         s.sent = {i: {} for i in s.peers}
         populate(s, 50000 if args.full else 4)
@@ -57,7 +62,7 @@ class Lab:
         self.actual[i] = Counter()
 
     def connect(self, i, restarting=False):
-        p = self.peers[i] = Peer(self.s, i, restarting=restarting)
+        p = self.peers[i] = self.peer_type(self.s, i, restarting=restarting)
         p.send(self.s.sent[i])
         p.eor()
 
@@ -70,7 +75,7 @@ class Lab:
         self.path.write_text(config(s))
         self.reload_at = 0
         self.table, self.actual = {}, {}
-        self.bmp = BMP(s)
+        self.bmp = self.collector_type(s)
         self.resources.callback(self.bmp.close)
         self.proc = subprocess.Popen([self.args.daemon, self.path], stdout=self.log, stderr=self.log,
             env=dict(os.environ, TOKIO_WORKER_THREADS='4', RUST_LOG='warn'))
@@ -85,9 +90,7 @@ class Lab:
         # The UDS can serve an empty snapshot before static neighbors register.
         listing = rpc.NeighborServiceStub(s.channel).ListNeighbors
         wait(lambda: len(listing(pb.ListNeighborsRequest(), timeout=5).neighbors) == s.n)
-        self.readers = Readers(s)
-        self.resources.callback(self.readers.close)
-        self.views = Views(s)
+        self.start_readers()
         wait(self.caches.check)
         for i in s.peers:
             self.forget(i)
@@ -95,6 +98,17 @@ class Lab:
         if getattr(self, 'reboot', False) and not self.peers[2].recovered:
             raise RuntimeError('planned restart OPEN lacks Restart State')
         self.reboot = True
+
+    def start_readers(self):
+        self.readers = Readers(self.s)
+        self.resources.callback(self.readers.close)
+        self.views = Views(self.s)
+
+    def check_views(self, out, loc):
+        if self.readers.check() and self.bmp.check() and self.views.check(out, loc):
+            return True
+        self.why = self.readers.why(), getattr(self.bmp, 'why', ''), self.views.why
+        return False
 
     def shutdown(self):
         self.proc.terminate()
@@ -122,13 +136,15 @@ class Lab:
                 if not key:
                     continue
                 k = (f, key, pid)
-                old = table.pop(k, None)
+                previous = table.pop(k, None)
+                old = row(f, key, previous) if previous else None
                 if old:
                     seen[old] -= 1
                     if not seen[old]:
                         del seen[old]
                 if attrs is not None:
-                    new = table[k] = row(f, key, attrs)
+                    table[k] = attrs
+                    new = row(f, key, attrs)
                     seen[new] += 1
                     if new not in self.out[i] and new not in after[i]:
                         self.transitions[i, 'announce', new] += 1
@@ -137,6 +153,7 @@ class Lab:
 
     def settle(self):
         out, loc = expected(self.s)
+        self.why = ''
         end = time.monotonic() + (90 if self.args.full else 12)
         while True:
             self.read(out)
@@ -148,8 +165,8 @@ class Lab:
                     if status.convergence.state == 'converged':
                         self.reload_at = 0
             bad = [i for i in self.s.peers if out[i] != self.actual[i]]
-            if not (bad or self.reload_at) and self.caches.check() and self.readers.check() and self.bmp.check():
-                if self.views.check(out, loc):
+            if not (bad or self.reload_at) and self.caches.check():
+                if self.check_views(out, loc):
                     self.read(out)
                     if self.actual == out:
                         self.out = out
@@ -158,8 +175,7 @@ class Lab:
                 for i in bad[:5]:
                     print('peer', i, 'missing', (out[i]-self.actual[i]).most_common(4),
                           'extra', (self.actual[i]-out[i]).most_common(4), flush=True)
-                raise TimeoutError((bad, self.reload_at, self.caches.check(), self.readers.why(),
-                                    self.bmp.check(), getattr(self.bmp, 'why', ''), self.views.why))
+                raise TimeoutError((bad, self.reload_at, self.caches.check(), self.why))
             time.sleep(.001)
 
     def rss(self):

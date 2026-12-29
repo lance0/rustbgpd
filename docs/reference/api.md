@@ -580,6 +580,10 @@ report the interface of the neighbor whose chain they count. Export rows
 keep the address and interface from the published export roster, so a later
 address change cannot relabel a captured counter.
 
+In a unicast `RouteEvent`, a withdrawal has an empty `peer_address`;
+`previous_peer_address` and `path_id` identify the withdrawn best path. On a
+best-path change, `path_id` identifies the new winner.
+
 EVPN route events retain both peers' interfaces when recorded, including after
 a neighbor moves or is deleted. Scoped event filters match that recorded
 identity; dataplane and BFD filters use the interface in their payload.

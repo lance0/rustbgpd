@@ -1,0 +1,235 @@
+"""From repo root: bash tests/interop/everything-on/run.sh --observers [--count 2000 --jobs 8]."""
+import argparse
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import random
+import signal
+import tempfile
+import time
+
+import grpc
+import rustbgpd_pb2 as pb
+import rustbgpd_pb2_grpc as rpc
+import wire
+from bmp_feed import BMP
+from caches import Caches
+from config_mix import config
+from events import Events
+from history import mutate
+from layout import ip
+from metrics import Metrics
+from mrt_feed import Mrt
+from run import Lab, wait
+from sessions_mix import Peer
+from tables import Tables
+
+
+class RecordedPeer(Peer):
+    def write(self, data):
+        super().write(data)
+        if data[18] == 2:
+            self.s.sent_updates[self.i] += 1
+        if self.i == 5:
+            self.s.frames.append(data)
+
+    def frame(self):
+        kind, body = super().frame()
+        if kind == 2:
+            self.s.outbound_updates[self.i] += 1
+        return kind, body
+
+    def close(self):
+        self.s.clean.discard(self.i)
+        super().close()
+
+
+class Observers(Lab):
+    peer_type = RecordedPeer
+    collector_type = BMP
+
+    def __init__(self, args, root):
+        super().__init__(args, root, (1, 2, 3, 4, 5, 6, 11, 12))
+        self.s.monitors = [['rib_in_pre', 'rib_out_post', 'loc_rib']] * 2
+        self.s.retain = True
+        self.frames = self.s.frames = []
+        self.points = 0
+
+    def connect(self, i, restarting=False):
+        super().connect(i, restarting)
+        self.s.sessions[i] += 1
+
+    def start_readers(self):
+        s = self.s
+        s.sessions = Counter()
+        s.sent_updates, s.outbound_updates, s.clean = Counter(), Counter(), set(s.peers)
+        self.tables = Tables(s)
+        self.events = Events(s)
+        self.resources.callback(self.events.close)
+        self.mrt = Mrt(s)
+        self.feeds = (self.bmp, self.events, Metrics(s), self.mrt)
+        self.bmp.start()
+
+    def check_views(self, out, loc):
+        try:
+            self.why = self.tables.compare(self)
+        except grpc.RpcError as error:
+            if error.code() not in (grpc.StatusCode.ABORTED, grpc.StatusCode.FAILED_PRECONDITION):
+                raise
+            self.why = error.details()
+        if self.why:
+            return False
+        for feed in self.feeds:
+            if not feed.check(self, self.tables.best, self.tables.received):
+                self.why = type(feed).__name__, feed.why
+                return False
+        self.points += 1
+        return True
+
+    def roster(self, remove):
+        s = self.s
+        if remove:
+            s.removed.add(4)
+            del s.sessions[4]
+        else:
+            s.removed.clear()
+        self.path.write_text(config(s))
+        self.reload_at = time.monotonic_ns() // 1000
+        self.proc.send_signal(signal.SIGHUP)
+        listing = rpc.NeighborServiceStub(s.channel).ListNeighbors
+        want = {ip(i) for i in s.peers if i not in s.removed}
+        wait(lambda: {n.config.address for n in listing(pb.ListNeighborsRequest(), timeout=5).neighbors} == want)
+        if not remove:
+            s.down.remove(4)
+            self.connect(4)
+
+    def update(self, i, entries, withdraw=False):
+        self.peers[i].send(entries, withdraw)
+        if withdraw:
+            for k in entries:
+                del self.s.sent[i][k]
+        else:
+            self.s.sent[i].update(entries)
+
+    def lag(self):
+        # Keep the ordinary watcher current while another subscriber stops reading.
+        self.events.start_slow()
+        for n in range(26):
+            attrs = dict(origin=0, path=[65400], med=n, lp=100, nh='2001:db8::11')
+            batch = {('v6', f'2001:db8:{x:x}::/64', 0): attrs for x in range(100, 484)}
+            self.update(11, batch, withdraw=n == 25)
+            self.settle()
+        self.events.finish_slow(self.tables.rib)
+        mutate(self, '19')
+        self.settle()
+
+    def run(self, seed):
+        rng = random.Random(seed)
+        blocks = [['announce', 'replace', 'withdraw'], ['v4', 'v4'], ['invalid', 'invalid'],
+                  ['policy', 'policy'], ['leave', 'return'], ['gr'], ['limit', 'cap', 'cap', 'limit'],
+                  ['notice', 'remove', 'add'], ['apply', 'rollback'], ['resume'], ['v6', 'v6']]
+        # Exercise the full matrix in the candidate run. Vary both the blocks
+        # and their order over longer runs; each seed starts with a fresh daemon.
+        if seed > 4:
+            blocks = rng.sample(blocks, 5)
+        if seed % 32 == 1:
+            blocks.append(['reconnect'])
+        if seed % 16 == 2:
+            blocks.append(['restart'])
+        blocks.extend([[str(rng.randint(3, 16))] for _ in range(4)])
+        rng.shuffle(blocks)
+        pid = rng.choice([0, 3, 4294967295])
+        key = ('v4', f'10.90.{rng.randrange(256)}.0/24', pid)
+        a = dict(origin=rng.randrange(3), nh='192.0.2.5', path=[65400, 65401], lp=100,
+                 med=0, comm=[65000 << 16 | rng.randrange(65536)], large=[[65000, seed, 0]],
+                 ext=['0002fde800000001'])
+        with ExitStack() as stack:
+            self.log = stack.enter_context((self.s.root / 'daemon.log').open('wb'))
+            self.caches = Caches(self.s)
+            stack.callback(self.caches.close)
+            stack.callback(self.stop)
+            self.start()
+            self.settle()
+            trace = []
+            try:
+                for block in blocks:
+                    for event in block:
+                        trace.append(event)
+                        if event in ('announce', 'replace', 'withdraw'):
+                            if event == 'replace':
+                                a = dict(a, med=rng.randint(1, 65535), large=[[65000, seed, 1]])
+                            self.update(5, {key: a}, event == 'withdraw')
+                        elif event == 'gr':
+                            self.peers.pop(2).close()
+                            self.forget(2)
+                            self.wait_down(2)
+                            self.s.down.add(2)
+                            self.s.restarting.add(2)
+                            self.settle()
+                            self.s.down.remove(2)
+                            self.s.restarting.remove(2)
+                            self.connect(2, restarting=True)
+                        elif event == 'notice':
+                            peer = self.peers.pop(4)
+                            peer.write(wire.msg(3, b'\x06\x02'))
+                            self.wait_down(4)
+                            peer.close()
+                            self.forget(4)
+                            self.s.down.add(4)
+                        elif event in ('remove', 'add'):
+                            self.roster(event == 'remove')
+                        elif event == 'reconnect':
+                            self.bmp.reconnect()
+                        elif event == 'resume':
+                            token = self.tables.cursor()
+                            self.events.disconnect()
+                            mutate(self, '18')
+                            wait(lambda: any(r.prefix == '10.18.0.0' for r in self.tables.rib.ListBestRoutes(
+                                pb.ListRoutesRequest(), timeout=5).routes))
+                            self.tables.expect_invalidated(token)
+                            self.events.resume()
+                        else:
+                            mutate(self, event)
+                        self.settle()
+                if seed == 1:
+                    trace.append('lag')
+                    self.lag()
+                self.mrt.check_updates(self)
+            except Exception:
+                print('failed seed', seed, ','.join(trace), flush=True)
+                raise
+        return self.points
+
+
+def run_one(args, seed):
+    with tempfile.TemporaryDirectory(prefix='observer-') as directory:
+        root = Path(directory)
+        try:
+            return Observers(args, root).run(seed)
+        except Exception as error:
+            log = root / 'daemon.log'
+            if log.exists():
+                print(seed, log.read_bytes()[-3000:].decode(errors='replace'), flush=True)
+            raise RuntimeError(f'seed {seed}: {error}') from error
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--daemon', default=os.getenv('RUSTBGPD_BIN', 'target/debug/rustbgpd'))
+    parser.add_argument('--seed', type=int, default=1)
+    parser.add_argument('--count', type=int, default=4)
+    parser.add_argument('--jobs', type=int, default=1)
+    parser.set_defaults(full=False)
+    args = parser.parse_args()
+    if min(args.seed, args.count, args.jobs) < 1:
+        parser.error('seed, count and jobs must be positive')
+    with ProcessPoolExecutor(args.jobs) as pool:
+        seeds = range(args.seed, args.seed + args.count)
+        points = 0
+        for count, n in enumerate(pool.map(run_one, [args] * args.count, seeds), 1):
+            points += n
+            if count % 100 == 0:
+                print('completed', count, 'histories', flush=True)
+    print(f'PASS observer histories={args.count} quiet_points={points} lag={int(1 in seeds)}')

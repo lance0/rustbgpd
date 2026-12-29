@@ -35,8 +35,9 @@ def populate(s, size):
     v6 = dict(origin=0, path=[65400], lp=100, nh='2001:db8::11')
     for x in range(1, size + 1):
         s.sent[11]['v6', f'2001:db8:{x:x}::/64', 0] = v6
-    special(s)
-    s.probes = {f: (i, key, a) for i in (5, 7, 9, 11) for key, a in s.sent[i].items()
+    if 7 in s.sent:
+        special(s)
+    s.probes = {f: (i, key, a) for i in (5, 7, 9, 11) if i in s.sent for key, a in s.sent[i].items()
                 if (f := key[0]) != 'v4' or i == 5}
 
 

@@ -12,4 +12,10 @@ uv pip install --quiet --python "$py" grpcio-tools==1.86.1
 export PYTHONPATH=$tmp:tests/interop/daemon-comparison
 "$py" -Bm grpc_tools.protoc -Iproto --python_out="$tmp" --grpc_python_out="$tmp" \
     proto/rustbgpd.proto proto/github.com/openconfig/gnmi/proto/{gnmi/gnmi,gnmi_ext/gnmi_ext}.proto
-"$py" -Bu tests/interop/everything-on/run.py "$@"
+if [[ ${1:-} == --observers ]]; then
+    shift
+    export PYTHONPATH=$PYTHONPATH:tests/interop/everything-on
+    "$py" -Bu tests/interop/observer-histories/observe.py "$@"
+else
+    "$py" -Bu tests/interop/everything-on/run.py "$@"
+fi
