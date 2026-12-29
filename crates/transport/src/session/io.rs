@@ -1493,6 +1493,8 @@ where
         socket.bind(&socket2::SockAddr::from(SocketAddr::new(local_address, 0)))?;
     }
 
+    crate::socket_opts::set_network_control(&socket, config.remote_addr);
+
     if let Some(ref password) = config.md5_password {
         crate::socket_opts::set_tcp_md5sig(&socket, config.remote_addr, password.as_ref())?;
         debug!(peer = %peer_label, "TCP MD5 authentication configured");

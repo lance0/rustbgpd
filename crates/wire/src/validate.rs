@@ -122,9 +122,10 @@ const MANDATORY_ATTRS: &[u8] = &[attr_type::ORIGIN, attr_type::AS_PATH];
 /// This is separate from decode (which is structural — "can I read these bytes?").
 /// Validation checks whether the attribute set is RFC-compliant for this UPDATE.
 ///
+/// The rules are the same on internal and external sessions.
+///
 /// `has_nlri` — true if the UPDATE carries announced prefixes (body or MP).
 /// `has_body_nlri` — true if the UPDATE carries IPv4 NLRI in the body fields.
-/// `is_ebgp` — true if the session is external BGP.
 ///
 /// Checks duplicate attribute types, unrecognized well-known attributes,
 /// mandatory attributes when NLRI is present, `NEXT_HOP` and `MP_REACH_NLRI`
@@ -139,13 +140,11 @@ pub fn validate_update_attributes(
     attrs: &[PathAttribute],
     has_nlri: bool,
     has_body_nlri: bool,
-    is_ebgp: bool,
 ) -> Result<(), UpdateError> {
     validate_update_attributes_with_options(
         attrs,
         has_nlri,
         has_body_nlri,
-        is_ebgp,
         UpdateValidationOptions::default(),
     )
 }
@@ -161,10 +160,9 @@ pub fn validate_update_attributes_with_options(
     attrs: &[PathAttribute],
     has_nlri: bool,
     has_body_nlri: bool,
-    is_ebgp: bool,
     options: UpdateValidationOptions,
 ) -> Result<(), UpdateError> {
-    validate_update_attributes_with_context(attrs, has_nlri, has_body_nlri, is_ebgp, options)
+    validate_update_attributes_with_context(attrs, has_nlri, has_body_nlri, options)
         .map_err(|context| context.error)
 }
 
@@ -178,13 +176,12 @@ pub fn validate_update_attributes_with_context(
     attrs: &[PathAttribute],
     has_nlri: bool,
     has_body_nlri: bool,
-    is_ebgp: bool,
     options: UpdateValidationOptions,
 ) -> Result<(), UpdateValidationError> {
     let present = check_duplicate_types(attrs)?;
     check_unrecognized_wellknown(attrs)?;
     if has_nlri {
-        check_mandatory_present(&present, has_body_nlri, is_ebgp)?;
+        check_mandatory_present(&present, has_body_nlri)?;
     }
     for attr in attrs {
         match attr {
@@ -275,7 +272,6 @@ fn check_unrecognized_wellknown(attrs: &[PathAttribute]) -> Result<(), UpdateVal
 fn check_mandatory_present(
     present: &[bool; 256],
     has_body_nlri: bool,
-    is_ebgp: bool,
 ) -> Result<(), UpdateValidationError> {
     for &tc in MANDATORY_ATTRS {
         if !present[usize::from(tc)] {
@@ -289,9 +285,9 @@ fn check_mandatory_present(
             });
         }
     }
-    // NEXT_HOP mandatory for eBGP when body NLRI is present. When only MP_REACH
+    // NEXT_HOP is mandatory when body NLRI is present. When only MP_REACH
     // carries NLRI, the next-hop is inside the MP attribute (RFC 4760 §3).
-    if is_ebgp && has_body_nlri && !present[usize::from(attr_type::NEXT_HOP)] {
+    if has_body_nlri && !present[usize::from(attr_type::NEXT_HOP)] {
         return Err(UpdateValidationError {
             type_code: attr_type::NEXT_HOP,
             error: UpdateError {
@@ -483,23 +479,12 @@ mod tests {
     #[test]
     fn valid_ebgp_update() {
         let attrs = basic_attrs(Ipv4Addr::new(10, 0, 0, 1));
-        assert!(validate_update_attributes(&attrs, true, true, true).is_ok());
-    }
-    #[test]
-    fn valid_ibgp_update_no_next_hop() {
-        // iBGP doesn't require NEXT_HOP (it's optional based on the peer)
-        let attrs = vec![
-            PathAttribute::Origin(Origin::Igp),
-            PathAttribute::AsPath(AsPath {
-                segments: vec![AsPathSegment::AsSequence(vec![65001])],
-            }),
-        ];
-        assert!(validate_update_attributes(&attrs, true, true, false).is_ok());
+        assert!(validate_update_attributes(&attrs, true, true).is_ok());
     }
     #[test]
     fn withdrawal_only_no_attrs_ok() {
         // No NLRI → no mandatory attributes required
-        assert!(validate_update_attributes(&[], false, false, true).is_ok());
+        assert!(validate_update_attributes(&[], false, false).is_ok());
     }
     #[test]
     fn validation_context_attributes_duplicate_missing_and_next_hop_errors() {
@@ -521,10 +506,10 @@ mod tests {
         ] {
             let options = UpdateValidationOptions::default();
             let legacy =
-                validate_update_attributes_with_options(&attrs, has_nlri, has_nlri, true, options)
+                validate_update_attributes_with_options(&attrs, has_nlri, has_nlri, options)
                     .unwrap_err();
             let context =
-                validate_update_attributes_with_context(&attrs, has_nlri, has_nlri, true, options)
+                validate_update_attributes_with_context(&attrs, has_nlri, has_nlri, options)
                     .unwrap_err();
             assert_eq!(context.type_code, type_code);
             assert_eq!(context.error, legacy);
@@ -537,7 +522,7 @@ mod tests {
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::Origin(Origin::Egp),
         ];
-        let err = validate_update_attributes(&attrs, false, false, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, false, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::MALFORMED_ATTRIBUTE_LIST);
     }
     #[test]
@@ -572,7 +557,7 @@ mod tests {
             }),
             PathAttribute::NextHop(Ipv4Addr::UNSPECIFIED),
         ];
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::MALFORMED_ATTRIBUTE_LIST);
         assert_eq!(err.data.len(), 0);
         assert_eq!(err.disposition, ErrorDisposition::SessionReset);
@@ -585,7 +570,7 @@ mod tests {
             }),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 1)),
         ];
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::MISSING_WELLKNOWN);
     }
     #[test]
@@ -594,43 +579,46 @@ mod tests {
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 1)),
         ];
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::MISSING_WELLKNOWN);
     }
     #[test]
-    fn reject_missing_next_hop_ebgp() {
+    fn reject_missing_next_hop_for_body_nlri() {
         let attrs = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65001])],
             }),
         ];
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::MISSING_WELLKNOWN);
         assert_eq!(err.data, vec![attr_type::NEXT_HOP]);
+        assert_eq!(err.disposition, ErrorDisposition::TreatAsWithdraw);
+        // MP_REACH_NLRI carries its own next hop (none for FlowSpec).
+        assert!(validate_update_attributes(&attrs, true, false).is_ok());
     }
     #[test]
     fn reject_next_hop_unspecified() {
         let attrs = basic_attrs(Ipv4Addr::UNSPECIFIED);
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     #[test]
     fn reject_next_hop_loopback() {
         let attrs = basic_attrs(Ipv4Addr::LOCALHOST);
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     #[test]
     fn reject_next_hop_multicast() {
         let attrs = basic_attrs(Ipv4Addr::new(224, 0, 0, 1));
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     #[test]
     fn reject_next_hop_broadcast() {
         let attrs = basic_attrs(Ipv4Addr::BROADCAST);
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     #[test]
@@ -642,7 +630,7 @@ mod tests {
             }),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 1)),
         ];
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::MALFORMED_AS_PATH);
     }
     #[test]
@@ -652,7 +640,7 @@ mod tests {
             type_code: 99,
             data: Bytes::from_static(&[1, 2, 3]),
         })];
-        let err = validate_update_attributes(&attrs, false, false, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, false, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::UNRECOGNIZED_WELLKNOWN);
     }
     /// RFC 4271 §5.1.6: a zero-length `ATOMIC_AGGREGATE` (type 6, flags
@@ -671,7 +659,7 @@ mod tests {
             crate::attribute::decode_path_attributes_revised(&buf, true, false, &[]).unwrap();
         assert!(decoded.malformed.is_empty(), "{:?}", decoded.malformed);
         assert_eq!(decoded.attributes.len(), 4);
-        let verdict = validate_update_attributes(&decoded.attributes, true, true, true);
+        let verdict = validate_update_attributes(&decoded.attributes, true, true);
         assert!(
             verdict.is_ok(),
             "zero-length ATOMIC_AGGREGATE must not be treat-as-withdrawn: {verdict:?}"
@@ -684,7 +672,7 @@ mod tests {
             type_code: 99,
             data: Bytes::from_static(&[1, 2, 3]),
         })];
-        assert!(validate_update_attributes(&attrs, false, false, true).is_ok());
+        assert!(validate_update_attributes(&attrs, false, false).is_ok());
     }
     // --- MP_REACH_NLRI validation tests ---
     #[test]
@@ -716,15 +704,15 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        // has_nlri=true, has_body_nlri=false (only MP NLRI), is_ebgp=true
-        assert!(validate_update_attributes(&attrs, true, false, true).is_ok());
+        // has_nlri=true, has_body_nlri=false (only MP NLRI)
+        assert!(validate_update_attributes(&attrs, true, false).is_ok());
     }
     #[test]
-    fn mixed_update_requires_body_next_hop_for_ebgp() {
+    fn mixed_update_requires_body_next_hop() {
         use crate::attribute::MpReachNlri;
         use crate::capability::{Afi, Safi};
         use crate::nlri::{Ipv6Prefix, NlriEntry, Prefix};
-        // eBGP UPDATE with BOTH body NLRI and MP_REACH_NLRI but no NEXT_HOP attr
+        // UPDATE with BOTH body NLRI and MP_REACH_NLRI but no NEXT_HOP attr
         let attrs = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
@@ -748,9 +736,9 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        // has_nlri=true, has_body_nlri=true (body IPv4 NLRI present), is_ebgp=true
+        // has_nlri=true, has_body_nlri=true (body IPv4 NLRI present)
         // → should require NEXT_HOP for the body NLRI
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::MISSING_WELLKNOWN);
         assert_eq!(err.data, vec![attr_type::NEXT_HOP]);
     }
@@ -778,7 +766,7 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        let err = validate_update_attributes(&attrs, true, false, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     #[test]
@@ -805,7 +793,7 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        let err = validate_update_attributes(&attrs, true, false, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     #[test]
@@ -832,13 +820,12 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        assert!(validate_update_attributes(&attrs, true, false, true).is_err());
+        assert!(validate_update_attributes(&attrs, true, false).is_err());
         assert!(
             validate_update_attributes_with_options(
                 &attrs,
                 true,
                 false,
-                true,
                 UpdateValidationOptions {
                     allow_ipv4_link_local_mp_reach_next_hop: true,
                     ..Default::default()
@@ -855,7 +842,6 @@ mod tests {
                 &attrs_without_companion,
                 true,
                 false,
-                true,
                 UpdateValidationOptions {
                     allow_ipv4_link_local_mp_reach_next_hop: true,
                     ..Default::default()
@@ -896,7 +882,7 @@ mod tests {
             ..Default::default()
         };
         let check = |attrs: &[PathAttribute], options| {
-            validate_update_attributes_with_options(attrs, true, false, true, options)
+            validate_update_attributes_with_options(attrs, true, false, options)
         };
         // BIRD's default 32-octet form on a scoped session.
         let ipv6 = attrs(Afi::Ipv6, Safi::Unicast, "::", Some("fe80::2"));
@@ -974,7 +960,6 @@ mod tests {
                     &attrs,
                     true,
                     false,
-                    true,
                     UpdateValidationOptions {
                         link_local_next_hop: true,
                         allow_ipv4_link_local_mp_reach_next_hop: enhe,
@@ -1012,7 +997,7 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        let err = validate_update_attributes(&attrs, true, false, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     #[test]
@@ -1079,7 +1064,7 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        let err = validate_update_attributes(&attrs, true, false, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     /// The zero-length `FlowSpec` next hop must not trigger `NOTIFICATION` 3/8.
@@ -1113,7 +1098,7 @@ mod tests {
             // Empty announced + empty body — FlowSpec EoR-equivalent
             // shape FRR sends post-handshake. Must pass validation.
             assert!(
-                validate_update_attributes(&attrs, false, false, true).is_ok(),
+                validate_update_attributes(&attrs, false, false).is_ok(),
                 "{safi:?} must ignore the MP_REACH next hop (RFC 8955 §4, erratum 7654)"
             );
         }
@@ -1153,7 +1138,7 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        let err = validate_update_attributes(&attrs, false, false, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, false, false).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
     }
     /// Audit follow-up complement to the above: a properly-formed
@@ -1183,7 +1168,7 @@ mod tests {
                 vpn_flowspec_announced: vec![],
             })),
         ];
-        assert!(validate_update_attributes(&attrs, false, false, true).is_ok());
+        assert!(validate_update_attributes(&attrs, false, false).is_ok());
     }
 
     // --- RFC 7606 dispositions ---
@@ -1295,7 +1280,7 @@ mod tests {
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 1)),
         ];
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.disposition, ErrorDisposition::TreatAsWithdraw);
         // Malformed AS_PATH (§7.2) → treat-as-withdraw.
         let attrs = vec![
@@ -1305,7 +1290,7 @@ mod tests {
             }),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 1)),
         ];
-        let err = validate_update_attributes(&attrs, true, true, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.disposition, ErrorDisposition::TreatAsWithdraw);
         // Duplicate attribute at the validation layer stays session reset:
         // the revised decode already deduplicated per §3 (g), so reaching
@@ -1314,7 +1299,7 @@ mod tests {
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::Origin(Origin::Egp),
         ];
-        let err = validate_update_attributes(&attrs, false, false, true).unwrap_err();
+        let err = validate_update_attributes(&attrs, false, false).unwrap_err();
         assert_eq!(err.disposition, ErrorDisposition::SessionReset);
     }
     fn as_path_attrs(segments: Vec<AsPathSegment>) -> Vec<PathAttribute> {
@@ -1338,7 +1323,7 @@ mod tests {
     fn as_path_ceiling_zero_disables_and_ordinary_validation_is_unchanged() {
         let long = as_path_attrs(vec![AsPathSegment::AsSequence(vec![65001; 2000])]);
         assert!(validate_as_path_ceiling(&long, 0).is_ok());
-        assert!(validate_update_attributes(&long, true, true, true).is_ok());
+        assert!(validate_update_attributes(&long, true, true).is_ok());
     }
     #[test]
     fn as_path_ceiling_counts_prepends_and_set_members() {

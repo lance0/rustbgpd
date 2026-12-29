@@ -1231,11 +1231,9 @@ async fn strict_peer_ipv4_session_rejects_ipv6_mp_replacement() {
     assert_eq!(retained[0].1.next_hop, Some("2001:db8::2".parse().unwrap()));
 }
 
-/// The current iBGP fallback substitutes the session's IPv4 address for
-/// a missing mandatory `NEXT_HOP`. Over IPv6 there is no such address, so the
-/// announcement is missing a well-known attribute and is treated as withdrawn
-/// (RFC 4271 §5.1.3, RFC 7606 §3(d)) instead of installing 0.0.0.0. Over IPv4
-/// transport the session address is still used.
+/// iBGP body NLRI without `NEXT_HOP` is missing a well-known attribute, so a
+/// replacement withdraws the earlier route (RFC 4271 §5.1.3, RFC 7606 §3(d)).
+/// The transport address family makes no difference; see the IPv4 case below.
 #[tokio::test]
 async fn ibgp_body_nlri_without_next_hop_over_ipv6_transport_is_withdrawn() {
     let attrs = vec![
@@ -1289,11 +1287,36 @@ async fn ibgp_body_nlri_without_next_hop_over_ipv6_transport_is_withdrawn() {
     );
     session.process_update(update()).await;
     assert_eq!(received(&mut rib_rx), (Vec::new(), vec![prefix]));
+}
 
+#[tokio::test]
+async fn rfc4271_ibgp_classic_replacement_without_next_hop_withdraws_over_ipv4() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65001);
     install_test_negotiated_session(&mut session, negotiated_session(65001, false));
-    session.process_update(update()).await;
-    assert_eq!(received(&mut rib_rx), (vec![session.peer_ip], Vec::new()));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let mut attrs = rfc7606_attr_bytes(&[0x40, 5, 4, 0, 0, 0, 100]);
+    session
+        .process_update(rfc7606_update(attrs.clone(), &[prefix]))
+        .await;
+    let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected the original announcement");
+    };
+    assert_eq!(announced[0].prefix, Prefix::V4(prefix));
+
+    attrs.drain(13..20); // Remove only NEXT_HOP, retaining LOCAL_PREF.
+    session
+        .process_update(rfc7606_update(attrs, &[prefix]))
+        .await;
+    let RibUpdate::RoutesReceived {
+        announced,
+        withdrawn,
+        ..
+    } = rib_rx.try_recv().unwrap()
+    else {
+        panic!("expected a replacement withdrawal");
+    };
+    assert!(announced.is_empty(), "must not invent a session next hop");
+    assert_eq!(withdrawn, [(Prefix::V4(prefix), 0)]);
 }
 
 /// A dual-family strict-peer session with the member at `peer_ip`.
@@ -2094,7 +2117,6 @@ async fn ebgp_extended_nexthop_over_loopback_next_hop_passes_receiver_validation
             &parsed.attributes,
             has_nlri,
             has_body_nlri,
-            true,
         );
         assert!(
             validation.is_ok(),

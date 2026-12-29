@@ -13,22 +13,19 @@ fn validate_parsed(parsed: &rustbgpd_wire::ParsedUpdate) {
     relaxed.allow_ipv4_link_local_mp_reach_next_hop = true;
     relaxed.link_local_next_hop = true;
     relaxed.allow_scoped_unspecified_link_local_next_hop = true;
-    for is_ebgp in [true, false] {
-        // (has_nlri, has_body_nlri): body NLRI, MP-only NLRI, and withdrawal-only.
-        for (has_nlri, has_body_nlri) in [(true, true), (true, false), (false, false)] {
-            for options in [strict, relaxed] {
-                let _ = validate_update_attributes_with_options(
-                    &parsed.attributes,
-                    has_nlri,
-                    has_body_nlri,
-                    is_ebgp,
-                    options,
-                );
-            }
+    // (has_nlri, has_body_nlri): body NLRI, MP-only NLRI, and withdrawal-only.
+    for (has_nlri, has_body_nlri) in [(true, true), (true, false), (false, false)] {
+        for options in [strict, relaxed] {
+            let _ = validate_update_attributes_with_options(
+                &parsed.attributes,
+                has_nlri,
+                has_body_nlri,
+                options,
+            );
         }
-        let _ = validate_as_path_ceiling(&parsed.attributes, 0);
-        let _ = validate_as_path_ceiling(&parsed.attributes, 4);
     }
+    let _ = validate_as_path_ceiling(&parsed.attributes, 0);
+    let _ = validate_as_path_ceiling(&parsed.attributes, 4);
 }
 
 fuzz_target!(|data: &[u8]| {

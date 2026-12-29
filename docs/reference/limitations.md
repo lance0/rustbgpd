@@ -254,8 +254,8 @@ full gate ladder.
   TCP-AO key strings supply literal UTF-8 bytes, not hexadecimal input.
   Linux manages connection traffic keys. rustbgpd does not restore those
   keys across reboots or require Graceful Restart for TCP-AO peers.
-- BGP sockets inherit the system traffic class. rustbgpd does not set
-  the high three DSCP bits to `110` as RFC 4271 recommends.
+- BGP packets carry DSCP CS6 (network control). There is no setting for
+  another class. BFD, BMP and RTR packets keep the system default.
 - TCP MD5 and GTSM are supported. Choose TCP-AO when both endpoints support
   it (RFC 5925 §8). The peers do not negotiate between TCP-AO and MD5.
 - BFD supports IPv4, IPv6 global, and interface-scoped IPv6 link-local

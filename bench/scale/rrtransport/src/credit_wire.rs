@@ -322,7 +322,6 @@ fn observe_mpls(
         &parsed.attributes,
         !observed.announced.is_empty(),
         !parsed.announced.is_empty(),
-        false,
     );
     observed.outside += usize::from(!saw_mp || valid.is_err());
     observed

@@ -745,6 +745,17 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - Every error condition maps to a specific NOTIFICATION code/subcode.
 - No generic error paths. Each failure has a unique structured event.
 
+### Appendix E — TCP options
+
+- BGP sockets set DSCP CS6, precedence `110`: `IP_TOS` on IPv4 and
+  `IPV6_TCLASS` on IPv6, both `0xC0`. The connecting socket sets it before
+  connect, the listening socket before listen, and each accepted socket again.
+  The SYN and SYN-ACK carry it too. With `net.ipv4.tcp_reflect_tos = 1` Linux
+  answers a SYN with the peer's class; packets after the accept carry CS6.
+- The two ECN bits stay with the kernel. ECN negotiation still works.
+- If the kernel refuses the option, rustbgpd logs it at DEBUG and the session
+  goes on. There is no setting.
+
 ---
 
 ## RFC 6793 — 4-Byte ASN Support
@@ -1143,9 +1154,9 @@ Interpretation decisions:
   RFC 7606; the session stays Established unless the UPDATE encodes no
   reachable NLRI, which RFC 7606 §5.2 escalates to a session reset.
 - RFC 4271 §5 requires NEXT_HOP for classic IPv4 announcements on both
-  eBGP and iBGP. On iBGP over IPv4, rustbgpd accepts an omission and uses
-  the peer's session address instead. On eBGP or over IPv6 transport, the
-  same omission triggers treat-as-withdraw under RFC 7606 §3 (d).
+  eBGP and iBGP, whatever address family carries the session. An omission
+  triggers treat-as-withdraw under RFC 7606 §3 (d), also when the UPDATE
+  replaces an earlier route. rustbgpd never substitutes the peer's address.
   An MP-only announcement carries its next hop in MP_REACH_NLRI instead.
 - Not implemented: "A route originated by a BGP speaker SHALL NOT be advertised
   to a peer using an address of that peer as NEXT_HOP." rustbgpd does not check
@@ -1175,7 +1186,7 @@ Interpretation decisions:
     the session)
   - (3,2) Unrecognized Well-known Attribute — Optional=0 + unknown type
   - (3,3) Missing Well-known Attribute — ORIGIN, AS_PATH, or NEXT_HOP
-    for classic IPv4 announcements on eBGP or over IPv6 transport
+    for classic IPv4 announcements
   - (3,4) Attribute Flags Error — well-known with wrong Optional/Transitive
   - (3,8) Invalid NEXT_HOP Attribute — reserved/multicast/loopback address
   - (3,11) Malformed AS_PATH — empty segment, refused before an AS4_PATH is
@@ -1436,8 +1447,8 @@ AFI (2 bytes) | SAFI (1) | NH-Len (1) | Next Hop (variable) | Reserved (1) | NLR
   of address data).
 - When `MP_REACH_NLRI` is present in an UPDATE, the body NEXT_HOP attribute
   (type 3) is not required — the next-hop is carried inside the MP attribute.
-  `validate_update_attributes()` requires NEXT_HOP only for an eBGP UPDATE
-  that carries body NLRI (`is_ebgp && has_body_nlri`).
+  `validate_update_attributes()` requires NEXT_HOP for every UPDATE that
+  carries body NLRI (`has_body_nlri`), on eBGP and iBGP alike.
 
 ### §4 — MP_UNREACH_NLRI (Type 15)
 

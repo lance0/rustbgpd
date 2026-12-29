@@ -193,8 +193,7 @@ impl UpdateMessage {
     /// # Examples
     ///
     /// Combine `parse_revised` with [`crate::validate::validate_update_attributes`]
-    /// to get the effective RFC 7606 disposition (`parse_revised` takes `is_ibgp`,
-    /// whereas `validate_update_attributes` takes `is_ebgp`):
+    /// to get the effective RFC 7606 disposition:
     ///
     /// ```rust
     /// use std::net::Ipv4Addr;
@@ -240,7 +239,6 @@ impl UpdateMessage {
     ///         &revised.update.attributes,
     ///         has_nlri,
     ///         has_body_nlri,
-    ///         !is_ibgp,
     ///     ) {
     ///         disp = Some(disp.map_or(err.disposition, |d| d.max(err.disposition)));
     ///     }
@@ -636,7 +634,7 @@ mod tests {
         assert_eq!(error.disposition, crate::ErrorDisposition::AttributeDiscard);
         let update = parsed.update;
         assert!(!update.attributes.iter().any(|a| a.type_code() == 7));
-        crate::validate::validate_update_attributes(&update.attributes, true, true, true).unwrap();
+        crate::validate::validate_update_attributes(&update.attributes, true, true).unwrap();
         assert_eq!(
             update.announced,
             [Ipv4NlriEntry {

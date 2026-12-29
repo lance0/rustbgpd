@@ -538,7 +538,7 @@ fn bench_attr_encode(c: &mut Criterion) {
 fn bench_validate_update(c: &mut Criterion) {
     let attrs = typical_attributes();
     c.bench_function("validate_update", |b| {
-        b.iter(|| validate_update_attributes(&attrs, true, true, true).unwrap());
+        b.iter(|| validate_update_attributes(&attrs, true, true).unwrap());
     });
 }
 
@@ -922,7 +922,7 @@ fn run_mp_build_iterator_diagnostic() {
 #[cfg(feature = "codec-allocation-diagnostics")]
 fn run_validate_update_diagnostic() -> DiagnosticRow {
     let attrs = typical_attributes();
-    validate_update_attributes(&attrs, true, true, true)
+    validate_update_attributes(&attrs, true, true)
         .expect("Criterion validation fixture must be valid before measurement");
 
     let mut encoded_fixture = Vec::with_capacity(1024);
@@ -932,12 +932,12 @@ fn run_validate_update_diagnostic() -> DiagnosticRow {
     ALLOCATOR.reset();
     for _ in 0..DIAGNOSTIC_OPERATIONS {
         ALLOCATOR.enable();
-        let result = validate_update_attributes(&attrs, true, true, true);
+        let result = validate_update_attributes(&attrs, true, true);
         ALLOCATOR.disable();
         result.expect("every measured validation must accept the fixture");
     }
     let allocation = ALLOCATOR.receipt();
-    validate_update_attributes(&attrs, true, true, true)
+    validate_update_attributes(&attrs, true, true)
         .expect("validation fixture must remain valid after measurement");
 
     DiagnosticRow {

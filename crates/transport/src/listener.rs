@@ -1172,6 +1172,9 @@ impl BgpListener {
     ) -> Option<AcceptedConnection> {
         let peer_ip = peer_addr.ip();
         debug!(peer = %peer_ip, "inbound TCP connection");
+        // With `net.ipv4.tcp_reflect_tos` Linux gives the socket the peer's
+        // class instead of the listener's.
+        crate::socket_opts::set_network_control(&socket2::SockRef::from(&stream), peer_addr);
         // GTSM before any byte of this connection is handed to the peer
         // manager. The shared listener socket cannot carry per-peer IP_MINTTL,
         // so the accepted child gets it here. Segments queued between the
@@ -2902,6 +2905,8 @@ where
     // listen port at once and split inbound sessions between them.
     socket.set_reuse_address(true)?;
     socket.bind(&SockAddr::from(addr))?;
+    // Before listen(): the SYN-ACK carries it, and accepted sockets copy it.
+    crate::socket_opts::set_network_control(&socket, addr);
     // Keys whose peer family cannot reach this socket belong to the sibling
     // family listener and are installed there.
     for key in family_keys {
@@ -3391,6 +3396,53 @@ mod tests {
 
         std::net::TcpStream::connect_timeout(&v4_addr, std::time::Duration::from_secs(1))
             .expect("GTSM option failure must leave the IPv4 listener without the desired MD5 key");
+    }
+
+    /// RFC 4271 Appendix E on the passive side. The listening socket marks the
+    /// SYN-ACK. Linux copies its class to accepted sockets unless
+    /// `net.ipv4.tcp_reflect_tos` is set, so each accepted socket sets its own.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn listening_and_accepted_sockets_send_network_control() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let (accept_tx, _accept_rx) = mpsc::channel(1);
+            let listener = BgpListener::bind(bind.parse().unwrap(), accept_tx)
+                .await
+                .unwrap();
+            let socket = &listener.listeners[0].socket;
+            let class = |socket: socket2::SockRef<'_>| {
+                if bind.starts_with('[') {
+                    socket.tclass_v6().unwrap()
+                } else {
+                    socket.tos_v4().unwrap()
+                }
+            };
+            assert_eq!(class(socket2::SockRef::from(socket)), 0xC0, "{bind}");
+
+            // Stand in for a kernel that does not copy the class.
+            socket2::SockRef::from(socket).set_tos_v4(0).unwrap();
+            if bind.starts_with('[') {
+                socket2::SockRef::from(socket).set_tclass_v6(0).unwrap();
+            }
+            let _client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, peer) = socket.accept().await.unwrap();
+            assert_eq!(class(socket2::SockRef::from(&stream)), 0, "{bind}");
+            let accepted = listener
+                .prepare_accepted_connection(
+                    0,
+                    stream,
+                    peer,
+                    &mut LruCache::new(REJECT_LOG_SOURCES),
+                )
+                .unwrap();
+            assert_eq!(
+                class(socket2::SockRef::from(&accepted.stream)),
+                0xC0,
+                "{bind}"
+            );
+        }
     }
 
     fn tcp_ao_config() -> TcpAoKeyring {
