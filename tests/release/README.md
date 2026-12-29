@@ -37,6 +37,7 @@ The [release checklist](../../docs/project/release-checklist.md) still governs t
 | daemon-comparison | One table and session history for each of ten roles, plus clear-F | 10–25 min | Compare received paths, including validation, per-client best, ORR, labeled routes and EVPN; check A-D withdrawal before EOR. |
 | operators-at-once | 32 histories, two workers | 1–5 min | Find a legal order for racing writes, including lease expiry and restart. |
 | flowspec-controller | Ten histories and limit probes | 1–5 min | Compare controller intent, refusals and both receivers' UPDATEs. |
+| flowspec-histories | Short form: preflight and three histories | <1 min | Two controllers, four loopback receivers, leases/windows, GR, restarts, config transactions, audit lines and fresh-daemon replay. |
 | policy-reference | 100,000 pairs and 300 live blocks | 2–8 min | Compare the independent interpreter with rewrites, counters, exports and monitoring. |
 | documented-limits | All boundary cases, optimized `ci` binaries | 2–10 min plus build | Fill leases before expiry and check numeric limits, refusal reasons and pagination. |
 | reload-matrix | Full settings matrix, mixed and invalid edits | 5–15 min | Check each documented reload class against live state. |
