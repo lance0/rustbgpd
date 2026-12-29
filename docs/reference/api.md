@@ -1571,15 +1571,14 @@ and so have the policy chains, `PolicyService.SetNeighborImportChain` and
 | `FAILED_PRECONDITION` | `ReplayOutbound` | The session is not Established, negotiated no family or a non-unicast family, has a duplicate managed peer IP address, or its configuration has no collector monitoring `rib_out_post`. Nothing was sent. |
 | `FAILED_PRECONDITION` | methods for one neighbor | An interface-only neighbor has no bound address yet. |
 | `UNAVAILABLE` | `EnableNeighbor`, `ResetNeighbor` | The session took no command within 500 ms, or its dampening stop is not finished. It was not started or reset. Retry. A reset can have closed a pending inbound connection; the message then says so. |
+| `UNAVAILABLE` | `SetGracefulShutdown` | The setting is stored, but the named sessions did not take it, for example because they were busy for 500 ms. Repeating the call is safe. Without a repeat they use the setting from their next session on. |
 | `UNAVAILABLE` | `AddNeighbor` | The RIB was too busy for the neighbor's conditional advertisements. Nothing changed. Retry. |
 | `UNAVAILABLE` | `RefreshOutbound` | The RIB did not answer within 5 seconds. A refresh can have started; repeating it is safe. |
-| `UNAVAILABLE` | `ReplayOutbound` | Another replay is active, the RIB or BMP manager is unavailable, no eligible connected `rib_out_post` collector exists, a session close or full queue preempts scheduling, or the RIB refuses the replay. Retry the replay. |
+| `UNAVAILABLE` | `ReplayOutbound` | Another replay is active, the RIB or BMP manager is unavailable, no eligible connected `rib_out_post` collector exists, a session close or full queue preempts scheduling, or the RIB refuses the replay. Also when the replay is not scheduled within 5 seconds; the collector's view may then be empty. Repeat the replay until it succeeds. |
 | `DEADLINE_EXCEEDED` | `DisableNeighbor` | With trailer `rustbgpd-neighbor-outcome: disabled`, the neighbor is disabled and its stop is queued. Do not repeat. |
 | `DEADLINE_EXCEEDED` | `SoftResetIn` | The refresh may have been sent. Repeating it is safe. |
 | `INTERNAL` | `DisableNeighbor` | The neighbor is disabled; its session had already ended. |
 | `INTERNAL` | `SoftResetIn` | A later family failed after an earlier one was sent. |
-| `INTERNAL` | `ReplayOutbound` | The five-second scheduling budget expired. The collector's view may be empty until a replay succeeds or a new session starts; repeat the replay. |
-| `INTERNAL` | `SetGracefulShutdown` | The setting is stored, but the named sessions did not take it. They use it from their next session on. |
 
 `ListNeighbors` reports missing RIB counters in `rib_status`, not as an error.
 
@@ -2067,8 +2066,8 @@ collector. Otherwise the RPC returns `FAILED_PRECONDITION`.
 
 `UNAVAILABLE` means another replay is active, the RIB or BMP manager is
 unavailable, no eligible collector is connected, a session close or full
-queue preempted scheduling, or the RIB refused or could not complete the
-export. Exceeding the five-second replay budget returns `INTERNAL`.
+queue preempted scheduling, the RIB refused or could not complete the
+export, or the replay was not scheduled within five seconds.
 
 A RIB refusal, for example while an End-of-RIB is withheld or the outbound
 queue is full, leaves the collector's inventory intact. The session does not
@@ -2143,7 +2142,8 @@ refresh.
 | `FAILED_PRECONDITION` | `DeletePolicy`, `DeleteNeighborSet` | The object is in use. The message lists where. |
 | `FAILED_PRECONDITION` | `SetPolicy`, `DeletePolicy` | The name belongs to an `.rpol` file. Edit that file. |
 | `FAILED_PRECONDITION`, message `policy_preflight_rejected` | changes | An Established neighbor did not negotiate Route Refresh, which the change needs. Nothing changed, and a retry does not help. The daemon log names the neighbor. |
-| `UNAVAILABLE`, message `policy_preflight_busy`, `policy_rib_apply_rejected` or `policy_state_*` | changes | A session or the RIB was busy, or a session still waits for the neighbor's End-of-RIB. Nothing changed. Retry. |
+| `FAILED_PRECONDITION`, message `policy_state_non_established` | changes | The change gives a neighbor its first import policy or takes the last one away, and the neighbor is down while the RIB keeps its stale routes from a graceful restart. Nothing changed. Wait until they expire or the neighbor is back. |
+| `UNAVAILABLE`, message `policy_preflight_busy`, `policy_rib_apply_rejected`, `policy_state_session_gone`, `policy_state_retry_exhausted` or `policy_state_rib_query_failed` | changes | A session or the RIB was busy, or a session still waits for the neighbor's End-of-RIB. Nothing changed. Retry. |
 | `INTERNAL`, a `policy_*` message and the [fully-compensated marker](#error-taxonomy) | changes | A session or the RIB failed during the change, and everything was put back. Check the daemon log, then retry. |
 | `FAILED_PRECONDITION` | `ComparePolicy` | The kept routes are not complete, or the neighbor has no installed chain. The message names the fix. |
 | `RESOURCE_EXHAUSTED` | `TestPolicy`, `ComparePolicy` | Both dry-run slots are in use. Retry. |

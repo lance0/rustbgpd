@@ -411,6 +411,10 @@ async fn global_graceful_shutdown_toggles_wedged_peers_in_one_window() {
     let error = result
         .expect_err("wedged sessions fail their toggle")
         .to_string();
+    assert!(
+        error.contains("is stored") && error.contains("Repeating the call is safe"),
+        "{error}"
+    );
     for addr in WEDGED {
         assert!(error.contains(&format!("{addr}: session:")), "{error}");
     }

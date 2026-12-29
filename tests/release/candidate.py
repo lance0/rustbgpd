@@ -19,6 +19,7 @@ import re
 import runpy
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,9 @@ OLD = ("0.80.0", "0.85.0", "0.88.0", "0.89.1", "0.90.4")
 COMPARE = Path("tests/interop/daemon-comparison/compare.py")
 PREFIX = shlex.split(os.getenv("CANDIDATE_PREFIX", ""))
 CARGO = shlex.split(os.environ["CANDIDATE_CARGO_PREFIX"]) if "CANDIDATE_CARGO_PREFIX" in os.environ else PREFIX
+# A job started in the background by a script ignores SIGINT, and so would the
+# checks. They need it to clean up when they are stopped.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
 def output(*args):

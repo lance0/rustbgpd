@@ -95,16 +95,18 @@ fn run_with_closed_stdout(args: &[&str]) {
 /// `rbgp doctor | head`: the report is lost, the bundle and its path are not.
 #[test]
 fn doctor_writes_its_bundle_when_stdout_is_closed() {
-    for json in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let absent = format!("unix://{}/absent.sock", directory.path().display());
+    // A remote daemon adds a line that is not a check.
+    let remote = "http://rustbgpd.invalid:50051";
+    for (daemon, json) in [(&*absent, false), (&absent, true), (remote, false)] {
         let bundle = directory.path().join("bundle.tar.gz");
-        let absent = format!("unix://{}/absent.sock", directory.path().display());
         let (reader, writer) = UnixStream::pair().unwrap();
         drop(reader);
         let writer: OwnedFd = writer.into();
         let output = Command::new(env!("CARGO_BIN_EXE_rbgp"))
             .args(json.then_some("--json"))
-            .args(["--addr", &absent, "doctor", "--output"])
+            .args(["--addr", daemon, "doctor", "--output"])
             .arg(&bundle)
             .stdout(Stdio::from(writer))
             .stderr(Stdio::piped())

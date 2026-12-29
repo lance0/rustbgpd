@@ -298,25 +298,24 @@ pub enum SessionEvent {
 /// Commands sent to the `PeerManager` task.
 /// Failure modes for `SetGracefulShutdown`. Surfaced through the
 /// `oneshot` reply on the command so the gRPC handler can map to the
-/// correct `tonic::Status` code (`NOT_FOUND` vs `INTERNAL`).
+/// correct `tonic::Status` code (`NOT_FOUND` vs `UNAVAILABLE`).
 #[derive(Debug)]
 pub enum SetGshutError {
     /// Operator addressed a specific peer that isn't currently managed.
     /// Maps to gRPC `NOT_FOUND`.
     PeerNotFound(PeerKey),
-    /// Live-session command, RIB refresh, or aggregated per-peer
-    /// failure during a broadcast. Maps to gRPC `INTERNAL`.
-    /// Authoritative state on `ManagedPeer` has been updated regardless
-    /// — the toggle takes effect on the next session spawn even when
-    /// the immediate dispatch path failed.
-    Internal(String),
+    /// The setting is stored for every addressed peer, but some live sessions
+    /// did not take it: busy past the deadline, or ending. A repeat is safe
+    /// and can reach them; else they take it at their next session start.
+    /// Maps to gRPC `UNAVAILABLE`.
+    Unavailable(String),
 }
 
 impl std::fmt::Display for SetGshutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PeerNotFound(peer) => write!(f, "peer {peer} not found"),
-            Self::Internal(msg) => f.write_str(msg),
+            Self::Unavailable(msg) => f.write_str(msg),
         }
     }
 }
@@ -337,7 +336,8 @@ pub enum OutboundRefreshError {
     /// negotiated (gRPC callers map to `FAILED_PRECONDITION`).
     ReplayUnsupported(String),
     /// The RIB, the BMP queue or an earlier replay cannot take the request
-    /// now; repeating it can succeed (gRPC callers map to `UNAVAILABLE`).
+    /// now, or did not take it in time. Repeating it is safe and can succeed
+    /// (gRPC callers map to `UNAVAILABLE`).
     Unavailable(String),
     /// Peer-manager/RIB dispatch or reply failure.
     Internal(String),

@@ -5026,9 +5026,10 @@ impl PeerManager {
             );
             Ok(())
         } else {
-            Err(SetGshutError::Internal(format!(
-                "graceful-shutdown toggle had failures on {} of {} {} (desired \
-                 state stored regardless): {}",
+            Err(SetGshutError::Unavailable(format!(
+                "the graceful-shutdown setting is stored, but {} of {} {} did not take it: {}. \
+                 Repeating the call is safe; without a repeat, a session uses the setting from \
+                 its next start",
                 failures.len(),
                 targets.len(),
                 if targets.len() == 1 { "peer" } else { "peers" },
@@ -5241,9 +5242,11 @@ impl PeerManager {
                     OutboundRefreshError::Unavailable(message)
                 }
                 // This deadline starts before the session's, so it usually wins
-                // and cannot tell whether BMP already cleared a view.
+                // and cannot tell whether BMP already cleared a view. A repeat
+                // is safe: the late replay is canceled, and the next one
+                // clears the view and fills it again.
                 error @ PeerCommandError::TimedOut { .. } => {
-                    OutboundRefreshError::Internal(format!(
+                    OutboundRefreshError::Unavailable(format!(
                         "failed to schedule outbound replay for peer {peer}: {error}; the \
                          collector's view of this neighbor may be empty until a replay \
                          succeeds or a new session starts; repeat the replay"
