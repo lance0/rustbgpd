@@ -144,7 +144,7 @@ async fn timed_out_disable_of_a_range_member_ends_its_session() {
 async fn stage(events: &mut mpsc::Receiver<ConfigEvent>) {
     while let Some(event) = events.recv().await {
         if let ConfigEvent::ConfigTransactionCommitted {
-            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         } = event
         {

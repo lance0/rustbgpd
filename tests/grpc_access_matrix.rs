@@ -1,14 +1,17 @@
 //! Every inventoried RPC, called with an empty request as each kind of caller
 //! on each kind of listener of a running daemon. The published inventory says
 //! who may call what, so this also catches a listener or service that is
-//! served without the authorization layer.
+//! served without the authorization layer, and a mutating method whose audit
+//! record says nothing about the request.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bytes::Buf as _;
+use rustbgpd_api::proto;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tonic::{Code, Request, Status};
@@ -220,6 +223,69 @@ async fn differences(caller: &Caller) -> Vec<String> {
     wrong
 }
 
+/// The last request summary each method's handled calls left in the log.
+fn summaries(log: &str) -> HashMap<String, String> {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|line| line["target"] == "grpc_authz")
+        .filter_map(|line| {
+            let field = |name: &str| line["fields"][name].as_str().map(str::to_owned);
+            field("result")?.strip_prefix("handler_")?;
+            Some((field("path")?, field("request_summary")?))
+        })
+        .collect()
+}
+
+/// Change the configuration once per service that saves it, as two callers,
+/// and return who the history names, newest first.
+async fn saved_changes(operator: Channel, automation: Channel) -> Vec<Option<String>> {
+    use proto::config_service_client::ConfigServiceClient;
+    use proto::neighbor_service_client::NeighborServiceClient;
+    use proto::peer_group_service_client::PeerGroupServiceClient;
+    use proto::policy_service_client::PolicyServiceClient;
+
+    PolicyServiceClient::new(operator.clone())
+        .set_neighbor_set(proto::SetNeighborSetRequest {
+            name: "edge".into(),
+            definition: Some(proto::NeighborSetDefinition {
+                remote_asns: vec![65010],
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    PeerGroupServiceClient::new(operator.clone())
+        .set_peer_group(proto::SetPeerGroupRequest {
+            name: "members".into(),
+            definition: Some(proto::PeerGroupDefinition::default()),
+        })
+        .await
+        .unwrap();
+    NeighborServiceClient::new(automation)
+        .add_neighbor(proto::AddNeighborRequest {
+            intent: Some(proto::NeighborCreateIntent {
+                config: Some(proto::NeighborConfig {
+                    address: "127.0.0.10".into(),
+                    remote_asn: 65010,
+                    ..Default::default()
+                }),
+                override_mask: Some(Default::default()),
+            }),
+        })
+        .await
+        .unwrap();
+    let history = ConfigServiceClient::new(operator)
+        .list_config_history(proto::ListConfigHistoryRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    history
+        .entries
+        .into_iter()
+        .map(|row| row.principal)
+        .collect()
+}
+
 #[tokio::test]
 async fn every_rpc_answers_each_caller_as_the_inventory_says() {
     let mut open = Daemon::start(|root| {
@@ -256,6 +322,7 @@ async fn every_rpc_answers_each_caller_as_the_inventory_says() {
     });
 
     let mut callers = Vec::new();
+    let mut by_name = HashMap::new();
     let addr = open.tcp_addr().await;
     let certs = open.dir.path().join("certs");
     let read = |name: String| fs::read(certs.join(name)).unwrap();
@@ -274,6 +341,7 @@ async fn every_rpc_answers_each_caller_as_the_inventory_says() {
             .domain_name("rustbgpd.local");
         let endpoint = Endpoint::from_shared(format!("https://{addr}")).unwrap();
         let channel = endpoint.tls_config(tls).unwrap().connect().await.unwrap();
+        by_name.insert(name, channel.clone());
         callers.push((name, channel, None, role, 3, true));
     }
     let endpoint = Endpoint::from_shared(format!("http://{}", limited.tcp_addr().await)).unwrap();
@@ -309,4 +377,38 @@ async fn every_rpc_answers_each_caller_as_the_inventory_says() {
     for daemon in [&mut open, &mut limited] {
         assert!(daemon.child.try_wait().unwrap().is_none(), "daemon exited");
     }
+
+    let operator = by_name["operator"].clone();
+    let recorded = saved_changes(operator.clone(), by_name["automation"].clone()).await;
+    let expected =
+        ["automation", "operator", "operator"].map(|role| format!("rustbgpd://{role}/ci"));
+    assert_eq!(recorded[..3], expected.map(Some));
+    assert_eq!(recorded[3].as_deref(), Some(""), "the start has no caller");
+
+    // The last call, so that the log is complete once the daemon has exited.
+    let caller = Caller {
+        name: "operator",
+        channel: operator,
+        token: None,
+        role: Some(3),
+        cap: 3,
+        gnmi: true,
+    };
+    let _ = call(&caller, SHUTDOWN).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while open.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the daemon did not shut down");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let summaries = summaries(&fs::read_to_string(open.dir.path().join("log")).unwrap());
+    let unnamed: Vec<_> = methods()
+        .into_iter()
+        .filter(|(path, tier)| *tier >= 2 && !UNKNOWN.contains(&path.as_str()))
+        .filter(|(path, _)| summaries.get(path).is_none_or(String::is_empty))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "mutating calls whose audit record has no request_summary: {unnamed:#?}"
+    );
 }

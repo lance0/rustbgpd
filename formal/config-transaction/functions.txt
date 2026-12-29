@@ -1,4 +1,4 @@
-reviewed: e3d19ec1801e5785
+reviewed: 875692fdc6763194
 src/config_transaction_control.rs check_revertible 5fe45631215df326
 src/config_transaction_control.rs ConfigTransactionController::revertible_document 095baa634dd50d7c
 src/config_transaction_control.rs ConfigTransactionController::refuse_changed_sources 66a27ca405296ec6
@@ -11,7 +11,7 @@ src/config_transaction_control.rs ConfigTransactionController::rollback_pending_
 src/config_transaction_control.rs ConfigTransactionController::cleanup_uncommitted_authority 4c0e1c56408eb1d6
 src/config_transaction_control.rs ConfigTransactionController::remove_pending_after_rollback f9c69a4d6d280c1f
 src/config_transaction_control.rs ConfigTransactionController::mark_pending_rollback_failed d1a2ab2253480fa7
-src/config_transaction_control.rs stage_candidate_config 82feb39c022d70e7
+src/config_transaction_control.rs stage_candidate_config 3713b7286a580f04
 src/config_transaction_control.rs StagedCandidateConfig::commit 38300b728655ce7f
 src/config_persister.rs ConfigPersister::replace_ack 8f7f6992c59ee234
 src/config_persister.rs ConfigPersister::stage 52f8acd490c484d5

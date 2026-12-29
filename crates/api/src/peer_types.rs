@@ -2753,6 +2753,9 @@ pub enum ConfigPersistAck {
         /// Carries the caller's reply channel once its runtime change landed,
         /// which publishes the staged write. Dropping it discards the stage.
         commit: oneshot::Receiver<oneshot::Sender<ConfigPersistCommitOutcome>>,
+        /// Authenticated caller to record in the configuration history, or
+        /// the empty label for a timer rollback; `None` if not known.
+        principal: Option<std::sync::Arc<str>>,
     },
     /// Publish immediately for an owner that supplies its own compensation
     /// protocol (config transactions and FIB-table CRUD).
@@ -2762,6 +2765,45 @@ pub enum ConfigPersistAck {
     /// Used by the paths that own an apply/rollback executor of their own
     /// (ADR-0076 config transactions, FIB-table CRUD).
     Immediate(oneshot::Sender<ConfigPersistCommitOutcome>),
+}
+
+/// A reserved place in the configuration-event queue, with the caller whose
+/// change will use it.
+#[derive(Debug)]
+pub struct ConfigEventPermit {
+    slot: tokio::sync::mpsc::OwnedPermit<ConfigEvent>,
+    principal: Option<std::sync::Arc<str>>,
+}
+
+impl ConfigEventPermit {
+    /// `principal` is the authenticated caller, or the empty label for a
+    /// timer rollback; `None` if not known.
+    #[must_use]
+    pub fn new(
+        slot: tokio::sync::mpsc::OwnedPermit<ConfigEvent>,
+        principal: Option<std::sync::Arc<str>>,
+    ) -> Self {
+        Self { slot, principal }
+    }
+
+    /// Send the event `build` makes, asking for a two-phase write. The first
+    /// channel reports the stage; the second takes the caller's commit.
+    pub fn stage(
+        self,
+        build: impl FnOnce(ConfigPersistAck) -> ConfigEvent,
+    ) -> (
+        oneshot::Receiver<Result<(), ConfigPersistError>>,
+        oneshot::Sender<oneshot::Sender<ConfigPersistCommitOutcome>>,
+    ) {
+        let (staged, staged_rx) = oneshot::channel();
+        let (commit_tx, commit) = oneshot::channel();
+        self.slot.send(build(ConfigPersistAck::Staged {
+            staged,
+            commit,
+            principal: self.principal,
+        }));
+        (staged_rx, commit_tx)
+    }
 }
 
 impl ConfigPersistAck {
@@ -2783,7 +2825,7 @@ impl ConfigPersistAck {
                 let _ = reply.send(ConfigPersistCommitOutcome::PublishedDurable);
                 true
             }
-            Self::Staged { staged, commit } => {
+            Self::Staged { staged, commit, .. } => {
                 let _ = staged.send(Ok(()));
                 match commit.await {
                     Ok(reply) => {
@@ -2884,8 +2926,6 @@ pub enum ConfigEvent {
     ConfigTransactionCommitted {
         /// Complete candidate TOML to parse, validate, and persist.
         candidate_toml: String,
-        /// Authenticated caller, or the empty label for a timer rollback.
-        principal: Option<std::sync::Arc<str>>,
         /// Optional persistence acknowledgement.
         ack: Option<ConfigPersistAck>,
     },

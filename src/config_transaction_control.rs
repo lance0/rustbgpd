@@ -26,7 +26,7 @@ use rustbgpd_api::peer_types::ConfigPersistCommitOutcome;
 #[cfg(test)]
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 use rustbgpd_api::peer_types::{
-    ConfigEvent, ConfigPersistAck, DynamicPeerBounceOutcome, DynamicRangeTarget,
+    ConfigEvent, ConfigEventPermit, DynamicPeerBounceOutcome, DynamicRangeTarget,
     OwnedHotUpdatePeerOutcome, PeerKey, PeerLifecycleError, PeerManagerCommand,
     PeerManagerNeighborConfig, PeerReconfigureError, RuntimeConfigTransactionPlanError,
     RuntimeConfigTransactionStatus,
@@ -4906,16 +4906,13 @@ async fn stage_candidate_config(
     candidate_toml: String,
     progress: &RuntimeConfigMutationProgress,
 ) -> Result<StagedCandidateConfig, ApplyFailure> {
-    let (staged_tx, staged_rx) = oneshot::channel();
-    let (commit_tx, commit_rx) = oneshot::channel();
-    permit.send(ConfigEvent::ConfigTransactionCommitted {
-        candidate_toml,
-        principal: progress.principal.clone(),
-        ack: Some(ConfigPersistAck::Staged {
-            staged: staged_tx,
-            commit: commit_rx,
-        }),
-    });
+    let (staged_rx, commit_tx) =
+        ConfigEventPermit::new(permit, progress.principal.clone()).stage(|ack| {
+            ConfigEvent::ConfigTransactionCommitted {
+                candidate_toml,
+                ack: Some(ack),
+            }
+        });
     let Some(staged) = before_pre_effect_deadline(progress.pre_effect_deadline(), staged_rx).await
     else {
         return Err(ConfigTransactionApplyError::Unavailable(

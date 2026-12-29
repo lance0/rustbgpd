@@ -63,10 +63,10 @@ impl CallerTier {
 /// Request extension set by the authorization layer: the exact principal
 /// label it resolved for this admitted call.
 ///
-/// The layer attaches it only to RPCs that carry the label into an owned
-/// config transaction, so other admitted calls pay no copy. Handlers must
-/// take the label from here — never from request fields, metadata, or the
-/// caller-supplied role.
+/// The layer attaches it only to mutating and operator-only RPCs, which may
+/// record the label in the configuration history, so reads pay no copy.
+/// Handlers must take the label from here — never from request fields,
+/// metadata, or the caller-supplied role.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedPrincipal(Arc<str>);
 

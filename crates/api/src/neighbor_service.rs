@@ -11,15 +11,16 @@ use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 
 use crate::actor_read::{peer_manager_operator_read, peer_manager_read, rib_summary_read};
-use crate::authz::AuthTier;
+use crate::audit::set_request_target;
+use crate::authz::{AuthTier, ResolvedPrincipal};
 use crate::health_probe::DaemonGate;
 use crate::owner_publication::dispatch_configured_owner_publication;
 use crate::peer_types::{
-    AdminDownReason, ConfigEvent, ConfiguredOwnerPublicationOperation, DynamicRangeError,
-    EnqueuedOperatorQuery, NeighborCreateAddPath, NeighborDiscoveryState, OutboundRefreshError,
-    OwnedNeighborMutation, OwnedNeighborMutationError, OwnedNeighborMutationOutcome, PeerInfo,
-    PeerKey, PeerLifecycleError, PeerManagerCommand, PeerManagerOperatorQuery,
-    PresenceAwareNeighborCreate, RemoteAsnMode, Rfc8212PolicyStatus,
+    AdminDownReason, ConfigEvent, ConfigEventPermit, ConfiguredOwnerPublicationOperation,
+    DynamicRangeError, EnqueuedOperatorQuery, NeighborCreateAddPath, NeighborDiscoveryState,
+    OutboundRefreshError, OwnedNeighborMutation, OwnedNeighborMutationError,
+    OwnedNeighborMutationOutcome, PeerInfo, PeerKey, PeerLifecycleError, PeerManagerCommand,
+    PeerManagerOperatorQuery, PresenceAwareNeighborCreate, RemoteAsnMode, Rfc8212PolicyStatus,
 };
 use crate::proto;
 use crate::runtime_config_settlement::{
@@ -209,9 +210,10 @@ impl NeighborService {
     async fn add_presence_aware_neighbor(
         &self,
         intent: proto::NeighborCreateIntent,
+        principal: Option<std::sync::Arc<str>>,
     ) -> Result<Response<proto::AddNeighborResponse>, Status> {
         let spec = parse_presence_aware_create(intent)?;
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
         let persisted_spec = spec.clone();
         self.execute_owned_neighbor_mutation(
             RuntimeConfigOperationKind::NeighborAdd,
@@ -232,7 +234,7 @@ impl NeighborService {
         kind: RuntimeConfigOperationKind,
         operation_name: &'static str,
         mutation: OwnedNeighborMutation,
-        persist_permit: Option<mpsc::OwnedPermit<ConfigEvent>>,
+        persist_permit: Option<ConfigEventPermit>,
         build_event: B,
     ) -> Result<(), Status>
     where
@@ -350,7 +352,7 @@ async fn owned_neighbor_mutation_body<B>(
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     actor_timeout: Duration,
     mutation: OwnedNeighborMutation,
-    persist_permit: Option<mpsc::OwnedPermit<ConfigEvent>>,
+    persist_permit: Option<ConfigEventPermit>,
     build_event: B,
 ) -> OwnedRuntimeConfigOutcome<(), Status>
 where
@@ -1732,13 +1734,28 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let config = request.get_ref().intent.as_ref();
+        let config = config.and_then(|intent| intent.config.as_ref());
+        set_request_target(
+            &request,
+            &[
+                ("peer", &config.map_or("", |config| &config.address)),
+                ("interface", &config.map_or("", |config| &config.interface)),
+                ("remote_asn", &config.map_or(0, |config| config.remote_asn)),
+                (
+                    "peer_group",
+                    &config.map_or("", |config| &config.peer_group),
+                ),
+            ],
+        );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         let intent = req.intent.ok_or_else(|| {
             Status::invalid_argument(
                 "intent is required; populate intent.config and intent.override_mask",
             )
         })?;
-        self.add_presence_aware_neighbor(intent).await
+        self.add_presence_aware_neighbor(intent, principal).await
     }
 
     async fn delete_neighbor(
@@ -1748,6 +1765,12 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[("peer", &req.address), ("interface", &req.interface)],
+        );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let req = request.into_inner();
         // ADR-0142: an empty address with an interface deletes that
         // interface's interface-only neighbor, bound or not.
@@ -1765,7 +1788,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
 
         // Reserve config persistence capacity before mutating runtime state.
         // This makes DeleteNeighbor fail-fast when persistence is unavailable.
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
 
         self.execute_owned_neighbor_mutation(
             RuntimeConfigOperationKind::NeighborDelete,
@@ -2050,6 +2073,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[("peer", &req.address), ("interface", &req.interface)],
+        );
         let req = request.into_inner();
         let peer = self.select_neighbor(&req.address, &req.interface).await?;
 
@@ -2073,6 +2101,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[("peer", &req.address), ("interface", &req.interface)],
+        );
         let req = request.into_inner();
         let peer = self.select_neighbor(&req.address, &req.interface).await?;
 
@@ -2102,6 +2135,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[("peer", &req.address), ("interface", &req.interface)],
+        );
         let req = request.into_inner();
         let peer = self.select_neighbor(&req.address, &req.interface).await?;
 
@@ -2123,6 +2161,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[("peer", &req.address), ("interface", &req.interface)],
+        );
         let req = request.into_inner();
         let peer = self.select_neighbor(&req.address, &req.interface).await?;
 
@@ -2144,6 +2187,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[("peer", &req.address), ("interface", &req.interface)],
+        );
         let req = request.into_inner();
         let peer = self.select_neighbor(&req.address, &req.interface).await?;
         let reason = shutdown_communication(&req.reason);
@@ -2177,6 +2225,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_request_target(
+            &request,
+            &[("peer", &req.address), ("interface", &req.interface)],
+        );
         let req = request.into_inner();
         let peer = self.select_neighbor(&req.address, &req.interface).await?;
         let reason = shutdown_communication(&req.reason);
@@ -2248,6 +2301,16 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let range = request.get_ref().range.as_ref();
+        set_request_target(
+            &request,
+            &[
+                ("prefix", &range.map_or("", |range| &range.prefix)),
+                ("remote_asn", &range.map_or(0, |range| range.remote_asn)),
+                ("peer_group", &range.map_or("", |range| &range.peer_group)),
+            ],
+        );
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let range = request
             .into_inner()
             .range
@@ -2266,7 +2329,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
 
         // Reserve config persistence capacity before mutating runtime state
         // (fail-fast when persistence is unavailable), mirroring AddNeighbor.
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
 
         let prefix = range.prefix;
         let peer_group = range.peer_group;
@@ -2304,12 +2367,14 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        set_request_target(&request, &[("prefix", &request.get_ref().prefix)]);
+        let principal = ResolvedPrincipal::from_extensions(request.extensions());
         let prefix = request.into_inner().prefix;
         if prefix.trim().is_empty() {
             return Err(Status::invalid_argument("prefix is required"));
         }
 
-        let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
+        let persist_permit = reserve_config_event_slot(self.config_tx.clone(), principal).await?;
 
         let persisted_prefix = prefix.clone();
         self.execute_owned_neighbor_mutation(
@@ -2334,6 +2399,17 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        // Without a selector the call acts on every neighbor.
+        let every = req.address.is_empty() && req.interface.trim().is_empty();
+        set_request_target(
+            &request,
+            &[
+                ("peer", if every { &"all" } else { &req.address }),
+                ("interface", &req.interface),
+                ("enabled", &req.enabled),
+            ],
+        );
         let req = request.into_inner();
         // An empty address and interface means every currently-managed peer
         // (planned maintenance on the whole router). Any other selector names
@@ -7514,7 +7590,7 @@ mod tests {
                     OwnedNeighborMutation::DynamicDelete {
                         prefix: "10.0.0.0/24".to_string(),
                     },
-                    Some(permit),
+                    Some(ConfigEventPermit::new(permit, None)),
                     |ack| ConfigEvent::DynamicNeighborDeleted {
                         prefix: "10.0.0.0/24".to_string(),
                         ack: Some(ack),
@@ -7526,7 +7602,7 @@ mod tests {
         // Acknowledge persistence and Begin, then fill the queue before the
         // actual mutation can be sent. Only that mutation hits the deadline.
         let Some(ConfigEvent::DynamicNeighborDeleted {
-            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         else {
@@ -8451,14 +8527,14 @@ mod tests {
             OwnedNeighborMutation::DynamicDelete {
                 prefix: "10.0.0.0/24".into(),
             },
-            Some(permit),
+            Some(ConfigEventPermit::new(permit, None)),
             |ack| ConfigEvent::DynamicNeighborDeleted {
                 prefix: "10.0.0.0/24".into(),
                 ack: Some(ack),
             },
         ));
         let Some(ConfigEvent::DynamicNeighborDeleted {
-            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(crate::peer_types::ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         else {

@@ -1313,7 +1313,7 @@ impl Walk {
             self.daemon.persist = events;
             return ends(apply.await.unwrap(), change.fails);
         }
-        let ConfigPersistAck::Staged { staged, commit } = ack else {
+        let ConfigPersistAck::Staged { staged, commit, .. } = ack else {
             return Err("a transaction stages its candidate file".into());
         };
         let _ = staged.send(Ok(()));
@@ -1390,7 +1390,7 @@ impl Walk {
         let revert = async {
             let Some(ConfigEvent::ConfigTransactionCommitted {
                 candidate_toml,
-                ack: Some(ConfigPersistAck::Staged { staged, commit }),
+                ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
                 ..
             }) = events.recv().await
             else {
@@ -1710,7 +1710,7 @@ async fn refused_abort_limit(name: &'static str) {
     };
     let abort = tokio::spawn(walk.daemon.controller.clone().abort(request));
     let Some(ConfigEvent::ConfigTransactionCommitted {
-        ack: Some(ConfigPersistAck::Staged { staged, commit }),
+        ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
         ..
     }) = walk.daemon.persist.recv().await
     else {

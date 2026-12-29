@@ -1125,8 +1125,9 @@ authority, history row, or recovery journal. An older server returns
 `UNIMPLEMENTED`, with no fallback to a mutation RPC.
 
 `ConfigHistoryEntry.principal` is the authenticated caller of the transaction
-that produced the row. An empty string means boot, SIGHUP or automatic
-rollback. Absence means the caller was not recorded or the row is unreadable.
+or other saved change that produced the row. An empty string means boot, SIGHUP
+or automatic rollback. Absence means the caller was not recorded, as in rows of
+older versions, or the row is unreadable.
 `rbgp --json config history` preserves those as `""` and `null`, respectively.
 A manual rollback or abort records its caller, not the author of the restored
 config. Confirmation alone does not create a row.

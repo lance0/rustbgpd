@@ -34,7 +34,7 @@ use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use rustbgpd_api::health_probe::DaemonGate;
 use rustbgpd_api::peer_types::ConfigPersistCommitOutcome;
 use rustbgpd_api::peer_types::{
-    CatalogMutationError, ConfigEvent, ConfigPersistAck, ConfigPersistError, FibTableSnapshot,
+    CatalogMutationError, ConfigEvent, ConfigEventPermit, ConfigPersistError, FibTableSnapshot,
     PeerManagerCommand,
 };
 use rustbgpd_api::proto;
@@ -176,11 +176,12 @@ async fn handle(
                 runtime_available,
             })
         }
-        FibTableControlRequest::Set(table) => {
-            mutate(deps, settlement, Mutation::Upsert(proto_to_config(table))).await
+        FibTableControlRequest::Set { table, principal } => {
+            let mutation = Mutation::Upsert(proto_to_config(table));
+            mutate(deps, settlement, mutation, principal).await
         }
-        FibTableControlRequest::Delete { name } => {
-            mutate(deps, settlement, Mutation::Delete(name)).await
+        FibTableControlRequest::Delete { name, principal } => {
+            mutate(deps, settlement, Mutation::Delete(name), principal).await
         }
     }
 }
@@ -210,6 +211,7 @@ async fn mutate(
     deps: Arc<FibTableControlDeps>,
     settlement: (RuntimeConfigSettlementWatchdog, DaemonGate),
     mutation: Mutation,
+    principal: Option<Arc<str>>,
 ) -> Result<proto::ListFibTablesResponse, FibTableControlError> {
     // A mutation needs a running reconciler and a persistence sink. Resolve
     // both up front so a missing one fails before we spawn the durable task.
@@ -227,6 +229,7 @@ async fn mutate(
     // cannot strand the coordinator or create an owned mutation with no way to
     // stage its durable candidate.
     let persist_permit = reserve_persist_permit(&config_tx).await?;
+    let persist_permit = ConfigEventPermit::new(persist_permit, principal);
     let kind = mutation.kind();
     let operation_name = mutation.operation_label();
     let peer_mgr_tx = deps.peer_mgr_tx.clone();
@@ -298,18 +301,13 @@ enum AcceptedDispatch<T, E> {
 /// effect, so it is bounded by the owner's pre-effect deadline; on expiry the
 /// dropped commit channel makes the config bridge discard the stage.
 async fn stage_fib_persistence(
-    permit: mpsc::OwnedPermit<ConfigEvent>,
+    permit: ConfigEventPermit,
     snapshots: Vec<FibTableSnapshot>,
     pre_effect_deadline: Option<tokio::time::Instant>,
 ) -> Result<StagedFibPersistence, FibTableControlError> {
-    let (staged_tx, staged_rx) = oneshot::channel();
-    let (commit_tx, commit_rx) = oneshot::channel();
-    permit.send(ConfigEvent::FibTablesReplaced {
+    let (staged_rx, commit_tx) = permit.stage(|ack| ConfigEvent::FibTablesReplaced {
         tables: snapshots,
-        ack: Some(ConfigPersistAck::Staged {
-            staged: staged_tx,
-            commit: commit_rx,
-        }),
+        ack: Some(ack),
     });
     match before_pre_effect_deadline(pre_effect_deadline, staged_rx).await {
         Some(Ok(Ok(()))) => Ok(StagedFibPersistence { commit: commit_tx }),
@@ -538,7 +536,7 @@ async fn owned_fib_mutation_body(
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     mutation: Mutation,
     accepted_rx: Option<watch::Receiver<Arc<crate::config::AcceptedConfigSnapshot>>>,
-    persist_permit: mpsc::OwnedPermit<ConfigEvent>,
+    persist_permit: ConfigEventPermit,
     local_forwarding_state: Option<Arc<crate::forwarding_state::ForwardingState>>,
 ) -> OwnedRuntimeConfigOutcome<proto::ListFibTablesResponse, OwnedFibControlError> {
     if let Some(gate) = config_mutation_gate
@@ -909,7 +907,7 @@ fn config_to_snapshot(table: &FibTableConfig) -> FibTableSnapshot {
 mod tests {
     use super::*;
     use rustbgpd_api::authz::AuthTier;
-    use rustbgpd_api::peer_types::PeerManagerCommand;
+    use rustbgpd_api::peer_types::{ConfigPersistAck, PeerManagerCommand};
     use rustbgpd_api::proto::rib_service_server::RibService as _;
     use rustbgpd_api::rib_service::RibService;
     use tokio::sync::Mutex;
@@ -1112,6 +1110,7 @@ mod tests {
             deps.clone(),
             settlement(),
             Mutation::Upsert(table("core", 1001)),
+            None,
         )
         .await
         .unwrap_err();
@@ -1162,6 +1161,7 @@ mod tests {
                 deps,
                 (RuntimeConfigSettlementWatchdog::new(), DaemonGate::new()),
                 Mutation::Upsert(table("core", 1001)),
+                None,
             )
             .await
             .unwrap_err();
@@ -1477,6 +1477,10 @@ families = ["ipv4_unicast"]
             if let Some(ConfigEvent::FibTablesReplaced { ack: Some(ack), .. }) =
                 config_rx.recv().await
             {
+                let ConfigPersistAck::Staged { principal, .. } = &ack else {
+                    panic!("expected staged FIB persistence")
+                };
+                assert_eq!(principal.as_deref(), Some("ops"));
                 ack.fail_write("desired config validation failed");
             }
         });
@@ -1498,6 +1502,7 @@ families = ["ipv4_unicast"]
             deps,
             (RuntimeConfigSettlementWatchdog::new(), DaemonGate::new()),
             Mutation::Upsert(table("core", 1001)),
+            Some(Arc::from("ops")),
         )
         .await
         .expect_err("persistence rejection must fail the mutation");
@@ -1540,6 +1545,7 @@ families = ["ipv4_unicast"]
         for drop_ack in [false, true] {
             let (tx, mut rx) = mpsc::channel(1);
             let permit = tx.clone().reserve_owned().await.unwrap();
+            let permit = ConfigEventPermit::new(permit, None);
             tokio::spawn(async move {
                 let ConfigEvent::FibTablesReplaced { ack: Some(ack), .. } =
                     rx.recv().await.unwrap()
@@ -1641,13 +1647,14 @@ families = ["ipv4_unicast"]
         let before_commit = forwarding.clone();
         let (config_tx, mut config_rx) = mpsc::channel(1);
         let permit = config_tx.reserve_owned().await.unwrap();
+        let permit = ConfigEventPermit::new(permit, None);
         tokio::spawn(async move {
             let ConfigEvent::FibTablesReplaced { ack: Some(ack), .. } =
                 config_rx.recv().await.unwrap()
             else {
                 panic!("expected staged FIB event")
             };
-            let ConfigPersistAck::Staged { staged, commit } = ack else {
+            let ConfigPersistAck::Staged { staged, commit, .. } = ack else {
                 panic!("expected staged FIB persistence")
             };
             staged.send(Ok(())).unwrap();
@@ -1872,7 +1879,7 @@ families = ["ipv4_unicast"]
     async fn spawn_owned_fib_set(
         fib_tx: mpsc::Sender<FibRuntimeCommand>,
         peer_tx: mpsc::Sender<PeerManagerCommand>,
-        permit: mpsc::OwnedPermit<ConfigEvent>,
+        permit: ConfigEventPermit,
     ) -> (
         tokio::task::JoinHandle<OwnedFibResult>,
         OwnedRuntimeConfigOperation,
@@ -1942,6 +1949,7 @@ families = ["ipv4_unicast"]
         let (peer_tx, mut peer_rx) = mpsc::channel(2);
         let (config_tx, mut config_rx) = mpsc::channel(1);
         let permit = config_tx.reserve_owned().await.unwrap();
+        let permit = ConfigEventPermit::new(permit, None);
         let (join, operation) = spawn_owned_fib_set(fib_tx, peer_tx, permit).await;
         let Some(FibRuntimeCommand::GetTables { reply }) = fib_rx.recv().await else {
             panic!("expected GetTables")
@@ -1949,7 +1957,7 @@ families = ["ipv4_unicast"]
         reply.send(vec![table("edge", 1000)]).unwrap();
         // Handshake: the persister received the stage and never answers it.
         let Some(ConfigEvent::FibTablesReplaced {
-            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         else {
@@ -1984,6 +1992,7 @@ families = ["ipv4_unicast"]
             .unwrap();
         let (config_tx, mut config_rx) = mpsc::channel(1);
         let permit = config_tx.reserve_owned().await.unwrap();
+        let permit = ConfigEventPermit::new(permit, None);
         let (join, operation) = spawn_owned_fib_set(fib_tx, peer_tx, permit).await;
 
         // Each wait stays inside its own bound, but the read, the stage and
@@ -1994,7 +2003,7 @@ families = ["ipv4_unicast"]
         tokio::time::sleep(Duration::from_mins(9)).await;
         reply.send(vec![table("edge", 1000)]).unwrap();
         let Some(ConfigEvent::FibTablesReplaced {
-            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ack: Some(ConfigPersistAck::Staged { staged, commit, .. }),
             ..
         }) = config_rx.recv().await
         else {
@@ -2276,13 +2285,14 @@ metric = 200
         });
         let (config_tx, mut config_rx) = mpsc::channel(1);
         let permit = config_tx.reserve_owned().await.unwrap();
+        let permit = ConfigEventPermit::new(permit, None);
         tokio::spawn(async move {
             let ConfigEvent::FibTablesReplaced { ack: Some(ack), .. } =
                 config_rx.recv().await.unwrap()
             else {
                 panic!("expected staged FIB event")
             };
-            let ConfigPersistAck::Staged { staged, commit } = ack else {
+            let ConfigPersistAck::Staged { staged, commit, .. } = ack else {
                 panic!("expected staged FIB persistence")
             };
             staged.send(Ok(())).unwrap();
@@ -2355,6 +2365,7 @@ metric = 200
             deps,
             (RuntimeConfigSettlementWatchdog::new(), DaemonGate::new()),
             Mutation::Upsert(table("core", 1001)),
+            None,
         )
         .await
         .expect_err("a stopped FIB reconciler cannot accept CRUD");

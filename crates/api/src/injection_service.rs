@@ -9,7 +9,10 @@ use tokio::sync::{mpsc, oneshot};
 use tonic::{Request, Response, Status};
 
 use crate::actor_read::rib_manager_read;
-use crate::audit::{GrpcAuditHandle, GrpcRequestSummary, safe_summary_value, set_request_summary};
+use crate::audit::{
+    GrpcAuditHandle, GrpcRequestSummary, safe_summary_value, set_request_summary,
+    set_request_target,
+};
 use crate::authz::AuthTier;
 use crate::proto;
 use crate::route_distinguisher::{format_rd, parse_originated_rd, parse_rd};
@@ -590,6 +593,35 @@ fn flowspec_key_text(key: &rustbgpd_rib::FlowSpecKey) -> String {
         key.rd.map_or_else(|| "none".to_owned(), format_rd),
         key.rule
     )
+}
+
+/// A prefix as the audit record names it; empty when the request has none.
+fn prefix_text(prefix: &str, length: u32) -> String {
+    if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}/{length}")
+    }
+}
+
+/// Name the unicast route of an injection or deletion in the audit record.
+fn set_path_target<T>(request: &Request<T>, prefix: &str, length: u32, path_id: u32) {
+    let prefix = prefix_text(prefix, length);
+    set_request_target(request, &[("prefix", &prefix), ("path_id", &path_id)]);
+}
+
+/// Name the `FlowSpec` rule of an injection or deletion in the audit record;
+/// the name is empty for a rule that does not parse.
+fn set_flowspec_target<T>(
+    request: &Request<T>,
+    family: i32,
+    rd: &str,
+    components: &[proto::FlowSpecComponent],
+) {
+    let rule = parse_flowspec_key(family, rd, components)
+        .map(|key| flowspec_key_text(&key))
+        .unwrap_or_default();
+    set_request_target(request, &[("flowspec", &rule)]);
 }
 
 /// What a walk's token is bound to besides its kind: the key list, in
@@ -1225,6 +1257,8 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_path_target(&request, &req.prefix, req.prefix_length, req.path_id);
         let route = build_injected_route(request.into_inner())?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1259,6 +1293,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
             return Err(status);
         }
         let req = request.get_ref();
+        set_path_target(&request, &req.prefix, req.prefix_length, req.path_id);
         parse_delete_owner(&req.owner)?;
         if !req.owner.is_empty() || req.override_owner {
             set_request_summary(
@@ -1308,6 +1343,8 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        set_flowspec_target(&request, req.afi_safi, &req.rd, &req.components);
         let route = build_injected_flowspec(request.into_inner())?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1342,6 +1379,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
             return Err(status);
         }
         let req = request.get_ref();
+        set_flowspec_target(&request, req.afi_safi, &req.rd, &req.components);
         parse_delete_owner(&req.owner)?;
         if !req.owner.is_empty() || req.override_owner {
             set_request_summary(
@@ -1390,6 +1428,11 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let (prefix, length, path_id) = match &request.get_ref().path {
+            Some(path) => (path.prefix.as_str(), path.prefix_length, path.path_id),
+            None => ("", 0, 0),
+        };
+        set_path_target(&request, prefix, length, path_id);
         let (owner, lease_seconds) = parse_lease(request.get_ref().lease.clone())?;
         set_request_summary(&request, lease_summary(&owner, None, false));
         let audit = request.extensions().get::<GrpcAuditHandle>().cloned();
@@ -1436,6 +1479,11 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let (family, rd, components) = match &request.get_ref().rule {
+            Some(rule) => (rule.afi_safi, rule.rd.as_str(), &rule.components[..]),
+            None => (0, "", &[][..]),
+        };
+        set_flowspec_target(&request, family, rd, components);
         let (owner, lease_seconds) = parse_lease(request.get_ref().lease.clone())?;
         set_request_summary(&request, lease_summary(&owner, None, false));
         let audit = request.extensions().get::<GrpcAuditHandle>().cloned();
@@ -1483,6 +1531,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
             return Err(status);
         }
         let req = request.get_ref();
+        set_request_summary(&request, lease_summary(&req.owner, None, false));
         validate_lease(&req.owner, req.lease_seconds).map_err(Status::invalid_argument)?;
         let generation = req
             .generation
@@ -1517,8 +1566,8 @@ impl proto::injection_service_server::InjectionService for InjectionService {
             return Err(status);
         }
         let req = request.get_ref();
-        validate_window(&req.owner, req.window_seconds).map_err(Status::invalid_argument)?;
         set_request_summary(&request, guarded_summary(&req.owner, None, None, None));
+        validate_window(&req.owner, req.window_seconds).map_err(Status::invalid_argument)?;
         let (window, lifetime) = self
             .leases
             .issue_window(&req.owner, req.window_seconds)
@@ -1539,6 +1588,11 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let (family, rd, components) = match &request.get_ref().rule {
+            Some(rule) => (rule.afi_safi, rule.rd.as_str(), &rule.components[..]),
+            None => (0, "", &[][..]),
+        };
+        set_flowspec_target(&request, family, rd, components);
         let req = request.get_ref();
         let (owner, lease_seconds) = parse_lease(req.lease.clone())?;
         let fence = GuardedFence {
@@ -1600,6 +1654,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
             return Err(status);
         }
         let req = request.get_ref();
+        set_flowspec_target(&request, req.afi_safi, &req.rd, &req.components);
         validate_owner(&req.owner).map_err(Status::invalid_argument)?;
         let revision = parse_revision(req.admission_revision)?;
         set_request_summary(
@@ -1650,6 +1705,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
             return Err(status);
         }
         let req = request.get_ref();
+        set_request_summary(&request, guarded_summary(&req.owner, None, None, None));
         validate_lease(&req.owner, req.lease_seconds).map_err(Status::invalid_argument)?;
         let generation = req
             .generation
@@ -1966,7 +2022,6 @@ impl proto::injection_service_server::InjectionService for InjectionService {
             return Err(status);
         }
         let req = request.get_ref();
-        validate_owner(&req.owner).map_err(Status::invalid_argument)?;
         set_request_summary(
             &request,
             GrpcRequestSummary::new(format!(
@@ -1975,6 +2030,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
                 req.incarnation
             )),
         );
+        validate_owner(&req.owner).map_err(Status::invalid_argument)?;
         let req = request.into_inner();
         // The primary channel, not the query lane: the signal must follow
         // the controller's earlier injections through the RIB queue.
@@ -2012,6 +2068,19 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        let prefix = prefix_text(&req.prefix, req.prefix_length);
+        set_request_target(
+            &request,
+            &[
+                ("route_type", &req.route_type),
+                ("rd", &req.rd),
+                ("ethernet_tag", &req.ethernet_tag),
+                ("mac", &req.mac),
+                ("ip", &req.ip),
+                ("prefix", &prefix),
+            ],
+        );
         let req = request.into_inner();
 
         let rd = parse_rd(&req.rd)?;
@@ -2073,6 +2142,19 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         if let Some(status) = read_only_rejection(self.max_tier) {
             return Err(status);
         }
+        let req = request.get_ref();
+        let prefix = prefix_text(&req.prefix, req.prefix_length);
+        set_request_target(
+            &request,
+            &[
+                ("route_type", &req.route_type),
+                ("rd", &req.rd),
+                ("ethernet_tag", &req.ethernet_tag),
+                ("mac", &req.mac),
+                ("ip", &req.ip),
+                ("prefix", &prefix),
+            ],
+        );
         let req = request.into_inner();
         let rd = parse_rd(&req.rd)?;
 
@@ -8142,6 +8224,12 @@ mod tests {
         assert_eq!(renewed.into_inner().lease_remaining_ms, 10_000);
     }
 
+    /// How the audit record names the route of [`leased_path`] and the rule of
+    /// [`flowspec_rule_components`].
+    const PATH_TARGET: &str = "prefix=198.51.100.7/32 path_id=0";
+    const RULE_TARGET: &str =
+        "flowspec=\"family (Ipv4, FlowSpec), RD none, dst 203.0.113.0/24 && port ==80\"";
+
     /// Leased adds of both families and `RenewLease` record the owner and the
     /// generation they ended with in the audit summary; a refused renewal
     /// records the owner and the generation it asked for.
@@ -8187,7 +8275,7 @@ mod tests {
             "owner=ctl generation={}:{}",
             generation.incarnation, generation.sequence
         );
-        assert_eq!(audited(&audit), expected);
+        assert_eq!(audited(&audit), format!("{PATH_TARGET} {expected}"));
 
         let audit = GrpcAuditHandle::default();
         let mut request = Request::new(proto::AddLeasedFlowSpecRequest {
@@ -8208,7 +8296,7 @@ mod tests {
         });
         request.extensions_mut().insert(audit.clone());
         svc.add_leased_flow_spec(request).await.unwrap();
-        assert_eq!(audited(&audit), expected);
+        assert_eq!(audited(&audit), format!("{RULE_TARGET} {expected}"));
 
         let renew = |generation| proto::RenewLeaseRequest {
             owner: "ctl".into(),
@@ -8321,7 +8409,7 @@ mod tests {
                 .outcome(),
             proto::PathDeleteOutcome::Deleted
         );
-        assert_eq!(audited(&audit), held);
+        assert_eq!(audited(&audit), format!("{PATH_TARGET} {held}"));
 
         let audit = GrpcAuditHandle::default();
         let mut request = Request::new(proto::DeleteFlowSpecRequest {
@@ -8341,7 +8429,10 @@ mod tests {
                 .outcome(),
             proto::FlowSpecDeleteOutcome::Deleted
         );
-        assert_eq!(audited(&audit), format!("{held} requested_owner=other"));
+        assert_eq!(
+            audited(&audit),
+            format!("{RULE_TARGET} {held} requested_owner=other")
+        );
 
         drop((svc, rib_tx));
         manager_task.await.unwrap();

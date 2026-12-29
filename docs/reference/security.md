@@ -187,6 +187,9 @@ Preferred posture:
   audit records use stable operator-controlled identities on bearer-token TCP
   and UDS listeners. Native mTLS listeners derive audit principals from the
   client certificate (`rustbgpd:` URI SAN, then email SAN, then Subject CN).
+  The three roles are fixed. `automation` can change and reset neighbors;
+  `rbgp gshut`, route injection and config transactions need `operator`. The
+  method inventory lists every method's tier.
   A name longer than 256 bytes or with control characters is skipped, never
   logged, and the next name in that order is used; a certificate with no usable
   name becomes `mtls-unresolved`, which no role can be mapped to. Issue client
@@ -210,7 +213,12 @@ Preferred posture:
   any existing `max_tier`, and delete `access_mode = "read_write"`.
 - gRPC `grpc_authz` audit records are result-aware for forwarded calls and use
   bounded result labels such as `handler_ok`, `handler_invalid_argument`, and
-  `listener_tier_denied`. Credential-bearing request summaries are masked:
+  `listener_tier_denied`. The `request_summary` of every mutating call names
+  what it acts on, also when the call fails, for example
+  `peer=192.0.2.10 enabled=true`. Values are cut at 128 characters. It is empty
+  for a call that authorization refuses, because the request is not read.
+  Free text, such as a shutdown reason, is never logged there.
+  Credential-bearing request summaries are masked:
   `DiffRuntimeConfigRequest.candidate_toml`,
   `PlanConfigTransactionRequest.candidate_toml`, and
   `ApplyConfigTransactionRequest.candidate_toml` are never logged verbatim, and
@@ -245,11 +253,10 @@ Preferred posture:
 Client processes have their own copies. Start a new `rbgp` command or
 restart the MCP server, GoBGP bridge or Birdwatcher adapter after replacing
 its token or TLS files. Reconnecting an existing channel does not reread
-those files. If the first RPC after renewal reports only a lost connection,
-check the daemon's `rejected gRPC mTLS handshake` and
-`timed out gRPC mTLS handshake` logs and
-`bgp_grpc_tls_handshake_failures_total{reason}`. The client may not receive
-a TLS alert explaining the rejection.
+those files. `rbgp` reports a refused client certificate as a TLS error, but
+the alert does not always reach the client. For the exact cause, check the
+daemon's `rejected gRPC mTLS handshake` and `timed out gRPC mTLS handshake`
+logs and `bgp_grpc_tls_handshake_failures_total{reason}`.
 
 ### Direct TCP on a non-loopback address
 

@@ -13,12 +13,13 @@ use tonic::codegen::http;
 use tower::{Layer, Service};
 
 use crate::audit::GrpcAuditHandle;
+use crate::authz::AuthTier;
 use crate::health_probe::DaemonGate;
 
 use super::context::GrpcAuthAuditContext;
 use super::decision::{
     GrpcAuthAuditLookup, audit_lookup_for_path, audit_result_for_response,
-    needs_configured_neighbors, record_audit_decision, records_config_principal,
+    needs_configured_neighbors, record_audit_decision,
 };
 
 const MAX_ERROR_MESSAGE_BYTES: usize = 1_536;
@@ -307,7 +308,7 @@ where
             .context
             .resolve_role(principal.as_ref())
             .expect("a request without a resolved role was denied above");
-        if records_config_principal(&path) {
+        if decision.tier >= AuthTier::Mutating {
             req.extensions_mut()
                 .insert(crate::authz::ResolvedPrincipal::new(principal.as_ref()));
         }
