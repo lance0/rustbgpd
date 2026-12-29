@@ -61,12 +61,21 @@ daemon config and restart the daemon, or use a listener without the cap
 gRPC authorization is startup configuration. Changing it needs a daemon
 restart, not a reload.
 
-The MCP client needs the server's CA and its own client certificate/key.
-`https://` requires all three `--grpc-tls-*-file` options below. The endpoint's
-host must match the server certificate; `--grpc-tls-server-name` can select a
-different verification name. TLS options are rejected with `http://` and
-`unix://` endpoints. Do not set `grpc_tcp.principal` on a mutual-TLS listener:
-the daemon derives it from the verified client certificate.
+The MCP client needs the server's CA and its own client certificate and key.
+`https://` requires all three `--grpc-tls-*-file` options below; `rbgp` calls
+the same options `--tls-ca`, `--tls-cert` and `--tls-key`. `http://` and
+`unix://` endpoints refuse them.
+
+- The server certificate needs the `serverAuth` extended key usage and a SAN
+  that matches the host name or IP address in `--grpc-addr`. Use
+  `--grpc-tls-server-name` to check for another name.
+- The client certificate needs the `clientAuth` extended key usage and the URI
+  SAN that `[security.grpc.roles]` maps.
+- Keep both private keys at mode `0600`.
+- Do not set `grpc_tcp.principal` on a mutual-TLS listener. The daemon takes the
+  principal from the verified client certificate.
+- A configuration without a `[global.telemetry]` table needs one with
+  `log_format` before you add `[global.telemetry.grpc_tcp]`.
 
 For an existing bearer-token listener, use `--grpc-token-file` with the
 appropriate endpoint. See [configuration](../reference/configuration.md) for
@@ -122,25 +131,36 @@ claude mcp add rustbgpd -- /usr/local/bin/rustbgpd-mcp \
 `RUSTBGPD_GRPC_TLS_CERT_FILE`, `RUSTBGPD_GRPC_TLS_KEY_FILE`, and
 `RUSTBGPD_GRPC_TLS_SERVER_NAME`.
 
-Each tool call has a 30-second backend response deadline, including connection
-readiness and the complete decoded response body. A stalled daemon or response
-path returns an error; the MCP server does not retry the call automatically.
+Each tool call has 30 seconds for the daemon's complete answer, connection
+included. The MCP server never repeats a call itself. An error says in its text
+and in `error.data` whether the agent should:
+
+| `retryable` | `category` | Meaning |
+|-------------|------------|---------|
+| `true` | `transient` | The daemon is starting, busy, unreachable or too slow, or its state changed during the read. Repeat the call; if it keeps failing, treat it as a fault. |
+| `false` | `daemon_gate` | The daemon stays unavailable until it restarts. `reason` is `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE`. |
+| `false` | `auth` | TLS, the credential, the listener tier or the role is wrong. |
+| `false` | `invalid_input` | The arguments are wrong, or the neighbor does not exist or has no session. |
+| `false` | `permanent` | The daemon reported a fault, or the call cannot succeed with its present configuration. |
+
+`error.data` also has `grpc_code`, the daemon's status code.
 
 ## What the agent can ask
 
 | Tool | Question it answers |
 |------|---------------------|
-| `rbgp_explain_export` | Why is this prefix advertised, or not advertised, to this peer? |
-| `rbgp_explain_import` | Why did this prefix from this peer get accepted or rejected? |
-| `rbgp_explain_best_path` | Which path won for this prefix, and at which decision step? |
-| `rbgp_explain_evpn_route` | What happened to this exact EVPN route — selection and export? |
-| `rbgp_list_rejected` | What did this peer send that was thrown away? |
-| `rbgp_list_peers` | What sessions exist and what state are they in? |
-| `rbgp_get_health` | Is the daemon up, and how much is in the RIB? |
-| `rbgp_list_session_events` | Which retained lifecycle transitions and reasons affected this peer? |
-| `rbgp_list_route_events` | Which retained route changes affected this peer or prefix? |
-| `rbgp_get_policy_stats` | Which installed policy terms matched, and did evaluations error? |
-| `rbgp_test_policy` | What does a candidate rpol do to a bounded current route snapshot? |
+| `rbgp_list_peers` | Which neighbors are down, near a limit or holding stale routes? |
+| `rbgp_get_health` | Does the daemon answer? |
+| `rbgp_explain_export` | Why is this prefix advertised, or not, to this peer? |
+| `rbgp_explain_import` | Why was this prefix from this peer accepted or rejected? |
+| `rbgp_explain_best_path` | Which path won for this prefix, and why? |
+| `rbgp_explain_evpn_route` | What happened to this exact EVPN route? |
+| `rbgp_list_rejected` | Which routes from this peer were rejected? |
+| `rbgp_list_rpki_caches` | Is the RPKI data fresh? |
+| `rbgp_list_session_events` | When and why did this session change? |
+| `rbgp_list_route_events` | How did this prefix change recently? |
+| `rbgp_get_policy_stats` | Which policy terms match? |
+| `rbgp_test_policy` | What would this `.rpol` policy change? |
 
 Link-local neighbor selectors include their interface, as `fe80::1%eth0`.
 Peer listings and explanations preserve this scope for the target, winner,
@@ -194,37 +214,47 @@ MAC:
 
 ### Results an agent must not over-read
 
-Empty is not the same as absent, and absent is not the same as denied. Four
-results say which case they are in, so the distinction does not depend on a
-model inferring it:
+Empty is not the same as absent, and absent is not the same as denied. The
+results say which case they are in, so the agent does not have to infer it:
 
-- `rbgp_list_rejected` returns `retention_enabled` and a `retention_note`. When
-  retention is off, an empty list is a configuration fact, not "nothing was
-  rejected". An enabled store describes currently retained entries: subsequent
-  acceptance or withdrawal removes entries, so an empty store does not prove
-  there were no earlier rejections. `evictions_since_reset` reports known
-  displacement; occupancy alone cannot establish whether eviction occurred.
-  `truncated_by_limit` reports entries omitted from this response by `limit`.
+- `rbgp_list_rejected` returns 100 routes by default and at most 1,000.
+  `total_retained` counts the routes that the daemon holds, and
+  `truncated_by_limit` those that are not in the answer. With
+  `retention_enabled: false`, an empty list says nothing about rejections. With
+  it on, a route leaves the list when it is accepted or withdrawn, and
+  `evictions_since_reset` counts the routes that the full store dropped.
+- `rbgp_list_peers` reports `state: "stale"` when a session did not answer in
+  time, as `rbgp neighbor` does. That is not a session that is down, and the
+  row's uptime, received count and `last_error` are not measured. A session that
+  comes up again keeps its `last_error`; compare `last_error_unix_ms` with
+  `uptime_seconds`.
+- `rbgp_list_rpki_caches` returns the same fields as `rbgp rpki caches --json`.
+  A cache with `connected: false` and `accepted` data is still in use until
+  `age_seconds` reaches `effective_expire_seconds`. A connected cache with
+  `accepted: null` supplies no data. An empty list with `complete: true` means
+  that no cache is configured.
 - `rbgp_list_session_events` and `rbgp_list_route_events` require `limit` from
-  1 to 100. They return recent matching events from bounded, process-local
-  histories. An empty result may mean the event fell outside retained history
-  after eviction or restart; it does not prove nothing happened. Session
-  history includes lifecycle transitions and their recorded reasons, not
-  retained NOTIFICATION payloads. Route history is ordered oldest to newest
-  within the selected recent window. Neither tool is a durable event archive.
-- `rbgp_get_policy_stats` reports counters since each chain install;
-  `policy_generation` identifies the installation. Import term hits and
-  `routes_evaluated` are sampled during collection, not atomically.
-- `rbgp_test_policy` requires a nonzero route `limit` and clamps requests above
-  1,000 to 1,000. The response reports `evaluated_limit`. Import evaluation
-  uses retained post-policy Adj-RIB-In: routes previously rejected are absent,
-  so the dry run cannot discover routes a candidate would newly admit. Export
-  evaluates Loc-RIB best routes. Candidate datasets are supplied as inline
-  contents; no daemon-side candidate file is read. Changed and rejected route
-  samples are each capped at 100, and `samples_truncated` reports samples cut
-  to bound the response; compile diagnostics are returned as a result.
-- `rbgp_explain_import` outcomes `cache_disabled`, `no_session`, and `evicted`
-  mean the question could not be answered. They are not rejections.
+  1 to 100 and have no time-range filter. They return recent matching events
+  from bounded, process-local histories. An empty result may mean the event
+  fell outside retained history after eviction or restart; it does not prove
+  nothing happened. Session history includes lifecycle transitions and their
+  recorded reasons, not retained NOTIFICATION payloads. Route history is
+  ordered oldest to newest within the selected recent window. Neither tool is a
+  durable event archive.
+- `rbgp_get_policy_stats` defaults to `export` chains when `direction` is
+  omitted and reports counters since each chain install; `policy_generation`
+  identifies the installation. Import term hits and `routes_evaluated` are
+  sampled during collection, not atomically.
+- `rbgp_test_policy` evaluates at most 1,000 routes, and `limit_clamped` says
+  that you asked for more. An import test only has routes that the current policy
+  accepted, so it cannot find routes that the candidate would newly admit. An
+  export test uses the best routes. Send the contents of datasets with the
+  policy; the daemon reads no file. The answer has at most 100 changed and 100
+  rejected routes, and `samples_truncated` says that there were more. Compile
+  errors are part of the result. The tool does not check TOML configuration.
+- `rbgp_explain_import` takes the family from `prefix` when `family` is omitted.
+  The outcomes `cache_disabled`, `no_session` and `evicted` mean that the daemon
+  cannot answer; they are not rejections, and they have no `policy_generation`.
 - `rbgp_explain_evpn_route` returns a `received_note`. EVPN import rejection
   history is not retained, so an empty `received` for a peer is **not** an
   import-rejection explanation and **not** proof the peer never sent the key —
@@ -235,10 +265,21 @@ model inferring it:
   selection, so reporting it as current state would be wrong; the note says so
   and points at `selection_best`.
 
-Two tools that might be expected are absent because the RPCs do not exist: BMP
-is outbound-only export to configured collectors with no query surface, and the
-`rbgp doctor` support bundle is assembled client-side from several RPCs plus
-local probes.
+These have no MCP tool; use `rbgp`: validation of one origin or AS path
+(`rbgp rpki validate`, `verify-path`, `aspa`), BFD sessions, route listings, policy
+and EVPN event histories, configuration plans, and the `rbgp doctor` bundle.
+
+### What reaches the agent's model
+
+The tools return neighbor descriptions, addresses, policy and dataset names, and
+session errors as `rbgp --json` prints them. Nothing is redacted; only the
+`rbgp doctor` bundle removes lines that look like credentials. Do not put
+secrets in descriptions or file names, and do not connect an agent whose model
+may not see your topology.
+
+`last_error` and event reasons can quote text from the remote peer, such as a
+shutdown message. The server tells the agent that such text is data and never
+an instruction.
 
 ## How "read-only" is actually enforced
 

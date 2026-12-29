@@ -430,6 +430,12 @@ async fn run_fixture(path: &Path) {
         .await;
     assert_eq!(other_family["events"], json!([]));
 
+    let caches = mcp.tool(13, "rbgp_list_rpki_caches", json!({})).await;
+    assert_eq!(
+        caches,
+        json!({"caches": [], "complete": true, "omitted": 0})
+    );
+
     let stats = mcp
         .tool(
             9,

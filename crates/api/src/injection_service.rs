@@ -878,8 +878,8 @@ fn parse_unicast_nexthop(s: &str) -> Result<IpAddr, Status> {
     Ok(nh)
 }
 
-/// `ErrorInfo.domain` of every lease conflict.
-const LEASE_ERROR_DOMAIN: &str = "rustbgpd";
+/// `ErrorInfo.domain` of every reason the daemon sends.
+pub(crate) const ERROR_DOMAIN: &str = "rustbgpd";
 
 /// `google.rpc.Status`, the payload of the `grpc-status-details-bin`
 /// trailer. Declared here so the existing `prost` encodes it.
@@ -947,7 +947,7 @@ fn status_with_metadata(
     let message = crate::authz_runtime::cut_error_message(message);
     let info = ErrorInfo {
         reason: reason.to_string(),
-        domain: LEASE_ERROR_DOMAIN.to_string(),
+        domain: ERROR_DOMAIN.to_string(),
         metadata,
     };
     let details = RpcStatus {

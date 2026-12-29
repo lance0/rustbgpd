@@ -21,6 +21,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "rbgp_list_peers",
     "rbgp_list_rejected",
     "rbgp_list_route_events",
+    "rbgp_list_rpki_caches",
     "rbgp_list_session_events",
     "rbgp_test_policy",
 ];
