@@ -435,6 +435,120 @@ fn random_histories_publish_only_what_a_pair_that_existed_decides() {
     assert!(announced > 1000 && withdrawn > 1000 && waited > 20);
 }
 
+/// The source's enhanced refresh overlaps both a policy replacement and a
+/// paired cache change. One path per prefix lets the reference decide every
+/// export from the last refresh window alone, without consulting the RIB.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history orders a refresh, a policy change and a cache change"
+)]
+fn random_histories_of_refresh_and_reload_during_validation() {
+    use crate::manager::tests::orr_and_held_first_table::{Rng, setting};
+
+    let mut prior = pair(ORIGIN, PROVIDER);
+    let new = pair(1, PROVIDER + 1);
+    // Spend the first page withdrawing ranges with no routes.
+    prior.vrps.splice(
+        0..0,
+        (0..PAGE).map(|i| {
+            delta_vrp(
+                Ipv4Addr::from(0xc000_0000 + u32::try_from(i).unwrap()),
+                32,
+                32,
+                1,
+            )
+        }),
+    );
+    let tables = |from: &Pair, to: &Pair, full| {
+        let RibUpdate::ValidationTables { update, .. } = update(from, to, (full, full)) else {
+            unreachable!()
+        };
+        update
+    };
+    let initial = tables(&Pair::default(), &prior, true);
+    let changes = tables(&prior, &new, false);
+    for seed in 0..setting("VALIDATION_REFRESH_HISTORIES", 32) {
+        let mut rng = Rng::new(seed);
+        let export = Export::PermitEitherValid;
+        let (mut m, target, mut rx) =
+            advertised_validation_fixture(seed % 2 == 0, Some(Export::DenyEitherInvalid.chain()));
+        m.start_validation_walk(initial.clone(), None);
+        routes(&mut m, A, (0..8).map(|i| path(A, i, PROVIDER)).collect());
+        let begin = || RibUpdate::BeginRouteRefresh {
+            peer: peer_v4(A),
+            session_id: 0,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        };
+        m.handle_update(begin());
+        m.start_validation_walk(changes.clone(), None);
+        assert!(m.validation_walk.is_some());
+        let mut live = BTreeMap::new();
+        let reload = rng.next(9);
+        let repeat = rng.next(10);
+        let resume = rng.next(10);
+        for turn in 0..9 {
+            if turn >= resume {
+                m.advance_validation_walk();
+            }
+            if turn == reload {
+                let (reply, mut done) = oneshot::channel();
+                m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                    peer: target,
+                    expected_registration: None,
+                    export_policy: Some(export.chain()),
+                    reply,
+                });
+                done.try_recv().unwrap().unwrap();
+            }
+            if turn == repeat {
+                m.handle_update(begin());
+                live.clear();
+            }
+            let key = u32::try_from(rng.next(12)).unwrap();
+            let row = path(A, key, PROVIDER + u32::try_from(rng.next(2)).unwrap());
+            if rng.next(4) == 0 {
+                live.remove(&row.prefix);
+                withdraw(&mut m, A, row.prefix);
+            } else {
+                live.insert(row.prefix, row.clone());
+                routes(&mut m, A, vec![row]);
+            }
+        }
+        m.handle_update(RibUpdate::EndRouteRefresh {
+            peer: peer_v4(A),
+            session_id: 0,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        });
+        for _ in 0..4 {
+            if !m.advance_validation_walk() {
+                break;
+            }
+        }
+        assert!(m.validation_walk.is_none(), "seed {seed}");
+        let mut held = BTreeMap::new();
+        for event in sent(&mut rx) {
+            match event {
+                Event::Announce(row) => {
+                    held.insert((row.prefix, row.path_id), row.attributes);
+                }
+                Event::Withdraw(key) => {
+                    held.remove(&key);
+                }
+            }
+        }
+        let got: Vec<_> = held.into_iter().map(|((p, _), attrs)| (p, attrs)).collect();
+        let want: Vec<_> = live
+            .into_iter()
+            .filter(|(_, row)| export.permits(new.judge(row)))
+            .map(|(p, row)| (p, row.attributes))
+            .collect();
+        assert_eq!(got, want, "seed {seed}");
+    }
+}
+
 /// A manager with `old` installed and eight pages of routes from one source.
 fn eight_pages(old: &Pair) -> RibManager {
     let n = u32::try_from(8 * PAGE).unwrap();

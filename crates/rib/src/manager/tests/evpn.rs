@@ -4557,6 +4557,101 @@ fn parked_evpn_withdrawal_survives_its_source_going_down() {
     );
 }
 
+/// A refresh queued behind a parked withdrawal must not purge a key at
+/// `EoRR` and then receive the same withdrawal from a later fanout slice.
+#[test]
+fn random_histories_of_refresh_behind_parked_evpn_withdrawals() {
+    use super::orr_and_held_first_table::{Rng, setting};
+    use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
+
+    let source = Ipv4Addr::new(10, 0, 3, 1);
+    let row = |n| make_evpn_imet(source, n);
+    for seed in 0..setting("EVPN_FANOUT_HISTORIES", 24) {
+        let mut rng = Rng::new(seed);
+        let (tx, rx) = mpsc::channel(32);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut clients = [2, 3, 4, 5].map(|n| {
+            let peer = peer_v4(Ipv4Addr::new(10, 0, 3, n));
+            let (sender, out) = mpsc::channel(64);
+            let mut up = super::lifecycle::test_peer_up(peer, 0, sender);
+            if let RibUpdate::PeerUp {
+                sendable_families, ..
+            } = &mut up
+            {
+                *sendable_families = evpn_sendable();
+            }
+            m.handle_update(up);
+            (peer, out)
+        });
+        register_deferred_test_peer(&mut m, &tx, peer_v4(source), 0);
+        m.flush_poll_budget = Duration::ZERO;
+        m.handle_update(evpn_update(source, (0..5).map(row).collect(), vec![]));
+        drain_route_chunks(&mut m);
+        let mut expected: BTreeSet<_> = (0..5).map(|n| row(n).key()).collect();
+        let first = row(u32::try_from(rng.next(5)).unwrap()).key();
+        expected.remove(&first);
+        m.handle_update(evpn_update(source, vec![], vec![first]));
+        for _ in 0..=rng.next(3) {
+            assert!(m.process_next_route_chunk());
+        }
+        assert!(m.pending_evpn_fanout.is_some());
+        for i in 0..8 {
+            let peer = clients[rng.next(clients.len())].0;
+            if i == 0 || rng.next(3) == 0 {
+                tx.try_send(RibUpdate::RouteRefreshRequest {
+                    peer,
+                    session_id: 0,
+                    afi: Afi::L2Vpn,
+                    safi: Safi::Evpn,
+                    queued: Arc::default(),
+                })
+                .unwrap();
+            }
+            let route = row(u32::try_from(rng.next(8)).unwrap());
+            let update = if rng.next(2) == 0 {
+                expected.insert(route.key());
+                evpn_update(source, vec![route], vec![])
+            } else {
+                expected.remove(&route.key());
+                evpn_update(source, vec![], vec![route.key()])
+            };
+            tx.try_send(update).unwrap();
+        }
+        super::distribution_window::drain_primary(&mut m);
+        let mut answers = 0;
+        for (peer, rx) in &mut clients {
+            let mut held = BTreeSet::new();
+            let mut stale = BTreeSet::new();
+            while let Ok(update) = rx.try_recv() {
+                let marker = |kind| {
+                    update
+                        .refresh_markers
+                        .contains(&(Afi::L2Vpn, Safi::Evpn, kind))
+                };
+                if marker(BoRR) {
+                    stale.clone_from(&held);
+                }
+                for key in &update.evpn_withdraw {
+                    assert!(
+                        held.remove(key),
+                        "seed {seed} {peer:?} withdrew absent {key:?}"
+                    );
+                }
+                for row in update.evpn_announce.iter() {
+                    stale.remove(&row.key());
+                    held.insert(row.key());
+                }
+                if marker(EoRR) {
+                    answers += 1;
+                    held.retain(|key| !stale.contains(key));
+                }
+            }
+            assert_eq!(held, expected, "seed {seed} {peer:?}");
+        }
+        assert!(answers > 0, "seed {seed} missed refresh");
+    }
+}
+
 /// A private EVPN receiver on the transport's outbound channel capacity
 /// holds a route. It stops reading while the source announces until its
 /// channel is full; the route's withdrawal is then refused, so the receiver

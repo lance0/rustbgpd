@@ -651,7 +651,9 @@ async fn random_histories_match_the_full_entry() {
     let mut entries = [0; 3];
     let mut rows = [0; 3];
     let mut sent = [0; 3];
-    for seed in 0..SEEDS {
+    for seed in
+        0..crate::manager::tests::orr_and_held_first_table::setting("RESTART_HISTORIES", SEEDS)
+    {
         let mut rng = Rng(seed);
         let sources = 1 + seed % 3;
         let receives = match seed / 3 % 4 {

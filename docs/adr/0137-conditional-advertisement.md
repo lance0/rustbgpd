@@ -802,6 +802,37 @@ neighbor that reads another changed dataset is therefore also evaluated at
 once, which ends a `settle_time` already running for it. A dataset swap
 without such a change keeps the debounced re-observation.
 
+## Correction: capture before dataset publication (2026-12-28)
+
+The October amendment's **Commands** paragraph rolls a dataset swap back to
+the capture that the re-observation returns. That capture is too late. The
+new contents reach every reader at the publication, and a route change can
+make the RIB observe a condition against them before the re-observation runs.
+If the reload then failed at an import refresh, no capture existed at all. The
+neighbor kept the decision of the rejected contents until the condition's
+routes changed again.
+
+A generation that publishes a dataset read by an installed `condition_policy`
+now takes its capture before the publication, unless its install already
+returned one. `ReobserveConditionalAdvertisements` with no dataset names does
+this: it returns the tracker state and evaluates nothing. A capture that is
+not acknowledged makes the generation ambiguous, like the other requests.
+The unwind restores the capture after the dataset contents and dependents, as
+before.
+
+A restore reinstates only what the failed generation could have changed: a
+definition that an install replaced, or one that reads a dataset published
+since the captured scan. Every other definition keeps its live observation,
+timer and applied state: its rules never changed, so it only followed the
+routes. That includes routes that the failed generation's import policy removed
+and the rollback brought back; they can restart a settle timer.
+
+For a reinstated definition the RIB can't tell which observations of the
+reload the restored contents would have made. It compares the captured
+observation with a new one. If they differ, the settle interval starts at the
+restore. If they agree, the captured deadline stands, even if the condition
+changed and changed back during the reload.
+
 ## Consequences
 
 - Operators get FRR-style advertise-if-present and advertise-if-absent behavior

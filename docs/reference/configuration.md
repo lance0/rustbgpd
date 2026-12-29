@@ -5265,8 +5265,10 @@ generation route and policy edits (`SetPolicy`, `.rpol` reload); see the
 [reload matrix](reload-matrix.md). A definition whose content is unchanged
 keeps its state; a new or changed definition is evaluated immediately
 against the current RIB. A failed generation restores the previous
-definitions with their applied state and settle deadlines. A dataset swap
-read by an `advertise_policy` re-evaluates the attached neighbors' exports;
+definitions with their applied state and settle deadlines, also after a
+dataset swap, and then observes them again. A definition that it neither
+edited nor published a condition dataset for keeps its current state. A
+dataset swap read by an `advertise_policy` re-evaluates the attached neighbors' exports;
 one read by a `condition_policy` re-observes the condition under
 `settle_time`. The exception is a reload that also changes the policy,
 conditional advertisements, export settings, or inbound prefix limits of a

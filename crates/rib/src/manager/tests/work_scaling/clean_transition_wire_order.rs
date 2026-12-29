@@ -995,6 +995,56 @@ fn assert_only_outside_earlier(size: usize, label: &str, control: &Run, run: &Ru
     }
 }
 
+/// Repeated edits of the same keys cross a barrier at different places.
+/// Holding the entire queue until the reply must leave every client with
+/// the same routes as admitting the eligible prefix of the queue.
+#[tokio::test(start_paused = true)]
+async fn random_histories_across_the_clean_seam_match_a_fenced_queue() {
+    use crate::manager::tests::orr_and_held_first_table::{Rng, setting};
+
+    for seed in 0..setting("CLEAN_SEAM_HISTORIES", 24) {
+        let mut rng = Rng::new(seed);
+        let seam = [Seam::Variants, Seam::Probe, Seam::Commit][rng.next(3)];
+        let fallback = seam != Seam::Commit && rng.next(3) == 0;
+        let barrier = Barrier::ALL[rng.next(Barrier::ALL.len())];
+        let at = rng.next(9);
+        let queue = || {
+            let mut edits = Rng::new(seed + 1);
+            let mut queue = Vec::new();
+            for turn in 0..9 {
+                if turn == at {
+                    queue.push(barrier.message());
+                }
+                let key = edits.next(5);
+                queue.push(if edits.next(3) == 0 {
+                    from_sender(vec![], &[key])
+                } else {
+                    let med = u32::try_from(edits.next(100)).unwrap();
+                    from_sender(vec![(key, vec![PathAttribute::Med(med)])], &[])
+                });
+            }
+            queue
+        };
+        let reference = Box::pin(run(
+            SMALL,
+            seam,
+            fallback,
+            Arrival::Together,
+            false,
+            queue(),
+        ))
+        .await;
+        let actual = Box::pin(run(SMALL, seam, fallback, Arrival::Together, true, queue())).await;
+        assert_eq!(actual.fallback, reference.fallback, "seed {seed}");
+        for (i, (got, want)) in actual.wires.iter().zip(&reference.wires).enumerate() {
+            assert_eq!(
+                got.held, want.held,
+                "seed {seed} {seam:?} {barrier:?} client {i}"
+            );
+        }
+    }
+}
+
 /// UPDATEs queued while a clean transition is pending reach every receiver
 /// in the transition's two groups only after it commits, whether they
 /// arrive while the rule variants are built, while members are probed, or

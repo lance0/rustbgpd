@@ -528,11 +528,31 @@ impl RibManager {
     /// hold cancels captured deadlines, and a changed observation restarts the
     /// debounce from now. Returns the names whose applied state differs from
     /// the replaced set.
+    ///
+    /// A definition that the failed generation neither replaced nor published
+    /// a dataset for keeps its live state: its own rules never changed, so
+    /// everything it observed and applied meanwhile followed the routes. A
+    /// retiring copy observes nothing, and an install can set its applied
+    /// state, so the captured one always stands.
     pub(super) fn restore_conditional_advertisements(
         &mut self,
-        capture: ConditionalAdvertisementCapture,
+        mut capture: ConditionalAdvertisementCapture,
     ) -> Vec<Arc<str>> {
         let now = Instant::now();
+        let mut names = Vec::new();
+        for (name, state) in &mut capture.definitions {
+            let scanned = state.matches.dataset_generations.iter().copied();
+            match self.conditional_advertisements.definitions.get(name) {
+                Some(live)
+                    if Arc::ptr_eq(&live.definition, &state.definition)
+                        && !live.definition.retiring
+                        && live.definition.dataset_generations().eq(scanned) =>
+                {
+                    *state = live.clone();
+                }
+                _ => names.push(Arc::clone(name)),
+            }
+        }
         let captured_selection_arms = capture.selection_arms;
         let replaced = std::mem::replace(
             &mut self.conditional_advertisements.definitions,
@@ -571,12 +591,6 @@ impl RibManager {
                 Self::record_transition(&self.metrics, state, previous.applied);
             }
         }
-        let names: Vec<_> = self
-            .conditional_advertisements
-            .definitions
-            .keys()
-            .cloned()
-            .collect();
         let mut transitions = Vec::new();
         for name in &names {
             self.replacement_checkpoint_at("conditional_restore_definition", false);
@@ -1397,7 +1411,8 @@ impl RibManager {
 
     /// Re-observe the definitions whose `condition_policy` references a
     /// swapped dataset, then resync the peers of any applied transition.
-    /// Returns the prior state, for a generation that rolls the swap back.
+    /// Returns the prior state. With no `datasets` it does only that, for a
+    /// generation about to publish a swap that it may have to roll back.
     pub(super) fn handle_reobserve_conditional_advertisement_datasets(
         &mut self,
         datasets: &[String],

@@ -4849,7 +4849,9 @@ pub enum RibUpdate {
         reply: oneshot::Sender<crate::ConditionalAdvertisementCapture>,
     },
     /// Reinstate a captured conditional-advertisement install without
-    /// re-evaluating it: applied states and settle deadlines stand.
+    /// re-evaluating it: applied states and settle deadlines stand. A
+    /// definition with the same content, none of whose datasets was published
+    /// since the capture, keeps its live state instead.
     RestoreConditionalAdvertisements {
         /// Capture returned by the install being compensated.
         capture: crate::ConditionalAdvertisementCapture,
@@ -4859,9 +4861,10 @@ pub enum RibUpdate {
     /// Re-observe conditional-advertisement conditions whose
     /// `condition_policy` references one of the swapped datasets, under the
     /// ordinary settle debounce. The reply carries the tracker state from
-    /// before the re-observation, which
-    /// [`RibUpdate::RestoreConditionalAdvertisements`] reinstates if the
-    /// dataset swap is rolled back.
+    /// before the re-observation. With no dataset named, nothing is
+    /// evaluated: a generation takes this capture before it publishes a
+    /// dataset, for [`RibUpdate::RestoreConditionalAdvertisements`] to
+    /// reinstate if the swap is rolled back.
     ReobserveConditionalAdvertisements {
         /// Swapped dataset names.
         datasets: Vec<String>,

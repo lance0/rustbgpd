@@ -730,6 +730,70 @@ fn a_flap_mid_reconcile_hands_the_table_to_the_new_session() {
     crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
 }
 
+/// Lose a writer during recovery, then change both old and new winners
+/// during the next session's group build and replay. The old session's
+/// last admitted rows are not a baseline for the new session.
+#[test]
+fn random_histories_across_resync_build_and_replay() {
+    use crate::manager::tests::orr_and_held_first_table::{PageSizeGuard, Rng, setting};
+
+    let _pages = PageSizeGuard::set(3, 12);
+    for seed in 0..setting("RESYNC_REJOIN_HISTORIES", 32) {
+        let mut rng = Rng::new(seed);
+        let mut change = |side: &mut Lagged| {
+            let key = u16::try_from(rng.next(32)).unwrap();
+            let (source, pref) = [(SOURCE, 100), (OTHER, 50), (OTHER, 200)][rng.next(3)];
+            side.set(key, source, (rng.next(3) != 0).then_some(pref));
+        };
+        // The third missed edit adds an equal-preference alternate. Keep
+        // the oracle independent of the manager's tie-breaking rules.
+        let mut side = Lagged::new(24, 2, 2);
+        side.manager.flush_poll_budget = Duration::ZERO;
+        side.tick();
+        assert!(side.reconciling(), "seed {seed}");
+        for _ in 0..=seed % 3 {
+            change(&mut side);
+            side.turn();
+        }
+        assert!(side.reconciling(), "seed {seed}");
+        side.manager.handle_update(RibUpdate::PeerDown {
+            peer: side.peer,
+            session_id: 7,
+        });
+        drain_source_departure(&mut side.manager);
+        side.manager.first_group_build_min_routes = 1;
+        let fresh = member(&mut side.manager, side.peer, 2, false, false);
+        let mut old = std::mem::replace(&mut side.rx, fresh);
+        side.state.clear();
+        side.markers = 0;
+        let mut build = false;
+        let mut replay = false;
+        for turn in 0..256 {
+            if side.manager.first_group_build.is_some() {
+                build = true;
+            } else if side.reconciling() {
+                replay = true;
+            }
+            if turn < 24 {
+                change(&mut side);
+            }
+            side.turn();
+            if side.markers > 0 && !side.reconciling() {
+                break;
+            }
+        }
+        assert!(
+            build && replay,
+            "seed {seed}: build={build} replay={replay}"
+        );
+        assert!(
+            old.try_recv().is_err(),
+            "seed {seed}: old writer got a page"
+        );
+        side.assert_exact();
+    }
+}
+
 // A regroup mid-reconcile changes the member's group: it falls back to one
 // counted resync under its new policy.
 #[test]

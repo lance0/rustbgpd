@@ -574,7 +574,7 @@ fn random_swaps_match_the_walk_and_a_full_reevaluation() {
     static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
     static PATHS: AtomicUsize = AtomicUsize::new(0);
     let config = ProptestConfig {
-        cases: 96,
+        cases: std::env::var("PROPTEST_CASES").map_or(96, |n| n.parse().unwrap()),
         failure_persistence: None,
         ..ProptestConfig::default()
     };

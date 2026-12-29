@@ -46,7 +46,7 @@ pub(super) enum ConditionalReplyWait {
     /// Neither mailbox admission nor reply has a timer of its own, for a
     /// request that cannot be refused cleanly: a commit-confirmed revert,
     /// the undo in [`PeerManager::restore_conditional_advertisements`], or
-    /// the re-observation after a dataset swap. All
+    /// the capture before and the re-observation after a dataset swap. All
     /// must wait for a busy RIB queue to drain rather than fencing the daemon
     /// at 5 s. Readiness and operator reads stay served during the wait, a
     /// closed RIB channel still fails at once (`NotDispatched`), a dropped
@@ -373,15 +373,14 @@ impl PeerManager {
             .advertise_policy_references(&peer.rib_endpoint(), datasets)
     }
 
-    /// Re-observe conditions whose `condition_policy` reads a swapped
-    /// dataset, under the ordinary settle debounce; `changed` definitions,
-    /// installed earlier in the same generation, apply immediately.
-    /// `Ok(Some(prior))` restores the tracker state from before the
-    /// re-observation, for a generation that rolls the dataset swap back.
-    pub(super) async fn reobserve_conditional_advertisement_datasets(
+    /// Capture the tracker before the generation publishes `datasets`, when a
+    /// `condition_policy` reads one. From the publication on, any route
+    /// change can observe a condition against the new contents, so a later
+    /// capture could already hold a decision of the rejected generation. The
+    /// request re-observes nothing and changes nothing in the RIB.
+    pub(super) async fn capture_conditional_advertisements_reading(
         &mut self,
         datasets: &[String],
-        changed: Vec<Arc<str>>,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
         if !self
             .conditional_advertisements
@@ -389,21 +388,47 @@ impl PeerManager {
         {
             return Ok(None);
         }
-        let datasets = datasets.to_vec();
         let capture = self
-            .conditional_rib_request(ConditionalReplyWait::UntilAdmitted, |reply| {
-                RibUpdate::ReobserveConditionalAdvertisements {
-                    datasets,
-                    changed,
-                    reply,
-                }
-            })
+            .reobserve_conditional_advertisements(Vec::new(), Vec::new())
             .await?;
         Ok(Some(ConditionalAdvertisementPrior {
             capture,
             set: self.conditional_advertisements.clone(),
             uncertain: self.conditional_install_uncertain,
         }))
+    }
+
+    /// Re-observe conditions whose `condition_policy` reads a swapped
+    /// dataset, under the ordinary settle debounce; `changed` definitions,
+    /// installed earlier in the same generation, apply immediately.
+    pub(super) async fn reobserve_conditional_advertisement_datasets(
+        &mut self,
+        datasets: &[String],
+        changed: Vec<Arc<str>>,
+    ) -> Result<(), ConditionalRequestError> {
+        if self
+            .conditional_advertisements
+            .condition_policy_references(datasets)
+        {
+            self.reobserve_conditional_advertisements(datasets.to_vec(), changed)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn reobserve_conditional_advertisements(
+        &mut self,
+        datasets: Vec<String>,
+        changed: Vec<Arc<str>>,
+    ) -> Result<ConditionalAdvertisementCapture, ConditionalRequestError> {
+        self.conditional_rib_request(ConditionalReplyWait::UntilAdmitted, |reply| {
+            RibUpdate::ReobserveConditionalAdvertisements {
+                datasets,
+                changed,
+                reply,
+            }
+        })
+        .await
     }
 }
 
