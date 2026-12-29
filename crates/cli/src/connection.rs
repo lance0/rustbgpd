@@ -4,6 +4,7 @@
 //! `http://host:port`) endpoints, HTTPS with explicit CA trust and required
 //! client identity, and orthogonal bearer-token authentication loaded from a file.
 
+use std::borrow::Cow;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -166,8 +167,22 @@ async fn unknown_outcome_rpc<T>(
 pub(crate) const CONNECTION_LOST: &str =
     "connection to the daemon lost before the reply was complete";
 
-/// Leading cause when a daemon reply exceeded the client decode ceiling.
-pub(crate) const REPLY_TOO_LARGE: &str = "the daemon reply exceeds the 64 MiB limit";
+pub(crate) const REPLY_TOO_LARGE: &str = "the daemon reply exceeds the ";
+
+pub(crate) fn reply_size_error(status: &Status) -> Option<String> {
+    let limit = crate::grpc_size::reply_limit(status)?;
+    const MIB: usize = 1024 * 1024;
+    Some(if limit == EFFECTIVE_CONFIG_MAX_DECODE_BYTES {
+        format!(
+            "{REPLY_TOO_LARGE}{} MiB + {EFFECTIVE_CONFIG_PROTOBUF_ENVELOPE_BYTES} bytes limit",
+            EFFECTIVE_CONFIG_MAX_TOML_BYTES / MIB
+        )
+    } else if limit.is_multiple_of(MIB) {
+        format!("{REPLY_TOO_LARGE}{} MiB limit", limit / MIB)
+    } else {
+        format!("{REPLY_TOO_LARGE}{limit} bytes limit")
+    })
+}
 
 /// Whether the transport failed after the RPC may have reached the daemon: a
 /// closed or reset connection, or a keepalive PING without an answer. tonic
@@ -181,25 +196,17 @@ pub(crate) fn connection_lost(status: &Status) -> bool {
 }
 
 /// The code and cause to report if `status` leaves open what the daemon did:
-/// the time ran out, or the connection was lost.
-pub(crate) fn no_outcome(status: &Status) -> Option<(tonic::Code, &str)> {
+/// the time ran out, the reply was too large or the connection was lost.
+pub(crate) fn no_outcome(status: &Status) -> Option<(tonic::Code, Cow<'_, str>)> {
     if status.code() == tonic::Code::DeadlineExceeded {
-        Some((status.code(), status.message()))
-    } else if reply_too_large(status) {
-        Some((status.code(), REPLY_TOO_LARGE))
+        Some((status.code(), status.message().into()))
+    } else if let Some(cause) = reply_size_error(status) {
+        Some((status.code(), cause.into()))
     } else if connection_lost(status) {
-        Some((tonic::Code::Unavailable, CONNECTION_LOST))
+        Some((tonic::Code::Unavailable, CONNECTION_LOST.into()))
     } else {
         None
     }
-}
-
-/// Whether tonic refused a reply because it exceeded the client decode ceiling.
-pub(crate) fn reply_too_large(status: &Status) -> bool {
-    status.code() == tonic::Code::OutOfRange
-        && status
-            .message()
-            .contains("decoded message length too large")
 }
 
 /// Bound a unary RPC by a method-specific budget.
@@ -236,6 +243,9 @@ const EFFECTIVE_CONFIG_PROTOBUF_ENVELOPE_BYTES: usize =
     1 + prost::encoding::encoded_len_varint(EFFECTIVE_CONFIG_MAX_TOML_BYTES as u64);
 pub(crate) const EFFECTIVE_CONFIG_MAX_DECODE_BYTES: usize =
     EFFECTIVE_CONFIG_MAX_TOML_BYTES + EFFECTIVE_CONFIG_PROTOBUF_ENVELOPE_BYTES;
+
+type CheckedChannel = crate::grpc_size::Checked<Channel, tonic::body::Body>;
+pub(crate) type AuthenticatedChannel = InterceptedService<CheckedChannel, AuthInterceptor>;
 
 #[derive(Clone)]
 pub(crate) struct Connection {
@@ -401,8 +411,8 @@ impl Connection {
         (LocalProcess::capture(process.pid)? == process).then_some(process)
     }
 
-    pub(crate) fn channel(&self) -> Channel {
-        self.channel.clone()
+    pub(crate) fn channel(&self) -> CheckedChannel {
+        crate::grpc_size::checked(self.channel.clone())
     }
 
     pub(crate) fn interceptor(&self) -> AuthInterceptor {
@@ -413,100 +423,75 @@ impl Connection {
 
     /// A `RibService` client for large listings, including paged families,
     /// with a per-response ceiling of [`LISTING_MAX_DECODE_BYTES`].
-    pub(crate) fn rib_listing_client(
-        &self,
-    ) -> RibServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn rib_listing_client(&self) -> RibServiceClient<AuthenticatedChannel> {
         self.rib_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
     }
 
     /// Policy catalogs include definitions even when only summaries are printed.
-    pub(crate) fn policy_listing_client(
-        &self,
-    ) -> PolicyServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn policy_listing_client(&self) -> PolicyServiceClient<AuthenticatedChannel> {
         self.policy_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
     }
 
     /// Neighbor and group pages always admit the first row, even if its
     /// description or policy alone exceeds the server's page byte target.
-    pub(crate) fn neighbor_listing_client(
-        &self,
-    ) -> NeighborServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn neighbor_listing_client(&self) -> NeighborServiceClient<AuthenticatedChannel> {
         NeighborServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
     }
 
-    pub(crate) fn peer_group_listing_client(
-        &self,
-    ) -> PeerGroupServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn peer_group_listing_client(&self) -> PeerGroupServiceClient<AuthenticatedChannel> {
         PeerGroupServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
     }
 
-    pub(crate) fn evpn_listing_client(
-        &self,
-    ) -> EvpnServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn evpn_listing_client(&self) -> EvpnServiceClient<AuthenticatedChannel> {
         EvpnServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
     }
 
     /// FlowSpec export dispositions carry policy and term detail per peer.
-    pub(crate) fn injection_listing_client(
-        &self,
-    ) -> InjectionServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn injection_listing_client(&self) -> InjectionServiceClient<AuthenticatedChannel> {
         InjectionServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
     }
 
     /// Policy events include the target name in the payload and summary.
-    pub(crate) fn event_listing_client(
-        &self,
-    ) -> EventServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn event_listing_client(&self) -> EventServiceClient<AuthenticatedChannel> {
         EventServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
     }
 
-    pub(crate) fn config_listing_client(
-        &self,
-    ) -> ConfigServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn config_listing_client(&self) -> ConfigServiceClient<AuthenticatedChannel> {
         self.config_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
     }
 
     /// A `ConfigService` client only for `GetEffectiveConfig`, with room for
     /// one full bounded normalized-config document.
-    pub(crate) fn effective_config_client(
-        &self,
-    ) -> ConfigServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn effective_config_client(&self) -> ConfigServiceClient<AuthenticatedChannel> {
         self.config_client_with_decode_limit(EFFECTIVE_CONFIG_MAX_DECODE_BYTES)
     }
 
-    pub(crate) fn bfd_listing_client(
-        &self,
-    ) -> BfdServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn bfd_listing_client(&self) -> BfdServiceClient<AuthenticatedChannel> {
         BfdServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(LISTING_MAX_DECODE_BYTES)
     }
 
     /// Metrics snapshots and prepared restart reports both grow with peer count.
-    pub(crate) fn control_listing_client(
-        &self,
-    ) -> ControlServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    pub(crate) fn control_listing_client(&self) -> ControlServiceClient<AuthenticatedChannel> {
         self.metrics_client_with_decode_limit(LISTING_MAX_DECODE_BYTES)
     }
 
     fn metrics_client_with_decode_limit(
         &self,
         limit: usize,
-    ) -> ControlServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    ) -> ControlServiceClient<AuthenticatedChannel> {
         ControlServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(limit)
     }
 
     /// Shared constructor core; tests drive it with a small cap to prove
     /// the ceiling is enforced rather than advisory.
-    fn rib_client_with_decode_limit(
-        &self,
-        limit: usize,
-    ) -> RibServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    fn rib_client_with_decode_limit(&self, limit: usize) -> RibServiceClient<AuthenticatedChannel> {
         RibServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(limit)
     }
@@ -516,7 +501,7 @@ impl Connection {
     fn policy_client_with_decode_limit(
         &self,
         limit: usize,
-    ) -> PolicyServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    ) -> PolicyServiceClient<AuthenticatedChannel> {
         PolicyServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(limit)
     }
@@ -526,7 +511,7 @@ impl Connection {
     fn config_client_with_decode_limit(
         &self,
         limit: usize,
-    ) -> ConfigServiceClient<InterceptedService<Channel, AuthInterceptor>> {
+    ) -> ConfigServiceClient<AuthenticatedChannel> {
         ConfigServiceClient::with_interceptor(self.channel(), self.interceptor())
             .max_decoding_message_size(limit)
     }
@@ -1622,6 +1607,8 @@ mod tests {
                 .await
                 .expect_err("default client must reject a >4 MiB listing");
         assert_eq!(err.code(), tonic::Code::OutOfRange, "{err}");
+        let message = CliError::from(err).to_string();
+        assert!(message.contains("the 4 MiB limit"), "{message}");
     }
 
     fn effective_config_fixture(payload_len: usize) -> String {
@@ -1669,6 +1656,8 @@ mod tests {
             .await
             .expect_err("a 1 KiB cap must reject a >1 KiB effective config");
         assert_eq!(err.code(), tonic::Code::OutOfRange, "{err}");
+        let message = CliError::from(err).to_string();
+        assert!(message.contains("1024 bytes"), "{message}");
     }
 
     // The method-specific constructor must preserve the ordinary auth
@@ -2186,6 +2175,24 @@ IQDrU3jS37gW8ktkola5jhwRfFAklY1PMWsj4mJlTTRTXA==\n\
             assert_eq!(got_detail, detail);
             assert!(got_hint.contains(hint_part), "{got_hint}");
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_default_reply_reports_the_actual_limit_on_mutation() {
+        let status = Status::out_of_range(
+            "Error, decoded message length too large: found 4194305 bytes, the limit is: 4194304 bytes",
+        );
+        let error =
+            config_transaction_rpc("ConfirmConfigTransaction", "`rbgp config history`", async {
+                Err::<(), _>(status)
+            })
+            .await
+            .unwrap_err();
+        let message = CliError::from(error).to_string();
+        assert!(
+            message.contains("the 4 MiB limit; outcome unknown"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

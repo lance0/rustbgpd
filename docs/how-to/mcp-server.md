@@ -138,7 +138,10 @@ claude mcp add rustbgpd -- /usr/local/bin/rustbgpd-mcp \
 Every tool accepts replies up to gRPC's default 4 MiB. When an answer is
 larger, the tool error says so in one sentence and names the arguments that
 narrow it, such as `neighbor_address`, `prefix`, or `limit` where the tool has
-them.
+them. For `rbgp_explain_evpn_route`, omit `advertised_to` or `received_from`
+to skip the corresponding lookup. If the daemon refuses an oversized
+`rbgp_test_policy` request, shorten `rpol_source` or reduce `datasets`.
+Lowering `limit` only shrinks the reply.
 
 Each RPC has 30 seconds for connection and the complete response.
 `rbgp_list_peers` makes one RPC per page, so the whole listing can take

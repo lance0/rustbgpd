@@ -4185,6 +4185,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_policy_request_is_refused_without_a_change() {
+        let server = spawn_mock_server(None).await;
+        let connection = connect(&server.addr, None).await.unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            file,
+            r#"{{"default_action":"deny","statements":[{{"action":"permit","match_as_path":"{}"}}]}}"#,
+            "x".repeat(4 * 1024 * 1024)
+        )
+        .unwrap();
+        let error = set(connection, "edge", file.path().to_str().unwrap(), false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(server.state.last_set_policy.lock().await.is_none());
+        assert!(
+            error.contains("request") && error.contains("4 MiB"),
+            "{error}"
+        );
+        assert!(error.contains("no change"), "{error}");
+        assert!(
+            !error.contains("unknown") && !error.contains("reply"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn set_reads_json_file_and_sends_definition() {
         let server = spawn_mock_server(None).await;
         let connection = connect(&server.addr, None).await.unwrap();

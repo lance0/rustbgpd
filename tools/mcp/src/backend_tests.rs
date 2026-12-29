@@ -888,6 +888,10 @@ impl tonic::server::NamedService for WideReply<proto::ListRouteEventsResponse> {
     const NAME: &'static str = "rustbgpd.v1.RibService";
 }
 
+impl tonic::server::NamedService for WideReply<proto::ExplainEvpnRouteResponse> {
+    const NAME: &'static str = "rustbgpd.v1.RibService";
+}
+
 impl<T: Clone> tonic::server::UnaryService<()> for WideReply<T>
 where
     T: Send + 'static,
@@ -929,6 +933,65 @@ where
 {
     assert!(response.encoded_len() > FOUR_MEBIBYTES);
     serve(Server::builder().add_service(WideReply(Arc::new(response)))).await
+}
+
+#[tokio::test]
+async fn oversized_policy_request_names_the_inputs_not_reply_filters() {
+    let mcp = policy_backend(|_| panic!("oversized request reached the peer manager")).await;
+    for source in [true, false] {
+        let mut params: TestPolicyParams = serde_json::from_value(serde_json::json!({
+            "rpol_source": "policy edge", "policy": "edge", "direction": "import", "limit": 1,
+        }))
+        .unwrap();
+        let large = "x".repeat(FOUR_MEBIBYTES);
+        if source {
+            params.rpol_source = large;
+        } else {
+            params.datasets.push(PolicyDatasetInput {
+                name: "routes".into(),
+                entries: large,
+            });
+        }
+        let error = mcp
+            .test_policy(Parameters(params))
+            .await
+            .err()
+            .expect("a request above 4 MiB is refused");
+        assert_eq!(
+            error.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{error:?}"
+        );
+        for term in ["request", "4 MiB", "rpol_source", "datasets"] {
+            assert!(error.message.contains(term), "{}", error.message);
+        }
+        assert!(!error.message.contains("reply"), "{}", error.message);
+    }
+}
+
+#[tokio::test]
+async fn oversized_evpn_reply_names_optional_lookups_to_omit() {
+    let mcp = wide_reply(proto::ExplainEvpnRouteResponse {
+        received_from: "x".repeat(FOUR_MEBIBYTES),
+        ..Default::default()
+    })
+    .await;
+    let error = mcp
+        .explain_evpn_route(Parameters(ExplainEvpnRouteParams {
+            rd: "65000:1".into(),
+            key: EvpnKey::Imet {
+                ethernet_tag: 0,
+                originator_ip: "192.0.2.1".into(),
+            },
+            received_from: Some("192.0.2.1".into()),
+            advertised_to: Some("192.0.2.2".into()),
+        }))
+        .await
+        .err()
+        .expect("a reply above 4 MiB is refused");
+    for term in ["omit", "advertised_to", "received_from"] {
+        assert!(error.message.contains(term), "{}", error.message);
+    }
 }
 
 #[tokio::test]

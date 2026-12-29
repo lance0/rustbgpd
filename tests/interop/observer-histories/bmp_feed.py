@@ -51,7 +51,7 @@ class Collector:
                     size = opens.num(2)
                     assert opens.num() == 1
                     details = wire.parse_open(opens.take(size - 19), details=True)[-1]
-                    pairs.append(details['family_pairs'])
+                    pairs.append(set(details['family_pairs']))
                 assert pairs[0] == pairs[1] == LOC_PAIRS, pairs
                 return
             assert self.loc_up and kind == 0

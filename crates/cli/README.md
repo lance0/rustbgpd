@@ -782,8 +782,11 @@ FlowSpec, EVPN, VPN, labeled, RTC, BGP-LS, topology, pre-policy and rejected
 routes. The same limit applies to policy and neighbor catalogs, peer groups,
 BFD sessions, restart reports, FIB tables, config diffs and plan or apply
 receipts, `rib blackholes`, `rib fib` without `--limit` and `orr`.
-A larger response fails with an explanation that names the 64 MiB limit and how
-to narrow the request.
+`config history` and `config last-reload` keep the 4 MiB default.
+`config effective` allows 384 MiB of TOML plus 6 bytes of protobuf framing.
+If a reply exceeds its limit, a change may already have taken effect. Check
+the result before retrying. If the daemon refuses an oversized request, it
+has made no change.
 Full metrics snapshots use the same 64 MiB decode ceiling in `metrics`,
 `doctor`, `top`, and `evpn diagnose`. Doctor includes the complete snapshot
 in its diagnostic bundle and marks the system section partial if the metrics

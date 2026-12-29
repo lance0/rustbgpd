@@ -4164,8 +4164,9 @@ has remained at or above 80% usage for ten minutes. This threshold lives in the
 editable Prometheus rule, not daemon configuration. Unlimited and disconnected
 scopes cannot fire because their limit series is absent. After a teardown,
 the `BgpMaxPrefixLimitExceeded` counter alert pages on the breach, naming its
-`family` and `stage`, and resolves 10 minutes later; `BgpMaxPrefixLatched`
-holds while the peer stays latched.
+`family` and `stage`, and resolves 10 minutes later. One neighbor can alert
+once per bound it breaches. `BgpMaxPrefixLatched` holds while the peer stays
+latched.
 
 The shipped `BgpMaxPrefixLimitTooHigh` example alert applies the
 [high-limit test](#prefix-limits-far-above-real-use) to the highest usage of

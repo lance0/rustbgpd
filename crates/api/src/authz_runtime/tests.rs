@@ -1786,6 +1786,66 @@ fn unpolled_authorized_call_is_still_counted() {
     assert!(gather_text(&metrics).contains("result=\"handler_cancelled\""));
 }
 
+/// The access matrix sees only some handler codes. Drive every gRPC code
+/// through the response classifier and the other outcomes through the layer.
+#[tokio::test]
+async fn audit_result_vocabulary_matches_inventory() {
+    use std::collections::BTreeSet;
+
+    let metrics = BgpMetrics::new();
+    let context =
+        |tier, role| tier_test_context("tcp", tier, GrpcAuthnKind::BearerToken, "caller", role);
+    let request = || {
+        Request::builder()
+            .uri("/rustbgpd.v1.NeighborService/AddNeighbor")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let operator = || context(AuthTier::OperatorOnly, PrincipalRole::Operator);
+    for denied in [
+        operator().with_bearer_token(Some("secret")),
+        context(AuthTier::Read, PrincipalRole::Operator),
+        operator().with_roles(roles(&[])),
+        context(AuthTier::OperatorOnly, PrincipalRole::Observer),
+    ] {
+        let layer = GrpcAuthzLayer::new(denied, metrics.clone());
+        layer.layer(EchoService).call(request()).await.unwrap();
+    }
+    let failing = tower::service_fn(|_: Request<Body>| async {
+        Err::<Response<Body>, Status>(Status::internal("handler failed"))
+    });
+    let layer = GrpcAuthzLayer::new(operator(), metrics.clone());
+    assert!(layer.layer(failing).call(request()).await.is_err());
+
+    let families = metrics.registry().gather();
+    let mut emitted: BTreeSet<_> = families
+        .iter()
+        .filter(|family| family.name() == "bgp_grpc_authz_decisions_total")
+        .flat_map(prometheus::proto::MetricFamily::get_metric)
+        .flat_map(prometheus::proto::Metric::get_label)
+        .filter(|label| label.name() == "result")
+        .map(prometheus::proto::LabelPair::value)
+        .collect();
+    for number in 0..=tonic::Code::Unauthenticated as i32 {
+        let response = Status::new(tonic::Code::from_i32(number), "").into_http::<Body>();
+        assert!(emitted.insert(super::decision::audit_result_for_response(&response)));
+    }
+    let http_error = Response::builder().status(500).body(()).unwrap();
+    emitted.insert(super::decision::audit_result_for_response(&http_error));
+
+    let inventory: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../docs/reference/v1-stable-surface.json"
+    ))
+    .unwrap();
+    let listed: BTreeSet<_> = inventory["audit_decisions"]["fields.result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(emitted, listed);
+}
+
 #[test]
 fn only_successful_read_audits_are_debug_and_all_are_counted() {
     use tracing::Level;

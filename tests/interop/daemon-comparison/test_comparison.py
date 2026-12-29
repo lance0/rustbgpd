@@ -163,6 +163,35 @@ class KnownDifferences(unittest.TestCase):
                 self.assertEqual(table_difference(run, ["change", "b"], row), expected)
 
 
+class OpenDetails(unittest.TestCase):
+    def test_logged_open_details_are_json_compatible(self):
+        families = ["v4", "v6", "lu4", "lu6", "vpn", "vpn6", "evpn", "ls", "lsvpn"]
+        kind, body = wire.parse_msg(
+            wire.open_msg(
+                64512,
+                PEERS["x"],
+                families,
+                True,
+                restart=120,
+                forwarding=["v4", "vpn6"],
+                llgr=600,
+                enhanced=True,
+                hold=600,
+            )
+        )
+        self.assertEqual(kind, 1)
+        details = wire.parse_open(body, details=True)[-1]
+        pairs = sorted(wire.FAMILIES[name] for name in families)
+        self.assertEqual(details["family_pairs"], pairs)
+        run = Run(dict(role="rr", peers=PEERS, addresses={}), None, io.StringIO())
+        run.record(open=["rust", "x", True, True, details])
+        logged = json.loads(run.log.getvalue().splitlines()[-1])
+        as_json = [list(pair) for pair in pairs]
+        self.assertEqual(logged["open"][4]["family_pairs"], as_json)
+        probe = json.dumps({"side": {"a": {"caps": details}}})
+        self.assertEqual(json.loads(probe)["side"]["a"]["caps"]["family_pairs"], as_json)
+
+
 class ExactRead(unittest.TestCase):
     def read(self, tail):
         ours, theirs = socket.socketpair()

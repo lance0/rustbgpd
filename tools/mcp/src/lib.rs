@@ -52,6 +52,9 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Request, Status};
 
+#[path = "../../../crates/cli/src/grpc_size.rs"]
+mod grpc_size;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Every tool this server registers, paired with the gRPC method it calls.
@@ -400,12 +403,8 @@ fn tool_error(
 const CHANGE_THE_REQUEST: (&str, bool, &str) =
     ("invalid_input", false, "change the arguments of the call");
 
-/// Whether tonic refused a reply because it exceeded the 4 MiB client limit.
 fn reply_too_large(status: &Status) -> bool {
-    status.code() == tonic::Code::OutOfRange
-        && status
-            .message()
-            .contains("decoded message length too large")
+    grpc_size::reply_limit(status).is_some()
 }
 
 /// One sentence for an answer above 4 MiB, naming the arguments that narrow it.
@@ -447,6 +446,13 @@ pub fn map_status(status: &Status) -> ErrorData {
     let code = status.code();
     if reply_too_large(status) {
         return too_large_error("");
+    }
+    if grpc_size::request_refused(status) {
+        return tool_error(
+            code,
+            CHANGE_THE_REQUEST,
+            "the daemon refused the request because it exceeds the 4 MiB limit",
+        );
     }
     if let Some(gate) = DaemonNotReady::from_status(status) {
         let class = (
@@ -1835,7 +1841,8 @@ fn session_events_result(response: &proto::ListSessionEventsResponse) -> Session
 /// The MCP server: a gRPC client of one daemon, exposing read-only tools.
 #[derive(Clone)]
 pub struct RustbgpdMcp {
-    upstream: Upstream,
+    upstream:
+        grpc_size::Checked<Upstream, tonic::service::interceptor::ResponseBody<tonic::body::Body>>,
     tool_router: ToolRouter<Self>,
     read_timeout: Duration,
 }
@@ -1846,7 +1853,7 @@ impl RustbgpdMcp {
     #[must_use]
     pub fn new(upstream: Upstream) -> Self {
         Self {
-            upstream,
+            upstream: grpc_size::checked(upstream),
             tool_router: Self::tool_router(),
             read_timeout: Duration::from_secs(30),
         }
@@ -2195,8 +2202,7 @@ impl RustbgpdMcp {
         let mut client =
             proto::policy_service_client::PolicyServiceClient::new(self.upstream.clone());
         let response = self
-            .read(
-                "`peer` or `limit`",
+            .read_status(
                 client.test_policy(proto::TestPolicyRequest {
                     rpol_source: params.rpol_source,
                     policy: params.policy,
@@ -2216,7 +2222,14 @@ impl RustbgpdMcp {
                     show_rejected: requested_rejected.min(TEST_POLICY_SAMPLES_MAX),
                 }),
             )
-            .await?;
+            .await
+            .map_err(|status| {
+                if grpc_size::request_refused(&status) {
+                    tool_error(status.code(), CHANGE_THE_REQUEST, "the daemon refused the request because it exceeds the 4 MiB limit; shorten `rpol_source` or reduce `datasets`")
+                } else {
+                    map_status_with_narrowing(&status, "`peer` or `limit`")
+                }
+            })?;
         Ok(Json(test_policy_result(
             response,
             limit,
@@ -2243,7 +2256,7 @@ impl RustbgpdMcp {
         let received_from = params.received_from.unwrap_or_default();
         let response = self
             .read(
-                "",
+                "fewer lookups (omit `advertised_to` or `received_from`)",
                 client.explain_evpn_route(proto::ExplainEvpnRouteRequest {
                     key: Some(params.key.into_selector(params.rd)),
                     received_from: received_from.clone(),

@@ -635,9 +635,9 @@ and series. Metrics fall into three classes:
   [term-name rulings](rpol-language.md#term-name-rulings): a lowering change
   that keeps the source term and its final statement never renames the
   bare row or another statement's rows.
-- **Metrics:** stable names, types and label meanings stay fixed; floor
-  series keep exactly their label keys, so publish new dimensions on separate
-  metrics and add bounded values only where documented.
+- **Metrics:** from 1.0, stable names, types and label meanings stay fixed;
+  floor series keep exactly their label keys, so publish new dimensions on
+  separate metrics and add bounded values only where documented.
   Other series may gain bounded labels; diagnostic series are exempt.
 - **Events / JSON:** existing event kinds and fields retain their meaning. New
   optional fields and event kinds are additive. Ignore unknown fields, keep

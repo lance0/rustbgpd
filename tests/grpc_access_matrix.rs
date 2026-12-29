@@ -252,16 +252,36 @@ fn assert_audit_json_selectors(logs: [&str; 2]) {
             results.insert(row["fields"]["result"].as_str().unwrap().to_owned());
         }
     }
-    for (key, seen) in [("fields.tier", tiers), ("fields.result", results)] {
-        let listed: std::collections::BTreeSet<String> = audit[key]
+    let listed = |key: &str| -> std::collections::BTreeSet<String> {
+        audit[key]
             .as_array()
             .unwrap()
             .iter()
             .map(|value| value.as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            seen, listed,
-            "{key} values must equal the inventory in both directions"
+            .collect()
+    };
+    assert_eq!(
+        tiers,
+        listed("fields.tier"),
+        "fields.tier values must equal the inventory in both directions"
+    );
+    // The classifier test covers the full vocabulary, including gRPC codes
+    // that these calls never produce. Keep the live successes and denials.
+    assert!(results.is_subset(&listed("fields.result")), "{results:?}");
+    for result in [
+        "authn_failed",
+        "listener_tier_denied",
+        "principal_unmapped",
+        "role_tier_denied",
+        "handler_ok",
+        "handler_invalid_argument",
+        "handler_failed_precondition",
+        "handler_not_found",
+        "handler_unimplemented",
+    ] {
+        assert!(
+            results.contains(result),
+            "missing live audit result {result}"
         );
     }
 }

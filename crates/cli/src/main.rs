@@ -15,6 +15,7 @@ mod connection;
 )]
 mod credential_file;
 mod error;
+mod grpc_size;
 #[cfg(target_os = "linux")]
 #[path = "../../../src/host_ipv6.rs"]
 mod host_ipv6;
