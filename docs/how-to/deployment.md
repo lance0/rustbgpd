@@ -2321,9 +2321,17 @@ machine up. Give the new one its own `router_id`. Then:
 
 #### Full or read-only disk
 
-Sessions stay up and `rbgp reload` still works. API changes that must be saved to
-a config file on that disk are refused. `sudo rbgp doctor` names the problem. Fix
-the disk before you restart:
+If the daemon cannot stage the config file, it refuses the change and
+sessions stay up. If the disk filled **during** a write, do not assume the
+old file is still in place. A failure after the rename can leave the new file
+in place and [force a restart](../reference/operations.md#runtime-config-settlement-fail-stop).
+
+Check `sudo rbgp doctor` and the daemon log. Free space or restore write
+access. Once the daemon answers, run `sudo rbgp config diff /etc/rustbgpd/config.toml`
+with your installed file to compare it with the running config. Check
+`sudo rbgp config status` for a pending transaction before retrying.
+
+Fix the disk before a planned restart:
 
 - If `/var/lib/rustbgpd` is read-only, the daemon does not start. The journal
   says that the directory is not writable: `Read-only file system`.

@@ -5918,6 +5918,10 @@ For a stopped daemon, include the service manager's exit reason.
 
 ### Check session status
 
+`rbgp --json neighbor` reports each neighbor's uptime in seconds
+(`uptime_seconds`). For the last reset reason, read the
+[session event history](../cookbook/peer-flap-triage.md#2-read-the-session-event-history).
+
 <!-- rbgp-cli-conformance -->
 ```bash
 rbgp neighbor          # summary table (alias: rbgp summary)
