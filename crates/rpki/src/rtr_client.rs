@@ -7491,6 +7491,38 @@ mod tests {
         entry(Ipv4Addr::new(203, 0, 113, last), 32, 32, 65001)
     }
 
+    /// The listed expire is the one the held data has, not the configured one:
+    /// a serial query answered by a new End of Data moves it.
+    #[tokio::test]
+    async fn cache_inventory_lists_the_expire_from_the_last_end_of_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (attachment, handle, queries) = CacheInventoryAttachment::new([addr]);
+        let (table_tx, mut table_rx) = mpsc::channel(8);
+        let manager = tokio::spawn(crate::VrpManager::new(attachment, table_tx).run());
+        let client = RtrClient::new(test_config(addr, 3600, 600, 600), handle);
+        let client_handle = tokio::spawn(client.run());
+        let listed = async || {
+            let row = queries.list().await.unwrap().rows.remove(0);
+            row.accepted.map(|data| data.effective_expire_seconds)
+        };
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        assert_eq!(listed().await, None);
+        write_pdus(&mut stream, &timed_table(100, &[1], 5, 7200)).await;
+        table_rx.recv().await.unwrap();
+        assert_eq!(listed().await, Some(Some(7200)));
+
+        notify_and_expect_serial_query(&mut stream, 101, 100).await;
+        write_pdus(&mut stream, &timed_table(101, &[2], 5, 1800)).await;
+        table_rx.recv().await.unwrap();
+        assert_eq!(listed().await, Some(Some(1800)));
+
+        client_handle.abort();
+        manager.abort();
+    }
+
     /// The manager loses one serial delta to a panic. The cache's previous
     /// table stays published; the client is driven to a Reset Query on the
     /// same session exactly one retry interval later (not left sending

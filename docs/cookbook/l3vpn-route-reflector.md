@@ -103,8 +103,9 @@ $ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
 $ rbgp neighbor
 ```
 
-All PEs `Established`. `Tx Pfx` and `Prefixes Sent` count unicast only; list
-the reflected VPN routes with `rbgp rib vpn advertised PEER`.
+All PEs `Established`. `Tx Pfx` and `Prefixes Sent` count unicast only. The
+detail of one PE counts its VPN routes in `Sent by Family`; list them with
+`rbgp rib vpn advertised PEER`.
 
 The per-peer detail view (`rbgp neighbor 10.0.0.11`)
 shows each PE's `Update Group` line: since

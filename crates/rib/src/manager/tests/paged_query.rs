@@ -2756,6 +2756,13 @@ fn bmp_peer_stats_read_family_counters_not_advertised_rows() {
         "BMP peer stats walked every advertised family table"
     );
     assert_eq!(sorted(stats.remove(&target).unwrap()), walked);
+    let row = manager.neighbor_rib_snapshot(target);
+    assert_eq!(
+        crate::adj_rib_out::FAMILY_COUNT_WALKS.with(std::cell::Cell::get),
+        0,
+        "a neighbor row walked every advertised family table"
+    );
+    assert_eq!(sorted(row.advertised_families), walked);
     assert_eq!(stats.remove(&empty), Some(Vec::new()));
     assert!(stats.is_empty());
 }

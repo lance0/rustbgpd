@@ -281,6 +281,11 @@ rbgp rpki verify-path --role peer --neighbor-asn 64496 "64496 64497"
 rbgp rpki caches                             # configured caches + accepted RTR epochs
 ```
 
+In `rpki caches`, `Expire(s)` is the lifetime of the retained data: the cache's
+expire interval within the configured ceiling. The data is flushed when `Age(s)`
+reaches it. JSON has it as `effective_expire_seconds`, `null` from an older
+daemon.
+
 When the RIB takes more than two seconds or is unavailable, `neighbor`
 (alias `summary`) and peer detail still show managed sessions. `Tx Pfx` shows
 `?`. Check stderr even for an empty list: a warning means dynamic neighbors
@@ -290,6 +295,10 @@ In JSON, read `prefixes_sent` only when `rib_status` is `available`. A zero then
 means zero. For `timeout`, `unavailable` or `unbound` (interface without a peer
 address), the count is `null`. `prefixes_received` comes from the session.
 See [Partial neighbor listing](../../docs/reference/api.md#partial-neighbor-listing).
+
+`prefixes_received` counts every family, but `prefixes_sent` (`Tx Pfx`) only
+IPv4 and IPv6 unicast. Peer detail has `prefixes_sent_by_family`, and prints a
+`Sent by Family` line once another family has routes.
 
 Neighbor addresses accept IPv4, IPv6, and scoped link-local IPv6 such as
 `fe80::1%eth0` or `fe80::1%7`. Omit the address to list neighbors; `list` is
@@ -479,7 +488,7 @@ including duplicates and values without a curated action. The field is an empty 
 its formatted summaries. In plain JSON and `--json-version 1`, `components`
 retains its legacy formatted component summaries; `component_details`
 preserves each component's API type, prefix, value, and offset, including zero
-offsets and unknown types. Under `--json-version 2` (`rbgp-json/2.0`),
+offsets and unknown types. Under `--json-version 2` (`rbgp-json/2.1`),
 `components` is omitted and `component_details` is the only component
 representation.
 
@@ -1136,10 +1145,10 @@ This coverage does not widen the [stable surface](../../docs/reference/stability
 or the EVPN and Linux dataplane support boundaries.
 
 Use `rbgp -j --json-version 2 neighbor` for a versioned neighbor document:
-`{"format":"rbgp-json","format_version":"2.0","data":...}`. This covers
+`{"format":"rbgp-json","format_version":"2.1","data":...}`. This covers
 `summary` and neighbor actions too. Version 1 is refused on these commands
 because `prefixes_sent` now accepts `null`. Use `--json-version 2` for
-`flowspec` listings too: it reports `rbgp-json/2.0` and omits the legacy
+`flowspec` listings too: it reports `rbgp-json/2.1` and omits the legacy
 `components` field; `--json-version 1` remains available at 1.9 and keeps
 `components`. Other supported commands still use `--json-version 1` and report
 version 1.9. In either version, `data` contains the plain `-j` result,
@@ -1175,7 +1184,8 @@ gains `direction`, `path_id` on each route sample, and
 `families_without_end_of_rib`, which is omitted when empty. The new
 `rib received PEER --pre-policy` document is part of version 1.8 too.
 Version 1.9 adds `enabled` to the `gshut` result and `peer_group` to that of
-`peer-group attach`. Before the 1.0 freeze, some values also changed in place, in
+`peer-group attach`. It also adds `effective_expire_seconds` to the `accepted`
+data of `rpki caches`. Before the 1.0 freeze, some values also changed in place, in
 plain `-j` and in version 1. `page_version.epoch` of `rib vpn`, `rib labeled`,
 `rib rtc` and `evpn best`, and `communities` of `rib received PEER --rejected`,
 are strings instead of numbers. `rib vpn`, `rib labeled` and `rib rtc` print
@@ -1183,6 +1193,9 @@ well-known communities by name.
 Version 2.0 omits `components` from `flowspec` rows (selected, received, and
 advertised), leaving `component_details`, and lets `neighbor` and `summary`
 report `rib_status` with a nullable `prefixes_sent`.
+Version 2.1 adds `prefixes_sent_by_family` to `neighbor PEER`: `family` and
+`count` for each family with routes sent. `prefixes_sent` stays the unicast sum.
+The list is omitted when nothing is sent and by an older daemon.
 
 Consumers should check the format and major version and ignore unknown fields.
 Additive fields increment the minor version; removing or renaming fields, changing

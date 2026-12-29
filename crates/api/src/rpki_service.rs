@@ -235,6 +235,7 @@ impl RpkiServiceTrait for RpkiService {
                     vrp_v6_count: u64::try_from(accepted.vrp_v6_count).unwrap_or(u64::MAX),
                     aspa_count: u64::try_from(accepted.aspa_count).unwrap_or(u64::MAX),
                     age_seconds: accepted.age_seconds,
+                    effective_expire_seconds: accepted.effective_expire_seconds,
                 }),
             })
             .collect();

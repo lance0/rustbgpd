@@ -1,6 +1,8 @@
 mod canonical;
 pub mod diagnostic;
 mod parse;
+pub(crate) mod policy_equivalence;
+use policy_equivalence::retain_installed_policy;
 pub mod profiles;
 mod resolution;
 pub(crate) use resolution::{ChunkedSetStore, transport_tcp_ao_keyring};
@@ -8171,11 +8173,19 @@ impl NeighborComparison {
             )
         }
         let mut before = old.resolve_neighbor_for_comparison(prior, self.0.next_store())?;
-        let after = new.resolve_neighbor_for_comparison(next, self.1.next_store())?;
+        let mut after = new.resolve_neighbor_for_comparison(next, self.1.next_store())?;
+        retain_equivalent_policies(&before, &mut after);
         take_next_session_settings(&mut before.transport_config, &after.transport_config);
         let unchanged = before == after && other(old, prior) == other(new, next);
         Ok((before, after, unchanged))
     }
+}
+
+/// Compare policies as a reload does. An edit elsewhere in an `.rpol` file can
+/// renumber the sets a policy uses; a reload then keeps the installed policy.
+fn retain_equivalent_policies(before: &ResolvedNeighbor, after: &mut ResolvedNeighbor) {
+    retain_installed_policy(before.import_policy.as_ref(), &mut after.import_policy);
+    retain_installed_policy(before.export_policy.as_ref(), &mut after.export_policy);
 }
 
 /// Walk neighbors that exist in both configs and surface those whose
@@ -8211,7 +8221,8 @@ impl NeighborComparison {
 ///
 /// Resolved chain equality is structural and order-sensitive: both sides come
 /// from the same `effective_policy_chains_for_neighbor` resolver and
-/// `PolicyChain.policies` is a `Vec` whose order is policy semantics.
+/// `PolicyChain.policies` is a `Vec` whose order is policy semantics. Chains
+/// that a reload would keep installed count as equal.
 ///
 /// Resolution failure (invalid chain reference) is treated as
 /// "skip" — the load path already validates the new config, so
@@ -8373,10 +8384,12 @@ fn interface_only_policy_impact(old: &Config, new: &Config) -> Vec<EffectiveNeig
         .filter_map(|new_neighbor| {
             let interface = new_neighbor.interface.as_deref()?;
             let old_neighbor = old.neighbors.interface_only_on(interface)?;
-            let (old_chains, new_chains) = (
+            let (old_chains, mut new_chains) = (
                 old.interface_only_policy_chains(old_neighbor)?,
                 new.interface_only_policy_chains(new_neighbor)?,
             );
+            retain_installed_policy(old_chains.0.as_ref(), &mut new_chains.0);
+            retain_installed_policy(old_chains.1.as_ref(), &mut new_chains.1);
             if old_chains == new_chains
                 || old.bind_time_settings(old_neighbor) != new.bind_time_settings(new_neighbor)
             {
@@ -8552,11 +8565,12 @@ fn dynamic_range_effective_impact(
         else {
             continue;
         };
-        let Ok((new_resolved, new_vantage)) =
+        let Ok((mut new_resolved, new_vantage)) =
             new.resolve_dynamic_range_for_comparison(addr, new_range, new_group)
         else {
             continue;
         };
+        retain_equivalent_policies(&old_resolved, &mut new_resolved);
 
         let import_moved = old_resolved.import_policy != new_resolved.import_policy;
         let export_moved = old_resolved.export_policy != new_resolved.export_policy;
@@ -9808,17 +9822,17 @@ fn parse_ethernet_segment(
         "lowest-preference" => DfAlgorithm::LowestPreference,
         "preference-based" => {
             return Err(ConfigError::InvalidEthernetSegment {
-                reason: "df_algorithm \"preference-based\": ambiguous RFC 9785 alias; use \
-                         \"highest-preference\" or \"lowest-preference\""
+                reason: "df_algorithm `preference-based`: ambiguous RFC 9785 alias; use \
+                         `highest-preference` or `lowest-preference`"
                     .to_string(),
             });
         }
         other => {
             return Err(ConfigError::InvalidEthernetSegment {
                 reason: format!(
-                    "df_algorithm {other:?}: must be \"default-modulo\", \
-                     \"highest-random-weight\", \"highest-preference\", or \
-                     \"lowest-preference\""
+                    "df_algorithm {other:?}: must be `default-modulo`, \
+                     `highest-random-weight`, `highest-preference`, or \
+                     `lowest-preference`"
                 ),
             });
         }
@@ -9868,7 +9882,7 @@ fn parse_ethernet_segment(
         other => {
             return Err(ConfigError::InvalidEthernetSegment {
                 reason: format!(
-                    "redundancy_mode {other:?}: must be \"all-active\" or \"single-active\""
+                    "redundancy_mode {other:?}: must be `all-active` or `single-active`"
                 ),
             });
         }

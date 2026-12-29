@@ -578,7 +578,7 @@ async fn neighbor_json_preserves_sessions_with_a_null_sent_count() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("retention-only"));
         let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let rows = if flags.contains(&"--json-version") {
-            assert_eq!(data["format_version"], "2.0");
+            assert_eq!(data["format_version"], "2.1");
             &data["data"]
         } else {
             &data
@@ -629,7 +629,7 @@ async fn versioned_json_wraps_existing_documents() {
     ] {
         let (version, format_version) =
             if matches!(command.first().copied(), Some("neighbor" | "summary")) {
-                ("2", "2.0")
+                ("2", "2.1")
             } else {
                 ("1", "1.9")
             };

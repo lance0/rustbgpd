@@ -113,6 +113,7 @@ fn spawn_rib() -> mpsc::Sender<RibUpdate> {
                 .map(|peer| NeighborRibSnapshot {
                     peer,
                     advertised_count: 0,
+                    advertised_families: Vec::new(),
                     policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                     outbound: rustbgpd_rib::PeerOutboundState {
                         update_group: String::new(),

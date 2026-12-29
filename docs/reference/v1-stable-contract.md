@@ -527,7 +527,7 @@ checks". `config diff CANDIDATE` and `diff advertised` follow `diff`(1):
 0 no differences, 1 differences, 2 an error. `config diff --history N`
 returns 0 for no change, 1 for a committable rollback, 2 for an error and
 3 for a rejected plan. Its `PreviewConfigRollback` RPC is outside v1.
-For `rbgp-json/2.0` (`-j --json-version 2`), v1 covers `neighbor` lists
+For `rbgp-json/2.1` (`-j --json-version 2`), v1 covers `neighbor` lists
 and detail and the inventoried actions `add`, `delete`, `disable`, `enable`,
 `refresh-in`, `refresh-out` and `reset`. Neighbor JSON reports `rib_status`
 and allows a null `prefixes_sent` in lists and detail. `summary` is an alias

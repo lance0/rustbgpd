@@ -132,7 +132,9 @@ Protocol inventory never fans out rejected-route queries. It fails HTTP 502
 when a stale or older daemon omits the retained count instead of presenting a
 false zero. Each row carries `route_limit_at` from the same accepted-prefix
 count as `routes.imported`; finite limits add canonical `import_limit` and
-`limit_action` fields.
+`limit_action` fields. `routes.imported` and `routes.exported` count every
+address family. With a daemon that does not report sent counts by family,
+`routes.exported` counts IPv4 and IPv6 unicast only.
 
 If the RIB is slow, `GET /protocols/bgp` still returns addressed sessions.
 On a partial list, a top-level `rib_status` of `timeout` or `unavailable`

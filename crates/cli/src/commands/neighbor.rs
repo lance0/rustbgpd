@@ -597,6 +597,14 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
         prefixes_sent: n.observed_prefixes_sent(),
         rib_status: n.rib_status_label(),
         prefixes_sent_pending: n.prefixes_sent_pending,
+        prefixes_sent_by_family: n
+            .prefixes_sent_by_family
+            .iter()
+            .map(|row| output::JsonFamilyRouteCount {
+                family: row.family.clone(),
+                count: row.count,
+            })
+            .collect(),
         outbound_resync_pending: n.outbound_resync_pending,
         outbound_dirty_seconds: n.outbound_dirty_seconds,
         update_group_recovery_fallback: n.update_group_recovery_fallback.clone(),
@@ -1055,6 +1063,9 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
         rows.field(1, "Other Families", other_families);
     }
     rows.field(0, "Prefixes Sent", prefixes_sent_label(n));
+    if let Some(families) = sent_by_family_label(n) {
+        rows.field(0, "Sent by Family", families);
+    }
     if n.outbound_resync_pending == Some(true) {
         rows.field(
             0,
@@ -1322,6 +1333,20 @@ fn prefixes_sent_label(n: &crate::proto::NeighborState) -> String {
         (false, true) => format!("{count} (pending outbound resync)"),
         (false, false) => count.to_string(),
     }
+}
+
+/// `Prefixes Sent` counts unicast only, so name every family once another one
+/// has routes. `Prefixes Received` counts them all.
+fn sent_by_family_label(n: &crate::proto::NeighborState) -> Option<String> {
+    let rows = &n.prefixes_sent_by_family;
+    let unicast = |family: &str| matches!(family, "ipv4_unicast" | "ipv6_unicast");
+    if n.observed_prefixes_sent().is_none() || rows.iter().all(|row| unicast(&row.family)) {
+        return None;
+    }
+    let rows = rows
+        .iter()
+        .map(|row| format!("{} {}", row.family, row.count));
+    Some(rows.collect::<Vec<_>>().join(", "))
 }
 
 pub(crate) fn negotiation_status_label(state: &crate::proto::NeighborState) -> &'static str {
@@ -2457,6 +2482,10 @@ mod tests {
             uptime_seconds: u64::MAX,
             prefixes_received: 104,
             prefixes_sent: Some(105),
+            prefixes_sent_by_family: vec![crate::proto::FamilyRouteCount {
+                family: "family-value".to_string(),
+                count: 172,
+            }],
             rib_status: crate::proto::NeighborRibStatus::Available.into(),
             updates_received: 106,
             updates_sent: 107,
@@ -2761,6 +2790,43 @@ mod tests {
         let mut table = Vec::new();
         output::write_neighbor_table(&mut table, std::slice::from_ref(&state), false).unwrap();
         assert!(!String::from_utf8(table).unwrap().contains('~'));
+    }
+
+    /// `Prefixes Sent` is unicast only, beside a received count of all families.
+    #[test]
+    fn neighbor_detail_names_each_family_that_was_sent() {
+        let row = |family: &str, count| crate::proto::FamilyRouteCount {
+            family: family.to_string(),
+            count,
+        };
+        let mut state = crate::proto::NeighborState {
+            prefixes_received: 4,
+            prefixes_received_ipv4: 2,
+            prefixes_sent: Some(2),
+            rib_status: crate::proto::NeighborRibStatus::Available.into(),
+            prefixes_sent_by_family: vec![row("ipv4_unicast", 2), row("l3vpn_ipv4_unicast", 2)],
+            ..Default::default()
+        };
+        let human = |state: &crate::proto::NeighborState| {
+            collapse_value_padding(render_neighbor_detail_human(state).as_bytes())
+        };
+        let text = human(&state);
+        let line = "Sent by Family: ipv4_unicast 2, l3vpn_ipv4_unicast 2\n";
+        assert!(text.contains(line), "{text}");
+
+        // Unicast alone is already in `Prefixes Sent`.
+        state.prefixes_sent_by_family.pop();
+        assert!(!human(&state).contains("Sent by Family"));
+        let json = captured_neighbor_detail(&state);
+        assert_eq!(
+            json["prefixes_sent_by_family"],
+            serde_json::json!([{"family": "ipv4_unicast", "count": 2}])
+        );
+        // An older daemon and a missing RIB observation both leave it out.
+        state.prefixes_sent_by_family.clear();
+        assert!(!human(&state).contains("Sent by Family"));
+        let json = captured_neighbor_detail(&state);
+        assert!(json.get("prefixes_sent_by_family").is_none());
     }
 
     #[test]
@@ -3295,6 +3361,7 @@ Prefixes Received:           104
   IPv4 Unicast:              141
   IPv6 Unicast:              142
 Prefixes Sent:               105 (unicast only, pending outbound resync)
+Sent by Family:              family-value 172
 Outbound Resync:             pending for 00:02:43
 Recovery Fallback:           update_group_recovery_fallback-value (resync withdraws conservatively)
 Updates Received:            106

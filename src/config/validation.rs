@@ -4384,7 +4384,7 @@ fn validate_max_prefix_modes(
                 address: subject.to_string(),
                 field: "max_prefix_action".to_string(),
                 reason: format!(
-                    "unknown value {value:?}; expected \"shutdown\", \"block\", or \"warning\""
+                    "unknown value {value:?}; expected `shutdown`, `block`, or `warning`"
                 ),
             })?
         }
@@ -4394,7 +4394,7 @@ fn validate_max_prefix_modes(
             address: subject.to_string(),
             field: "max_prefix_action".to_string(),
             reason: format!(
-                "\"{}\" excludes max_prefix_restart_seconds; the timed restart only follows a shutdown",
+                "`{}` excludes max_prefix_restart_seconds; the timed restart only follows a shutdown",
                 action.as_str()
             ),
         });
@@ -4403,7 +4403,7 @@ fn validate_max_prefix_modes(
         return Err(ConfigError::InvalidNeighborConfig {
             address: subject.to_string(),
             field: "max_prefix_action".to_string(),
-            reason: "\"block\" applies to the per-family bounds only; unset the aggregate \
+            reason: "`block` applies to the per-family bounds only; unset the aggregate \
                      max_prefixes"
                 .to_string(),
         });
@@ -4900,9 +4900,9 @@ fn validate_remove_private_as_mode(
 
     let reason = match peer_group_name {
         Some(name) => format!(
-            "peer_group {name:?}: unknown mode {mode:?}, expected \"remove\", \"all\", or \"replace\""
+            "peer_group {name:?}: unknown mode {mode:?}, expected `remove`, `all`, or `replace`"
         ),
-        None => format!("unknown mode {mode:?}, expected \"remove\", \"all\", or \"replace\""),
+        None => format!("unknown mode {mode:?}, expected `remove`, `all`, or `replace`"),
     };
     Err(ConfigError::InvalidRemovePrivateAs { reason })
 }

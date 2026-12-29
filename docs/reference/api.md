@@ -957,7 +957,9 @@ that this has been pending and is present only while it is.
 recorded for the current session (`peer_limit`, `daemon_limit`,
 `allocation_failure` or `missing_proof`) and is empty otherwise.
 `prefixes_sent` counts advertised IPv4 and IPv6 unicast paths, not VPN
-paths. `prefixes_sent_pending` is true while that count differs from what
+paths, while `prefixes_received` counts every family. `prefixes_sent_by_family`
+has the sent count of each family with a route, in AFI/SAFI order, including the
+unicast ones. `prefixes_sent_pending` is true while that count differs from what
 the peer is known to hold. The peer is then a grouped member awaiting
 resync, and the count is the update group's desired count, or its resync still
 owes withdrawals for routes that the count leaves out. During the same window,
@@ -3302,7 +3304,7 @@ A received always-false numeric comparison such as `?6` is display-only.
 also emits ordered `component_details` records with the API component `type`,
 `prefix`, `value`, and `offset`. The explicit offset preserves the RFC 8956
 IPv6 prefix-match semantics, including zero and nonzero values.
-`--json-version 2` reports `rbgp-json/2.0` and omits `components` from
+`--json-version 2` reports `rbgp-json/2.1` and omits `components` from
 selected, received, and advertised rows; `--json-version 1` and unversioned
 `-j` keep the legacy array.
 When a returned row contains VPN scope, JSON also preserves nonempty `rd`
@@ -6784,10 +6786,15 @@ epoch. `accepted` is present for an accepted empty table and absent before the
 first accepted epoch or after expiry/fatal flush. Protocol version, session ID,
 and serial are set on every accepted epoch; the message keeps them `optional`
 for wire compatibility. Counts are derived from the retained per-cache
-contribution, and `age_seconds` is monotonic whole seconds. Results are capped at 256 rows with
-exact `complete`/`omitted`; an unconfigured daemon returns a complete empty
-list. A closed actor returns `UNAVAILABLE`, while the two-second whole-query
-budget returns `DEADLINE_EXCEEDED`.
+contribution, and `age_seconds` is monotonic whole seconds.
+`effective_expire_seconds` is the lifetime that the retained data got at that End
+of Data: the expire interval of the cache, held to the RFC 8210 two-day maximum
+and `max_expire_interval`. The data is flushed when `age_seconds` reaches it
+without a new End of Data. An older daemon omits it.
+
+Results are capped at 256 rows with exact `complete`/`omitted`; an unconfigured
+daemon returns a complete empty list. A closed actor returns `UNAVAILABLE`,
+while the two-second whole-query budget returns `DEADLINE_EXCEEDED`.
 
 ```bash
 rbgp rpki caches

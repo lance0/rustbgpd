@@ -3003,8 +3003,11 @@ pub struct PeerOutboundState {
 pub struct NeighborRibSnapshot {
     /// Peer whose outbound state was read.
     pub peer: PeerId,
-    /// Prefixes currently advertised to this peer.
+    /// IPv4 and IPv6 unicast routes currently advertised to this peer.
     pub advertised_count: usize,
+    /// Routes currently advertised to this peer per family, in no order.
+    /// Families without a route are left out.
+    pub advertised_families: Vec<((Afi, Safi), u64)>,
     /// Route-policy evaluation counters for this peer.
     pub policy_stats: NeighborPolicyStats,
     /// Live outbound registration and capacity state.

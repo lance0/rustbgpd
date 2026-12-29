@@ -4778,7 +4778,7 @@ fn confirm(
 const JSON_VERSION_DEFAULT: &str = "1";
 const JSON_VERSION_2: &str = "2";
 const JSON_FORMAT_VERSION_DEFAULT: &str = "1.9";
-const JSON_FORMAT_VERSION_2: &str = "2.0";
+const JSON_FORMAT_VERSION_2: &str = "2.1";
 
 fn is_neighbor_command_path(path: &str) -> bool {
     matches!(path, "neighbor" | "summary")
@@ -6971,7 +6971,7 @@ mod tests {
             ),
             (
                 &["rbgp", "--json", "--json-version", "2", "flowspec"],
-                "2.0",
+                "2.1",
             ),
             (
                 &[
@@ -6995,13 +6995,13 @@ mod tests {
                     "advertised",
                     "192.0.2.1",
                 ],
-                "2.0",
+                "2.1",
             ),
             (
                 &["rbgp", "--json", "--json-version", "2", "neighbor"],
-                "2.0",
+                "2.1",
             ),
-            (&["rbgp", "--json", "--json-version", "2", "summary"], "2.0"),
+            (&["rbgp", "--json", "--json-version", "2", "summary"], "2.1"),
             (
                 &[
                     "rbgp",
@@ -7011,7 +7011,7 @@ mod tests {
                     "neighbor",
                     "192.0.2.1",
                 ],
-                "2.0",
+                "2.1",
             ),
             (
                 &[
@@ -7023,7 +7023,7 @@ mod tests {
                     "192.0.2.1",
                     "enable",
                 ],
-                "2.0",
+                "2.1",
             ),
         ] {
             let cli = Cli::try_parse_from(args).unwrap();

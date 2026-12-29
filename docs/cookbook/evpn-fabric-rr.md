@@ -120,8 +120,9 @@ $ rbgp evpn received 10.0.0.1        # accepted routes, including non-winners
 ```
 
 `Tx Pfx` (`prefixes_sent` in JSON) counts IPv4 and IPv6 unicast paths
-only. Zero is normal on an EVPN-only reflector. Check committed exports
-with `rbgp evpn advertised 10.0.0.2 --route-type 2` and monitor
+only. Zero is normal on an EVPN-only reflector. `rbgp neighbor 10.0.0.2`
+counts the EVPN routes in `Sent by Family`. Check committed exports with
+`rbgp evpn advertised 10.0.0.2 --route-type 2` and monitor
 `bgp_rib_adj_out_prefixes{family="l2vpn_evpn"}` per leaf.
 
 Expected shape: one row per (RD, route-type, key) with the originating

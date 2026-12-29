@@ -496,6 +496,15 @@ fn missing_summary(error: Status) -> Result<proto::NeighborRibStatus, Status> {
 fn apply_rib_snapshot(state: &mut proto::NeighborState, snapshot: &NeighborRibSnapshot) {
     state.rib_status = proto::NeighborRibStatus::Available.into();
     state.prefixes_sent = Some(u64::try_from(snapshot.advertised_count).unwrap_or(u64::MAX));
+    let mut families = snapshot.advertised_families.clone();
+    families.sort_unstable_by_key(|((afi, safi), _)| (*afi as u16, *safi as u8));
+    state.prefixes_sent_by_family = families
+        .into_iter()
+        .map(|((afi, safi), count)| proto::FamilyRouteCount {
+            family: family_to_string(afi, safi),
+            count,
+        })
+        .collect();
     state
         .update_group
         .clone_from(&snapshot.outbound.update_group);
@@ -1392,6 +1401,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
         outbound_dirty_seconds: None,
         update_group_recovery_fallback: String::new(),
         prefixes_sent_pending: None,
+        prefixes_sent_by_family: Vec::new(),
         effective_posture: Some(proto::EffectiveNeighborPosture {
             next_hop_ownership: if info.next_hop_ownership_strict_peer {
                 proto::NextHopOwnershipMode::StrictPeer
@@ -2685,6 +2695,7 @@ mod tests {
                         snapshots: vec![NeighborRibSnapshot {
                             peer: peers[0],
                             advertised_count: 7,
+                            advertised_families: Vec::new(),
                             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                             outbound: rustbgpd_rib::PeerOutboundState {
                                 update_group: String::new(),
@@ -3464,6 +3475,7 @@ mod tests {
                     snapshots: vec![NeighborRibSnapshot {
                         peer: numbered,
                         advertised_count: 3,
+                        advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: rustbgpd_rib::PeerOutboundState {
                             update_group: String::new(),
@@ -5325,6 +5337,7 @@ mod tests {
                             snapshots: vec![NeighborRibSnapshot {
                                 peer: PeerId::from_addr(addr),
                                 advertised_count: 7,
+                                advertised_families: Vec::new(),
                                 policy_stats: rustbgpd_rib::NeighborPolicyStats {
                                     export_policy_routes_permitted: 3,
                                     export_policy_routes_denied: 4,
@@ -5469,6 +5482,7 @@ mod tests {
             let link_local_snapshot = NeighborRibSnapshot {
                 peer: link_local,
                 advertised_count: 11,
+                advertised_families: Vec::new(),
                 policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                 outbound: rustbgpd_rib::PeerOutboundState {
                     update_group: "group:link-local".into(),
@@ -5486,6 +5500,7 @@ mod tests {
                         NeighborRibSnapshot {
                             peer: second,
                             advertised_count: 7,
+                            advertised_families: Vec::new(),
                             policy_stats: rustbgpd_rib::NeighborPolicyStats {
                                 export_policy_routes_permitted: 3,
                                 export_policy_routes_denied: 4,
@@ -5504,6 +5519,7 @@ mod tests {
                         NeighborRibSnapshot {
                             peer: tenth,
                             advertised_count: 9,
+                            advertised_families: Vec::new(),
                             policy_stats: rustbgpd_rib::NeighborPolicyStats {
                                 export_policy_routes_permitted: 5,
                                 export_policy_routes_denied: 6,
@@ -5623,6 +5639,7 @@ mod tests {
                     NeighborRibSnapshot {
                         peer: first,
                         advertised_count: 7,
+                        advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: empty_outbound_state(),
                         remote_asn: None,
@@ -5632,6 +5649,7 @@ mod tests {
                     NeighborRibSnapshot {
                         peer: second,
                         advertised_count: 9,
+                        advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: empty_outbound_state(),
                         remote_asn: None,
@@ -5684,6 +5702,7 @@ mod tests {
                     .map(|peer| NeighborRibSnapshot {
                         peer,
                         advertised_count: 7,
+                        advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: empty_outbound_state(),
                         remote_asn: None,
@@ -5738,6 +5757,7 @@ mod tests {
                     snapshots: vec![NeighborRibSnapshot {
                         peer: wrong,
                         advertised_count: 0,
+                        advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: empty_outbound_state(),
                         remote_asn: None,
@@ -5803,6 +5823,7 @@ mod tests {
                     snapshots: vec![NeighborRibSnapshot {
                         peer: primary,
                         advertised_count: 0,
+                        advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: empty_outbound_state(),
                         remote_asn: None,
@@ -5937,6 +5958,7 @@ mod tests {
                 snapshots: vec![NeighborRibSnapshot {
                     peer: primary,
                     advertised_count: 7,
+                    advertised_families: Vec::new(),
                     policy_stats: rustbgpd_rib::NeighborPolicyStats {
                         export_policy_routes_permitted: 3,
                         export_policy_routes_denied: 4,
@@ -6004,6 +6026,11 @@ mod tests {
         let mut snapshot = NeighborRibSnapshot {
             peer: PeerId::from_addr("10.0.0.1".parse().unwrap()),
             advertised_count: 7,
+            advertised_families: vec![
+                ((Afi::L2Vpn, Safi::Evpn), 5),
+                ((Afi::Ipv4, Safi::MplsVpn), 3),
+                ((Afi::Ipv4, Safi::Unicast), 7),
+            ],
             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
             outbound: rustbgpd_rib::PeerOutboundState {
                 update_group: "group:1".into(),
@@ -6023,6 +6050,17 @@ mod tests {
         let mut state = proto::NeighborState::default();
         apply_rib_snapshot(&mut state, &snapshot);
         assert_eq!(state.prefixes_sent, Some(7));
+        let by_family = state.prefixes_sent_by_family.iter();
+        assert_eq!(
+            by_family
+                .map(|row| (row.family.as_str(), row.count))
+                .collect::<Vec<_>>(),
+            [
+                ("ipv4_unicast", 7),
+                ("l3vpn_ipv4_unicast", 3),
+                ("l2vpn_evpn", 5)
+            ]
+        );
         assert_eq!(state.outbound_resync_pending, Some(true));
         assert_eq!(state.outbound_dirty_seconds, Some(42));
         assert_eq!(state.update_group_recovery_fallback, "daemon_limit");
@@ -6059,6 +6097,7 @@ mod tests {
         let snapshot = NeighborRibSnapshot {
             peer: primary,
             advertised_count: 7,
+            advertised_families: Vec::new(),
             policy_stats: rustbgpd_rib::NeighborPolicyStats {
                 export_policy_routes_permitted: 3,
                 export_policy_routes_denied: 4,
@@ -7210,6 +7249,7 @@ mod tests {
                     .map(|peer| NeighborRibSnapshot {
                         peer,
                         advertised_count: 0,
+                        advertised_families: Vec::new(),
                         policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                         outbound: rustbgpd_rib::PeerOutboundState {
                             update_group: String::new(),
@@ -7299,6 +7339,7 @@ mod tests {
                         .map(|peer| NeighborRibSnapshot {
                             peer,
                             advertised_count: 0,
+                            advertised_families: Vec::new(),
                             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                             outbound: rustbgpd_rib::PeerOutboundState {
                                 update_group: String::new(),
@@ -7433,6 +7474,7 @@ mod tests {
                         .map(|(peer, asn)| NeighborRibSnapshot {
                             peer,
                             advertised_count: 0,
+                            advertised_families: Vec::new(),
                             policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
                             outbound: rustbgpd_rib::PeerOutboundState {
                                 update_group: String::new(),
