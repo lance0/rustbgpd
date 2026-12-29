@@ -1262,6 +1262,10 @@ def replacement_watch_stream(events, request):
         replacement = events.WatchEvents(request, timeout=5)
         try:
             replacement.initial_metadata()
+            # Synchronous gRPC returns metadata even when the stream is already
+            # refused; consuming the inactive stream raises the terminal error.
+            if not replacement.is_active():
+                next(replacement)
         except grpc.RpcError as err:
             info = _info(err)
             why = info.reason if info else ""

@@ -4,9 +4,50 @@ The history has no per-event id, so it is synchronized by content: the full
 retained sequence must be append-only and each live event must equal the
 history row that carries it. Winners are checked against the sender oracle.
 """
+import queue
+import threading
+import time
+
 import rustbgpd_pb2 as pb
 import rustbgpd_pb2_grpc as rpc
 from layout import evpn_key, ip
+
+STREAM_LIFETIME_SECONDS = 600
+
+
+class EventReader:
+    """Read one WatchEvents stream in the background with bounded waits."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.events = queue.Queue()
+        self.cancelled = False
+        self.thread = threading.Thread(target=self._read, name="evpn-watch", daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        try:
+            for event in self.stream:
+                self.events.put((True, event))
+        except Exception as error:
+            self.events.put((False, error))
+        else:
+            self.events.put((False, StopIteration("EVPN watch stream ended")))
+
+    def next(self, timeout):
+        try:
+            ok, value = self.events.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            self.cancel()
+            raise TimeoutError("EVPN live event arrived past the lab's time budget") from None
+        if not ok:
+            raise value
+        return value
+
+    def cancel(self):
+        if not self.cancelled:
+            self.cancelled = True
+            self.stream.cancel()
 
 
 def expected_fields(attrs):
@@ -28,9 +69,9 @@ def watch(channel):
             event_types=[pb.BGP_EVENT_TYPE_EVPN_ROUTE_ADDED,
                          pb.BGP_EVENT_TYPE_EVPN_ROUTE_WITHDRAWN,
                          pb.BGP_EVENT_TYPE_EVPN_ROUTE_BEST_CHANGED]),
-        timeout=600)
+        timeout=STREAM_LIFETIME_SECONDS)
     stream.initial_metadata()  # Response headers fence the subscription.
-    return stream
+    return EventReader(stream)
 
 
 class EvpnEvents:
@@ -87,8 +128,11 @@ class EvpnEvents:
         _, ref_best = reference
         events = self.recent()
         assert events[:len(self.seen)] == self.seen, 'EVPN history rewritten or evicted'
+        deadline = getattr(lab, 'deadline', None)
         for event in events[len(self.seen):]:
-            live = next(self.stream)
+            budget = (90 if lab.args.full else 12) if deadline is None else max(
+                0.0, deadline - time.monotonic())
+            live = self.stream.next(budget)
             assert live == event, ('EVPN live differs from history', live, event)
             self.apply(event)
             self.seen.append(event)
@@ -101,6 +145,7 @@ class EvpnEvents:
         stale = {ip(i) for i in lab.s.restarting}
         for key, (peer, attrs) in want.items():
             entry = self.winners[key]
+            expected = expected_fields(attrs)
             got = dict(
                 next_hop=entry.next_hop,
                 as_path=tuple(entry.as_path),
@@ -109,10 +154,18 @@ class EvpnEvents:
                 label=entry.label,
                 label2=entry.label2,
             )
-            if entry.peer_address != peer or got != expected_fields(attrs) or \
+            if 'esi' in attrs:
+                raw = attrs['esi'].lower()
+                expected['esi'] = ':'.join(raw[index:index + 2]
+                                           for index in range(0, len(raw), 2))
+                got['esi'] = entry.esi.lower()
+            if 'gw' in attrs:
+                expected['gateway'] = attrs['gw']
+                got['gateway'] = entry.gateway
+            if entry.peer_address != peer or got != expected or \
                     entry.stale != (peer in stale):
                 self.why = ('EVPN route', key, peer, entry.peer_address,
-                            expected_fields(attrs), got, entry.stale, peer in stale)
+                            expected, got, entry.stale, peer in stale)
                 return False
         return True
 

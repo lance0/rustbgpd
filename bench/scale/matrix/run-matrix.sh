@@ -135,6 +135,15 @@ if [ "$MEMBERSHIP_CHURN" = 1 ]; then
     fi
 fi
 
+harness_timeout_limit() { # MEMBERSHIP_CAP
+    local cap=$1
+    if [ -n "$HARNESS_TIMEOUT_SECS" ] && [ "$HARNESS_TIMEOUT_SECS" -lt "$cap" ]; then
+        printf '%s\n' "$HARNESS_TIMEOUT_SECS"
+    else
+        printf '%s\n' "$cap"
+    fi
+}
+
 competitor_image_ref() {
     local cell=$1
     case "$COMPETITOR_GENERATION:$cell" in
@@ -397,6 +406,7 @@ if [ -n "$MATRIX_SMOKE" ]; then
 else
     unset RUSTBGPD_HOST_LOCK_MODE
 fi
+acquire_rustbgpd_matrix_lock || exit $?
 acquire_rustbgpd_host_lock || exit $?
 
 [ -x "$HARNESS" ] || {
@@ -919,7 +929,7 @@ run_cell() {
         settlement_env+=(RELOADSTALL_PROBE_COVERAGE_ONLY=1)
     fi
     if [ "$MEMBERSHIP_CHURN" = 1 ]; then
-        harness_guard=(timeout -k 10 "${membership_cap}s")
+        harness_guard=(timeout -k 10 "$(harness_timeout_limit "$membership_cap")s")
         local stage_command
         printf -v stage_command 'python3 %q stage %q %q %q' "$RSTALL/membership_churn.py" "$run" "$RBGP" "$PORT"
         settlement_env+=("RELOADSTALL_STAGE_CMD=$stage_command" "RELOADSTALL_EVIDENCE_DIR=$run/membership-finish")

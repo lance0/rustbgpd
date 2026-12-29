@@ -217,14 +217,17 @@ preflight() {
     fi
     echo "preflight: ok ($cpus CPUs, $mem GiB available; limits per leg: ${HARNESS_TIMEOUT_SECS}s, $RSS_LIMIT_GIB GiB daemon RSS)"
 }
+# Reserve the matrix ports and run names before preflight or any campaign file.
+# A second matrix run is refused with 75, while unrelated shared-lock jobs coexist.
+# shellcheck disable=SC1091 # REPO is resolved dynamically above
+source "$REPO/tests/soak/host-lock.sh"
+acquire_rustbgpd_matrix_lock || exit $?
 preflight || exit 1
 [ -z "$PREFLIGHT_ONLY" ] || exit 0
 
 # Hold the shared host lock through the builds, so they cannot disturb another
 # benchmark but can share the host with ordinary builds and checks. run-matrix.sh
 # then takes the lock for each leg: exclusive for a full run, shared for smoke.
-# shellcheck disable=SC1091 # REPO is resolved dynamically above
-source "$REPO/tests/soak/host-lock.sh"
 RUSTBGPD_HOST_LOCK_MODE=shared
 acquire_rustbgpd_host_lock || exit $?
 
@@ -244,7 +247,7 @@ manifest() {
     echo "runs=$RUNS daemons=${DAEMON_LIST[*]}"
     echo "commit=$(git -C "$REPO" rev-parse HEAD) bird=$BIRD_VERSION gobgp=$GOBGP_VERSION openbgpd=$OPENBGPD_IMAGE"
     echo "source=$(source_hash)"
-    echo "bird_threads=$BIRD_THREADS harness_timeout_secs=$HARNESS_TIMEOUT_SECS"
+    echo "bird_threads=$BIRD_THREADS worker_threads=${RUSTBGPD_WORKER_THREADS:-} harness_timeout_secs=$HARNESS_TIMEOUT_SECS"
     echo "rss_limit_gib=$RSS_LIMIT_GIB"
     echo "inputs=$(jq -ncS 'env | with_entries(select(.key | test("^(GEN_|RELOADSTALL_)")))')"
 }
@@ -263,19 +266,20 @@ same_campaign() { # RECORD CMD
         exit 2
     }
 }
-if [ -e "$OUT/manifest.txt" ]; then
-    same_campaign manifest.txt manifest
-elif [ -d "$OUT" ] && [ -n "$(find "$OUT" -mindepth 1 -print -quit)" ]; then
-    echo "$OUT is not empty and has no manifest.txt; use a new OUT_DIR" >&2
-    exit 2
-fi
-mkdir -p "$OUT/legs"
-manifest >"$OUT/manifest.txt"
+mkdir -p "$OUT"
 exec {OUT_LOCK_FD}>"$OUT/.lock"
 flock -n "$OUT_LOCK_FD" || {
     echo "another run is using $OUT" >&2
     exit 75
 }
+if [ -e "$OUT/manifest.txt" ]; then
+    same_campaign manifest.txt manifest
+elif [ -d "$OUT" ] && [ -n "$(find "$OUT" -mindepth 1 ! -name .lock -print -quit)" ]; then
+    echo "$OUT is not empty and has no manifest.txt; use a new OUT_DIR" >&2
+    exit 2
+fi
+mkdir -p "$OUT/legs"
+manifest >"$OUT/manifest.txt"
 [ -z "$SMOKE" ] || echo 'pipeline check at a reduced shape; not a measurement' >"$OUT/SMOKE"
 
 ulimit -n 65536
@@ -363,7 +367,7 @@ for ((run = 1; run <= RUNS; run++)); do
             leg=matrix-$scenario-r$run-$daemon
             LEGS+=("$leg")
             dir=$OUT/legs/$leg
-            if [ -s "$dir/$daemon/status" ] && ! grep -q '^fail rc=3 ' "$dir/$daemon/status"; then
+            if [ -s "$dir/$daemon/status" ] && ! grep -qE '^fail rc=(3|130|143) ' "$dir/$daemon/status"; then
                 echo "$leg: already has a result, kept"
                 continue
             fi
