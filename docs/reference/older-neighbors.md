@@ -1,9 +1,11 @@
 # Older BGP neighbors
 
-These 22 releases exchanged IPv4 and IPv6 unicast routes as members of a
-rustbgpd route server and as clients of a rustbgpd route reflector. The
-manual lab used Linux containers on one Ethernet segment on 2026-12-27.
-It tested the control plane, not forwarding, scale or every release in a series.
+These 28 releases exchanged IPv4 and IPv6 unicast routes as members of a
+rustbgpd route server and as clients of a rustbgpd route reflector. Two manual
+labs used Linux containers on one Ethernet segment: the first tested 22
+releases on 2026-12-27, the second [six more](#second-lab-six-more-releases)
+on 2026-12-29. They tested the control plane, not forwarding, scale or every
+release in a series.
 
 ## Results by release
 
@@ -11,8 +13,8 @@ It tested the control plane, not forwarding, scale or every release in a series.
 not offered here, not necessarily absent from the software. Refresh shows
 basic or enhanced. Role means the member offered RS-Client to our RS.
 Add-Path was bidirectional where offered. ENH means the peer offered an IPv6
-next hop for IPv4 unicast. The last column reports route tests, not just OPENs.
-Except for GoBGP, that column records reflection **on the wire**, not
+next hop for IPv4 unicast. The last column reports route tests, not just OPENs;
+"not run" means that only unicast was tested. Except for GoBGP, that column records reflection **on the wire**, not
 acceptance. In particular, OpenBGPD portable 9.3 ignores received IPv4
 and IPv6 FlowSpec rules. See also the [EVPN receiver limits](../cookbook/evpn-fabric-rr.md#failure-modes).
 
@@ -31,6 +33,12 @@ and IPv6 FlowSpec rules. See also the [EVPN receiver limits](../cookbook/evpn-fa
 | OpenBGPD portable 9.3 | – | – | Yes | Helper / – | Basic | – | VPN, EVPN, FlowSpec |
 | ExaBGP 4.2.25 | Yes | Yes | – | Yes / – | Limited | – | VPN, EVPN, FlowSpec |
 | ExaBGP 5.0.9 | Yes | Yes | – | Yes / – | Enhanced | – | VPN, EVPN, FlowSpec |
+| ExaBGP 5.0.15 | Yes | Yes | – | Yes / – | Enhanced | – | not run |
+| Holo 0.9.0 | – | – | – | – / – | Basic | – | not run |
+| bio-rd 0.1.10 | – | Yes | – | – / – | – | – | not run |
+| freeRtr 23.10.11 | – | Yes | – | – / – | Basic | – | not run |
+| YABGP 1.0.0 | – | – | – | – / – | Enhanced | – | not run |
+| BNG Blaster 1.3.0 | – | – | – | – / – | – | – | not run |
 
 All sessions agreed on 30 seconds and four-octet ASN support. The route
 server used two-octet ASNs; the reflector used AS 4200000001 with AS_TRANS
@@ -38,9 +46,50 @@ in the OPEN. OpenBGPD offered GR without restart families. We checked the
 OPENs and session state, not long-lived expiry, maximum message size,
 multiple paths to one prefix or forwarding over an extended next hop.
 
+## Second lab: six more releases
+
+These checks ran on 2026-12-29 with a separate
+[driver](../../tests/interop/other-speakers/README.md), which also repeated
+ExaBGP 4.2.25. Each release ran as a route-server member, as a route-reflector
+client and as an ordinary eBGP neighbor. Except for YABGP, which always opens
+the session itself, each was tested with either side opening it.
+
+| Release | How routes were tested | Features the release did not offer |
+|---|---|---|
+| ExaBGP 5.0.15 | IPv4 and IPv6 over an IPv4 session | Role |
+| Holo 0.9.0 | IPv4 and IPv6 over an IPv4 session; IPv6 also over an IPv6 session to the reflector | Add-Path, extended messages, GR, role, enhanced refresh |
+| bio-rd 0.1.10 | IPv4 over IPv4; IPv6 over an IPv6 session to the reflector | Route refresh, GR, extended messages, role |
+| freeRtr 23.10.11 | IPv4 over IPv4; IPv6 over an IPv6 session to the reflector | Extended messages, GR, role, enhanced refresh |
+| YABGP 1.0.0 | IPv4 over IPv4; IPv6 over an IPv6 session to the reflector | Extended messages, GR, role; it offered Add-Path, which was not tested |
+| BNG Blaster 1.3.0 | IPv4 over IPv4; IPv6 over an IPv6 session to the reflector | Route refresh, Add-Path, extended messages, GR, role |
+
+Holo 0.9.0 rejects eBGP routes whose first AS is not the neighbor's AS. It
+therefore does not accept routes from a
+[transparent route server](../adr/0039-transparent-route-server.md); the lab
+compared the routes sent to it on the wire.
+
+### Unusual messages from a test peer
+
+A scripted peer sent rustbgpd messages that BGP neighbors rarely
+send. rustbgpd:
+
+- accepted repeated and unknown capabilities in the OPEN;
+- relayed 1,000 standard, 100 large and 5 extended communities, a path of 100
+  ASNs, a four-octet AGGREGATOR and an unknown transitive attribute;
+- dropped an unknown non-transitive attribute and kept the route;
+- accepted the extended-length flag on short attributes. It cleared the flag
+  on attributes it knows and kept it on an unknown one;
+- kept the first of two ORIGIN attributes and the route;
+- treated a route as withdrawn when it carried an AS_SET, an empty COMMUNITIES
+  attribute or an unknown well-known attribute;
+- closed the session with NOTIFICATION 3/9 after an MP_UNREACH_NLRI for an
+  unknown address family (RFC 4760 section 7, RFC 7606 section 5.3);
+- accepted End-of-RIB markers without forwarding them, and relayed an IPv4
+  route received in MP_REACH_NLRI as a classic IPv4 announcement.
+
 ## Defaults when replacing a speaker
 
-The lab above set timers and capabilities explicitly; these are the defaults
+Both labs set timers and capabilities explicitly; these are the defaults
 for FRR 10.7.1 (traditional), BIRD 2.20.1 and 3.4.1, OpenBGPD portable 9.3
 and GoBGP 4.12.0.
 
@@ -76,9 +125,9 @@ route selection, policy and restart settings.
   used separate transports on the route server and an explicit IPv6 next hop
   on the reflector. With automatic selection over IPv4, rustbgpd rejected a
   loopback IPv6 next hop. [OpenBGPD 8.3 changed interface selection](https://github.com/openbgpd-portable/openbgpd-openbsd/commit/c2fe5102928c).
-- All route-server sessions used GTSM. TCP MD5 worked except in the tested
-  OpenBGPD 7.5 and 8.1 images: TCP did not establish, so those runs omitted
-  MD5. [Portable 8.5 changed MD5 detection on Alpine](https://github.com/openbgpd-portable/openbgpd-portable/commit/5d1c8b0c85).
+- In the first lab, all route-server sessions used GTSM. TCP MD5 worked except
+  in the tested OpenBGPD 7.5 and 8.1 images: TCP did not establish, so those
+  runs omitted MD5. [Portable 8.5 changed MD5 detection on Alpine](https://github.com/openbgpd-portable/openbgpd-portable/commit/5d1c8b0c85).
 - ExaBGP 4.2.25 reset the connection on enhanced refresh without a
   NOTIFICATION. We disabled refresh for that release and still checked
   export policy reload. [5.0.0 sends separate refresh markers](https://github.com/Exa-Networks/exabgp/blob/5.0.0/src/exabgp/rib/outgoing.py);
@@ -92,6 +141,7 @@ route selection, policy and restart settings.
 
 Use Linux x86-64, Docker with IPv6, Python 3.10 or newer and the debug
 binaries. The first run downloads pinned images or builds upstream packages.
+The second lab has [its own instructions](../../tests/interop/other-speakers/README.md).
 The [driver](../../tests/interop/older-neighbors/run.py) runs outside CI.
 
 ```sh
