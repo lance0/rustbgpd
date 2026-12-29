@@ -1,0 +1,57 @@
+# Find out what this host needs. Changes neither the daemon nor its config file.
+# Result: rustbgpd_action is none, apply, reload or restart.
+
+- name: Render the new config into the work folder
+  ansible.builtin.template:
+    src: "{{ rustbgpd_template }}"
+    dest: "{{ rustbgpd_work_dir }}/config.toml"
+    owner: rustbgpd
+    group: rustbgpd
+    mode: "0600"
+  diff: false # it can contain passwords
+  changed_when: false
+
+- name: Check the new config as the daemon's user
+  ansible.builtin.command: runuser -u rustbgpd -- rustbgpd --check --strict {{ rustbgpd_work_dir }}/config.toml
+  changed_when: false
+
+- name: Stop if somebody else's change waits for confirmation
+  ansible.builtin.command: rbgp -j config status
+  register: rustbgpd_status
+  failed_when: rustbgpd_status.rc != 0 or (rustbgpd_status.stdout | from_json).confirmation.status == "pending"
+  changed_when: false
+
+- name: Compare with the running daemon
+  ansible.builtin.command: rbgp -j config plan {{ rustbgpd_work_dir }}/config.toml
+  register: rustbgpd_plan
+  failed_when: rustbgpd_plan.rc not in [0, 2, 3]
+  changed_when: false
+
+- name: Compare with the config file, which the next start reads
+  ansible.builtin.command: rustbgpd --diff {{ rustbgpd_work_dir }}/config.toml {{ rustbgpd_config }}
+  register: rustbgpd_file
+  failed_when: false # not 0: the file differs or cannot be loaded
+  changed_when: false
+
+- name: Choose the action
+  ansible.builtin.set_fact:
+    rustbgpd_action: >-
+      {{ 'apply' if rustbgpd_plan.rc == 2
+         else 'restart' if rustbgpd_plan.rc == 3 and plan.diff.has_restart_required_changes
+         else 'reload' if rustbgpd_plan.rc == 3 and plan.diff.has_reload_applied_changes
+         else 'refused' if rustbgpd_plan.rc == 3
+         else 'none' if rustbgpd_file.rc == 0
+         else 'reload' }}
+  vars:
+    plan: "{{ rustbgpd_plan.stdout | from_json }}"
+
+- name: Show the plan
+  ansible.builtin.debug:
+    msg: "{{ ['action: ' ~ rustbgpd_action] + plan.diff.human_text.splitlines() + plan.human_text.splitlines() }}"
+  vars:
+    plan: "{{ rustbgpd_plan.stdout | from_json }}"
+
+- name: Stop if the daemon refuses the new config
+  ansible.builtin.fail:
+    msg: "{{ (rustbgpd_plan.stdout | from_json).human_text }}"
+  when: rustbgpd_action == "refused"

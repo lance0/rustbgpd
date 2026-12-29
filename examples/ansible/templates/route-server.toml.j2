@@ -1,0 +1,35 @@
+[global]
+asn = {{ rustbgpd_asn }}
+router_id = "{{ rustbgpd_router_id }}"
+listen_port = 179
+runtime_state_dir = "/var/lib/rustbgpd"
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+# Accepts and sends every route: for a lab only.
+# Put your own filters here before you use this on an exchange.
+[policy]
+import_chain = ["members-in"]
+export_chain = ["members-out"]
+
+[policy.definitions.members-in]
+default_action = "permit"
+
+[policy.definitions.members-out]
+default_action = "permit"
+{% for peer in rustbgpd_neighbors %}
+
+[[neighbors]]
+address = "{{ peer.address }}"
+remote_asn = {{ peer.remote_asn }}
+description = {{ peer.description | to_json }}
+route_server_client = true
+families = ["ipv4_unicast"]
+max_prefixes = {{ peer.max_prefixes }}
+{% if peer.md5_password is defined %}
+md5_password = {{ peer.md5_password | to_json }}
+{% endif %}
+{% endfor %}

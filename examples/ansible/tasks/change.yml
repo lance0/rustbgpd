@@ -1,0 +1,141 @@
+# Change this host, or put it back as it was. The caller holds the lock.
+
+- name: Look at the neighbors before the change
+  ansible.builtin.command: rbgp -j neighbor
+  register: rustbgpd_neighbors_before
+  changed_when: false
+
+- name: Remember those that are up and stay in the config
+  ansible.builtin.set_fact:
+    rustbgpd_before: >-
+      {{ rustbgpd_neighbors_before.stdout | from_json
+         | selectattr('state', 'equalto', 'Established')
+         | selectattr('address', 'in', rustbgpd_neighbors | map(attribute='address')) }}
+    rustbgpd_confirm_id: "ansible-{{ now().strftime('%Y%m%dT%H%M%S') }}"
+
+# The partner must carry everything that this host carries now.
+- name: Look for a lock on the partner
+  ansible.builtin.command: test ! -e {{ rustbgpd_work_dir }}
+  delegate_to: "{{ rustbgpd_partner }}"
+  register: rustbgpd_partner_free
+  ignore_unreachable: true
+  failed_when: false
+  changed_when: false
+
+- name: Stop if the partner is locked or away
+  ansible.builtin.assert:
+    that: rustbgpd_partner_free.rc | default(1) == 0
+    fail_msg: "{{ rustbgpd_partner }} is locked or cannot be reached. Nothing was changed here."
+
+- name: Check the partner
+  ansible.builtin.include_tasks: wait-healthy.yml
+  vars:
+    check_host: "{{ rustbgpd_partner }}"
+
+- name: Keep the present config file
+  ansible.builtin.copy:
+    src: "{{ rustbgpd_config }}"
+    dest: "{{ rustbgpd_config }}.before-ansible"
+    remote_src: true
+    owner: rustbgpd
+    group: rustbgpd
+    mode: "0600"
+  diff: false
+
+- name: Change, check, and undo on failure
+  vars:
+    activate:
+      reload: rbgp reload
+      restart: systemctl restart rustbgpd
+  block:
+    - name: Apply the change; the daemon undoes it unless confirmed
+      ansible.builtin.command: >-
+        rbgp -j config apply {{ rustbgpd_work_dir }}/config.toml
+        --expected-runtime-snapshot-token {{ plan.runtime_snapshot_token }}
+        --plan-token {{ plan.plan_token }}
+        --confirm-id {{ rustbgpd_confirm_id }}
+        --confirm-timeout {{ rustbgpd_confirm_timeout }}
+      vars:
+        plan: "{{ rustbgpd_plan.stdout | from_json }}"
+      changed_when: true
+      when: rustbgpd_action == "apply"
+
+    - name: Install the new config file
+      ansible.builtin.copy:
+        src: "{{ rustbgpd_work_dir }}/config.toml"
+        dest: "{{ rustbgpd_config }}"
+        remote_src: true
+        owner: rustbgpd
+        group: rustbgpd
+        mode: "0600"
+      diff: false
+      when: rustbgpd_action != "apply"
+
+    - name: Reload or restart
+      ansible.builtin.command: "{{ activate[rustbgpd_action] }}"
+      changed_when: true
+      when: rustbgpd_action != "apply"
+
+    - name: Check this host
+      ansible.builtin.include_tasks: wait-healthy.yml
+      vars:
+        check_host: "{{ inventory_hostname }}"
+
+    - name: Check that the daemon runs the new config
+      ansible.builtin.command: rbgp -j config plan {{ rustbgpd_work_dir }}/config.toml
+      changed_when: false
+
+    - name: Confirm the change
+      ansible.builtin.command: rbgp config confirm {{ rustbgpd_confirm_id }}
+      changed_when: true
+      when: rustbgpd_action == "apply"
+
+  rescue:
+    - name: Show what is missing
+      ansible.builtin.debug:
+        msg:
+          - "Neighbors not up: {{ rustbgpd_before | map(attribute='address') | difference(up | map(attribute='address')) }}"
+          - "Routes before: {{ rustbgpd_before | map(attribute='prefixes_received') | sum }}"
+          - "Routes now: {{ up | map(attribute='prefixes_received') | sum }}"
+      vars:
+        up: "{{ rustbgpd_now.stdout | default('[]', true) | from_json | selectattr('state', 'equalto', 'Established') }}"
+
+    - name: Undo the applied change
+      ansible.builtin.command: rbgp config abort {{ rustbgpd_confirm_id }}
+      changed_when: true
+      when: rustbgpd_action == "apply"
+      failed_when: false # it may have failed to start, or be undone already
+
+    - name: Check that no change is pending
+      ansible.builtin.command: rbgp -j config status
+      register: rustbgpd_status
+      until: rustbgpd_status.rc == 0 and (rustbgpd_status.stdout | from_json).confirmation.status != "pending"
+      retries: "{{ rustbgpd_wait_tries }}"
+      delay: "{{ rustbgpd_wait_delay }}"
+      changed_when: false
+      when: rustbgpd_action == "apply"
+
+    - name: Put the previous config file back
+      ansible.builtin.copy:
+        src: "{{ rustbgpd_config }}.before-ansible"
+        dest: "{{ rustbgpd_config }}"
+        remote_src: true
+        owner: rustbgpd
+        group: rustbgpd
+        mode: "0600"
+      diff: false
+      when: rustbgpd_action != "apply"
+
+    - name: Reload or restart with the previous config
+      ansible.builtin.command: "{{ activate[rustbgpd_action] }}"
+      changed_when: true
+      when: rustbgpd_action != "apply"
+
+    - name: Check this host after the undo
+      ansible.builtin.include_tasks: wait-healthy.yml
+      vars:
+        check_host: "{{ inventory_hostname }}"
+
+    - name: Stop the run
+      ansible.builtin.fail:
+        msg: The change failed and was undone. This host is healthy again; no other host was changed after it.

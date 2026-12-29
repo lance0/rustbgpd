@@ -43,6 +43,7 @@ Follow a procedure for a specific task.
 | [Common tasks](how-to/common-tasks.md) | [Member timers, refresh and maintenance](how-to/common-tasks.md#exchange-members), [filters](how-to/common-tasks.md#exchange-filters-and-routes), [reflector clients](how-to/common-tasks.md#route-reflector-clients), and [FlowSpec rules](how-to/common-tasks.md#flowspec-rules). |
 | [Size a host](how-to/size-a-host.md) | Estimate memory, CPU, disk and file limits for a route server, reflector or FlowSpec controller. |
 | [Deployment](how-to/deployment.md) | Install, validate, reload, upgrade, [rotate keys or replace a router](how-to/deployment.md#rotate-keys-or-replace-a-router). |
+| [Manage pairs of routers with Ansible](how-to/manage-with-ansible.md) | Keep configs in Git, change one router at a time, and undo a failed change. |
 | [Explain route decisions](how-to/explain.md) | Find why a route was selected, rejected, or advertised. |
 | [Check a config against recorded routes](how-to/offline-import-check.md) | See what the import side accepts before a member connects. |
 | [Compare advertised routes](how-to/ribdiff.md) | Compare route servers or [two reflector captures](how-to/ribdiff.md#compare-two-wire-captures). |

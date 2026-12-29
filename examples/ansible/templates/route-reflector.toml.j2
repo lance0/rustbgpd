@@ -1,0 +1,23 @@
+[global]
+asn = {{ rustbgpd_asn }}
+router_id = "{{ rustbgpd_router_id }}"
+cluster_id = "{{ rustbgpd_cluster_id }}"
+listen_port = 179
+runtime_state_dir = "/var/lib/rustbgpd"
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+{% for peer in rustbgpd_neighbors %}
+
+[[neighbors]]
+address = "{{ peer.address }}"
+remote_asn = {{ peer.remote_asn }}
+description = {{ peer.description | to_json }}
+route_reflector_client = true
+families = ["ipv4_unicast"]
+{% if peer.md5_password is defined %}
+md5_password = {{ peer.md5_password | to_json }}
+{% endif %}
+{% endfor %}

@@ -1,0 +1,25 @@
+# Wait until `check_host` has the sessions and routes in rustbgpd_before.
+
+- name: Wait for the daemon on {{ check_host }}
+  ansible.builtin.command: rbgp -j health
+  delegate_to: "{{ check_host }}"
+  register: rustbgpd_health
+  until: rustbgpd_health.rc == 0 and (rustbgpd_health.stdout | from_json).healthy
+  retries: "{{ rustbgpd_wait_tries }}"
+  delay: "{{ rustbgpd_wait_delay }}"
+  changed_when: false
+
+- name: Wait for sessions and routes on {{ check_host }}
+  ansible.builtin.command: rbgp -j neighbor
+  delegate_to: "{{ check_host }}"
+  register: rustbgpd_now
+  until: >-
+    rustbgpd_now.rc == 0
+    and rustbgpd_before | map(attribute='address') | difference(up | map(attribute='address')) | length == 0
+    and up | map(attribute='prefixes_received') | sum * 100
+        >= rustbgpd_before | map(attribute='prefixes_received') | sum * rustbgpd_min_routes_percent | int
+  vars:
+    up: "{{ rustbgpd_now.stdout | from_json | selectattr('state', 'equalto', 'Established') }}"
+  retries: "{{ rustbgpd_wait_tries }}"
+  delay: "{{ rustbgpd_wait_delay }}"
+  changed_when: false

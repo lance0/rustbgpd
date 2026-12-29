@@ -1,0 +1,75 @@
+---
+- name: Plan every host and change nothing
+  hosts: all
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  check_mode: false # so that --check shows a real plan
+  tasks:
+    - name: Plan
+      block:
+        - name: Take the lock (fails if another run has it or was killed)
+          ansible.builtin.command: mkdir -m 0755 {{ rustbgpd_work_dir }}
+          register: rustbgpd_lock
+          changed_when: false
+
+        - name: Plan this host
+          ansible.builtin.include_tasks: tasks/plan.yml
+
+        - name: Stop if a restart is needed and not allowed
+          ansible.builtin.assert:
+            that: rustbgpd_action != "restart" or rustbgpd_allow_restart | bool
+            fail_msg: This change needs a restart. Allow it with -e rustbgpd_allow_restart=true
+      always:
+        - name: Release the lock
+          ansible.builtin.file:
+            path: "{{ rustbgpd_work_dir }}"
+            state: absent
+          when: rustbgpd_lock is succeeded # never remove the lock of another run
+          diff: false
+          changed_when: false
+
+- name: Change one host at a time
+  hosts: all
+  serial: 1
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: End here with --check
+      ansible.builtin.meta: end_play
+      when: ansible_check_mode
+
+    # any_errors_fatal does not stop the next host when one is unreachable.
+    - name: Stop if a host was lost
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | difference(ansible_play_hosts) | length == 0
+        fail_msg: "Lost: {{ ansible_play_hosts_all | difference(ansible_play_hosts) }}"
+
+    - name: Change this host
+      block:
+        - name: Take the lock (fails if another run has it or was killed)
+          ansible.builtin.command: mkdir -m 0755 {{ rustbgpd_work_dir }}
+          register: rustbgpd_lock
+          changed_when: false
+
+        # The first plan can be old by now.
+        - name: Plan this host again
+          ansible.builtin.include_tasks: tasks/plan.yml
+
+        - name: Stop if a restart is needed and not allowed
+          ansible.builtin.assert:
+            that: rustbgpd_action != "restart" or rustbgpd_allow_restart | bool
+            fail_msg: This change needs a restart. Allow it with -e rustbgpd_allow_restart=true
+
+        - name: Change it if needed
+          ansible.builtin.include_tasks: tasks/change.yml
+          when: rustbgpd_action != "none"
+      always:
+        - name: Release the lock
+          ansible.builtin.file:
+            path: "{{ rustbgpd_work_dir }}"
+            state: absent
+          when: rustbgpd_lock is succeeded # never remove the lock of another run
+          diff: false
+          changed_when: false

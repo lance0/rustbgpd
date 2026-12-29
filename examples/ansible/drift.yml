@@ -1,0 +1,30 @@
+---
+# Fails for each host that does not run the config in Git. Changes nothing.
+- name: Compare every host with Git
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Compare
+      block:
+        - name: Take the lock (fails if another run has it or was killed)
+          ansible.builtin.command: mkdir -m 0755 {{ rustbgpd_work_dir }}
+          register: rustbgpd_lock
+          changed_when: false
+
+        - name: Plan this host
+          ansible.builtin.include_tasks: tasks/plan.yml
+
+        - name: Fail if the host differs
+          ansible.builtin.assert:
+            that: rustbgpd_action == "none"
+            fail_msg: This host differs from Git.
+            success_msg: Same as Git.
+      always:
+        - name: Release the lock
+          ansible.builtin.file:
+            path: "{{ rustbgpd_work_dir }}"
+            state: absent
+          when: rustbgpd_lock is succeeded # never remove the lock of another run
+          diff: false
+          changed_when: false

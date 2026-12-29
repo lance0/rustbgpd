@@ -1,0 +1,48 @@
+# Hosts change in this order. Both hosts of a pair serve the same neighbors.
+all:
+  children:
+    route_servers:
+      vars:
+        rustbgpd_template: templates/route-server.toml.j2
+        rustbgpd_asn: 65100
+        rustbgpd_neighbors:
+          - address: "198.51.100.41"
+            remote_asn: 65101
+            description: "member-a"
+            max_prefixes: 5000
+            md5_password: "{{ vault_md5_member_a }}"
+          - address: "198.51.100.42"
+            remote_asn: 65102
+            description: "member-b"
+            max_prefixes: 5000
+      hosts:
+        rs1:
+          ansible_host: "198.51.100.11"
+          rustbgpd_router_id: "198.51.100.11"
+          rustbgpd_partner: rs2
+        rs2:
+          ansible_host: "198.51.100.12"
+          rustbgpd_router_id: "198.51.100.12"
+          rustbgpd_partner: rs1
+
+    route_reflectors:
+      vars:
+        rustbgpd_template: templates/route-reflector.toml.j2
+        rustbgpd_asn: 65200
+        rustbgpd_cluster_id: "198.51.100.200"
+        rustbgpd_neighbors:
+          - address: "198.51.100.51"
+            remote_asn: 65200
+            description: "client-a"
+          - address: "198.51.100.52"
+            remote_asn: 65200
+            description: "client-b"
+      hosts:
+        rr1:
+          ansible_host: "198.51.100.21"
+          rustbgpd_router_id: "198.51.100.21"
+          rustbgpd_partner: rr2
+        rr2:
+          ansible_host: "198.51.100.22"
+          rustbgpd_router_id: "198.51.100.22"
+          rustbgpd_partner: rr1
