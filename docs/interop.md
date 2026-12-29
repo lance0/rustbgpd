@@ -178,7 +178,7 @@ Controlled follow-up runs on the same EVPN fabric reproduced the `EVPN-ES
 SRL->ES` loss with FRR 10.7.1 reflectors and no `rustbgpd` (`7,387 / 25,135`,
 `29.4%`, versus `6,676 / 25,967`, `25.7%`, with `rustbgpd` `c5ba9625de`), with
 0 wire attribute differences across all 261 common reflected EVPN NLRIs on
-TCP/179. Captures traced the drops to bridge-port learning left enabled on the
+TCP/179, leaving out attribute order, `ORIGINATOR_ID` and `CLUSTER_LIST`. Captures traced the drops to bridge-port learning left enabled on the
 two FRR leaves of our lab: our setup script set VXLAN `nolearning` but omitted
 `bridge link set dev vxlan10010 learning off`, so VXLAN-flooded ARP replies
 overwrote the `vid=0` FDB row for the CE MAC from `bond-es` to `vxlan10010` and

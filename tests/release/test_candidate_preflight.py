@@ -109,6 +109,11 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(lines[0].startswith("low disk space: 2.0 GB free at "))
         self.assertTrue(lines[0].endswith(f"{temp}, need 10 GB"))
 
+    def test_missing_temp_directory_is_reported(self):
+        self.disk.return_value = 100.0
+        with mock.patch.object(preflight.tempfile, "gettempdir", side_effect=FileNotFoundError("no temp")):
+            self.assertEqual(self.problems({"build"}), ["cannot check disk space: no temp"])
+
     def test_ci_profile_is_checked_only_for_rows_that_use_it(self):
         (self.root / "Cargo.toml").write_text("[workspace]\n")
         self.assertIn("Cargo profile ci must inherit release in Cargo.toml",
