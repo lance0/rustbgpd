@@ -161,6 +161,8 @@ fn prepared_restart_neighbor(peer: &PeerInfo) -> proto::PreparedRestartNeighbor 
         without_notification: close.without_notification,
         keeps_routes_seconds: close.keeps_routes_for.as_secs(),
         reason: close.reason.to_owned(),
+        is_dynamic: peer.is_dynamic,
+        kernel_routes: close.kernel_routes,
     }
 }
 
@@ -511,8 +513,10 @@ mod tests {
             without_notification: true,
             keeps_routes_for: Duration::from_mins(2),
             reason: "graceful restart",
+            kernel_routes: true,
         };
         keeps.negotiated_session = Some(session);
+        keeps.is_dynamic = true;
         let mut down = crate::test_support::peer_info("fe80::2".parse().unwrap());
         down.interface = Some("eth1".to_owned());
         down.negotiated_session = None;
@@ -536,15 +540,25 @@ mod tests {
                     n.without_notification,
                     n.keeps_routes_seconds,
                     n.reason.as_str(),
+                    n.is_dynamic,
+                    n.kernel_routes,
                 )
             })
             .collect();
         assert_eq!(
             rows,
             [
-                ("192.0.2.1", "", true, 120, "graceful restart"),
-                ("192.0.2.3", "", false, 0, "the session did not answer"),
-                ("fe80::2", "eth1", false, 0, "not established"),
+                ("192.0.2.1", "", true, 120, "graceful restart", true, true),
+                (
+                    "192.0.2.3",
+                    "",
+                    false,
+                    0,
+                    "the session did not answer",
+                    false,
+                    false
+                ),
+                ("fe80::2", "eth1", false, 0, "not established", false, false),
             ]
         );
         assert!(gate.take_prepared_restart());

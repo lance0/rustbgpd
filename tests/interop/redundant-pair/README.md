@@ -34,7 +34,11 @@ GoBGP 4.12.0 and OpenBGPD 9.3. The first run may fetch or build images.
   Check `result.json` for the validation and export changes after they agree.
 - `unicast.py` tests independent route servers and all four combinations
   of shared or distinct cluster IDs with or without an inter-reflector
-  session. `flow.py` tests two controllers adding and withdrawing the same
+  session. `rr_cutover.py` runs the [route-reflector cutover and rollback](../../../docs/cookbook/route-reflector.md#cutover-and-rollback)
+  procedure from an FRR 10.7.1 reflector pair to a rustbgpd pair across all
+  four cluster-ID and inter-pair-session combinations with FRR and BIRD
+  clients, IPv4/IPv6/VPNv4 routes, and 10 ms bidirectional UDP probes.
+  `flow.py` tests two controllers adding and withdrawing the same
   IPv4 and IPv6 rules, including replay after process loss.
   For OpenBGPD the controller lab counts matching announcements on the
   receiver's interface, clearing the count at controller stop or a new OPEN.

@@ -1583,11 +1583,15 @@ pub struct NegotiatedGracefulRestartState {
 pub struct PreparedRestartClose {
     /// Close without a NOTIFICATION; otherwise with the ordinary Cease.
     pub without_notification: bool,
-    /// How long the peer keeps our routes after that close, by our settings.
-    /// Zero when it removes them at once.
+    /// How long the peer is known to keep our routes after that close: by our
+    /// settings and the long-lived stale times in its OPEN, for the family that
+    /// goes first. Zero when it removes them at once.
     pub keeps_routes_for: Duration,
     /// Why, in words for the operator.
     pub reason: &'static str,
+    /// We forward for a negotiated family: that state goes away with the
+    /// daemon, so traffic on routes the peer keeps is lost.
+    pub kernel_routes: bool,
 }
 
 /// Authoritative negotiation values for the current Established session.

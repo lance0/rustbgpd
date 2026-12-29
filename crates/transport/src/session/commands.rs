@@ -396,17 +396,6 @@ impl PeerSession {
         &self,
         negotiated: &rustbgpd_fsm::NegotiatedSession,
     ) -> crate::PreparedRestartClose {
-        let close = |without_notification, keeps_routes_for, reason| crate::PreparedRestartClose {
-            without_notification,
-            keeps_routes_for,
-            reason,
-        };
-        let Some(keeps) = self.helper_keeps_ours_for(negotiated) else {
-            return close(false, Duration::ZERO, "no graceful restart");
-        };
-        if negotiated.peer_notification_gr {
-            return close(false, keeps, "notification graceful restart");
-        }
         let families = &negotiated.negotiated_families;
         let kernel = self
             .config
@@ -414,9 +403,22 @@ impl PeerSession {
             .as_ref()
             .map(crate::config::ForwardingStateSource::kernel_families)
             .unwrap_or_default();
+        let kernel_routes = families.iter().any(|family| kernel.contains(family));
+        let close = |without_notification, keeps_routes_for, reason| crate::PreparedRestartClose {
+            without_notification,
+            keeps_routes_for,
+            reason,
+            kernel_routes,
+        };
+        let Some(keeps) = self.helper_known_to_keep_ours_for(negotiated) else {
+            return close(false, Duration::ZERO, "no graceful restart");
+        };
+        if negotiated.peer_notification_gr {
+            return close(false, keeps, "notification graceful restart");
+        }
         let refused = if families.contains(&(Afi::L2Vpn, Safi::Evpn)) {
             "EVPN neighbor"
-        } else if families.iter().any(|family| kernel.contains(family)) {
+        } else if kernel_routes {
             "routes installed in the kernel"
         } else if self.config.interface_only {
             "interface-only neighbor"
@@ -2954,12 +2956,12 @@ impl PeerSession {
                 .is_empty())
     }
 
-    /// How long the peer, as our helper, holds our routes after a close that
-    /// lets it: the restart time we advertised, then the Long-Lived Stale Time
-    /// we advertised when the LLGR capability was exchanged (RFC 4724 §4.2,
-    /// RFC 9494 §4.2). Its own stale times bound its retention of nothing of
-    /// ours. Any GR capability makes it a helper, listed families or not
-    /// (RFC 4724 §3).
+    /// The longest that the peer, as our helper, may hold our routes after a
+    /// close that lets it: the restart time we advertised, then the Long-Lived
+    /// Stale Time we advertised when the LLGR capability was exchanged (RFC
+    /// 4724 §4.2, RFC 9494 §4.2). The stale times that it lists are for its own
+    /// routes, and BIRD and `GoBGP` do not apply them to ours. Any GR
+    /// capability makes it a helper, listed families or not (RFC 4724 §3).
     pub(super) fn helper_keeps_ours_for(
         &self,
         negotiated: &rustbgpd_fsm::NegotiatedSession,
@@ -2972,6 +2974,36 @@ impl PeerSession {
             let stale = if llgr { self.config.llgr_stale_time } else { 0 };
             Duration::from_secs(u64::from(self.config.peer.gr_restart_time) + u64::from(stale))
         })
+    }
+
+    /// The part of [`Self::helper_keeps_ours_for`] to count on, for the
+    /// family that goes first. FRR caps our Long-Lived Stale Time at the one it
+    /// lists for the family, 0 unless configured (RFC 9494 §4.2 lets local
+    /// configuration bound it). An empty list is a helper only and names no
+    /// limit. The peer's own limits on the restart time are not in its OPEN.
+    fn helper_known_to_keep_ours_for(
+        &self,
+        negotiated: &rustbgpd_fsm::NegotiatedSession,
+    ) -> Option<Duration> {
+        let longest = self.helper_keeps_ours_for(negotiated)?;
+        let listed = negotiated
+            .peer_capabilities
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Capability::LongLivedGracefulRestart(listed) => Some(listed),
+                _ => None,
+            });
+        let Some(listed) = listed.filter(|listed| !listed.is_empty()) else {
+            return Some(longest);
+        };
+        let families = negotiated.negotiated_families.iter();
+        let stale = families
+            .map(|&family| rustbgpd_rib::update::peer_stale_time(listed, family).unwrap_or(0))
+            .min()
+            .unwrap_or(0);
+        let restart = Duration::from_secs(self.config.peer.gr_restart_time.into());
+        Some(longest.min(restart + Duration::from_secs(stale.into())))
     }
 
     /// The session is Established and its [`Self::restart_negotiated`] holds,

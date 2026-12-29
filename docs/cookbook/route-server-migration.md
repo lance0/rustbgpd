@@ -424,6 +424,10 @@ where path hiding must be mitigated,
   `interpret_rfc1997 = true` or deny such routes in export policy.
 - Set `rs_control_communities = false` to relay steering communities
   unchanged when the OpenBGPD rules did not interpret them.
+- Both daemons pass `GRACEFUL_SHUTDOWN` (`65535:0`) through without lowering
+  `LOCAL_PREF` by default. An OpenBGPD rule that lowers `localpref` on
+  `GRACEFUL_SHUTDOWN` maps to `honor_graceful_shutdown = true` under
+  `[global]`.
 - Map inbound and outbound rules to `import_policy_chain` and
   `export_policy_chain`; translate the policy itself by hand to `.rpol`.
 - `rde evaluate all` maps to `per_client_best = true` for a member that cannot

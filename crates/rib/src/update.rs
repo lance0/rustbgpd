@@ -3508,7 +3508,8 @@ pub fn retention_phases(
 
 /// The Long-Lived Stale Time a peer gave `family`, or `None` if it did not
 /// list it. A peer can list a family more than once: the shortest time counts.
-pub(crate) fn peer_stale_time(
+#[must_use]
+pub fn peer_stale_time(
     llgr_families: &[rustbgpd_wire::LlgrFamily],
     family: (Afi, Safi),
 ) -> Option<u32> {

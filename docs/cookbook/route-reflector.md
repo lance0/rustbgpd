@@ -304,8 +304,11 @@ through reflectors that pass routes to each other. The old and the new pair
 don't do that if they have no session between them, or if they share a
 `cluster_id`: each then drops the other's reflected routes (RFC 4456). A
 client that uses only the new pair and one that uses only the old pair lose
-each other's routes. So first connect **every** peer of the old pair to both
-pairs, then remove the old one:
+each other's routes. Even with different cluster IDs and a session between
+the pairs, cutting one client off the old pair early still drops traffic
+during route switchover (about a second in a four-client lab). So first
+connect **every** peer of the old pair to both pairs, then remove the old
+one:
 
 1. **Add the new pair.** Give it its final export policy while the clients
    still reject its routes, and check that it receives the routes of every
