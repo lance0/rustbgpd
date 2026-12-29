@@ -836,12 +836,12 @@ a configured neighbor that stays down does not. See the
 `effective_send_limit` is presence-aware: presence means active, with zero
 unlimited and non-zero finite; absence means inactive.
 
-`NeighborState.slow_peer` is `true` while the peer is flagged slow: the
-session is Established and alive but its outbound queue has stayed above
-the configured backlog threshold for the configured duration
-(`slow_peer_threshold_pct` / `slow_peer_duration` in the neighbor
-config). It clears when the queue drains and on session teardown, and
-mirrors the `bgp_peer_slow{peer}` gauge. See
+`NeighborState.slow_peer` is `true` while the peer is flagged slow: its
+outbound frame or byte backlog has stayed at or above the configured
+threshold for the configured duration (`slow_peer_threshold_pct` /
+`slow_peer_duration` in the neighbor config). It clears when both backlogs
+fall below their thresholds and on session teardown, and mirrors the
+`bgp_peer_slow{peer}` gauge. See
 [Slow peers (detection and isolation)](operations.md#slow-peers-detection-and-isolation)
 for interpretation.
 
@@ -2965,6 +2965,9 @@ agree on, and the value recorded at advertisement for a verdict they disagree
 on. Other clients get the Loc-RIB winner's verdicts if it came from that
 source, and the same rule otherwise. During a partial move between update groups, a row
 left over from the old group can therefore show the new winner's verdicts.
+The validation filters use those same verdicts. To investigate a mismatch,
+compare the received paths from that source and repeat the advertised query
+after the move finishes.
 
 Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
 the daemon does not know which routes a peer holds. The listing's message is
@@ -3109,9 +3112,10 @@ neighbor's received view).
 RPCs, `page_size = 0` preserves the legacy behavior and returns the full
 filtered FIB status snapshot. The bounded family reads are described in
 [Bounded VPN, labeled, RTC, BGP-LS and EVPN best pages](#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages).
-`ListFlowSpecRoutes` pages like those family reads when `page_size > 0`; as
-with `ListFibRoutes`, `page_size = 0` returns the whole view (see
-[Paging FlowSpec listings](#paging-flowspec-listings)).
+`ListFlowSpecRoutes` uses **version-fenced** pages when `page_size > 0`,
+unlike the live walks of the reflected families. On `ABORTED`, discard the
+partial listing and start again. With `page_size = 0` it returns the whole
+view (see [Paging FlowSpec listings](#paging-flowspec-listings)).
 `ListBlackholeDiscards` does not support pagination.
 
 On `ListRoutesRequest`, `community_filter` matches any listed standard community, encoded as an unsigned 32-bit value (`65001:100` is `65001 × 65536 + 100`). Zero matches community `0:0`; it does not disable the filter. `large_community_filter` matches any listed canonical `global_admin:local_data1:local_data2` string (three decimal `uint32` values, no signs, spaces or leading zeros except `0`). Malformed or noncanonical entries never match and do not cause an RPC error; a nonempty list with no valid entries matches no routes. An empty list disables its filter. If both lists are set, the route must match both; order and duplicates do not matter.
@@ -4786,8 +4790,7 @@ Optional fields: `as_path`, `origin`, `local_pref`, `med`, `communities`, `exten
 The `prefix` and `next_hop` fields accept both IPv4 and IPv6 addresses. Prefix
 length is validated against the address family (max 32 for IPv4, 128 for IPv6).
 Host bits are masked without an error: `198.51.100.1` with length 24 becomes
-`198.51.100.0/24`. The delete RPCs, FlowSpec prefixes, EVPN Type 5 prefixes and
-the prefix filters of listings, explains and `WatchEvents` do the same.
+`198.51.100.0/24`. The delete RPCs, FlowSpec prefixes, EVPN Type 5 prefixes and the prefix filters of listings, unicast explains and `WatchEvents` do the same.
 `ExplainEvpnRoute` refuses host bits with `INVALID_ARGUMENT`.
 An IPv4 prefix takes either next-hop family (RFC 8950). An IPv6 prefix requires
 an IPv6 next hop; an IPv4 `next_hop` is rejected with `INVALID_ARGUMENT`.
@@ -5353,11 +5356,11 @@ lag from the deadline, and counts it in
 | `owner` | 1-64 bytes of `[A-Za-z0-9._-]`, else `INVALID_ARGUMENT` |
 | `lease_seconds` | 5-3600, else `INVALID_ARGUMENT` |
 | Leased add, owner has a live lease | Joins it; the deadline becomes `max(current, now + lease_seconds)` and never moves earlier |
-| Leased add, no live lease | Starts a new generation; at most 64 live owners, else `RESOURCE_EXHAUSTED` (`LEASE_OWNER_LIMIT`) |
+| Leased add, no live lease | Starts a new generation; at most 64 live owners across both namespaces (`X` and `guarded:X` use two slots), else `RESOURCE_EXHAUSTED` (`LEASE_OWNER_LIMIT`) |
 | Leased add of a key the owner does not hold | At most 16,384 keys per owner, unicast and FlowSpec together, else `RESOURCE_EXHAUSTED` (`LEASE_KEY_LIMIT`); keys awaiting expiry still count |
 | `RenewLease(owner, generation, lease_seconds)` | Sets the deadline to exactly `now + lease_seconds`, which may shorten it; `FAILED_PRECONDITION` (`GENERATION_NOT_LIVE`) unless `generation` is the owner's live lease |
 | Leased add on a key held by another owner | `FAILED_PRECONDITION` (`OWNER_MISMATCH`) |
-| Leased add on a key held by no owner | `FAILED_PRECONDITION` (`KEY_UNOWNED`); delete the unowned entry first, or add under another `path_id` |
+| Leased add on a key held by no owner | `FAILED_PRECONDITION` (`KEY_UNOWNED`); delete the unowned entry first or, for unicast, add under another `path_id` |
 | Unowned add on an owned key | `FAILED_PRECONDITION` (`OWNER_MISMATCH`) |
 | `DeletePath`/`DeleteFlowSpec` | `owner` must match the entry (`""` for unowned) unless `override_owner` is set, else `FAILED_PRECONDITION`: `OWNER_MISMATCH` when an owner holds the entry, `KEY_UNOWNED` when an owner is named but the entry is unowned |
 
@@ -5379,8 +5382,10 @@ both `incarnation` and `sequence` must match, and neither alone orders or
 identifies a generation. `incarnation` is a random `fixed64` and `sequence`
 a `uint64`, so proto JSON (for example grpcurl output) renders both as
 strings, such as `{"incarnation": "3238451053446743976", "sequence": "1"}`;
-keep them as strings rather than parsing them into floating-point numbers.
-Renew well inside the lease, for example every third of it.
+keep them as strings rather than parsing them into floating-point numbers. In `rbgp rib` JSON
+lines, `route.lease.generation.incarnation` is a string but `sequence` is a
+number. Use a parser that preserves 64-bit integers. Renew well inside the
+lease, for example every third of it.
 `RenewLease` is served from the lease table and never waits behind RIB work.
 
 A leased add whose outcome is unknown, such as a deadline, a lost connection
@@ -5807,6 +5812,9 @@ components and packet length, 63 for DSCP, and 1048575 for the IPv6 Flow
 Label. A fragment value may set only DF (`0x01`, IPv4 only), IsF (`0x02`),
 FF (`0x04`) and LF (`0x08`). These checks apply to global and VPN
 adds, deletes and export-disposition queries.
+These checks do not establish that a packet can match the whole rule.
+For example, the API accepts a port and an ICMP type in the same rule.
+Use separate rules for those protocols.
 
 #### FlowSpec injection contract
 
@@ -5837,9 +5845,10 @@ again.
 Graceful Restart selection deferral after a planned restart does not hold a
 local rule, leased or not
 ([ADR-0141 amendment](../adr/0141-injection-owner-lease.md#amendment-injected-flowspec-skips-selection-deferral-2026-10-26)).
-While deferral holds the FlowSpec family, only local rules are selection
-candidates: a re-injected rule is selected and sent to Established peers at
-once, and a peer whose session comes up later gets it in its initial table.
+While deferral holds the FlowSpec family, only local rules can win a new
+selection. A re-injected rule goes through export policy and outbound
+admission without waiting for release, including on a later peer's initial
+table.
 Rules received from peers wait for the deferral to release, except that a rule
 already advertised when the deferral started stays while its source has it and
 the peer may have it. The family's End-of-RIB also waits, so a Graceful Restart

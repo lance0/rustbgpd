@@ -302,16 +302,18 @@ rbgp policy test "$STATE/candidate/policy/client-as4242-1.rpol" \
 ```
 
 The `rejected` total counts candidate rejections among retained post-policy
-routes; the list is capped at 20 samples. This is a read-only, single-policy
+routes. This example requests up to 20 samples. `--show-rejected` accepts
+0 through 1000 and defaults to 0 (no list). This is a read-only, single-policy
 view for one member. See the [dry-run scope](../reference/rpol-language.md#live-rib-policy-dry-runs)
 before using it to judge a refresh.
 For an IRR-only refresh where member prefix or origin lists change while the
 member roster and config text remain identical, the diff flags the uncompared
 datasets and omits `No changes.`; SIGHUP re-reads the updated dataset files
-on disk and applies the new filters as a generation. The exit code is still
-`0` for such a refresh, so a cron must not gate `rbgp reload` on the
-diff's exit code when datasets are declared; reload on every rendered refresh,
-as the block above does.
+on disk and applies the new filters as a generation. With identical paths,
+the diff exits `0` even if the dataset contents changed. In this recipe the
+separate candidate directory changes the paths, so the diff can exit `1`
+even when the contents match. Do not use either result to decide whether
+the data changed. Reload on every successful rendered refresh, as above.
 
 Without a reachable daemon, `rustbgpd --diff` prints the same report offline.
 It reads `/etc/rustbgpd/config.toml` as the current side and resolves each

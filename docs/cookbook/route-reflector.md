@@ -73,8 +73,7 @@ path = "/var/lib/rustbgpd/grpc.sock"
 # with a positive stale time for that family.
 #
 # send_hold_time (RFC 9687) is on by default at max(480, 2 × hold_time):
-# a client that stops draining its TCP socket is torn down instead of
-# silently wedging the shared writer.
+# a write that takes longer closes that client's session.
 [peer_groups.rr-clients]
 hold_time = 90
 families = ["ipv4_unicast", "ipv6_unicast"]
@@ -538,7 +537,9 @@ already marked `LLGR_STALE`, check the
 [LLGR forwarding bit](../reference/configuration.md#long-lived-graceful-restart-rfc-9494)
 instead. See also [legacy-family limitations](../reference/known-issues.md).
 
-**A client session drops with a send-hold NOTIFICATION.** The client
-stopped reading its socket for `send_hold_time` seconds (RFC 9687) —
-that is the protection working; investigate the client. Tune per peer
-group if your clients legitimately stall longer.
+**A client session drops with local error 8/0.** A write did not finish
+within `send_hold_time`. The reflector closes the connection **without**
+sending a NOTIFICATION. Check the client's read rate and the path to it.
+Tune `send_hold_time` on the peer group if clients legitimately stall longer.
+If you change the timeout, plan for a session reset on reload. See
+[Send Hold Timer](../reference/rfc-notes.md#rfc-9687--send-hold-timer).

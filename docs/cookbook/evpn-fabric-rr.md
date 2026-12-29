@@ -40,8 +40,8 @@ Its compatibility promise covers the per-peer views
 `rbgp evpn advertised PEER --route-type N` for N in 1–5, their `--json` page,
 and the named RIB, loop, discard and restart metrics; see the
 [EVPN reflector boundary](../reference/v1-stable-contract.md#evpn-route-reflector-boundary).
-The whole-table `rbgp evpn` listings under Verify and the EVPN event stream
-remain useful but alpha.
+Unfiltered and whole-table listings, `rbgp evpn explain` and the EVPN
+event stream remain alpha.
 
 ## Config
 
@@ -137,9 +137,9 @@ Two things that look odd but are correct:
   route identity ([ADR-0092](../adr/0092-evpn-vlan-aware-bundle-service.md));
   the RR keys and reflects them separately, tag-verbatim, and a
   single-tag withdraw removes exactly that entry (M82).
-- **Attributes pass through untouched.** RD, label/VNI, next-hop, RTs,
-  MAC-mobility sequence numbers, ESI — the RR adds ORIGINATOR_ID and
-  CLUSTER_LIST per RFC 4456 and changes nothing else. DF election,
+- **Reflection without policy rewrites** preserves RD, label/VNI, next hop,
+  RTs, MAC mobility sequence and ESI. The RR adds ORIGINATOR_ID and
+  CLUSTER_LIST per RFC 4456. LLGR can also mark a path stale. DF election,
   ARP/ND suppression, and mobility sequencing are the VTEPs' business.
 
 ## Watch

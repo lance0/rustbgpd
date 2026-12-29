@@ -216,8 +216,9 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - The Adj-RIB-In holds routes that passed import policy. RFC 7947 §2.1
   describes a pre-policy view of all client routes. Optional rejection
   retention is bounded and does not turn the accepted table into that view.
-- The decoder drops unknown optional non-transitive attributes even on
-  client sessions. Other clients do not receive them, contrary to the
+- The decoder drops unknown and unparsed assigned optional non-transitive
+  attributes (including AIGP) even on client sessions. Other clients do
+  not receive them, contrary to the
   recommendation in §2.2. This is separate from preserving non-transitive
   Extended Communities inside the recognized type 16 attribute.
 
@@ -290,8 +291,8 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   `config_epoch = 1 | 2` key alongside a lossless record of whether
   `ebgp_requires_policy` was written at all. Epoch 1 pins the legacy
   permit-all default; epoch 2 activates the RFC-aligned default for the
-  omitted boolean. A config that states neither resolves to `LegacyOmission`
-  and raises the
+  omitted boolean. Omitting `ebgp_requires_policy` with epoch 1, whether
+  explicit or implicit, resolves to `LegacyOmission` and raises the
   `rfc8212_secure_default_ready` advisory: `rustbgpd --check` warns and exits
   0, `--check --strict` exits 1. `rustbgpd --migrate-config
   pin-legacy|prepare-secure --offline` performs the in-place move to an
@@ -805,8 +806,9 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 ## AS_PATH Element Ceiling (`max_as_path_length`)
 
 - `[global] max_as_path_length` (default 750, `0` disables) bounds the
-  number of AS numbers accepted in a received `AS_PATH`, counted across every
-  segment with prepends and `AS_SET` members included. A longer path carrying
+  number of AS numbers accepted in a received `AS_PATH`, including prepends.
+  Disabling the ceiling does not lift the separate RFC 9774 prohibition
+  on `AS_SET` and `AS_CONFED_SET`. A longer path carrying
   reachable NLRI is treat-as-withdraw through the RFC 7606 validation path
   (subcode 11): its routes are withdrawn, the session stays Established, and
   `bgp_update_malformed_total{disposition="treat_as_withdraw"}` increments.
@@ -1255,7 +1257,8 @@ Interpretation decisions:
 - The [Lean best-path model](../../formal/bestpath/README.md) states the
   unicast, VPN and labeled-unicast order, proves that selection among
   candidates with distinct endpoints or path identifiers does not depend on
-  arrival order, and replays its cases through the RIB. It is not a CI gate.
+  arrival order, and replays its cases through the RIB. CI runs the model
+  weekly, not on pull requests.
 
 ---
 
@@ -1273,7 +1276,8 @@ negotiate the extension; duplicate valid copies are idempotent.
   `neighbor X capability link-local` is also a per-neighbor opt-in that is off
   by default. Both peers must advertise it. Each new OPEN computes the
   negotiated state anew.
-- Negotiated IPv4 and IPv6 unicast use a 16-byte link-local-only next hop.
+- With capability 77 negotiated, IPv4 and IPv6 unicast can use a 16-byte
+  link-local-only next hop.
   IPv4 additionally requires Extended Next Hop negotiation. Without capability
   77 the existing scoped IPv4 32-byte legacy encoding remains; IPv6 retains
   its global-next-hop requirement. Global-only and global-plus-link-local
@@ -1510,14 +1514,16 @@ every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family
 
 - For IPv6 unicast, ordinary eBGP uses `local_ipv6_nexthop` when set,
   otherwise the socket's local IPv6 address. Without a usable address it
-  withholds the route. Configure `local_ipv6_nexthop` for IPv4 transport.
+  withholds the entire IPv6 unicast family from export and increments
+  `bgp_export_family_suppressed_total` once at establishment. Set
+  `local_ipv6_nexthop` on reload to restore export over IPv4 transport.
 - iBGP and transparent route-server export keep the route's next hop by
   default. Next-hop self uses the same local address selection as eBGP
   and withholds the route if no local address is usable. A scoped
   link-local session can use its local address when both sides negotiate
   Link-Local Next Hop.
-- An explicit IPv6 export-policy next hop takes precedence in either
-  case. An unspecified next hop cannot go on the wire. The
+- For a family available for export, an explicit IPv6 export-policy next
+  hop takes precedence. An unspecified next hop cannot go on the wire. The
   [link-local scope rules](#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06)
   still apply.
 
@@ -1847,8 +1853,9 @@ removals change selection; clearing the flag on a surviving route does not
 move its rank. If all families have received EoR, GR completes and state is
 cleaned up.
 
-**Timer expiry:** Remaining stale routes are swept as withdrawals. GR
-state is cleaned up. `bgp_gr_timer_expired_total` metric incremented.
+**Timer expiry:** At GR expiry, eligible routes enter LLGR. The other
+stale routes are withdrawn. The final LLGR sweep does not count as a
+second GR expiry.
 The GR, LLGR, enhanced route refresh window and selection-deferral timers
 fire after only the updates already queued when the deadline was first seen
 due (and the route batches they started); updates that arrive later cannot
@@ -1883,7 +1890,8 @@ before that window ends (see §4.1 above).
 - `bgp_gr_stale_routes` — gauge per peer, updated on GR entry, per-family
   EoR, and completion/expiry. It counts every route held for retention,
   GR-stale or LLGR-stale.
-- `bgp_gr_timer_expired_total` — counter, incremented on timer expiry
+- `bgp_gr_timer_expired_total` — counter, incremented at GR expiry even
+  when some routes enter LLGR
 - `bgp_gr_eor_grace_released_total{peer,reason}` — counter, incremented with
   `reason="deadline"` when a planned-restart End-of-RIB grace window reaches
   its deadline, or `reason="replay_complete"` when every controller in
@@ -1932,8 +1940,10 @@ does not itself authorize one.
 
 While selection is deferred, only eligible local RTBH candidates participate
 in ordinary best path, Add-Path, ORR and per-client best selection, including initial
-tables, dirty resyncs and explanations. Received candidates remain retained
-and ineligible. Existing export and admission checks still apply. Delete or
+tables, dirty resyncs and explanations. No new received path can win, but
+[a path selected before the hold](known-issues.md#open-issues) can stay best
+even after withdrawal. Received candidates remain retained but do not compete.
+Existing export and admission checks still apply. Delete or
 expiry withdraws local intent without selecting a received fallback. When
 selection becomes available, normal competition resumes, including staged
 collision failback while completion markers remain held. End-of-RIB remains
@@ -2283,8 +2293,8 @@ separate from control-plane-only families advertising F=1.
 
 ## RFC 4360 — Extended Communities
 
-- Type code 16. Two-octet AS (subtypes 0x02 RT, 0x03 RO) and four-octet
-  AS (subtypes 0x02 RT, 0x03 RO) encodings.
+- Attribute type 16 supports two-octet AS, IPv4-address-specific and
+  four-octet AS encodings for RT (subtype 0x02) and RO (subtype 0x03).
 - RFC 4360 §2 compares all eight octets for equality. The wire codec
   preserves distinct encodings. Policy matching and removal compare
   Route Targets and Route Origins by kind and administrator values, so
@@ -2406,9 +2416,11 @@ locally to retained path identities per
 prefix (per RD + prefix for VPN) for every negotiated Add-Path receive family:
 IPv4/IPv6 unicast, VPNv4/VPNv6 and IPv4/IPv6 labeled unicast. With
 `receive_max` unset or 0, nothing is advertised and a default local cap of
-1024 paths per prefix applies. `max_prefix_action = "warning"` admits excess
-IDs only below `max(receive_max, 1024)` and withholds them at that ceiling;
-`"block"` and `"shutdown"` act at the cap. Rejected identities count only when the
+1024 paths per prefix applies. Excess IDs are withheld without closing the
+session, regardless of `max_prefix_action`. With a nonzero `receive_max`,
+`"warning"` admits excess IDs only below `max(receive_max, 1024)` and
+withholds them at that ceiling. `"block"` and `"shutdown"` act at the
+configured cap. Rejected identities count only when the
 family's received-prefix bound already enables their tracking. This local
 cap is defensive; the draft places the sender-side obligation on the peer.
 If this local cap shuts down a session, Cease/1 carries no optional RFC 4486
@@ -2464,9 +2476,10 @@ or finite.
   (`rde_get_mp_nexthop`, `rde_update_dispatch`). Earlier rustbgpd releases
   sent both forms. FRR 10.3.1 source sends every IPv4 withdrawal in
   `MP_UNREACH_NLRI` once Extended Next Hop is negotiated, which the same
-  OpenBGPD check rejects. A scoped link-local (unnumbered) session keeps the MP
-  form for all IPv4 routes and withdrawals, because receivers there ignore
-  IPv4 body NLRI.
+  OpenBGPD check rejects. On a scoped link-local session with Extended
+  Next Hop, all IPv4 unicast routes and withdrawals use MP encoding because
+  receivers there ignore IPv4 body NLRI. Without that negotiation, rustbgpd
+  withholds IPv4 unicast export (`ipv4_requires_extended_next_hop`).
 - When rustbgpd advertises its own address for IPv4 unicast (§5), it uses
   the local IPv4 socket address on IPv4 transport when that address is a
   valid BGP next hop; otherwise it uses `local_ipv6_nexthop`. On IPv6
@@ -2695,10 +2708,12 @@ or finite.
   per Section 4, at least the routes dropped by ROV, so new RPKI data is
   evaluated without asking neighbors for Route Refresh.
 - **Default: deviation.** `[rpki] local_revalidation` defaults to `false`. A
-  changed VRP or ASPA snapshot then sends inbound Route Refresh for every
-  negotiated family to each Established peer whose import policy matches
-  validation state, and routes dropped by validation are recovered only by
-  that replay.
+  changed VRP or ASPA snapshot normally triggers inbound Route Refresh
+  for every negotiated receive family on Established sessions whose import
+  policy matches that state. Without replay, a rejected route must wait for a
+  new announcement. A session with complete
+  [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy)
+  input can replay unicast locally even with `local_revalidation` off.
 - **Opt-in: conforming for IPv4/IPv6 unicast within the retention limits below.** With
   `local_revalidation = true` (one global control, as Section 4 requires),
   sessions with a validation-dependent import policy keep their pre-policy
@@ -2714,9 +2729,10 @@ or finite.
   warning). When retention starts mid-session, it falls back the same way
   until an enhanced Route Refresh (RFC 7313) has replayed every negotiated
   unicast family. A pending import-policy refresh also forces a fallback.
-  FlowSpec routes are not retained, so negotiated FlowSpec families
-  keep Route Refresh on a VRP change. IRR and other dataset swaps are outside
-  RFC 9324 and keep Route Refresh.
+  Global FlowSpec still needs Route Refresh on a VRP change. VPN FlowSpec
+  is origination-only and never requested. IRR and other dataset swaps
+  are outside RFC 9324 and use Route Refresh unless `retain_pre_policy`
+  supplies the unicast input.
 - ASPA: the normative MUSTs in Sections 4 and 5 name ROV. ASPA appears in
   Section 3 and in Section 4's ordering requirement as a future RPKI-based
   policy; the ASPA verification draft (Section 5.7 of -34) points to
@@ -2748,8 +2764,10 @@ or finite.
   Flow Label uses the existing minimal numeric width to preserve the ability
   to re-encode a legal 4095-octet received rule; RFC 8956 recommends four
   octets but does not require them.
-- 13 match component types (destination/source prefix, protocol, ports,
-  ICMP, TCP flags, packet length, DSCP, fragment, flow label).
+- Both families support component types 1–12 (destination/source prefix,
+  protocol, ports, ICMP, TCP flags, packet length, DSCP and fragment).
+  Only IPv6 supports type 13 (Flow Label). See the
+  [component and length limits](known-issues.md#limitations-by-design-not-bugs).
 - Actions via extended communities: traffic-rate, traffic-action,
   traffic-marking, redirect.
 - Typed byte- and packet-rate actions appear as zero in typed views for
@@ -3062,10 +3080,10 @@ or finite.
 
 ## RFC 9687 — Send Hold Timer
 
-- A peer that stops draining its TCP socket can no longer wedge a
-  session forever: each `write_all + flush` in the per-peer writer task
-  is bounded by the configured `SendHoldTime`
-  (`crates/transport/src/session/writer.rs`).
+- With `send_hold_time` enabled, the session's per-peer writer task must
+  complete each `write_all + flush` within that interval. Partial progress does
+  not restart the deadline. Setting it to zero leaves a separate
+  [queue admission deadline](operations.md#slow-peers-detection-and-isolation).
 - **Detection shape (documented deviation from §4.3's letter):** the
   RFC models a free-running timer restarted on every sent message; we
   run a per-write deadline that only ticks while a write is pending.
@@ -3154,15 +3172,12 @@ or finite.
   head (sticky preserved against displacement by non-sticky; higher sequence
   wins) before the standard BGP preference chain. Absence of the MAC Mobility
   community → `(sticky=false, seq=0)` per §7.7.
-- **Route reflection:** RFC 4456 rules (`ORIGINATOR_ID`, `CLUSTER_LIST`,
-  split-horizon) reuse the existing unicast `should_suppress_ibgp_inner`
-  via a synthetic `Route` probe — no EVPN-specific reflection logic.
-  Split horizon is keyed on the **source peer**, not the route's
-  next-hop, so a reflector with one client behind a NAT or a different
-  loopback still suppresses correctly. AS_PATH and RR cluster-loop
-  branches emit a proper EVPN withdrawal toward the looping peer
-  (rather than silently dropping the route in the Adj-RIB-Out), so a
-  client that previously received the route observes a clean retract.
+- **Route reflection:** RFC 4456 split horizon uses the **source peer**,
+  not the route's next hop. On an AS_PATH, originator or cluster loop,
+  rustbgpd treats the incoming announcements as withdrawals **from**
+  that peer. It selects again and sends affected peers the replacement
+  or a withdrawal. It does not send the withdrawal back to the sender
+  as a loop response.
 - **Best-path tie-break:** the EVPN best-path chain runs the least-preferred
   stale tier (see Stale Ranking Placement above), then the Type 2 MAC
   Mobility head, then the same ordering as the unicast decision process:
@@ -3178,19 +3193,16 @@ or finite.
   order, and every family ranks a locally originated route ahead of
   every received route at the identifier step: a locally originated VTEP
   route carries an injection placeholder, not a BGP Identifier.
-- **Initial dump on session up:** when an iBGP EVPN session reaches
-  Established, the existing Adj-RIB-In is replayed to the new peer
-  through the same Adj-RIB-Out path that handles steady-state
-  reflection — no separate "fast-path" code that could skip RFC 4456
-  attribute attachment. EoR is emitted per family after the dump.
-- **Enhanced Route Refresh tracking** (RFC 7313): `refresh_stale_evpn`
-  records EVPN keys present in Adj-RIB-In at BoRR time; any key not
-  re-advertised before EoRR is withdrawn at sweep, mirroring the
-  unicast `refresh_stale` path.
-- **Max-prefix accounting** counts EVPN keys alongside unicast
-  prefixes in the per-peer prefix counter, so `max_prefixes` triggers
-  Cease/1 (Maximum Number of Prefixes Reached) when a misbehaving
-  VTEP floods Type 2 routes.
+- **Initial dump on session up:** a new iBGP EVPN peer receives selected
+  Loc-RIB routes that pass reflection and export checks, not every path in
+  Adj-RIB-In. End-of-RIB follows the dump for that family.
+- **Enhanced Route Refresh** (RFC 7313): at BoRR the receiver records live
+  EVPN keys, excluding GR- and LLGR-stale paths. It sweeps recorded keys
+  not re-advertised by EoRR.
+- **Max-prefix accounting:** EVPN keys count toward the aggregate
+  `max_prefixes` alongside unicast prefixes. With the default `shutdown`
+  action, exceeding that limit triggers Cease/1. Set `max_prefixes_l2vpn_evpn`
+  for a separate EVPN limit.
 - **Policy context:** EVPN routes expose attributes, communities, RTs,
   and route type to import and export policy. Type 5 supplies its actual
   IP prefix in `RouteContext`; Types 1–4 use `prefix: None`, so prefix
@@ -3650,8 +3662,9 @@ receipts remain scoped to their original route types.
 - **RFC 7947 §2.2.4:** `route_server_client` export is exempt and preserves
   transitive and non-transitive Communities. iBGP also preserves them because
   it crosses no AS boundary.
-- The shared classic-unicast and MP attribute-preparation paths apply the same
-  rule. Mixed attributes retain their normal or Partial form with only the
+- Classic and MP export apply the rule to both Extended Communities (type 16)
+  and IPv6 Extended Communities (type 25). Mixed attributes retain their
+  normal or Partial form with only the
   transitive values; an attribute with no remaining values is omitted.
 - This is send-side behavior only. Inbound decoding, retained attributes, and
   export-policy semantics are unchanged.
@@ -3691,6 +3704,7 @@ through as opaque u64):
 | 0x06 / 0x01 | ESI Label | (single_active: bool, label: u32) |
 | 0x06 / 0x02 | ES-Import RT | 6-byte MAC target |
 | 0x06 / 0x03 | Router MAC | 6-byte MAC |
+| 0x06 / 0x06 | DF Election | Algorithm ID, capabilities and optional preference (RFC 8584, RFC 9785) |
 
 - RFC 8214 Layer 2 Attributes (Type 0x06 / Subtype 0x04) deferred —
   encoding is complex and not needed for Phase 1 RR flow.

@@ -90,11 +90,11 @@ out of alpha.
   `[[dynamic_neighbors]]` ranges do not accept attachments, and an attached
   neighbor leaves update-group sharing. See
   [Conditional advertisements](configuration.md#conditional-advertisements).
-- RPKI and ASPA validation protect nothing by default. The states are
-  computed and shown, and an Invalid route is accepted, selected and advertised
-  until a policy or `[rpki] rank_by_validation` acts on them; see
-  [validation states](configuration.md#validation-states). ASPA Invalid routes
-  are not excluded by default as the ASPA draft recommends; see
+- RPKI and ASPA validation do not exclude Invalid routes by default,
+  even though the ASPA draft recommends exclusion. The optional
+  [`rank_by_validation`](configuration.md#validation-states) changes
+  preference only. An Invalid path can still win and reach clients.
+  Reject Invalid routes in import policy to keep them out. See
   [ASPA conformance](aspa-conformance.md).
 - Unlike FRR 10.7.1 and GoBGP 4.12.0, rustbgpd gives no preference to the
   older external path (RFC 5004), so a new path with a lower effective
