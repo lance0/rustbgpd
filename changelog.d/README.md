@@ -24,6 +24,9 @@ deletes the consumed files. The published changelog stays an ordinary reviewed
   `### Added`, `### Changed`, `### Removed`, `### Fixed`,
   `### Documentation`, or `### Upgrade notes`. One category per file; a change
   that needs two categories uses two files.
+- `### Upgrade notes` comes first in a new release. It can start with a
+  Markdown table (use leading and trailing `|` on every row). Use `####`
+  and `#####` headings to group the bullets and link to them from the table.
 - Every other non-blank line is a `- ` bullet or a two-space-indented
   continuation line. Bullets are copied byte-for-byte apart from the link
   rewrite below, so wrap them at the width `CHANGELOG.md` uses.
