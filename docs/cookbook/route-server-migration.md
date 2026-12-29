@@ -39,7 +39,8 @@ rbgp diff advertised --neighbor 198.51.100.2 --against bird-member.ndjson
 ```
 
 The importer covers local AS, router-id, neighbors (address, remote AS,
-description), peer groups, address families, hold timers, max-prefix
+description), route reflector clients and cluster ID, peer groups,
+address families, hold timers, max-prefix
 limits and closest actions (BIRD `block`/`warn`/`disable` and FRR
 `warning-only`; BIRD `restart`, other trailing limit options, and
 conflicting per-family actions emit a review warning), and
@@ -63,6 +64,10 @@ not that neighbors will receive the same routes.
   non-local AS, not just the one currently connected. Use a number to pin
   the peer. Write AS numbers in decimal, not dotted notation. The importer
   does not create dynamic ranges or separate BGP instances for VRFs.
+  It also carries over graceful restart and the VPN, labeled unicast and
+  EVPN families. FRR sets `route-reflector-client` per family, rustbgpd per
+  neighbor: if the families of a neighbor differ, the importer leaves
+  `route_reflector_client` off and reports it.
 - **BIRD:** the importer resolves earlier `define` statements with simple
   names and literal decimal AS numbers or IP addresses in `router id`,
   `local ... as` and `neighbor ... as`. It does not evaluate expressions
@@ -75,6 +80,9 @@ not that neighbors will receive the same routes.
   an integer, not a quoted string. Translate `defined-sets`,
   `policy-definitions` and `apply-policy` together, including the default
   action. An omitted iBGP import filter can admit routes you used to reject.
+- **BIRD and GoBGP reflectors:** both set the cluster ID per client, with
+  the router ID as the default. rustbgpd has one `[global] cluster_id`; the
+  importer reports clients that need another value.
 
 Check the source address before bringing up a session. FRR `update-source`,
 BIRD `local ADDRESS` and GoBGP `transport.config.local-address` are
@@ -116,7 +124,7 @@ rustbgpd permits otherwise eligible iBGP routes without an export policy.
 
 Compare the winning path and next hop, not just the prefix count.
 rustbgpd compares MED across neighboring ASes by default, unlike all three
-sources. It does not use BIRD's IGP cost or FRR's and GoBGP's preference
+sources. It does not use BIRD's or FRR's IGP cost, or FRR's and GoBGP's preference
 for older external paths. On a shared link, BIRD and FRR can keep a
 third-party next hop where ordinary rustbgpd eBGP rewrites it to self.
 GoBGP also avoids sending paths containing the destination AS; check

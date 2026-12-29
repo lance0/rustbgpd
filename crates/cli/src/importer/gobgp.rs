@@ -292,6 +292,8 @@ struct Session {
     address: Option<String>,
     group_name: Option<String>,
     remote_asn: Option<u32>,
+    route_reflector_client: Option<bool>,
+    cluster_id: Option<String>,
     graceful_restart: Option<bool>,
     description: Option<String>,
     peer_group: Option<String>,
@@ -372,16 +374,13 @@ fn session(
                 &format!("{label}: apply-policy"),
                 RPOL_GUIDANCE,
             ),
-            role @ ("route-reflector" | "route-server") => skip_key(
+            "route-reflector" => route_reflector(model, source, label, val, &mut s),
+            "route-server" => skip_key(
                 model,
                 source,
-                &format!("[{header}.{role}"),
-                &format!("{label}: {role}"),
-                if role == "route-reflector" {
-                    super::RR_GUIDANCE
-                } else {
-                    super::RS_GUIDANCE
-                },
+                &format!("[{header}.route-server"),
+                &format!("{label}: route-server"),
+                super::RS_GUIDANCE,
             ),
             other => skip_key(
                 model,
@@ -479,6 +478,46 @@ fn session_config(
                 &format!("{label}: config.{other}"),
                 GENERIC_GUIDANCE,
             ),
+        }
+    }
+}
+
+fn route_reflector(
+    model: &mut Model,
+    source: &str,
+    label: &str,
+    value: &toml::Value,
+    s: &mut Session,
+) {
+    let label = format!("{label}: route-reflector");
+    let dropped = "dropped — set route_reflector_client and [global] cluster_id by hand";
+    let Some(table) = value.as_table() else {
+        return warn_wrong_type(model, &label, value, "a table", dropped);
+    };
+    for (section, val) in table {
+        let field = format!("{label}.{section}");
+        if section != "config" {
+            skip_key(model, source, section, &field, GENERIC_GUIDANCE);
+            continue;
+        }
+        let Some(config) = val.as_table() else {
+            warn_wrong_type(model, &field, val, "a table", dropped);
+            continue;
+        };
+        for (key, val) in config {
+            let field = format!("{field}.{key}");
+            match key.as_str() {
+                "route-reflector-client" => {
+                    s.route_reflector_client = val.as_bool();
+                    if s.route_reflector_client.is_none() {
+                        warn_wrong_type(model, &field, val, "a boolean", dropped);
+                    }
+                }
+                "route-reflector-cluster-id" => {
+                    s.cluster_id = string_field(model, &field, val);
+                }
+                _ => skip_key(model, source, key, &field, GENERIC_GUIDANCE),
+            }
         }
     }
 }
@@ -823,6 +862,8 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         source_line: line_of(source, &address).unwrap_or(0),
         address,
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
+        route_reflector_client: s.route_reflector_client,
+        cluster_id: s.cluster_id,
         graceful_restart: s.graceful_restart,
         bird_communities: super::bird::Communities::default(),
         description: s.description,
@@ -886,6 +927,8 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         name,
         parent_group: None,
         remote_asn: s.remote_asn.map(super::RemoteAsn::Number),
+        route_reflector_client: s.route_reflector_client,
+        cluster_id: s.cluster_id,
         graceful_restart: s.graceful_restart,
         bird_communities: super::bird::Communities::default(),
         hold_time: s.hold_time,

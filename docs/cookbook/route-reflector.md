@@ -249,13 +249,13 @@ standard best — fix the BGP-LS feed, not the client.
 
 ## Shadow trial
 
-If you start with an FRR or BIRD configuration, follow the
+If you start with an FRR, BIRD or GoBGP configuration, follow the
 [import instructions](route-server-migration.md#mechanical-import-bird-frr-and-gobgp).
-Even a file that passes `rustbgpd --check --strict` can have **no reflector
-clients**. Set `cluster_id` and `listen_addresses`, mark the clients with
-`route_reflector_client = true`, and leave the session to the other RR
-as a non-client. Restore the family list for each peer, including VPN,
-labeled unicast and RTC where needed. Check Add-Path in each direction.
+The importer carries over the cluster ID, the clients and, from FRR, the
+VPN, labeled unicast and EVPN families. Read its report, and check that
+each client has `route_reflector_client = true` while the session to the
+other RR does not. Set `listen_addresses`. Add RTC and Add-Path by hand
+where needed.
 
 Give the trial RR a separate loopback and router ID. Send it the same
 routes as the pair. Keep its routes out of the clients' forwarding tables:

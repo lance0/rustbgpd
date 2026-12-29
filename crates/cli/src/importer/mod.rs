@@ -41,8 +41,6 @@ pub const GENERIC_GUIDANCE: &str = "outside the structural subset; carry over by
 
 const DYNAMIC_GUIDANCE: &str = "declare [[dynamic_neighbors]] by hand. Copy any fixed peer-group \
     AS to remote_asn on the range; the imported group does not store it and 0 is a wildcard";
-const RR_GUIDANCE: &str = "review route_reflector_client on iBGP neighbors and [global] cluster_id \
-    by hand; the importer does not enable reflection";
 const RS_GUIDANCE: &str = "review route_server_client on eBGP neighbors by hand; the importer \
     does not enable transparent route serving. GoBGP relays control communities between clients; \
     set rs_control_communities = false for transparent relay";
@@ -85,10 +83,45 @@ pub struct Model {
     pub local_asn: Option<u32>,
     pub multipath_relax: bool,
     pub router_id: Option<String>,
+    pub cluster_id: Option<String>,
+    /// FRR's instance-wide graceful restart mode and timers. The timers have no
+    /// per-neighbor form there.
+    pub frr_gr_mode: Option<bool>,
+    pub gr_restart_time: Option<u16>,
+    pub gr_stale_routes_time: Option<u64>,
     pub groups: Vec<Group>,
     pub neighbors: Vec<Neighbor>,
     pub skips: Vec<Skip>,
     pub warnings: Vec<String>,
+}
+
+/// Normalize an IPv4 dotted-quad or 32-bit decimal cluster ID into IPv4 form.
+fn normalize_cluster_id(raw: &str) -> String {
+    raw.parse::<u32>().map_or_else(
+        |_| raw.to_owned(),
+        |id| std::net::Ipv4Addr::from(id).to_string(),
+    )
+}
+
+/// BIRD and `GoBGP` set the cluster ID per client, by default the router ID.
+/// rustbgpd has one for the daemon.
+fn resolve_cluster_id(model: &mut Model, clients: &[(String, Option<String>)]) {
+    model.cluster_id = clients.iter().find_map(|(_, id)| id.clone());
+    let Some(kept) = &model.cluster_id else {
+        return;
+    };
+    let others = clients
+        .iter()
+        .filter(|(_, id)| id.as_ref().or(model.router_id.as_ref()) != Some(kept))
+        .map(|(peer, id)| format!("{peer} {}", id.as_deref().unwrap_or("the router ID")))
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        model.warnings.push(format!(
+            "rustbgpd has one cluster ID for all clients; set to {kept}, but the source uses \
+             another for: {}. Choose the value of [global] cluster_id",
+            others.join(", ")
+        ));
+    }
 }
 
 /// Action taken when a peer's max-prefix limit is reached.
@@ -172,6 +205,8 @@ pub struct Group {
     /// rustbgpd has no group-level `remote_asn`, so this is resolved
     /// down onto member neighbors at emit time.
     pub remote_asn: Option<RemoteAsn>,
+    pub route_reflector_client: Option<bool>,
+    pub cluster_id: Option<String>,
     pub graceful_restart: Option<bool>,
     pub hold_time: Option<u16>,
     pub keepalive: Option<u32>,
@@ -197,6 +232,8 @@ pub struct Neighbor {
     /// 1-based source line the neighbor was declared on (0 = unknown).
     pub source_line: usize,
     pub remote_asn: Option<RemoteAsn>,
+    pub route_reflector_client: Option<bool>,
+    pub cluster_id: Option<String>,
     pub graceful_restart: Option<bool>,
     pub description: Option<String>,
     pub peer_group: Option<String>,
@@ -539,6 +576,7 @@ fn finish(
     // each to the skip list — a neighbor silently dropped would be a
     // lie, a neighbor emitted without a remote AS fails `--check`.
     let mut neighbors = Vec::new();
+    let mut clients = Vec::new();
     let mut seen_neighbor_addresses = std::collections::HashSet::new();
     for mut neighbor in std::mem::take(&mut model.neighbors) {
         let Ok(address) = neighbor.address.parse::<std::net::IpAddr>() else {
@@ -662,6 +700,26 @@ fn finish(
                     neighbor.address
                 ));
                 neighbor.bird_communities.rs_client = None;
+            }
+        }
+        if neighbor
+            .route_reflector_client
+            .or_else(|| group.and_then(|g| g.route_reflector_client))
+            == Some(true)
+        {
+            if neighbor.remote_asn == Some(RemoteAsn::Number(local_asn)) {
+                let id = neighbor
+                    .cluster_id
+                    .as_deref()
+                    .or_else(|| group.and_then(|g| g.cluster_id.as_deref()));
+                clients.push((neighbor.address.clone(), id.map(normalize_cluster_id)));
+            } else {
+                model.warnings.push(format!(
+                    "neighbor {}: only an iBGP neighbor can be a route reflector client; not \
+                     enabling route_reflector_client",
+                    neighbor.address
+                ));
+                neighbor.route_reflector_client = Some(false);
             }
         }
         if format == SourceFormat::Gobgp
@@ -802,6 +860,33 @@ fn finish(
             )),
         }
     }
+    model.cluster_id = model.cluster_id.as_deref().map(normalize_cluster_id);
+    if format != SourceFormat::Frr {
+        resolve_cluster_id(&mut model, &clients);
+    }
+    if let Some(cid) = &model.cluster_id
+        && cid.parse::<std::net::Ipv4Addr>().is_err()
+    {
+        model.warnings.push(format!(
+            "cluster_id {cid:?} is not a usable IPv4 address; emitted verbatim — \
+             `rustbgpd --check` rejects this config until it is corrected"
+        ));
+    }
+    for (key, value, max) in [
+        (
+            "gr_restart_time",
+            model.gr_restart_time.map(u64::from),
+            4095,
+        ),
+        ("gr_stale_routes_time", model.gr_stale_routes_time, 3600),
+    ] {
+        if let Some(value) = value.filter(|value| !(1..=max).contains(value)) {
+            model.warnings.push(format!(
+                "{key} {value} is outside 1..={max}; `rustbgpd --check` rejects it while \
+                 graceful restart is on"
+            ));
+        }
+    }
     for neighbor in &neighbors {
         if let Some(group) = &neighbor.peer_group
             && !model.groups.iter().any(|g| &g.name == group)
@@ -899,7 +984,7 @@ fn finish(
         // only iBGP neighbors is unaffected by it, so there is nothing to
         // gate on.
         ebgp_requires_policy: true,
-        defaults: default_notes(format, local_asn, &model.groups, &neighbors),
+        defaults: default_notes(format, local_asn, &model, !clients.is_empty(), &neighbors),
         warnings: model.warnings,
         skipped: model.skips,
         exit_code: 0,
@@ -939,9 +1024,11 @@ fn external_defaults(format: SourceFormat, notes: &mut Vec<&'static str>) {
 fn default_notes(
     format: SourceFormat,
     local_asn: u32,
-    groups: &[Group],
+    model: &Model,
+    reflector: bool,
     neighbors: &[Neighbor],
 ) -> Vec<&'static str> {
+    let groups = &model.groups;
     let internal = |n: &Neighbor| n.remote_asn == Some(RemoteAsn::Number(local_asn));
     let external = neighbors.iter().any(|n| !internal(n));
     let limits = groups
@@ -993,26 +1080,7 @@ fn default_notes(
                  (120s), omits LLGR and offers Extended Message. Review graceful_restart and llgr_stale_time.",
             );
         }
-        SourceFormat::Frr => {
-            notes.push(
-                "FRR can send a shared update back to its source; rustbgpd excludes the \
-                 sender. Account for split horizon when comparing advertised routes.",
-            );
-            notes.push(
-                "FRR offers helper-only GR and zero-time LLGR; rustbgpd lists GR families \
-                 (120s) and omits LLGR. Review graceful_restart and llgr_stale_time.",
-            );
-            notes.push(
-                "FRR offers Add-Path receive and Paths-Limit by default; rustbgpd offers neither. \
-                 Review receive = true in [neighbors.add_path] and receive_max.",
-            );
-            if limits {
-                notes.push(
-                    "FRR warns above 75% by default; rustbgpd has no early warning unless \
-                     max_prefix_warning_percent is set (at or above the threshold).",
-                );
-            }
-        }
+        SourceFormat::Frr => frr_default_notes(model, reflector, limits, &mut notes),
         SourceFormat::Gobgp => {
             if external {
                 notes.push(
@@ -1038,6 +1106,39 @@ fn default_notes(
     }
     open_defaults(format, &mut notes);
     notes
+}
+
+fn frr_default_notes(model: &Model, reflector: bool, limits: bool, notes: &mut Vec<&'static str>) {
+    if reflector {
+        notes.push(
+            "FRR withholds non-VPN routes with an unreachable next hop and compares IGP cost; \
+             rustbgpd does neither. Test the loss of an exit before cutover.",
+        );
+    }
+    notes.push(
+        "FRR can send a shared update back to its source; rustbgpd excludes the \
+         sender. Account for split horizon when comparing advertised routes.",
+    );
+    match model.frr_gr_mode {
+        None => notes.push(
+            "FRR offers helper-only GR and zero-time LLGR; rustbgpd lists GR families \
+             (120s) and omits LLGR. Review graceful_restart and llgr_stale_time.",
+        ),
+        Some(true) => {
+            notes.push("FRR offers zero-time LLGR; rustbgpd omits it. Review llgr_stale_time.");
+        }
+        Some(false) => {}
+    }
+    notes.push(
+        "FRR offers Add-Path receive and Paths-Limit by default; rustbgpd offers neither. \
+         Review receive = true in [neighbors.add_path] and receive_max.",
+    );
+    if limits {
+        notes.push(
+            "FRR warns above 75% by default; rustbgpd has no early warning unless \
+             max_prefix_warning_percent is set (at or above the threshold).",
+        );
+    }
 }
 
 fn open_defaults(format: SourceFormat, notes: &mut Vec<&'static str>) {
@@ -1111,6 +1212,8 @@ fn resolve_one_group_chain(
     visiting[idx] = false;
 
     let parent_remote_asn = groups[parent_idx].remote_asn;
+    let parent_rr = groups[parent_idx].route_reflector_client;
+    let parent_cluster_id = groups[parent_idx].cluster_id.clone();
     let parent_restart = groups[parent_idx].graceful_restart;
     let parent_communities = groups[parent_idx].bird_communities;
     let parent_hold = groups[parent_idx].hold_time;
@@ -1124,6 +1227,8 @@ fn resolve_one_group_chain(
     let parent_admin_reason = groups[parent_idx].admin_down_reason.clone();
 
     let child = &mut groups[idx];
+    child.route_reflector_client = child.route_reflector_client.or(parent_rr);
+    child.cluster_id = child.cluster_id.take().or(parent_cluster_id);
     child.graceful_restart = child.graceful_restart.or(parent_restart);
     child.bird_communities.inherit(parent_communities);
     if child.remote_asn.is_none() {
@@ -1595,6 +1700,15 @@ fn write_timers(out: &mut String, hold: Option<u16>, restart: Option<bool>) {
     }
 }
 
+fn write_gr_timers(out: &mut String, model: &Model) {
+    if let Some(restart_time) = model.gr_restart_time {
+        let _ = writeln!(out, "gr_restart_time = {restart_time}");
+    }
+    if let Some(stale_time) = model.gr_stale_routes_time {
+        let _ = writeln!(out, "gr_stale_routes_time = {stale_time}");
+    }
+}
+
 fn write_limits(
     out: &mut String,
     format: SourceFormat,
@@ -1652,6 +1766,9 @@ fn emit_toml(
         out.push_str("# PLACEHOLDER — the source carried no router-id; set a real one.\n");
     }
     let _ = writeln!(out, "router_id = \"{}\"", toml_escape(router_id));
+    if let Some(cid) = &model.cluster_id {
+        let _ = writeln!(out, "cluster_id = \"{}\"", toml_escape(cid));
+    }
     out.push_str("listen_port = 179\n");
     if model.multipath_relax {
         out.push_str("multipath_relax = true\n");
@@ -1675,6 +1792,10 @@ fn emit_toml(
             group.admin_down_reason.as_deref(),
         );
         write_timers(&mut out, group.hold_time, group.graceful_restart);
+        write_gr_timers(&mut out, model);
+        if let Some(rr) = group.route_reflector_client {
+            let _ = writeln!(out, "route_reflector_client = {rr}");
+        }
         if !group.omit_families {
             write_families(&mut out, &group.families);
         }
@@ -1691,51 +1812,64 @@ fn emit_toml(
     }
 
     for neighbor in neighbors {
-        let _ = write!(
-            out,
-            "\n[[neighbors]]\naddress = \"{}\"\nremote_asn = {}\n",
-            toml_escape(&neighbor.address),
-            neighbor.remote_asn.expect("resolved before emit"),
-        );
-        if let Some(description) = &neighbor.description {
-            let _ = writeln!(out, "description = \"{}\"", toml_escape(description));
-        }
-        if let Some(group) = &neighbor.peer_group {
-            let _ = writeln!(out, "peer_group = \"{}\"", toml_escape(group));
-        }
-        write_admin_down(
-            &mut out,
-            neighbor.admin_down,
-            neighbor.admin_down_reason.as_deref(),
-        );
-        write_timers(&mut out, neighbor.hold_time, neighbor.graceful_restart);
-        write_communities(&mut out, neighbor.bird_communities);
-        let group_ref = neighbor
-            .peer_group
-            .as_ref()
-            .and_then(|name| model.groups.iter().find(|g| &g.name == name));
-        write_families(&mut out, &neighbor.families);
-        if neighbor_omits_ipv4(neighbor, group_ref) {
-            out.push_str("disable_ipv4_unicast = true\n");
-        }
-        write_limits(
-            &mut out,
-            format,
-            neighbor.ipv4_limit.as_ref(),
-            neighbor.ipv6_limit.as_ref(),
-        );
-        let inherited_action = group_ref.and_then(|group| group.max_prefix_action);
-        write_max_prefix_action(
-            &mut out,
-            neighbor.max_prefix_action,
-            inherited_action,
-            group_ref.is_some(),
-        );
-        if neighbor.auth_present {
-            out.push_str(AUTH_COMMENT);
-        }
+        emit_neighbor(&mut out, format, model, neighbor);
     }
     out
+}
+
+fn emit_neighbor(out: &mut String, format: SourceFormat, model: &Model, neighbor: &Neighbor) {
+    let _ = write!(
+        out,
+        "\n[[neighbors]]\naddress = \"{}\"\nremote_asn = {}\n",
+        toml_escape(&neighbor.address),
+        neighbor.remote_asn.expect("resolved before emit"),
+    );
+    if let Some(description) = &neighbor.description {
+        let _ = writeln!(out, "description = \"{}\"", toml_escape(description));
+    }
+    if let Some(group) = &neighbor.peer_group {
+        let _ = writeln!(out, "peer_group = \"{}\"", toml_escape(group));
+    }
+    write_admin_down(
+        out,
+        neighbor.admin_down,
+        neighbor.admin_down_reason.as_deref(),
+    );
+    write_timers(out, neighbor.hold_time, neighbor.graceful_restart);
+    let group_ref = neighbor
+        .peer_group
+        .as_ref()
+        .and_then(|name| model.groups.iter().find(|g| &g.name == name));
+    if group_ref.is_none() {
+        write_gr_timers(out, model);
+    }
+    let inherited_rr = group_ref.and_then(|g| g.route_reflector_client);
+    if let Some(rr) = neighbor.route_reflector_client
+        && rr != inherited_rr.unwrap_or(false)
+    {
+        let _ = writeln!(out, "route_reflector_client = {rr}");
+    }
+    write_communities(out, neighbor.bird_communities);
+    write_families(out, &neighbor.families);
+    if neighbor_omits_ipv4(neighbor, group_ref) {
+        out.push_str("disable_ipv4_unicast = true\n");
+    }
+    write_limits(
+        out,
+        format,
+        neighbor.ipv4_limit.as_ref(),
+        neighbor.ipv6_limit.as_ref(),
+    );
+    let inherited_action = group_ref.and_then(|group| group.max_prefix_action);
+    write_max_prefix_action(
+        out,
+        neighbor.max_prefix_action,
+        inherited_action,
+        group_ref.is_some(),
+    );
+    if neighbor.auth_present {
+        out.push_str(AUTH_COMMENT);
+    }
 }
 
 fn neighbor_omits_ipv4(neighbor: &Neighbor, group: Option<&Group>) -> bool {
