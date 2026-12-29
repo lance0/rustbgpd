@@ -183,6 +183,14 @@ impl Session {
         }
     }
 
+    /// A packet with the Poll bit left the host. Only then can a Final answer
+    /// it: after a failed send, one that arrives belongs to an earlier Poll.
+    pub fn poll_sent(&mut self) {
+        if self.poll == Poll::Pending {
+            self.poll = Poll::Sent;
+        }
+    }
+
     /// Administratively shut the session down: emit a final `AdminDown` packet
     /// so the peer goes Down promptly (RFC 5880 §6.8.16), then stop the timers.
     #[must_use]
@@ -307,11 +315,8 @@ impl Session {
             return Vec::new();
         }
         let interval = self.tx_interval_us();
-        if self.poll == Poll::Pending {
-            self.poll = Poll::Sent;
-        }
         vec![
-            Action::SendPacket(self.build_packet(self.poll == Poll::Sent, false)),
+            Action::SendPacket(self.build_packet(self.poll != Poll::Idle, false)),
             Action::StartTimer {
                 kind: TimerKind::Tx,
                 interval_us: interval,
@@ -584,6 +589,15 @@ mod tests {
             .collect()
     }
 
+    /// The transmit timer fires and its packet leaves the host.
+    fn transmit(s: &mut Session) -> Vec<Action> {
+        let actions = s.handle(Event::TxTimerExpires);
+        if sent(&actions).iter().any(|packet| packet.poll) {
+            s.poll_sent();
+        }
+        actions
+    }
+
     #[test]
     fn new_session_starts_down_and_arms_slow_tx() {
         let (s, actions) = Session::new(cfg()).expect("non-zero discriminator");
@@ -654,7 +668,7 @@ mod tests {
             }
         )));
         // Sent packets now carry the control-detection-time-expired diagnostic.
-        let next = s.handle(Event::TxTimerExpires);
+        let next = transmit(&mut s);
         assert_eq!(
             sent(&next)[0].diagnostic,
             Diagnostic::ControlDetectionTimeExpired
@@ -673,7 +687,7 @@ mod tests {
             state_changes(&actions),
             vec![(SessionState::Up, SessionState::Down)]
         );
-        let next = s.handle(Event::TxTimerExpires);
+        let next = transmit(&mut s);
         assert_eq!(sent(&next)[0].diagnostic, Diagnostic::NeighborSignaledDown);
     }
 
@@ -704,21 +718,21 @@ mod tests {
     fn periodic_tx_carries_poll_until_final_received() {
         let (mut s, _) = bring_up();
         // After coming Up a Poll Sequence is in progress.
-        let tx1 = s.handle(Event::TxTimerExpires);
+        let tx1 = transmit(&mut s);
         assert!(sent(&tx1)[0].poll, "tx carries Poll during the sequence");
 
         // Peer answers with Final → Poll Sequence ends.
         let mut fin = peer(SessionState::Up, 0x0000_00AA);
         fin.final_bit = true;
         let _ = s.handle(Event::PacketReceived(fin));
-        let tx2 = s.handle(Event::TxTimerExpires);
+        let tx2 = transmit(&mut s);
         assert!(!sent(&tx2)[0].poll, "Poll cleared after Final");
     }
 
     fn poll_after_leaving_up(received: Option<SessionState>) -> bool {
         let (mut s, _) = bring_up();
         assert!(
-            sent(&s.handle(Event::TxTimerExpires))[0].poll,
+            sent(&transmit(&mut s))[0].poll,
             "the sequence starts when the session comes Up"
         );
         let transition = match received {
@@ -730,7 +744,7 @@ mod tests {
             state_changes(&transition),
             vec![(SessionState::Up, SessionState::Down)]
         );
-        sent(&s.handle(Event::TxTimerExpires))[0].poll
+        sent(&transmit(&mut s))[0].poll
     }
 
     #[test]
@@ -743,7 +757,7 @@ mod tests {
     #[test]
     fn final_cannot_acknowledge_an_unsent_slow_poll() {
         let (mut s, _) = bring_up();
-        let _ = s.handle(Event::TxTimerExpires);
+        let _ = transmit(&mut s);
         let mut down = peer(SessionState::Down, cfg().local_discriminator);
         down.poll = true;
         let reply = s.handle(Event::PacketReceived(down));
@@ -751,9 +765,12 @@ mod tests {
         let mut late = peer(SessionState::Up, cfg().local_discriminator);
         late.final_bit = true;
         let _ = s.handle(Event::PacketReceived(late.clone()));
+        // The first Poll is not sent: a Final still answers the old sequence.
         assert!(sent(&s.handle(Event::TxTimerExpires))[0].poll);
+        let _ = s.handle(Event::PacketReceived(late.clone()));
+        assert!(sent(&transmit(&mut s))[0].poll);
         let _ = s.handle(Event::PacketReceived(late));
-        assert!(!sent(&s.handle(Event::TxTimerExpires))[0].poll);
+        assert!(!sent(&transmit(&mut s))[0].poll);
     }
 
     #[test]
@@ -818,7 +835,7 @@ mod tests {
                 assert_eq!(s.state(), local);
                 assert_eq!(detect_interval(&actions), Some(900_000));
                 if required == 0 {
-                    assert_eq!(s.handle(Event::TxTimerExpires).len(), 0);
+                    assert_eq!(transmit(&mut s).len(), 0);
                 }
 
                 let actions = s.handle(Event::DetectTimerExpires);
@@ -836,7 +853,7 @@ mod tests {
                     }),
                     "{local:?} after RX={required}: {actions:?}"
                 );
-                let tx = s.handle(Event::TxTimerExpires);
+                let tx = transmit(&mut s);
                 let resumed = sent(&tx)[0];
                 assert_eq!(resumed.state, Down);
                 assert_eq!(
@@ -863,7 +880,7 @@ mod tests {
                 packet.my_discriminator = returning;
                 let actions = s.handle(Event::PacketReceived(packet));
                 assert_eq!(state_changes(&actions), [(Down, Init)]);
-                let tx = s.handle(Event::TxTimerExpires);
+                let tx = transmit(&mut s);
                 assert_eq!(sent(&tx)[0].your_discriminator, returning);
             }
         }
@@ -899,18 +916,18 @@ mod tests {
     #[test]
     fn rfc5880_return_to_slow_rate_starts_a_new_poll_sequence() {
         let (mut s, _) = bring_up();
-        assert!(sent(&s.handle(Event::TxTimerExpires))[0].poll);
+        assert!(sent(&transmit(&mut s))[0].poll);
         let mut final_reply = peer(SessionState::Up, cfg().local_discriminator);
         final_reply.final_bit = true;
         let _ = s.handle(Event::PacketReceived(final_reply));
-        let fast = s.handle(Event::TxTimerExpires);
+        let fast = transmit(&mut s);
         assert!(!sent(&fast)[0].poll);
         assert_eq!(sent(&fast)[0].desired_min_tx_interval, 300_000);
         let _ = s.handle(Event::PacketReceived(peer(
             SessionState::Down,
             cfg().local_discriminator,
         )));
-        let slow = s.handle(Event::TxTimerExpires);
+        let slow = transmit(&mut s);
         assert_eq!(sent(&slow)[0].desired_min_tx_interval, 1_000_000);
         assert!(sent(&slow)[0].poll);
     }
@@ -1217,7 +1234,7 @@ mod tests {
         assert_eq!(s.state(), SessionState::Up);
         assert!(state_changes(&up).contains(&(SessionState::Init, SessionState::Up)));
         assert_eq!(
-            sent(&s.handle(Event::TxTimerExpires))[0].diagnostic,
+            sent(&transmit(&mut s))[0].diagnostic,
             Diagnostic::None,
             "recovered Up packets carry no stale diagnostic"
         );

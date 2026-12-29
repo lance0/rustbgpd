@@ -24,7 +24,9 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::AsyncBufRead as _;
+use hyper::Uri;
+use hyper_util::client::legacy::connect::HttpConnector;
+use tokio::io::{AsyncBufRead as _, AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -33,6 +35,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject as _;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::version::TLS13;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tower::ServiceExt as _;
 
 /// How long [`connect`] waits for a server that stays silent after the
 /// handshake. The daemon's listener never does.
@@ -119,8 +122,13 @@ pub fn server_name(explicit: Option<&str>, host: &str) -> Result<ServerName<'sta
     ServerName::try_from(name.to_string()).map_err(|error| format!("server name {name:?}: {error}"))
 }
 
-/// Dial a gRPC server over TLS and wait for its verdict on the client
-/// certificate.
+/// Dial the host and port of `uri` over TLS and wait for the server's verdict
+/// on the client certificate.
+///
+/// The TCP part is what tonic does for an `http://` endpoint: a name with
+/// addresses of both families is tried on the second family when the first does
+/// not answer at once, and several addresses of one family share `timeout`. The
+/// caller limits the whole call.
 ///
 /// A TLS 1.3 client completes its handshake before the server has checked the
 /// client certificate. A request sent at that point meets a closed connection,
@@ -131,16 +139,30 @@ pub fn server_name(explicit: Option<&str>, host: &str) -> Result<ServerName<'sta
 ///
 /// # Errors
 ///
-/// Returns the socket error, or the TLS error with its typed
+/// Returns the resolver or socket error, or the TLS error with its typed
 /// [`tokio_rustls::rustls::Error`] inside.
 pub async fn connect(
     connector: &TlsConnector,
     name: ServerName<'static>,
-    host: &str,
-    port: u16,
-) -> io::Result<TlsStream<TcpStream>> {
-    let tcp = TcpStream::connect((host, port)).await?;
-    tcp.set_nodelay(true)?;
+    uri: Uri,
+    timeout: Duration,
+) -> Result<TlsStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
+    let dialer = dialer(HttpConnector::new(), timeout);
+    let tcp = dialer.oneshot(uri).await?.into_inner();
+    Ok(handshake(connector, name, tcp).await?)
+}
+
+fn dialer<R>(mut http: HttpConnector<R>, timeout: Duration) -> HttpConnector<R> {
+    http.set_nodelay(true);
+    http.set_connect_timeout(Some(timeout));
+    http
+}
+
+async fn handshake<IO: AsyncRead + AsyncWrite + Unpin>(
+    connector: &TlsConnector,
+    name: ServerName<'static>,
+    tcp: IO,
+) -> io::Result<TlsStream<IO>> {
     let mut stream = connector.connect(name, tcp).await?;
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(io::Error::new(
@@ -149,8 +171,17 @@ pub async fn connect(
         ));
     }
     let verdict = poll_fn(|cx| {
-        // This leaves the data in the stream for HTTP/2.
-        let data = Pin::new(&mut stream).poll_fill_buf(cx).map_ok(|_| ());
+        // This leaves the data in the stream for HTTP/2. No data is the end of
+        // the stream: the server closed without an alert.
+        let data = Pin::new(&mut stream).poll_fill_buf(cx).map(|data| {
+            if data?.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the server closed the connection after the TLS handshake",
+                ));
+            }
+            Ok(())
+        });
         if data.is_pending() && stream.get_ref().1.tls13_tickets_received() > 0 {
             return Poll::Ready(Ok(()));
         }
@@ -186,11 +217,12 @@ mod tests {
         );
     }
 
-    /// Serve one TLS connection and return the client's view of it: the time
-    /// `connect` took and its result, with the first byte the server sent.
+    /// Serve one TLS connection in memory and return the client's view of it:
+    /// the time `handshake` waited and its result, with the first byte the
+    /// server sent. `None` as the greeting closes the connection instead.
     async fn dial(
         tickets: usize,
-        greeting: &'static [u8],
+        greeting: Option<&'static [u8]>,
         trusted: bool,
     ) -> (Duration, io::Result<Option<u8>>) {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -232,12 +264,14 @@ mod tests {
         server.alpn_protocols = vec![b"h2".to_vec()];
         server.send_tls13_tickets = tickets;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
         let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let Ok(mut tls) = acceptor.accept(tcp).await else {
+            let Ok(mut tls) = acceptor.accept(server_io).await else {
                 return;
+            };
+            let Some(greeting) = greeting else {
+                // Sends close_notify.
+                return tls.shutdown().await.unwrap();
             };
             tls.write_all(greeting).await.unwrap();
             tls.flush().await.unwrap();
@@ -253,22 +287,25 @@ mod tests {
         )
         .unwrap();
         let name = server_name(Some("localhost"), "127.0.0.1").unwrap();
-        let started = std::time::Instant::now();
-        let stream = connect(&Arc::new(config).into(), name, "127.0.0.1", port).await;
+        let started = tokio::time::Instant::now();
+        let stream = handshake(&Arc::new(config).into(), name, client_io).await;
         let elapsed = started.elapsed();
         let first = match stream {
-            Ok(mut stream) if !greeting.is_empty() => stream.read_u8().await.map(Some),
+            Ok(mut stream) if greeting.is_some_and(|data| !data.is_empty()) => {
+                stream.read_u8().await.map(Some)
+            }
             other => other.map(|_| None),
         };
         server.await.unwrap();
         (elapsed, first)
     }
 
-    #[tokio::test]
-    async fn connect_waits_for_the_verdict_on_the_client_certificate() {
+    /// Paused time moves only when both ends wait for each other.
+    #[tokio::test(start_paused = true)]
+    async fn the_client_waits_for_the_verdict_on_its_certificate() {
         use tokio_rustls::rustls::{AlertDescription, Error};
 
-        let (_, refused) = dial(0, b"data", false).await;
+        let (_, refused) = dial(0, Some(b"data"), false).await;
         let error = refused.unwrap_err();
         assert!(
             matches!(
@@ -280,16 +317,73 @@ mod tests {
             "{error:?}"
         );
         // The daemon's listener sends data and no ticket.
-        let (elapsed, first) = dial(0, b"data", true).await;
+        let (elapsed, first) = dial(0, Some(b"data"), true).await;
         assert_eq!(first.unwrap(), Some(b'd'));
-        assert!(elapsed < VERDICT_WAIT, "{elapsed:?}");
+        assert_eq!(elapsed, Duration::ZERO);
         // A proxy that waits for the client's request sends only a ticket.
-        let (elapsed, first) = dial(1, b"", true).await;
+        let (elapsed, first) = dial(1, Some(b""), true).await;
         assert_eq!(first.unwrap(), None);
-        assert!(elapsed < VERDICT_WAIT, "{elapsed:?}");
+        assert_eq!(elapsed, Duration::ZERO);
         // A server that sends nothing at all only costs the wait.
-        let (elapsed, first) = dial(0, b"", true).await;
+        let (elapsed, first) = dial(0, Some(b""), true).await;
         assert_eq!(first.unwrap(), None);
         assert!(elapsed >= VERDICT_WAIT, "{elapsed:?}");
+        // One that closes at once is no connection to send a request on.
+        let (_, closed) = dial(0, None, true).await;
+        assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// An IPv6 address that drops every packet does not use up the time for a
+    /// working IPv4 one.
+    #[tokio::test]
+    async fn a_silent_ipv6_address_does_not_block_ipv4() {
+        use hyper_util::client::legacy::connect::dns::Name;
+        use std::net::SocketAddr;
+        use tokio::net::{TcpListener, TcpSocket};
+
+        let ipv4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ipv4.local_addr().unwrap().port();
+        // The kernel drops connection attempts to a full accept queue.
+        let socket = TcpSocket::new_v6().unwrap();
+        socket
+            .bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)))
+            .unwrap();
+        let silent = socket.listen(0).unwrap();
+        let ipv6 = silent.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(stream) =
+            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(ipv6)).await
+        {
+            queued.push(stream.unwrap());
+        }
+
+        let addresses = [ipv6, ipv4.local_addr().unwrap()];
+        let resolver =
+            tower::service_fn(
+                move |_: Name| async move { Ok::<_, io::Error>(addresses.into_iter()) },
+            );
+        let http = dialer(
+            HttpConnector::new_with_resolver(resolver),
+            Duration::from_mins(1),
+        );
+        let uri = format!("http://router.example:{port}").parse().unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(30), http.oneshot(uri))
+            .await
+            .expect("the IPv4 address answers")
+            .unwrap();
+        assert_eq!(stream.inner().peer_addr().unwrap(), addresses[1]);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_address_keeps_its_interface() {
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let http = dialer(HttpConnector::new(), Duration::from_secs(30));
+        let uri = format!("http://[::1%1]:{port}").parse().unwrap();
+        let stream = http.oneshot(uri).await.unwrap().into_inner();
+        let std::net::SocketAddr::V6(peer) = stream.peer_addr().unwrap() else {
+            panic!("not an IPv6 connection");
+        };
+        assert_eq!(peer.port(), port);
     }
 }

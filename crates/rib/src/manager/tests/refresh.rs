@@ -2925,6 +2925,101 @@ fn an_operator_refresh_respects_the_outbound_filter() {
     assert_eq!(answer(&mut manager), (both, vec![Prefix::V4(kept)]));
 }
 
+/// A command that meets the first table of a family, requested by the peer but
+/// not sent yet, shares it. That table goes out whole and unmarked, and its
+/// End-of-RIB follows: RFC 7313 section 4 has no refresh before that marker.
+#[test]
+fn an_operator_refresh_shares_a_first_table_that_still_waits() {
+    use super::lifecycle::{test_peer_up, test_routes_received};
+    use super::preserved;
+    use crate::{EorGraceConfig, EorGracePeerConfig};
+
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_eor_grace(EorGraceConfig {
+            peers: vec![EorGracePeerConfig {
+                peer: peer.into(),
+                deadline,
+                families: vec![v4],
+            }],
+            replay_owners: vec![],
+        });
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    let routes = vec![make_route(prefix, source)];
+    manager.handle_update(test_routes_received(peer_v4(source), routes));
+    drain_route_chunks(&mut manager);
+
+    let (sender, mut output) = mpsc::channel(8);
+    let mut up = test_peer_up(peer, 7, sender);
+    if let RibUpdate::PeerUp {
+        negotiated_orf_recv,
+        sendable_families,
+        ..
+    } = &mut up
+    {
+        negotiated_orf_recv.push(v4);
+        *sendable_families = vec![v4];
+    }
+    let mut open = enhanced_open(peer, 7);
+    if let RibUpdate::SetPeerGracefulRestartContext {
+        peer_gr_helper,
+        peer_gr_families,
+        ..
+    } = &mut open
+    {
+        *peer_gr_helper = true;
+        *peer_gr_families = preserved([v4]);
+    }
+    manager.handle_update(open);
+    manager.handle_update(up);
+    while let Ok(update) = output.try_recv() {
+        // The family waits for the peer.
+        assert!(update.announce.is_empty() && update.end_of_rib.is_empty());
+    }
+    assert!(manager.eor.owes(peer, v4));
+
+    let writer = manager.outbound_peers[&peer].clone();
+    let permits = writer.try_reserve_many(writer.capacity()).unwrap();
+    manager.handle_update(RibUpdate::RouteRefreshRequest {
+        peer,
+        session_id: 7,
+        afi: v4.0,
+        safi: v4.1,
+        queued: Arc::default(),
+    });
+    command_refresh(&mut manager, peer);
+    assert!(manager.pending_refresh[&peer].contains(&v4));
+    drop(permits);
+
+    manager.resync_dirty_peers_bounded();
+    assert!(!manager.pending_refresh.contains_key(&peer));
+    manager.expire_eor_holds(deadline);
+    manager.service_marker_release_backlog(usize::MAX);
+    let (mut announced, mut ended) = (Vec::new(), Vec::new());
+    while let Ok(update) = output.try_recv() {
+        assert_eq!(update.refresh_markers.len(), 0);
+        assert_eq!(ended.len(), 0, "End-of-RIB comes last");
+        announced.extend(update.announce.iter().map(|route| route.prefix));
+        ended.extend(update.end_of_rib);
+    }
+    assert_eq!(announced, [Prefix::V4(prefix)]);
+    assert_eq!(ended, [v4]);
+    assert!(!manager.eor.owes(peer, v4));
+
+    // From here on the command sends a refresh.
+    command_refresh(&mut manager, peer);
+    manager.resync_dirty_peers_bounded();
+    let markers: usize = std::iter::from_fn(|| output.try_recv().ok())
+        .map(|update| update.refresh_markers.len())
+        .sum();
+    assert_eq!(markers, 2);
+}
+
 /// One command reads the peer's table once, as the peer's own request does,
 /// whatever the number of peers beside it.
 #[test]

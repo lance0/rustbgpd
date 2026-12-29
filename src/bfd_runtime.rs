@@ -2103,6 +2103,9 @@ mod linux {
                     .sessions
                     .get_mut(&peer)
                     .expect("sending for a live session");
+                if pkt.poll {
+                    entry.session.poll_sent();
+                }
                 entry.last_tx = Some(Instant::now());
                 entry.last_tx_desired_min_tx_us = Some(pkt.desired_min_tx_interval);
                 entry.last_tx_remote_min_rx_us = Some(entry.session.remote_min_rx_interval_us());
@@ -3617,6 +3620,46 @@ mod linux {
                 tokio::time::advance(Duration::from_millis(300)).await;
                 actor.fire_due_timers(&metrics, &status);
                 assert!(matches!(recv_packets(&receiver).as_slice(), [p] if p.poll));
+            }
+        }
+
+        /// A Poll that the socket refused is still due: a late Final for an
+        /// earlier Poll does not end its sequence.
+        #[tokio::test(start_paused = true)]
+        async fn a_dropped_poll_is_not_ended_by_a_late_final() {
+            use super::*;
+            for blocked in [false, true] {
+                let metrics = BgpMetrics::new();
+                let (status, _rx) = watch::channel(Vec::new());
+                let (mut actor, receiver) =
+                    actor_with_receiver("127.0.0.2", &metrics, &status).await;
+                let peer = "127.0.0.2".parse().unwrap();
+                let ours = actor.sessions[&peer].local_discriminator;
+                let init = peer_packet(peer, ours, SessionState::Init, 1_000_000, 3);
+                actor.on_packet(init, &metrics, &status);
+                assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+                let _ = recv_packets(&receiver);
+
+                let saved = blocked.then(|| actor.tx_v4.take().unwrap());
+                tokio::time::advance(Duration::from_secs(1)).await;
+                actor.fire_due_timers(&metrics, &status);
+                if blocked {
+                    actor.tx_v4 = saved;
+                }
+                let polls = recv_packets(&receiver);
+                assert_eq!(
+                    polls.iter().filter(|packet| packet.poll).count(),
+                    usize::from(!blocked)
+                );
+
+                let mut late = peer_packet(peer, ours, SessionState::Up, 1_000_000, 3);
+                late.packet.final_bit = true;
+                actor.on_packet(late, &metrics, &status);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                actor.fire_due_timers(&metrics, &status);
+                let next = recv_packets(&receiver);
+                assert_ne!(next.len(), 0);
+                assert!(next.iter().all(|packet| packet.poll == blocked), "{next:?}");
             }
         }
 

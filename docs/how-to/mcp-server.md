@@ -71,6 +71,10 @@ the same options `--tls-ca`, `--tls-cert` and `--tls-key`. `http://` and
   `--grpc-tls-server-name` to check for another name.
 - The client certificate needs the `clientAuth` extended key usage and the URI
   SAN that `[security.grpc.roles]` maps.
+- The MCP server speaks TLS 1.3 only, with the key exchanges X25519MLKEM768 and
+  P-384. The daemon supports both. A TLS proxy in front of it must too: one that
+  has only TLS 1.2, or only X25519 and P-256, refuses the connection. See
+  [the TLS settings of the listener](../reference/security.md#grpc-tls-protocol-and-key-exchange).
 - Keep both private keys at mode `0600`.
 - Do not set `grpc_tcp.principal` on a mutual-TLS listener. The daemon takes the
   principal from the verified client certificate.

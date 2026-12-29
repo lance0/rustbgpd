@@ -1467,6 +1467,14 @@ async fn accepted_query_test_session_with_config(
     let accept = listener.accept();
     let (client, accepted) = tokio::join!(connect, accept);
     let (_server, _) = accepted.unwrap();
+    accepted_test_session(client.unwrap(), config, tcp_ao_info)
+}
+
+fn accepted_test_session(
+    stream: TcpStream,
+    config: TransportConfig,
+    tcp_ao_info: Option<crate::TcpAoInfoSnapshot>,
+) -> PeerSession {
     let (_cmd_tx, cmd_rx) = mpsc::channel(8);
     let (rib_tx, _rib_rx) = mpsc::channel(64);
     PeerSession::new_inbound_with_identity_and_lifecycle(
@@ -1476,7 +1484,7 @@ async fn accepted_query_test_session_with_config(
         rib_tx,
         None,
         None,
-        client.unwrap(),
+        stream,
         None,
         None,
         None,

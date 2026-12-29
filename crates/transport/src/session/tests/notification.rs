@@ -4078,6 +4078,43 @@ fn a_quiet_connection_logs_at_debug_until_established() {
     fixture.reconnect(false);
     assert_eq!(fixture.session.fsm.state(), SessionState::Established);
     assert!(!fixture.session.config.quiet_connection);
+    let writer_quiet = fixture.session.writer_quiet.as_ref().unwrap();
+    assert!(!writer_quiet.load(Ordering::Relaxed));
+}
+
+/// The writer of an accepted connection keeps to the same rule: a neighbor
+/// that resets each connection before our OPEN is out gets no WARN lines.
+#[test]
+fn a_quiet_connection_reset_during_open_logs_at_debug() {
+    for (quiet, expected) in [(true, 0), (false, 1)] {
+        let events = capture_session_logs(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (peer, mut accepted) = connected_stream_pair().await;
+                socket2::SockRef::from(&peer)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+                drop(peer);
+                // Consume the reset, so that the write of the OPEN fails.
+                accepted.read_u8().await.unwrap_err();
+                let peer = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+                let mut config = TransportConfig::new(peer, "10.0.0.2:179".parse().unwrap());
+                config.quiet_connection = quiet;
+                let mut session = accepted_test_session(accepted, config, None);
+                session.drive_fsm(Event::ManualStart).await;
+                let exit = session.writer_join.take().unwrap().await.unwrap();
+                assert!(matches!(exit, Err(writer::WriterExit::Io(_))), "{exit:?}");
+            });
+        });
+        let warned = events
+            .iter()
+            .filter(|event| event["message"] == "writer: write/flush failed")
+            .count();
+        assert_eq!(warned, expected, "quiet {quiet}: {events:?}");
+    }
 }
 
 /// RFC 5291 §5 via RFC 5492: a structurally malformed ORF capability in an

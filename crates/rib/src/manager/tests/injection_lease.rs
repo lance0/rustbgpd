@@ -1447,12 +1447,17 @@ async fn guarded_add_past_the_key_cap_changes_nothing() {
     }
     assert_eq!(manager.owner_keys[owner.as_str()].len(), MAX_KEYS_PER_OWNER);
     let (window, _) = manager.injection_leases().issue_window("ctl", 120).unwrap();
-    let before = (
-        manager.loc_rib.len(),
-        manager.owner_keys.clone(),
-        manager.injected_owners.clone(),
-        manager.injection_leases().list(None),
-    );
+    let state = |manager: &RibManager| {
+        (
+            manager.ribs[&LOCAL_PEER].flowspec_len(),
+            manager.loc_rib.family_lens(),
+            manager.owner_keys.clone(),
+            manager.injected_owners.clone(),
+            manager.injection_leases().list(None),
+        )
+    };
+    let before = state(&manager);
+    assert_eq!((before.0, before.1.flowspec), (0, [0, 0]));
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::InjectGuardedFlowSpec {
         route: guarded_rule(1, 1),
@@ -1471,15 +1476,7 @@ async fn guarded_add_past_the_key_cap_changes_nothing() {
             _
         ))
     ));
-    assert_eq!(
-        (
-            manager.loc_rib.len(),
-            manager.owner_keys.clone(),
-            manager.injected_owners.clone(),
-            manager.injection_leases().list(None),
-        ),
-        before
-    );
+    assert_eq!(state(&manager), before);
 }
 
 /// Expiry removes only the local intent: a learned route for the same

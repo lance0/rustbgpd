@@ -6038,7 +6038,8 @@ that can take until the
 [restart window](configuration.md#planned-restart-window) ends. A family that
 waits for the peer's first ORF or ROUTE-REFRESH message is left out. If the
 peer asks for a family itself before the command's routes go out, it gets them
-once.
+once. If that is the family's first table in this session, it goes out without
+refresh markers and ends with End-of-RIB.
 
 "Outbound refresh scheduled" means that the resend is queued, not that it is
 finished. It can wait for a full writer, for a paged resend or for End-of-RIB.

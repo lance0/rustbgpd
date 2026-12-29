@@ -27,7 +27,7 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
 - `Diagnostic` — the 5-bit diagnostic code.
 - `SessionState` — `AdminDown` / `Down` / `Init` / `Up`.
 - `Session` / `SessionConfig` — the sans-IO state machine
-  (`Session::new`, `Session::handle`, `Session::administratively_down`).
+  (`Session::new`, `Session::handle`, `Session::poll_sent`, `Session::administratively_down`).
 - `Event` / `Action` / `TimerKind` — the machine's inputs and outputs.
 - `DiscriminatorAllocator` — unique, non-zero local discriminators drawn from a caller-supplied random source.
 
