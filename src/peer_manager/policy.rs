@@ -3130,14 +3130,15 @@ impl PeerManager {
         // completed unit. For the walk it bounds a stalled RIB, not the
         // walk's total time.
         if !restore {
-            let preflight = self
-                .preflight_import_transitions(
+            let preflight = super::boxed(|| {
+                self.preflight_import_transitions(
                     &targets,
                     &mut context.forward,
                     context.operator_reads,
                     require_clean_convergence.then_some(&mut context.down_imports),
                 )
-                .await;
+            })
+            .await;
             phases.preflight_us = elapsed_us(preflight_started);
             preflight
                 .map_err(|error| PolicySnapshotFailure::rejected_code(error.code, error.message))?;
@@ -3178,25 +3179,27 @@ impl PeerManager {
             // does not identify the incoming chain of each individual step.
             context.down_imports.clear();
             phases.cohort_selection_us = elapsed_us(cohort_selection_started);
-            let captured = self
-                .apply_resolved_policy_snapshot_authoritatively(
+            let captured = super::boxed(|| {
+                self.apply_resolved_policy_snapshot_authoritatively(
                     targets,
                     context,
                     require_clean_convergence,
                     phases,
                 )
-                .await?;
+            })
+            .await?;
             let convergence_started = Instant::now();
-            let outcome = self
-                .complete_policy_snapshot(captured, context, require_clean_convergence)
-                .await;
+            let outcome = super::boxed(|| {
+                self.complete_policy_snapshot(captured, context, require_clean_convergence)
+            })
+            .await;
             phases.convergence_check_us = elapsed_us(convergence_started);
             return outcome;
         }
 
-        let cohort_mask = self
-            .export_only_policy_cohort_mask(&targets, context.operator_reads)
-            .await;
+        let cohort_mask =
+            super::boxed(|| self.export_only_policy_cohort_mask(&targets, context.operator_reads))
+                .await;
         phases.cohort_selection_us = elapsed_us(cohort_selection_started);
         let cohort_targets = cohort_mask.iter().filter(|&&selected| selected).count();
         phases.cohort_targets = cohort_targets;
@@ -3206,18 +3209,20 @@ impl PeerManager {
             // the full authoritative path that actually runs.
             phases.cohort_targets = 0;
             phases.remainder_targets = total_targets;
-            let captured = self
-                .apply_resolved_policy_snapshot_authoritatively(
+            let captured = super::boxed(|| {
+                self.apply_resolved_policy_snapshot_authoritatively(
                     targets,
                     context,
                     require_clean_convergence,
                     phases,
                 )
-                .await?;
+            })
+            .await?;
             let convergence_started = Instant::now();
-            let outcome = self
-                .complete_policy_snapshot(captured, context, require_clean_convergence)
-                .await;
+            let outcome = super::boxed(|| {
+                self.complete_policy_snapshot(captured, context, require_clean_convergence)
+            })
+            .await;
             phases.convergence_check_us = elapsed_us(convergence_started);
             return outcome;
         }
@@ -3251,18 +3256,20 @@ impl PeerManager {
             // mask that selected the attempted fast path.
             phases.cohort_targets = 0;
             phases.remainder_targets = total_targets;
-            let captured = self
-                .apply_resolved_policy_snapshot_authoritatively(
+            let captured = super::boxed(|| {
+                self.apply_resolved_policy_snapshot_authoritatively(
                     targets,
                     context,
                     require_clean_convergence,
                     phases,
                 )
-                .await?;
+            })
+            .await?;
             let convergence_started = Instant::now();
-            let outcome = self
-                .complete_policy_snapshot(captured, context, require_clean_convergence)
-                .await;
+            let outcome = super::boxed(|| {
+                self.complete_policy_snapshot(captured, context, require_clean_convergence)
+            })
+            .await;
             phases.convergence_check_us = elapsed_us(convergence_started);
             return outcome;
         };
@@ -3273,14 +3280,15 @@ impl PeerManager {
             .zip(cohort_mask)
             .filter_map(|(target, selected)| (!selected).then_some(target))
             .collect();
-        let authoritative_remainder = self
-            .apply_resolved_policy_snapshot_authoritatively(
+        let authoritative_remainder = super::boxed(|| {
+            self.apply_resolved_policy_snapshot_authoritatively(
                 remainder,
                 context,
                 require_clean_convergence,
                 phases,
             )
-            .await;
+        })
+        .await;
         match authoritative_remainder {
             Ok(mut remainder_captured) => {
                 captured.append(&mut remainder_captured);
@@ -3292,16 +3300,18 @@ impl PeerManager {
                     "committed partitioned resolved policy snapshot"
                 );
                 let convergence_started = Instant::now();
-                let outcome = self
-                    .complete_policy_snapshot(captured, context, require_clean_convergence)
-                    .await;
+                let outcome = super::boxed(|| {
+                    self.complete_policy_snapshot(captured, context, require_clean_convergence)
+                })
+                .await;
                 phases.convergence_check_us = elapsed_us(convergence_started);
                 outcome
             }
             Err(remainder_error) => {
-                let rollback = self
-                    .restore_resolved_policies(captured, context, require_clean_convergence)
-                    .await;
+                let rollback = super::boxed(|| {
+                    self.restore_resolved_policies(captured, context, require_clean_convergence)
+                })
+                .await;
                 let message = match &rollback {
                     Ok(()) => format!(
                         "failed to apply authoritative policy remainder: {}; committed cohort restored",
@@ -4391,15 +4401,17 @@ impl PeerManager {
                     // member needs no restore.
                     if refused {
                         captured.push(prior);
-                        return Some(Err(self
-                            .fail_authoritative_walk(
+                        let refusal = install_refusal(peer_key, &error).at("import");
+                        return Some(Err(super::boxed(|| {
+                            self.fail_authoritative_walk(
                                 captured,
                                 context,
                                 require_clean_convergence,
                                 target.address,
-                                &install_refusal(peer_key, &error).at("import"),
+                                &refusal,
                             )
-                            .await));
+                        })
+                        .await));
                     }
                     // Mirror the authoritative forward-import bail: bookkeeping
                     // retains the prior chain so the next call still sees the
@@ -4413,9 +4425,10 @@ impl PeerManager {
                         managed.pending_refresh = true;
                         managed.import_install_unknown = true;
                     }
-                    let prior_restore = self
-                        .restore_resolved_policies(captured, context, require_clean_convergence)
-                        .await;
+                    let prior_restore = super::boxed(|| {
+                        self.restore_resolved_policies(captured, context, require_clean_convergence)
+                    })
+                    .await;
                     return Some(Err(match prior_restore {
                         Ok(()) => PolicySnapshotFailure::ambiguous_code(
                             RuntimeConfigPolicyFailureCode::SessionApplyRejected,
@@ -4479,15 +4492,17 @@ impl PeerManager {
                 prior.work.export.unchanged = refused;
                 if refused && !import_changed {
                     captured.push(prior);
-                    return Some(Err(self
-                        .fail_authoritative_walk(
+                    let refusal = install_refusal(peer_key, &error).at("export");
+                    return Some(Err(super::boxed(|| {
+                        self.fail_authoritative_walk(
                             captured,
                             context,
                             require_clean_convergence,
                             target.address,
-                            &install_refusal(peer_key, &error).at("export"),
+                            &refusal,
                         )
-                        .await));
+                    })
+                    .await));
                 }
                 // A missing export acknowledgement can mean NEW reached
                 // registration. The shared restore must then cover the RIB as
@@ -4671,9 +4686,10 @@ impl PeerManager {
                 if include_in_restore {
                     captured.push(prior);
                 }
-                let prior_restore = self
-                    .restore_resolved_policies(captured, context, require_clean_convergence)
-                    .await;
+                let prior_restore = super::boxed(|| {
+                    self.restore_resolved_policies(captured, context, require_clean_convergence)
+                })
+                .await;
                 let prior_restore_code = prior_restore.as_ref().err().map(|error| error.code);
                 let prior_restore = prior_restore.map_err(|error| error.to_string());
                 let restore_error = [failing_restore, failing_import_restore, prior_restore]
@@ -4757,14 +4773,15 @@ impl PeerManager {
             replacements: replacements.clone(),
             reply: reply_tx,
         };
-        let mut cohort_result = self
-            .await_export_policy_cohort_rib_reply(
+        let mut cohort_result = super::boxed(|| {
+            self.await_export_policy_cohort_rib_reply(
                 command,
                 reply_rx,
                 context.operator_reads,
                 remainder.then(|| context.forward.deadline()),
             )
-            .await;
+        })
+        .await;
         // Do not release the captured priors or repeat any session work.
         // Even if the RPC went away, this owner awaits the fresh RIB command
         // or restores the entire original cohort, including its sent prefix.
@@ -4776,15 +4793,16 @@ impl PeerManager {
                 .position(|r| r.peer == first)
                 .expect("the RIB returned a member of this cohort");
             prepared_id = next_preparation_id();
-            cohort_result = self
-                .resume_export_cohort(
+            cohort_result = super::boxed(|| {
+                self.resume_export_cohort(
                     &replacements[start..],
                     exemplar,
                     prepared_id,
                     context,
                     remainder,
                 )
-                .await;
+            })
+            .await;
         }
         let replacements = &replacements[start..];
         let batch_keys = &peer_keys[start..];
@@ -4848,15 +4866,16 @@ impl PeerManager {
                 let mut budget = LazyRibBudget::default();
                 let mut result = Ok(());
                 for (keys, batch) in batch_keys.chunks(width).zip(replacements.chunks(width)) {
-                    result = self
-                        .apply_authoritative_batches_by_group(
+                    result = super::boxed(|| {
+                        self.apply_authoritative_batches_by_group(
                             keys,
                             batch,
                             &mut budget,
                             context.operator_reads,
                             &mut context.forward_labels,
                         )
-                        .await;
+                    })
+                    .await;
                     if result.is_err() {
                         break;
                     }
@@ -4875,9 +4894,10 @@ impl PeerManager {
                 self.discard_prepared_export_destination(targets[0], Some(id))
                     .await;
             }
-            let rollback = self
-                .restore_resolved_policies(captured, context, require_clean_convergence)
-                .await;
+            let rollback = super::boxed(|| {
+                self.restore_resolved_policies(captured, context, require_clean_convergence)
+            })
+            .await;
             return Some(Err(match rollback {
                 Ok(()) => PolicySnapshotFailure::compensated_code(
                     RuntimeConfigPolicyFailureCode::RibApplyRejected,
@@ -4917,14 +4937,15 @@ impl PeerManager {
                     target.import_policy.as_ref(),
                     target.export_policy.as_ref(),
                 )
-                && let Err(failure) = self
-                    .dispatch_deferred_refresh(
+                && let Err(failure) = super::boxed(|| {
+                    self.dispatch_deferred_refresh(
                         peer_key,
                         context,
                         require_clean_convergence,
                         &mut phase_timings.refresh_count,
                     )
-                    .await
+                })
+                .await
                 && !context.restored_without_refresh(target.address, &failure)
             {
                 // This member's own refresh failed at the refresh step, so an
@@ -4936,9 +4957,10 @@ impl PeerManager {
                 // prior chain and its Route Refresh must succeed for the
                 // rollback to be exact.
                 captured[index].adj_rib_in_may_have_moved = failure.refresh_delivery_began;
-                let rollback = self
-                    .restore_resolved_policies(captured, context, require_clean_convergence)
-                    .await;
+                let rollback = super::boxed(|| {
+                    self.restore_resolved_policies(captured, context, require_clean_convergence)
+                })
+                .await;
                 return Some(Err(match rollback {
                     Ok(()) => PolicySnapshotFailure::compensated_code(
                         failure.code,
