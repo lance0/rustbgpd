@@ -10,6 +10,7 @@ case "${1:-setup}" in
         ip link set br200 up
         ip link add vxlan200 type vxlan id 200 dstport 4789 local 10.0.0.1 nolearning
         ip link set vxlan200 master br200
+        bridge link set dev vxlan200 learning off
         ip link set vxlan200 multicast off
         ip link set vxlan200 up
         ip link add es0 type veth peer name ce0
