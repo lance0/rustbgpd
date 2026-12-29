@@ -1,7 +1,7 @@
-reviewed: 5ed768ee95680fbf
+reviewed: e6019a3b08e125e0
 crates/rib/src/manager/distribution/mod.rs RibManager::replace_peer_export_policy 893ea8cb832ca37d
 crates/rib/src/manager/distribution/mod.rs RibManager::apply_export_policy_replacements_synchronously_inner 208607bf7028d2c5
-crates/rib/src/manager/distribution/mod.rs RibManager::distribute_changes_with_readiness 9d7b7f3e47dca11f
+crates/rib/src/manager/distribution/mod.rs RibManager::distribute_changes_with_readiness 3d7adf01a800492e
 crates/rib/src/loc_rib.rs LocRib::start_first_table_scan e6bfdcc8495402b4
 crates/rib/src/loc_rib.rs LocRib::restart_first_table e4ba38178f21cc8f
 crates/rib/src/loc_rib.rs LocRib::take_first_table_page a156d2abadef3bc2

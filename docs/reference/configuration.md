@@ -2726,6 +2726,19 @@ connections. When an inbound TCP connection arrives from an address inside the
 configured prefix, rustbgpd creates an ephemeral peer using the referenced peer
 group.
 
+A new connection takes a slot before the neighbor sends its OPEN. If the TCP
+connection stays open but no OPEN arrives, the initial Hold Timer expires
+after 240 seconds. After a valid OPEN the negotiated Hold Time applies, even
+while waiting for the first KEEPALIVE. A negotiated zero disables that timer.
+TCP keepalive can detect a dead connection, not a live host that sends no BGP
+messages. Set `min_hold_time` to reject zero.
+
+When all dynamic slots are in use and none can be reclaimed, rustbgpd
+refuses new dynamic neighbors rather than queuing them. Static neighbors
+do not need a slot. The optional
+[inbound rate limit](#inbound_admission) also drops excess connections
+instead of spacing them out.
+
 Dynamic peers:
 
 - inherit transport and policy defaults from the referenced peer group
@@ -3114,6 +3127,22 @@ the restart window expires. See the
 The [restart window](#planned-restart-window) also bounds the process-start
 selection deferral.
 
+**The timer bounds the wait for input, not the time to deliver the table.**
+The log `received End-of-RIB` records a session reading a marker.
+`RFC 4724 route-selection deferral released` reports why the wait ended
+*after* the RIB has processed the deferred routes. For unicast that includes
+selecting routes and offering them to receivers in batches. A slow or
+disconnected receiver can still need a replay. Neither log proves that all
+receivers have their routes.
+
+Dynamic neighbors never join this wait, even if they negotiate Graceful
+Restart. They can still receive the released routes. For example, if only the
+two sources of a reflector are static, the RIB can hold both full feeds
+until the sources send End-of-RIB. With static clients too, a client can
+return and finish the wait before either source connects. In that case the
+same feeds arrive as ordinary updates. The difference depends on connection
+order, not a timer on the dynamic range.
+
 If a neighbor withdraws a route selected before the wait or disconnects,
 [the route can stay best](known-issues.md#open-issues) until the wait ends.
 To avoid this, enable `graceful_restart` on that neighbor if it supports it.
@@ -3137,8 +3166,8 @@ and rustbgpd requests a refresh for that family. Other waiters continue to block
 Once ordinary waiters finish, the current Loc-RIB is staged immediately, but
 family EoR and route-refresh responses remain held. A post-failback BoRR arms
 the waiter and only the matching peer EoRR releases it. An ordinary EoR, stray
-EoRR, or local refresh timeout cannot declare convergence. The original
-marker-bounded timer remains the overall fallback.
+EoRR, or the local five-minute refresh timeout cannot declare convergence.
+The original marker-bounded timer remains the overall fallback.
 
 Family release finishes selection and shared-table staging before pending
 resyncs run, and keeps End-of-RIB behind the released routes. A receiver can
@@ -3314,6 +3343,15 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   `count` and the first 16 names in lexical order in `neighbors`. When
   `count` exceeds 16, a missing name does not mean that neighbor returned.
 
+Other holds apply to individual receivers. If a neighbor negotiates
+RT-Constrain, starts with no membership and does not set Restart State,
+rustbgpd can wait up to 60 seconds for its RT-Constrain End-of-RIB
+before sending VPN and EVPN End-of-RIB.
+This does not hold back ordinary unicast. A receiver still owed an initial
+EVPN table gets its marker only after rustbgpd admits the complete table
+to the writer. That work has no separate timer. A full writer can delay
+the marker until a resync succeeds or the session ends.
+
 #### Planned-restart End-of-RIB grace window
 
 After a planned restart, an injection controller (for example a DDoS detector
@@ -3418,11 +3456,11 @@ ORF gate, or advertised to an Add-Path receiver under a different path ID, and
 should keep `gr_eor_grace_time` short. End-of-RIB is released only when every
 hold on it has ended, and those three are not the only ones: for a family the
 new session negotiated Outbound Route Filtering for, the initial End-of-RIB
-also waits for the table the peer's first ROUTE-REFRESH unlocks, for up to 60
-seconds after the session comes up, which can outlast them. Once released, the
-marker is still queued behind earlier updates to the peer. The end of this
-window is therefore not a withdrawal deadline, and prompt revocation of such
-an RTBH is not guaranteed. See
+also waits up to 60 seconds from the first hold for the peer to request the
+table with ROUTE-REFRESH. If the request is already queued, the marker still
+follows the table. Once released, the marker is still queued behind earlier
+updates to the peer. The end of this window is therefore not a withdrawal
+deadline, and prompt revocation of such an RTBH is not guaranteed. See
 [Known Issues](known-issues.md#open-issues) for the full scope.
 
 **Restart Time and helper limits.** `--check` rejects a window longer than
@@ -4669,6 +4707,12 @@ rustbgpd starts with `refresh_interval`, `retry_interval` and
 corresponding interval, subject to protocol limits. Without a fresh End of
 Data, cached records expire at the effective expiry interval, at most two
 days. Set `max_expire_interval` to shorten that limit.
+
+A cache that accepts TCP but never answers the initial query can take five
+minutes to time out on RTR v2. rustbgpd tries v1 immediately, with its own
+five-minute deadline. The retry interval starts **after** that attempt
+fails. Neither timer delays BGP startup. Until a cache supplies data,
+[import policy](#policy-integration) sees RPKI `not_found` and ASPA `unknown`.
 
 ### Prerequisites
 
@@ -7286,6 +7330,11 @@ originator_ip = "10.0.0.1"                     # Type 4 originating router IP (n
 | `originator_ip` | string   | yes      | --            | Originating Router IP of the Type 4 ES route, which identifies this VTEP in the DF election. Usually equals a member VNI's `local_vtep_ip`, which is the next hop of the Type 1/4 routes. `0.0.0.0` and `::` are refused |
 | `interface`     | string   | no       | --            | ADR-0085 attachment-circuit link binding: name of the local link whose carrier drives this ES's link drain (a valid Linux interface name: 1–15 bytes, not `.` or `..`, without `/`, `:` or whitespace). Carrier loss drains the segment automatically. If the link is a port of the member VNI's bridge, a non-DF or drained segment targets only that port for BUM suppression. Otherwise it targets all CE-facing ports carrying the service. [Shared trunks have limits](#bum-flooding-on-vlan-aware-bridges). Before changing `interface`, disconnect the CE from the old port: it floods again as soon as the change applies, and the CE could receive BUM frames twice ([ADR-0084](../adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames)) |
 | `recovery_delay_seconds` | u64 | no     | `30`          | ADR-0085 hold-off (seconds, `0..=3600`) to wait after carrier returns before releasing the link drain. Only valid with `interface` — rejected without it. |
+
+The three-second startup wait and the boot check for EVPN sync described
+under `df_dont_preempt` apply to **all** DF algorithms, even when
+`df_dont_preempt` is off. Once that check succeeds, later recoveries do not
+start another 30-second wait.
 
 ### BUM flooding on VLAN-aware bridges
 
