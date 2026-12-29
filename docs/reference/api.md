@@ -1181,8 +1181,8 @@ Adding or removing a binding counts all its records. A path change alone
 does not change the entries. `policy_files.rpol_files` names the configured
 top-level files for changed `.rpol` graphs, including edits to imports.
 These details remain visible when SIGHUP would refuse the combination.
-The diff shows no dataset entries. `token_certificate_and_key_files` says
-`"not compared"`: validation can read these files, but the diff does not
+The diff does not list dataset record values. `token_certificate_and_key_files`
+says `"not compared"`: validation can read these files, but the diff does not
 compare their contents.
 
 | `DiffRuntimeConfigResponse` field | When true |

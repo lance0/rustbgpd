@@ -2374,3 +2374,42 @@ async fn live_diff_names_the_configured_file_for_a_changed_import() {
     );
     assert!(changed.human_text.contains(&format!("rpol file: {edge:?}")));
 }
+
+#[tokio::test]
+async fn live_diff_does_not_name_identical_rpol_files_moved_with_the_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_dir = dir.path().join("old");
+    let new_dir = dir.path().join("new");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let old = old_dir.join("edge.rpol");
+    let new = new_dir.join("edge.rpol");
+    std::fs::write(&old, POLICY).unwrap();
+    std::fs::write(&new, POLICY).unwrap();
+    let running = Config::load_toml_with_diagnostics(&candidate(&[&old], ""), "running").unwrap();
+
+    let mut manager = test_peer_manager();
+    manager.replace_current_config(running.clone());
+    let moved = diff(manager, candidate(&[&new], ""), true).await.unwrap();
+    assert!(
+        moved.has_any_changes,
+        "the rpol_files path list still changed"
+    );
+    let json: serde_json::Value = serde_json::from_str(&moved.diff_json).unwrap();
+    assert_eq!(
+        json["policy_files"]["rpol_files"],
+        serde_json::json!([]),
+        "an identical graph at another path is not a changed file"
+    );
+    assert!(!moved.human_text.contains("rpol file:"));
+
+    std::fs::write(&new, "policy edge-in { term rest { reject } }").unwrap();
+    let mut manager = test_peer_manager();
+    manager.replace_current_config(running);
+    let edited = diff(manager, candidate(&[&new], ""), true).await.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&edited.diff_json).unwrap();
+    let files = json["policy_files"]["rpol_files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(files.contains(&serde_json::json!(old)));
+    assert!(files.contains(&serde_json::json!(new)));
+}
