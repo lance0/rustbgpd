@@ -36,21 +36,25 @@ def notification_verdict(root: ET.Element) -> str:
     whether its connection had reached Established (KEEPALIVE or UPDATE seen
     in both directions), so a failure says what was sent. Any NOTIFICATION
     fails except Cease / Connection Collision Resolution (6/7) on a connection
-    with known TCP ports that never reached Established: when both speakers
-    open at once, RFC 4271 section 6.8 closes one connection that way. Those
-    are listed separately as allowed.
+    with known TCP ports that never reached Established and for which the
+    capture shows OPEN messages in both IP directions: simultaneous open is
+    the only event RFC 4271 section 6.8 resolves with that code. Those are
+    listed separately as allowed.
     """
     sent: dict[frozenset, set] = {}
-    found: list[str] = []
-    collisions: list[str] = []
+    opens: set[tuple[str, str]] = set()
+    notifications: list[tuple[str, str, str | None, str | None, str]] = []
     for packet in root.iter("packet"):
         protos = {p.get("name"): p for p in reversed(list(packet.iter("proto")))}
         ip, tcp = protos.get("ip"), protos.get("tcp")
-        src = f"{show(ip, 'ip.src') or '?'}:{show(tcp, 'tcp.srcport') or '?'}"
-        dst = f"{show(ip, 'ip.dst') or '?'}:{show(tcp, 'tcp.dstport') or '?'}"
+        ip_src, ip_dst = show(ip, "ip.src"), show(ip, "ip.dst")
+        src = f"{ip_src or '?'}:{show(tcp, 'tcp.srcport') or '?'}"
+        dst = f"{ip_dst or '?'}:{show(tcp, 'tcp.dstport') or '?'}"
         senders = sent.setdefault(frozenset((src, dst)), set())
         for bgp in (p for p in packet.iter("proto") if p.get("name") == "bgp"):
             kind = show(bgp, "bgp.type")
+            if kind == "1" and ip_src and ip_dst and "?" not in ip_src + ip_dst:
+                opens.add((ip_src, ip_dst))
             if kind in ("2", "4"):
                 senders.add(src)
             if kind != "3":
@@ -66,9 +70,19 @@ def notification_verdict(root: ET.Element) -> str:
                 "?",
             )
             when = "after" if len(senders) == 2 else "before"
-            line = f"{src} -> {dst} code {major}/{minor} {when} Established"
-            collision = (major, minor, when) == ("6", "7", "before") and "?" not in src + dst
-            (collisions if collision else found).append(line)
+            notifications.append((src, dst, ip_src, ip_dst, f"{major}/{minor} {when}"))
+    found: list[str] = []
+    collisions: list[str] = []
+    for src, dst, ip_src, ip_dst, code_when in notifications:
+        code, when = code_when.split(" ", 1)
+        line = f"{src} -> {dst} code {code} {when} Established"
+        known_ports = "?" not in src + dst
+        simultaneous_open = bool(ip_src and ip_dst
+                                 and (ip_src, ip_dst) in opens
+                                 and (ip_dst, ip_src) in opens)
+        collision = (code == "6/7" and when == "before" and known_ports
+                     and simultaneous_open)
+        (collisions if collision else found).append(line)
     return (
         ("PASS " if not found else "FAIL ")
         + f"{len(found)} unexpected NOTIFICATION message(s) captured"

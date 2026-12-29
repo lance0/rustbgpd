@@ -116,13 +116,22 @@ assert_link_local_capability() {
 }
 
 assert_no_ipv4_on_fabric() {
-    if docker exec "$RUSTBGPD" sh -lc 'ip -4 addr show dev eth1; ip -4 addr show dev eth2' | grep -q ' inet '; then
+    local addrs
+    if ! addrs=$(docker exec "$RUSTBGPD" sh -lc 'ip -4 addr show dev eth1; ip -4 addr show dev eth2' 2>/dev/null); then
+        fail "could not inspect rustbgpd fabric interfaces"
+        return 1
+    fi
+    if grep -q ' inet ' <<<"$addrs"; then
         fail "rustbgpd has an IPv4 address on an unnumbered fabric interface"
         docker exec "$RUSTBGPD" ip addr show >&2 || true
         return 1
     fi
     for frr in "$FRR1" "$FRR2"; do
-        if docker exec "$frr" ip -4 addr show dev eth1 | grep -q ' inet '; then
+        if ! addrs=$(docker exec "$frr" ip -4 addr show dev eth1 2>/dev/null); then
+            fail "could not inspect $frr eth1"
+            return 1
+        fi
+        if grep -q ' inet ' <<<"$addrs"; then
             fail "$frr has an IPv4 address on eth1"
             docker exec "$frr" ip addr show dev eth1 >&2 || true
             return 1

@@ -487,18 +487,21 @@ ping_burst_ok "post-failover ping burst hr -> CE (via $PE2_IP)"
 # Let the prober record a clean recovery segment, then measure.
 sleep 3
 stop_prober fail
-blackout_ms=$(prober_max_gap_ms fail)
-log "=================================================================="
-log " MEASURED LINK-FAILURE FAILOVER BLACKOUT: ${blackout_ms} ms"
-log "   (max consecutive ${PROBE_INTERVAL_MS}ms probes lost across the"
-log "   AC failure. Unlike M66's RPC drain, pe1's AC is REALLY dead, so"
-log "   this is the genuine end-to-end failover: carrier event -> drain"
-log "   -> withdrawal -> DF promotion -> flood relearn -> handover.)"
-log "=================================================================="
-if [ "$blackout_ms" -lt "$BLACKOUT_BOUND_MS" ]; then
-    ok "blackout ${blackout_ms}ms < ${BLACKOUT_BOUND_MS}ms sanity bound"
+if blackout_ms=$(prober_max_gap_ms fail); then
+    log "=================================================================="
+    log " MEASURED LINK-FAILURE FAILOVER BLACKOUT: ${blackout_ms} ms"
+    log "   (max consecutive ${PROBE_INTERVAL_MS}ms probes lost across the"
+    log "   AC failure. Unlike M66's RPC drain, pe1's AC is REALLY dead, so"
+    log "   this is the genuine end-to-end failover: carrier event -> drain"
+    log "   -> withdrawal -> DF promotion -> flood relearn -> handover.)"
+    log "=================================================================="
+    if [ "$blackout_ms" -lt "$BLACKOUT_BOUND_MS" ]; then
+        ok "blackout ${blackout_ms}ms < ${BLACKOUT_BOUND_MS}ms sanity bound"
+    else
+        fail "blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms — service did not fail over"
+    fi
 else
-    fail "blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms — service did not fail over"
+    fail "link-failure prober log missing or too short; blackout unmeasured"
 fi
 
 # ---------------------------------------------------------------------------
@@ -620,8 +623,11 @@ wait_ping "hr -> CE ping reply after recovery" 90 || true
 ping_burst_ok "post-recovery ping burst hr -> CE"
 sleep 2
 stop_prober recover
-repin_ms=$(prober_max_gap_ms recover)
-log "  INFO: recovery re-pin worst gap: ${repin_ms} ms (informational; both PEs may advertise the CE MAC during the revert window)"
+if repin_ms=$(prober_max_gap_ms recover); then
+    log "  INFO: recovery re-pin worst gap: ${repin_ms} ms (informational; both PEs may advertise the CE MAC during the revert window)"
+else
+    fail "recovery prober log missing or too short; re-pin gap unmeasured"
+fi
 log "  INFO: post-recovery CE MAC egress set: $(ce_mac_egress_ips | tr '\n' ' ')"
 
 # ---------------------------------------------------------------------------

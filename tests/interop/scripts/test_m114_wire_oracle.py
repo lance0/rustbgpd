@@ -114,6 +114,12 @@ def notification_scenarios(
         ),
         "pre-Established collision Cease sent by rustbgpd": (
             allowed(f"{local}:179 -> {source}:50000 code 6/7 before Established"),
+            opened(source)[:2]
+            + up[:1]
+            + [segment(local, 179, source, 50000, message(3, 6, 7))],
+        ),
+        "pre-Established collision Cease with no simultaneous OPEN": (
+            fail(f"{local}:179 -> {source}:50000 code 6/7 before Established"),
             up[:1] + [segment(local, 179, source, 50000, message(3, 6, 7))],
         ),
         "receiver collision Cease": (

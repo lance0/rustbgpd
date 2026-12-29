@@ -187,11 +187,11 @@ wait_multi_label_rejections_above() {
 }
 
 flap_count() {
-    rustbgpd_neighbor_json "${1:?}" | jq -r '.flap_count'
+    rustbgpd_neighbor_json "${1:?}" | jq -er '.flap_count | tonumber'
 }
 
 updates_sent() {
-    rustbgpd_neighbor_json "${1:?}" | jq -r '.updates_sent'
+    rustbgpd_neighbor_json "${1:?}" | jq -er '.updates_sent | tonumber'
 }
 
 assert_no_flap() {
@@ -288,9 +288,11 @@ labeled_row_count() {
 
 # Count of RR labeled rows for one prefix regardless of labels.
 labeled_prefix_count() {
-    local pfx=${1:?}
-    rustbgpd_labeled_json | jq --arg pfx "$pfx" \
-        '[.[] | select(.prefix == $pfx)] | length' 2>/dev/null || echo 0
+    local pfx=${1:?} json
+    json=$(rustbgpd_labeled_json) || return 1
+    jq -er --arg pfx "$pfx" \
+        'if type == "array" then [.[] | select(.prefix == $pfx)] | length
+         else error("labeled RIB is not an array") end' <<<"$json"
 }
 
 wait_labeled_row() {
@@ -312,15 +314,25 @@ wait_labeled_row() {
 wait_labeled_prefix_gone() {
     local pfx=${1:?} label=${2:?}
     local attempts=${3:-30}
+    local count status=unreadable
     log "Waiting for RR labeled RIB to drop $pfx — $label..."
     for i in $(seq 1 "$attempts"); do
-        if [ "$(labeled_prefix_count "$pfx")" -eq 0 ]; then
-            ok "RR labeled RIB swept $pfx ($label, attempt $i)"
-            return 0
+        if count=$(labeled_prefix_count "$pfx" 2>/dev/null); then
+            if [ "$count" -eq 0 ]; then
+                ok "RR labeled RIB swept $pfx ($label, attempt $i)"
+                return 0
+            fi
+            status=present
+        else
+            status=unreadable
         fi
         sleep 2
     done
-    fail "RR labeled RIB still holds $pfx ($label)"
+    if [ "$status" = present ]; then
+        fail "RR labeled RIB still holds $pfx ($label)"
+    else
+        fail "RR labeled RIB unreadable while waiting for $pfx to drop ($label)"
+    fi
     rustbgpd_labeled_json | jq . || true
     return 1
 }
@@ -349,8 +361,9 @@ client_has_reflected() {
 }
 
 client_prefix_present() {
-    local family=${1:?} pfx=${2:?}
-    client_adj_in_json "$family" | jq -e --arg pfx "$pfx" 'has($pfx)' >/dev/null
+    local family=${1:?} pfx=${2:?} json
+    json=$(client_adj_in_json "$family") || return 1
+    jq -e --arg pfx "$pfx" 'type == "object" and has($pfx)' <<<"$json" >/dev/null
 }
 
 wait_client_reflected() {
@@ -396,15 +409,27 @@ assert_client_prefix_absent() {
 wait_client_prefix_gone() {
     local family=${1:?} pfx=${2:?} label=${3:?}
     local attempts=${4:-30}
+    local json status=unreadable
     log "Waiting for client to drop $pfx — $label..."
     for i in $(seq 1 "$attempts"); do
-        if ! client_prefix_present "$family" "$pfx"; then
-            ok "client dropped $pfx ($label, attempt $i)"
-            return 0
+        if json=$(client_adj_in_json "$family" 2>/dev/null) \
+            && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$json"; then
+            if jq -e --arg pfx "$pfx" 'has($pfx)' >/dev/null 2>&1 <<<"$json"; then
+                status=present
+            else
+                ok "client dropped $pfx ($label, attempt $i)"
+                return 0
+            fi
+        else
+            status=unreadable
         fi
         sleep 2
     done
-    fail "client still holds $pfx ($label)"
+    if [ "$status" = present ]; then
+        fail "client still holds $pfx ($label)"
+    else
+        fail "client adj-in unreadable while waiting for $pfx to drop ($label)"
+    fi
     client_adj_in_json "$family" | jq . || true
     return 1
 }

@@ -181,14 +181,20 @@ fi
 # Phase 4 — no IPv4 NLRI on the v6-only session
 # ---------------------------------------------------------------------------
 
-v4_from_v6peer=$(docker exec "$FRR" vtysh -c 'show bgp ipv4 unicast json' 2>/dev/null \
-    | jq --arg p "$RUSTBGPD_V6" \
-        '[.routes // {} | .[][]? | select(.peerId == $p)] | length')
-if [ "${v4_from_v6peer:-0}" = "0" ]; then
-    ok "FRR's ipv4 unicast table has nothing from the v6-only session"
-else
-    fail "FRR learned ${v4_from_v6peer} ipv4 route(s) from the v6-only session"
+if ! v4_table=$(docker exec "$FRR" vtysh -c 'show bgp ipv4 unicast json' 2>/dev/null); then
+    fail "could not read FRR's ipv4 unicast table"
     dump_state_on_failure
+else
+    v4_from_v6peer=$(jq -er --arg p "$RUSTBGPD_V6" \
+        '(.routes | type == "object") as $shape
+        | if $shape then [.routes | .[][]? | select(.peerId == $p)] | length
+          else error("missing routes object") end' <<<"$v4_table" 2>/dev/null || true)
+    if [ "$v4_from_v6peer" = "0" ]; then
+        ok "FRR's ipv4 unicast table has nothing from the v6-only session"
+    else
+        fail "FRR v6-only session ipv4 route count unreadable or nonzero (got '${v4_from_v6peer:-unreadable}')"
+        dump_state_on_failure
+    fi
 fi
 
 # ---------------------------------------------------------------------------

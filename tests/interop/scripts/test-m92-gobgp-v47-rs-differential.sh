@@ -431,6 +431,7 @@ run_round() {
     local live_sha
     live_sha=$(docker exec "$RUSTBGPD" sha256sum /tmp/rustbgpd.toml | cut -d' ' -f1)
     if [ "$round" = baseline ]; then BASELINE_CONFIG_SHA=$live_sha; fi
+    if [ "$round" = mutant ]; then MUTANT_CONFIG_SHA=$live_sha; fi
     if [ "$round" = restore ]; then RESTORE_CONFIG_SHA=$live_sha; fi
 }
 
@@ -473,10 +474,11 @@ main() {
         run_round mutant mutant 1
         run_round restore baseline 0
         if [ "$BASELINE_CONFIG_SHA" = "$BASE_CONFIG_SHA" ] \
-            && [ "$RESTORE_CONFIG_SHA" = "$BASE_CONFIG_SHA" ]; then
-            ok "baseline and restored candidate configs are byte-identical to the checked-in input"
+            && [ "$RESTORE_CONFIG_SHA" = "$BASE_CONFIG_SHA" ] \
+            && [ "$MUTANT_CONFIG_SHA" != "$BASE_CONFIG_SHA" ]; then
+            ok "baseline and restored candidate configs are byte-identical to the checked-in input, and the mutant differed"
         else
-            fail "candidate config was not restored byte for byte"
+            fail "candidate config round-trip wrong (base=$BASE_CONFIG_SHA baseline=$BASELINE_CONFIG_SHA mutant=$MUTANT_CONFIG_SHA restore=$RESTORE_CONFIG_SHA)"
         fi
     fi
     print_summary

@@ -49,7 +49,7 @@ fi
 # ---------------------------------------------------------------------------
 
 grpc_list_evpn() {
-    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null || true
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null
 }
 
 # True if the ListBestEvpnRoutes JSON in $1 contains a route of EVPN type $2.
@@ -126,7 +126,10 @@ fi
 
 # Test 3: rustbgpd's own RIB holds the locally-originated Type 3 + Type 4.
 log "[test] rustbgpd ListBestEvpnRoutes shows the tenant's Type 3 + Type 4"
-evpn_json=$(grpc_list_evpn)
+if ! evpn_json=$(grpc_list_evpn); then
+    fail "ListBestEvpnRoutes failed before teardown"
+    exit 1
+fi
 if evpn_has_route_type "$evpn_json" 3; then
     ok "ListBestEvpnRoutes includes the L2VNI Type 3 (IMET)"
 else
@@ -178,7 +181,10 @@ fi
 
 # Test 6: rustbgpd's RIB no longer holds the tenant's Type 3 / Type 4.
 log "[test] rustbgpd ListBestEvpnRoutes drained the tenant routes"
-evpn_json=$(grpc_list_evpn)
+if ! evpn_json=$(grpc_list_evpn); then
+    fail "ListBestEvpnRoutes failed after teardown"
+    exit 1
+fi
 if evpn_has_route_type "$evpn_json" 3 || evpn_has_route_type "$evpn_json" 4; then
     fail "ListBestEvpnRoutes still shows tenant Type 3/4 after teardown"
     head -60 <<<"$evpn_json" >&2

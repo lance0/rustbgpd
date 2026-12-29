@@ -179,7 +179,8 @@ def state(directory, mode="full"):
     for row in instances:
         require(row["service_interface"] == "vlan_aware_bundle"
                 and row["ethernet_tag"] == row["vni"] - 10000 and row["readiness"] == "ready"
-                and not any(r["count"] for r in row["remote_route_drop_counts"]), "member not ready or has drops")
+                and isinstance(row.get("remote_route_drop_counts"), list)
+                and not any(r["count"] for r in row["remote_route_drop_counts"]), "member not ready, drop table missing, or has drops")
 
 
 def no_flap(directory):

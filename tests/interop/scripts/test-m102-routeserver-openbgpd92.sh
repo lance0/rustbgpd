@@ -662,14 +662,18 @@ def msgs(data):
  return out
 def open_proof(m):
  need(m[18]==1 and int.from_bytes(m[20:22],"big")==23456,"OPEN lacks AS_TRANS")
+ print("as_trans")
  d=m[29:29+m[28]]; p=0; caps={}
  while p<len(d):
   need(d[p]==2,"unexpected OPEN parameter"); n=d[p+1]; v=d[p+2:p+2+n]; p+=2+n; q=0
   while q<len(v): code=v[q]; size=v[q+1]; caps.setdefault(code,[]).append(v[q+2:q+2+size]); q+=2+size
  need(caps.get(65)==[(4200000201).to_bytes(4,"big")],"capability 65 ASN mismatch")
+ print("cap65_asn")
  need(caps.get(9)==[b"\x02"],"role capability 9 mismatch")
+ print("role9")
  need(b"\x00\x01\x00\x01" in caps.get(1,[]),"IPv4 MP tuple absent")
  need(b"\x00\x02\x00\x01" in caps.get(1,[]),"IPv6 MP tuple absent")
+ print("mp_v4_v6")
 def update(m):
  b=m[19:]; w=int.from_bytes(b[:2],"big"); p=2+w; n=int.from_bytes(b[p:p+2],"big"); a=b[p+2:p+2+n]; nlri=b[p+2+n:]; p=0; path=None
  nh=None; community=None; large=None
@@ -690,9 +694,11 @@ need(len(opens)==1,"expected exactly one OpenBGPD OPEN"); open_proof(opens[0])
 want_community=(64512).to_bytes(2,"big")+(102).to_bytes(2,"big")
 want_large=(4200000201).to_bytes(4,"big")+(102).to_bytes(4,"big")+(1).to_bytes(4,"big")
 proofs=[update(m) for m in allm if m[18]==2]
-need(any(p==4200000201 and nh==bytes([10,102,1,2]) and c==want_community and lc==want_large and has_nlri(n)
- for p,nh,c,lc,n in proofs),"exact UPDATE attributes absent")
-print("as_trans cap65_asn role9 mp_v4_v6 update_path_nexthop update_communities")
+matching=[(c,lc) for p,nh,c,lc,n in proofs if p==4200000201 and nh==bytes([10,102,1,2]) and has_nlri(n)]
+need(matching,"exact UPDATE path and next hop absent")
+print("update_path_nexthop")
+need((want_community,want_large) in matching,"exact UPDATE attributes absent")
+print("update_communities")
 PY
 }
 
@@ -1091,13 +1097,14 @@ assert_policy() {
  frr_has ipv4 "$OPEN_V4" && open_has "$FRR_V4" && ok "policy positive controls pass both directions" || fail "policy positive control missing"
 }
 assert_wire() {
- local result; result=$(raw_oracle "$PAYLOADS")
- grep -qw as_trans <<<"$result" && ok "raw OPEN uses AS_TRANS" || fail "AS_TRANS missing"
- grep -qw cap65_asn <<<"$result" && ok "raw capability 65 carries ASN 4200000201" || fail "capability 65 mismatch"
- grep -qw role9 <<<"$result" && ok "raw capability 9 carries rs-client role" || fail "role capability mismatch"
- grep -qw mp_v4_v6 <<<"$result" && ok "raw OPEN carries exact IPv4/IPv6 MP tuples" || fail "MP tuples mismatch"
- grep -qw update_path_nexthop <<<"$result" && ok "raw UPDATE has exact AS_PATH/NEXT_HOP" || fail "UPDATE path/next-hop mismatch"
- grep -qw update_communities <<<"$result" && ok "raw UPDATE has exact standard/Large Communities" || fail "UPDATE communities mismatch"
+ local result
+ result=$(raw_oracle "$PAYLOADS") || { fail "raw wire oracle failed"; return 1; }
+ grep -Fxq as_trans <<<"$result" && ok "raw OPEN uses AS_TRANS" || fail "AS_TRANS missing"
+ grep -Fxq cap65_asn <<<"$result" && ok "raw capability 65 carries ASN 4200000201" || fail "capability 65 mismatch"
+ grep -Fxq role9 <<<"$result" && ok "raw capability 9 carries rs-client role" || fail "role capability mismatch"
+ grep -Fxq mp_v4_v6 <<<"$result" && ok "raw OPEN carries exact IPv4/IPv6 MP tuples" || fail "MP tuples mismatch"
+ grep -Fxq update_path_nexthop <<<"$result" && ok "raw UPDATE has exact AS_PATH/NEXT_HOP" || fail "UPDATE path/next-hop mismatch"
+ grep -Fxq update_communities <<<"$result" && ok "raw UPDATE has exact standard/Large Communities" || fail "UPDATE communities mismatch"
 }
 inventory_row_matches() {
  local rc=0

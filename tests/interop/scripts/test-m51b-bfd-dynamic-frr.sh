@@ -110,7 +110,15 @@ bfd_down_notification_logs() {
                     and ((.description // "") | test("BFD Down")))))] | length'
 }
 
-now_ms() { date +%s%3N; }
+now_ms() {
+    local ns
+    ns=$(date +%s%N)
+    if [[ "$ns" =~ ^[0-9]+$ ]] && [ "${#ns}" -ge 16 ]; then
+        echo $((10#$ns / 1000000))
+    else
+        echo "${ns:-0}"
+    fi
+}
 
 dump_state_on_failure() {
     echo "===== rustbgpd GetBfdSessions =====" >&2
@@ -189,10 +197,21 @@ fi
 
 # frr1 is frozen once `docker pause` returns, so detection fires at most one
 # detection time (900 ms) after that; the daemon's own log stamps it.
-down_log_ms=$(docker exec "$RUSTBGPD" cat "$LOG" \
+down_log_ts=$(docker exec "$RUSTBGPD" cat "$LOG" \
     | jq -Rr --arg peer "$PEER1" 'fromjson? | select(.fields.peer == $peer
         and .fields.message == "BFD down — tearing down BGP session before the hold timer")
-        | .timestamp' | tail -n 1 | xargs -r -I{} date -d {} +%s%3N)
+        | .timestamp' | tail -n 1)
+down_log_ms=""
+if [ -n "$down_log_ts" ]; then
+    down_ns=$(date -d "$down_log_ts" +%s%N 2>/dev/null || true)
+    if [[ "$down_ns" =~ ^[0-9]+$ ]]; then
+        if [ "${#down_ns}" -ge 16 ]; then
+            down_log_ms=$((10#$down_ns / 1000000))
+        else
+            down_log_ms=$((10#$down_ns))
+        fi
+    fi
+fi
 if [ -n "$down_log_ms" ] && [ $((down_log_ms - applied_ms)) -le "$DETECT_LOG_BOUND_MS" ]; then
     ok "the daemon logged BFD Down for $PEER1 $((down_log_ms - applied_ms)) ms after frr1 was frozen (detect 900 ms, bound ${DETECT_LOG_BOUND_MS} ms)"
 else
@@ -216,10 +235,12 @@ else
     fail "BFD sessions after the teardown: '$peers_now' (expected '$PEER2')"
     dump_state_on_failure
 fi
-if [ -z "$(bfd_up_gauge "$PEER1")" ]; then
-    ok "bfd_session_up{peer=\"$PEER1\"} is removed with its session"
-else
+if ! bfd_metrics=$(prom_scrape "$RUSTBGPD") || [ -z "$bfd_metrics" ]; then
+    fail "could not scrape rustbgpd metrics to verify bfd_session_up removal"
+elif grep -q "^bfd_session_up{.*peer=\"$PEER1\".*} " <<<"$bfd_metrics"; then
     fail "bfd_session_up{peer=\"$PEER1\"} outlived its session ($(bfd_up_gauge "$PEER1"))"
+else
+    ok "bfd_session_up{peer=\"$PEER1\"} is removed with its session"
 fi
 
 # frr2 never moved.

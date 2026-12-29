@@ -31,6 +31,53 @@ TYPE_NAMES = {
 }
 
 
+def parse_initiation(body):
+    """Decode Initiation information TLVs (RFC 7854 section 4.3)."""
+    info = {}
+    offset = 0
+    while offset + 4 <= len(body):
+        tlv_type, tlv_len = struct.unpack("!HH", body[offset : offset + 4])
+        offset += 4
+        value = body[offset : offset + tlv_len]
+        if len(value) < tlv_len:
+            break
+        offset += tlv_len
+        if tlv_type == 1:
+            info["sys_descr"] = value.decode("utf-8", "replace")
+        elif tlv_type == 2:
+            info["sys_name"] = value.decode("utf-8", "replace")
+    return info
+
+
+def parse_update_prefixes(body):
+    """Extract announced IPv4 unicast prefixes from one RouteMonitoring body."""
+    if len(body) < 42 + 19 + 4:
+        return []
+    pdu = body[42:]
+    if pdu[:16] != b"\xff" * 16:
+        return []
+    if pdu[18] != 2:
+        return []
+    offset = 19
+    withdrawn = struct.unpack("!H", pdu[offset : offset + 2])[0]
+    offset += 2 + withdrawn
+    if offset + 2 > len(pdu):
+        return []
+    attr_len = struct.unpack("!H", pdu[offset : offset + 2])[0]
+    offset += 2 + attr_len
+    prefixes = []
+    while offset < len(pdu):
+        plen = pdu[offset]
+        offset += 1
+        octets = (plen + 7) // 8
+        if plen > 32 or offset + octets > len(pdu):
+            break
+        raw = pdu[offset : offset + octets] + b"\x00" * (4 - octets)
+        offset += octets
+        prefixes.append(f"{socket.inet_ntoa(raw)}/{plen}")
+    return prefixes
+
+
 def recv_exact(sock, n):
     """Receive exactly n bytes."""
     buf = b""
@@ -97,6 +144,10 @@ def main():
                 flags = body[1]
                 entry["rib_out"] = bool(flags & 0x10)
                 entry["post_policy"] = bool(flags & 0x40)
+            if msg_type == 4:
+                entry.update(parse_initiation(body))
+            if msg_type == 0:
+                entry["prefixes"] = parse_update_prefixes(body)
             # Loc-RIB PeerUp: parse the VRF/Table Name TLV (type 3)
             # after the two OPEN PDUs (RFC 9069 §5.2.2).
             if msg_type == 3 and len(body) >= 2 and body[0] == 3:

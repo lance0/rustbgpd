@@ -82,10 +82,13 @@ wait_frr_evpn_mac_withdrawn() {
     local mac=${3:?}
     local timeout=${4:-15}
     local attempts=$((timeout / 2))
+    local out
     for _ in $(seq 1 "$attempts"); do
-        if ! docker exec "$container" vtysh -c "show evpn mac vni $vni json" 2>/dev/null \
-            | grep -i "\"$mac\"" >/dev/null; then
-            return 0
+        if out=$(docker exec "$container" vtysh -c "show evpn mac vni $vni json" 2>/dev/null) \
+            && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$out"; then
+            if ! grep -qi "\"$mac\"" <<<"$out"; then
+                return 0
+            fi
         fi
         sleep 2
     done
@@ -94,12 +97,10 @@ wait_frr_evpn_mac_withdrawn() {
 
 frr_evpn_mac_route_detail() {
     local container=${1:?}
-    # FRR's MAC/IP route detail text — `show evpn mac vni X json` does
-    # not expose ORIGINATOR_ID or CLUSTER_LIST in its JSON schema, but
-    # `show bgp l2vpn evpn route detail` does in plain text. Use the
-    # text view so the assertions can match labelled fields rather
-    # than substring-grepping the route's own next-hop.
-    docker exec "$container" vtysh -c "show bgp l2vpn evpn route detail" 2>/dev/null
+    # `show evpn mac vni X json` does not expose ORIGINATOR_ID or
+    # CLUSTER_LIST; the EVPN route detail JSON view does, as structured
+    # per-path fields, so the assertions can scope to the target route.
+    docker exec "$container" vtysh -c "show bgp l2vpn evpn route detail json" 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -157,22 +158,31 @@ fi
 # would always be a substring grep that false-positives on the
 # next-hop IP.
 log "[test] Reflected Type 2 has ORIGINATOR_ID + CLUSTER_LIST set"
-macip_detail=$(frr_evpn_mac_route_detail "$VTEP_B")
-if grep -q "$TEST_MAC" <<<"$macip_detail"; then
-    if grep -qE "Originator: ?$VTEP_A_IP" <<<"$macip_detail"; then
-        ok "ORIGINATOR_ID == $VTEP_A_IP on reflected UPDATE"
+macip_detail=$(frr_evpn_mac_route_detail "$VTEP_B") || { fail "could not read EVPN route detail JSON"; macip_detail=""; }
+macip_entry=$(jq -c --arg mac "$TEST_MAC" '
+    [.. | objects | select(.routeType? == 2 and .mac? == $mac)] | first // empty
+' <<<"$macip_detail" 2>/dev/null || true)
+if [ -n "$macip_entry" ] && [ "$macip_entry" != "null" ]; then
+    originator=$(jq -r --arg mac "$TEST_MAC" '
+        [.. | objects | select(.routeType? == 2 and .mac? == $mac) | .paths[0][0]?][0]
+        | .originatorId // empty' <<<"$macip_detail" 2>/dev/null || true)
+    if [ "$originator" = "$VTEP_A_IP" ]; then
+        ok "ORIGINATOR_ID == $VTEP_A_IP on reflected Type 2 route"
     else
-        fail "ORIGINATOR_ID not set to VTEP-A's router-id"
+        fail "ORIGINATOR_ID on reflected Type 2 route is '${originator:-<none>}', expected $VTEP_A_IP"
         head -40 <<<"$macip_detail" >&2
     fi
-    if grep -qE "Cluster ?[Ll]ist: ?$RR_CLUSTER_ID" <<<"$macip_detail"; then
-        ok "CLUSTER_LIST contains RR cluster-id $RR_CLUSTER_ID"
+    cluster_match=$(jq -r --arg mac "$TEST_MAC" --arg c "$RR_CLUSTER_ID" '
+        [.. | objects | select(.routeType? == 2 and .mac? == $mac) | .paths[0][0]?][0]
+        | (.clusterList.list // []) | index($c) != null' <<<"$macip_detail" 2>/dev/null || true)
+    if [ "$cluster_match" = "true" ]; then
+        ok "CLUSTER_LIST contains RR cluster-id $RR_CLUSTER_ID on reflected Type 2 route"
     else
-        fail "CLUSTER_LIST missing the RR cluster-id"
+        fail "CLUSTER_LIST on reflected Type 2 route lacks $RR_CLUSTER_ID"
         head -40 <<<"$macip_detail" >&2
     fi
 else
-    fail "VTEP-B's MAC/IP route detail doesn't contain $TEST_MAC"
+    fail "VTEP-B's EVPN route detail JSON has no Type 2 route for $TEST_MAC"
 fi
 
 # Test 6: rustbgpd's gRPC ListBestEvpnRoutes surfaces the Type 2 route

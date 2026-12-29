@@ -151,18 +151,19 @@ test_inject_with_ec() {
     log "Injecting 10.99.0.0/24 with RT:65001:42 ($inject_ec)"
 
     # Inject route with EC
-    local result
-    result=$(grpc_add_path "{
+    if grpc_add_path "{
         \"prefix\": \"10.99.0.0\",
         \"prefix_length\": 24,
         \"next_hop\": \"10.0.0.1\",
         \"origin\": 0,
         \"as_path\": [65001],
         \"extended_communities\": [\"$inject_ec\"]
-    }")
-
-    # Verify injection succeeded (empty response = success)
-    ok "AddPath accepted"
+    }" >/dev/null; then
+        ok "AddPath accepted"
+    else
+        fail "AddPath rejected the extended-community injection"
+        return 1
+    fi
 
     sleep 2
 

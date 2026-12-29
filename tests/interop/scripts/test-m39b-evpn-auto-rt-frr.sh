@@ -148,13 +148,23 @@ fi
 # Test 3: the RT on the wire is the AS:VNI form — proves rustbgpd's
 # IP-VRF auto-RT and FRR's default tenant-VRF auto-RT agree.
 log "[test] auto-derived RT on the wire is $EXPECTED_AUTO_RT"
-detail=$(docker exec "$PE2" vtysh -c "show bgp l2vpn evpn route detail" 2>/dev/null || true)
-if grep -q "$PE1_ORIGINATED_HOST" <<<"$detail" \
-    && grep -q "$EXPECTED_AUTO_RT" <<<"$detail"; then
-    ok "auto-derived AS:VNI RT $EXPECTED_AUTO_RT present on the received route"
+if ! detail=$(docker exec "$PE2" vtysh -c "show bgp l2vpn evpn route detail json" 2>/dev/null); then
+    fail "could not read FRR EVPN route detail JSON"
+    detail=""
+fi
+route_entry=$(jq -c --arg ip "$PE1_ORIGINATED_HOST" '
+    [.. | objects | select(.routeType? == 5 and .ip? == $ip)] | first // empty' \
+    <<<"$detail" 2>/dev/null || true)
+if [ -n "$route_entry" ] && [ "$route_entry" != "null" ]; then
+    route_ec=$(jq -r '.paths[0][0].extendedCommunity.string // empty' <<<"$route_entry" 2>/dev/null || true)
+    if grep -qE "(^| )RT:${EXPECTED_AUTO_RT}( |$)" <<<"$route_ec"; then
+        ok "auto-derived AS:VNI RT $EXPECTED_AUTO_RT present on the received route"
+    else
+        fail "expected auto-derived RT $EXPECTED_AUTO_RT not on the received route (extended community: '${route_ec:-<none>}')"
+    fi
 else
-    fail "expected auto-derived RT $EXPECTED_AUTO_RT not found on the wire"
-    echo "$detail" | grep -iE "route distinguisher|extended comm|rt:|192.0.2" | sed -n '1,20p' >&2
+    fail "no Type 5 route for $PE1_ORIGINATED_HOST in FRR EVPN detail JSON"
+    echo "$detail" | head -40 >&2
 fi
 
 # Test 4: FRR imports PE1's prefix into vrf1 — rustbgpd→FRR auto-RT

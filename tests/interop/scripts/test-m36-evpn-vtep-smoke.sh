@@ -57,7 +57,7 @@ rb_fdb_has_mac() {
 
 rb_fdb_has_extern_learn() {
     local mac=${1:?}
-    rb_fdb | grep -iF "$mac" | grep -qE 'extern_learn|offload'
+    rb_fdb | grep -iF "$mac" | grep -qw 'extern_learn'
 }
 
 rb_fdb_dst_for_mac() {
@@ -78,14 +78,14 @@ rb_fdb_dst_for_mac() {
 #     where to encap.
 rb_fdb_has_bridge_master_row() {
     local mac=${1:?}
-    rb_fdb | grep -iF "$mac" | grep 'master ' | grep -qE 'extern_learn|offload'
+    rb_fdb | grep -iF "$mac" | grep 'master ' | grep -qw 'extern_learn'
 }
 
 rb_fdb_has_vxlan_self_dst_row() {
     local mac=${1:?}
     local want_dst=${2:?}
     rb_fdb | grep -iF "$mac" | grep "dst $want_dst" \
-        | grep 'self' | grep -qE 'extern_learn|offload'
+        | grep 'self' | grep -qw 'extern_learn'
 }
 
 # Inject / withdraw a static MAC on the FRR side. Zebra

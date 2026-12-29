@@ -466,9 +466,9 @@ done
 check "M100 produced exactly 20 unique cells" jq -se \
     'length == 20 and ([.[] | (.receiver + "/" + .case)] | unique | length) == 20' \
     "$ARTIFACT_DIR/outcomes.jsonl"
-check "every M100 row has an explicit outcome" jq -se \
-    'all(.[]; (.outcome | IN("accepted","treat_as_withdraw","same_session_withdrawal","reset")))' \
-    "$ARTIFACT_DIR/outcomes.jsonl"
+# Each row's outcome is classified by this script and checked against the
+# frozen expected matrix by --verify-results below; no tautological
+# membership check is reported here.
 check "M100 current-daemon receiver produced exactly 5 unique cells" jq -se \
     'length == 5 and ([.[] | (.receiver + "/" + .case)] | unique | length) == 5' \
     "$ARTIFACT_DIR/outcomes-current.jsonl"

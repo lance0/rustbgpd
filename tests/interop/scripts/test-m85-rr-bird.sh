@@ -112,13 +112,18 @@ grpc_get_metrics() {
         "$GRPC_ADDR" rustbgpd.v1.ControlService/GetMetrics 2>/dev/null
 }
 
-# Sum of bgp_gr_stale_routes across peers on the RR.
+# Sum of bgp_gr_stale_routes across peers on the RR. Fails when the
+# metrics query fails or no peer series is present, so absence of a
+# scrape cannot read as zero stale routes.
 rr_stale_count() {
-    local total=0
-    while IFS= read -r val; do
-        total=$((total + ${val%.*}))
-    done < <(grpc_get_metrics | grep -oP 'bgp_gr_stale_routes\{[^}]*\}\s+\K[0-9.]+' || true)
-    echo "$total"
+    grpc_get_metrics | jq -er '.prometheusText | strings' | awk '
+        /^bgp_gr_stale_routes\{/ {
+            if ($2 !~ /^[0-9]+$/) exit 1
+            total += $2
+            seen = 1
+        }
+        END { if (!seen) exit 1; print total }
+    '
 }
 
 # Poll until a command succeeds; usage: poll <tries> <sleep> <label> cmd...
@@ -292,8 +297,16 @@ test_no_reflect_back() {
     fi
 }
 
-stale_at_least() { [ "$(rr_stale_count)" -ge "${1:?}" ]; }
-stale_is_zero()  { [ "$(rr_stale_count)" -eq 0 ]; }
+stale_at_least() {
+    local n
+    n=$(rr_stale_count) || return 1
+    [ "$n" -ge "${1:?}" ]
+}
+stale_is_zero() {
+    local n
+    n=$(rr_stale_count) || return 1
+    [ "$n" -eq 0 ]
+}
 
 # ---------------------------------------------------------------------------
 # Test 5: GR helper — bird1 (graceful restart on)
@@ -357,10 +370,13 @@ test_gr_bird2_aware() {
         bird_lacks_bgp_route "$BIRD1" "$B2_V6"
     poll 10 2 "rustbgpd client loses $B2_V4" client_lacks_route "$B2_V4"
 
-    if stale_is_zero; then
+    local stale
+    if ! stale=$(rr_stale_count); then
+        fail "cannot read the RR stale-route gauges after bird2 stopped"
+    elif [ "$stale" -eq 0 ]; then
         ok "no stale routes on the RR (aware-mode peer not GR-preserved)"
     else
-        fail "RR stale-preserved an aware-mode (no-AF) GR peer: $(rr_stale_count) stale"
+        fail "RR stale-preserved an aware-mode (no-AF) GR peer: $stale stale"
     fi
 
     # Recovery: bird2 comes back, everything re-converges.

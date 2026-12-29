@@ -639,10 +639,10 @@ else
     fail "evpn_l3_neighbor_adopted_total='$n_adopted' (want 1)"
     prom_scrape | grep -E '^evpn_l3' >&2 || true
 fi
-if [ "${n_reaped:-0}" -eq 0 ] 2>/dev/null; then
+if [[ "$n_reaped" =~ ^[0-9]+$ ]] && [ "$n_reaped" -eq 0 ]; then
     ok "evpn_l3_neighbor_reaped_total=$n_reaped (== 0: claimed by A)"
 else
-    fail "evpn_l3_neighbor_reaped_total='$n_reaped' (want 0)"
+    fail "evpn_l3_neighbor_reaped_total='$n_reaped' (want numeric 0)"
     prom_scrape | grep -E '^evpn_l3' >&2 || true
 fi
 if [ "${f_adopted:-0}" -eq 1 ] 2>/dev/null; then
@@ -651,10 +651,10 @@ else
     fail "evpn_l3vxlan_fdb_adopted_total='$f_adopted' (want 1)"
     prom_scrape | grep -E '^evpn_l3' >&2 || true
 fi
-if [ "${f_reaped:-0}" -eq 0 ] 2>/dev/null; then
+if [[ "$f_reaped" =~ ^[0-9]+$ ]] && [ "$f_reaped" -eq 0 ]; then
     ok "evpn_l3vxlan_fdb_reaped_total=$f_reaped (== 0: claimed by A)"
 else
-    fail "evpn_l3vxlan_fdb_reaped_total='$f_reaped' (want 0)"
+    fail "evpn_l3vxlan_fdb_reaped_total='$f_reaped' (want numeric 0)"
     prom_scrape | grep -E '^evpn_l3' >&2 || true
 fi
 

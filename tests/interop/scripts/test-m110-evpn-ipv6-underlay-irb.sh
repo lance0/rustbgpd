@@ -193,7 +193,10 @@ pe1_route_installed() {
 
 pe1_installed_count() {
     grpcurl_call -d '{"name":"vrf1"}' "$GRPC_ADDR" rustbgpd.v1.EvpnService/GetIpVrf 2>/dev/null \
-        | jq -r '.installedRoutesCount // 0' 2>/dev/null || true
+        | jq -er 'if type == "object" and .name == "vrf1"
+            and ((.installedRoutesCount // 0) | type == "number")
+            then (.installedRoutesCount // 0)
+            else error("missing installedRoutesCount") end' 2>/dev/null
 }
 
 pe1_installed_count_is() {
@@ -218,7 +221,10 @@ start_rustbgpd
 
 log "[1] underlay premise: eth1 holds no IPv4 address on either side"
 for node in "$PE1" "$PE2"; do
-    v4=$(docker exec "$node" ip -4 -o addr show dev eth1 2>/dev/null || true)
+    if ! v4=$(docker exec "$node" ip -4 -o addr show dev eth1 2>/dev/null); then
+        fail "$node eth1 could not be inspected — the IPv6-only premise is unproven"
+        continue
+    fi
     if [ -z "$v4" ]; then
         ok "$node eth1 has no IPv4 address"
     else

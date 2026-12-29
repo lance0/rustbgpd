@@ -95,17 +95,26 @@ poll() {
 
 # BIRD's full view of one exact net.
 bird_route_all() {
-    docker exec "$BIRD" birdc "show route ${1:?} all" 2>/dev/null
+    docker exec "$BIRD" birdc "show route ${1:?} all"
 }
 
 bird_filtered_route_all() {
-    docker exec "$BIRD" birdc "show route ${1:?} filtered all" 2>/dev/null
+    docker exec "$BIRD" birdc "show route ${1:?} filtered all"
 }
 
 # True if BIRD holds a path for the net from the given arouteserver
 # client protocol (protocol names follow the client ids: AS64500_1 ...).
-bird_has_from()   { bird_route_all "${1:?}" | grep -qF "[${2:?} "; }
-bird_lacks_from() { ! bird_has_from "$1" "$2"; }
+bird_has_from() { bird_route_all "${1:?}" | grep -F "[${2:?} " >/dev/null; }
+bird_lacks_from() {
+    local output status=0
+    output=$(bird_route_all "${1:?}") || status=$?
+    if [ "$status" -ne 0 ]; then
+        # An exact lookup of a filtered-out prefix is not a broken query.
+        [[ "$status" -eq 1 && "${output##*$'\n'}" == "Network not found" ]] || return "$status"
+        return 0
+    fi
+    [[ "$output" != *"[${2:?} "* ]]
+}
 
 bird_filtered_has_tags() {
     local output cause=${3:?}
@@ -120,8 +129,12 @@ bird_filtered_has_tags() {
                 && grep -Eq "\\(64496,[[:space:]]*65521,[[:space:]]*3\\)" <<<"$output"; }; }
 }
 
-rs_accepted_has()   { rs_ctl rib received "${1:?}" | grep -F "${2:?}" >/dev/null; }
-rs_accepted_lacks() { ! rs_accepted_has "$1" "$2"; }
+rs_accepted_has() { rs_ctl rib received "${1:?}" | grep -F "${2:?}" >/dev/null; }
+rs_accepted_lacks() {
+    local output
+    output=$(rs_ctl rib received "${1:?}") || return $?
+    [[ "$output" != *"${2:?}"* ]]
+}
 
 # True if the member's rejected-route store retains the prefix with the
 # canonical policy_reject reason token.
@@ -131,7 +144,13 @@ rs_rejected_has() {
             '[.rejected_routes[] | select(.prefix == $p and .reason == "policy_reject")] | length > 0' \
         >/dev/null 2>&1
 }
-rs_rejected_lacks() { ! rs_rejected_has "$1" "$2"; }
+rs_rejected_lacks() {
+    local output
+    output=$(rs_ctl rib received "${1:?}" --rejected -j) || return $?
+    jq -e --arg p "${2:?}" \
+        '[.rejected_routes[] | select(.prefix == $p and .reason == "policy_reject")] | length == 0' \
+        >/dev/null 2>&1 <<<"$output"
+}
 
 rs_established_count() {
     rs_ctl neighbor -j | jq '[.[] | select(.state == "Established")] | length' 2>/dev/null || echo 0
@@ -235,11 +254,12 @@ render_rustbgpd_config() {
         fail "renderer reject-community artifact does not match the pinned site"
         return 1
     fi
-    if cargo test -q -p birdwatcher-adapter \
-        arouteserver_translation_is_scoped_scrubbed_deduped_and_conservative; then
+    if adapter_out=$(cargo test -q -p birdwatcher-adapter \
+        arouteserver_translation_is_scoped_scrubbed_deduped_and_conservative 2>&1) \
+        && grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' <<<"$adapter_out"; then
         ok "adapter maps order-ambiguous length/RPKI reasons to generic zero only"
     else
-        fail "adapter order-ambiguous generic fallback proof failed"
+        fail "adapter order-ambiguous generic fallback proof failed: $adapter_out"
         return 1
     fi
 

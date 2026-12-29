@@ -96,18 +96,26 @@ rs_rejected_ownership() {
             | length > 0' >/dev/null 2>&1
 }
 
-# A member's Adj-RIB-In from the RS for one prefix: the next hop, or "".
+# A member's Adj-RIB-In from the RS for one family, as a JSON object.
+# Non-zero on CLI failure or a reply that is not a JSON object, so absence
+# can never be inferred from an unreadable query.
+member_adj_in_json() {
+    local member=${1:?} family=${2:?} out
+    out=$(docker exec "$(member_container "$member")" \
+        gobgp neighbor "$RS_ADDR" adj-in -a "$family" -j 2>/dev/null) || return 1
+    jq -e 'type == "object"' >/dev/null 2>&1 <<<"$out" || return 1
+    printf '%s\n' "$out"
+}
+
+# The next hop of one prefix from a validated member Adj-RIB-In JSON.
 # An RFC 8950 IPv4 route and every IPv6 route carry it inside MP_REACH_NLRI
 # (attribute 14); a classic IPv4 route would carry it as NEXT_HOP.
-member_next_hop_from_rs() {
-    docker exec "$(member_container "${1:?}")" \
-        gobgp neighbor "$RS_ADDR" adj-in -a "${2:?}" -j 2>/dev/null \
-        | jq -r --arg p "${3:?}" '
-            ((.[$p] // [])[0] // {}) as $path
-            | ($path.nexthop // ([$path.attrs[]? | select(.type == 14) | .nexthop][0])) // empty'
+adj_in_next_hop() {
+    local pfx=${1:?}
+    jq -r --arg p "$pfx" '
+        ((.[$p] // [])[0] // {}) as $path
+        | ($path.nexthop // ([$path.attrs[]? | select(.type == 14) | .nexthop][0])) // empty'
 }
-member_has_from_rs()   { [ -n "$(member_next_hop_from_rs "$1" "$2" "$3")" ]; }
-member_lacks_from_rs() { [ -z "$(member_next_hop_from_rs "$1" "$2" "$3")" ]; }
 
 # Both OPENs carried the Extended Next Hop capability with the exact
 # (IPv4 unicast NLRI, IPv6 next hop) tuple.
@@ -250,7 +258,11 @@ assert_ownership() {
     poll 15 2 "RS rejected 198.51.100.128/25 from member1: next_hop_ownership / foreign_next_hop naming $MEMBER2_ADDR" \
         rs_rejected_ownership "$MEMBER1_ADDR" "198.51.100.128/25" "$MEMBER2_ADDR" \
         || rs_ctl rib received "$MEMBER1_ADDR" --rejected -j >&2 || true
-    if [ -z "$(rs_received_next_hop "$MEMBER1_ADDR" ipv4 198.51.100.128/25)" ]; then
+    local accepted
+    if ! accepted=$(rs_ctl rib received "$MEMBER1_ADDR" -a ipv4 -j) \
+        || ! jq -e 'type == "array"' >/dev/null <<<"$accepted"; then
+        fail "RS accepted view unreadable for member1"
+    elif jq -e 'all(.[]; .prefix != "198.51.100.128/25")' >/dev/null <<<"$accepted"; then
         ok "RS accepted view clean of the foreign-next-hop route"
     else
         fail "the foreign-next-hop route leaked into the RS accepted view"
@@ -263,26 +275,36 @@ assert_ownership() {
 
 assert_transparent_export() {
     log "Transparent export: each member receives the other's routes with the ORIGINATOR's IPv6 next hop..."
-    local spec target family prefix nh got
+    local spec target family prefix nh got json i
+    local foreign_prefix="198.51.100.128/25"
     for spec in "member2 ipv4 198.51.100.0/24 $MEMBER1_ADDR" \
                 "member2 ipv6 2001:db8:1::/48 $MEMBER1_ADDR" \
                 "member1 ipv4 203.0.113.0/24 $MEMBER2_ADDR"; do
         set -- $spec
         target=$1; family=$2; prefix=$3; nh=$4
-        if poll 15 2 "$target receives $prefix from the RS" member_has_from_rs "$target" "$family" "$prefix"; then
-            got=$(member_next_hop_from_rs "$target" "$family" "$prefix")
-            if [ "$got" = "$nh" ]; then
-                ok "$target sees next hop $got on $prefix (originator's address, RS transparent)"
-            else
-                fail "$target sees next hop '$got' on $prefix, expected the originator $nh"
+        for i in $(seq 1 15); do
+            if json=$(member_adj_in_json "$target" "$family") \
+                && jq -e --arg pfx "$prefix" 'has($pfx)' >/dev/null <<<"$json"; then
+                ok "$target receives $prefix from the RS (attempt $i)"
+                if got=$(adj_in_next_hop "$prefix" <<<"$json") && [ "$got" = "$nh" ]; then
+                    ok "$target sees next hop $got on $prefix (originator's address, RS transparent)"
+                else
+                    fail "$target sees next hop '$got' on $prefix, expected the originator $nh"
+                fi
+                continue 2
             fi
-        fi
+            sleep 2
+        done
+        fail "$target: could not confirm $prefix from the RS within 30s (last adj-in: ${json:-unreadable})"
     done
     sleep 2
-    if member_lacks_from_rs member2 ipv4 198.51.100.128/25; then
-        ok "member2 never receives the foreign-next-hop route"
+    if ! json=$(member_adj_in_json member2 ipv4); then
+        fail "member2 adj-in unreadable; cannot prove $foreign_prefix is absent"
+    elif jq -e --arg pfx "$foreign_prefix" 'has($pfx)' >/dev/null 2>&1 <<<"$json"; then
+        got=$(adj_in_next_hop "$foreign_prefix" <<<"$json") || got=""
+        fail "member2 RECEIVED the foreign-next-hop route (next hop '$got')"
     else
-        fail "member2 RECEIVED the foreign-next-hop route (next hop $(member_next_hop_from_rs member2 ipv4 198.51.100.128/25))"
+        ok "member2 never receives the foreign-next-hop route"
     fi
 }
 

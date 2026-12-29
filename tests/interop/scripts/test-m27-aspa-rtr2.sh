@@ -280,10 +280,12 @@ test_aspa_best_path_explain() {
     local explain
     explain=$(grpc_explain "172.16.0.0" 24)
 
-    if grep -qi "aspa_preference" <<<"$explain"; then
+    local reason
+    reason=$(jq -r '.bestReason // empty' <<<"$explain" 2>/dev/null || true)
+    if [ "$reason" = "aspa_preference" ]; then
         ok "ExplainBestPath shows aspa_preference as decisive reason"
     else
-        fail "ExplainBestPath does not mention aspa_preference"
+        fail "ExplainBestPath decisive reason is '${reason:-<unreadable>}', expected aspa_preference"
         log "Explain output: $(head -20 <<<"$explain")"
     fi
 }

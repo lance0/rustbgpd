@@ -22,6 +22,8 @@ source "$SCRIPT_DIR/test-lib.sh"
 
 GOBGP_SRC="clab-${TOPO}-gobgp-src"
 GOBGP_SINK="clab-${TOPO}-gobgp-sink"
+SRC_ADDR="10.0.0.2"
+SINK_ADDR="10.0.1.2"
 NODE_NAME="m73-node"
 
 BGPLS_NODE_ARGS=(
@@ -59,6 +61,12 @@ gobgp_ls_json() {
 
 rustbgpd_bgpls_json() {
     docker exec "$RUSTBGPD" rbgp -s http://127.0.0.1:50051 rib bgpls -j
+}
+
+# A snapshot of Established alone misses a flap followed by a reconnect.
+peer_flaps() {
+    docker exec "$RUSTBGPD" rbgp -s http://127.0.0.1:50051 neighbor "${1:?}" -j \
+        | jq -er 'select(.state == "Established") | .flap_count | tonumber'
 }
 
 wait_gobgp_established() {
@@ -169,10 +177,23 @@ test_bgpls_reflection() {
 
 test_bgpls_withdrawal() {
     log "Test 2: GoBGP source withdraws BGP-LS Node NLRI"
+    local src_before sink_before src_after sink_after
+    if ! src_before=$(peer_flaps "$SRC_ADDR") || ! sink_before=$(peer_flaps "$SINK_ADDR"); then
+        fail "cannot confirm both BGP-LS sessions Established before withdrawal"
+        return 1
+    fi
     gobgp "$GOBGP_SRC" global rib del -a ls "${BGPLS_NODE_ARGS[@]}"
 
     wait_rustbgpd_bgpls_count 0 "source withdraw"
     wait_sink_node_absent
+
+    if ! src_after=$(peer_flaps "$SRC_ADDR") || ! sink_after=$(peer_flaps "$SINK_ADDR"); then
+        fail "cannot confirm both BGP-LS sessions Established after withdrawal"
+    elif [ "$src_before" = "$src_after" ] && [ "$sink_before" = "$sink_after" ]; then
+        ok "both BGP-LS sessions stayed Established through withdrawal"
+    else
+        fail "BGP-LS flaps during withdrawal: source $src_before -> $src_after, sink $sink_before -> $sink_after"
+    fi
 }
 
 main() {

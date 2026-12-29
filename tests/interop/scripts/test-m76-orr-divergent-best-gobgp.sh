@@ -225,11 +225,13 @@ wait_client_best() {
 }
 
 flap_count() {
-    rustbgpd_neighbor_json "${1:?}" | jq -r '.flap_count'
+    rustbgpd_neighbor_json "${1:?}" | jq -er '.flap_count
+        | if type == "number" or type == "string" then tonumber else error("missing flap_count") end'
 }
 
 updates_sent() {
-    rustbgpd_neighbor_json "${1:?}" | jq -r '.updates_sent'
+    rustbgpd_neighbor_json "${1:?}" | jq -er '.updates_sent
+        | if type == "number" then . else error("missing updates_sent") end'
 }
 
 assert_no_flap() {
@@ -354,9 +356,9 @@ test_divergence() {
 test_metric_flip() {
     log "Test 4: re-add A→X with metric 100 — only c1 flips, no flap, no churn to c2"
     local c1_flaps c2_flaps c2_updates
-    c1_flaps=$(flap_count "$C1_ADDR")
-    c2_flaps=$(flap_count "$C2_ADDR")
-    c2_updates=$(updates_sent "$C2_ADDR")
+    c1_flaps=$(flap_count "$C1_ADDR") || { fail "cannot read c1 flap_count"; return 1; }
+    c2_flaps=$(flap_count "$C2_ADDR") || { fail "cannot read c2 flap_count"; return 1; }
+    c2_updates=$(updates_sent "$C2_ADDR") || { fail "cannot read c2 updates_sent"; return 1; }
 
     # shellcheck disable=SC2046
     gobgp "$GOBGP_SRC" global rib add -a ls $(ls_link_a_x 100)
@@ -370,7 +372,7 @@ test_metric_flip() {
     wait_client_best "$GOBGP_C2" "$NH_Y" "$PE2_ADDR" "c2 unchanged after flip"
 
     local c2_updates_after
-    c2_updates_after=$(updates_sent "$C2_ADDR")
+    c2_updates_after=$(updates_sent "$C2_ADDR") || { fail "cannot read c2 updates_sent after flip"; return 1; }
     if [ "$c2_updates_after" = "$c2_updates" ]; then
         ok "zero UPDATEs toward c2 across the flip (updates_sent $c2_updates unchanged)"
     else

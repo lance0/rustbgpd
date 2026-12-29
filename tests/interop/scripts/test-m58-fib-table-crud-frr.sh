@@ -233,10 +233,17 @@ fi
 # ---- 6. DeleteFibTable on a missing name is NOT_FOUND -----------------------
 
 log "=== 6. DeleteFibTable on a missing name returns NOT_FOUND ==="
-if delete_fib_table "does-not-exist" >/dev/null 2>&1; then
+set +e
+delete_missing_out=$(delete_fib_table "does-not-exist" 2>&1)
+delete_missing_rc=$?
+set -e
+if [ "$delete_missing_rc" -eq 0 ]; then
     fail "deleting a missing table unexpectedly succeeded"; dump_state_on_failure; exit 1
+elif grep -q 'Code: NotFound' <<<"$delete_missing_out"; then
+    ok "delete of missing table returned NOT_FOUND"
 else
-    ok "delete of missing table rejected as expected"
+    fail "deleting a missing table failed without NOT_FOUND (rc=$delete_missing_rc): $delete_missing_out"
+    dump_state_on_failure; exit 1
 fi
 
 print_summary

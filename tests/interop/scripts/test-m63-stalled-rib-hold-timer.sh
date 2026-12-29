@@ -272,7 +272,7 @@ log "Survival window (${window_span} s): FRR established=${frr_established} unkn
 # client deadline caps an iteration at ~3 s, so 10 confirmations
 # cover >= 10 s of grain across the >= 40 s span).
 if [ "$survival_failed" -eq 0 ] && [ "$frr_established" -ge 10 ]; then
-    ok "session stayed Established on both ends across the ${window_span} s survival window (> 2 x hold = $((2 * HOLD_TIME)) s)"
+    ok "FRR kept the session Established across the ${window_span} s survival window (> 2 x hold = $((2 * HOLD_TIME)) s); rustbgpd fresh readings=$rb_established parked/timeout=$rb_parked"
 else
     [ "$survival_failed" -eq 0 ] && fail "too few FRR Established readings (${frr_established}) — window inconclusive"
     dump_state_on_failure

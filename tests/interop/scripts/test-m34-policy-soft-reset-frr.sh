@@ -106,26 +106,33 @@ wait_route "10.10.0.0/16"
 #    monotonically advance across the SIGHUP — a handle replacement
 #    resets it to ~0, far below the pre-SIGHUP reading.
 #
-#    Cross-checking both: `flapCount` must NOT increase AND
-#    `uptimeSeconds` must NOT decrease. Mirrors the M33 scale
-#    harness's flapCount-based pattern with the added monotonicity
-#    invariant.
+#    Compare uptime against the time strictly between RPCs. A slow
+#    reply or a descheduled client must not look like a session reset.
 # ---------------------------------------------------------------------------
 
 session_state_json() {
-    grpcurl_call \
+    grpcurl_call -emit-defaults \
         -d '{"address": "10.0.0.2"}' \
         "$GRPC_ADDR" rustbgpd.v1.NeighborService/GetNeighborState 2>/dev/null
 }
 
-initial_state=$(session_state_json)
-initial_flaps=$(echo "$initial_state" | jq -r '.flapCount // 0 | tonumber')
-initial_uptime=$(echo "$initial_state" | jq -r '.uptimeSeconds // 0 | tonumber')
+session_sample() {
+    session_state_json | jq -er '
+        select(.config.address == "10.0.0.2" and .state == "SESSION_STATE_ESTABLISHED")
+        | [.flapCount, .uptimeSeconds] | map(tonumber) | @tsv'
+}
+
+# A just-established session can already have routes in its first second.
+# Let the baseline age beyond the two-second rounding tolerance.
+for attempt in 1 2 3 4; do
+    sample=$(session_sample) || { fail "cannot read Established pre-SIGHUP session"; exit 1; }
+    read -r initial_flaps initial_uptime <<<"$sample"
+    if (( initial_uptime > 2 )); then break; fi
+    if (( attempt == 4 )); then fail "pre-SIGHUP session uptime did not advance"; exit 1; fi
+    sleep 1
+done
+initial_sample_seconds=$SECONDS
 log "Pre-SIGHUP rustbgpd 10.0.0.2: flapCount=$initial_flaps uptimeSeconds=$initial_uptime"
-if [ "$initial_uptime" = "0" ]; then
-    fail "rustbgpd reports uptimeSeconds=0 — session not Established yet?"
-    exit 1
-fi
 
 # ---------------------------------------------------------------------------
 # 3. SIGHUP with the deny variant
@@ -156,20 +163,21 @@ sleep 6
 # 4. Assertions
 # ---------------------------------------------------------------------------
 
-post_state=$(session_state_json)
-post_flaps=$(echo "$post_state" | jq -r '.flapCount // 0 | tonumber')
-post_uptime=$(echo "$post_state" | jq -r '.uptimeSeconds // 0 | tonumber')
-log "Post-SIGHUP rustbgpd 10.0.0.2: flapCount=$post_flaps uptimeSeconds=$post_uptime"
+elapsed_seconds=$((SECONDS - initial_sample_seconds))
+sample=$(session_sample) || { fail "cannot read Established post-SIGHUP session"; exit 1; }
+read -r post_flaps post_uptime <<<"$sample"
+min_post_uptime=$((initial_uptime + elapsed_seconds - 2))
+log "Post-SIGHUP rustbgpd 10.0.0.2: flapCount=$post_flaps uptimeSeconds=$post_uptime (elapsed ${elapsed_seconds}s)"
 if [ "$post_flaps" != "$initial_flaps" ]; then
     fail "session flapped during SIGHUP (rustbgpd flapCount moved $initial_flaps → $post_flaps); \
          policy reload should NOT tear the session — the auto-refresh path is a Route \
          Refresh, not a session reset"
-elif [ "$post_uptime" -lt "$initial_uptime" ]; then
-    fail "session was torn down and re-established (uptimeSeconds dropped \
-         $initial_uptime → $post_uptime); policy reload should NOT replace the \
-         session handle — the auto-refresh path is a Route Refresh, not a session reset"
+elif [ "$post_uptime" -lt "$min_post_uptime" ]; then
+    fail "session was torn down and re-established (uptimeSeconds $initial_uptime → $post_uptime \
+         over ${elapsed_seconds}s, expected at least $min_post_uptime); policy reload should NOT \
+         replace the session handle — the auto-refresh path is a Route Refresh, not a session reset"
 else
-    ok "session stayed Established across SIGHUP (no flap; flapCount=$post_flaps, uptimeSeconds $initial_uptime → $post_uptime)"
+    ok "session stayed Established across SIGHUP (no flap; flapCount=$post_flaps, uptimeSeconds $initial_uptime → $post_uptime over ${elapsed_seconds}s)"
 fi
 
 # The headline assertion: 192.168.1.0/24 should be gone, the others stay.

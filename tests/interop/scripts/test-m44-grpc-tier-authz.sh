@@ -55,21 +55,17 @@ grpc_mtls() {
 # error, but it must NOT be PermissionDenied.
 assert_allowed() {
     local desc=$1 who=$2 method=$3 data=${4:-}
-    local out
-    # grpcurl exits non-zero on any RPC error (including the
-    # PermissionDenied we're checking for); `|| true` keeps the
-    # library's `set -e` from aborting the run on that expected
-    # non-zero status.
+    local out rc=0
     if [ -n "$data" ]; then
-        out=$(grpc_mtls "$who" -d "$data" "$GRPC_ADDR" "$method") || true
+        out=$(grpc_mtls "$who" -d "$data" "$GRPC_ADDR" "$method") || rc=$?
     else
-        out=$(grpc_mtls "$who" "$GRPC_ADDR" "$method") || true
+        out=$(grpc_mtls "$who" "$GRPC_ADDR" "$method") || rc=$?
     fi
-    if printf '%s' "$out" | grep "PermissionDenied" >/dev/null; then
-        fail "$desc (expected allow, got PermissionDenied)"
-        printf '  grpcurl output: %s\n' "$out" >&2
-    else
+    if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep "PermissionDenied" >/dev/null; then
         ok "$desc"
+    else
+        fail "$desc (expected allowed success, rc=$rc)"
+        printf '  grpcurl output: %s\n' "$out" >&2
     fi
 }
 
@@ -203,9 +199,12 @@ main() {
     assert_denied "automation CANNOT TriggerMrtDump (operator_only)" \
         automation "rustbgpd.v1.ControlService/TriggerMrtDump" '{}'
 
-    # operator: operator_only allowed.
-    assert_allowed "operator CAN TriggerMrtDump (operator_only)" \
-        operator "rustbgpd.v1.ControlService/TriggerMrtDump" '{}'
+    # operator: operator_only allowed; with no MRT export configured the
+    # handler returns the expected application-level FailedPrecondition.
+    assert_allowed_status \
+        "operator CAN TriggerMrtDump (operator_only)" \
+        operator "rustbgpd.v1.ControlService/TriggerMrtDump" '{}' \
+        FailedPrecondition
 
     # unmapped principal: denied for any RPC.
     assert_denied "unmapped principal CANNOT ListReceivedRoutes" \
@@ -216,15 +215,21 @@ main() {
     log "Checking bgp_grpc_authz_decisions_total denial labels..."
     local metrics
     metrics=$(prom_scrape)
-    if printf '%s' "$metrics" | grep 'bgp_grpc_authz_decisions_total{[^}]*result="role_tier_denied"' >/dev/null; then
-        ok "metric records role_tier_denied"
+    metric_sum() {
+        printf '%s\n' "$metrics" | awk -v label="$1" '
+            index($0, "bgp_grpc_authz_decisions_total{") == 1 &&
+                index($0, "result=\"" label "\"") > 0 { sum += $NF }
+            END { printf "%.0f\n", sum + 0 }'
+    }
+    if [ "$(metric_sum role_tier_denied)" -gt 0 ]; then
+        ok "metric records role_tier_denied > 0"
     else
-        fail "metric missing role_tier_denied label"
+        fail "metric role_tier_denied missing or zero"
     fi
-    if printf '%s' "$metrics" | grep 'bgp_grpc_authz_decisions_total{[^}]*result="principal_unmapped"' >/dev/null; then
-        ok "metric records principal_unmapped"
+    if [ "$(metric_sum principal_unmapped)" -gt 0 ]; then
+        ok "metric records principal_unmapped > 0"
     else
-        fail "metric missing principal_unmapped label"
+        fail "metric principal_unmapped missing or zero"
     fi
 
     print_summary

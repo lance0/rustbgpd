@@ -319,10 +319,10 @@ fi
 # ---------------------------------------------------------------------------
 
 log "Test 4: rbgp policy check runs the .rpol in-language tests"
-if check_out=$(docker exec "$RUSTBGPD" rbgp policy check /etc/rustbgpd/policies/core.rpol); then
-    ok "policy check exit 0: $check_out"
+if check_out=$(docker exec "$RUSTBGPD" rbgp policy check --fail-on-empty /etc/rustbgpd/policies/core.rpol); then
+    ok "policy check exit 0 with a non-empty in-language test suite: $check_out"
 else
-    fail "policy check failed: $check_out"
+    fail "policy check failed or ran no tests: $check_out"
 fi
 
 # ---------------------------------------------------------------------------
@@ -415,10 +415,11 @@ else
 fi
 
 # The first install is generation 0 — assert presence, not value.
-import_gen=$(echo "$import_stats" | jq -r '
+import_gen=$(echo "$import_stats" | jq -er '
     [.chains[] | select(.peer_address == "'"$SRC_PEER"'")][0]
-    | if has("policy_generation") then .policy_generation else "missing" end')
-if [ "$import_gen" != "missing" ] && [ "$import_gen" != "null" ]; then
+    | if type == "object" and has("policy_generation") then .policy_generation
+      else error("missing policy_generation") end' 2>/dev/null || true)
+if [[ "$import_gen" =~ ^[0-9]+$ ]]; then
     ok "import chain reports install generation $import_gen"
 else
     fail "import chain install generation missing (got '$import_gen')"
@@ -560,14 +561,22 @@ fi
 # ---------------------------------------------------------------------------
 
 log "Test 8: policy processing installed nothing into any dataplane"
-dp_hits=$(docker exec "$RUSTBGPD" ip route show 2>/dev/null \
-    | grep -cE "10\.10\.|10\.20\.|192\.168\.1\.|198\.51\.100\.|203\.0\.113\." || true)
-dp6_hits=$(docker exec "$RUSTBGPD" ip -6 route show 2>/dev/null \
-    | grep -c "2001:db8" || true)
-if [ "$dp_hits" -eq 0 ] && [ "$dp6_hits" -eq 0 ]; then
+if ! routes4=$(docker exec "$RUSTBGPD" ip route show 2>/dev/null); then
+    fail "could not inspect rustbgpd IPv4 routing table"
+    dp_hits="error"
+else
+    dp_hits=$(grep -cE "10\.10\.|10\.20\.|192\.168\.1\.|198\.51\.100\.|203\.0\.113\." <<<"$routes4" || true)
+fi
+if ! routes6=$(docker exec "$RUSTBGPD" ip -6 route show 2>/dev/null); then
+    fail "could not inspect rustbgpd IPv6 routing table"
+    dp6_hits="error"
+else
+    dp6_hits=$(grep -c "2001:db8" <<<"$routes6" || true)
+fi
+if [ "$dp_hits" = "0" ] && [ "$dp6_hits" = "0" ]; then
     ok "no kernel routes for any test prefix (v4 or v6)"
 else
-    fail "unexpected kernel routes for test prefixes:"
+    fail "unexpected or unreadable kernel routes for test prefixes:"
     docker exec "$RUSTBGPD" ip route show >&2 || true
     docker exec "$RUSTBGPD" ip -6 route show >&2 || true
 fi

@@ -456,22 +456,27 @@ ping_burst_ok "post-swap ping burst hr -> CE (via $PE2_IP)"
 # INFORMATIONAL measurement; the only hard gate is the <3s sanity
 # bound (see header). At a 100 ms grain the floor of the measurable
 # window is one probe.
-prober_log=$(docker exec "$HR" cat /tmp/m65-prober.log 2>/dev/null || true)
-max_gap=$(echo "$prober_log" | grep 'bytes from' \
-    | grep -oE 'icmp_seq=[0-9]+' | cut -d= -f2 \
-    | awk 'NR>1 && $1>prev+1 { g=$1-prev-1; if (g>max) max=g } { prev=$1 } END { print max+0 }' || true)
-missed_lines=$(echo "$prober_log" | grep -c 'no answer yet' || true)
-blackout_ms=$((${max_gap:-0} * PROBE_INTERVAL_MS))
-log "=================================================================="
-log " MEASURED BLACKOUT WINDOW: ${blackout_ms} ms"
-log "   (${max_gap:-0} consecutive ${PROBE_INTERVAL_MS}ms probes lost; ${missed_lines} 'no answer yet' lines)"
-log "   AC-failure case: CE-leg down + EAD-per-ES withdrawal, including"
-log "   the driver's ~100-200ms injection serialization gap."
-log "=================================================================="
-if [ "$blackout_ms" -lt "$BLACKOUT_BOUND_MS" ]; then
-    ok "blackout ${blackout_ms}ms < ${BLACKOUT_BOUND_MS}ms sanity bound (event-driven swap, not the periodic backstop)"
+if ! prober_log=$(docker exec "$HR" cat /tmp/m65-prober.log 2>/dev/null); then
+    fail "prober log /tmp/m65-prober.log unreadable; blackout bound unmeasured"
 else
-    fail "blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms — repair did not ride the event path"
+    read -r max_gap prober_replies <<<"$(prober_log_gap_stats "$prober_log")"
+    if [ "${prober_replies:-0}" -lt 2 ]; then
+        fail "prober log /tmp/m65-prober.log has ${prober_replies:-0} replies; blackout bound unmeasured"
+    else
+        missed_lines=$(grep -c 'no answer yet' <<<"$prober_log" || true)
+        blackout_ms=$(( max_gap * PROBE_INTERVAL_MS ))
+        log "=================================================================="
+        log " MEASURED BLACKOUT WINDOW: ${blackout_ms} ms"
+        log "   (${max_gap} consecutive ${PROBE_INTERVAL_MS}ms probes lost; ${missed_lines} 'no answer yet' lines)"
+        log "   AC-failure case: CE-leg down + EAD-per-ES withdrawal, including"
+        log "   the driver's ~100-200ms injection serialization gap."
+        log "=================================================================="
+        if [ "$blackout_ms" -lt "$BLACKOUT_BOUND_MS" ]; then
+            ok "blackout ${blackout_ms}ms < ${BLACKOUT_BOUND_MS}ms sanity bound (event-driven swap, not the periodic backstop)"
+        else
+            fail "blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms — repair did not ride the event path"
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------------------

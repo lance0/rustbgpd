@@ -124,8 +124,9 @@ test_gr_capability_negotiated() {
     local nbr_json
     nbr_json=$(docker exec "$FRR" vtysh -c "show bgp neighbors 10.0.0.1 json" 2>/dev/null || true)
 
-    if echo "$nbr_json" | grep -qi "gracefulRestart"; then
-        ok "FRR reports GR capability in neighbor state"
+    if jq -e '.["10.0.0.1"].neighborCapabilities.gracefulRestart == "advertisedAndReceived"' \
+        <<<"$nbr_json" >/dev/null 2>&1; then
+        ok "FRR reports GR capability negotiated (advertised and received)"
     else
         fail "FRR does not report GR capability"
     fi

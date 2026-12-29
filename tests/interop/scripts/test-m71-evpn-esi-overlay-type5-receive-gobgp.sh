@@ -117,12 +117,22 @@ drop_gauge() {
         }'
 }
 
-# True once the named drop gauge reads 0 (or the series is absent).
+# True once the named drop gauge reads 0 (or the series is absent),
+# but only when the scrape itself succeeded.
 drop_gauge_is_zero() {
     local reason=${1:?}
-    local got
-    got=$(drop_gauge "$reason")
-    [ "${got:-0}" -eq 0 ] 2>/dev/null
+    local got metrics
+    metrics=$(prom_scrape "$VTEP")
+    [ -n "$metrics" ] || return 1
+    got=$(awk \
+        -v v="vrf=\"${TENANT_VRF}\"" \
+        -v r="reason=\"${reason}\"" '
+        !found && $0 ~ /^evpn_ip_vrf_remote_prefix_drops\{/ && index($0, v) && index($0, r) {
+            print $2
+            found=1
+        }' <<<"$metrics")
+    [ -z "$got" ] && return 0
+    [ "$got" -eq 0 ] 2>/dev/null
 }
 
 # The full kernel route line for $TARGET_PREFIX in vrf1's table, or
@@ -154,7 +164,11 @@ vrf_installed_count() {
     grpcurl_call \
         -d '{"name":"'"$TENANT_VRF"'"}' \
         "$GRPC_ADDR" rustbgpd.v1.EvpnService/GetIpVrf 2>/dev/null \
-        | jq -r '.installedRoutesCount // 0' 2>/dev/null || echo 0
+        | jq -er --arg vrf "$TENANT_VRF" 'if type == "object" and .name == $vrf
+            and ((.installedRoutesCount // 0) | type == "number")
+            then (.installedRoutesCount // 0)
+            else error("missing installedRoutesCount") end' \
+            2>/dev/null
 }
 
 vrf_installed_count_is() {

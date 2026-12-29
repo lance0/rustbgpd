@@ -134,9 +134,9 @@ assert_mp_reach_wire_shape() {
     fi
 
     if grep -q 'Capability 77\|Link-Local Next Hop' <<<"$decoded"; then
-        log "ADR-0069 observation: packet capture appears to include Link-Local Next Hop capability 77"
+        log "ADR-0069 observation: FRR OPEN capture includes Link-Local Next Hop capability 77"
     else
-        ok "FRR OPEN capture did not expose Link-Local Next Hop capability 77"
+        log "ADR-0069 observation: FRR OPEN capture has no Link-Local Next Hop capability 77"
     fi
 }
 

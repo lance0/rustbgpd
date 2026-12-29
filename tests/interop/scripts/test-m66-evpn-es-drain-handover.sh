@@ -443,18 +443,21 @@ ping_burst_ok "post-handover ping burst hr -> CE (via $PE2_IP)"
 # Let the prober record a clean recovery segment, then measure.
 sleep 3
 stop_prober drain
-blackout_ms=$(prober_max_gap_ms drain)
-log "=================================================================="
-log " MEASURED HANDOVER BLACKOUT WINDOW: ${blackout_ms} ms"
-log "   (max consecutive ${PROBE_INTERVAL_MS}ms probes lost across the"
-log "   drain; the drained PE's stale known-unicast path — the BUM-only"
-log "   enforcement limit — typically keeps this near zero while the"
-log "   control-plane handover completes behind it.)"
-log "=================================================================="
-if [ "$blackout_ms" -lt "$BLACKOUT_BOUND_MS" ]; then
-    ok "blackout ${blackout_ms}ms < ${BLACKOUT_BOUND_MS}ms sanity bound"
+if blackout_ms=$(prober_max_gap_ms drain); then
+    log "=================================================================="
+    log " MEASURED HANDOVER BLACKOUT WINDOW: ${blackout_ms} ms"
+    log "   (max consecutive ${PROBE_INTERVAL_MS}ms probes lost across the"
+    log "   drain; the drained PE's stale known-unicast path — the BUM-only"
+    log "   enforcement limit — typically keeps this near zero while the"
+    log "   control-plane handover completes behind it.)"
+    log "=================================================================="
+    if [ "$blackout_ms" -lt "$BLACKOUT_BOUND_MS" ]; then
+        ok "blackout ${blackout_ms}ms < ${BLACKOUT_BOUND_MS}ms sanity bound"
+    else
+        fail "blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms — service did not hand over"
+    fi
 else
-    fail "blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms — service did not hand over"
+    fail "drain prober log missing or too short; handover blackout unmeasured"
 fi
 
 # ---------------------------------------------------------------------------
@@ -592,8 +595,11 @@ wait_ping "hr -> CE ping reply after undrain" || true
 ping_burst_ok "post-undrain ping burst hr -> CE"
 sleep 2
 stop_prober undrain
-repin_ms=$(prober_max_gap_ms undrain)
-log "  INFO: undrain re-pin worst gap: ${repin_ms} ms (informational; both PEs advertise the CE MAC during the revert window)"
+if repin_ms=$(prober_max_gap_ms undrain); then
+    log "  INFO: undrain re-pin worst gap: ${repin_ms} ms (informational; both PEs advertise the CE MAC during the revert window)"
+else
+    fail "undrain prober log missing or too short; re-pin gap unmeasured"
+fi
 log "  INFO: post-undrain CE MAC egress set: $(ce_mac_egress_ips | tr '\n' ' ')"
 
 # ---------------------------------------------------------------------------

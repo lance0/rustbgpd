@@ -36,19 +36,28 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 frr_vtysh() {
-    docker exec "$PE2" vtysh -c "$1" 2>/dev/null || true
+    docker exec "$PE2" vtysh -c "$1" 2>/dev/null
 }
 
-not() { ! "$@"; }
+not() {
+    local rc=0
+    "$@" || rc=$?
+    case "$rc" in
+        0) return 1 ;;
+        1) return 0 ;;
+        *) return "$rc" ;;
+    esac
+}
 
 frr_has_type5() {
-    frr_vtysh "show bgp l2vpn evpn route type prefix json" \
-        | grep "\\[5\\]:\\[0\\]:\\[$TARGET_PLEN\\]:\\[$TARGET_HOST\\]" >/dev/null
+    local out
+    out=$(frr_vtysh "show bgp l2vpn evpn route type prefix json") || return 2
+    grep "\\[5\\]:\\[0\\]:\\[$TARGET_PLEN\\]:\\[$TARGET_HOST\\]" >/dev/null <<<"$out"
 }
 
 frr_type5_detail_has_gateway() {
     local detail
-    detail=$(frr_vtysh "show bgp l2vpn evpn route detail")
+    detail=$(frr_vtysh "show bgp l2vpn evpn route detail") || return 2
     echo "$detail" | awk -v host="$TARGET_HOST" -v gw="$GATEWAY_IP" '
         /^BGP routing table entry/ {
             if (in_block && block ~ gw) {
@@ -71,28 +80,31 @@ frr_type5_detail_has_gateway() {
 }
 
 frr_has_gateway_type2() {
-    frr_vtysh "show bgp l2vpn evpn route type macip" \
-        | grep -iE "\\[2\\]:\\[[^]]*\\]:(\\[[^]]*\\]:)?\\[48\\]:\\[$GATEWAY_MAC\\]:\\[32\\]:\\[$GATEWAY_IP\\]" >/dev/null
+    local out
+    out=$(frr_vtysh "show bgp l2vpn evpn route type macip") || return 2
+    grep -iE "\\[2\\]:\\[[^]]*\\]:(\\[[^]]*\\]:)?\\[48\\]:\\[$GATEWAY_MAC\\]:\\[32\\]:\\[$GATEWAY_IP\\]" >/dev/null <<<"$out"
 }
 
 frr_vrf_route_installed() {
     local route_json
-    route_json=$(frr_vtysh "show ip route vrf $TENANT_VRF $TARGET_PREFIX json")
-    echo "$route_json" | jq -e --arg prefix "$TARGET_PREFIX" --arg gw "$GATEWAY_IP" '
+    route_json=$(docker exec "$PE2" vtysh -c "show ip route vrf $TENANT_VRF $TARGET_PREFIX json" 2>/dev/null) || return 2
+    jq -e 'type == "object"' >/dev/null 2>&1 <<<"$route_json" || return 2
+    jq -e --arg prefix "$TARGET_PREFIX" --arg gw "$GATEWAY_IP" '
         (($prefix as $p | .[$p] // []) | arrays) as $routes
         | any($routes[]?;
             ((.protocol // .proto // "") | tostring | test("bgp"; "i"))
             and ([.. | objects | .ip? // empty] | any(. == $gw))
         )
-    ' >/dev/null 2>&1
+    ' >/dev/null 2>&1 <<<"$route_json"
 }
 
 frr_kernel_route_installed() {
     local route_json
-    route_json=$(docker exec "$PE2" ip -j route show vrf "$TENANT_VRF" "$TARGET_PREFIX" 2>/dev/null || true)
-    echo "$route_json" | jq -e --arg prefix "$TARGET_PREFIX" --arg gw "$GATEWAY_IP" '
+    route_json=$(docker exec "$PE2" ip -j route show vrf "$TENANT_VRF" "$TARGET_PREFIX" 2>/dev/null) || return 2
+    jq -e 'type == "array"' >/dev/null 2>&1 <<<"$route_json" || return 2
+    jq -e --arg prefix "$TARGET_PREFIX" --arg gw "$GATEWAY_IP" '
         any(.[]?; (.dst == $prefix or (.dst == null and $prefix == "default")) and .gateway == $gw)
-    ' >/dev/null 2>&1
+    ' >/dev/null 2>&1 <<<"$route_json"
 }
 
 pe1_add_target_route() {
@@ -138,7 +150,13 @@ fi
 
 log "[test 2] without the companion Type 2, FRR must keep the prefix out of vrf1"
 sleep 6
-if frr_vrf_route_installed || frr_kernel_route_installed; then
+vrf_rc=0
+frr_vrf_route_installed || vrf_rc=$?
+kernel_rc=0
+frr_kernel_route_installed || kernel_rc=$?
+if [ "$vrf_rc" -eq 2 ] || [ "$kernel_rc" -eq 2 ]; then
+    fail "could not read FRR vrf1 RIB or kernel route before Type 2 (rc $vrf_rc/$kernel_rc)"
+elif [ "$vrf_rc" -eq 0 ] || [ "$kernel_rc" -eq 0 ]; then
     fail "FRR installed $TARGET_PREFIX before the Gateway Address Type 2 existed"
     frr_vtysh "show ip route vrf $TENANT_VRF" >&2 || true
     docker exec "$PE2" ip route show vrf "$TENANT_VRF" "$TARGET_PREFIX" >&2 || true
