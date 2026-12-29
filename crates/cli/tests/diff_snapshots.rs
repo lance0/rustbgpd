@@ -691,6 +691,66 @@ fn optional_non_transitive_attributes_are_compared() {
 }
 
 #[test]
+fn a_partial_community_attribute_is_a_difference() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = |session: &str| from_bgp(dir.path(), session, "vpnv4").stdout;
+    for (attribute, type_code) in [
+        ("c00804fde8000b", 8),
+        ("c010080002fde8", 16),
+        ("c0200c0000fde8", 32),
+    ] {
+        assert!(SESSION.contains(attribute));
+        let partial = SESSION.replace(attribute, &attribute.replacen('c', "e", 1));
+        let partial = snap(&partial);
+        let out = compare(dir.path(), &partial, &partial, &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let out = compare(dir.path(), &snap(SESSION), &partial, &["--json"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let deltas = report["entries"][0]["attribute_deltas"].as_array().unwrap();
+        assert_eq!(deltas.len(), 1, "{deltas:?}");
+        assert_eq!(deltas[0]["attribute"], "unknown");
+        let marker = json!({"type_code": type_code, "flags": 224, "value": []});
+        let right = deltas[0]["rustbgpd"].as_array().unwrap();
+        assert!(right.contains(&marker), "{right:?}");
+    }
+}
+
+#[test]
+fn the_receiver_decides_the_message_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    // An unknown optional transitive attribute of 4096 bytes.
+    let attrs = format!(
+        "4001010040020602010000fde9400504000000648\
+         00e200001800c0000000000000000c000021400700006410000fde8000000010a0100\
+         d0c81000{}",
+        "00".repeat(4096)
+    );
+    let long = append(SESSION, &attrs);
+    let advertise = |sender: &str| {
+        long.lines()
+            .map(|row| {
+                let row = if row.starts_with(&format!("0\t{sender}\t")) {
+                    row.replacen("ff00370104", "ff00390104", 1)
+                        .replacen("1a0218", "1c021a", 1)
+                        .replacen("41040000fde9", "41040000fde90600", 1)
+                        .replacen("\t56\t", "\t58\t", 1)
+                } else {
+                    row.to_owned()
+                };
+                row + "\n"
+            })
+            .collect::<String>()
+    };
+    let (client, reflector) = ("192.0.2.30", "192.0.2.1");
+    let out = from_bgp(dir.path(), &advertise(client), "vpnv4");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = from_bgp(dir.path(), &advertise(reflector), "vpnv4");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn ignored_attribute_does_not_hide_mp_end_of_rib() {
     let dir = tempfile::tempdir().unwrap();
     let eor = "ffffffffffffffffffffffffffffffff001d0200000006800f03000180";

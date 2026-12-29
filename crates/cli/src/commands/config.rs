@@ -747,18 +747,29 @@ impl tonic::codegen::tokio_stream::Stream for ApplyFrameStream {
     }
 }
 
-/// "What next" footer for an apply that opened a confirmed-commit window:
-/// the change auto-reverts unless the operator confirms in time.
+/// "What next" footer for a confirmed change that is still open: it
+/// auto-reverts unless the operator confirms in time. After a failed rollback
+/// the daemon keeps it open and still refuses other changes.
 fn confirm_window_footer(confirmation: Option<&ConfigTransactionConfirmation>) -> Option<String> {
     let confirmation = confirmation?;
-    let pending = ConfigTransactionConfirmationStatus::Pending as i32;
-    if confirmation.status != pending || confirmation.confirm_id.is_empty() {
+    if confirmation.confirm_id.is_empty() {
         return None;
     }
     let id = name_argument(&confirmation.confirm_id);
-    Some(format!(
-        "confirm within the window or the change auto-reverts: rbgp config confirm {id} (roll back now: rbgp config abort {id})"
-    ))
+    match ConfigTransactionConfirmationStatus::try_from(confirmation.status).ok()? {
+        ConfigTransactionConfirmationStatus::Pending => Some(format!(
+            "confirm within the window or the change auto-reverts: rbgp config confirm {id} (roll back now: rbgp config abort {id})"
+        )),
+        ConfigTransactionConfirmationStatus::AbortFailed
+        | ConfigTransactionConfirmationStatus::AutoRevertFailed => Some(format!(
+            "its rollback failed and the change is still active: retry rbgp config abort {id} (keep the change: rbgp config confirm {id})"
+        )),
+        // An ID without a state: the daemon cannot tell which config runs.
+        ConfigTransactionConfirmationStatus::None => Some(
+            "its outcome is unknown: restart rustbgpd to return to the config before it".to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 pub async fn confirm(connection: Connection, confirm_id: &str, json: bool) -> Result<(), CliError> {
@@ -3544,7 +3555,7 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
     }
 
     #[test]
-    fn confirm_window_footer_only_for_pending_confirmations() {
+    fn confirm_window_footer_only_for_open_confirmations() {
         let pending = ConfigTransactionConfirmation {
             status: ConfigTransactionConfirmationStatus::Pending as i32,
             confirm_id: "deploy-1".to_string(),
@@ -3562,6 +3573,32 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         confirmed.status = ConfigTransactionConfirmationStatus::Confirmed as i32;
         assert!(confirm_window_footer(Some(&confirmed)).is_none());
         assert!(confirm_window_footer(None).is_none());
+
+        // A failed rollback leaves the change active and other changes refused.
+        for status in [
+            ConfigTransactionConfirmationStatus::AbortFailed,
+            ConfigTransactionConfirmationStatus::AutoRevertFailed,
+        ] {
+            let mut failed = pending.clone();
+            failed.status = status as i32;
+            let footer = confirm_window_footer(Some(&failed)).unwrap();
+            assert!(
+                footer.contains("retry rbgp config abort deploy-1"),
+                "{footer}"
+            );
+            assert!(footer.contains("rbgp config confirm deploy-1"), "{footer}");
+        }
+
+        // The daemon reports an ambiguous outcome as "none" with an ID.
+        let mut none = pending;
+        none.status = ConfigTransactionConfirmationStatus::None as i32;
+        assert!(
+            confirm_window_footer(Some(&none))
+                .unwrap()
+                .contains("restart rustbgpd")
+        );
+        none.confirm_id.clear();
+        assert!(confirm_window_footer(Some(&none)).is_none());
     }
 
     #[test]

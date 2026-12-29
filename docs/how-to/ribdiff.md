@@ -144,7 +144,9 @@ EVPN label or VNI fields. Route targets are under `extended_communities`.
 The reflection rules above apply. Attributes without a name of their own,
 such as PMSI tunnel (22), AIGP (26) and Prefix-SID (40), appear under
 `unknown` with their type code. rustbgpd does not pass on AIGP, so an
-old reflector that does shows a difference.
+old reflector that does shows a difference. A community attribute whose
+Partial flag differs appears there too, with type code 8, 16 or 32 and an
+empty value.
 
 FRR's advertised-routes view can list a path learned from the client even
 when it sends only a competing best path. Only sent UPDATEs count. If the
@@ -216,7 +218,8 @@ Live-source limitations (also printed in every `diff advertised` report):
 - **AS_PATH**: compared as a single flattened `AS_SEQUENCE` on both sides
   (the proto exposes a flat ASN list); `AS_SET` structure is not compared.
 - **Unknown attributes**: path attributes outside the typed set are not
-  visible over gRPC and are not compared.
+  visible over gRPC and are not compared. The same applies to the Partial
+  flag of a community attribute.
 - **LOCAL_PREF**: the advertised view holds the stored value, for example one
   set by import policy, but no UPDATE to an eBGP neighbor carries it. It is
   left out on both sides for eBGP neighbors. Every UPDATE to an iBGP neighbor
@@ -279,6 +282,11 @@ Live-source limitations (also printed in every `diff advertised` report):
   earlier RPC or page reduces what remains for every later one. Expiry, zero
   budget, or a value outside the monotonic clock's range exits 2 without
   rendering a partial equality verdict.
+- An LLGR-stale route to an iBGP neighbor makes that neighbor `incomparable`
+  (exit 2), unless both `local_pref` and `communities` are ignored. If the
+  neighbor did not negotiate LLGR, rustbgpd sends the route with `LOCAL_PREF` 0
+  and `NO_EXPORT`, and the API does not report that capability. Retry when the
+  source of the route has recovered, or compare two BMP captures.
 - The aggregate equal verdict is refused when **any** requested peer or
   family is unavailable: a peer missing from the daemon, a snapshot/daemon
   ASN mismatch, or an explicitly requested family the peer does not
@@ -351,7 +359,10 @@ duplicates; multiplicity is compared):
 - `large_communities`: `"global:data1:data2"` strings.
 - `unknown_attrs`: optional; attributes outside the typed set, preserved
   as `{"type_code":N,"flags":N,"value":"<hex>"}` wire triples (the
-  from-bmp adapter emits them; e.g. ORIGINATOR_ID or OTC). Compared
+  from-bmp adapter emits them; e.g. ORIGINATOR_ID or OTC). Type 8, 16 or 32
+  with an empty `value` means that the Partial flag was set on the communities,
+  extended communities or large communities listed above. `diff snapshots`
+  compares it; `diff advertised` does not. Other entries are compared
   byte-exact by the engine — but the live gRPC side cannot see unknown
   attributes, so a snapshot carrying them diverges against a live
   comparison unless `--ignore-attribute unknown` is passed (an explicit

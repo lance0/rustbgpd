@@ -7,7 +7,7 @@
 //! attachments) are reported for `.rpol` hand-translation, never
 //! guessed at.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::net::IpAddr;
 
 use super::{
@@ -137,7 +137,7 @@ struct ParseState {
     /// Neighbors and groups with their own `route-reflector-client`. A member
     /// is a client if it or its group has the flag: FRR's `no` form on a
     /// member restores the group's setting.
-    rr_clients: HashSet<(String, &'static str)>,
+    rr_clients: HashMap<String, HashSet<&'static str>>,
     /// Neighbor keys whose family state was changed by a member-level command
     /// since the last bind.
     touched: HashSet<String>,
@@ -149,9 +149,11 @@ struct ParseState {
 
 impl ParseState {
     fn is_rr_client(&self, peer: &str, group: Option<&str>, family: &str) -> bool {
-        self.rr_clients
-            .iter()
-            .any(|(name, set)| *set == family && (name == peer || Some(name.as_str()) == group))
+        [Some(peer), group]
+            .into_iter()
+            .flatten()
+            .filter_map(|name| self.rr_clients.get(name))
+            .any(|families| families.contains(family))
     }
 }
 
@@ -174,7 +176,7 @@ pub fn parse(input: &str) -> Model {
         default_hold: 180,
         groups: HashMap::new(),
         peers: HashMap::new(),
-        rr_clients: HashSet::new(),
+        rr_clients: HashMap::new(),
         touched: HashSet::new(),
         out_route_maps: Vec::new(),
         allow_outbound_policy: false,
@@ -597,12 +599,7 @@ fn resolve_neighbor_rr(
             no.join(", ")
         ));
     }
-    if yes.is_empty()
-        && state
-            .rr_clients
-            .iter()
-            .any(|(peer, _)| *peer == neighbor.address)
-    {
+    if yes.is_empty() && state.rr_clients.contains_key(&neighbor.address) {
         warnings.push(format!(
             "neighbor {}: route-reflector-client is set only in inactive families and has no effect",
             neighbor.address
@@ -697,7 +694,14 @@ fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: 
         }
         ["no", "neighbor", peer, "route-reflector-client"] => {
             if let Some(family) = af.copied().unwrap_or(Af::V4).family() {
-                state.rr_clients.remove(&(canonical_peer_key(peer), family));
+                if let hash_map::Entry::Occupied(mut flags) =
+                    state.rr_clients.entry(canonical_peer_key(peer))
+                {
+                    flags.get_mut().remove(family);
+                    if flags.get().is_empty() {
+                        flags.remove();
+                    }
+                }
                 return;
             }
         }
@@ -1138,7 +1142,11 @@ fn neighbor_line(
         ["route-reflector-client"] => {
             entry(model, state, &peer, line);
             if let Some(family) = af.copied().unwrap_or(Af::V4).family() {
-                state.rr_clients.insert((canonical_peer_key(&peer), family));
+                state
+                    .rr_clients
+                    .entry(canonical_peer_key(&peer))
+                    .or_default()
+                    .insert(family);
             }
         }
         ["graceful-restart"] => entry(model, state, &peer, line).graceful_restart(Some(true)),
