@@ -55,6 +55,11 @@ SOAK_HOURS="${SOAK_HOURS:-24}"
 # sub-hour smoke runs that want a precise duration (e.g., a 5-min
 # local validation before launching the 24 h cloudbox run).
 SOAK_SECONDS="${SOAK_SECONDS:-}"
+if [ -n "$SOAK_SECONDS" ]; then
+    REQUESTED_DURATION_SEC="$SOAK_SECONDS"
+else
+    REQUESTED_DURATION_SEC="$(( SOAK_HOURS * 3600 ))"
+fi
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-60}"          # seconds between CSV rows
 CHURN_INTERVAL_SEC="${CHURN_INTERVAL_SEC:-30}"    # seconds between add ↔ del transitions
 WARMUP_SEC="${WARMUP_SEC:-120}"                   # discard first 2 min for slope analysis
@@ -244,6 +249,7 @@ cat >"$RUN_JSON" <<EOF
   "image_id": "$IMAGE_ID",
   "kernel": "$KERNEL",
   "soak_hours": $SOAK_HOURS,
+  "soak_seconds": $REQUESTED_DURATION_SEC,
   "sample_interval_sec": $SAMPLE_INTERVAL,
   "churn_interval_sec": $CHURN_INTERVAL_SEC,
   "warmup_sec": $WARMUP_SEC,
@@ -291,11 +297,7 @@ EOF
 # ---------------------------------------------------------------------------
 
 START_UNIX="$(date +%s)"
-if [ -n "$SOAK_SECONDS" ]; then
-    END_UNIX="$((START_UNIX + SOAK_SECONDS))"
-else
-    END_UNIX="$((START_UNIX + SOAK_HOURS * 3600))"
-fi
+END_UNIX="$((START_UNIX + REQUESTED_DURATION_SEC))"
 NEXT_CHURN_UNIX="$((START_UNIX + CHURN_INTERVAL_SEC))"
 # Start the loop with the address present (provisioned above) so
 # the first churn transition is `del`.
@@ -380,7 +382,9 @@ if python3 "$SOAK_SCRIPT_DIR/analyze-gate9-slice6-soak.py" \
     --output "$REPORT_JSON" \
     --warmup-sec "$WARMUP_SEC" \
     --min-cycles "$MIN_CYCLES" \
-    --harness-failures "$CHURN_FAILURES"; then
+    --harness-failures "$CHURN_FAILURES" \
+    --duration-sec "$REQUESTED_DURATION_SEC" \
+    --sample-interval-sec "$SAMPLE_INTERVAL"; then
     log "verdict: pass (report: $REPORT_JSON)"
 else
     log "ERROR: verdict: fail (report: $REPORT_JSON)"

@@ -141,7 +141,7 @@ test_split_horizon() {
         fail "ListAdvertisedRoutes failed for FRR-A"
         return 1
     fi
-    if ! count=$(jq -er '(.routes // []) | if type == "array" then length else error end' \
+    if ! count=$(jq -er 'if type != "object" then error else ((.routes // []) | if type == "array" then length else error end) end' \
         <<<"$advertised" 2>/dev/null); then
         fail "ListAdvertisedRoutes response unreadable"
         return 1

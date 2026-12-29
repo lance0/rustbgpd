@@ -129,7 +129,7 @@ has_condition_and_control() { has_received "$CONDITION" && has_received "$CONTRO
 ca_metric() {
     local name=${1:?} scrape
     shift
-    scrape=$(prom_scrape "$RUSTBGPD")
+    scrape=$(prom_scrape "$RUSTBGPD") || return 1
     awk -v n="$name{" -v want="$*" '
         index($1, n) == 1 {
             k = split(want, w, " "); hit = 1
@@ -142,19 +142,24 @@ ca_metric() {
 ca_state() {
     local state value permitted current=""
     for state in present absent unknown; do
-        value=$(ca_metric bgp_conditional_advertisement_condition "name=\"$DEFINITION\"" "state=\"$state\"")
+        value=$(ca_metric bgp_conditional_advertisement_condition "name=\"$DEFINITION\"" "state=\"$state\"") || return 1
         [ -n "$value" ] || return 0
         [ "$value" = 1 ] && current="${current:+$current+}$state"
     done
-    permitted=$(ca_metric bgp_conditional_advertisement_permitted "name=\"$DEFINITION\"" 'advertise_if="absent"')
-    [ -n "$permitted" ] && echo "$current $permitted"
+    permitted=$(ca_metric bgp_conditional_advertisement_permitted "name=\"$DEFINITION\"" 'advertise_if="absent"') || return 1
+    if [ -n "$permitted" ]; then
+        echo "$current $permitted"
+    fi
 }
 
 ca_state_is() { [ "$(ca_state)" = "$1" ]; }
 
 assert_ca_state() {
     local expected=${1:?} actual
-    actual=$(ca_state)
+    if ! actual=$(ca_state); then
+        fail "metrics: conditional advertisement scrape failed"
+        return 0
+    fi
     if [ "$actual" = "$expected" ]; then
         ok "metrics: condition/permitted = $expected"
     else

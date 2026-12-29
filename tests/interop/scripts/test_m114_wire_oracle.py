@@ -122,9 +122,39 @@ def notification_scenarios(
             fail(f"{local}:179 -> {source}:50000 code 6/7 before Established"),
             up[:1] + [segment(local, 179, source, 50000, message(3, 6, 7))],
         ),
+        "collision Cease with both OPENs on one connection": (
+            fail(f"{source}:50000 -> {local}:179 code 6/7 before Established"),
+            [
+                segment(source, 50000, local, 179, message(1)),
+                segment(local, 179, source, 50000, message(1)),
+                segment(source, 50000, local, 179, message(3, 6, 7)),
+            ],
+        ),
+        "collision Cease before the second connection's OPEN": (
+            fail(f"{source}:179 -> {local}:40000 code 6/7 before Established"),
+            opened(source)[:2]
+            + [segment(source, 179, local, 40000, message(3, 6, 7))]
+            + up,
+        ),
+        "collision Cease with two connections from the same side": (
+            fail(f"{source}:179 -> {local}:40000 code 6/7 before Established"),
+            opened(source)[:2]
+            + [
+                segment(local, 40001, source, 179, message(1)),
+                segment(source, 179, local, 40001, message(1)),
+            ]
+            + [segment(source, 179, local, 40000, message(3, 6, 7))],
+        ),
         "receiver collision Cease": (
             allowed(f"{receiver}:179 -> {local}:40000 code 6/7 before Established"),
-            up + opened(receiver) + [segment(receiver, 179, local, 40000, message(3, 6, 7))],
+            up
+            + opened(receiver)
+            + [
+                segment(receiver, 50001, local, 179, message(1)),
+                segment(local, 179, receiver, 50001, message(1), message(4)),
+                segment(receiver, 50001, local, 179, message(4)),
+            ]
+            + [segment(receiver, 179, local, 40000, message(3, 6, 7))],
         ),
         "receiver FSM error before Established": (
             fail(f"{receiver}:55242 -> {local}:179 code 5/0 before Established"),

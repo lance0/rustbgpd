@@ -1,6 +1,6 @@
 ### Fixed
 
-- `rs-config-render` accepts IXP Manager 7.4 and 7.5 with or without a
+- `rs-config-render` accepts IXP Manager 7.4 and 7.5 with a required
   decimal patch number (0–18446744073709551615, no leading zeros).
   It escapes DEL in TOML. Most state errors name files and repairs.
   `prune` checks the current generation and journal. Locks refuse dangling

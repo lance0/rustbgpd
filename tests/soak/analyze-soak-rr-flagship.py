@@ -47,8 +47,14 @@ import sys
 from datetime import datetime, timezone
 from typing import Optional
 
-from flagship_daemon_log import analyze_daemon_log, reject_constant, unique_members
+from flagship_daemon_log import analyze_daemon_log
 from flagship_live import session_gates
+from soak_evidence import (
+    check_csv_columns,
+    check_nonnegative,
+    check_time_order,
+    strict_json_loads,
+)
 
 REQUIRED = {
     "timestamp", "elapsed_sec", "rss_mb", "intern_size", "established",
@@ -396,16 +402,13 @@ def main() -> int:
 
     try:
         with open(f"{args.run_dir}/run.json", encoding="utf-8") as f:
-            meta = json.load(f, object_pairs_hook=unique_members,
-                             parse_constant=reject_constant)
+            meta = strict_json_loads(f.read())
         if not isinstance(meta, dict):
             raise ValueError("run.json is not an object")
         with open(f"{args.run_dir}/samples.csv", newline="",
                   encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            columns = reader.fieldnames or []
-            if len(columns) != len(set(columns)):
-                raise ValueError("duplicate samples.csv column")
+            columns = check_csv_columns(reader.fieldnames or [])
             missing = REQUIRED - set(columns)
             if missing:
                 print("error: missing required columns: "
@@ -435,11 +438,15 @@ def main() -> int:
     for line, row in enumerate(rows, 2):
         for column in REQUIRED - {"timestamp"}:
             value = safe_float(row.get(column))
-            if (value is None
-                    or (column in {"elapsed_sec", "readyz_ms"} and value < 0)):
+            if value is None:
                 print(f"error: row {line}: invalid {column}", file=sys.stderr)
                 return 2
-            if column in COUNTERS and (value < 0 or not value.is_integer()):
+            try:
+                check_nonnegative(value, column, line=line)
+            except ValueError:
+                print(f"error: row {line}: invalid {column}", file=sys.stderr)
+                return 2
+            if column in COUNTERS and not value.is_integer():
                 print(f"error: row {line}: invalid counter {column}",
                       file=sys.stderr)
                 return 2
@@ -448,9 +455,11 @@ def main() -> int:
         except ValueError:
             print(f"error: row {line}: invalid timestamp", file=sys.stderr)
             return 2
-    if any(float(a["elapsed_sec"]) >= float(b["elapsed_sec"])
-           for a, b in zip(rows, rows[1:])):
-        print("error: sample elapsed times must strictly increase", file=sys.stderr)
+    try:
+        check_time_order([float(r["elapsed_sec"]) for r in rows],
+                         label="elapsed_sec", strict=True)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
 
     cycles = parse_cycles(cycle_lines)

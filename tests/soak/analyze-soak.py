@@ -16,6 +16,9 @@ Gates (defaults, all CLI-overridable):
   - all three BGP sessions established in final sample
   - daemon unhealthy in final 3 samples   false
   - process restart detected              false (counter monotonicity)
+  - strict CSV/JSON evidence (no duplicate header/members, finite values,
+    increasing uptime, planned window covered when supplied)
+  - monitor report converged with a complete observation window
 
 Exit code 0 on pass, 1 on any gate failure, 2 on harness-level errors
 (missing CSV, malformed input).
@@ -29,6 +32,13 @@ import json
 import math
 import sys
 from typing import Optional
+
+from soak_evidence import (
+    check_csv_columns,
+    check_nonnegative,
+    check_time_order,
+    strict_json_loads,
+)
 
 
 def linreg(xs: list[float], ys: list[float]) -> tuple[float, float]:
@@ -128,6 +138,30 @@ def main() -> int:
         help="declared soak duration in hours, recorded in the report",
     )
     ap.add_argument(
+        "--observe-sec",
+        "--monitor-observe-sec",
+        dest="observe_sec",
+        type=float,
+        default=None,
+        help="requested monitor observation duration in seconds",
+    )
+    ap.add_argument(
+        "--duration-sec",
+        "--soak-seconds",
+        dest="duration_sec",
+        type=float,
+        default=None,
+        help="planned soak duration in seconds",
+    )
+    ap.add_argument(
+        "--sample-interval-sec",
+        "--sample-interval",
+        dest="sample_interval_sec",
+        type=float,
+        default=None,
+        help="planned sample interval in seconds",
+    )
+    ap.add_argument(
         "--slope-fail-mb-per-hour",
         type=float,
         default=1.0,
@@ -153,10 +187,13 @@ def main() -> int:
     try:
         with open(args.csv, newline="") as fh:
             reader = csv.DictReader(fh)
-            fieldnames = reader.fieldnames or []
+            fieldnames = check_csv_columns(reader.fieldnames or [])
             rows = list(reader)
     except FileNotFoundError:
         print(f"ERROR: CSV not found: {args.csv}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as e:
+        print(f"ERROR: cannot read {args.csv}: {e}", file=sys.stderr)
         return 2
 
     # Every column the gates read must be present in the header. A missing
@@ -183,6 +220,47 @@ def main() -> int:
     if not rows:
         print("ERROR: CSV is empty", file=sys.stderr)
         return 2
+
+    uptime_values = []
+    for line, row in enumerate(rows, 2):
+        value = safe_float(row.get("uptime_sec"))
+        if value is None:
+            print(f"ERROR: row {line}: invalid uptime_sec", file=sys.stderr)
+            return 2
+        try:
+            check_nonnegative(value, "uptime_sec", line=line)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        uptime_values.append(value)
+    try:
+        check_time_order(uptime_values, label="uptime_sec", strict=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    coverage_failures: list[str] = []
+    if args.duration_sec is not None or args.sample_interval_sec is not None:
+        if args.duration_sec is None or args.sample_interval_sec is None:
+            print("ERROR: --duration-sec and --sample-interval-sec must be "
+                  "supplied together", file=sys.stderr)
+            return 2
+        try:
+            check_nonnegative(args.duration_sec, "duration-sec")
+            check_nonnegative(args.sample_interval_sec, "sample-interval-sec")
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.duration_sec <= 0 or args.sample_interval_sec <= 0:
+            print("ERROR: duration and sample interval must be positive",
+                  file=sys.stderr)
+            return 2
+        last_uptime = max(uptime_values)
+        if last_uptime + args.sample_interval_sec < args.duration_sec:
+            coverage_failures.append(
+                f"evidence ends at {last_uptime:.0f}s; planned duration "
+                f"{args.duration_sec:.0f}s requires last sample + interval "
+                "to reach the planned stop")
 
     total_samples = len(rows)
 
@@ -225,14 +303,29 @@ def main() -> int:
     counter_invalid = {}
     for col in counter_columns:
         bad = 0
-        for r in rows:
+        for line, r in enumerate(rows, 2):
             value = safe_int(r.get(col))
-            if value is None or value < 0:
+            if value is None:
+                bad += 1
+                continue
+            try:
+                check_nonnegative(value, col, line=line)
+            except ValueError:
                 bad += 1
         if bad:
             counter_invalid[col] = bad
 
-    missing_mem = sum(1 for r in rows if safe_float(r.get("mem_mb")) is None)
+    missing_mem = 0
+    negative_mem: list[str] = []
+    for line, r in enumerate(rows, 2):
+        value = safe_float(r.get("mem_mb"))
+        if value is None:
+            missing_mem += 1
+            continue
+        try:
+            check_nonnegative(value, "mem_mb", line=line)
+        except ValueError as exc:
+            negative_mem.append(str(exc))
 
     # Counter deltas — first to last non-NaN sample.
     flap_first = first_nonnone_int(rows, "session_flaps_total")
@@ -295,8 +388,8 @@ def main() -> int:
                 monitor_failures.append("monitor.json is empty")
             else:
                 try:
-                    m = json.loads(monitor_raw)
-                except json.JSONDecodeError as e:
+                    m = strict_json_loads(monitor_raw)
+                except ValueError as e:
                     monitor_failures.append(f"monitor.json is invalid JSON: {e}")
                 else:
                     if not isinstance(m, dict):
@@ -306,6 +399,12 @@ def main() -> int:
                             "converged": m.get("converged"),
                             "initial_convergence_sec": m.get(
                                 "initial_convergence_sec"
+                            ),
+                            "stable_convergence_sec": m.get(
+                                "stable_convergence_sec"
+                            ),
+                            "observed_elapsed_sec": m.get(
+                                "observed_elapsed_sec"
                             ),
                             "final_count": m.get("final_count"),
                             "total_announcements": m.get("total_announcements"),
@@ -337,10 +436,65 @@ def main() -> int:
                             monitor_failures.append(
                                 f"monitor final_count {final_count} differs from expected {expected}"
                             )
+                        observe_sec = args.observe_sec
+                        observe_valid = False
+                        if observe_sec is None:
+                            monitor_failures.append(
+                                "monitor observe duration missing (--observe-sec)"
+                            )
+                        else:
+                            try:
+                                check_nonnegative(
+                                    observe_sec, "monitor observe-sec")
+                                observe_valid = observe_sec > 0
+                                if not observe_valid:
+                                    monitor_failures.append(
+                                        "monitor observe duration must be "
+                                        f"positive: {observe_sec}"
+                                    )
+                            except ValueError as exc:
+                                monitor_failures.append(
+                                    f"monitor observe duration invalid: {exc}")
+                        stable = m.get("stable_convergence_sec")
+                        observed = m.get("observed_elapsed_sec")
+                        stable_valid = observed_valid = False
+                        try:
+                            check_nonnegative(stable, "monitor stable_convergence_sec")
+                            stable_valid = True
+                        except ValueError:
+                            monitor_failures.append(
+                                "monitor stable_convergence_sec invalid: "
+                                f"{stable!r}"
+                            )
+                        try:
+                            check_nonnegative(
+                                observed, "monitor observed_elapsed_sec")
+                            observed_valid = True
+                        except ValueError:
+                            monitor_failures.append(
+                                "monitor observed_elapsed_sec invalid: "
+                                f"{observed!r}"
+                            )
+                        if stable_valid and observed_valid:
+                            if stable > observed:
+                                monitor_failures.append(
+                                    "monitor stable_convergence_sec "
+                                    f"{stable} exceeds observed_elapsed_sec "
+                                    f"{observed}"
+                                )
+                            elif observe_valid and (
+                                    observed - stable + 1e-6 < observe_sec):
+                                monitor_failures.append(
+                                    "monitor observation window "
+                                    f"{observed - stable:.3f}s is shorter than "
+                                    f"requested {observe_sec}s; truncated "
+                                    "monitor evidence"
+                                )
 
     # Gate evaluation.
     fails: list[str] = []
     fails.extend(monitor_failures)
+    fails.extend(coverage_failures)
     for col, bad in counter_invalid.items():
         fails.append(
             f"{col} missing or non-numeric on {bad}/{total_samples} sample(s)"
@@ -349,6 +503,7 @@ def main() -> int:
         fails.append(
             f"mem_mb missing or non-numeric on {missing_mem}/{total_samples} sample(s)"
         )
+    fails.extend(negative_mem)
     if math.isnan(slope_mb_per_hour):
         fails.append("insufficient steady-state samples for memory regression")
     elif slope_mb_per_hour >= args.slope_fail_mb_per_hour:
@@ -402,6 +557,9 @@ def main() -> int:
         "verdict": verdict,
         "failures": fails,
         "soak_hours": args.soak_hours,
+        "observe_sec": args.observe_sec,
+        "duration_sec": args.duration_sec,
+        "sample_interval_sec": args.sample_interval_sec,
         "warmup_sec": args.warmup_sec,
         "samples_total": total_samples,
         "samples_steady": len(steady_pairs),

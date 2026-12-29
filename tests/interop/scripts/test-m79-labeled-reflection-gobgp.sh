@@ -175,14 +175,14 @@ wait_multi_label_rejections_above() {
     local baseline=${1:?} label=${2:?} now
     log "Waiting for multiple_labels_not_negotiated rejections toward the client > $baseline ($label)..."
     for i in $(seq 1 30); do
-        now=$(multi_label_rejections)
-        if [ "$now" -gt "$baseline" ]; then
+        now=$(multi_label_rejections) || now=""
+        if [ -n "$now" ] && [ "$now" -gt "$baseline" ]; then
             ok "bgp_exact_export_rejections_total{peer=$CLIENT_ADDR,family=ipv4_labeled_unicast,reason=multiple_labels_not_negotiated} $baseline -> $now ($label, attempt $i)"
             return 0
         fi
         sleep 2
     done
-    fail "multiple_labels_not_negotiated rejections toward the client stayed at $(multi_label_rejections) (baseline $baseline, $label)"
+    fail "multiple_labels_not_negotiated rejections toward the client stayed at $(multi_label_rejections || true) (baseline $baseline, $label)"
     return 1
 }
 
@@ -454,7 +454,10 @@ test_labeled_reflection() {
     log "Test 2: PE injects three labeled routes; RR stores all three, reflects the single-label ones verbatim"
 
     local rejections_before
-    rejections_before=$(multi_label_rejections)
+    if ! rejections_before=$(multi_label_rejections); then
+        fail "could not scrape exact-export rejections baseline"
+        exit 1
+    fi
 
     gobgp "$GOBGP_PE" global rib add -a ipv4-labeled "$V4_PREFIX_A" "$LABEL_A" nexthop "$PE_ADDR"
     gobgp "$GOBGP_PE" global rib add -a ipv4-labeled "$V4_PREFIX_B" "$STACK_B" nexthop "$PE_ADDR"

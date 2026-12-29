@@ -72,10 +72,10 @@ class FragmentedStream(unittest.TestCase):
 
 
 class WireRoutesWithdrawals(unittest.TestCase):
-    def routes(self, *bodies):
+    def routes(self, *bodies, add_send=()):
         events = [("10.0.0.2", "10.0.0.3", 0, 0, body) for body in bodies]
         peer = SimpleNamespace(server="10.0.0.2", ip="10.0.0.3",
-                               add_send={}, routes={})
+                               add_send=set(add_send), routes={})
         node = SimpleNamespace(exec=lambda cmd: "")
         with mock.patch.object(other_run.wire, "events", return_value=events):
             return other_run.wire_routes(node, peer)
@@ -92,6 +92,22 @@ class WireRoutesWithdrawals(unittest.TestCase):
         v6_withdraw = b"\x00\x00" + struct.pack("!H", len(v6_attr)) + v6_attr
         self.assertEqual(self.routes(v4_announce, v4_withdraw), set())
         self.assertEqual(self.routes(v6_announce, v6_withdraw), set())
+
+    def test_ipv6_add_path_withdrawal_keeps_other_path(self):
+        prefix = b"\x40" + bytes.fromhex("20010db8feed0001")
+        def nlri(path_id):
+            return struct.pack("!I", path_id) + prefix
+        next_hop = b"\x20" * 16 + b"\x00"
+        reach = struct.pack("!HBB", 2, 1, 16) + next_hop + nlri(1) + nlri(2)
+        v6_attr = bytes([0x80, 14, len(reach)]) + reach
+        v6_announce = b"\x00\x00" + struct.pack("!H", len(v6_attr)) + v6_attr
+        unreach = struct.pack("!HB", 2, 1) + nlri(1)
+        v6_attr = bytes([0x80, 15, len(unreach)]) + unreach
+        v6_withdraw = b"\x00\x00" + struct.pack("!H", len(v6_attr)) + v6_attr
+        self.assertEqual(
+            self.routes(v6_announce, v6_withdraw, add_send={"ipv6_unicast"}),
+            {"2001:db8:feed:1::/64"},
+        )
 
     def test_withdrawal_then_announcement_in_one_update_keeps_prefix(self):
         nlri = b"\x18\xc6\x33\x64"

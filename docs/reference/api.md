@@ -3556,8 +3556,9 @@ Each page scans the view inside the RIB task but clones only the rows it
 returns.
 
 `page_size = 0` (the default) keeps the whole-view response, with an empty
-`next_page_token` and no `total_count` or `page_version`; no default page
-applies. A daemon that predates paging ignores `page_size` the same way, so a
+`next_page_token` and no `total_count` or `page_version`; row order is
+unspecified and need not match the paged order; no default page applies. A
+daemon that predates paging ignores `page_size` the same way, so a
 paging client also works against it. A reply with `total_count` 0 and no
 `next_page_token` therefore holds the whole set: the view is empty, the
 request was unpaged, or the daemon predates paging. Page a large rule set: the whole view of tens of thousands
@@ -5413,9 +5414,10 @@ An empty `injection_owner` there does not mean that the entry is not leased;
 read the owner from one of the listings above.
 `PolicyService.ListPrePolicyRoutes` lists only neighbor routes, which are
 never leased.
-`InjectionService.ListInjectionLeases` lists the lease table. `rbgp rib
-received 0.0.0.0` and `rbgp flowspec received 0.0.0.0` show each owned
-entry's owner and remaining lease, in text and under `lease` in `--json`.
+`InjectionService.ListInjectionLeases` lists the lease table, sorted by
+`owner`. `rbgp rib received 0.0.0.0` and `rbgp flowspec received 0.0.0.0`
+show each owned entry's owner and remaining lease, in text and under `lease`
+in `--json`.
 
 ##### Reconcile an owner's keys
 
@@ -5424,8 +5426,12 @@ each unicast key as the `(prefix, prefix_length, path_id)` that `DeletePath`
 takes, each FlowSpec key as the `afi_safi`, `rd` and `components` that
 `DeleteFlowSpec` takes, with the key's `LeaseGeneration` and
 `lease_remaining_ms` (0 means expired, withdrawal pending). Another owner's
-keys and unowned entries never appear. Keys come in a fixed order, unicast by
-prefix and `path_id` and then FlowSpec by AFI, optional RD and components.
+keys and unowned entries never appear. Keys come in a fixed order: unicast
+keys first, by prefix and `path_id`, then FlowSpec keys by AFI (IPv4 before
+IPv6), then optional RD (global rules with no RD before VPN rules, RDs in byte
+order), then the rule's encoded NLRI bytes with their length prefix. That
+byte order is stable across pages; it is not RFC 8955 rule priority (for
+example, a `/32` destination rule sorts before a `/48`).
 An absent RD identifies SAFI 133; a present RD identifies SAFI 134. The
 existing `t1` cursor preserves that complete identity, including boundaries
 between global scope and two RDs with identical components. `page_size` 0
@@ -5506,9 +5512,11 @@ lapse, first. The leased adds and `RenewLease` are `operator_only`; a
 successful `RenewLease` is audited at INFO rather than WARN. A delete's audit summary names the owner and
 generation the removed entry held, so an `override_owner` delete names the
 owner it bypassed; a different requested owner is logged as
-`requested_owner`. The owner is a label that keeps controllers from
-changing each other's state by mistake, not a security boundary between
-operators.
+`requested_owner`. The summary is diagnostic text, not contract: its field
+order and separators may change; only the owner, generation and
+`requested_owner` values it names are documented. The owner is a label that
+keeps controllers from changing each other's state by mistake, not a
+security boundary between operators.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
@@ -5622,6 +5630,15 @@ written with: `FlowSpecRouteEntry.admission_revision` and
 | Rule held by another owner, guarded or not, or by no owner | `FAILED_PRECONDITION`, `OWNER_MISMATCH` or `KEY_UNOWNED` |
 | Renewal of a generation that is not live | `FAILED_PRECONDITION`, `GENERATION_NOT_LIVE` |
 | Window cap reached | `RESOURCE_EXHAUSTED`, `OWNER_WINDOW_LIMIT` or `GLOBAL_WINDOW_LIMIT` |
+
+On a guarded add with more than one fault, malformed input
+(`INVALID_ARGUMENT`), ownership (`OWNER_MISMATCH` or `KEY_UNOWNED`), the
+per-owner key limit (`LEASE_KEY_LIMIT`), and, for a present rule, revision
+and payload (`REVISION_MISMATCH`) are checked before window liveness
+(`WINDOW_NOT_LIVE`); the live-owner limit (`LEASE_OWNER_LIMIT`) is checked
+after the window. A guarded renewal checks its window before the generation,
+so a dead window returns `WINDOW_NOT_LIVE` even when the generation is not
+live.
 
 These refusals, and `UNIMPLEMENTED` or `PERMISSION_DENIED`, are definitive:
 the request changed nothing. Any other outcome, such as `DEADLINE_EXCEEDED`,

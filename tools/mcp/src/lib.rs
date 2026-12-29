@@ -645,6 +645,12 @@ pub struct ExplainExportResult {
     /// Full gate ladder in live evaluation order. A `stop` step names the gate
     /// that halted the route.
     pub gates: Vec<GateStep>,
+    /// Prefix-level admission toward this peer, independent of the selected
+    /// candidate's own first stop: the outbound prefix limit or a missing
+    /// required export policy. Its `step` follows the candidate ladder.
+    /// Absent otherwise and on older daemons.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_admission: Option<GateStep>,
     /// The gate that stopped the route, when one did.
     pub stopped_at_gate: Option<String>,
     /// Reason codes and messages attached to the decision.
@@ -2433,18 +2439,22 @@ fn render_modifications(modifications: Option<&proto::ExplainModifications>) -> 
     lines
 }
 
+fn gate_step(step: u32, step_data: &proto::ExportGateStep) -> GateStep {
+    GateStep {
+        step,
+        gate: step_data.gate.clone(),
+        code: step_data.code.clone(),
+        verdict: verdict_label(step_data.verdict),
+        detail: step_data.detail.clone(),
+    }
+}
+
 /// Number an export gate ladder in live evaluation order.
 fn gate_ladder(gates: &[proto::ExportGateStep]) -> Vec<GateStep> {
     gates
         .iter()
         .enumerate()
-        .map(|(index, step)| GateStep {
-            step: u32::try_from(index + 1).unwrap_or(u32::MAX),
-            gate: step.gate.clone(),
-            code: step.code.clone(),
-            verdict: verdict_label(step.verdict),
-            detail: step.detail.clone(),
-        })
+        .map(|(index, step)| gate_step(u32::try_from(index + 1).unwrap_or(u32::MAX), step))
         .collect()
 }
 
@@ -2589,6 +2599,12 @@ fn test_policy_result(
 
 fn explain_export_result(response: proto::ExplainAdvertisedRouteResponse) -> ExplainExportResult {
     let gates = gate_ladder(&response.gates);
+    let prefix_admission = response.prefix_admission.as_ref().map(|step| {
+        gate_step(
+            u32::try_from(gates.len().saturating_add(1)).unwrap_or(u32::MAX),
+            step,
+        )
+    });
 
     ExplainExportResult {
         decision: decision_label(response.decision),
@@ -2602,6 +2618,7 @@ fn explain_export_result(response: proto::ExplainAdvertisedRouteResponse) -> Exp
         ),
         stopped_at_gate: stopped_at_gate(&gates),
         gates,
+        prefix_admission,
         reasons: response
             .reasons
             .into_iter()
@@ -4110,6 +4127,49 @@ mod tests {
         assert_eq!(gates.iter().map(|g| g.step).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(stopped_at_gate(&gates).as_deref(), Some("export_policy"));
         assert_eq!(stopped_at_gate(&gates[..1]), None);
+    }
+
+    #[test]
+    fn explain_export_reports_prefix_admission_separately_and_omits_it_when_absent() {
+        let mut response = proto::ExplainAdvertisedRouteResponse {
+            decision: proto::ExplainDecision::Deny as i32,
+            route_peer_address: "192.0.2.1".into(),
+            add_path_send_max: 2,
+            gates: vec![proto::ExportGateStep {
+                gate: "export_policy".into(),
+                code: "policy_denied".into(),
+                verdict: proto::ExportGateVerdict::Stop as i32,
+                detail: "export policy denied this route".into(),
+            }],
+            ..Default::default()
+        };
+        let absent = serde_json::to_value(explain_export_result(response.clone())).unwrap();
+        assert!(absent.get("prefix_admission").is_none());
+        assert_eq!(absent["stopped_at_gate"], "export_policy");
+        assert_eq!(absent["gates"][0]["code"], "policy_denied");
+
+        response.prefix_admission = Some(proto::ExportGateStep {
+            gate: "outbound_prefix_limit".into(),
+            code: "outbound_prefix_limit_reached".into(),
+            verdict: proto::ExportGateVerdict::Stop as i32,
+            detail: "IPv4 unicast outbound prefix limit reached: limit 1, usage 1".into(),
+        });
+        let result = explain_export_result(response);
+        assert_eq!(result.stopped_at_gate.as_deref(), Some("export_policy"));
+        assert_eq!(result.gates.len(), 1);
+        let admission = result.prefix_admission.as_ref().unwrap();
+        assert_eq!(admission.step, 2);
+        assert_eq!(admission.gate, "outbound_prefix_limit");
+        assert_eq!(admission.code, "outbound_prefix_limit_reached");
+        assert_eq!(admission.verdict, "stop");
+        let json = serde_json::to_value(result).unwrap();
+        assert_eq!(json["prefix_admission"]["step"], 2);
+        assert_eq!(json["prefix_admission"]["gate"], "outbound_prefix_limit");
+        assert_eq!(
+            json["prefix_admission"]["code"],
+            "outbound_prefix_limit_reached"
+        );
+        assert_eq!(json["prefix_admission"]["verdict"], "stop");
     }
 
     #[tokio::test]

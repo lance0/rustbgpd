@@ -636,17 +636,31 @@ ok "bound RA candidate expired while Established binding and FIB stayed healthy"
 # new EUI-64 address. The interface-only neighbor on eth1 binds it with
 # exactly one session down/up of its own, keeps its peer="interface:eth1"
 # series and counts one address change.
-metric() { prom_value "$RUSTBGPD" "$1"; }
+metric() {
+    local value
+    if ! value=$(prom_value "$RUSTBGPD" "$1"); then
+        echo "ERROR: metrics scrape failed for $1" >&2
+        return 1
+    fi
+    printf '%s\n' "$value"
+}
 # Sessions on eth1 that ended for `reason`.
 eth1_downs() {
-    prom_scrape "$RUSTBGPD" | awk -v reason="$1" '
+    local scrape
+    if ! scrape=$(prom_scrape "$RUSTBGPD"); then
+        echo "ERROR: metrics scrape failed for session down counters" >&2
+        return 1
+    fi
+    awk -v reason="$1" '
         /^bgp_session_down_total\{/ && /peer="interface:eth1"/ && index($0, "reason=\"" reason "\"") { n += $2 }
-        END { print n + 0 }'
+        END { print n + 0 }' <<<"$scrape"
 }
 OLD_LL1=$LL1
 established_before=$(metric 'bgp_session_established_total{peer="interface:eth1"}')
 flaps_before=$(metric 'bgp_session_flaps_total{peer="interface:eth1"}')
-local_before=$(($(eth1_downs local_notification) + $(eth1_downs local_no_notification)))
+downs_local_before=$(eth1_downs local_notification) || exit 1
+downs_local_no_before=$(eth1_downs local_no_notification) || exit 1
+local_before=$((downs_local_before + downs_local_no_before))
 peer_closed_before=$(eth1_downs remote_no_notification)
 changes_before=$(metric 'bgp_unnumbered_address_changes_total{peer="interface:eth1"}')
 eth2_flaps=$(flap_count)
@@ -677,7 +691,9 @@ wait_kernel_route 2
 sleep 5
 established_after=$(metric 'bgp_session_established_total{peer="interface:eth1"}')
 flaps_after=$(metric 'bgp_session_flaps_total{peer="interface:eth1"}')
-local_after=$(($(eth1_downs local_notification) + $(eth1_downs local_no_notification)))
+downs_local_after=$(eth1_downs local_notification) || exit 1
+downs_local_no_after=$(eth1_downs local_no_notification) || exit 1
+local_after=$((downs_local_after + downs_local_no_after))
 peer_closed_after=$(eth1_downs remote_no_notification)
 changes_after=$(metric 'bgp_unnumbered_address_changes_total{peer="interface:eth1"}')
 established=$((established_after - established_before))
@@ -703,7 +719,10 @@ ok "FRR1's address change from $OLD_LL1 to $LL1 gave exactly one session down/up
 if [ "$((changes_after - ${changes_before:-0}))" != 1 ]; then
     fail "address changes counted ${changes_before:-0}->$changes_after, expected one"; exit 1
 fi
-scrape=$(prom_scrape "$RUSTBGPD")
+if ! scrape=$(prom_scrape "$RUSTBGPD"); then
+    fail "could not scrape rustbgpd metrics to verify the eth1 address change"
+    exit 1
+fi
 if ! grep -Fqx "bgp_unnumbered_peer_address_info{address=\"$LL1\",interface=\"eth1\",peer=\"interface:eth1\"} 1" <<<"$scrape" \
     || grep -Fq "address=\"$OLD_LL1\"" <<<"$scrape" \
     || grep -Fq '%eth1"' <<<"$scrape"; then

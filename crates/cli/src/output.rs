@@ -872,6 +872,10 @@ pub struct JsonExplainAdvertisedRoute {
     /// Export gate ladder in live evaluation order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gates: Vec<JsonExportGateStep>,
+    /// Prefix-level admission toward the peer when a prefix-wide gate
+    /// blocks any new path for this prefix; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_admission: Option<JsonExportGateStep>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deny_validation: Vec<String>,
     /// Update group the peer's export is staged under; absent when the

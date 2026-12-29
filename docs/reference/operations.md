@@ -2831,8 +2831,12 @@ For unicast, `rbgp rib --prefix <cidr> --explain` reports
 `srv6_sid_invalid`; an exact EVPN selector uses
 `rbgp evpn explain ip-prefix --rd <rd> --prefix <cidr>`. This is distinct from
 an import-policy rejection. For VPN, `rbgp rib vpn received <peer>`
-(`ListVpnRibRoutes` with `view = RECEIVED`) inspects Adj-RIB-In, though VPN
-has no best-path `explain` query reporting `srv6_sid_invalid`.
+(`ListVpnRibRoutes` with `view = FAMILY_ROUTE_VIEW_RECEIVED` and
+`neighbor_address` set to the source peer) inspects Adj-RIB-In. VPN has no
+best-path `explain` query, but the export trace
+`rbgp rib --prefix <cidr> advertised <peer> --explain --rd <rd>` reports
+`srv6_sid_invalid` when every received candidate for that RD and prefix has an
+unusable SID.
 
 This is not malformed-attribute handling. A malformed recognized Service TLV
 is treated as withdrawn; a malformed generic Prefix-SID attribute is discarded

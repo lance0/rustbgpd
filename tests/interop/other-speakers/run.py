@@ -48,8 +48,10 @@ def decode_v6(raw, add_path=False):
     out = set()
     cur = 0
     while cur < len(raw):
+        path_id = None
         if add_path:
             assert cur + 4 <= len(raw), 'truncated path ID'
+            path_id = int.from_bytes(raw[cur:cur + 4], 'big')
             cur += 4
         assert cur < len(raw), 'truncated IPv6 NLRI'
         bits = raw[cur]
@@ -58,7 +60,7 @@ def decode_v6(raw, add_path=False):
         octets = (bits + 7) // 8
         assert cur + octets <= len(raw), 'truncated IPv6 prefix'
         data = raw[cur:cur + octets] + b'\0' * (16 - octets)
-        out.add(str(ipaddress.IPv6Network((data, bits), strict=False)))
+        out.add((str(ipaddress.IPv6Network((data, bits), strict=False)), path_id))
         cur += octets
     return out
 
@@ -69,19 +71,19 @@ def wire_routes(r, b):
         if (src, dst) != (b.server, b.ip):
             continue
         wdraw, attrs, announced = parsed_update(body)
-        found.difference_update(wdraw)
+        found.difference_update((prefix, None) for prefix in wdraw)
         if 15 in attrs:
             value = attrs[15][1]
             afi, safi = struct.unpack('!HB', value[:3])
             if (afi, safi) == (2, 1):
                 found.difference_update(decode_v6(value[3:], 'ipv6_unicast' in b.add_send))
-        found.update(announced)
+        found.update((prefix, None) for prefix in announced)
         if 14 in attrs:
             value = attrs[14][1]
             afi, safi, nhlen = struct.unpack('!HBB', value[:4])
             if (afi, safi) == (2, 1):
                 found.update(decode_v6(value[5 + nhlen:], 'ipv6_unicast' in b.add_send))
-    return found - set(b.routes)
+    return {prefix for prefix, _ in found} - set(b.routes)
 
 
 def peer_table(b, expected):

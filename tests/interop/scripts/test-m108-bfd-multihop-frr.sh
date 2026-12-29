@@ -192,7 +192,11 @@ else
     dump_state_on_failure
 fi
 
-notifications_before=$(bfd_down_notifications_sent)
+if ! notifications_before=$(bfd_down_notifications_sent); then
+    fail "could not scrape bgp_notifications_sent_total baseline"
+    dump_state_on_failure
+    notifications_before=0
+fi
 notifications_before=${notifications_before:-0}
 notification_logs_before=$(bfd_down_notification_logs)
 
@@ -251,7 +255,7 @@ fi
 # to FRR. Require a new JSON notification log with the inner BFD Down cause too.
 notifications_after=""
 for _ in $(seq 1 10); do
-    notifications_after=$(bfd_down_notifications_sent)
+    notifications_after=$(bfd_down_notifications_sent) || notifications_after=""
     notification_logs_after=$(bfd_down_notification_logs)
     if [ -n "$notifications_after" ] && [ "$notifications_after" -gt "$notifications_before" ] \
         && [ "$notification_logs_after" -gt "$notification_logs_before" ]; then

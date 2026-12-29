@@ -452,10 +452,11 @@ ping_burst_ok "post-swap ping burst hr -> CE (via $PE2_IP)"
 # Phase 4 — blackout window receipt
 # ---------------------------------------------------------------------------
 
-# Max consecutive missed-probe run from the reply sequence numbers.
-# INFORMATIONAL measurement; the only hard gate is the <3s sanity
-# bound (see header). At a 100 ms grain the floor of the measurable
-# window is one probe.
+# Max consecutive missed-probe run from the reply sequence numbers,
+# including unanswered probes after the last reply (an outage still open
+# when the prober stopped). INFORMATIONAL measurement; the only hard gate
+# is the <3s sanity bound (see header). At a 100 ms grain the floor of
+# the measurable window is one probe.
 if ! prober_log=$(docker exec "$HR" cat /tmp/m65-prober.log 2>/dev/null); then
     fail "prober log /tmp/m65-prober.log unreadable; blackout bound unmeasured"
 else

@@ -137,6 +137,43 @@ class M67AnalyzerContracts(unittest.TestCase):
         self.assertEqual(stats["pe1"]["samples"], 3)
         self.assertEqual(stats["pe1"]["max_consecutive_samples"], 3)
 
+    def test_bad_evidence_headers_order_and_negatives_are_input_errors(self):
+        rows = make_rows(["1"] * 3, ["1"] * 3)
+        cases = []
+        backwards = [dict(row) for row in rows]
+        backwards[2]["elapsed_sec"] = "0"
+        cases.append(("backwards", backwards))
+        negative = [dict(row) for row in rows]
+        negative[1]["pe1_rss_mb"] = "-1"
+        cases.append(("negative", negative))
+        for name, broken in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                samples = Path(tmp) / "samples.csv"
+                with samples.open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=FIELDS)
+                    writer.writeheader()
+                    writer.writerows(broken)
+                result = subprocess.run(
+                    ["python3", str(HERE / "analyze-m67-link-drain-soak.py"),
+                     str(samples)],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = Path(tmp) / "samples.csv"
+            with samples.open("w", newline="") as stream:
+                writer = csv.DictWriter(
+                    stream, fieldnames=[*FIELDS, "elapsed_sec"])
+                writer.writeheader()
+                writer.writerows(rows)
+            result = subprocess.run(
+                ["python3", str(HERE / "analyze-m67-link-drain-soak.py"),
+                 str(samples)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("duplicate", result.stderr)
+
     def test_short_run_unevaluated_rss_slope_fails_closed(self):
         states = ["1"] * 3
         result, payload = run_analyzer(states, states)

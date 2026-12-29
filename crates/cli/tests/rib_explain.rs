@@ -140,6 +140,84 @@ async fn advertised_explain_hints_other_paths_only_for_stopped_unsourced_best() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advertised_explain_reports_prefix_admission_separately_in_json() {
+    let server = test_support::spawn_mock_server(None).await;
+    let denied = proto::ExplainAdvertisedRouteResponse {
+        decision: proto::ExplainDecision::Deny as i32,
+        peer_address: "192.0.2.1".into(),
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        route_peer_address: "198.51.100.2".into(),
+        add_path_send_max: 2,
+        gates: vec![proto::ExportGateStep {
+            gate: "export_policy".into(),
+            code: "policy_denied".into(),
+            verdict: proto::ExportGateVerdict::Stop as i32,
+            detail: "export policy denied this route".into(),
+        }],
+        ..Default::default()
+    };
+    let run = |json: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command.args(["--addr", &server.addr]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args([
+                "rib",
+                "--prefix",
+                "203.0.113.0/24",
+                "advertised",
+                "192.0.2.1",
+                "--explain",
+            ])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    *server.state.explain_advertised_response.lock().await = Some(denied.clone());
+    let value: serde_json::Value = serde_json::from_str(&run(true)).unwrap();
+    assert!(value.get("prefix_admission").is_none());
+    assert_eq!(value["gates"][0]["code"], "policy_denied");
+
+    // A policy-denied candidate at a full outbound prefix limit keeps the
+    // independent admission stop in CLI JSON and still suppresses the hint.
+    let mut full = denied;
+    full.prefix_admission = Some(proto::ExportGateStep {
+        gate: "outbound_prefix_limit".into(),
+        code: "outbound_prefix_limit_reached".into(),
+        verdict: proto::ExportGateVerdict::Stop as i32,
+        detail: "IPv4 unicast outbound prefix limit reached for peer 192.0.2.1: \
+                 limit 10, usage 10"
+            .into(),
+    });
+    *server.state.explain_advertised_response.lock().await = Some(full);
+    let text = run(false);
+    assert!(text.contains("[STOP] export_policy"), "{text}");
+    assert!(!text.contains("Other paths for this prefix"), "{text}");
+    let value: serde_json::Value = serde_json::from_str(&run(true)).unwrap();
+    assert_eq!(value["gates"][0]["code"], "policy_denied");
+    assert_eq!(
+        value["prefix_admission"],
+        serde_json::json!({
+            "gate": "outbound_prefix_limit",
+            "code": "outbound_prefix_limit_reached",
+            "verdict": "stop",
+            "detail": "IPv4 unicast outbound prefix limit reached for peer 192.0.2.1: \
+                       limit 10, usage 10",
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advertised_explain_shows_deny_validation_in_text_and_json() {
     let server = test_support::spawn_mock_server(None).await;
     *server.state.explain_advertised_response.lock().await =

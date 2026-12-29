@@ -173,14 +173,14 @@ assert_metric() {
     local name=$1 expected=$2 label=$3
     for i in $(seq 1 45); do
         local got
-        got=$(metric "$name")
+        got=$(metric "$name") || got=""
         if [ "${got:-}" = "$expected" ]; then
             ok "$label ($name = $got, after ${i}s)"
             return 0
         fi
         sleep 1
     done
-    fail "$label ($name = '$(metric "$name")', want $expected)"
+    fail "$label ($name = '$(metric "$name" || true)', want $expected)"
 }
 
 # ---------------------------------------------------------------------------

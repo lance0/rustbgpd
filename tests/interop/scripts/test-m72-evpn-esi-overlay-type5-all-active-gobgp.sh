@@ -92,19 +92,21 @@ wait_gobgp_established() {
 
 drop_gauge() {
     local reason=${1:?}
-    prom_scrape "$VTEP" | awk \
+    local metrics
+    metrics=$(prom_scrape "$VTEP") || return 1
+    awk \
         -v v="vrf=\"${TENANT_VRF}\"" \
         -v r="reason=\"${reason}\"" '
         !found && $0 ~ /^evpn_ip_vrf_remote_prefix_drops\{/ && index($0, v) && index($0, r) {
             print $2
             found=1
-        }'
+        }' <<<"$metrics"
 }
 
 drop_gauge_is_zero() {
     local reason=${1:?}
     local got metrics
-    metrics=$(prom_scrape "$VTEP")
+    metrics=$(prom_scrape "$VTEP") || return 1
     [ -n "$metrics" ] || return 1
     got=$(awk \
         -v v="vrf=\"${TENANT_VRF}\"" \

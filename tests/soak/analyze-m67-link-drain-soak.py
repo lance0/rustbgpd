@@ -26,6 +26,12 @@ import math
 import sys
 from typing import Iterable
 
+from soak_evidence import (
+    check_csv_columns,
+    check_nonnegative,
+    check_time_order,
+)
+
 
 def safe_float(value: str | None) -> float | None:
     if value is None or value in ("", "NaN", "unknown", "unreachable"):
@@ -141,8 +147,10 @@ def main() -> None:
 
     try:
         with open(args.samples_csv, newline="") as handle:
-            rows = list(csv.DictReader(handle))
-    except OSError as exc:
+            reader = csv.DictReader(handle)
+            check_csv_columns(reader.fieldnames or [])
+            rows = list(reader)
+    except (OSError, ValueError) as exc:
         print(f"ERROR: cannot read {args.samples_csv}: {exc}", file=sys.stderr)
         sys.exit(2)
 
@@ -150,7 +158,38 @@ def main() -> None:
         print("ERROR: too few sample rows for analysis (need >= 3)", file=sys.stderr)
         sys.exit(2)
 
-    elapsed_values = [safe_int(row.get("elapsed_sec")) or 0 for row in rows]
+    elapsed_values = []
+    for line, row in enumerate(rows, 2):
+        value = safe_int(row.get("elapsed_sec"))
+        if value is None:
+            print(f"ERROR: row {line}: invalid elapsed_sec", file=sys.stderr)
+            sys.exit(2)
+        try:
+            check_nonnegative(value, "elapsed_sec", line=line)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
+        elapsed_values.append(value)
+    try:
+        check_time_order(elapsed_values, label="elapsed_sec", strict=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+    for line, row in enumerate(rows, 2):
+        for column in (
+                "cycle", "pe1_rss_mb", "pe2_rss_mb", "vtep_rss_mb",
+                "pe1_session_established", "pe2_session_established",
+                "pe1_restart_count", "pe2_restart_count",
+                "vtep_restart_count", "pe1_link_drain",
+                "pe1_operator_drain", "pe2_df", "pe2_nondf", "failures"):
+            value = safe_float(row.get(column))
+            if value is None:
+                continue
+            try:
+                check_nonnegative(value, column, line=line)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                sys.exit(2)
     runtime_sec = max(elapsed_values) - min(elapsed_values)
     max_cycle = max((safe_int(row.get("cycle")) or 0) for row in rows)
     phases = {row.get("phase", "") for row in rows}

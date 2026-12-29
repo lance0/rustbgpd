@@ -32,6 +32,13 @@ import math
 from pathlib import Path
 import sys
 
+from soak_evidence import (
+    check_csv_columns,
+    check_nonnegative,
+    check_time_order,
+    strict_json_loads,
+)
+
 
 def linreg(xs, ys):
     n = len(xs)
@@ -75,7 +82,7 @@ def mac_churn_proof(samples_csv, rows):
     from evpn_peer_sync_oracle import duplicate_totals, process_start_time
 
     directory = Path(samples_csv).parent
-    metadata = json.loads((directory / "run.json").read_text())
+    metadata = strict_json_loads((directory / "run.json").read_text())
     start = int((directory / "active-start-unix").read_text())
     end = int((directory / "active-end-unix").read_text())
     if end - start < 600:
@@ -183,18 +190,19 @@ def main():
     try:
         with open(args.samples_csv) as f:
             reader = csv.DictReader(f)
+            columns = check_csv_columns(reader.fieldnames or [])
             required = {
                 "elapsed_sec", "pe1_rss_mb", "pe2_rss_mb",
                 "pe1_df_changes", "pe2_df_changes", "pe1_bum_flags",
                 "pe2_running", "pe1_session_established",
                 "pe2_session_established",
             }
-            missing = required - set(reader.fieldnames or ())
+            missing = required - set(columns)
             if missing:
                 print(f"ERROR: missing required columns: {sorted(missing)}", file=sys.stderr)
                 sys.exit(2)
             rows = list(reader)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"ERROR: cannot read {args.samples_csv}: {e}", file=sys.stderr)
         sys.exit(2)
 
@@ -215,19 +223,35 @@ def main():
         sys.exit(2)
 
     elapsed = []
-    previous_elapsed = None
     for line, row in enumerate(rows, 2):
         try:
             value = int(row["elapsed_sec"])
         except (TypeError, ValueError):
             print(f"ERROR: row {line}: invalid elapsed_sec", file=sys.stderr)
             sys.exit(2)
-        if value < 0 or (previous_elapsed is not None and value <= previous_elapsed):
-            print(f"ERROR: row {line}: elapsed_sec must be nonnegative and strictly increase",
-                  file=sys.stderr)
+        try:
+            check_nonnegative(value, "elapsed_sec", line=line)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
             sys.exit(2)
         elapsed.append(value)
-        previous_elapsed = value
+    try:
+        check_time_order(elapsed, label="elapsed_sec", strict=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+    for line, row in enumerate(rows, 2):
+        for column in ("pe1_rss_mb", "pe2_rss_mb", "pe1_df_changes",
+                       "pe2_df_changes", "pe2_running",
+                       "pe1_session_established", "pe2_session_established"):
+            value = safe_float(row.get(column))
+            if value is None:
+                continue
+            try:
+                check_nonnegative(value, column, line=line)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                sys.exit(2)
     runtime_sec = elapsed[-1] - elapsed[0]
     warmup_cutoff = elapsed[0] + int(runtime_sec * args.warmup_frac)
     steady = [(i, r) for i, r in enumerate(rows) if elapsed[i] >= warmup_cutoff]

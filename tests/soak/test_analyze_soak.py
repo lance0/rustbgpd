@@ -20,6 +20,8 @@ GOOD_MONITOR = {
     "expected": 50000,
     "final_count": 50000,
     "initial_convergence_sec": 1.0,
+    "stable_convergence_sec": 1.0,
+    "observed_elapsed_sec": 121.0,
     "timed_out": False,
     "total_announcements": 50000,
     "total_withdrawals": 0,
@@ -28,7 +30,8 @@ GOOD_MONITOR = {
 
 
 def run_analyzer(states, *, terminal=None, omit_header=False, monitor=GOOD_MONITOR,
-                 include_monitor_flag=True, row_mutator=None):
+                 include_monitor_flag=True, row_mutator=None, observe_sec=60,
+                 extra_args=()):
     rows = []
     for index, state in enumerate(states):
         rows.append({
@@ -57,6 +60,9 @@ def run_analyzer(states, *, terminal=None, omit_header=False, monitor=GOOD_MONIT
                 "--warmup-sec", "0"]
         if include_monitor_flag:
             args += ["--monitor-json", str(monitor_path)]
+        if observe_sec is not None:
+            args += ["--observe-sec", str(observe_sec)]
+        args += list(extra_args)
         result = subprocess.run(
             args,
             text=True, capture_output=True, check=False,
@@ -186,6 +192,14 @@ class M33AnalyzerContracts(unittest.TestCase):
             ("one_route_missing", dict(GOOD_MONITOR, final_count=49999)),
             ("extra_route", dict(GOOD_MONITOR, final_count=50001)),
             ("timeout", dict(GOOD_MONITOR, timed_out=True)),
+            ("duplicate_converged",
+             '{"converged": false, "converged": true, "expected": 50000, '
+             '"final_count": 50000, "stable_convergence_sec": 1.0, '
+             '"observed_elapsed_sec": 121.0, "timed_out": false}'),
+            ("non_json_constant",
+             '{"converged": true, "expected": 50000, "final_count": 50000, '
+             '"stable_convergence_sec": 1.0, "observed_elapsed_sec": 121.0, '
+             '"timed_out": false, "extra": NaN}'),
         )
         for name, monitor in cases:
             with self.subTest(name=name):
@@ -207,6 +221,45 @@ class M33AnalyzerContracts(unittest.TestCase):
             any("monitor" in failure for failure in payload["failures"]),
             payload["failures"],
         )
+
+    def test_monitor_observation_window_must_cover_requested_duration(self):
+        def without(key):
+            monitor = dict(GOOD_MONITOR)
+            monitor.pop(key)
+            return monitor
+
+        cases = (
+            ("missing_stable", without("stable_convergence_sec")),
+            ("missing_observed", without("observed_elapsed_sec")),
+            ("string_stable", dict(GOOD_MONITOR, stable_convergence_sec="nan")),
+            ("negative_observed", dict(GOOD_MONITOR, observed_elapsed_sec=-1)),
+            ("stable_after_observed",
+             dict(GOOD_MONITOR, stable_convergence_sec=200.0,
+                  observed_elapsed_sec=121.0)),
+            ("truncated_observation",
+             dict(GOOD_MONITOR, stable_convergence_sec=1.0,
+                  observed_elapsed_sec=50.0)),
+        )
+        for name, monitor in cases:
+            with self.subTest(name=name):
+                result, payload = run_analyzer(
+                    ["1", "1", "1"], monitor=monitor)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertTrue(
+                    any("monitor" in failure for failure in payload["failures"]),
+                    payload["failures"],
+                )
+
+    def test_missing_or_invalid_observe_duration_fails_closed(self):
+        for observe in (None, 0, -1):
+            with self.subTest(observe=observe):
+                result, payload = run_analyzer(
+                    ["1", "1", "1"], observe_sec=observe)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertTrue(
+                    any("monitor" in failure for failure in payload["failures"]),
+                    payload["failures"],
+                )
 
     # Destructive proof: the runner's awk previously emitted 0 for missing
     # counter metrics, making missing evidence look healthy.
@@ -247,6 +300,36 @@ class M33AnalyzerContracts(unittest.TestCase):
             ["50000", "100000", "0", "0", "0", "0", "1"],
         )
 
+    def test_runner_emits_nan_for_malformed_counter_series(self):
+        base = (
+            'bgp_rib_loc_prefixes{family="l2vpn_evpn"} 50000\n'
+            'bgp_rib_adj_out_prefixes{family="l2vpn_evpn"} 100000\n'
+            'bgp_outbound_route_drops_total{peer="a"} 2\n'
+            'bgp_messages_sent_total{peer="a"} 100\n'
+            'bgp_messages_received_total{peer="a"} 50\n'
+            'bgp_peer_session_established{peer="a"} 1\n'
+            'bgp_peer_session_established{peer="b"} 1\n'
+            'bgp_peer_session_established{peer="c"} 1\n'
+        )
+        cases = (
+            ("missing_flaps_value",
+             base + 'bgp_session_flaps_total{peer="a"}\n',
+             ["50000", "100000", "NaN", "2", "100", "50", "1"]),
+            ("malformed_drops_value",
+             base + 'bgp_outbound_route_drops_total{peer="b"} wat\n',
+             ["50000", "100000", "NaN", "NaN", "100", "50", "1"]),
+            ("malformed_sent_aggregate",
+             base + 'bgp_messages_sent_total{peer="b"} wat\n',
+             ["50000", "100000", "NaN", "2", "NaN", "50", "1"]),
+            ("malformed_rib_value",
+             'bgp_rib_loc_prefixes{family="l2vpn_evpn"} wat\n'
+             + base.split("\n", 1)[1],
+             ["NaN", "100000", "NaN", "2", "100", "50", "1"]),
+        )
+        for name, body, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(run_runner_sample_metrics(body), expected)
+
     def test_runner_sampler_passes_nan_counters(self):
         runner = (HERE / "run-m33-soak.sh").read_text()
         for column in ("flaps", "drops", "sent", "recv"):
@@ -269,6 +352,50 @@ class M33AnalyzerContracts(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(run_runner_session_classifier(values), expected)
 
+    def test_early_fragment_of_planned_window_fails(self):
+        result, payload = run_analyzer(
+            ["1", "1", "1"],
+            extra_args=("--duration-sec", "86400",
+                        "--sample-interval-sec", "60"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(
+            any("planned duration" in failure for failure in payload["failures"]),
+            payload["failures"],
+        )
+
+    def test_duplicate_header_and_chronology_are_input_errors(self):
+        def mutate(rows):
+            rows[1]["uptime_sec"] = rows[0]["uptime_sec"]
+        result, payload = run_analyzer(["1", "1", "1"], row_mutator=mutate)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIsNone(payload)
+
+        def negative_mem(rows):
+            rows[1]["mem_mb"] = "-1"
+        result, payload = run_analyzer(["1", "1", "1"], row_mutator=negative_mem)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(any("mem_mb" in failure for failure in payload["failures"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = Path(tmp) / "samples.csv"
+            fields = [*FIELDS, "mem_mb"]
+            with samples.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fields)
+                writer.writeheader()
+                writer.writerow({
+                    "uptime_sec": "0", "mem_mb": "10", "grpc_ok": "1",
+                    "session_flaps_total": "0", "outbound_drops_total": "0",
+                    "msgs_sent_total": "1", "msgs_recv_total": "1",
+                    "bgp_sessions_established": "1",
+                })
+            result = subprocess.run(
+                ["python3", str(HERE / "analyze-soak.py"), str(samples),
+                 "--warmup-sec", "0"],
+                text=True, capture_output=True, check=False,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("duplicate", result.stderr)
+
     # Destructive proof: removing the scrape, header, sampler assignment, or
     # analyzer requirement breaks one of these independent bindings.
     def test_runner_and_analyzer_bind_terminal_session_evidence(self):
@@ -279,6 +406,11 @@ class M33AnalyzerContracts(unittest.TestCase):
         self.assertIn("bgp_sessions_established\" > \"$CSV\"", runner)
         self.assertIn("read -r rib_loc adj_out flaps drops sent recv sessions_ok", runner)
         self.assertIn('"bgp_sessions_established",', analyzer)
+        self.assertIn('--observe-sec "$MONITOR_OBSERVE_SEC"', runner)
+        self.assertIn('--duration-sec "$SOAK_SEC"', runner)
+        self.assertIn('--sample-interval-sec "$SAMPLE_INTERVAL"', runner)
+        self.assertIn('"monitor_observe_sec"', runner)
+        self.assertIn('"soak_seconds"', runner)
 
 
 if __name__ == "__main__":

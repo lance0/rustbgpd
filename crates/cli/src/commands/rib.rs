@@ -1702,6 +1702,15 @@ pub(super) fn modifications_to_json(
     )
 }
 
+fn export_gate_step_to_json(step: &crate::proto::ExportGateStep) -> output::JsonExportGateStep {
+    output::JsonExportGateStep {
+        gate: step.gate.clone(),
+        code: step.code.clone(),
+        verdict: gate_verdict_label(step.verdict).to_string(),
+        detail: step.detail.clone(),
+    }
+}
+
 pub(crate) fn explain_to_json(
     explain: &crate::proto::ExplainAdvertisedRouteResponse,
 ) -> JsonExplainAdvertisedRoute {
@@ -1744,16 +1753,11 @@ pub(crate) fn explain_to_json(
                 selected: candidate.selected,
             })
             .collect(),
-        gates: explain
-            .gates
-            .iter()
-            .map(|step| output::JsonExportGateStep {
-                gate: step.gate.clone(),
-                code: step.code.clone(),
-                verdict: gate_verdict_label(step.verdict).to_string(),
-                detail: step.detail.clone(),
-            })
-            .collect(),
+        gates: explain.gates.iter().map(export_gate_step_to_json).collect(),
+        prefix_admission: explain
+            .prefix_admission
+            .as_ref()
+            .map(export_gate_step_to_json),
         deny_validation: explain.deny_validation.clone(),
         update_group_id: explain.update_group_id,
         already_advertised: explain.already_advertised,
@@ -5239,6 +5243,7 @@ mod tests {
         // The gate-ladder fields are likewise absent when unset, so the
         // pre-ladder JSON shape is unchanged.
         assert!(value.get("gates").is_none());
+        assert!(value.get("prefix_admission").is_none());
         assert!(value.get("deny_validation").is_none());
         assert!(value.get("update_group_id").is_none());
         assert!(value.get("already_advertised").is_none());
@@ -5301,6 +5306,47 @@ mod tests {
         assert_eq!(value["gates"][1]["code"], "rt_membership_miss");
         assert_eq!(value["gates"][1]["verdict"], "stop");
         assert_eq!(value["gates"][2]["verdict"], "not_applicable");
+        assert!(value.get("prefix_admission").is_none());
+    }
+
+    #[test]
+    fn explain_advertised_json_maps_prefix_admission_when_present() {
+        let mut resp = crate::proto::ExplainAdvertisedRouteResponse {
+            decision: ExplainDecision::Deny as i32,
+            gates: vec![crate::proto::ExportGateStep {
+                gate: "export_policy".into(),
+                code: "policy_denied".into(),
+                verdict: ExportGateVerdict::Stop as i32,
+                detail: "export policy denied this route".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            serde_json::to_value(explain_to_json(&resp))
+                .unwrap()
+                .get("prefix_admission")
+                .is_none()
+        );
+        resp.prefix_admission = Some(crate::proto::ExportGateStep {
+            gate: "outbound_prefix_limit".into(),
+            code: "outbound_prefix_limit_reached".into(),
+            verdict: ExportGateVerdict::Stop as i32,
+            detail: "IPv4 unicast outbound prefix limit reached for peer 192.0.2.1: \
+                     limit 1, usage 1"
+                .into(),
+        });
+        let value = serde_json::to_value(explain_to_json(&resp)).unwrap();
+        assert_eq!(
+            value["prefix_admission"],
+            serde_json::json!({
+                "gate": "outbound_prefix_limit",
+                "code": "outbound_prefix_limit_reached",
+                "verdict": "stop",
+                "detail": "IPv4 unicast outbound prefix limit reached for peer \
+                           192.0.2.1: limit 1, usage 1",
+            })
+        );
+        assert_eq!(value["gates"][0]["code"], "policy_denied");
     }
 
     #[test]

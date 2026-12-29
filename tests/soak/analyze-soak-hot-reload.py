@@ -25,8 +25,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hot_reload_soak import announced_loss  # noqa: E402
-from flagship_daemon_log import (  # noqa: E402
-    analyze_daemon_log, reject_constant, unique_members,
+from flagship_daemon_log import analyze_daemon_log  # noqa: E402
+from soak_evidence import (  # noqa: E402
+    check_csv_columns,
+    check_time_order,
+    strict_json_loads,
 )
 
 spec = importlib.util.spec_from_file_location("evpn_rr", HERE / "analyze-soak-evpn-rr.py")
@@ -58,8 +61,7 @@ def gate(value, passed, **rest) -> dict:
 def read_lines(path: Path) -> list[dict]:
     rows = []
     for line in path.read_text(encoding="utf-8").splitlines():
-        row = json.loads(line, object_pairs_hook=unique_members,
-                         parse_constant=reject_constant)
+        row = strict_json_loads(line)
         if not isinstance(row, dict):
             raise ValueError(f"{path.name}: record is not an object")
         rows.append(row)
@@ -111,7 +113,7 @@ def retained_restarts(log: Path) -> list[tuple[str, float]]:
         for line in lines:
             if RETAINED in line:
                 try:
-                    record = json.loads(line)
+                    record = strict_json_loads(line)
                     out.append((record["fields"]["peer"], datetime.fromisoformat(record["timestamp"]).timestamp()))
                 except (ValueError, KeyError, TypeError):
                     continue
@@ -292,9 +294,7 @@ def main() -> int:
     args = parser.parse_args()
     run = Path(args.run_dir)
     try:
-        meta = json.loads((run / "run.json").read_text(encoding="utf-8"),
-                          object_pairs_hook=unique_members,
-                          parse_constant=reject_constant)
+        meta = strict_json_loads((run / "run.json").read_text(encoding="utf-8"))
         if not isinstance(meta, dict):
             raise ValueError("run.json is not an object")
         for key in ("soak_seconds", "sample_interval_sec", "round_limit_sec"):
@@ -303,9 +303,7 @@ def main() -> int:
         events, probe = read_lines(run / "events.jsonl"), read_lines(run / "probe.jsonl")
         with (run / "samples.csv").open(newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            columns = reader.fieldnames or []
-            if len(columns) != len(set(columns)):
-                raise ValueError("duplicate samples.csv column")
+            check_csv_columns(reader.fieldnames or [])
             rows = list(reader)
         if not rows or not all(
                 math.isfinite(float(r["allocated_mb"])) and float(r["allocated_mb"]) > 0
@@ -313,9 +311,7 @@ def main() -> int:
                 for r in rows):
             raise ValueError("samples.csv has no rows or a row without memory values")
         elapsed_values = [float(r["elapsed_sec"]) for r in rows]
-        if (not all(math.isfinite(value) and value >= 0 for value in elapsed_values)
-                or any(a >= b for a, b in zip(elapsed_values, elapsed_values[1:]))):
-            raise ValueError("sample times must increase")
+        check_time_order(elapsed_values, label="elapsed_sec", strict=True)
         result = analyze(run, meta, events, probe, rows, (run / "metrics.prom").read_text(encoding="utf-8"))
     except (OSError, ValueError, KeyError, TypeError) as e:
         print(f"error: {run}: {e!r}", file=sys.stderr)

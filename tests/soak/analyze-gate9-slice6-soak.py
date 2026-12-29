@@ -4,7 +4,9 @@
 Reads `samples.csv` from `run-gate9-slice6-soak.sh` and enforces scenario 9 of
 `docs/soaks/soak-acceptance-gates.md`:
 
-  - nonempty rows with complete finite numeric evidence (no NaN),
+  - nonempty rows with complete finite nonnegative numeric evidence (no NaN),
+  - no duplicate CSV columns and strictly increasing elapsed times,
+  - evidence covers the planned duration within one sample interval,
   - per-PE post-warmup RSS slope below the cap (unevaluated is a failure),
   - per-PE peak RSS below the cap,
   - `bgp_established == 1` and `pe1_installed_routes == 1` on every post-warmup
@@ -23,6 +25,12 @@ import csv
 import json
 import math
 import sys
+
+from soak_evidence import (
+    check_nonnegative,
+    duplicate_columns,
+    time_order_errors,
+)
 
 REQUIRED_FIELDS = [
     "ts_unix",
@@ -57,6 +65,10 @@ def parse_value(field: str, raw: str | None) -> int | float | None:
     except ValueError:
         return None
     if not math.isfinite(value):
+        return None
+    try:
+        check_nonnegative(value, field)
+    except ValueError:
         return None
     if field in INTEGER_FIELDS:
         if not value.is_integer():
@@ -99,6 +111,12 @@ def main() -> None:
                         help="minimum churn_cycles value the run must reach")
     parser.add_argument("--harness-failures", type=int, default=0,
                         help="count of fail-closed harness/churn failures")
+    parser.add_argument("--duration-sec", "--soak-seconds", dest="duration_sec",
+                        type=int, default=None,
+                        help="planned soak duration in seconds")
+    parser.add_argument("--sample-interval-sec", "--sample-interval",
+                        dest="sample_interval_sec", type=int, default=None,
+                        help="planned sample interval in seconds")
     args = parser.parse_args()
 
     try:
@@ -117,6 +135,9 @@ def main() -> None:
 
     missing_columns = [name for name in REQUIRED_FIELDS if name not in fieldnames]
     errors: list[str] = []
+    duplicates = duplicate_columns(fieldnames)
+    if duplicates:
+        errors.append(f"duplicate CSV columns: {duplicates}")
     if not raw_rows:
         errors.append("no sample rows")
     if missing_columns:
@@ -139,6 +160,40 @@ def main() -> None:
                 parsed[field] = value
         if not row_errors:
             parsed_rows.append(parsed)
+
+    if (not missing_columns and parsed_rows
+            and len(parsed_rows) == len(raw_rows)):
+        elapsed_values = [float(row["elapsed_sec"]) for row in parsed_rows]
+        errors.extend(time_order_errors(
+            elapsed_values, label="elapsed_sec", strict=True,
+            nonnegative=True, start_line=2))
+        if args.duration_sec is None:
+            errors.append("planned duration --duration-sec not supplied")
+        elif args.duration_sec <= 0:
+            errors.append(
+                f"planned duration must be positive: {args.duration_sec}")
+        if args.sample_interval_sec is None:
+            errors.append("sample interval --sample-interval-sec not supplied")
+        elif args.sample_interval_sec <= 0:
+            errors.append(
+                "sample interval must be positive: "
+                f"{args.sample_interval_sec}")
+        if (args.duration_sec is not None and args.duration_sec > 0
+                and args.sample_interval_sec is not None
+                and args.sample_interval_sec > 0):
+            first_elapsed = min(elapsed_values)
+            last_elapsed = max(elapsed_values)
+            if first_elapsed > args.warmup_sec + args.sample_interval_sec:
+                errors.append(
+                    f"first sample at {first_elapsed:.0f}s does not start "
+                    f"within warmup+interval "
+                    f"({args.warmup_sec + args.sample_interval_sec}s)")
+            if (last_elapsed + args.sample_interval_sec
+                    < args.duration_sec):
+                errors.append(
+                    f"evidence ends at {last_elapsed:.0f}s; planned duration "
+                    f"{args.duration_sec}s requires last sample + interval "
+                    f"to reach the planned stop")
 
     gate("nonempty_rows", len(raw_rows) > 0,
          f"{len(raw_rows)} sample row(s)")
@@ -164,6 +219,8 @@ def main() -> None:
         result = {
             "samples_csv": args.samples_csv,
             "row_count": len(raw_rows),
+            "duration_sec": args.duration_sec,
+            "sample_interval_sec": args.sample_interval_sec,
             "errors": errors,
             "gates": gates,
             "verdict": "fail",
@@ -257,6 +314,8 @@ def main() -> None:
         "samples_csv": args.samples_csv,
         "row_count": len(rows),
         "runtime_sec": runtime_sec,
+        "duration_sec": args.duration_sec,
+        "sample_interval_sec": args.sample_interval_sec,
         "warmup_sec": args.warmup_sec,
         "max_cycle": max_churn,
         "harness_failures": args.harness_failures,

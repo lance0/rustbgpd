@@ -12,13 +12,17 @@ number of routes each daemon kept and which of the
 Most entries do one thing and belong in a policy chain
 (`import_policy_chain` or `export_policy_chain`):
 
-- `accept` passes the route, with its changes, to the next policy in the chain.
-  `reject` ends the chain. A route must pass every policy.
+- `accept` passes the route to the next policy in the chain. `reject` ends the
+  chain. A route must pass every policy.
+- Modifications are staged across the chain and applied once after every
+  policy accepts. Matches always read the route as received, not earlier
+  members' staged changes: #15 followed by #24 still honors an incoming
+  `64100:70` even though #15 removes it.
 - A policy that "accepts the rest" is not a filter for a customer on its own.
   Add one that rejects the rest, such as #7 or #9.
-- Order matters where two policies touch the same attribute. Remove your own
-  communities (#15, #33) before you add them (#14); the last `set local-pref`
-  wins.
+- Order matters only for the resulting attributes where two policies touch the
+  same one. Remove your own communities (#15, #33) before you add them (#14,
+  #32); the last `set local-pref` wins.
 
 The examples use AS 64100 as the local AS, AS 64101 as the import neighbor and
 AS 64102 as the export neighbor. Replace these, the sample customer prefixes and
@@ -102,7 +106,7 @@ the sample customer ASNs with your own.
 | # | Task | Dir | Use | rustbgpd | BIRD 2.20.1 | FRR 10.7.1 | Diffs |
 |---|------|-----|----------------|---------:|------------:|-----------:|-------|
 | 29 | [Apply single-hop GTSM eBGP edge hygiene](#29-apply-single-hop-gtsm-ebgp-edge-hygiene) | import | Chain, accepts the rest | 13650 | 13650 | 13650 | 2, 3 |
-| 30 | [Strip communities when a route carries 30 or more](#30-strip-communities-when-a-route-carries-30-or-more) | import | Chain, accepts the rest | 19953 | 19897 | 19903 | 1, 2, 3, 5, 6 |
+| 30 | [Strip communities when a route carries 30 or more](#30-strip-communities-when-a-route-carries-30-or-more) | import | Chain, accepts the rest | 19953 | 19897 | 19903 | 1, 2, 3, 5 |
 | 31 | [Set next-hop self and tag on iBGP export](#31-set-next-hop-self-and-tag-on-ibgp-export) | export | Chain, accepts the rest | 19953 | 19897 | 19903 | 1, 2, 3 |
 
 ### Large communities
@@ -1832,7 +1836,7 @@ route-map POL permit 40
 ### 30. Strip communities when a route carries 30 or more
 
 - **eBGP import** · chain member, accepts the rest
-- **20,000-route run:** rustbgpd `19953`, BIRD `19897`, FRR `19903`. [Differences](#observed-default-and-language-differences): 1, 2, 3, 5, 6.
+- **20,000-route run:** rustbgpd `19953`, BIRD `19897`, FRR `19903`. [Differences](#observed-default-and-language-differences): 1, 2, 3, 5.
 
 **rustbgpd (`.rpol`)**
 
@@ -1857,7 +1861,11 @@ filter in_strip_many_comm {
 **FRR 10.7.1**
 
 ```text
+bgp community-list expanded NON-WELLKNOWN seq 10 permit ^(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-4]):[0-9]+$
 route-map POL permit 10
+ match community-limit 29
+route-map POL permit 20
+ set comm-list NON-WELLKNOWN delete
 ```
 
 ### 31. Set next-hop self and tag on iBGP export
@@ -2339,7 +2347,7 @@ Every route-count and attribute difference across the 40 policies (2,400,000 liv
 2. **Default RFC 8326 `GRACEFUL_SHUTDOWN` (`65535:0`).** FRR 10.7.1 lowers `LOCAL_PREF` to `0` on eBGP routes carrying `65535:0` by default (up to 995 routes), including routes where an import route-map sets a higher `LOCAL_PREF`. `rustbgpd` (`[global] honor_graceful_shutdown`, default `false`) and BIRD 2.20.1 leave `GRACEFUL_SHUTDOWN` to explicit policy unless enabled. Policy #39 aligns `LOCAL_PREF` across all three.
 3. **Default RFC 7999 `BLACKHOLE` (`65535:666`).** FRR 10.7.1 attaches `NO_EXPORT` (`65535:65281`) to eBGP routes carrying `65535:666` by default (up to 560 routes), which also withholds them from eBGP export under RFC 1997. `rustbgpd` (`[global] honor_blackhole`, default `false`, attaches `NO_ADVERTISE` when enabled) and BIRD 2.20.1 leave `BLACKHOLE` tagging to explicit policy.
 4. **Shared-subnet third-party `NEXT_HOP` on eBGP export (RFC 4271 §5.1.3).** When incoming and outgoing eBGP peers share one subnet, BIRD 2.20.1 and FRR 10.7.1 preserve the incoming peer's `NEXT_HOP` unless export policy rewrites it. `rustbgpd` rewrites `NEXT_HOP` to its own address on ordinary eBGP sessions (and preserves third-party next hops when `route_server_client = true`, or rewrites to an explicit IP via `set next-hop <ip>` as in #20).
-5. **Wildcard community removal and well-known communities.** In `.rpol`, `remove community *` keeps RFC 1997 well-known communities (`65535:0`–`65535:65535`). BIRD's `bgp_community.empty` and FRR's `set community none` remove all standard communities including well-known ones (seen on 377 routes carrying `NO_EXPORT` in #30); scope removal to `0..65534:*` to keep them (#16).
-6. **Language-surface boundaries.** Community-count matching (#30) works in `.rpol` (`route.communities.len >= 30`) and BIRD (`bgp_community.len >= 30`), while FRR 10.7.1 route-maps have no community-count matcher (377 routes pass unchanged). MED inequalities (#27) work directly in `.rpol` (`route.med >= 500`, implicit 0 when absent) and BIRD (`defined(bgp_med) && bgp_med >= 500`), while FRR 10.7.1 `match metric` matches exact integers only (`500` and `1000` enumerated in #27).
+5. **Wildcard community removal and well-known communities.** In `.rpol`, `remove community *` keeps RFC 1997 well-known communities (`65535:0`–`65535:65535`). BIRD's `bgp_community.empty` removes all standard communities including well-known ones (seen on 377 routes carrying `NO_EXPORT` in #30), and FRR's `set community none` does the same. Scope removal to `0..65534:*` to keep them (#16, #30).
+6. **Language-surface boundaries.** Community-count matching (#30) works in `.rpol` (`route.communities.len >= 30`), BIRD (`bgp_community.len >= 30`), and FRR 10.7.1 (`match community-limit 29`, which matches counts up to 29 inclusively; a later permit entry strips the remaining routes with #16's scoped deletion). MED inequalities (#27) work directly in `.rpol` (`route.med >= 500`, implicit 0 when absent) and BIRD (`defined(bgp_med) && bgp_med >= 500`), while FRR 10.7.1 `match metric` matches exact integers only (`500` and `1000` enumerated in #27).
 
 On RFC 1997 `NO_EXPORT`, all three daemons behaved identically: all 1,357 routes arriving with `NO_EXPORT` were withheld from eBGP export, and export policy (#17) could attach `NO_EXPORT` to outbound eBGP routes.
