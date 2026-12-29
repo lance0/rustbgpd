@@ -301,9 +301,8 @@ mod tests {
 
     fn aspa_service(table: rustbgpd_rpki::AspaTable) -> RpkiService {
         let table = Arc::new(table);
-        RpkiService::new(Arc::new(move || ValidationSnapshot {
-            aspa_table: Some(Arc::clone(&table)),
-            ..Default::default()
+        RpkiService::new(Arc::new(move || {
+            ValidationSnapshot::new(None, Some(Arc::clone(&table)))
         }))
     }
 
@@ -680,9 +679,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_malformed_missing_overflow_cidr_and_asn_zero() {
-        let service = RpkiService::new(Arc::new(|| ValidationSnapshot {
-            vrp_table: Some(table(Vec::new())),
-            ..Default::default()
+        let service = RpkiService::new(Arc::new(|| {
+            ValidationSnapshot::new(Some(table(Vec::new())), None)
         }));
         for (prefix, length, asn) in [
             ("not-an-ip", Some(24), 64496),
@@ -709,9 +707,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), Code::FailedPrecondition);
 
-        let empty = RpkiService::new(Arc::new(|| ValidationSnapshot {
-            vrp_table: Some(table(Vec::new())),
-            ..Default::default()
+        let empty = RpkiService::new(Arc::new(|| {
+            ValidationSnapshot::new(Some(table(Vec::new())), None)
         }));
         let response = empty
             .validate_route_origin(request("192.0.2.1", Some(24), 64496))
@@ -858,9 +855,8 @@ mod tests {
                 65_000,
             )))
             .collect();
-        let service = RpkiService::new(Arc::new(move || ValidationSnapshot {
-            vrp_table: Some(table(entries.clone())),
-            ..Default::default()
+        let service = RpkiService::new(Arc::new(move || {
+            ValidationSnapshot::new(Some(table(entries.clone())), None)
         }));
         let response = service
             .validate_route_origin(request("10.1.2.3", Some(24), 65_000))
@@ -883,9 +879,8 @@ mod tests {
             max_len: 64,
             origin_asn: 64_496,
         }];
-        let service = RpkiService::new(Arc::new(move || ValidationSnapshot {
-            vrp_table: Some(table(entries.clone())),
-            ..Default::default()
+        let service = RpkiService::new(Arc::new(move || {
+            ValidationSnapshot::new(Some(table(entries.clone())), None)
         }));
         let response = service
             .validate_route_origin(request("2001:db8::1", Some(64), 64_496))

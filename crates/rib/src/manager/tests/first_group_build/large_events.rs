@@ -288,10 +288,10 @@ async fn rpki_revalidation_over_4096_routes_keeps_the_first_build() {
         origin_asn: 65009,
     };
     manager.handle_update(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(VrpTable::new(vec![vrp.clone()])),
-            delta: Some(vec![vrp]),
-        }
+        update: rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::new(VrpTable::new(vec![vrp.clone()])),
+            Some(vec![vrp]),
+        )
         .into(),
         admission: None,
     });
@@ -412,8 +412,8 @@ async fn aspa_update_over_4096_routes_keeps_the_first_build() {
     assert_eq!(valid(&m), 0);
     let mut build = start_bulk_build(&mut m, &DUAL);
     m.handle_update(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::new(AspaTable::new(
+        update: rustbgpd_rpki::AspaTableUpdate::new(
+            Arc::new(AspaTable::new(
                 (65002..=65004)
                     .map(|customer_asn| AspaRecord {
                         customer_asn,
@@ -421,8 +421,8 @@ async fn aspa_update_over_4096_routes_keeps_the_first_build() {
                     })
                     .collect(),
             )),
-            changed_customer_asns: None,
-        }
+            None,
+        )
         .into(),
         admission: None,
     });

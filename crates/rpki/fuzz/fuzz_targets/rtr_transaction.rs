@@ -401,13 +401,7 @@ async fn run(script: &[u8]) {
     let manager = VrpManager::new(attachment, table_tx);
     let manager = tokio::spawn(manager.run());
     let budget = RecordBudget::new(RECORD_LIMIT);
-    let config = RtrClientConfig {
-        server_addr: server,
-        refresh_interval: 3_600,
-        retry_interval: 600,
-        expire_interval: 7_200,
-        max_expire_interval: None,
-    };
+    let config = RtrClientConfig::new(server);
     // A local socket pair stands in for TCP: no ports and no network delay.
     let (dial_tx, mut dialed) = mpsc::unbounded_channel();
     let client = RtrClient::new(config, handle)

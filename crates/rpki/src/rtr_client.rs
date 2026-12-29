@@ -356,7 +356,7 @@ enum SessionEndDisposition {
 /// One cache's change to the merged tables, as the VRP manager applies it:
 /// a full table, a serial delta, or the removal of the cache's data.
 #[derive(Debug, PartialEq, Eq)]
-pub enum VrpUpdate {
+pub(crate) enum VrpUpdate {
     /// Full table replacement from a Reset Query response.
     FullTable {
         /// The cache server that sent this table.
@@ -387,7 +387,11 @@ pub enum VrpUpdate {
 }
 
 /// Configuration for a single RTR cache server connection.
+///
+/// `#[non_exhaustive]`: build with [`RtrClientConfig::new`] and override any
+/// timer fields in place.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RtrClientConfig {
     /// TCP address of the RTR cache server.
     pub server_addr: SocketAddr,
@@ -420,6 +424,22 @@ pub struct RtrClientConfig {
     /// above `refresh_interval` or `retry_interval` lowers them below the
     /// effective expire at End of Data.
     pub max_expire_interval: Option<u64>,
+}
+
+impl RtrClientConfig {
+    /// Construct a configuration for `server_addr` with the RFC 8210 §6
+    /// default timers (`refresh_interval = 3600`, `retry_interval = 600`,
+    /// `expire_interval = 7200`, `max_expire_interval = None`).
+    #[must_use]
+    pub const fn new(server_addr: SocketAddr) -> Self {
+        Self {
+            server_addr,
+            refresh_interval: 3600,
+            retry_interval: 600,
+            expire_interval: 7200,
+            max_expire_interval: None,
+        }
+    }
 }
 
 /// Which configured RPKI record limit refused an RTR transfer.

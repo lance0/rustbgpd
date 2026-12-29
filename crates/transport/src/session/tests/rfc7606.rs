@@ -3690,23 +3690,14 @@ async fn ipv6_only_mixed_update_with_foreign_body_next_hop_installs_ipv6_route()
             // Foreign IPv4 NEXT_HOP (not peer_v6): must be ignored because
             // classic IPv4 body NLRI is unnegotiated on this IPv6-only session.
             PathAttribute::NextHop(Ipv4Addr::new(198, 51, 100, 99)),
-            PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: IpAddr::V6(peer_v6),
-                link_local_next_hop: None,
-                announced: vec![rustbgpd_wire::NlriEntry {
+            PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri::unicast(
+                Afi::Ipv6,
+                IpAddr::V6(peer_v6),
+                vec![rustbgpd_wire::NlriEntry {
                     path_id: 0,
                     prefix: Prefix::V6(v6_prefix),
                 }],
-                flowspec_announced: Vec::new(),
-                evpn_announced: Vec::new(),
-                bgpls_announced: Vec::new(),
-                vpn_announced: Vec::new(),
-                labeled_announced: Vec::new(),
-                rtc_announced: Vec::new(),
-                vpn_flowspec_announced: Vec::new(),
-            })),
+            ))),
         ],
         true,
         false,

@@ -11,7 +11,7 @@ use rustbgpd_wire::{
 use crate::state::SessionState;
 
 /// Which timer to start or stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum TimerType {
     /// TCP connect-retry timer (exponential backoff).
@@ -235,6 +235,30 @@ pub enum ReceivedRole {
     Unrecognized(Bytes),
 }
 
+impl NegotiatedSession {
+    /// Return `(add_path_ipv4, add_path_families)` ready for
+    /// [`rustbgpd_wire::UpdateMessage::parse`] and
+    /// [`rustbgpd_wire::UpdateMessage::parse_revised`].
+    ///
+    /// Includes only families negotiated with [`AddPathMode::Receive`] or
+    /// [`AddPathMode::Both`], sorted by `(afi, safi)`. Cache the returned
+    /// tuple once on [`Action::SessionEstablished`] rather than calling this
+    /// per UPDATE.
+    #[must_use]
+    pub fn add_path_receive_args(&self) -> (bool, Vec<(Afi, Safi)>) {
+        let mut families: Vec<(Afi, Safi)> = self
+            .add_path_families
+            .iter()
+            .filter_map(|(&family, &mode)| {
+                matches!(mode, AddPathMode::Receive | AddPathMode::Both).then_some(family)
+            })
+            .collect();
+        families.sort_unstable_by_key(|&(afi, safi)| (afi as u16, safi as u8));
+        let add_path_ipv4 = families.contains(&(Afi::Ipv4, Safi::Unicast));
+        (add_path_ipv4, families)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +330,53 @@ mod tests {
                 "{name} is not in the transport executor's variant list"
             );
         }
+    }
+
+    #[test]
+    fn timer_type_is_ordered_for_btreemap() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(TimerType::Keepalive, 10_u64);
+        map.insert(TimerType::ConnectRetry, 5_u64);
+        map.insert(TimerType::Hold, 30_u64);
+        assert_eq!(
+            map.keys().copied().collect::<Vec<_>>(),
+            vec![
+                TimerType::ConnectRetry,
+                TimerType::Hold,
+                TimerType::Keepalive
+            ]
+        );
+    }
+
+    #[test]
+    fn add_path_receive_args_filters_to_receive_and_both_sorted() {
+        let mut neg = NegotiatedSession::default();
+        neg.add_path_families
+            .insert((Afi::Ipv6, Safi::Unicast), AddPathMode::Both);
+        neg.add_path_families
+            .insert((Afi::Ipv4, Safi::MplsVpn), AddPathMode::Receive);
+        neg.add_path_families
+            .insert((Afi::Ipv4, Safi::Unicast), AddPathMode::Send);
+        assert_eq!(
+            neg.add_path_receive_args(),
+            (
+                false,
+                vec![(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, Safi::Unicast)]
+            )
+        );
+
+        neg.add_path_families
+            .insert((Afi::Ipv4, Safi::Unicast), AddPathMode::Receive);
+        assert_eq!(
+            neg.add_path_receive_args(),
+            (
+                true,
+                vec![
+                    (Afi::Ipv4, Safi::Unicast),
+                    (Afi::Ipv4, Safi::MplsVpn),
+                    (Afi::Ipv6, Safi::Unicast),
+                ]
+            )
+        );
     }
 }

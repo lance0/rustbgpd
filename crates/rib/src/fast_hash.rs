@@ -706,11 +706,6 @@ impl std::hash::Hasher for AddrHasher {
 pub(crate) type AddrState = std::hash::BuildHasherDefault<AddrHasher>;
 pub(crate) type AddrMap<K, V> = std::collections::HashMap<K, V, AddrState>;
 
-/// Changed-customer ASN set carried by `rustbgpd_rpki`'s published
-/// `AspaTableUpdate`. Its hasher belongs to that crate's public API, so it
-/// does not follow `FastState`.
-pub(crate) type AspaAsnSet = rustc_hash::FxHashSet<u32>;
-
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};

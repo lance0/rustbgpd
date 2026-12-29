@@ -21,7 +21,7 @@ use super::helpers::{
 };
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{PeerId, RibManager, RibUpdate, RoutePageVersion, intake};
-use crate::fast_hash::AspaAsnSet;
+use crate::fast_hash::FastSet;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::route::{AspaContextId, AspaContexts, Route};
 
@@ -57,7 +57,9 @@ impl Publication {
 
 struct AspaScan {
     publication: Publication,
-    customers: Option<AspaAsnSet>,
+    /// Looked up for every AS of every route, so not in the published set's
+    /// default hasher.
+    customers: Option<FastSet<u32>>,
     contexts: AspaContexts,
     scanned: u64,
     revalidated: u64,
@@ -286,7 +288,7 @@ impl RibManager {
             _admission: admission,
             ..ValidationWalk::default()
         });
-        if let Some(RpkiTableUpdate { table, delta }) = update.vrps {
+        if let Some(RpkiTableUpdate { table, delta, .. }) = update.vrps {
             self.metrics
                 .set_rpki_vrp_count("ipv4", gauge_val(table.v4_count()));
             self.metrics
@@ -303,12 +305,17 @@ impl RibManager {
         if let Some(AspaTableUpdate {
             table,
             changed_customer_asns,
+            ..
         }) = update.aspas
         {
             self.metrics.set_aspa_records(gauge_val(table.len()));
             job.aspa = Some(AspaScan {
                 publication: Publication::new(),
-                customers: self.aspa_table.replace(table).and(changed_customer_asns),
+                customers: self
+                    .aspa_table
+                    .replace(table)
+                    .and(changed_customer_asns)
+                    .map(|changed| changed.into_iter().collect()),
                 contexts: AspaContextId::snapshot(),
                 scanned: 0,
                 revalidated: 0,
@@ -324,13 +331,10 @@ impl RibManager {
     pub(super) fn start_aspa_walk(
         &mut self,
         table: Arc<AspaTable>,
-        changed_customer_asns: Option<AspaAsnSet>,
+        changed_customer_asns: Option<HashSet<u32>>,
         admission: Option<OwnedSemaphorePermit>,
     ) {
-        let update = AspaTableUpdate {
-            table,
-            changed_customer_asns,
-        };
+        let update = AspaTableUpdate::new(table, changed_customer_asns);
         self.start_validation_walk(update.into(), admission);
     }
 
@@ -338,7 +342,7 @@ impl RibManager {
     pub(super) fn handle_aspa_cache_update(
         &mut self,
         table: Arc<AspaTable>,
-        delta: Option<AspaAsnSet>,
+        delta: Option<HashSet<u32>>,
     ) {
         self.start_aspa_walk(table, delta, None);
         while self.advance_validation_walk() {}
@@ -351,7 +355,7 @@ impl RibManager {
         delta: Option<Vec<VrpEntry>>,
         admission: Option<OwnedSemaphorePermit>,
     ) -> (u64, u64) {
-        self.start_validation_walk(RpkiTableUpdate { table, delta }.into(), admission)
+        self.start_validation_walk(RpkiTableUpdate::new(table, delta).into(), admission)
     }
 
     #[cfg(test)]

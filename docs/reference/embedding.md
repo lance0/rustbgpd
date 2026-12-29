@@ -93,7 +93,10 @@ Public surface (re-exported at crate root — `crates/wire/src/lib.rs`):
   4-octet AS, Add-Path, experimental Paths-Limit via `PathsLimitFamily`,
   GR/LLGR, ORF, BGP Roles, Extended Messages, ...).
 - **`UpdateMessage`** — raw wire framing + `parse()` → `ParsedUpdate`
-  (decoded NLRI + `Vec<PathAttribute>`).
+  (`#[non_exhaustive]`; decoded NLRI + `Vec<PathAttribute>`, with
+  `ParsedUpdate::end_of_rib_family()` for RFC 4724 §2 End-of-RIB detection).
+  For plain unicast MP attributes, use `MpReachNlri::unicast` and
+  `MpUnreachNlri::unicast`.
 - **`PathAttribute`** — typed variants such as `AsPath`, `NextHop` and
   `Communities`. Encoding `Unknown` applies propagation rules: unrecognized
   optional non-transitive attributes are omitted, and raw optional transitive
@@ -114,7 +117,8 @@ Public surface (re-exported at crate root — `crates/wire/src/lib.rs`):
   `COMMUNITY_GRACEFUL_SHUTDOWN`, `COMMUNITY_LLGR_STALE`, ...).
 - **`DecodeError` / `EncodeError`** via `thiserror`.
 - **`UpdateMessage::build` / `try_build`** — construct a wire UPDATE from typed
-  components; `try_build` is the fallible counterpart (returns `EncodeError`).
+  components; `try_build` is the fallible counterpart (returns `EncodeError`,
+  including when `Ipv4UnicastMode::MpReach` is given non-empty body NLRI).
   Neither splits large prefix lists against `max_message_len`; check
   `UpdateMessage::encoded_len` and pack prefixes into multiple messages before
   calling `encode_with_limit` or `BgpCodec`. For RFC 7606 revised UPDATE
@@ -364,14 +368,14 @@ RTR uses plain TCP, not TLS or SSH.
    expiry changed. Install both halves in one step.
 3. Spawn `manager.run()` and, for each cache, spawn
    `RtrClient::new(config, update_handle.clone()).run()` with that cache's
-   `RtrClientConfig`. Keep draining the receiver: a full channel blocks
-   publication. Use the query handle's `list()` for per-cache
+   `RtrClientConfig::new(addr)`. Keep draining the receiver: a full channel
+   blocks publication. Use the query handle's `list()` for per-cache
    status, not as a substitute for the validation tables. `RtrClient::run`
    loops until aborted, and `VrpManager::run` exits once all
    `CacheUpdateHandle` clones are dropped.
-   Note that `rustbgpd-rpki` currently pulls `tokio` (`full`) unconditionally
-   in its Cargo dependencies even when only synchronous table validation is
-   used.
+   `rustbgpd-rpki` depends on narrowed `tokio` features
+   (`io-util`, `macros`, `net`, `sync`, `time`) and does not enable Tokio's
+   runtime features itself.
 
 ### 3.5 What a "prefixd-class" consumer links
 
@@ -452,8 +456,9 @@ pairing.
      `NegotiatedSession`, `Event`, and `Action` are `#[non_exhaustive]`.
 
 3. **`rustbgpd-rpki`.** Why it is independent:
-   - Its direct dependencies are `rustbgpd-wire`, `tokio`, `tracing`,
-     `smallvec`, `socket2`, `thiserror`, and `rustc-hash`; it has no `rib`/`policy` edge.
+   - Its direct dependencies are `rustbgpd-wire`, `tokio` (narrowed to
+     `io-util`, `macros`, `net`, `sync`, `time`), `tracing`,
+     `smallvec`, `socket2`, and `thiserror`; it has no `rib`/`policy` edge.
    - Synchronous `VrpTable` / `AspaTable` validation can be embedded without a
      runtime. `RtrClient` and `VrpManager` are the explicitly Tokio-coupled
      acquisition layer.

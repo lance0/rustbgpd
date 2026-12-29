@@ -217,19 +217,10 @@ async fn new_data_reaches_a_restarted_peers_routes_before_and_after_end_of_rib()
 }
 async fn publish(rib: &mpsc::Sender<RibUpdate>, s: &ValidationSnapshot) {
     let fence = Arc::new(tokio::sync::Semaphore::new(1));
-    let vrps = rustbgpd_rpki::RpkiTableUpdate {
-        table: s.vrp_table.clone().unwrap(),
-        delta: None,
-    };
-    let aspas = rustbgpd_rpki::AspaTableUpdate {
-        table: s.aspa_table.clone().unwrap(),
-        changed_customer_asns: None,
-    };
+    let vrps = rustbgpd_rpki::RpkiTableUpdate::new(s.vrp_table.clone().unwrap(), None);
+    let aspas = rustbgpd_rpki::AspaTableUpdate::new(s.aspa_table.clone().unwrap(), None);
     rib.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::ValidationTableUpdate {
-            vrps: Some(vrps),
-            aspas: Some(aspas),
-        },
+        update: rustbgpd_rpki::ValidationTableUpdate::new(Some(vrps), Some(aspas)),
         admission: Some(fence.clone().try_acquire_owned().unwrap()),
     })
     .await

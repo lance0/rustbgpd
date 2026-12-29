@@ -10,7 +10,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rustc_hash::FxHashSet;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant as TokioInstant;
 use tracing::{debug, error, info, warn};
@@ -28,6 +27,7 @@ pub const MAX_CACHE_ROWS: usize = 256;
 /// This state can remain present after a disconnect until it is flushed or
 /// expires. Counts describe this cache's retained data, not the merged table.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct AcceptedCacheState {
     /// RTR protocol version at the last accepted End of Data, when known.
     pub protocol_version: Option<u8>,
@@ -50,6 +50,7 @@ pub struct AcceptedCacheState {
 
 /// Connection and accepted-data state for one configured cache server.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct CacheState {
     /// Configured cache address.
     pub server: SocketAddr,
@@ -62,6 +63,7 @@ pub struct CacheState {
 
 /// Bounded snapshot of configured cache servers, ordered by socket address.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct CacheList {
     /// First [`MAX_CACHE_ROWS`] configured servers in address order.
     pub rows: Vec<CacheState>,
@@ -307,6 +309,7 @@ impl CacheInventoryAttachment {
 
 /// The VRP half of a [`ValidationTableUpdate`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RpkiTableUpdate {
     /// The new merged VRP table snapshot.
     pub table: Arc<VrpTable>,
@@ -329,8 +332,17 @@ pub struct RpkiTableUpdate {
     pub delta: Option<Vec<VrpEntry>>,
 }
 
+impl RpkiTableUpdate {
+    /// Construct an `RpkiTableUpdate` from a merged VRP table and optional delta.
+    #[must_use]
+    pub const fn new(table: Arc<VrpTable>, delta: Option<Vec<VrpEntry>>) -> Self {
+        Self { table, delta }
+    }
+}
+
 /// The ASPA half of a [`ValidationTableUpdate`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AspaTableUpdate {
     /// The new merged ASPA table snapshot.
     pub table: Arc<AspaTable>,
@@ -342,7 +354,19 @@ pub struct AspaTableUpdate {
     /// same customer is not taken into account.
     ///
     /// `None` requires a full revalidation (a server's first table).
-    pub changed_customer_asns: Option<FxHashSet<u32>>,
+    pub changed_customer_asns: Option<HashSet<u32>>,
+}
+
+impl AspaTableUpdate {
+    /// Construct an `AspaTableUpdate` from a merged ASPA table and optional
+    /// changed customer ASN set.
+    #[must_use]
+    pub const fn new(table: Arc<AspaTable>, changed_customer_asns: Option<HashSet<u32>>) -> Self {
+        Self {
+            table,
+            changed_customer_asns,
+        }
+    }
 }
 
 /// Message sent from VRP manager to RIB manager when a cache changes the
@@ -352,11 +376,20 @@ pub struct AspaTableUpdate {
 /// cache state led to, and a route can pass a policy that denies it both
 /// before and after the change.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ValidationTableUpdate {
     /// The new VRP table, or `None` if it did not change.
     pub vrps: Option<RpkiTableUpdate>,
     /// The new ASPA table, or `None` if it did not change.
     pub aspas: Option<AspaTableUpdate>,
+}
+
+impl ValidationTableUpdate {
+    /// Construct a `ValidationTableUpdate` from optional VRP and ASPA halves.
+    #[must_use]
+    pub const fn new(vrps: Option<RpkiTableUpdate>, aspas: Option<AspaTableUpdate>) -> Self {
+        Self { vrps, aspas }
+    }
 }
 
 impl From<RpkiTableUpdate> for ValidationTableUpdate {
@@ -1364,7 +1397,7 @@ impl VrpManager {
         &self,
         server: SocketAddr,
         next: Option<&HashMap<u32, Vec<u32>>>,
-        changed_customer_asns: Option<FxHashSet<u32>>,
+        changed_customer_asns: Option<HashSet<u32>>,
     ) -> Option<AspaTableUpdate> {
         let mut tables = self
             .server_aspa_tables
@@ -1396,8 +1429,9 @@ impl VrpManager {
     }
 
     /// Number of caches with retained VRP data, whether or not connected.
+    #[cfg(test)]
     #[must_use]
-    pub fn connected_servers(&self) -> usize {
+    fn connected_servers(&self) -> usize {
         self.server_tables.len()
     }
 }
@@ -2109,7 +2143,7 @@ mod tests {
                 .unwrap()
                 .changed_customer_asns
                 .unwrap(),
-            FxHashSet::from_iter([65001, 65002])
+            HashSet::from_iter([65001, 65002])
         );
 
         mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
@@ -2121,7 +2155,7 @@ mod tests {
                 .unwrap()
                 .changed_customer_asns
                 .unwrap(),
-            FxHashSet::from_iter([65001]),
+            HashSet::from_iter([65001]),
             "server loss changes exactly the customers that server held"
         );
     }
@@ -3474,7 +3508,7 @@ mod tests {
         let changed = rib_rx.try_recv().unwrap().aspas.unwrap();
         assert_eq!(
             changed.changed_customer_asns,
-            Some(FxHashSet::from_iter([65002]))
+            Some(HashSet::from_iter([65002]))
         );
     }
 
@@ -3539,7 +3573,7 @@ mod tests {
         let update = aspas.unwrap();
         assert_eq!(
             update.changed_customer_asns,
-            Some(FxHashSet::from_iter([65_010]))
+            Some(HashSet::from_iter([65_010]))
         );
         assert_eq!(
             update.table.providers(65_010),
@@ -3567,7 +3601,7 @@ mod tests {
         assert!(update.table.is_empty());
         assert_eq!(
             update.changed_customer_asns,
-            Some(FxHashSet::from_iter([65_010, 65_011]))
+            Some(HashSet::from_iter([65_010, 65_011]))
         );
     }
 
@@ -3602,7 +3636,7 @@ mod tests {
         assert!(update.table.is_empty());
         assert_eq!(
             update.changed_customer_asns,
-            Some(FxHashSet::from_iter([65_010]))
+            Some(HashSet::from_iter([65_010]))
         );
         let accepted = mgr
             .cache_list()

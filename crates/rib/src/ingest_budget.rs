@@ -667,10 +667,10 @@ mod tests {
     /// keeps the verdicts stored on each chunk's announcements.
     #[test]
     fn every_chunk_carries_the_validation_snapshot() {
-        let snapshot = rustbgpd_rpki::ValidationSnapshot {
-            vrp_table: Some(Arc::new(rustbgpd_rpki::VrpTable::new(vec![]))),
-            aspa_table: None,
-        };
+        let snapshot = rustbgpd_rpki::ValidationSnapshot::new(
+            Some(Arc::new(rustbgpd_rpki::VrpTable::new(vec![]))),
+            None,
+        );
         let mut update = unicast(0, 10);
         if let RibUpdate::RoutesReceived { validated_with, .. } = &mut update {
             *validated_with = Some(crate::update::ValidationProvenance::from(&snapshot));

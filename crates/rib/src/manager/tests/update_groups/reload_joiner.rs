@@ -697,19 +697,16 @@ impl Run {
             }
             PrivateDeparts => self.send(private_down()),
             Validation => {
-                let vrps = rustbgpd_rpki::RpkiTableUpdate {
-                    table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
-                    delta: None,
-                };
-                let aspas = rustbgpd_rpki::AspaTableUpdate {
-                    table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
-                    changed_customer_asns: None,
-                };
+                let vrps = rustbgpd_rpki::RpkiTableUpdate::new(
+                    Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+                    None,
+                );
+                let aspas = rustbgpd_rpki::AspaTableUpdate::new(
+                    Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
+                    None,
+                );
                 self.send(RibUpdate::ValidationTables {
-                    update: rustbgpd_rpki::ValidationTableUpdate {
-                        vrps: Some(vrps),
-                        aspas: Some(aspas),
-                    },
+                    update: rustbgpd_rpki::ValidationTableUpdate::new(Some(vrps), Some(aspas)),
                     admission: None,
                 });
             }

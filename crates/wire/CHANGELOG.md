@@ -8,7 +8,20 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 - Upgrade `rustbgpd-fsm` to 0.18 and `rustbgpd-rpki` to 0.13 if your
   application exchanges wire types with those crates. The types that
   they exchange did not change.
-
+- **Breaking (encode behavior):** With `Ipv4UnicastMode::MpReach`,
+  `UpdateMessage::try_build` and `UpdateMessage::try_build_from_attribute_iter`
+  return `EncodeError::ValueOutOfRange`, and `UpdateMessage::build` panics, if
+  `announced` or `withdrawn` is not empty. Before, they left those prefixes
+  out, and without attributes the result was an End-of-RIB marker. Put the
+  prefixes in an MP attribute and pass `&[]` for both slices.
+- **Breaking:** `ParsedUpdate`, `RevisedParsedUpdate` and
+  `RevisedAttributeDecode` are `#[non_exhaustive]`. Add `..` to patterns. In
+  place of a struct literal, start from `ParsedUpdate::default()` and set its
+  public fields, or call `RevisedParsedUpdate::new`. There is no constructor
+  for `RevisedAttributeDecode`; only the decoder makes one.
+- Added `ParsedUpdate::end_of_rib_family`, which gives the family of a
+  received End-of-RIB marker (RFC 4724 §2), and the constructors
+  `MpReachNlri::unicast` and `MpUnreachNlri::unicast` for plain unicast.
 - **Breaking (decode behavior):** The labeled-unicast and VPN decoders ignore
   the three reserved bits of each label entry (RFC 8277 §2.2), so
   `MplsLabelEntry::traffic_class` is always 0 in a decoded route. Two routes

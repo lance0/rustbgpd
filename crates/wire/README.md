@@ -287,7 +287,13 @@ cargo run -p rustbgpd-wire --features tokio-codec --example tokio_codec
 - **`UpdateMessage`** / **`ParsedUpdate`** — raw wire form and parsed routes +
   attributes; build from a slice with `UpdateMessage::try_build` or from one
   ordered pass over borrowed attributes with
-  `UpdateMessage::try_build_from_attribute_iter`
+  `UpdateMessage::try_build_from_attribute_iter`. With
+  `Ipv4UnicastMode::MpReach`, pass `&[]` for both prefix slices.
+  `ParsedUpdate::end_of_rib_family` recognizes an End-of-RIB marker
+  (RFC 4724 §2). `ParsedUpdate`, `RevisedParsedUpdate` and
+  `RevisedAttributeDecode` are `#[non_exhaustive]`
+- **`MpReachNlri::unicast`** / **`MpUnreachNlri::unicast`** — build a plain
+  unicast MP attribute without naming the fields of the other families
 - **`PathAttribute`** — typed variants including `AsPath`, `Aggregator`, `AtomicAggregate`, `NextHop`, canonical/Partial pairs `Communities` / `CommunitiesPartial`, `ExtendedCommunities` / `ExtendedCommunitiesPartial`, `Ipv6ExtendedCommunities` / `Ipv6ExtendedCommunitiesPartial` (RFC 5701, attribute 25), `LargeCommunities` / `LargeCommunitiesPartial`, and `PmsiTunnel` / `PmsiTunnelPartial`, plus boxed `MpReachNlri` / `MpUnreachNlri` payloads (boxed since 0.22.0, so the enum is sized by its largest stored attribute rather than MP framing) and canonical/Partial `OnlyToCustomer` (RFC 9234).
   `Unknown` follows propagation rules, not byte-for-byte replay. The encoder
   skips unrecognized optional non-transitive attributes and sets Partial on

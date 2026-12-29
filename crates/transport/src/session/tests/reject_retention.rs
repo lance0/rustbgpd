@@ -89,20 +89,11 @@ async fn reject_retention_shares_prototype_across_body_and_mp_policy_denies() {
         }),
         PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
         PathAttribute::Communities(vec![100]),
-        PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: "2001:db8::2".parse().unwrap(),
-            link_local_next_hop: None,
-            announced: vec![NlriEntry { path_id: 0, prefix }],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+            Afi::Ipv6,
+            "2001:db8::2".parse().unwrap(),
+            vec![NlriEntry { path_id: 0, prefix }],
+        ))),
     ];
     session
         .process_update(UpdateMessage::build(
@@ -1390,23 +1381,14 @@ async fn ipv4_enhanced_refresh_keeps_ipv6_rejection() {
                     segments: vec![AsPathSegment::AsSequence(vec![65002])],
                 }),
                 PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
-                PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                    afi: Afi::Ipv6,
-                    safi: Safi::Unicast,
-                    next_hop: "2001:db8::2".parse().unwrap(),
-                    link_local_next_hop: None,
-                    announced: vec![NlriEntry {
+                PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                    Afi::Ipv6,
+                    "2001:db8::2".parse().unwrap(),
+                    vec![NlriEntry {
                         path_id: 0,
                         prefix: v6,
                     }],
-                    flowspec_announced: vec![],
-                    evpn_announced: vec![],
-                    bgpls_announced: vec![],
-                    labeled_announced: vec![],
-                    vpn_announced: vec![],
-                    rtc_announced: vec![],
-                    vpn_flowspec_announced: vec![],
-                })),
+                ))),
             ],
             true,
             false,

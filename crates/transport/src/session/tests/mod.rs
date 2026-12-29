@@ -13,10 +13,11 @@ use rustbgpd_policy::{
 };
 use rustbgpd_rib::{AttrSet, SharedWithdrawals};
 use rustbgpd_wire::{
-    AddressPrefixOrf, AsPath, AsPathSegment, FlowSpecComponent, FlowSpecPrefix, FlowSpecRule,
-    Ipv4NlriEntry, Ipv4Prefix, Ipv6Prefix, Ipv6PrefixOffset, LlgrFamily, Message, MplsLabelEntry,
-    NumericMatch, OrfAction, OrfEntries, OrfEntryGroup, OrfMatch, OrfPayload, OrfType, Origin,
-    PathAttribute, RawAttribute, RouteDistinguisher, VpnNlri, VpnPrefix, WhenToRefresh,
+    AddPathMode, AddressPrefixOrf, AsPath, AsPathSegment, FlowSpecComponent, FlowSpecPrefix,
+    FlowSpecRule, Ipv4NlriEntry, Ipv4Prefix, Ipv6Prefix, Ipv6PrefixOffset, LlgrFamily, Message,
+    MplsLabelEntry, NumericMatch, OrfAction, OrfEntries, OrfEntryGroup, OrfMatch, OrfPayload,
+    OrfType, Origin, PathAttribute, RawAttribute, RouteDistinguisher, VpnNlri, VpnPrefix,
+    WhenToRefresh,
     bgpls::{BgpLsNlri, BgpLsNlriType, decode_bgpls_nlri, decode_bgpls_vpn_nlri},
 };
 use std::collections::HashMap;
@@ -524,17 +525,7 @@ fn negotiated_session(remote_asn: u32, extended_nexthop: bool) -> NegotiatedSess
     negotiated
 }
 fn install_test_negotiated_session(session: &mut PeerSession, negotiated: NegotiatedSession) {
-    session.add_path_receive_families = negotiated
-        .add_path_families
-        .iter()
-        .filter_map(|(family, mode)| {
-            if matches!(mode, AddPathMode::Receive | AddPathMode::Both) {
-                Some(*family)
-            } else {
-                None
-            }
-        })
-        .collect();
+    session.add_path_receive_families = negotiated.add_path_receive_args().1;
     session.negotiated = Some(Arc::new(negotiated));
 }
 
@@ -694,23 +685,14 @@ fn ipv6_announce(prefix: Ipv6Prefix, path_id: u32) -> UpdateMessage {
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65002])],
             }),
-            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: "2001:db8::2".parse().unwrap(),
-                link_local_next_hop: None,
-                announced: vec![NlriEntry {
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+                Afi::Ipv6,
+                "2001:db8::2".parse().unwrap(),
+                vec![NlriEntry {
                     path_id,
                     prefix: Prefix::V6(prefix),
                 }],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })),
+            ))),
         ],
         true,
         false,

@@ -74,10 +74,10 @@ impl Tables {
             customer_asn: origin(route),
             provider_asns: vec![if state == 1 { SOURCE_ASN } else { 65099 }],
         });
-        ValidationSnapshot {
-            vrp_table: Some(Arc::new(VrpTable::new(vrps.collect()))),
-            aspa_table: Some(Arc::new(AspaTable::new(aspas.collect()))),
-        }
+        ValidationSnapshot::new(
+            Some(Arc::new(VrpTable::new(vrps.collect()))),
+            Some(Arc::new(AspaTable::new(aspas.collect()))),
+        )
     }
 
     fn permits(&self, chain: usize, route: usize) -> bool {

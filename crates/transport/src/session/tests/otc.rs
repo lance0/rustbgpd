@@ -416,20 +416,11 @@ async fn check_otc_replacements(
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
         ];
         attrs.extend(tag);
-        attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: "2001:db8::2".parse().unwrap(),
-            link_local_next_hop: None,
-            announced: mp_announced,
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })));
+        attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri::unicast(
+            Afi::Ipv6,
+            "2001:db8::2".parse().unwrap(),
+            mp_announced,
+        ))));
         attrs
     };
     session
@@ -932,23 +923,14 @@ async fn otc_ingress_counts_mp_reach_v6_prefixes() {
     install_dual_stack_session(&mut session, false);
     let blocked_before = session.config.neighbor_counters.otc_routes_blocked();
     let v6_prefix = Ipv6Prefix::new(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32);
-    let mp_reach = rustbgpd_wire::MpReachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        next_hop: IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
-        link_local_next_hop: None,
-        announced: vec![rustbgpd_wire::NlriEntry {
+    let mp_reach = rustbgpd_wire::MpReachNlri::unicast(
+        Afi::Ipv6,
+        IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        vec![rustbgpd_wire::NlriEntry {
             path_id: 0,
             prefix: Prefix::V6(v6_prefix),
         }],
-        flowspec_announced: vec![],
-        evpn_announced: vec![],
-        bgpls_announced: vec![],
-        labeled_announced: vec![],
-        vpn_announced: vec![],
-        rtc_announced: vec![],
-        vpn_flowspec_announced: vec![],
-    };
+    );
     let attrs = vec![
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath {
@@ -973,23 +955,14 @@ async fn otc_ingress_count_excludes_unnegotiated_mp_unicast() {
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
     let v4_prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
     let v6_prefix = Ipv6Prefix::new("2001:db8:100::".parse().unwrap(), 48);
-    let mp_reach = rustbgpd_wire::MpReachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        next_hop: IpAddr::V6("2001:db8::1".parse().unwrap()),
-        link_local_next_hop: None,
-        announced: vec![rustbgpd_wire::NlriEntry {
+    let mp_reach = rustbgpd_wire::MpReachNlri::unicast(
+        Afi::Ipv6,
+        IpAddr::V6("2001:db8::1".parse().unwrap()),
+        vec![rustbgpd_wire::NlriEntry {
             path_id: 0,
             prefix: Prefix::V6(v6_prefix),
         }],
-        flowspec_announced: vec![],
-        evpn_announced: vec![],
-        bgpls_announced: vec![],
-        labeled_announced: vec![],
-        vpn_announced: vec![],
-        rtc_announced: vec![],
-        vpn_flowspec_announced: vec![],
-    };
+    );
     let attrs = vec![
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath {

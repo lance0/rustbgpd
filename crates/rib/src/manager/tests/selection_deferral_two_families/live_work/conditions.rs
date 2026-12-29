@@ -268,10 +268,10 @@ fn a_source_leaves_in_pages_while_a_walk_delays_the_other_familys_release() {
         origin_asn: 65001,
     }];
     m.handle_update(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::new(rustbgpd_rpki::VrpTable::new(entries)),
-            delta: None,
-        }
+        update: rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::new(rustbgpd_rpki::VrpTable::new(entries)),
+            None,
+        )
         .into(),
         admission: None,
     });

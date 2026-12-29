@@ -1270,23 +1270,14 @@ async fn import_decision_cache_records_ipv6_mp_reach() {
     negotiated.negotiated_families = vec![(Afi::Ipv6, Safi::Unicast)];
     session.negotiated = Some(Arc::new(negotiated));
     let v6 = Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 64);
-    let mp_reach = rustbgpd_wire::MpReachNlri {
-        afi: Afi::Ipv6,
-        safi: Safi::Unicast,
-        next_hop: IpAddr::V6("2001:db8:1::1".parse().unwrap()),
-        link_local_next_hop: None,
-        announced: vec![rustbgpd_wire::NlriEntry {
+    let mp_reach = rustbgpd_wire::MpReachNlri::unicast(
+        Afi::Ipv6,
+        IpAddr::V6("2001:db8:1::1".parse().unwrap()),
+        vec![rustbgpd_wire::NlriEntry {
             path_id: 0,
             prefix: Prefix::V6(v6),
         }],
-        flowspec_announced: vec![],
-        evpn_announced: vec![],
-        bgpls_announced: vec![],
-        labeled_announced: vec![],
-        vpn_announced: vec![],
-        rtc_announced: vec![],
-        vpn_flowspec_announced: vec![],
-    };
+    );
     let attrs = vec![
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath {

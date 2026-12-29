@@ -1660,19 +1660,19 @@ fn bench_announce_validation(c: &mut Criterion) {
                         manager.bench_register_restarted_source(peer);
                         if arm != "table_off" {
                             tx.try_send(RibUpdate::ValidationTables {
-                                update: rustbgpd_rpki::RpkiTableUpdate {
-                                    table: Arc::clone(&vrps),
-                                    delta: None,
-                                }
+                                update: rustbgpd_rpki::RpkiTableUpdate::new(
+                                    Arc::clone(&vrps),
+                                    None,
+                                )
                                 .into(),
                                 admission: None,
                             })
                             .unwrap();
                             tx.try_send(RibUpdate::ValidationTables {
-                                update: rustbgpd_rpki::AspaTableUpdate {
-                                    table: Arc::clone(&aspa),
-                                    changed_customer_asns: None,
-                                }
+                                update: rustbgpd_rpki::AspaTableUpdate::new(
+                                    Arc::clone(&aspa),
+                                    None,
+                                )
                                 .into(),
                                 admission: None,
                             })
@@ -1680,10 +1680,12 @@ fn bench_announce_validation(c: &mut Criterion) {
                             manager.bench_drain_primary_updates();
                         }
                         let validated_with = (arm == "session_validated").then(|| {
-                            rustbgpd_rib::update::ValidationProvenance::from(&ValidationSnapshot {
-                                vrp_table: Some(Arc::clone(&vrps)),
-                                aspa_table: Some(Arc::clone(&aspa)),
-                            })
+                            rustbgpd_rib::update::ValidationProvenance::from(
+                                &ValidationSnapshot::new(
+                                    Some(Arc::clone(&vrps)),
+                                    Some(Arc::clone(&aspa)),
+                                ),
+                            )
                         });
                         tx.try_send(RibUpdate::RoutesReceived {
                             peer,

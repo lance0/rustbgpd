@@ -2334,10 +2334,7 @@ fn merge_vrp_table_updates(
         }),
     }
     .filter(|delta| delta.len() <= table_len);
-    rustbgpd_rpki::RpkiTableUpdate {
-        table: newer.table,
-        delta,
-    }
+    rustbgpd_rpki::RpkiTableUpdate::new(newer.table, delta)
 }
 
 /// The ASPA table update to forward for `newer`, as for
@@ -2357,10 +2354,7 @@ fn merge_aspa_table_updates(
             }),
     }
     .filter(|changed| changed.len() <= newer.table.len());
-    rustbgpd_rpki::AspaTableUpdate {
-        table: newer.table,
-        changed_customer_asns,
-    }
+    rustbgpd_rpki::AspaTableUpdate::new(newer.table, changed_customer_asns)
 }
 
 /// The update to forward for `newer`, merged into the still-pending `older`
@@ -2372,16 +2366,16 @@ fn merge_validation_table_updates(
     newer: rustbgpd_rpki::ValidationTableUpdate,
 ) -> rustbgpd_rpki::ValidationTableUpdate {
     let (older_vrps, older_aspas) = older.map_or((None, None), |older| (older.vrps, older.aspas));
-    rustbgpd_rpki::ValidationTableUpdate {
-        vrps: match newer.vrps {
+    rustbgpd_rpki::ValidationTableUpdate::new(
+        match newer.vrps {
             Some(newer) => Some(merge_vrp_table_updates(older_vrps, newer)),
             None => older_vrps,
         },
-        aspas: match newer.aspas {
+        match newer.aspas {
             Some(newer) => Some(merge_aspa_table_updates(older_aspas, newer)),
             None => older_aspas,
         },
-    }
+    )
 }
 
 /// Forward the VRP manager's table updates to the RIB, the sessions'
@@ -2431,9 +2425,12 @@ async fn forward_validation_tables(
             });
             let aspas = update.aspas.as_ref().map(|aspas| {
                 let changed = aspas.changed_customer_asns.as_ref();
-                let delta = changed
-                    .filter(|_| !first_aspas)
-                    .map(|changed| (Arc::new(changed.clone()), Arc::downgrade(&aspas.table)));
+                let delta = changed.filter(|_| !first_aspas).map(|changed| {
+                    // The sessions look up every AS of their routes: copy
+                    // the set into their faster hasher.
+                    let changed = changed.iter().copied().collect();
+                    (Arc::new(changed), Arc::downgrade(&aspas.table))
+                });
                 (ValidationDelta::Aspa(delta), aspas.table.len())
             });
             let rib_update = RibUpdate::ValidationTables {
@@ -2442,21 +2439,16 @@ async fn forward_validation_tables(
             };
             (rib_update, [vrps, aspas])
         },
-        |update| rustbgpd_rpki::ValidationTableUpdate {
-            vrps: update
-                .vrps
-                .as_ref()
-                .map(|vrps| rustbgpd_rpki::RpkiTableUpdate {
-                    table: Arc::clone(&vrps.table),
-                    delta: None,
+        |update| {
+            rustbgpd_rpki::ValidationTableUpdate::new(
+                update
+                    .vrps
+                    .as_ref()
+                    .map(|vrps| rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&vrps.table), None)),
+                update.aspas.as_ref().map(|aspas| {
+                    rustbgpd_rpki::AspaTableUpdate::new(Arc::clone(&aspas.table), None)
                 }),
-            aspas: update
-                .aspas
-                .as_ref()
-                .map(|aspas| rustbgpd_rpki::AspaTableUpdate {
-                    table: Arc::clone(&aspas.table),
-                    changed_customer_asns: None,
-                }),
+            )
         },
         on_restart,
     )
@@ -5954,13 +5946,11 @@ async fn run<T>(
                     continue;
                 }
             };
-            let client_config = rustbgpd_rpki::RtrClientConfig {
-                server_addr: addr,
-                refresh_interval: server.refresh_interval,
-                retry_interval: server.retry_interval,
-                expire_interval: server.expire_interval,
-                max_expire_interval: server.max_expire_interval,
-            };
+            let mut client_config = rustbgpd_rpki::RtrClientConfig::new(addr);
+            client_config.refresh_interval = server.refresh_interval;
+            client_config.retry_interval = server.retry_interval;
+            client_config.expire_interval = server.expire_interval;
+            client_config.max_expire_interval = server.max_expire_interval;
             let expire_metrics = metrics.clone();
             let restart_metrics = metrics.clone();
             let record_limit_metrics = metrics.clone();
@@ -9395,10 +9385,10 @@ mod tests {
         table: &Arc<rustbgpd_rpki::VrpTable>,
         delta: Option<&[u8]>,
     ) -> rustbgpd_rpki::RpkiTableUpdate {
-        rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::clone(table),
-            delta: delta.map(|lens| lens.iter().map(|&len| vrp(len)).collect()),
-        }
+        rustbgpd_rpki::RpkiTableUpdate::new(
+            Arc::clone(table),
+            delta.map(|lens| lens.iter().map(|&len| vrp(len)).collect()),
+        )
     }
 
     fn delta_lens(update: &rustbgpd_rpki::RpkiTableUpdate) -> Option<BTreeSet<u8>> {
@@ -9453,10 +9443,10 @@ mod tests {
         table: &Arc<rustbgpd_rpki::AspaTable>,
         changed: Option<&[u32]>,
     ) -> rustbgpd_rpki::AspaTableUpdate {
-        rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::clone(table),
-            changed_customer_asns: changed.map(|asns| asns.iter().copied().collect()),
-        }
+        rustbgpd_rpki::AspaTableUpdate::new(
+            Arc::clone(table),
+            changed.map(|asns| asns.iter().copied().collect()),
+        )
     }
 
     fn aspa_table(customers: std::ops::Range<u32>) -> Arc<rustbgpd_rpki::AspaTable> {
@@ -9737,16 +9727,13 @@ mod tests {
         let first = vrp_table(65_001, 2);
         let table = Arc::clone(&first);
         updates_tx
-            .send(rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into())
+            .send(rustbgpd_rpki::RpkiTableUpdate::new(table, None).into())
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&next_table(&mut rib_rx).await.0, &first));
 
         let second = vrp_table(65_002, 2);
-        let update = rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::clone(&second),
-            delta: delta(),
-        };
+        let update = rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&second), delta());
         updates_tx.send(update.into()).await.unwrap();
         let lost_at = tokio::time::Instant::now();
         let (table, forwarded_delta) = next_table(&mut rib_rx).await;
@@ -9759,10 +9746,7 @@ mod tests {
         assert_eq!(restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let third = vrp_table(65_003, 2);
-        let update = rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::clone(&third),
-            delta: delta(),
-        };
+        let update = rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&third), delta());
         updates_tx.send(update.into()).await.unwrap();
         let (table, forwarded_delta) = next_table(&mut rib_rx).await;
         assert!(Arc::ptr_eq(&table, &third));
@@ -9771,10 +9755,10 @@ mod tests {
     }
 
     fn both_tables(size: u16) -> rustbgpd_rpki::ValidationTableUpdate {
-        rustbgpd_rpki::ValidationTableUpdate {
-            vrps: Some(vrp_update(&vrp_table(65_000, size), Some(&[24]))),
-            aspas: Some(aspa_update(&aspa_table(1..u32::from(size) + 1), Some(&[1]))),
-        }
+        rustbgpd_rpki::ValidationTableUpdate::new(
+            Some(vrp_update(&vrp_table(65_000, size), Some(&[24]))),
+            Some(aspa_update(&aspa_table(1..u32::from(size) + 1), Some(&[1]))),
+        )
     }
 
     /// An update that changes one table keeps what an older one, still
@@ -9909,11 +9893,7 @@ mod tests {
         let table = vrp_table(65_001, 2);
         updates
             .send(
-                rustbgpd_rpki::RpkiTableUpdate {
-                    table: Arc::clone(&table),
-                    delta: Some(vec![vrp(24)]),
-                }
-                .into(),
+                rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&table), Some(vec![vrp(24)])).into(),
             )
             .await
             .unwrap();
@@ -10016,7 +9996,7 @@ mod tests {
             sent.push(Arc::downgrade(&table));
             tokio::time::timeout(
                 Duration::from_secs(1),
-                updates_tx.send(rustbgpd_rpki::RpkiTableUpdate { table, delta: None }.into()),
+                updates_tx.send(rustbgpd_rpki::RpkiTableUpdate::new(table, None).into()),
             )
             .await
             .expect("the forwarder keeps taking updates while the RIB is stalled")
@@ -10061,8 +10041,9 @@ mod tests {
             let RibUpdate::ValidationTables {
                 update:
                     rustbgpd_rpki::ValidationTableUpdate {
-                        vrps: Some(rustbgpd_rpki::RpkiTableUpdate { table, delta }),
+                        vrps: Some(rustbgpd_rpki::RpkiTableUpdate { table, delta, .. }),
                         aspas: None,
+                        ..
                     },
                 admission: Some(admission),
             } = update
@@ -10077,10 +10058,10 @@ mod tests {
             assert!(rib_rx.try_recv().is_err(), "one table queued at a time");
         }
         let update = |table: &Arc<rustbgpd_rpki::VrpTable>, delta: Option<&[u8]>| {
-            rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::clone(table),
-                delta: delta.map(|lens| lens.iter().map(|&len| vrp(len)).collect()),
-            }
+            rustbgpd_rpki::RpkiTableUpdate::new(
+                Arc::clone(table),
+                delta.map(|lens| lens.iter().map(|&len| vrp(len)).collect()),
+            )
             .into()
         };
         let (updates_tx, mut rib_rx, _peer_mgr_rx) = spawn_vrp_forwarder(64);
@@ -10130,10 +10111,7 @@ mod tests {
     async fn a_shrinking_vrp_table_is_forwarded_as_a_full_reevaluation() {
         let (updates_tx, mut rib_rx, mut peer_mgr_rx) = spawn_vrp_forwarder(64);
         // The first table always re-evaluates everything; get past it.
-        let first = rustbgpd_rpki::RpkiTableUpdate {
-            table: vrp_table(65_000, 1000),
-            delta: None,
-        };
+        let first = rustbgpd_rpki::RpkiTableUpdate::new(vrp_table(65_000, 1000), None);
         updates_tx.send(first.into()).await.unwrap();
         vrps_of(rib_rx.recv().await.unwrap());
         let Some(PeerManagerCommand::SoftResetImportValidationDependents { reply, .. }) =
@@ -10155,13 +10133,7 @@ mod tests {
             })
             .collect();
         updates_tx
-            .send(
-                rustbgpd_rpki::RpkiTableUpdate {
-                    table: vrp_table(65_001, 1),
-                    delta: Some(withdrawn),
-                }
-                .into(),
-            )
+            .send(rustbgpd_rpki::RpkiTableUpdate::new(vrp_table(65_001, 1), Some(withdrawn)).into())
             .await
             .unwrap();
         let update = tokio::time::timeout(Duration::from_secs(1), rib_rx.recv())
@@ -10219,11 +10191,8 @@ mod tests {
         for len in [23, 24, 25, 26] {
             updates_tx
                 .send(
-                    rustbgpd_rpki::RpkiTableUpdate {
-                        table: Arc::clone(&table),
-                        delta: Some(vec![vrp(len)]),
-                    }
-                    .into(),
+                    rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&table), Some(vec![vrp(len)]))
+                        .into(),
                 )
                 .await
                 .unwrap();
@@ -11554,16 +11523,9 @@ mod tests {
             Some(0.0)
         );
         let manager = tokio::spawn(manager.run());
-        let client = rustbgpd_rpki::RtrClient::new(
-            rustbgpd_rpki::RtrClientConfig {
-                server_addr: addr,
-                refresh_interval: 3600,
-                retry_interval: 3600,
-                expire_interval: 7200,
-                max_expire_interval: None,
-            },
-            updates,
-        );
+        let mut client_cfg = rustbgpd_rpki::RtrClientConfig::new(addr);
+        client_cfg.retry_interval = 3600;
+        let client = rustbgpd_rpki::RtrClient::new(client_cfg, updates);
         let client = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();

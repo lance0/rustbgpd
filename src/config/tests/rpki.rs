@@ -44,17 +44,12 @@ async fn rfc_rule_rtr_default_retries_before_first_success() {
     let server_addr = cache.address.parse().unwrap();
     let (_attachment, updates, _queries) = CacheInventoryAttachment::new([server_addr]);
     let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
-    let client = RtrClient::new(
-        RtrClientConfig {
-            server_addr,
-            refresh_interval: cache.refresh_interval,
-            retry_interval: cache.retry_interval,
-            expire_interval: cache.expire_interval,
-            max_expire_interval: cache.max_expire_interval,
-        },
-        updates,
-    )
-    .with_dialer(move |_| {
+    let mut rtr_config = RtrClientConfig::new(server_addr);
+    rtr_config.refresh_interval = cache.refresh_interval;
+    rtr_config.retry_interval = cache.retry_interval;
+    rtr_config.expire_interval = cache.expire_interval;
+    rtr_config.max_expire_interval = cache.max_expire_interval;
+    let client = RtrClient::new(rtr_config, updates).with_dialer(move |_| {
         tx.send(Instant::now()).unwrap();
         std::future::ready(Err(std::io::ErrorKind::ConnectionRefused.into()))
     });

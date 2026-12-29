@@ -479,32 +479,13 @@ fn update_with_ipv6_next_hop(routes: u32) -> Message {
         path_id: 0,
         prefix: Prefix::V4(route(n).prefix),
     };
-    let withdrawn = MpUnreachNlri {
-        afi: Afi::Ipv4,
-        safi: Safi::Unicast,
-        withdrawn: (routes + 1..=MAX_ROUTES).map(entry).collect(),
-        flowspec_withdrawn: vec![],
-        evpn_withdrawn: vec![],
-        bgpls_withdrawn: vec![],
-        vpn_withdrawn: vec![],
-        labeled_withdrawn: vec![],
-        rtc_withdrawn: vec![],
-        vpn_flowspec_withdrawn: vec![],
-    };
-    let announced = MpReachNlri {
-        afi: Afi::Ipv4,
-        safi: Safi::Unicast,
-        next_hop: "2001:db8::2".parse().unwrap(),
-        link_local_next_hop: None,
-        announced: (1..=routes).map(entry).collect(),
-        flowspec_announced: vec![],
-        evpn_announced: vec![],
-        bgpls_announced: vec![],
-        vpn_announced: vec![],
-        labeled_announced: vec![],
-        rtc_announced: vec![],
-        vpn_flowspec_announced: vec![],
-    };
+    let withdrawn =
+        MpUnreachNlri::unicast(Afi::Ipv4, (routes + 1..=MAX_ROUTES).map(entry).collect());
+    let announced = MpReachNlri::unicast(
+        Afi::Ipv4,
+        "2001:db8::2".parse().unwrap(),
+        (1..=routes).map(entry).collect(),
+    );
     let mut attributes = Vec::new();
     if routes < MAX_ROUTES {
         attributes.push(PathAttribute::MpUnreachNlri(Box::new(withdrawn)));

@@ -285,10 +285,7 @@ async fn import_policy_filters_rpki_invalid_with_snapshot() {
             origin_asn: 65099, // Wrong origin → invalid for AS 65002
         },
     ]);
-    let snapshot = ValidationSnapshot {
-        vrp_table: Some(Arc::new(vrp_table)),
-        aspa_table: None,
-    };
+    let snapshot = ValidationSnapshot::new(Some(Arc::new(vrp_table)), None);
     let (_watch_tx, watch_rx) = watch::channel(snapshot);
     // Import policy: deny RPKI-invalid routes
     let deny_invalid = PolicyChain::new(vec![Policy {
@@ -436,10 +433,7 @@ async fn import_policy_filters_rpki_invalid_for_uncovered_and_ipv6_routes() {
             origin_asn: 65099,
         },
     ]);
-    let snapshot = ValidationSnapshot {
-        vrp_table: Some(Arc::new(vrp_table)),
-        aspa_table: None,
-    };
+    let snapshot = ValidationSnapshot::new(Some(Arc::new(vrp_table)), None);
     let (_watch_tx, watch_rx) = watch::channel(snapshot);
     let mut deny_statement = retention_statement(None, PolicyAction::Deny);
     deny_statement.match_rpki_validation = Some(rustbgpd_wire::RpkiValidation::Invalid);
@@ -475,26 +469,17 @@ async fn import_policy_filters_rpki_invalid_for_uncovered_and_ipv6_routes() {
             segments: vec![AsPathSegment::AsSequence(vec![65002])],
         }),
         PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
-        PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V6("2001:db8::1".parse().unwrap()),
-            link_local_next_hop: None,
-            announced: [valid_v6, invalid_v6, uncovered_v6]
+        PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri::unicast(
+            Afi::Ipv6,
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            [valid_v6, invalid_v6, uncovered_v6]
                 .into_iter()
                 .map(|prefix| rustbgpd_wire::NlriEntry {
                     path_id: 0,
                     prefix: Prefix::V6(prefix),
                 })
                 .collect(),
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        ))),
     ];
     let update = UpdateMessage::build(
         &[valid_v4, invalid_v4, uncovered_v4].map(|prefix| Ipv4NlriEntry { path_id: 0, prefix }),
@@ -554,10 +539,7 @@ async fn ibgp_import_policy_sees_unknown_aspa_for_ipv4_and_ipv6() {
     let config = TransportConfig::new(peer_config, "10.0.0.2:179".parse().unwrap());
     let (_cmd_tx, cmd_rx) = mpsc::channel(8);
     let (rib_tx, mut rib_rx) = mpsc::channel(64);
-    let snapshot = ValidationSnapshot {
-        vrp_table: None,
-        aspa_table: Some(Arc::new(AspaTable::new(vec![]))),
-    };
+    let snapshot = ValidationSnapshot::new(None, Some(Arc::new(AspaTable::new(vec![]))));
     let (_watch_tx, watch_rx) = watch::channel(snapshot);
     let mut permit_unknown_statement = retention_statement(None, PolicyAction::Permit);
     permit_unknown_statement.match_aspa_validation = Some(rustbgpd_wire::AspaValidation::Unknown);
@@ -591,23 +573,14 @@ async fn ibgp_import_policy_sees_unknown_aspa_for_ipv4_and_ipv6() {
             segments: vec![AsPathSegment::AsSequence(vec![65002, 65003])],
         }),
         PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
-        PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: IpAddr::V6("2001:db8::1".parse().unwrap()),
-            link_local_next_hop: None,
-            announced: vec![rustbgpd_wire::NlriEntry {
+        PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri::unicast(
+            Afi::Ipv6,
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            vec![rustbgpd_wire::NlriEntry {
                 path_id: 0,
                 prefix: Prefix::V6(v6),
             }],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        ))),
     ];
     session
         .process_update(UpdateMessage::build(
@@ -668,10 +641,7 @@ async fn import_policy_filters_aspa_invalid_with_snapshot() {
             provider_asns: vec![65099],
         },
     ]);
-    let snapshot = ValidationSnapshot {
-        vrp_table: None,
-        aspa_table: Some(Arc::new(aspa_table)),
-    };
+    let snapshot = ValidationSnapshot::new(None, Some(Arc::new(aspa_table)));
     let (_watch_tx, watch_rx) = watch::channel(snapshot);
     // Import policy: deny ASPA-invalid routes
     let mut deny_invalid = PolicyChain::new(vec![Policy {
@@ -842,10 +812,10 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
         .negotiated_families
         .push((Afi::Ipv6, Safi::Unicast));
     install_test_negotiated_session(&mut session, negotiated);
-    let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
-        vrp_table: None,
-        aspa_table: Some(Arc::clone(&valid_table)),
-    });
+    let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot::new(
+        None,
+        Some(Arc::clone(&valid_table)),
+    ));
     session.validation_rx = Some(snapshot_rx);
     let file = rustbgpd_policy::rpol::RpolFile::parse(
         "policy ingress { term valid { if route.aspa == valid { prepend as self 1; accept } else { reject } } }",
@@ -874,23 +844,14 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
                     segments: vec![AsPathSegment::AsSequence(vec![65002, 65003])],
                 }),
                 PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
-                PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri {
-                    afi: Afi::Ipv6,
-                    safi: Safi::Unicast,
-                    next_hop: "2001:db8::1".parse().unwrap(),
-                    link_local_next_hop: None,
-                    announced: vec![rustbgpd_wire::NlriEntry {
+                PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri::unicast(
+                    Afi::Ipv6,
+                    "2001:db8::1".parse().unwrap(),
+                    vec![rustbgpd_wire::NlriEntry {
                         path_id: 0,
                         prefix: Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32)),
                     }],
-                    flowspec_announced: vec![],
-                    evpn_announced: vec![],
-                    bgpls_announced: vec![],
-                    labeled_announced: vec![],
-                    vpn_announced: vec![],
-                    rtc_announced: vec![],
-                    vpn_flowspec_announced: vec![],
-                })),
+                ))),
             ],
             true,
             false,
@@ -937,11 +898,7 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
         .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::clone(&valid_table),
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(Arc::clone(&valid_table), None).into(),
         admission: None,
     })
     .await
@@ -959,11 +916,7 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
     );
 
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: valid_table,
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(valid_table, None).into(),
         admission: None,
     })
     .await
@@ -977,13 +930,13 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
         vec![AspaValidation::Valid; 3]
     );
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::new(AspaTable::new(vec![AspaRecord {
+        update: rustbgpd_rpki::AspaTableUpdate::new(
+            Arc::new(AspaTable::new(vec![AspaRecord {
                 customer_asn: 65003,
                 provider_asns: vec![65099],
             }])),
-            changed_customer_asns: Some([65003].into_iter().collect()),
-        }
+            Some([65003].into_iter().collect()),
+        )
         .into(),
         admission: None,
     })
@@ -998,13 +951,13 @@ async fn received_aspa_path_survives_import_self_prepend_and_cache_updates() {
         vec![AspaValidation::Invalid; 3]
     );
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::new(AspaTable::new(vec![AspaRecord {
+        update: rustbgpd_rpki::AspaTableUpdate::new(
+            Arc::new(AspaTable::new(vec![AspaRecord {
                 customer_asn: 65003,
                 provider_asns: vec![65002],
             }])),
-            changed_customer_asns: Some([65003].into_iter().collect()),
-        }
+            Some([65003].into_iter().collect()),
+        )
         .into(),
         admission: None,
     })
@@ -1036,10 +989,8 @@ async fn received_empty_path_validates_against_local_as_after_import_and_cache_u
     let table = Arc::new(VrpTable::new(vec![vrp.clone()]));
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65001);
     session.negotiated = Some(Arc::new(negotiated_session(65001, false)));
-    let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
-        vrp_table: Some(Arc::clone(&table)),
-        aspa_table: None,
-    });
+    let (_snapshot_tx, snapshot_rx) =
+        tokio::sync::watch::channel(ValidationSnapshot::new(Some(Arc::clone(&table)), None));
     session.validation_rx = Some(snapshot_rx);
     let mut statement = retention_statement(None, PolicyAction::Permit);
     statement.match_rpki_validation = Some(RpkiValidation::Invalid);
@@ -1076,11 +1027,7 @@ async fn received_empty_path_validates_against_local_as_after_import_and_cache_u
         .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::clone(&table),
-            delta: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&table), None).into(),
         admission: None,
     })
     .await
@@ -1093,11 +1040,7 @@ async fn received_empty_path_validates_against_local_as_after_import_and_cache_u
     );
     for delta in [None, Some(vec![vrp])] {
         tx.send(RibUpdate::ValidationTables {
-            update: rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::clone(&table),
-                delta,
-            }
-            .into(),
+            update: rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&table), delta).into(),
             admission: None,
         })
         .await
@@ -1129,21 +1072,13 @@ async fn rib_stored_verdicts(
         .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::clone(vrps),
-            delta: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(vrps), None).into(),
         admission: None,
     })
     .await
     .unwrap();
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::AspaTableUpdate {
-            table: Arc::clone(aspa),
-            changed_customer_asns: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::AspaTableUpdate::new(Arc::clone(aspa), None).into(),
         admission: None,
     })
     .await
@@ -1208,23 +1143,14 @@ async fn session_verdicts_equal_rib_validation_for_the_same_tables() {
             segments: vec![AsPathSegment::AsSequence(vec![65002, 65003])],
         }),
         PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
-        PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: "2001:db8::1".parse().unwrap(),
-            link_local_next_hop: None,
-            announced: vec![rustbgpd_wire::NlriEntry {
+        PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri::unicast(
+            Afi::Ipv6,
+            "2001:db8::1".parse().unwrap(),
+            vec![rustbgpd_wire::NlriEntry {
                 path_id: 0,
                 prefix: Prefix::V6(not_found),
             }],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        })),
+        ))),
     ];
 
     for (remote_asn, expected_aspa) in [
@@ -1237,10 +1163,10 @@ async fn session_verdicts_equal_rib_validation_for_the_same_tables() {
             .negotiated_families
             .push((Afi::Ipv6, Safi::Unicast));
         install_test_negotiated_session(&mut session, negotiated);
-        let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
-            vrp_table: Some(Arc::clone(&vrps)),
-            aspa_table: Some(Arc::clone(&aspa)),
-        });
+        let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot::new(
+            Some(Arc::clone(&vrps)),
+            Some(Arc::clone(&aspa)),
+        ));
         session.validation_rx = Some(snapshot_rx);
         if remote_asn != 65001 {
             let mut statement = retention_statement(None, PolicyAction::Permit);
@@ -1372,10 +1298,10 @@ async fn parked_rib_backlog_batch_does_not_keep_replaced_tables_alive() {
         }]))
     };
     let (vrps_a, aspa_a) = (vrps(), aspa());
-    let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
-        vrp_table: Some(Arc::clone(&vrps_a)),
-        aspa_table: Some(Arc::clone(&aspa_a)),
-    });
+    let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot::new(
+        Some(Arc::clone(&vrps_a)),
+        Some(Arc::clone(&aspa_a)),
+    ));
     session.validation_rx = Some(snapshot_rx);
     let update = |prefix| {
         UpdateMessage::build(
@@ -1391,10 +1317,10 @@ async fn parked_rib_backlog_batch_does_not_keep_replaced_tables_alive() {
     assert!(session.rib_backlog.is_empty());
     assert_eq!(session.rib_tx.capacity(), 0);
     let (vrps_b, aspa_b) = (vrps(), aspa());
-    snapshot_tx.send_replace(ValidationSnapshot {
-        vrp_table: Some(Arc::clone(&vrps_b)),
-        aspa_table: Some(Arc::clone(&aspa_b)),
-    });
+    snapshot_tx.send_replace(ValidationSnapshot::new(
+        Some(Arc::clone(&vrps_b)),
+        Some(Arc::clone(&aspa_b)),
+    ));
     session.process_update(update(valid_b)).await;
     assert_eq!(session.rib_backlog.len(), 1);
     let vrps_alive = [Arc::downgrade(&vrps_a), Arc::downgrade(&vrps_b)];
@@ -1436,10 +1362,8 @@ async fn empty_as_path_rpki_validates_against_local_as_without_altering_policy_o
 
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65001);
     session.negotiated = Some(Arc::new(negotiated_session(65001, false)));
-    let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
-        vrp_table: Some(Arc::clone(&table)),
-        aspa_table: None,
-    });
+    let (_snapshot_tx, snapshot_rx) =
+        tokio::sync::watch::channel(ValidationSnapshot::new(Some(Arc::clone(&table)), None));
     session.validation_rx = Some(snapshot_rx);
     // Deny if policy `route.origin-as` ever matched `65001`: proves RFC 6811
     // own-AS substitution is strictly RPKI validation input and does not leak
@@ -1552,10 +1476,8 @@ async fn ebgp_empty_as_path_is_invalid_for_own_prefix_on_receive_and_revalidatio
     // (`first_as_check_exempt`), so an empty AS_PATH reaches RPKI validation.
     session.config.peer.local_role = Some(rustbgpd_wire::BgpRole::RouteServerClient);
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
-    let (_snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
-        vrp_table: Some(Arc::clone(&table)),
-        aspa_table: None,
-    });
+    let (_snapshot_tx, snapshot_rx) =
+        tokio::sync::watch::channel(ValidationSnapshot::new(Some(Arc::clone(&table)), None));
     session.validation_rx = Some(snapshot_rx);
 
     let nlri = [own_prefix, uncovered_prefix].map(|prefix| Ipv4NlriEntry { path_id: 0, prefix });
@@ -1598,11 +1520,7 @@ async fn ebgp_empty_as_path_is_invalid_for_own_prefix_on_receive_and_revalidatio
         .with_local_as(65001);
     let actor = tokio::spawn(manager.run());
     tx.send(RibUpdate::ValidationTables {
-        update: rustbgpd_rpki::RpkiTableUpdate {
-            table: Arc::clone(&table),
-            delta: None,
-        }
-        .into(),
+        update: rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&table), None).into(),
         admission: None,
     })
     .await
@@ -1621,11 +1539,7 @@ async fn ebgp_empty_as_path_is_invalid_for_own_prefix_on_receive_and_revalidatio
         ("VRP full reset", None),
     ] {
         tx.send(RibUpdate::ValidationTables {
-            update: rustbgpd_rpki::RpkiTableUpdate {
-                table: Arc::clone(&table),
-                delta,
-            }
-            .into(),
+            update: rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(&table), delta).into(),
             admission: None,
         })
         .await
@@ -1702,10 +1616,7 @@ async fn established_old_session(
     negotiated.four_octet_as = false;
     install_test_negotiated_session(&mut session, negotiated);
     if let Some(table) = aspa_table {
-        let (_tx, rx) = watch::channel(rustbgpd_rpki::ValidationSnapshot {
-            vrp_table: None,
-            aspa_table: Some(table),
-        });
+        let (_tx, rx) = watch::channel(rustbgpd_rpki::ValidationSnapshot::new(None, Some(table)));
         session.validation_rx = Some(rx);
     }
     (session, rib_rx)
@@ -1719,15 +1630,15 @@ async fn rfc_rule_rov_distinguishes_reconstructed_origin_from_low_word() {
     let (mut session, mut rx) = established_old_session(65002, None).await;
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
     let origin = (1 << 16) + 65003;
-    let (_tx, snapshot) = watch::channel(ValidationSnapshot {
-        vrp_table: Some(Arc::new(VrpTable::new(vec![VrpEntry {
+    let (_tx, snapshot) = watch::channel(ValidationSnapshot::new(
+        Some(Arc::new(VrpTable::new(vec![VrpEntry {
             prefix: IpAddr::V4(prefix.addr),
             prefix_len: 24,
             max_len: 24,
             origin_asn: origin,
         }]))),
-        aspa_table: None,
-    });
+        None,
+    ));
     session.validation_rx = Some(snapshot);
     for (wire_origin, as4, expected) in [
         (AS_TRANS, Some([65002, origin]), RpkiValidation::Valid),
@@ -1930,22 +1841,17 @@ fn delivered_as_path(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<Vec<AsPat
 
 /// RFC 9324 local replay of one retained route with its effective path.
 async fn replay_route(session: &mut PeerSession, prefix: Ipv4Prefix, as_path: Vec<u32>) {
+    let mut parsed = rustbgpd_wire::ParsedUpdate::default();
+    parsed.attributes = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(as_path)],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+    ];
+    parsed.announced = vec![Ipv4NlriEntry { path_id: 0, prefix }];
     session
-        .process_local_replay(
-            rustbgpd_wire::ParsedUpdate {
-                announced: vec![Ipv4NlriEntry { path_id: 0, prefix }],
-                withdrawn: vec![],
-                attributes: vec![
-                    PathAttribute::Origin(Origin::Igp),
-                    PathAttribute::AsPath(AsPath {
-                        segments: vec![AsPathSegment::AsSequence(as_path)],
-                    }),
-                    PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
-                ],
-                bgpls_nlri_discarded: 0,
-            },
-            &std::collections::HashMap::new(),
-        )
+        .process_local_replay(parsed, &std::collections::HashMap::new())
         .await;
 }
 

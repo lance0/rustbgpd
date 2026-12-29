@@ -562,11 +562,7 @@ impl Arm {
             }
             Event::Vrps(table) => {
                 let update = RibUpdate::ValidationTables {
-                    update: rustbgpd_rpki::RpkiTableUpdate {
-                        table: Arc::clone(table),
-                        delta: None,
-                    }
-                    .into(),
+                    update: rustbgpd_rpki::RpkiTableUpdate::new(Arc::clone(table), None).into(),
                     admission: None,
                 };
                 // The forwarder merges what waits into one update.

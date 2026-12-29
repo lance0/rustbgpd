@@ -7,8 +7,11 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 - **Breaking:** `Event` and `Action` now carry wire 0.31 messages. Upgrade
   direct `rustbgpd-wire` dependencies to 0.31, and `rustbgpd-rpki` to 0.13
-  if you share wire types with it. The FSM's own API is unchanged. See the
-  wire changelog for the decode and encode changes.
+  if you share wire types with it. See the wire changelog for the decode and
+  encode changes.
+- Added `NegotiatedSession::add_path_receive_args(&self)` returning
+  `(add_path_ipv4, Vec<(Afi, Safi)>)` ready for `UpdateMessage::parse` and
+  `UpdateMessage::parse_revised`, and derived `PartialOrd, Ord` on `TimerType`.
 - If an OPEN repeats the Long-Lived Graceful Restart capability,
   `validate_open` uses the last instance, as it does for Graceful Restart.
   Before, it used the first one.

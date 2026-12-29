@@ -4,10 +4,16 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
-use rustbgpd_rpki::VrpUpdate;
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use rustbgpd_rpki::aspa::ProviderAuth;
 use rustbgpd_rpki::rtr_client::RtrError;
 use rustbgpd_rpki::rtr_codec::{RtrDecodeError, RtrEncodeError, RtrPdu};
+use rustbgpd_rpki::{
+    AspaTable, AspaTableUpdate, RpkiTableUpdate, RtrClientConfig, ValidationSnapshot,
+    ValidationTableUpdate, VrpTable,
+};
 
 #[test]
 fn public_enum_construction_and_closed_application_matches() {
@@ -69,11 +75,36 @@ fn public_enum_construction_and_closed_application_matches() {
     }
 
     let server = "127.0.0.1:3323".parse().unwrap();
-    let update = VrpUpdate::ServerDown { server };
-    let observed_server = match update {
-        VrpUpdate::FullTable { server, .. }
-        | VrpUpdate::IncrementalUpdate { server, .. }
-        | VrpUpdate::ServerDown { server } => server,
-    };
-    assert_eq!(observed_server, server);
+    let mut config = RtrClientConfig::new(server);
+    assert_eq!(config.server_addr, server);
+    assert_eq!(config.refresh_interval, 3600);
+    assert_eq!(config.retry_interval, 600);
+    assert_eq!(config.expire_interval, 7200);
+    assert_eq!(config.max_expire_interval, None);
+    // Another crate can still set every field.
+    config.server_addr = "127.0.0.1:3324".parse().unwrap();
+    config.refresh_interval = 60;
+    config.retry_interval = 10;
+    config.expire_interval = 600;
+    config.max_expire_interval = Some(900);
+    assert_eq!(config.clone().max_expire_interval, Some(900));
+
+    let vrp_table = Arc::new(VrpTable::new(Vec::new()));
+    let aspa_table = Arc::new(AspaTable::new(Vec::new()));
+    let snapshot =
+        ValidationSnapshot::new(Some(Arc::clone(&vrp_table)), Some(Arc::clone(&aspa_table)));
+    assert!(snapshot.vrp_table.is_some());
+    assert!(snapshot.aspa_table.is_some());
+
+    let vrps = RpkiTableUpdate::new(vrp_table, None);
+    let aspas = AspaTableUpdate::new(aspa_table, Some(HashSet::from([65001])));
+    let combined = ValidationTableUpdate::new(Some(vrps), Some(aspas));
+    assert!(combined.vrps.is_some());
+    assert_eq!(
+        combined
+            .aspas
+            .as_ref()
+            .and_then(|a| a.changed_customer_asns.as_ref()),
+        Some(&HashSet::from([65001]))
+    );
 }
