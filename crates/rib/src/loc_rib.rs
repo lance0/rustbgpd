@@ -37,28 +37,28 @@ pub(crate) const PAGE_CANDIDATE_BUDGET: usize = 16_384;
 pub(crate) const REGISTRATION_REPAIR_LIMIT: usize = 4096;
 
 /// The rows that one turn of a paged table scan reads.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "bench-internals")))]
 pub(crate) const fn registration_page_rows() -> usize {
     REGISTRATION_PAGE_SIZE
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) fn registration_page_rows() -> usize {
     TEST_PAGE_ROWS.get()
 }
 
 /// Candidate paths one turn of a candidate-bounded paged walk may gather.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "bench-internals")))]
 pub(crate) const fn page_candidate_budget() -> usize {
     PAGE_CANDIDATE_BUDGET
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) fn page_candidate_budget() -> usize {
     TEST_PAGE_CANDIDATES.get()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench-internals"))]
 thread_local! {
     /// Lets a test with a small table send it in many pages.
     pub(crate) static TEST_PAGE_ROWS: std::cell::Cell<usize> =
@@ -66,6 +66,10 @@ thread_local! {
     /// Lets a test exercise the candidate-per-page cap on smaller tables.
     pub(crate) static TEST_PAGE_CANDIDATES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(PAGE_CANDIDATE_BUDGET) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Physical (bucket probes, repair pops), independently of the page's reported budget.
     pub(crate) static REGISTRATION_VISITS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };

@@ -1120,13 +1120,13 @@ impl RibManager {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "bench-internals")),
         expect(clippy::unused_self, reason = "tests shrink the page")
     )]
     pub(super) fn retention_page_rows(&self) -> usize {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "bench-internals"))]
         return self.retention_page_rows;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "bench-internals")))]
         super::ROUTES_RECEIVED_CHUNK_SIZE
     }
 

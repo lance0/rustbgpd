@@ -3838,6 +3838,33 @@ impl RibManager {
     pub fn bench_best_vpn_path_id(&self, key: &rustbgpd_wire::VpnRouteKey) -> Option<u32> {
         self.loc_rib.get_vpn(key).map(|route| route.path_id)
     }
+
+    /// Force small first-table jobs and hand the caller a resume token
+    /// between turns of the first unfinished group build.
+    #[must_use]
+    pub fn with_bench_history_pages(
+        mut self,
+        ready: tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>,
+    ) -> Self {
+        self.initial_member_replays.min_routes = Some(1);
+        self.first_group_build_min_routes = 1;
+        self.initial_dump_defer_min_routes = 1;
+        self.retention_page_rows = 1;
+        self.history_page = Some(ready);
+        self
+    }
+
+    /// Run the history on a current-thread runtime with four rows per scan.
+    pub async fn bench_small_pages<F: Future>(work: F) -> F::Output {
+        struct Reset(usize);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::loc_rib::TEST_PAGE_ROWS.set(self.0);
+            }
+        }
+        let _reset = Reset(crate::loc_rib::TEST_PAGE_ROWS.replace(4));
+        work.await
+    }
 }
 
 #[cfg(test)]

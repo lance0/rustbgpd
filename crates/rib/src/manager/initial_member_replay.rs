@@ -414,7 +414,7 @@ pub(super) struct InitialMemberReplays {
     one_turn: HashMap<PeerId, (u64, Option<tokio::time::Instant>)>,
     #[cfg(feature = "bench-internals")]
     observer: Option<observation::ReplayObserver>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) min_routes: Option<usize>,
     // The synchronous reference arm of the resync oracles.
     #[cfg(test)]
