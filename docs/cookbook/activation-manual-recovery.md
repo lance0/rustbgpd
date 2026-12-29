@@ -89,7 +89,9 @@ The last two `status` lines are the helper's own settlement test. It runs
 `rbgp health` first and only when that explicitly reports healthy does it stage
 and run `rbgp config diff` against the `current` generation, with policy and
 dataset paths rewritten to the live `current/` prefix (exactly what the helper
-compares).
+compares). That diff compares compiled policy and dataset contents with what
+the daemon is running, so a daemon still serving an older dataset reads `no`
+even when the TOML text matches.
 Read them together:
 
 | `daemon` | `runtime_equals_current` | Meaning |
@@ -102,9 +104,9 @@ Read them together:
 
 To see *what* the daemon is missing in the second row, or to confirm it runs
 the previous generation, run the diff by hand
-([appendix A](#a-reading-the-state-by-hand)). If the two generations differ
-only in policy files that comparison reads them through `current/`, so
-re-point first (step 2) and diff again.
+([appendix A](#a-reading-the-state-by-hand)). If the two generations' policy
+or dataset contents differ, that comparison reads them through `current/`,
+so re-point first (step 2) and diff again.
 
 ## 2. Keep the candidate or roll back
 
@@ -356,7 +358,8 @@ The settlement test by hand is `rbgp health` plus `rbgp config diff` against
 the candidate. The generation's `config.toml` names its policy and dataset
 files relatively, and the daemon resolves those against its own working
 directory, so diff a copy with both kinds of path rewritten to the live
-`current/` prefix:
+`current/` prefix; the daemon loads those files and compares their compiled
+contents with its running state:
 
 ```bash
 rbgp --addr $UDS health
@@ -376,12 +379,15 @@ Uptime:            00:00:05
 Established peers: 0
 Routes:            0
 Version:           0.90.4
-datasets: contents not compared (4 declared); a reload re-reads them
+token, certificate and key files: not compared
+No changes.
 rc=0
 ```
 
-Every rendered generation declares two datasets per client, so the diff
-never prints `No changes.` here; `rc=0` is the settlement signal.
+Every rendered generation declares two datasets per client; the live diff
+compares their compiled contents with the daemon's, so `rc=0` with
+`No changes.` is the settlement signal. A content or policy mismatch prints
+its `dataset` or `rpol file` line instead and exits `1`.
 
 **Live but still on the previous generation** (`runtime_equals_current: no`);
 the diff lists exactly what the daemon is missing:
@@ -400,15 +406,16 @@ Reload-applied changes:
 
 SIGHUP reload route: generation (one owned runtime generation; a late failure restores the prior generation)
 
-datasets: contents not compared (4 declared); a reload re-reads them
+token, certificate and key files: not compared
 Plan: 1 to change · no session resets expected
 rc=1
 ```
 
 Confirm by diffing the previous generation from the receipt the same way
-(`sed … $STATE/<previous_generation>/config.toml`, still rewriting
-to the `current/` prefix): `rc=0` (with only the `datasets: contents not
-compared` notice printed) means the daemon runs the previous generation.
+(`sed … $STATE/<previous_generation>/config.toml`, still rewriting to the
+`current/` prefix). This checks the previous TOML with the files under
+`current/`, not the previous generation's files. To verify a rollback when
+those files differ, re-point first (step 2) and check for `rc=0` again.
 
 **Down** (`daemon: unreachable`):
 

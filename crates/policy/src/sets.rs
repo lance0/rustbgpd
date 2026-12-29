@@ -1385,6 +1385,43 @@ fn community_key(cm: CommunityMatch) -> CommunityKey {
     }
 }
 
+impl crate::datasets::DatasetData {
+    /// Count identical canonical records, not overlapping matches. Walk the
+    /// sorted slices in their construction order without expanding ranges.
+    #[must_use]
+    pub fn common_records(&self, other: &Self) -> usize {
+        fn common<T, K: Ord>(mut a: &[T], mut b: &[T], key: impl Fn(&T) -> K) -> usize {
+            let mut count = 0;
+            while let ([left, rest_a @ ..], [right, rest_b @ ..]) = (a, b) {
+                match key(left).cmp(&key(right)) {
+                    Ordering::Less => a = rest_a,
+                    Ordering::Greater => b = rest_b,
+                    Ordering::Equal => {
+                        count += 1;
+                        a = rest_a;
+                        b = rest_b;
+                    }
+                }
+            }
+            count
+        }
+
+        match (self, other) {
+            (Self::Prefix(a), Self::Prefix(b)) => {
+                common(a.entries(), b.entries(), PrefixSetEntry::key)
+            }
+            (Self::Asn(a), Self::Asn(b)) => {
+                common(a.asns(), b.asns(), |x| *x) + common(a.ranges(), b.ranges(), |x| *x)
+            }
+            (Self::Community(a), Self::Community(b)) => {
+                common(a.criteria(), b.criteria(), |x| community_key(*x))
+                    + common(a.patterns(), b.patterns(), |x| *x)
+            }
+            _ => 0,
+        }
+    }
+}
+
 /// Canonical interning key for an ASN set: exact members, then ranges.
 type AsnSetKey = (Vec<u32>, Vec<(u32, u32)>);
 
@@ -2279,6 +2316,28 @@ mod tests {
                 .unwrap()
         };
         assert_ne!(paths(&["^65000$"]), paths(&["^65001$"]));
+    }
+
+    #[test]
+    fn dataset_intersection_counts_records_not_matching_routes() {
+        use crate::datasets::DatasetKind::{Asn, Community, Prefix};
+        use crate::rpol::parse_dataset_text;
+
+        for (kind, old, new, common) in [
+            (Asn, "1\n10..20\n25\n", "1\n1\n10..20\n24..26\n", 2),
+            (Community, "1:2\n3:*\n4:5\n", "3:*\n4:5\n1:*\n", 2),
+            (
+                Prefix,
+                "10.0.0.0/8 le 24\n2001:db8::/32\n",
+                "2001:db8::/32\n10.0.0.0/8 le 23\n",
+                1,
+            ),
+        ] {
+            let a = parse_dataset_text(old, kind).unwrap();
+            let b = parse_dataset_text(new, kind).unwrap();
+            assert_eq!(a.common_records(&b), common);
+            assert_eq!(b.common_records(&a), common);
+        }
     }
 
     fn empty_ctx() -> RouteContext<'static> {

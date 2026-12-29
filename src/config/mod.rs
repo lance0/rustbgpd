@@ -3472,6 +3472,22 @@ impl PeerGroupDiff {
     }
 }
 
+/// Canonical records changed relative to one live dataset.
+#[derive(Debug, serde::Serialize)]
+pub struct DatasetChange {
+    pub name: String,
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// File details available to a live diff, independent of reload acceptance.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct PolicyFileDiff {
+    pub datasets: Vec<DatasetChange>,
+    pub rpol_files: BTreeSet<String>,
+}
+
 /// Differences between two policy configurations.
 #[derive(Debug, serde::Serialize)]
 #[expect(
@@ -3503,9 +3519,11 @@ pub struct PolicyDiff {
     /// surface visible in a config diff.
     pub datasets_changed: bool,
     /// Number of datasets declared in the candidate's `[policy.datasets]`
-    /// section. Previews flag that dataset file contents are not compared
-    /// during a config diff.
+    /// section.
     pub declared_datasets_count: usize,
+    /// Only a live diff has a running snapshot to compare against.
+    #[serde(skip)]
+    pub files: Option<PolicyFileDiff>,
     /// Internal transaction-planning fence: either side of this diff
     /// references `.rpol` or dataset files. Kept out of serialized diff
     /// output; the public JSON surface exposes only actual changes.
@@ -3543,6 +3561,10 @@ pub enum ExternalInputsIdentity {
 }
 
 impl PolicyDiff {
+    fn dataset_contents_changed(&self) -> bool {
+        self.files.as_ref().is_some_and(|f| !f.datasets.is_empty())
+    }
+
     pub fn has_changes(&self) -> bool {
         !self.definitions_added.is_empty()
             || !self.definitions_removed.is_empty()
@@ -3556,6 +3578,7 @@ impl PolicyDiff {
             || self.route_flap_dampening_changed
             || self.rpol_changed
             || self.datasets_changed
+            || self.dataset_contents_changed()
     }
 }
 
@@ -4120,18 +4143,7 @@ impl ConfigDiff {
             || !self.peer_groups.added.is_empty()
             || !self.peer_groups.removed.is_empty()
             || !self.peer_groups.changed.is_empty()
-            || !self.policy.definitions_added.is_empty()
-            || !self.policy.definitions_removed.is_empty()
-            || !self.policy.definitions_changed.is_empty()
-            || !self.policy.neighbor_sets_added.is_empty()
-            || !self.policy.neighbor_sets_removed.is_empty()
-            || !self.policy.neighbor_sets_changed.is_empty()
-            || self.policy.import_chain_changed
-            || self.policy.export_chain_changed
-            || !self.policy.conditional_advertisements_changed.is_empty()
-            || self.policy.route_flap_dampening_changed
-            || self.policy.rpol_changed
-            || self.policy.datasets_changed
+            || self.policy.has_changes()
             || self.honor_graceful_shutdown_changed
             || self.honor_blackhole_changed
             || self.live_tcp_ao_rotation()
@@ -5123,8 +5135,8 @@ pub(crate) fn listener_inbound_auth_staged(
 ///
 /// [`SighupReloadFamilies::from_diff`] fills every family a [`ConfigDiff`]
 /// can see. Two facts exist only at reload time and are completed by the
-/// coordinator: staged dataset *content* (a diff sees only the binding
-/// roster) and whether a TCP-AO edit compiles to a live rotation generation
+/// coordinator: staged dataset errors (only a live diff sees content
+/// changes) and whether a TCP-AO edit compiles to a live rotation generation
 /// (a diff reports the edit; pinned edits have no runtime effect).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[expect(
@@ -5192,7 +5204,7 @@ impl SighupReloadFamilies {
         Self {
             generation,
             bfd_members: diff.bfd_members_changed,
-            datasets: false,
+            datasets: diff.policy.dataset_contents_changed(),
             dataset_bindings: diff.policy.datasets_changed,
             dynamic_ranges: diff.dynamic_neighbors_reload_applied_changed,
             evpn_runtime: diff.managed_svd_binding_changes.is_empty()
@@ -6177,6 +6189,10 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             .unwrap_or(serde_json::Value::Null),
         "informational": serde_json::Value::Object(serde_json::Map::new()),
     });
+    if let Some(files) = &diff.policy.files {
+        document["policy_files"] = serde_json::json!(files);
+        document["token_certificate_and_key_files"] = serde_json::json!("not compared");
+    }
     add_restart_details(&mut document, diff);
     document
 }
@@ -6607,7 +6623,19 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
             diff.sighup_route.describe()
         );
     }
-    if diff.policy.declared_datasets_count > 0 {
+    if let Some(files) = &p.files {
+        for path in &files.rpol_files {
+            let _ = writeln!(out, "rpol file: {path:?}");
+        }
+        for change in &files.datasets {
+            let _ = writeln!(
+                out,
+                "dataset {:?} ({:?}): {} added, {} removed",
+                change.name, change.path, change.added, change.removed
+            );
+        }
+        out.push_str("token, certificate and key files: not compared\n");
+    } else if p.declared_datasets_count > 0 {
         let _ = writeln!(
             out,
             "datasets: contents not compared ({} declared); a reload re-reads them",
@@ -6616,7 +6644,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     }
     if diff.has_any_changes() {
         let _ = writeln!(out, "{}", plan_summary_line(diff));
-    } else if diff.policy.declared_datasets_count == 0 {
+    } else if p.files.is_some() || p.declared_datasets_count == 0 {
         let _ = writeln!(out, "{}", style.no_changes);
     }
     out
@@ -9452,6 +9480,7 @@ pub fn diff_policy(old: &PolicyConfig, new: &PolicyConfig) -> PolicyDiff {
             || old.rpol != new.rpol,
         datasets_changed: old.datasets != new.datasets,
         declared_datasets_count: new.datasets.len(),
+        files: None,
         external_inputs_present: !old.rpol_files.is_empty()
             || !new.rpol_files.is_empty()
             || !old.datasets.is_empty()

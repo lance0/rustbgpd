@@ -2229,3 +2229,148 @@ fn a_file_root_entry_resolves_imports_only_under_policy_directories() {
         }
     }
 }
+
+fn live_dataset(dir: &Path) -> (Config, String, std::path::PathBuf) {
+    let edge = dir.join("edge.rpol");
+    let list = dir.join("customers \"list\".txt");
+    std::fs::write(
+        &edge,
+        "dataset asn-set customers\n\
+         policy uses { term t { if route.origin-as in customers { accept } } }",
+    )
+    .unwrap();
+    std::fs::write(&list, "64500\n64501\n").unwrap();
+    let toml = candidate(
+        &[&edge],
+        &format!("[policy.datasets.customers]\npath = {list:?}"),
+    );
+    let running = Config::load_toml_with_diagnostics(&toml, "running").unwrap();
+    (running, toml, list)
+}
+
+#[tokio::test]
+async fn live_diff_compares_published_records_even_after_a_separate_refresh() {
+    use rustbgpd_policy::datasets::{DatasetKind, load_dataset_file};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (running, toml, list) = live_dataset(dir.path());
+    let mut manager = test_peer_manager();
+    manager.replace_current_config(running.clone());
+    std::fs::write(&list, "64503\n64501\n64502\n64503\n").unwrap();
+    let changed = diff(manager, toml.clone(), true).await.unwrap();
+    assert!(changed.has_any_changes && changed.has_reload_applied_changes);
+    let json: serde_json::Value = serde_json::from_str(&changed.diff_json).unwrap();
+    assert_eq!(json["reload_applied"]["datasets_changed"], false);
+    assert_eq!(json["sighup_reload"]["route"], "generation");
+    assert_eq!(
+        json["policy_files"]["datasets"],
+        serde_json::json!([{"name":"customers", "path":list, "added":2, "removed":1}])
+    );
+    assert!(changed.human_text.contains(&format!(
+        "dataset \"customers\" ({list:?}): 2 added, 1 removed"
+    )));
+    assert_eq!(json["token_certificate_and_key_files"], "not compared");
+    assert!(
+        changed
+            .human_text
+            .contains("token, certificate and key files: not compared")
+    );
+
+    // Publish on the live handle without replacing the manager's config.
+    let mut manager = test_peer_manager();
+    manager.replace_current_config(running.clone());
+    let handle = running.policy.dataset_bindings.get("customers").unwrap();
+    handle
+        .refresh(load_dataset_file(&list, DatasetKind::Asn).unwrap())
+        .unwrap();
+    std::fs::write(&list, "# reordered\n64501\n64502\n64503\n").unwrap();
+    let equal = diff(manager, toml, true).await.unwrap();
+    assert!(!equal.has_any_changes);
+    assert!(equal.human_text.contains("No changes."));
+    let json: serde_json::Value = serde_json::from_str(&equal.diff_json).unwrap();
+    assert_eq!(json["policy_files"]["datasets"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn live_diff_preserves_dataset_details_when_sighup_would_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let (running, toml, list) = live_dataset(dir.path());
+    let mut manager = test_peer_manager();
+    manager.replace_current_config(running);
+    std::fs::write(list, "64500\n").unwrap();
+    let mixed = toml.replace("[global]", "[global]\nhonor_graceful_shutdown = true");
+    let result = diff(manager, mixed, true).await.unwrap();
+    assert!(result.has_actionable_changes && !result.has_reload_applied_changes);
+    let json: serde_json::Value = serde_json::from_str(&result.diff_json).unwrap();
+    assert_eq!(json["sighup_reload"]["route"], "rejected");
+    assert_eq!(json["reload_applied"], serde_json::json!({}));
+    assert_eq!(json["policy_files"]["datasets"][0]["removed"], 1);
+    assert!(result.human_text.contains("0 added, 1 removed"));
+}
+
+#[tokio::test]
+async fn live_diff_errors_instead_of_using_prior_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let (running, toml, list) = live_dataset(dir.path());
+    for contents in [None, Some(SECRET)] {
+        let mut manager = test_peer_manager();
+        manager.replace_current_config(running.clone());
+        match contents {
+            None => std::fs::remove_file(&list).unwrap(),
+            Some(text) => std::fs::write(&list, text).unwrap(),
+        }
+        let Err(rustbgpd_api::peer_types::RuntimeConfigDiffError::InvalidCandidate(error)) =
+            diff(manager, toml.clone(), true).await
+        else {
+            panic!("bad dataset must fail the diff");
+        };
+        assert!(
+            error.contains("customers") && !error.contains(SECRET),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_diff_counts_whole_bindings_and_names_files_without_policies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (running, toml, list) = live_dataset(dir.path());
+    let sets = dir.path().join("sets.rpol");
+    std::fs::write(&sets, "asn-set members { 64500 }").unwrap();
+    let other = candidate(&[&sets], "");
+    let without = Config::load_toml_with_diagnostics(&other, "without dataset").unwrap();
+    for (config, text, added, removed) in [(running, other, 0, 2), (without, toml, 2, 0)] {
+        let mut manager = test_peer_manager();
+        manager.replace_current_config(config);
+        let result = diff(manager, text, true).await.unwrap();
+        let json: serde_json::Value = serde_json::from_str(&result.diff_json).unwrap();
+        assert_eq!(
+            json["policy_files"]["datasets"],
+            serde_json::json!([{"name":"customers", "path":list, "added":added, "removed":removed}])
+        );
+        assert_eq!(
+            json["policy_files"]["rpol_files"],
+            serde_json::json!([dir.path().join("edge.rpol"), sets])
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_diff_names_the_configured_file_for_a_changed_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let edge = dir.path().join("edge.rpol");
+    let module = dir.path().join("lib.rpol");
+    std::fs::write(&edge, "import \"lib.rpol\"\n").unwrap();
+    std::fs::write(&module, POLICY).unwrap();
+    let toml = candidate(&[&edge], "");
+    let mut manager = test_peer_manager();
+    manager.replace_current_config(Config::load_toml_with_diagnostics(&toml, "running").unwrap());
+    std::fs::write(module, "policy edge-in { term rest { reject } }").unwrap();
+    let changed = diff(manager, toml, true).await.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&changed.diff_json).unwrap();
+    assert_eq!(
+        json["policy_files"]["rpol_files"],
+        serde_json::json!([edge])
+    );
+    assert!(changed.human_text.contains(&format!("rpol file: {edge:?}")));
+}

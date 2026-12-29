@@ -589,6 +589,16 @@ impl DatasetBindings {
         self.handles.is_empty()
     }
 
+    /// Pin the entire roster at one publication boundary, without copying records.
+    #[must_use]
+    pub fn pin_all(&self) -> HashMap<Arc<str>, Arc<DatasetSnapshot>> {
+        consistent(|publishing| {
+            self.handles()
+                .map(|handle| (Arc::clone(handle.name()), handle.pin_at(publishing)))
+                .collect()
+        })
+    }
+
     /// Copy current snapshot references into independent handles. This is for
     /// immutable config-source evidence, never config diffing. The immutable
     /// snapshot is shared until either handle is refreshed; their `ArcSwap`

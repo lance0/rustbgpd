@@ -167,7 +167,7 @@ async fn compare_with_held_credential(
     crate::config::credential_read_probe::arm(token, events.clone(), held);
     if case == "diff" {
         // The part of a `config diff` that follows the load off the actor.
-        let diff = manager.diff_loaded_runtime_config(&Ok(candidate)).unwrap();
+        let diff = manager.prepare_runtime_diff(candidate)().unwrap();
         assert!(diff.has_actionable_changes, "{diff:?}");
         events.send("answered").unwrap();
         return;

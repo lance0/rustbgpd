@@ -267,29 +267,34 @@ Reload-applied changes:
 
 SIGHUP reload route: generation (one owned runtime generation; a late failure restores the prior generation)
 
-datasets: contents not compared (4 declared); a reload re-reads them
+rpol file: "/var/lib/rs/candidate/policy/client-as4242-1.rpol"
+dataset "client-as4242-1-origins" ("/var/lib/rs/candidate/datasets/client-as4242-1-origins.list"): 4 added, 0 removed
+dataset "client-as4242-1-prefixes" ("/var/lib/rs/candidate/datasets/client-as4242-1-prefixes.list"): 132 added, 0 removed
+token, certificate and key files: not compared
 Plan: 1 to add · no session resets expected
 ```
 
+Read the `dataset` lines to see how many entries each member gained or
+lost. The counts compare compiled entries, so duplicate lines, comments
+and reordering do not count. `--json` lists them in `policy_files.datasets`.
+
 Exit code `1` means changes are present, `0` none, and `2` an error
-(unreadable candidate, invalid config, or connection/daemon failure). A
-mistyped flag or missing argument exits `64`, so it is never read as changes.
+(unreadable candidate or dataset/policy file, invalid config, or
+connection/daemon failure). A mistyped flag or missing argument exits `64`,
+so it is never read as changes.
 
 The rendered configuration names its `.rpol` and dataset files relative to
 its own directory. `rbgp config diff` resolves those paths from the candidate
 file's directory before sending the TOML, and the daemon then reads the files
 itself, so run it on the route-server host where the daemon can read the
-candidate tree; a file the daemon cannot read fails the diff with exit `2`.
-For a root-only `STATE`, stage a private copy of the candidate for the
-service account under a directory it can traverse (not under `/root`).
-Point `rbgp config diff` at that copy. Do not make member keys public.
-Because the candidate sits in a different directory from the installed copy,
-the diff also reports the `.rpol` and dataset path lines as changed on every
-run; read the `Neighbors:` section and the route line.
+candidate tree; a missing or unreadable file, or an invalid policy or dataset
+file, fails the diff with exit `2`. For a root-only `STATE`, stage a private
+copy of the candidate for the service account under a directory it can
+traverse (not under `/root`). Point `rbgp config diff` at that copy. Do not
+make member keys public. Because the candidate sits in a different directory
+from the installed copy, the diff still reports the `.rpol` and dataset
+binding/path lines as changed on every run.
 
-Previews compare configuration and bindings; they do not evaluate dataset
-file contents. When the candidate declares datasets, `rbgp config diff` and
-`rustbgpd --diff` report `datasets: contents not compared (N declared); a reload re-reads them`.
 For one member, preview whether the candidate IRR lists would reject routes
 that member currently has admitted before the reload:
 
@@ -306,18 +311,18 @@ routes. This example requests up to 20 samples. `--show-rejected` accepts
 0 through 1000 and defaults to 0 (no list). This is a read-only, single-policy
 view for one member. See the [dry-run scope](../reference/rpol-language.md#live-rib-policy-dry-runs)
 before using it to judge a refresh.
-For an IRR-only refresh where member prefix or origin lists change while the
-member roster and config text remain identical, the diff flags the uncompared
-datasets and omits `No changes.`; SIGHUP re-reads the updated dataset files
-on disk and applies the new filters as a generation. With identical paths,
-the diff exits `0` even if the dataset contents changed. In this recipe the
-separate candidate directory changes the paths, so the diff can exit `1`
-even when the contents match. Do not use either result to decide whether
-the data changed. Reload on every successful rendered refresh, as above.
 
-Without a reachable daemon, `rustbgpd --diff` prints the same report offline.
-It reads `/etc/rustbgpd/config.toml` as the current side and resolves each
-file's paths from that file's location:
+For an IRR-only refresh, `rbgp config diff` names the prefix or origin lists
+that differ from the ones in use and exits `1`, even with unchanged TOML
+and paths. The separate candidate directory can also cause exit `1` for
+path changes alone. Those changes do not produce `dataset` count lines.
+Reload on every successful rendered refresh, as above.
+
+Without a reachable daemon, `rustbgpd --diff` prints the configuration report
+offline. It reads `/etc/rustbgpd/config.toml` as the current side and
+resolves each file's paths from that file's location. It cannot compare
+against the live datasets, so it prints the
+`datasets: contents not compared (N declared); a reload re-reads them` notice.
 
 ```bash
 rustbgpd --diff "$STATE/candidate/config.toml"
