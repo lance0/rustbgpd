@@ -10,6 +10,7 @@ root=$(git rev-parse --show-toplevel)
 kit=$root/bench/scale/matrix/rerun.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+export RUSTBGPD_MATRIX_LOCK=$tmp/matrix.lock
 
 outcome() { # EXPECTED STATUS LOG
     local got
@@ -43,6 +44,15 @@ for mode in '' --smoke; do
     grep -Fq "REFUSED  1 usable CPUs, need $need" "$tmp/log"
     grep -Fq 'nothing was started' "$tmp/log"
     [ ! -e "$tmp/out" ]
+done
+
+# Membership churn keeps the shorter of the explicit timeout and its own cap.
+limit_fn=$(sed -n '/^harness_timeout_limit() {/,/^}/p' "$root/bench/scale/matrix/run-matrix.sh")
+[ -n "$limit_fn" ]
+for case in '60:1000:60' '2000:1000:1000' ':1000:1000' '1000:1000:1000'; do
+    IFS=: read -r explicit cap want <<<"$case"
+    got=$(HARNESS_TIMEOUT_SECS=$explicit bash -c "$limit_fn"$'\n'"harness_timeout_limit $cap")
+    [ "$got" = "$want" ] || { echo "timeout $case: got $got" >&2; exit 1; }
 done
 
 # The kit builds the images the runner and the verifier expect.
@@ -153,6 +163,7 @@ if [ -n "${MATRIX_SMOKE:-}" ]; then
 else
     unset RUSTBGPD_HOST_LOCK_MODE
 fi
+acquire_rustbgpd_matrix_lock || exit $?
 acquire_rustbgpd_host_lock || exit $?
 log-lock leg "$MATRIX_NAME_PREFIX"
 mkdir -p "$ARTIFACTS_DIR/$1"
@@ -164,7 +175,7 @@ git -C "$fake" init -q
 git -C "$fake" add .
 git -C "$fake" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
     commit -q --no-verify -m stub
-export RUSTBGPD_HOST_LOCK=$tmp/host.lock STUB_LOG=$tmp/stub.log
+export RUSTBGPD_HOST_LOCK=$tmp/host.lock RUSTBGPD_MATRIX_LOCK=$tmp/matrix.lock STUB_LOG=$tmp/stub.log
 stub_kit() { # OUT [VAR=VALUE...]
     local out=$1
     shift
@@ -228,23 +239,79 @@ flock -s "$RUSTBGPD_HOST_LOCK" env PATH="$tmp/stubs:$PATH" RUNS=2 DAEMONS='bird 
     "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/alongside" >"$tmp/log" 2>&1 || rc=$?
 [ "$rc" = 0 ]
 grep -Fq 'leg shared ' "$STUB_LOG"
-# So is a results directory that another run is using.
+# A matrix reservation refuses wrapper and direct runs before either touches
+# the first run's ports, containers or output; a shared host lock still allows
+# an unrelated job to coexist.
+: >"$STUB_LOG"
 rc=0
-flock "$tmp/run/.lock" env PATH="$tmp/stubs:$PATH" RUNS=2 DAEMONS='bird gobgp' \
+flock "$RUSTBGPD_MATRIX_LOCK" env PATH="$tmp/stubs:$PATH" RUNS=2 DAEMONS='bird gobgp' \
+    "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/reserved" >"$tmp/log" 2>&1 || rc=$?
+[ "$rc" = 75 ]
+grep -Fq 'held by another matrix run' "$tmp/log"
+[ ! -e "$tmp/reserved" ]
+[ ! -s "$STUB_LOG" ]
+rc=0
+flock "$RUSTBGPD_MATRIX_LOCK" env RUSTBGPD_HOST_LOCK="$RUSTBGPD_HOST_LOCK" \
+    RUSTBGPD_MATRIX_LOCK="$RUSTBGPD_MATRIX_LOCK" ARTIFACTS_DIR="$tmp/direct-art" \
+    bash "$root/bench/scale/matrix/run-matrix.sh" rustbgpd >"$tmp/log" 2>&1 || rc=$?
+[ "$rc" = 75 ]
+grep -Fq 'held by another matrix run' "$tmp/log"
+[ ! -e "$tmp/direct-art" ]
+
+# So is a results directory that another run is using: the lock is checked
+# and the manifest stays intact before settings are compared.
+before=$(sha256sum "$tmp/run/manifest.txt" | cut -d' ' -f1)
+rc=0
+flock "$tmp/run/.lock" env PATH="$tmp/stubs:$PATH" RUNS=1 DAEMONS='bird gobgp' \
     "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/run" >"$tmp/log" 2>&1 || rc=$?
 [ "$rc" = 75 ]
 grep -Fq 'another run is using' "$tmp/log"
+[ "$(sha256sum "$tmp/run/manifest.txt" | cut -d' ' -f1)" = "$before" ]
+mkdir "$tmp/fresh"
+: >"$tmp/fresh/.lock"
+rc=0
+flock "$tmp/fresh/.lock" env PATH="$tmp/stubs:$PATH" RUNS=2 DAEMONS='bird gobgp' \
+    "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/fresh" >"$tmp/log" 2>&1 || rc=$?
+[ "$rc" = 75 ]
+grep -Fq 'another run is using' "$tmp/log"
+[ ! -e "$tmp/fresh/manifest.txt" ]
+[ ! -e "$tmp/fresh/legs" ]
 
 # The same campaign resumes without building or repeating a leg.
 stub_kit "$tmp/run"
 if grep -Eq '^(build|leg) ' "$STUB_LOG"; then exit 1; fi
 [ "$(grep -c 'already has a result, kept' "$tmp/log")" = 8 ]
+# INVALID and signal-interrupted legs are set aside and run again.
+for status in "fail rc=3 $when" "fail rc=130 $when" "fail rc=143 $when"; do
+    leg=matrix-s2-r1-bird
+    printf '%s\n' "$status" >"$tmp/run/legs/$leg/bird/status"
+    rm -rf "$tmp/run/set-aside"
+    : >"$STUB_LOG"
+    stub_kit "$tmp/run"
+    [ "$(grep -c 'already has a result, kept' "$tmp/log")" = 7 ]
+    [ "$(grep -c '^leg ' "$STUB_LOG")" = 1 ]
+    find "$tmp/run/set-aside" -maxdepth 1 -type d -name "$leg.*" | grep -q .
+done
+# A timeout leg is a final result and stays kept.
+printf 'fail rc=124 %s\n' "$when" >"$tmp/run/legs/matrix-s2-r1-bird/bird/status"
+: >"$STUB_LOG"
+stub_kit "$tmp/run"
+[ "$(grep -c 'already has a result, kept' "$tmp/log")" = 8 ]
+if grep -Eq '^(build|leg) ' "$STUB_LOG"; then exit 1; fi
 # Another set of legs, input, limit, build or source is another campaign.
 refused manifest.txt "$tmp/run" RUNS=1
+refused manifest.txt "$tmp/run" RUSTBGPD_WORKER_THREADS=4
 refused manifest.txt "$tmp/run" DAEMONS=bird
 refused manifest.txt "$tmp/run" GEN_MRT=1
 refused manifest.txt "$tmp/run" RELOADSTALL_GTSM=1
 refused manifest.txt "$tmp/run" RSS_LIMIT_GIB=1000
+# The worker-thread setting is part of the campaign.
+stub_kit "$tmp/threads" RUSTBGPD_WORKER_THREADS=4 || { cat "$tmp/log" >&2; exit 1; }
+grep -Fq 'worker_threads=4' "$tmp/threads/manifest.txt"
+: >"$STUB_LOG"
+stub_kit "$tmp/threads" RUSTBGPD_WORKER_THREADS=4
+if grep -Eq '^(build|leg) ' "$STUB_LOG"; then exit 1; fi
+refused manifest.txt "$tmp/threads" RUSTBGPD_WORKER_THREADS=8
 refused builds.txt "$tmp/run" STUB_IMAGE=sha256:two
 echo two >"$fake/target/scale/reloadstall"
 refused builds.txt "$tmp/run"

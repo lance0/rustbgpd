@@ -24,10 +24,10 @@ have a result, including the ones that did not finish. An interrupted or `INVALI
 and its first attempt moves to `set-aside`.
 
 One output directory holds one campaign. `manifest.txt` records the source tree, including local
-edits, the settings, the number of runs, the daemons, and every `GEN_*` and `RELOADSTALL_*` input;
-`builds.txt` records the binaries and images. If either no longer matches, the command stops before
-the next leg and shows the difference. Restore what changed, or use a new output directory. That
-includes a run with more or fewer daemons or runs.
+edits, the settings (including `RUSTBGPD_WORKER_THREADS`), the number of runs, the daemons, and
+every `GEN_*` and `RELOADSTALL_*` input; `builds.txt` records the binaries and images. If either no
+longer matches, the command stops before the next leg and shows the difference. Restore what
+changed, or use a new output directory. That includes a run with more or fewer daemons or runs.
 
 Check the pipeline first with the smoke mode, which fits a laptop:
 
@@ -67,6 +67,10 @@ The builds take the shared host lock that this repository's benchmarks and soak 
 run's legs take the exclusive host lock, so a second measurement on the same host is refused with
 exit code 75. Smoke mode takes only the shared lock for its builds and legs, so it can run beside
 ordinary host-lock jobs and never blocks them.
+
+The matrix ports and run names have a separate exclusive reservation. A second matrix run, whether
+smoke or direct `run-matrix.sh`, is refused with exit code 75 before it touches the first run's
+containers, directories or ports; unrelated shared-lock jobs still coexist with a matrix run.
 
 ## What it runs
 

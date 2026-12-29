@@ -48,6 +48,28 @@
 #
 #   See tests/soak/README.md ("Host mutex") for the full rationale.
 
+# Separate exclusive reservation for the IXP matrix ports and run names.
+# Matrix runs use the shared host lock for smoke builds and legs, so without
+# this two smoke runners can overlap; unrelated shared-lock jobs still coexist.
+acquire_rustbgpd_matrix_lock() {
+    local host_lock="${RUSTBGPD_HOST_LOCK:-${HOME}/.local/state/rustbgpd-host.lock}"
+    local matrix_lock="${RUSTBGPD_MATRIX_LOCK:-${host_lock}.matrix}"
+    if [ "${RUSTBGPD_MATRIX_LOCK_OWNER:-}" = "$matrix_lock" ]; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$matrix_lock")"
+    touch "$matrix_lock"
+    # shellcheck disable=SC1083  # bash {fd} redirection is intentional
+    exec {RUSTBGPD_MATRIX_LOCK_FD}>"$matrix_lock"
+    if ! flock -n "$RUSTBGPD_MATRIX_LOCK_FD"; then
+        echo "error: ${matrix_lock} is held by another matrix run" >&2
+        echo "       wait for its holder to finish; do not unlink a held lock file" >&2
+        return 75 # EX_TEMPFAIL — matrix busy, retry later
+    fi
+    export RUSTBGPD_MATRIX_LOCK_OWNER=$matrix_lock
+    echo "acquired matrix reservation: ${matrix_lock}"
+}
+
 acquire_rustbgpd_host_lock() {
     local host_lock="${RUSTBGPD_HOST_LOCK:-${HOME}/.local/state/rustbgpd-host.lock}"
     local mode="${RUSTBGPD_HOST_LOCK_MODE:-exclusive}"

@@ -53,6 +53,8 @@ class Lab:
         s.sent = {i: {} for i in s.peers}
         populate(s, 50000 if args.full else 4)
         self.out = {i: Counter() for i in s.peers}
+        self.settle_budget = 90 if args.full else 12
+        self.deadline = 0
         self.pause_until = 0
         self.resources = ExitStack()
         self.peers = {}
@@ -155,7 +157,8 @@ class Lab:
     def settle(self):
         out, loc = expected(self.s)
         self.why = ''
-        end = time.monotonic() + (90 if self.args.full else 12)
+        end = time.monotonic() + self.settle_budget
+        self.deadline = end
         while True:
             self.read(out)
             if self.reload_at:

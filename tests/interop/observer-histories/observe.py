@@ -208,10 +208,13 @@ class Observers(Lab):
                             self.settle()
                             before = len(self.evpn.seen)
                             late = watch_evpn(self.s.channel)
-                            self.mp_event('replace-evpn')
-                            self.settle()
-                            got = next(late)
-                            late.cancel()
+                            try:
+                                self.mp_event('replace-evpn')
+                                self.settle()
+                                deadline = time.monotonic() + self.settle_budget
+                                got = late.next(max(0.0, deadline - time.monotonic()))
+                            finally:
+                                late.cancel()
                             assert got.event_type == pb.BGP_EVENT_TYPE_EVPN_ROUTE_BEST_CHANGED, got
                             assert got.evpn.peer_address == ip(7), got
                             assert got == self.evpn.seen[-1], ('late EVPN subscriber replay', got)
