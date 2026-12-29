@@ -360,6 +360,10 @@ accepted.
 - **Mixed-mode subscriptions.** A `SubscriptionList` that mixes
   `SAMPLE` and `ON_CHANGE` subscriptions is rejected with
   `UNIMPLEMENTED` — the current dispatch picks one mode per stream.
+  Configure `SAMPLE` and `ON_CHANGE` in separate collector streams (for
+  example, two separate `[[inputs.gnmi]]` blocks in Telegraf). Under
+  `JSON_IETF`, `uint64` counters (`established-transitions`, `messages/*`)
+  are encoded as JSON strings per RFC 7951.
 
 Broad subtree requests are bounded; the current surface does not use gNMI
 to stream the full route table.
