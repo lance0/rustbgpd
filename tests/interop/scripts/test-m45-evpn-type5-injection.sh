@@ -163,26 +163,30 @@ else
 fi
 
 # Test 4b: the received route carries the right next-hop + route-target.
-# This is the only Type 5 in the table, so co-presence in the detail
-# view is an unambiguous decode signal without correlating fields.
 log "[test] Received Type 5 carries next-hop + route-target"
-detail=$(docker exec "$FRR" vtysh -c "show bgp l2vpn evpn route detail" 2>/dev/null || true)
-if grep -q "$PREFIX" <<<"$detail"; then
-    if grep -q "$RUSTBGPD_IP" <<<"$detail"; then
+if ! detail_json=$(docker exec "$FRR" vtysh -c "show bgp l2vpn evpn route detail json" 2>/dev/null); then
+    fail "could not read FRR EVPN route detail"
+    detail_json=""
+fi
+entry=$(jq -c --arg ip "$PREFIX" '
+    [.. | objects | select(.routeType? == 5 and .ip? == $ip)] | first // empty
+' <<<"$detail_json" 2>/dev/null || true)
+if [ -z "$entry" ] || [ "$entry" = "null" ]; then
+    fail "FRR route detail does not contain Type 5 ${PREFIX}"
+    head -40 <<<"$detail_json" >&2
+else
+    nh=$(jq -r '.paths[0][0].nexthops[0].ip // empty' <<<"$entry" 2>/dev/null || true)
+    if [ "$nh" = "$RUSTBGPD_IP" ]; then
         ok "next-hop ${RUSTBGPD_IP} preserved on the received Type 5"
     else
-        fail "next-hop ${RUSTBGPD_IP} not present on the received Type 5"
-        head -40 <<<"$detail" >&2
+        fail "next-hop on received Type 5 is '${nh:-<none>}', expected ${RUSTBGPD_IP}"
     fi
-    if grep -q "$RT" <<<"$detail"; then
+    ec=$(jq -r '.paths[0][0].extendedCommunity.string // empty' <<<"$entry" 2>/dev/null || true)
+    if grep -qE "(^| )RT:${RT}( |$)" <<<"$ec"; then
         ok "route-target ${RT} decoded on the received Type 5"
     else
-        fail "route-target ${RT} missing on the received Type 5"
-        head -40 <<<"$detail" >&2
+        fail "route-target ${RT} missing on the received Type 5 (extended community: '${ec:-<none>}')"
     fi
-else
-    fail "FRR route detail does not contain ${PREFIX}"
-    head -40 <<<"$detail" >&2
 fi
 
 # Test 5: withdrawal — DeleteEvpnRoute removes it; FRR drops it

@@ -241,11 +241,13 @@ wait_client_best() {
 }
 
 flap_count() {
-    rr_neighbor_json "${1:?}" "${2:?}" | jq -r '.flap_count'
+    rr_neighbor_json "${1:?}" "${2:?}" | jq -er '.flap_count
+        | if type == "number" or type == "string" then tonumber else error("missing flap_count") end'
 }
 
 updates_sent() {
-    rr_neighbor_json "${1:?}" "${2:?}" | jq -r '.updates_sent'
+    rr_neighbor_json "${1:?}" "${2:?}" | jq -er '.updates_sent
+        | if type == "number" then . else error("missing updates_sent") end'
 }
 
 assert_no_flap() {

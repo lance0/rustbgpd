@@ -305,18 +305,20 @@ wait_rtc_row() {
 }
 
 sink_flap_count() {
-    rustbgpd_neighbor_json "$SINK_ADDR" | jq -r '.flap_count'
+    rustbgpd_neighbor_json "$SINK_ADDR" | jq -er '.flap_count
+        | if type == "number" or type == "string" then tonumber else error("missing flap_count") end'
 }
 
 sink_session_state() {
-    rustbgpd_neighbor_json "$SINK_ADDR" | jq -r '.state'
+    rustbgpd_neighbor_json "$SINK_ADDR" | jq -er '.state
+        | if type == "string" and length > 0 then . else error("missing state") end'
 }
 
 assert_no_flap() {
     local baseline=${1:?} label=${2:?}
     local now state
-    now=$(sink_flap_count)
-    state=$(sink_session_state)
+    now=$(sink_flap_count) || { fail "$label: cannot read sink flap count"; return 1; }
+    state=$(sink_session_state) || { fail "$label: cannot read sink session state"; return 1; }
     if [ "$now" = "$baseline" ] && [ "$state" = "Established" ]; then
         ok "$label: sink session Established, flap count unchanged ($now)"
     else
@@ -327,8 +329,11 @@ assert_no_flap() {
 rr_updates_sent_total() {
     local total=0 peer v
     for peer in "$SRC_ADDR" "$SINK_ADDR" "$SINK2_ADDR"; do
-        v=$(rustbgpd_neighbor_json "$peer" | jq -r '.updates_sent' 2>/dev/null || echo 0)
-        total=$((total + ${v:-0}))
+        if ! v=$(rustbgpd_neighbor_json "$peer" | jq -er '.updates_sent
+            | if type == "number" then . else error("missing updates_sent") end'); then
+            return 1
+        fi
+        total=$((total + v))
     done
     echo "$total"
 }
@@ -561,9 +566,9 @@ capture_ip_routes() {
 test_no_update_storm() {
     log "Test 10: no RTC reflection UPDATE storm (GoBGP #1630 signature)"
     local before after delta
-    before=$(rr_updates_sent_total)
+    before=$(rr_updates_sent_total) || { fail "cannot read RR UPDATE counters before"; return 1; }
     sleep 6
-    after=$(rr_updates_sent_total)
+    after=$(rr_updates_sent_total) || { fail "cannot read RR UPDATE counters after"; return 1; }
     delta=$((after - before))
     if [ "$delta" -le 2 ]; then
         ok "RR UPDATE counters quiet after convergence (delta=$delta over 6s)"

@@ -65,4 +65,72 @@ fi
 [ "$(complete_jsonl </dev/null | jq -rs 'last | .epoch // 0')" = 0 ]
 [ "$(complete_jsonl </dev/null | jq -cs 'last // {}')" = '{}' ]
 
+# Prober log parsing: require two actual reply icmp_seq values, ignore
+# "no answer yet" lines and malformed "bytes from" lines, and preserve
+# the maximum missed-probe run for valid logs.
+PROBE_INTERVAL_MS=100
+PROBER_PREFIX=prober
+HR=hr
+prober_case=good_zero
+docker() {
+    if [ "${1:-}" != exec ]; then
+        return 0
+    fi
+    case "$prober_case" in
+        good_zero)
+            printf '%s\n' \
+                '64 bytes from 192.0.2.1: icmp_seq=1 ttl=64 time=0.10 ms' \
+                '64 bytes from 192.0.2.1: icmp_seq=2 ttl=64 time=0.11 ms'
+            ;;
+        good_gap)
+            printf '%s\n' \
+                '64 bytes from 192.0.2.1: icmp_seq=1 ttl=64 time=0.10 ms' \
+                '64 bytes from 192.0.2.1: icmp_seq=2 ttl=64 time=0.11 ms' \
+                'no answer yet for icmp_seq=3 - timestamp 100' \
+                'no answer yet for icmp_seq=4 - timestamp 200' \
+                'no answer yet for icmp_seq=5 - timestamp 300' \
+                '64 bytes from 192.0.2.1: icmp_seq=6 ttl=64 time=0.12 ms' \
+                '64 bytes from 192.0.2.1: icmp_seq=7 ttl=64 time=0.13 ms'
+            ;;
+        missing) return 1 ;;
+        empty) : ;;
+        one_reply)
+            printf '64 bytes from 192.0.2.1: icmp_seq=1 ttl=64 time=0.10 ms\n'
+            ;;
+        malformed_bytes)
+            printf 'bytes from truncated\nbytes from too short\n'
+            ;;
+        unanswered_only)
+            printf 'no answer yet for icmp_seq=1 - timestamp 100\n'
+            printf 'no answer yet for icmp_seq=2 - timestamp 200\n'
+            ;;
+        *) return 99 ;;
+    esac
+}
+
+[ "$(prober_max_gap_ms tag)" = 0 ]
+[ "$(prober_log_gap_stats \
+    $'64 bytes from x: icmp_seq=1 ttl=64\nno answer yet for icmp_seq=2\n64 bytes from x: icmp_seq=4 ttl=64')" = '2 2' ]
+prober_case=good_gap
+[ "$(prober_max_gap_ms tag)" = 300 ]
+for prober_case in missing empty one_reply malformed_bytes unanswered_only; do
+    if out=$(prober_max_gap_ms tag 2>/dev/null); then
+        echo "prober_max_gap_ms accepted $prober_case log" >&2
+        exit 1
+    fi
+    [ -z "$out" ]
+done
+prober_case=missing
+msg=$(prober_max_gap_ms tag 2>&1 >/dev/null || true)
+case "$msg" in
+    *unreadable*) ;;
+    *) echo "missing prober log diagnostic: $msg" >&2; exit 1 ;;
+esac
+prober_case=empty
+msg=$(prober_max_gap_ms tag 2>&1 >/dev/null || true)
+case "$msg" in
+    *'0 replies'*) ;;
+    *) echo "short prober log diagnostic: $msg" >&2; exit 1 ;;
+esac
+
 echo 'shared wait helper: PASS'

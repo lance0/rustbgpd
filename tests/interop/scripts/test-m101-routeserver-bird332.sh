@@ -232,23 +232,35 @@ frr_established() {
 }
 
 metric_value() {
-    local disposition=${1:?}
-    curl -fsS "http://${RUST_IP}:9179/metrics" \
-        | awk -v peer="$BIRD_ADDR" -v disposition="$disposition" '
-            $1 ~ /^bgp_update_malformed_total/ \
-                && $1 ~ "peer=\\\"" peer "\\\"" \
-                && $1 ~ "disposition=\\\"" disposition "\\\"" {
-                    print $2; found=1
-                }
-            END { if (!found) print 0 }
-        ' | tail -1
+    local disposition=${1:?} metrics
+    metrics=$(curl -fsS "http://${RUST_IP}:9179/metrics") || return 1
+    awk -v peer="$BIRD_ADDR" -v disposition="$disposition" '
+        /^bgp_/ { scraped=1 }
+        /^bgp_update_malformed_total\{/ \
+            && index($1, "peer=\"" peer "\"") \
+            && index($1, "disposition=\"" disposition "\"") {
+                if ($2 !~ /^[0-9]+$/) exit 1
+                print $2; found=1
+            }
+        END { if (!scraped) exit 1; if (!found) print "ABSENT" }
+    ' <<<"$metrics"
 }
 
 counter_delta_is() {
     local disposition=${1:?} before=${2:?} want=${3:?}
-    local after
-    after=$(metric_value "$disposition")
-    awk -v before="$before" -v after="$after" -v want="$want" \
+    local after before_n after_n
+    after=$(metric_value "$disposition") || return 1
+    # A series may legitimately be absent before its first increment, but
+    # a series that existed before the malformed UPDATE must still exist
+    # afterwards, and a failed scrape must never read as zero.
+    if [ "$before" != "ABSENT" ] && [ "$after" = "ABSENT" ]; then
+        return 1
+    fi
+    case "$before" in ABSENT|"") before_n=0 ;; *) before_n=$before ;; esac
+    case "$after" in ABSENT|"") after_n=0 ;; *) after_n=$after ;; esac
+    [[ "$before_n" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    [[ "$after_n" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    awk -v before="$before_n" -v after="$after_n" -v want="$want" \
         'BEGIN { exit !((after - before) == want) }'
 }
 
@@ -557,9 +569,12 @@ main() {
     # No BGP daemon is started before both identity checks and capture arming.
     start_rustbgpd
     RUST_IP=$(resolve_ip "$RUSTBGPD")
-    M101_DISCARD_BEFORE=$(metric_value attribute_discard)
-    M101_TAW_BEFORE=$(metric_value treat_as_withdraw)
-    M101_RESET_BEFORE=$(metric_value session_reset)
+    if ! M101_DISCARD_BEFORE=$(metric_value attribute_discard) \
+        || ! M101_TAW_BEFORE=$(metric_value treat_as_withdraw) \
+        || ! M101_RESET_BEFORE=$(metric_value session_reset); then
+        fail "could not read the malformed UPDATE counter baseline"
+        return 1
+    fi
     start_frr
     start_bird
 

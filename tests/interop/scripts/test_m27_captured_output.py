@@ -119,23 +119,28 @@ class M27CapturedOutputTests(unittest.TestCase):
                 self.assertEqual(calls, ["grpcurl"])
                 self.assertEqual(result.stderr, "")
 
-    def test_explain_accepts_case_insensitive_reason_near_front(self):
+    def test_explain_accepts_decisive_reason_near_front(self):
         for large in (False, True):
             with self.subTest(large=large):
-                result, calls = self.run_assertion(
-                    "test_aspa_best_path_explain", "ASPA_PREFERENCE\n" + padding(large)
-                )
+                captured = json.dumps({
+                    "bestReason": "aspa_preference",
+                    "padding": padding(large),
+                })
+                result, calls = self.run_assertion("test_aspa_best_path_explain", captured)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("RESULT pass=1 fail=0", result.stdout)
                 self.assertEqual(calls, ["grpcurl"])
                 self.assertEqual(result.stderr, "")
 
-    def test_missing_explain_reason_is_rejected(self):
-        for large in (False, True):
-            with self.subTest(large=large):
-                result, _ = self.run_assertion("test_aspa_best_path_explain", padding(large))
+    def test_explain_rejects_missing_or_nondecisive_reason(self):
+        for reason in (None, "only_path"):
+            with self.subTest(reason=reason):
+                reply = {"candidates": [{"reason": "aspa_preference"}], "padding": padding(True)}
+                if reason:
+                    reply["bestReason"] = reason
+                result, _ = self.run_assertion("test_aspa_best_path_explain", json.dumps(reply))
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("ExplainBestPath does not mention aspa_preference", result.stdout)
+                self.assertIn(f"decisive reason is '{reason or '<unreadable>'}'", result.stdout)
                 self.assertIn("RESULT pass=0 fail=1", result.stdout)
                 self.assertEqual(result.stderr, "")
 

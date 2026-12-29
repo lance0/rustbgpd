@@ -392,15 +392,19 @@ test_export_strips_non_transitive_extended_communities() {
     local transitive_ec="842127122628650"        # 0x0002_FDE9_0000_002A (RT:65001:42, transitive)
     local non_transitive_ec="4827858800541171714" # 0x4300_0000_0000_0002 (OVS Invalid, non-transitive)
 
-    grpc_add_path "{
+    if grpc_add_path "{
         \"prefix\": \"10.99.0.0\",
         \"prefix_length\": 24,
         \"next_hop\": \"10.0.1.1\",
         \"origin\": 0,
         \"as_path\": [65001],
         \"extended_communities\": [\"$transitive_ec\", \"$non_transitive_ec\"]
-    }"
-    ok "Injected 10.99.0.0/24 with transitive and non-transitive extended communities"
+    }" >/dev/null; then
+        ok "Injected 10.99.0.0/24 with transitive and non-transitive extended communities"
+    else
+        fail "AddPath rejected 10.99.0.0/24 with extended communities"
+        return 1
+    fi
 
     sleep 3
 

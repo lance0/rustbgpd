@@ -104,27 +104,34 @@ test_rtr_session() {
     log "Test 1: RTR session establishment with StayRTR"
 
     # Check StayRTR is running and listening
-    local stayrtr_ip
+    local stayrtr_ip stayrtr_running
     stayrtr_ip=$(resolve_ip "$STAYRTR")
-    if [ -n "$stayrtr_ip" ]; then
+    stayrtr_running=$(docker inspect -f '{{.State.Running}}' "$STAYRTR" 2>/dev/null || true)
+    if [ -n "$stayrtr_ip" ] && [ "$stayrtr_running" = "true" ]; then
         ok "StayRTR container running at ${stayrtr_ip}"
     else
-        fail "StayRTR container not reachable"
+        fail "StayRTR container not running"
         return 1
     fi
 
-    # Check Prometheus metrics for RPKI counters
+    # The RTR session must have completed an End of Data exchange and
+    # delivered VRPs; a listening process or metric name alone is not proof.
     local metrics
-    metrics=$(grpc_metrics | python3 -c "
-import sys, json
-resp = json.load(sys.stdin)
-print(resp.get('prometheusText', ''))
-" 2>/dev/null || true)
+    if ! metrics=$(grpc_metrics | python3 -c "
+import json, sys
+print(json.load(sys.stdin).get('prometheusText', ''))
+" 2>/dev/null) || [ -z "$metrics" ]; then
+        fail "GetMetrics returned no Prometheus text"
+        return 1
+    fi
 
-    if grep -q "rpki" <<<"$metrics"; then
-        ok "RPKI metrics present in Prometheus output"
+    local ready_line vrps_line
+    ready_line=$(grep -E '^bgp_rpki_cache_end_of_data_ready\{cache="[^"]+"\} 1$' <<<"$metrics" | head -1 || true)
+    vrps_line=$(grep -E '^bgp_rpki_vrps\{afi="[^"]+"\} [1-9][0-9]*$' <<<"$metrics" | head -1 || true)
+    if [ -n "$ready_line" ] && [ -n "$vrps_line" ]; then
+        ok "RTR cache End of Data ready with VRPs ($vrps_line)"
     else
-        log "No RPKI-specific Prometheus metrics found (may be named differently)"
+        fail "RTR cache not ready or no VRPs delivered (ready='${ready_line}', vrps='${vrps_line}')"
     fi
 }
 

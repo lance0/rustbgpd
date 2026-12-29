@@ -63,12 +63,13 @@ test_session_with_ipv6_cap() {
 
     wait_frr_established "$FRR" 10.0.0.1 || return 1
 
-    # Verify FRR sees the IPv6 unicast AFI/SAFI negotiated
+    # Verify FRR negotiated the IPv6 unicast AFI/SAFI with rustbgpd
     local caps
     caps=$(docker exec "$FRR" vtysh -c "show bgp neighbors 10.0.0.1 json" 2>/dev/null || true)
 
-    if echo "$caps" | grep -q "ipv6Unicast"; then
-        ok "IPv6 unicast AFI/SAFI negotiated"
+    if jq -e '.["10.0.0.1"].neighborCapabilities.multiprotocolExtensions.ipv6Unicast.advertisedAndReceived == true' \
+        <<<"$caps" >/dev/null 2>&1; then
+        ok "IPv6 unicast AFI/SAFI negotiated (advertised and received)"
     else
         fail "IPv6 unicast AFI/SAFI not negotiated"
     fi

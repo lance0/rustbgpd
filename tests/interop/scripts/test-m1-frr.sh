@@ -71,9 +71,10 @@ test_routes_received() {
 
     # Verify total count
     local total
-    total=$(echo "$routes" | grep -o '"totalCount"' | wc -l)
-    if [ "$total" -ge 1 ]; then
-        ok "totalCount field present"
+    if total=$(jq -er '.totalCount | tonumber | select(. >= 3)' <<<"$routes" 2>/dev/null); then
+        ok "totalCount >= 3 (got $total)"
+    else
+        fail "totalCount missing or below 3"
     fi
 }
 
@@ -86,12 +87,13 @@ test_route_attributes() {
     local routes
     routes=$(grpc_list_routes_for_peer "10.0.0.2")
 
-    # ORIGIN should be 0 (IGP) for network statements
-    if grep -q '"origin": 0\|"origin":0' <<<"$routes"; then
-        ok "ORIGIN=IGP present"
+    # ORIGIN should be 0 (IGP) for network statements; proto3 omits a
+    # default zero, so a nonzero value is the only failure form.
+    if jq -e '(.routes | type) == "array" and (.routes | length) > 0
+        and ([.routes[] | (.origin // 0)] | all(. == 0))' <<<"$routes" >/dev/null 2>&1; then
+        ok "ORIGIN=IGP on every received route"
     else
-        # origin 0 may be omitted in proto3 default
-        ok "ORIGIN=IGP (default zero, may be omitted in proto3)"
+        fail "ORIGIN is not IGP on every received route"
     fi
 
     # AS_PATH should contain 65002
@@ -152,25 +154,51 @@ test_withdrawal() {
 test_peer_restart() {
     log "Test 4: Peer restart — RIB cleared and repopulated"
 
-    # Kill FRR bgpd — watchfrr will auto-restart it with correct config
-    docker exec "$FRR" killall -9 bgpd 2>/dev/null || true
-    sleep 5
-
-    # RIB should be cleared (peer went down)
-    local routes_after_kill
-    routes_after_kill=$(grpc_list_routes_for_peer "10.0.0.2" || echo "{}")
-    local count_after_kill
-    count_after_kill=$(echo "$routes_after_kill" | grep -c '"prefix"' || true)
-
-    if [ "$count_after_kill" -eq 0 ]; then
-        ok "RIB cleared after peer down"
-    else
-        # May not be cleared yet if FSM hasn't detected the down
-        log "RIB has $count_after_kill routes (peer down may still be processing)"
+    # Pause watchfrr so bgpd stays down until the cleared RIB is
+    # observed, then resume it for the single controlled restart.
+    if ! docker exec "$FRR" killall -STOP watchfrr; then
+        fail "could not pause FRR watchfrr before killing bgpd"
+        return 1
+    fi
+    if ! docker exec "$FRR" killall -9 bgpd; then
+        if ! docker exec "$FRR" killall -CONT watchfrr; then
+            fail "could not kill FRR bgpd or resume watchfrr"
+        else
+            fail "could not kill FRR bgpd"
+        fi
+        return 1
     fi
 
-    # watchfrr restarts bgpd automatically; rustbgpd reconnects after connect_retry_secs (30s)
-    log "Waiting for watchfrr to restart bgpd and rustbgpd to reconnect..."
+    # RIB must clear once the peer is gone; poll briefly for FSM detection.
+    local cleared=0 count_after_kill=0 read_ok=0 routes_after_kill
+    for _ in $(seq 1 10); do
+        if routes_after_kill=$(grpc_list_routes_for_peer "10.0.0.2" 2>/dev/null) \
+            && count_after_kill=$(jq -er '(.routes // []) | if type == "array" then length else error end' <<<"$routes_after_kill"); then
+            read_ok=1
+            if [ "$count_after_kill" -eq 0 ]; then
+                cleared=1
+                break
+            fi
+        else
+            read_ok=0
+        fi
+        sleep 1
+    done
+    if [ "$cleared" -eq 1 ]; then
+        ok "RIB cleared after peer down"
+    elif [ "$read_ok" -eq 1 ]; then
+        fail "RIB still has $count_after_kill routes after peer down"
+    else
+        fail "could not read received routes for 10.0.0.2 after peer down"
+    fi
+
+    # Resume watchfrr so it restarts bgpd with the checked-in config.
+    log "Resuming watchfrr so it restarts bgpd and rustbgpd reconnects..."
+    if ! docker exec "$FRR" killall -CONT watchfrr; then
+        fail "could not resume FRR watchfrr after killing bgpd"
+        return 1
+    fi
+    sleep 2
 
     # Wait for session re-establishment and routes
     wait_frr_established "$FRR" 10.0.0.1 || return 1

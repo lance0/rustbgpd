@@ -98,9 +98,10 @@ frr_flowspec_has_prefix() {
 # time the session leaves Established. Used to assert no flap during
 # the test.
 frr_session_drops() {
-    docker exec "$FRR" vtysh -c "show bgp summary json" 2>/dev/null \
-        | jq -r '.ipv4Unicast.peers["10.0.0.1"].connectionsDropped // 0' 2>/dev/null \
-        || echo 0
+    local out
+    out=$(docker exec "$FRR" vtysh -c "show bgp summary json" 2>/dev/null) || return 1
+    jq -er '.ipv4Unicast.peers["10.0.0.1"].connectionsDropped
+        | if type == "number" then . else error("missing connectionsDropped") end' <<<"$out"
 }
 
 # Snapshot at start of test; later checks assert this hasn't grown.
@@ -159,7 +160,10 @@ RULE2_ADD='{
 # by an eventual recovery.
 assert_no_flap() {
     local current
-    current=$(frr_session_drops)
+    if ! current=$(frr_session_drops); then
+        fail "cannot read FRR session drop counter"
+        return 1
+    fi
     if [ "$current" != "$INITIAL_DROPS" ]; then
         fail "session flapped during test: connectionsDropped \
 $INITIAL_DROPS → $current. The prior test version masked this by \
@@ -574,7 +578,12 @@ main() {
     # session is up. Every test step asserts this hasn't grown,
     # surfacing a flap at the operation that caused it instead of
     # letting it hide behind a slow eventual recovery.
-    INITIAL_DROPS=$(frr_session_drops)
+    if ! INITIAL_DROPS=$(frr_session_drops); then
+        fail "cannot read initial FRR session drop counter for flap detection"
+        echo ""
+        print_summary
+        exit 1
+    fi
     log "Captured initial connectionsDropped = $INITIAL_DROPS for flap detection"
 
     test_flowspec_capability

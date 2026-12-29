@@ -119,17 +119,31 @@ assert_best_is_eth1() {
 # The neighbor on `$1`'s establishments and flaps: a session torn down and
 # re-established, or a recreated peer, moves one of them.
 link_counters() {
-    local established flaps
-    established=$(prom_value "$RUSTBGPD" "bgp_session_established_total{peer=\"interface:$1\"}")
-    flaps=$(prom_value "$RUSTBGPD" "bgp_session_flaps_total{peer=\"interface:$1\"}")
-    echo "established=${established:-0} flaps=${flaps:-0}"
+    local dev=$1 established="" flaps=""
+    if ! established=$(prom_value "$RUSTBGPD" "bgp_session_established_total{peer=\"interface:$dev\"}"); then
+        echo "cannot read session counters for interface:$dev: established_total query failed" >&2
+        return 1
+    fi
+    if ! flaps=$(prom_value "$RUSTBGPD" "bgp_session_flaps_total{peer=\"interface:$dev\"}"); then
+        echo "cannot read session counters for interface:$dev: flaps_total query failed" >&2
+        return 1
+    fi
+    if ! [[ "$established" =~ ^[0-9]+$ ]] || ! [[ "$flaps" =~ ^[0-9]+$ ]]; then
+        echo "cannot read session counters for interface:$dev (established='$established' flaps='$flaps')" >&2
+        return 1
+    fi
+    echo "established=$established flaps=$flaps"
 }
 
 # The surviving link's session must be untouched, not merely Established
 # again by the time the waits poll.
 assert_untouched() {
     local dev=$1 before=$2 label=$3 now
-    now=$(link_counters "$dev")
+    if ! now=$(link_counters "$dev"); then
+        fail "$label: cannot read session counters for interface:$dev"
+        dump_state
+        exit 1
+    fi
     if [ "$now" != "$before" ]; then
         fail "$label: the $dev neighbor's session was replaced ($before -> $now)"
         dump_state
@@ -145,7 +159,11 @@ bounce() {
     local other=eth1
     [ "$dev" = eth1 ] && other=eth2
     local survivor
-    survivor=$(link_counters "$other")
+    if ! survivor=$(link_counters "$other"); then
+        fail "cannot read session counters for interface:$other before bouncing $dev"
+        dump_state
+        exit 1
+    fi
     docker exec "$FRR" ip link set "$dev" down
     wait_rows "$other" "carrier loss on $dev left only the $other neighbor Established"
     wait_paths "$other" "carrier loss on $dev removed only the $dev path"

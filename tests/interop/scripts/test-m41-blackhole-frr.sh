@@ -39,17 +39,27 @@ grpc_list_received() {
 
 route_communities() {
     local prefix=$1
-    local payload
-    payload=$(grpc_list_received)
-    local exists
-    exists=$(echo "$payload" | jq -r --arg p "$prefix" \
-        '[.routes[]? | select("\(.prefix)/\(.prefixLength)" == $p)] | length')
-    if [ "$exists" = "0" ] || [ -z "$exists" ]; then
+    local payload exists
+    if ! payload=$(grpc_list_received); then
+        echo "ERROR"
+        return
+    fi
+    if ! exists=$(jq -er --arg p "$prefix" \
+        '[.routes[]? | select("\(.prefix)/\(.prefixLength)" == $p)] | length' \
+        <<<"$payload" 2>/dev/null); then
+        echo "ERROR"
+        return
+    fi
+    if [ "$exists" = "0" ]; then
         echo "MISSING"
         return
     fi
-    echo "$payload" | jq -r --arg p "$prefix" \
-        '[.routes[]? | select("\(.prefix)/\(.prefixLength)" == $p) | .communities[]?] | join(" ")'
+    if ! jq -er --arg p "$prefix" \
+        '[.routes[]? | select("\(.prefix)/\(.prefixLength)" == $p) | .communities[]?] | join(" ")' \
+        <<<"$payload" 2>/dev/null; then
+        echo "ERROR"
+        return
+    fi
 }
 
 grpc_blackholes() {
@@ -119,7 +129,7 @@ wait_route_present() {
     for i in $(seq 1 30); do
         local comms
         comms=$(route_communities "$prefix")
-        if [ "$comms" != "MISSING" ]; then
+        if [ "$comms" != "MISSING" ] && [ "$comms" != "ERROR" ]; then
             ok "$prefix present after ${i}s (communities: ${comms:-<none>})"
             return 0
         fi
@@ -260,7 +270,11 @@ fi
 
 untagged_comms=$(route_communities "203.0.113.67/32")
 log "203.0.113.67/32 communities: $untagged_comms"
-if has_community "$untagged_comms" "$BLACKHOLE_VALUE" \
+if [ "$untagged_comms" = "ERROR" ] || [ "$untagged_comms" = "MISSING" ]; then
+    fail "203.0.113.67/32 route listing failed (status $untagged_comms)"
+    dump_state_on_failure
+    exit 1
+elif has_community "$untagged_comms" "$BLACKHOLE_VALUE" \
     || has_community "$untagged_comms" "$NO_ADVERTISE_VALUE"; then
     fail "203.0.113.67/32 should not carry BLACKHOLE or NO_ADVERTISE (got: $untagged_comms)"
     dump_state_on_failure

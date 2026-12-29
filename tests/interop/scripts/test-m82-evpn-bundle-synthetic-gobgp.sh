@@ -13,8 +13,8 @@
 #      distinct Type 2 entries (no (VNI, MAC) collapse), tags surfaced
 #      via ListBestEvpnRoutes / rbgp evpn.
 #   3. RR RIB holds distinct Type 3 IMET entries for tags 10 and 20.
-#   4. The sink receives all four routes reflected with ORIGINATOR_ID =
-#      src and CLUSTER_LIST = the RR cluster-id.
+#   4. The sink receives all four reflected routes, and the tag-10 Type 2
+#      carries ORIGINATOR_ID = src and CLUSTER_LIST = the RR cluster-id.
 #   5. Reflected NLRIs are tag-verbatim: RD / Ethernet Tag / MAC / IP /
 #      label all byte-identical to what was injected (GoBGP re-decodes
 #      the received NLRI; field equality on every NLRI field is the
@@ -82,27 +82,30 @@ wait_gobgp_established() {
 rr_evpn_json() {
     local route_type=${1:?}
     docker exec "$RUSTBGPD" rbgp -s http://127.0.0.1:50051 \
-        evpn --route-type "$route_type" -j 2>/dev/null || echo "[]"
+        evpn --route-type "$route_type" -j
 }
 
 # Count RR EVPN rows of a type matching a jq row predicate.
 rr_evpn_count() {
-    local route_type=${1:?} predicate=${2:?}
-    rr_evpn_json "$route_type" \
-        | jq "[.[] | select(${predicate})] | length" 2>/dev/null || echo 0
+    local route_type=${1:?} predicate=${2:?} json
+    json=$(rr_evpn_json "$route_type") || return 1
+    jq -er "if type == \"array\" then [.[] | select(${predicate})] | length
+        else error(\"EVPN view is not an array\") end" <<<"$json"
 }
 
 wait_rr_evpn() {
-    local route_type=${1:?} predicate=${2:?} label=${3:?}
-    log "Waiting for RR EVPN RIB: $label..."
+    local route_type=${1:?} predicate=${2:?} label=${3:?} count i
+    local want=${4:-present}
     for i in $(seq 1 30); do
-        if [ "$(rr_evpn_count "$route_type" "$predicate")" -ge 1 ]; then
-            ok "RR RIB holds $label (attempt $i)"
-            return 0
+        if count=$(rr_evpn_count "$route_type" "$predicate" 2>/dev/null); then
+            if [[ $want == present && $count -gt 0 ]] || [[ $want == absent && $count -eq 0 ]]; then
+                ok "RR RIB: $label $want (attempt $i)"
+                return 0
+            fi
         fi
         sleep 2
     done
-    fail "RR RIB missing $label"
+    fail "RR RIB: expected $label $want (last count: ${count:-unreadable})"
     rr_evpn_json "$route_type" | jq . || true
     return 1
 }
@@ -111,39 +114,24 @@ sink_evpn_json() {
     gobgp "$GOBGP_SINK" global rib -a evpn -j
 }
 
-# GoBGP renders the decoded NLRI into the RIB key, e.g.
-# "[type:macadv][rd:65000:100][etag:10][mac:aa:bb:cc:00:82:aa][ip:10.82.10.10]"
-sink_has_key() {
+# A failed read must not look like a withdrawal. Use strings so jq -e
+# accepts a valid negative answer but rejects an empty response.
+sink_key_state() {
     local key=${1:?}
-    sink_evpn_json | jq -e --arg key "$key" 'has($key)' >/dev/null
+    sink_evpn_json | jq -er --arg key "$key" '
+        select(type == "object") | if has($key) then "present" else "absent" end'
 }
 
 wait_sink_key() {
-    local key=${1:?} label=${2:?}
-    log "Waiting for sink to hold $label..."
+    local key=${1:?} label=${2:?} want=${3:-present} state i
     for i in $(seq 1 30); do
-        if sink_has_key "$key"; then
-            ok "sink holds $label (attempt $i)"
+        if state=$(sink_key_state "$key" 2>/dev/null) && [ "$state" = "$want" ]; then
+            ok "sink: $label $want (attempt $i)"
             return 0
         fi
         sleep 2
     done
-    fail "sink missing $label ($key)"
-    sink_evpn_json | jq -r 'keys[]' || true
-    return 1
-}
-
-wait_sink_key_gone() {
-    local key=${1:?} label=${2:?}
-    log "Waiting for sink to drop $label..."
-    for i in $(seq 1 30); do
-        if ! sink_has_key "$key"; then
-            ok "sink dropped $label (attempt $i)"
-            return 0
-        fi
-        sleep 2
-    done
-    fail "sink still holds $label ($key)"
+    fail "sink: expected $label $want ($key; last state: ${state:-unreadable})"
     sink_evpn_json | jq -r 'keys[]' || true
     return 1
 }
@@ -181,11 +169,15 @@ test_rr_type2_tag_identity() {
         "Type 2 tag $TAG_B / VNI $VNI_B"
 
     local total
-    total=$(rr_evpn_count 2 ".mac == \"$MAC\"")
-    if [ "$total" -eq 2 ]; then
-        ok "same MAC under two tags = exactly 2 RIB entries (no collapse)"
+    if total=$(rr_evpn_count 2 ".mac == \"$MAC\""); then
+        if [ "$total" -eq 2 ]; then
+            ok "same MAC under two tags = exactly 2 RIB entries (no collapse)"
+        else
+            fail "expected 2 Type 2 entries for $MAC, got $total"
+            rr_evpn_json 2 | jq . || true
+        fi
     else
-        fail "expected 2 Type 2 entries for $MAC, got $total"
+        fail "could not read RR EVPN Type 2 RIB for $MAC"
         rr_evpn_json 2 | jq . || true
     fi
 }
@@ -253,27 +245,43 @@ test_withdraw_tag_scoped() {
         && ok "tag-$TAG_A Type 2 withdrawn at the source" \
         || fail "tag-$TAG_A withdraw failed"
 
-    wait_sink_key_gone "$MACADV_A_KEY" "Type 2 tag $TAG_A"
+    wait_sink_key "$MACADV_A_KEY" "Type 2 tag $TAG_A" absent
 
-    if sink_has_key "$MACADV_B_KEY"; then
-        ok "sink still holds the tag-$TAG_B twin after the tag-$TAG_A withdraw"
+    local twin_state imet_a imet_b
+    if twin_state=$(sink_key_state "$MACADV_B_KEY" 2>/dev/null); then
+        if [ "$twin_state" = present ]; then
+            ok "sink still holds the tag-$TAG_B twin after the tag-$TAG_A withdraw"
+        else
+            fail "sink lost the tag-$TAG_B twin alongside the tag-$TAG_A withdraw"
+        fi
     else
-        fail "sink lost the tag-$TAG_B twin alongside the tag-$TAG_A withdraw"
+        fail "could not read sink EVPN RIB after the tag-$TAG_A withdraw"
+        sink_evpn_json | jq . || true
     fi
-    if sink_has_key "$IMET_A_KEY" && sink_has_key "$IMET_B_KEY"; then
-        ok "both IMET routes survive the Type 2 withdraw"
+    if imet_a=$(sink_key_state "$IMET_A_KEY" 2>/dev/null) \
+        && imet_b=$(sink_key_state "$IMET_B_KEY" 2>/dev/null); then
+        if [ "$imet_a" = present ] && [ "$imet_b" = present ]; then
+            ok "both IMET routes survive the Type 2 withdraw"
+        else
+            fail "an IMET route disappeared alongside the Type 2 withdraw"
+            sink_evpn_json | jq . || true
+        fi
     else
-        fail "an IMET route disappeared alongside the Type 2 withdraw"
-        sink_evpn_json | jq -r 'keys[]' || true
+        fail "could not read sink EVPN RIB after the Type 2 withdraw"
+        sink_evpn_json | jq . || true
     fi
 
     local rr_a rr_b
-    rr_a=$(rr_evpn_count 2 ".ethernet_tag == \"$TAG_A\" and .mac == \"$MAC\"")
-    rr_b=$(rr_evpn_count 2 ".ethernet_tag == \"$TAG_B\" and .mac == \"$MAC\"")
-    if [ "$rr_a" -eq 0 ] && [ "$rr_b" -eq 1 ]; then
-        ok "RR RIB dropped only the tag-$TAG_A entry (tag-$TAG_B intact)"
+    if rr_a=$(rr_evpn_count 2 ".ethernet_tag == \"$TAG_A\" and .mac == \"$MAC\"") \
+        && rr_b=$(rr_evpn_count 2 ".ethernet_tag == \"$TAG_B\" and .mac == \"$MAC\""); then
+        if [ "$rr_a" -eq 0 ] && [ "$rr_b" -eq 1 ]; then
+            ok "RR RIB dropped only the tag-$TAG_A entry (tag-$TAG_B intact)"
+        else
+            fail "RR RIB tag-scoped withdraw wrong: tag-$TAG_A count=$rr_a, tag-$TAG_B count=$rr_b"
+            rr_evpn_json 2 | jq . || true
+        fi
     else
-        fail "RR RIB tag-scoped withdraw wrong: tag-$TAG_A count=$rr_a, tag-$TAG_B count=$rr_b"
+        fail "could not read RR EVPN Type 2 RIB after the tag-$TAG_A withdraw"
         rr_evpn_json 2 | jq . || true
     fi
 }
@@ -281,7 +289,10 @@ test_withdraw_tag_scoped() {
 test_no_dataplane_install() {
     log "Test 7: RR installed nothing into its own dataplane"
     local links
-    links=$(docker exec "$RUSTBGPD" ip -o link show type vxlan 2>/dev/null || true)
+    if ! links=$(docker exec "$RUSTBGPD" ip -o link show type vxlan 2>/dev/null); then
+        fail "could not inspect RR netdevs for VXLAN devices"
+        return 1
+    fi
     if [ -z "$links" ]; then
         ok "RR has no VXLAN netdevs"
     else

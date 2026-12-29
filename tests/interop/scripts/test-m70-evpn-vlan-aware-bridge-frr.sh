@@ -222,10 +222,10 @@ fi
 log "[test] withdrawing VNI100 removes only VLAN10/VNI100 state"
 frr_withdraw_mac 100 "$SHARED_MAC"
 
-if wait_until 30 2 sh -c "! docker exec '$RUSTBGPD' bridge fdb show dev vxlan100 2>/dev/null | grep -qiF '$SHARED_MAC'"; then
+if wait_until 30 2 sh -c 'out=$(docker exec "'"$RUSTBGPD"'" bridge fdb show dev vxlan100 2>/dev/null) || exit 1; printf "%s\n" "$out" | grep -qiF "'"$SHARED_MAC"'" && exit 1; exit 0'; then
     ok "rustbgpd removed $SHARED_MAC from vxlan100 after VNI100 withdraw"
 else
-    fail "rustbgpd kept $SHARED_MAC on vxlan100 after VNI100 withdraw"
+    fail "rustbgpd kept $SHARED_MAC on vxlan100 (or FDB query failed) after VNI100 withdraw"
     dump_debug
 fi
 
@@ -238,10 +238,10 @@ fi
 
 log "[cleanup assertion] withdrawing VNI200 removes the remaining row"
 frr_withdraw_mac 200 "$SHARED_MAC"
-if wait_until 30 2 sh -c "! docker exec '$RUSTBGPD' bridge fdb show dev vxlan200 2>/dev/null | grep -qiF '$SHARED_MAC'"; then
+if wait_until 30 2 sh -c 'out=$(docker exec "'"$RUSTBGPD"'" bridge fdb show dev vxlan200 2>/dev/null) || exit 1; printf "%s\n" "$out" | grep -qiF "'"$SHARED_MAC"'" && exit 1; exit 0'; then
     ok "rustbgpd removed $SHARED_MAC from vxlan200 after VNI200 withdraw"
 else
-    fail "rustbgpd kept $SHARED_MAC on vxlan200 after VNI200 withdraw"
+    fail "rustbgpd kept $SHARED_MAC on vxlan200 (or FDB query failed) after VNI200 withdraw"
     dump_debug
 fi
 

@@ -44,19 +44,27 @@ ZERO_MAC="00:00:00:00:00:00"
 preflight
 
 flood_rows() {
-    docker exec "${1:?}" bridge fdb show dev "$VXLAN" 2>/dev/null | grep "^$ZERO_MAC" || true
+    local out
+    out=$(docker exec "${1:?}" bridge fdb show dev "$VXLAN" 2>/dev/null) || return 2
+    grep "^$ZERO_MAC" <<<"$out" || true
 }
 
 rb_has_owned_flood_row() {
-    flood_rows "$RUSTBGPD" | grep "dst $FRR_VTEP " | grep -q extern_learn
+    local rows
+    rows=$(flood_rows "$RUSTBGPD") || return $?
+    grep "dst $FRR_VTEP " <<<"$rows" | grep -q extern_learn
 }
 
 rb_has_no_flood_row() {
-    [ -z "$(flood_rows "$RUSTBGPD")" ]
+    local rows
+    rows=$(flood_rows "$RUSTBGPD") || return $?
+    [ -z "$rows" ]
 }
 
 frr_has_flood_row() {
-    flood_rows "$FRR" | grep -q "dst $RUSTBGPD_VTEP "
+    local rows
+    rows=$(flood_rows "$FRR") || return $?
+    grep -q "dst $RUSTBGPD_VTEP " <<<"$rows"
 }
 
 frr_evpn() {
@@ -87,11 +95,15 @@ for vtep in "$RUSTBGPD" "$FRR"; do
         fail "$vtep must disable bridge learning on $VXLAN"
     fi
 done
-static_rows=$(flood_rows "$RUSTBGPD" | grep -v extern_learn || true)
-if [ -z "$static_rows" ]; then
-    ok "no static zero-MAC flood row on rustbgpd $VXLAN"
+if ! fdb_rows=$(flood_rows "$RUSTBGPD"); then
+    fail "could not read rustbgpd $VXLAN FDB to check for a static flood row"
 else
-    fail "static zero-MAC flood rows present: $static_rows"
+    static_rows=$(grep -v extern_learn <<<"$fdb_rows" || true)
+    if [ -z "$static_rows" ]; then
+        ok "no static zero-MAC flood row on rustbgpd $VXLAN"
+    else
+        fail "static zero-MAC flood rows present: $static_rows"
+    fi
 fi
 for host in "$H1" "$H2"; do
     docker exec "$host" ip neigh flush all
@@ -110,8 +122,9 @@ else
     fail "rustbgpd never programmed a flood row toward $FRR_VTEP"
     dump_state
 fi
-rows=$(flood_rows "$RUSTBGPD" | wc -l)
-if [ "$rows" -eq 1 ]; then
+if ! rows=$(flood_rows "$RUSTBGPD" | wc -l); then
+    fail "could not read rustbgpd $VXLAN FDB to count flood rows"
+elif [ "$rows" -eq 1 ]; then
     ok "exactly one flood row (no row toward rustbgpd's own VTEP)"
 else
     fail "expected one flood row, found $rows"

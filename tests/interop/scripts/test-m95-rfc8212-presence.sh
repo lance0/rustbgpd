@@ -106,7 +106,7 @@ fi
 # ---------------------------------------------------------------------------
 
 neighbor_state() {
-    grpcurl_call -d "{\"address\": \"$1\"}" \
+    grpcurl_call -emit-defaults -d "{\"address\": \"$1\"}" \
         "$GRPC_ADDR" rustbgpd.v1.NeighborService/GetNeighborState 2>/dev/null
 }
 
@@ -143,15 +143,24 @@ rfc8212_import_status() {
 
 session_marker() {
     # flapCount alone is not enough (a replacement handle restarts at 0), so
-    # pair it with uptime the way M34 does.
-    neighbor_state "$1" | jq -r '"\(.flapCount // 0)/\(.uptimeSeconds // 0)"'
+    # pair it with uptime. Ask grpcurl for explicit zeros, including
+    # uptime during the first second of an Established session.
+    neighbor_state "$1" | jq -er --arg peer "$1" '
+        select(.config.address == $peer and .state == "SESSION_STATE_ESTABLISHED")
+        | "\(.flapCount | tonumber)/\(.uptimeSeconds | tonumber)"' || {
+        echo "cannot read Established session counters for $1" >&2
+        return 1
+    }
 }
 
 assert_no_flap() {
     local peer=$1 before=$2 after=$3 label=$4
     local before_flaps=${before%%/*} before_up=${before##*/}
     local after_flaps=${after%%/*} after_up=${after##*/}
-    if [ "$after_flaps" != "$before_flaps" ]; then
+    if ! [[ "$before_flaps" =~ ^[0-9]+$ && "$before_up" =~ ^[0-9]+$ \
+        && "$after_flaps" =~ ^[0-9]+$ && "$after_up" =~ ^[0-9]+$ ]]; then
+        fail "$label: $peer flap/uptime markers unreadable (before '$before', after '$after')"
+    elif [ "$after_flaps" != "$before_flaps" ]; then
         fail "$label: $peer flapped (flapCount $before_flaps -> $after_flaps); a policy-presence \
              edit is a Route Refresh, never a session reset"
     elif [ "$after_up" -lt "$before_up" ]; then

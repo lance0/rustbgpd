@@ -303,7 +303,7 @@ main() {
             2>/dev/null || true)
         if [ -n "$got" ] \
             && printf '%s' "$got" | grep -Fq 'session-state' \
-            && ! printf '%s' "$got" | grep -Fq 'ESTABLISHED'; then
+            && printf '%s' "$got" | grep -Eq '"(IDLE|CONNECT|ACTIVE|OPENSENT|OPENCONFIRM)"'; then
             down=1
             break
         fi

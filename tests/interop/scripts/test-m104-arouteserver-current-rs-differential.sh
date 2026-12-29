@@ -417,11 +417,12 @@ render_rustbgpd_config() {
         fail "renderer reject-community artifact drifted"
         return 1
     fi
-    if cargo test -q -p birdwatcher-adapter \
-        arouteserver_translation_is_scoped_scrubbed_deduped_and_conservative; then
+    if adapter_out=$(cargo test -q -p birdwatcher-adapter \
+        arouteserver_translation_is_scoped_scrubbed_deduped_and_conservative 2>&1) \
+        && grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' <<<"$adapter_out"; then
         ok "adapter maps order-ambiguous reasons conservatively"
     else
-        fail "adapter order-ambiguous fallback proof failed"
+        fail "adapter order-ambiguous fallback proof failed: $adapter_out"
         return 1
     fi
 

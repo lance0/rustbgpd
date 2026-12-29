@@ -18,9 +18,13 @@ for tag in 10 20; do
     if [ "$mode" = vtep ]; then
         vni=$((10000 + tag))
         ip link add "vxlan$vni" type vxlan id "$vni" local 10.0.119.1 dev eth1 dstport 4789 nolearning
-        ip link set "vxlan$vni" master brbundle up
+        ip link set "vxlan$vni" master brbundle
+        # VXLAN nolearning alone still lets the bridge learn a remote MAC
+        # before EVPN restores the managed pair after a withdrawal.
+        bridge link set dev "vxlan$vni" learning off
         bridge vlan add dev brbundle vid "$tag" self
         bridge vlan add dev "vxlan$vni" vid "$tag" pvid untagged
+        ip link set "vxlan$vni" up
         ip link add "access$tag" type veth peer name "host$tag"
         ip link set "access$tag" master brbundle up
         bridge vlan add dev "access$tag" vid "$tag" pvid untagged

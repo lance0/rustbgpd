@@ -159,8 +159,11 @@ wait_pe1_route_absent() {
     local attempts=$((timeout / 2))
     for _ in $(seq 1 "$attempts"); do
         local dump
-        dump=$(docker exec "$PE1" ip route show table "$PE1_TABLE_ID" 2>/dev/null || true)
-        if ! echo "$dump" | grep -qE "^${prefix//./\\.}\b"; then
+        if ! dump=$(docker exec "$PE1" ip route show table "$PE1_TABLE_ID" 2>/dev/null); then
+            sleep 2
+            continue
+        fi
+        if ! grep -qE "^${prefix//./\\.}\b" <<<"$dump"; then
             return 0
         fi
         sleep 2
@@ -177,12 +180,17 @@ wait_pe1_installed_count() {
     local attempts=$((timeout / 2))
     for _ in $(seq 1 "$attempts"); do
         local got
-        got=$(grpcurl_call \
+        if got=$(grpcurl_call \
             -d '{"name":"vrf1"}' \
             "$GRPC_ADDR" rustbgpd.v1.EvpnService/GetIpVrf 2>/dev/null \
-            | jq -r '.installedRoutesCount // 0')
-        if [ "${got:-0}" = "$want" ]; then
-            return 0
+            | jq -er 'if type == "object" and .name == "vrf1"
+                and ((.installedRoutesCount // 0) | type == "number")
+                then (.installedRoutesCount // 0)
+                else error("missing installedRoutesCount") end' \
+                2>/dev/null); then
+            if [ "$got" -eq "$want" ]; then
+                return 0
+            fi
         fi
         sleep 2
     done

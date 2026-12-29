@@ -75,16 +75,6 @@ sys.exit(0 if '$type_name' in types else 1)
 " 2>/dev/null
 }
 
-count_bmp_type() {
-    local type_name=$1
-    get_bmp_messages | python3 -c "
-import sys, json
-data = json.load(sys.stdin)
-count = sum(1 for m in data.get('messages', []) if m['type_name'] == '$type_name')
-print(count)
-" 2>/dev/null || echo 0
-}
-
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -96,6 +86,18 @@ test_bmp_initiation() {
     for i in $(seq 1 30); do
         if has_bmp_type "Initiation"; then
             ok "BMP Initiation message received (attempt $i)"
+            if get_bmp_messages | python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+ok = any(m.get('type_name') == 'Initiation' and m.get('sys_name') == 'rustbgpd-m24'
+         for m in data.get('messages', []))
+sys.exit(0 if ok else 1)
+" 2>/dev/null; then
+                ok "BMP Initiation carries sys_name rustbgpd-m24"
+            else
+                fail "BMP Initiation missing or wrong sys_name"
+                get_bmp_messages >&2
+            fi
             return 0
         fi
         sleep 2
@@ -122,16 +124,31 @@ test_bmp_route_monitoring() {
     log "Test 3: BMP RouteMonitoring messages received (FRR sends UPDATEs)"
 
     # FRR advertises 2 prefixes — should generate RouteMonitoring messages
+    local snapshot="" result=""
     for i in $(seq 1 15); do
-        local count
-        count=$(count_bmp_type "RouteMonitoring")
-        if [ "$count" -ge 1 ]; then
-            ok "BMP RouteMonitoring messages received (count=$count, attempt $i)"
+        snapshot=$(get_bmp_messages)
+        if result=$(printf '%s\n' "$snapshot" | python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+routes = [m for m in data.get('messages', [])
+          if m.get('type_name') == 'RouteMonitoring']
+seen = {p for m in routes for p in m.get('prefixes', [])}
+want = {'192.168.1.0/24', '192.168.2.0/24'}
+missing = sorted(want - seen)
+if missing:
+    missing_text = ','.join(missing)
+    print(f'count={len(routes)} missing={missing_text}')
+    sys.exit(1)
+print(f'count={len(routes)}')
+" 2>/dev/null); then
+            ok "BMP RouteMonitoring messages received (${result}, attempt $i)"
+            ok "BMP RouteMonitoring carries both FRR prefixes"
             return 0
         fi
         sleep 2
     done
-    fail "No BMP RouteMonitoring messages within 30s"
+    fail "BMP RouteMonitoring missing one or both FRR prefixes within 30s (last check: ${result:-no output})"
+    printf '%s\n' "$snapshot" >&2
 }
 
 test_bmp_message_order() {

@@ -103,17 +103,32 @@ fi
 # route's own next-hop and would pass when the attributes are
 # absent, so don't use one.
 log "[test] Reflected ES routes carry ORIGINATOR_ID + CLUSTER_LIST"
-es_detail=$(docker exec "$VTEP_B" vtysh -c "show bgp l2vpn evpn route detail" 2>/dev/null)
-if grep -qE "Originator: ?$VTEP_A_IP" <<<"$es_detail"; then
-    ok "ORIGINATOR_ID == $VTEP_A_IP on reflected ES route"
-else
-    fail "ORIGINATOR_ID labelled match failed on reflected ES route"
-    head -40 <<<"$es_detail" >&2
+if ! es_detail=$(docker exec "$VTEP_B" vtysh -c "show bgp l2vpn evpn route detail json" 2>/dev/null); then
+    fail "could not read VTEP-B EVPN route detail JSON"
+    es_detail=""
 fi
-if grep -qE "Cluster ?[Ll]ist: ?$RR_CLUSTER_ID" <<<"$es_detail"; then
-    ok "CLUSTER_LIST contains $RR_CLUSTER_ID on reflected ES route"
+es_from_a=$(jq -c --arg nh "$VTEP_A_IP" '
+    [.. | objects
+     | select(.routeType? == 4
+              and .paths[0][0].nexthops[0].ip? == $nh)] | first // empty' \
+    <<<"$es_detail" 2>/dev/null || true)
+if [ -n "$es_from_a" ] && [ "$es_from_a" != "null" ]; then
+    originator=$(jq -r '.paths[0][0].originatorId // empty' <<<"$es_from_a" 2>/dev/null || true)
+    if [ "$originator" = "$VTEP_A_IP" ]; then
+        ok "ORIGINATOR_ID == $VTEP_A_IP on reflected Type 4 ES route"
+    else
+        fail "ORIGINATOR_ID on VTEP-A Type 4 ES route is '${originator:-<none>}', expected $VTEP_A_IP"
+    fi
+    cluster_ok=$(jq -r --arg c "$RR_CLUSTER_ID" '
+        ((.paths[0][0].clusterList.list // []) | index($c)) != null' \
+        <<<"$es_from_a" 2>/dev/null || true)
+    if [ "$cluster_ok" = "true" ]; then
+        ok "CLUSTER_LIST contains $RR_CLUSTER_ID on reflected Type 4 ES route"
+    else
+        fail "CLUSTER_LIST on VTEP-A Type 4 ES route lacks $RR_CLUSTER_ID"
+    fi
 else
-    fail "CLUSTER_LIST labelled match failed on reflected ES route"
+    fail "no reflected Type 4 ES route from $VTEP_A_IP in EVPN route detail JSON"
     head -40 <<<"$es_detail" >&2
 fi
 

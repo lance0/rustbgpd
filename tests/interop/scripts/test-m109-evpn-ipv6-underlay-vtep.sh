@@ -78,6 +78,10 @@ rb_fdb() {
     docker exec "$RUSTBGPD" bridge fdb show dev "$VXLAN" 2>/dev/null || true
 }
 
+rb_fdb_query() {
+    docker exec "$RUSTBGPD" bridge fdb show dev "$VXLAN" 2>/dev/null
+}
+
 dump_state() {
     echo "--- rustbgpd: bridge fdb show dev $VXLAN ---" >&2
     rb_fdb >&2
@@ -175,7 +179,9 @@ assert_frr_nexthop() {
 # Bridge-master row: without it the bridge floods unicast instead of
 # handing the frame to the VXLAN port.
 fdb_has_master_row() {
-    rb_fdb | grep -iF "${1:?}" | grep "master $BRIDGE" | grep -qE 'extern_learn|offload'
+    local out
+    out=$(rb_fdb_query) || return 1
+    grep -iF "${1:?}" <<<"$out" | grep "master $BRIDGE" | grep -qE 'extern_learn|offload'
 }
 
 # VXLAN self row: `dst <remote VTEP>` is the encap target. This is the
@@ -183,16 +189,27 @@ fdb_has_master_row() {
 # address, so a passing row proves the rtnetlink writer emitted a
 # 16-byte NDA_DST and the kernel accepted it on an AF_BRIDGE neighbour.
 fdb_has_self_dst_row() {
-    local mac=${1:?} dst=${2:?}
-    rb_fdb | grep -iF "$mac" | grep -F "dst $dst" | grep 'self' \
+    local mac=${1:?} dst=${2:?} out
+    out=$(rb_fdb_query) || return 1
+    grep -iF "$mac" <<<"$out" | grep -F "dst $dst" | grep 'self' \
         | grep -qE 'extern_learn|offload'
 }
 
 fdb_has_mac() {
-    rb_fdb | grep -qiF "${1:?}"
+    local out
+    out=$(rb_fdb_query) || return 1
+    grep -qiF "${1:?}" <<<"$out"
 }
 
-fdb_mac_absent() { ! fdb_has_mac "$@"; }
+# Withdrawal is complete only when the same successful FDB dump still
+# carries both planted foreign rows and no longer carries $1.
+fdb_withdraw_complete() {
+    local mac=${1:?} out
+    out=$(rb_fdb_query) || return 1
+    grep -qiF "$FOREIGN_MASTER_MAC" <<<"$out" || return 1
+    grep -iF "$FOREIGN_SELF_MAC" <<<"$out" | grep -qF "dst $FOREIGN_SELF_DST" || return 1
+    ! grep -qiF "$mac" <<<"$out"
+}
 
 # ---------------------------------------------------------------------------
 # Injection helpers
@@ -216,7 +233,10 @@ log "FRR container:      $FRR (VTEP $FRR_VTEP)"
 
 log "[1] underlay premise: eth1 holds no IPv4 address on either side"
 for node in "$RUSTBGPD" "$FRR"; do
-    v4=$(docker exec "$node" ip -4 -o addr show dev eth1 2>/dev/null || true)
+    if ! v4=$(docker exec "$node" ip -4 -o addr show dev eth1 2>/dev/null); then
+        fail "$node eth1 could not be inspected — the IPv6-only premise is unproven"
+        continue
+    fi
     if [ -z "$v4" ]; then
         ok "$node eth1 has no IPv4 address"
     else
@@ -358,10 +378,10 @@ log "[7] FRR withdraws $FRR_MAC; rustbgpd must drop both kernel rows"
 frr_del_neigh "$FRR_HOST_IP"
 frr_del_mac "$FRR_MAC"
 
-if wait_until 40 1 fdb_mac_absent "$FRR_MAC"; then
-    ok "FDB rows for $FRR_MAC withdrawn"
+if wait_until 40 1 fdb_withdraw_complete "$FRR_MAC"; then
+    ok "FDB rows for $FRR_MAC withdrawn while both foreign rows remained"
 else
-    fail "FDB rows for $FRR_MAC still present 40s after withdraw"
+    fail "FDB rows for $FRR_MAC still present (or FDB dump failed) 40s after withdraw"
     dump_state
 fi
 

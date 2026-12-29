@@ -216,13 +216,16 @@ def cmd_rm_pdu_equality():
     v3, v4 = load(V3_FILE), load(V4_FILE)
     for cat in ("ribin", "ribout", "locrib"):
         a, b = pdus(v3, cat), pdus(v4, cat)
+        if not a or not b:
+            fail(f"{cat}: no RM PDUs in v3={len(a)} v4={len(b)}; byte equality "
+                 "over an empty category proves nothing")
         if a != b:
             only3 = set(a) - set(b)
             only4 = set(b) - set(a)
             fail(f"{cat}: PDU sets differ between v3 and v4 streams "
                  f"(v3-only {len(only3)}, v4-only {len(only4)})")
-    ok("rib-in / rib-out / loc-rib RM PDU sets are byte-equal across the "
-       "v3 stream and the v4 BGP Message TLVs")
+    ok("rib-in / rib-out / loc-rib RM PDU sets are present and byte-equal "
+       "across the v3 stream and the v4 BGP Message TLVs")
 
 
 def cmd_stats_v4_wrap():

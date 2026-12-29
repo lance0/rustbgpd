@@ -115,12 +115,14 @@ test_route_redistribution() {
     # Verify attributes on FRR-B: AS_PATH should contain 65001 (rustbgpd) + 65002 (FRR-A)
     local as_path
     as_path=$(docker exec "$FRR_B" vtysh -c "show bgp ipv4 unicast 192.168.1.0/24 json" 2>/dev/null || true)
-    if echo "$as_path" | grep -q "65001"; then
+    if jq -e '(.paths | type) == "array" and ([.paths[] | (.aspath.string // "" | split(" "))] | any(index("65001") != null))' \
+        <<<"$as_path" >/dev/null 2>&1; then
         ok "AS_PATH on FRR-B contains 65001 (rustbgpd)"
     else
         fail "AS_PATH on FRR-B missing 65001"
     fi
-    if echo "$as_path" | grep -q "65002"; then
+    if jq -e '(.paths | type) == "array" and ([.paths[] | (.aspath.string // "" | split(" "))] | any(index("65002") != null))' \
+        <<<"$as_path" >/dev/null 2>&1; then
         ok "AS_PATH on FRR-B contains 65002 (FRR-A)"
     else
         fail "AS_PATH on FRR-B missing 65002"
@@ -134,10 +136,16 @@ test_split_horizon() {
     log "Test 2: Split horizon (FRR-A should not receive its own routes back)"
 
     # Check Adj-RIB-Out for FRR-A — should be empty (all routes came from A)
-    local advertised
-    advertised=$(grpc_list_advertised "10.0.0.2" || echo "{}")
-    local count
-    count=$(echo "$advertised" | grep -c '"prefix"' || true)
+    local advertised count
+    if ! advertised=$(grpc_list_advertised "10.0.0.2"); then
+        fail "ListAdvertisedRoutes failed for FRR-A"
+        return 1
+    fi
+    if ! count=$(jq -er '(.routes // []) | if type == "array" then length else error end' \
+        <<<"$advertised" 2>/dev/null); then
+        fail "ListAdvertisedRoutes response unreadable"
+        return 1
+    fi
 
     if [ "$count" -eq 0 ]; then
         ok "No routes advertised back to FRR-A (split horizon works)"

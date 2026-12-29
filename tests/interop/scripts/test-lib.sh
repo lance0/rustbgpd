@@ -558,7 +558,13 @@ assert_drain_gauge() {
 }
 
 now_ms() {
-    date +%s%3N
+    local ns
+    ns=$(date +%s%N)
+    if [[ "$ns" =~ ^[0-9]+$ ]] && [ "${#ns}" -ge 16 ]; then
+        echo $((10#$ns / 1000000))
+    else
+        echo "${ns:-0}"
+    fi
 }
 
 pe1_ac_down() {
@@ -669,15 +675,45 @@ stop_prober() {
     sleep 1
 }
 
+# Parse the reply lines of a ping -O prober log ($1, text). Prints
+# "<max_gap> <reply_count>": the largest run of missing icmp_seq values
+# between reply lines and how many reply lines carried an actual
+# icmp_seq. "no answer yet" lines contain icmp_seq too and do not count
+# as replies; malformed "bytes from" lines without icmp_seq do not count.
+prober_log_gap_stats() {
+    awk '
+        function reply_seq(line) {
+            if (!match(line, /icmp_seq=[0-9]+/)) return -1
+            return substr(line, RSTART + 9, RLENGTH - 9) + 0
+        }
+        index($0, "bytes from") {
+            seq = reply_seq($0)
+            if (seq < 0) next
+            count++
+            if (count > 1 && seq > prev + 1) {
+                gap = seq - prev - 1
+                if (gap > max) max = gap
+            }
+            prev = seq
+        }
+        END { printf "%d %d\n", max + 0, count + 0 }
+    ' <<<"${1:-}"
+}
+
 prober_max_gap_ms() {
     local tag=${1:?}
-    local max_gap prefix
+    local log max_gap prefix replies
     prefix=$(prober_prefix)
-    max_gap=$(docker exec "$HR" cat "/tmp/${prefix}-prober-${tag}.log" 2>/dev/null \
-        | grep 'bytes from' \
-        | grep -oE 'icmp_seq=[0-9]+' | cut -d= -f2 \
-        | awk 'NR>1 && $1>prev+1 { g=$1-prev-1; if (g>max) max=g } { prev=$1 } END { print max+0 }' || true)
-    echo $(( ${max_gap:-0} * PROBE_INTERVAL_MS ))
+    if ! log=$(docker exec "$HR" cat "/tmp/${prefix}-prober-${tag}.log" 2>/dev/null); then
+        echo "ERROR: prober log /tmp/${prefix}-prober-${tag}.log unreadable" >&2
+        return 1
+    fi
+    read -r max_gap replies <<<"$(prober_log_gap_stats "$log")"
+    if [ "${replies:-0}" -lt 2 ]; then
+        echo "ERROR: prober log /tmp/${prefix}-prober-${tag}.log has ${replies:-0} replies; cannot measure a gap" >&2
+        return 1
+    fi
+    echo $(( max_gap * PROBE_INTERVAL_MS ))
 }
 
 # ---------------------------------------------------------------------------

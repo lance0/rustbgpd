@@ -228,20 +228,21 @@ for mid in $member_ids; do
         member_ips="$member_ips $mip"
     fi
 done
-# Sort + dedupe so we count distinct gateways (one IP shouldn't
-# appear twice in a healthy group; the count check below rules
-# that out).
+# Deduplicate for display, but count raw member IDs and raw resolved
+# gateways too so a duplicated or extra member cannot hide behind the
+# deduped set.
 member_ip_list=$(echo "$member_ips" | tr ' ' '\n' | sort -u | grep -v '^$' || true)
-# `grep -c .` returns 1 on zero matches (and prints `0`); the
-# trailing `|| true` keeps the empty-list path from tripping
-# pipefail.
+read -r -a member_id_array <<<"$member_ids"
+read -r -a member_ip_raw <<<"$member_ips"
 member_ip_count=$(echo "$member_ip_list" | grep -c . || true)
-if [ "$member_ip_count" -eq 2 ] \
+if [ "${#member_id_array[@]}" -eq 2 ] \
+    && [ "${#member_ip_raw[@]}" -eq 2 ] \
+    && [ "$member_ip_count" -eq 2 ] \
     && echo "$member_ip_list" | grep -qw "$PE_A_IP" \
     && echo "$member_ip_list" | grep -qw "$PE_C_IP"; then
     ok "group has exactly 2 members covering pe-a ($PE_A_IP) + pe-c ($PE_C_IP)"
 else
-    fail "group members must be exactly {$PE_A_IP, $PE_C_IP}; got ($member_ip_count distinct): $(echo "$member_ip_list" | tr '\n' ' ')"
+    fail "group must have exactly 2 member IDs resolving to {$PE_A_IP, $PE_C_IP}; got IDs [$member_ids] and gateways [$member_ips]"
 fi
 
 # ---------------------------------------------------------------------------

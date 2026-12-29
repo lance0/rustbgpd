@@ -1270,12 +1270,21 @@ assert_member_scoped_deny() {
     else
         fail "GoBGP missing 100.69.0.0/24"
     fi
-    if rs_ctl rib advertised "$FRR_ADDR" -a ipv4 | grep -F "100.69.0.0/24" >/dev/null; then
+    local frr_adv gobgp_adv
+    if ! frr_adv=$(rs_ctl rib advertised "$FRR_ADDR" -a ipv4); then
+        fail "rbgp rib advertised to FRR query failed"
+        return 1
+    fi
+    if grep -F "100.69.0.0/24" <<<"$frr_adv" >/dev/null; then
         fail "rbgp rib advertised to FRR lists 100.69.0.0/24"
     else
         ok "rbgp rib advertised to FRR agrees: 100.69.0.0/24 absent"
     fi
-    if rs_ctl rib advertised "$GOBGP_ADDR" -a ipv4 | grep -F "100.69.0.0/24" >/dev/null; then
+    if ! gobgp_adv=$(rs_ctl rib advertised "$GOBGP_ADDR" -a ipv4); then
+        fail "rbgp rib advertised to GoBGP query failed"
+        return 1
+    fi
+    if grep -F "100.69.0.0/24" <<<"$gobgp_adv" >/dev/null; then
         ok "rbgp rib advertised to GoBGP agrees: 100.69.0.0/24 present"
     else
         fail "rbgp rib advertised to GoBGP missing 100.69.0.0/24"
