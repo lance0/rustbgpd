@@ -18,6 +18,9 @@ mod departure_history;
 mod grouped_first_page_totals;
 mod grouped_fleet_hold;
 mod held_policy;
+mod registry_history;
+mod registry_oracle;
+mod registry_work;
 mod reserved_refusals;
 #[path = "update_groups_harness.rs"]
 mod update_groups_harness;
@@ -3264,7 +3267,7 @@ async fn content_identical_policy_replace_is_key_stable() {
 
     assert_eq!(query_update_group(&tx, peer).await, "group:1");
     assert_metric(regroups_total(&metrics), 1.0, "regroups_total");
-    // Retired payloads are released; only historical ID metadata grows.
+    // Allocation count advances even though the old key is gone.
     assert_metric(
         gauge_metric_value(&metrics, "bgp_update_group_interned_chains", &[]),
         1.0,
@@ -17784,14 +17787,20 @@ fn optional_eviction_releases_only_its_sole_intern_with_no_waiter_left() {
         // can acquire the same interned policy after preparation has finished.
         let ebgp = peer_v4(Ipv4Addr::new(10, 42, 1, 7));
         let (out, _shared_rx) = mpsc::channel(16);
-        if shared {
-            let mut up = super::lifecycle::test_peer_up(ebgp, 7, out);
-            let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
-                unreachable!()
-            };
-            *export_policy = Some(policy.clone());
-            manager.handle_update(up);
-            assert_ne!(manager.grouped_member_of(ebgp).unwrap(), prepared);
+        let mut up = super::lifecycle::test_peer_up(ebgp, 7, out);
+        let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
+            unreachable!()
+        };
+        *export_policy = Some(policy.clone());
+        manager.handle_update(up);
+        let sibling = manager.grouped_member_of(ebgp).unwrap();
+        assert_ne!(sibling, prepared);
+        if !shared {
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: ebgp,
+                session_id: 7,
+            });
+            assert!(manager.update_groups.group_key(sibling).is_some());
         }
         drop(policy);
         let metric = "bgp_update_group_interned_chains";
@@ -17818,6 +17827,8 @@ fn optional_eviction_releases_only_its_sole_intern_with_no_waiter_left() {
             );
         }
         assert_eq!(weak.upgrade().is_some(), shared);
+        assert_eq!(manager.update_groups.group_key(prepared).is_some(), shared);
+        assert_eq!(manager.update_groups.group_key(sibling).is_some(), shared);
         if shared {
             assert_eq!(
                 manager.compute_update_group_membership(ebgp),

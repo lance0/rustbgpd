@@ -51,8 +51,8 @@ pub(crate) fn count(unit: &'static str, number: usize) {
     });
 }
 
-/// N/G/B/E/C/X, each as (entries or historical slots, scan bound).
-/// The ordered live table map visits its length, not a hash bucket array.
+/// N/G/B/E/C/X, each as (retained entries, scan bound).
+/// Ordered maps visit their length, not a hash bucket array.
 pub(crate) fn input_shape(manager: &RibManager) {
     OBSERVER.with_borrow_mut(|state| {
         if let Some(poll) = &mut state.active {

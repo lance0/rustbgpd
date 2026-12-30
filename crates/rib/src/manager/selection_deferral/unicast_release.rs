@@ -524,7 +524,8 @@ impl RibManager {
         let small = self.unicast_release.jobs.len() == 1
             && self.unicast_release.rejections.len() <= LIMIT
             && self.outbound_peers.len() <= LIMIT
-            && self.update_groups.group_key(LIMIT).is_none()
+            // The bounded ID walks below must cover even sparse live tables.
+            && self.update_groups.allocated_groups() <= LIMIT
             && (0..LIMIT)
                 .filter_map(|gid| self.group_ribs.get(&gid))
                 .all(|group| group.table.len() <= LIMIT)

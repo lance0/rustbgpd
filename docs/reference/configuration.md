@@ -4543,7 +4543,7 @@ fallback reason on its `Update Group` line. Metrics:
 `bgp_update_groups`, `bgp_update_group_members{group}`,
 `bgp_update_group_regroups_total`, `bgp_update_group_fallback_peers`,
 `bgp_update_group_interned_chains` (currently retained policy contents),
-`bgp_update_group_keys` (historical key slots, append-only for the process lifetime),
+`bgp_update_group_keys` (number of group IDs allocated since process start),
 `bgp_update_group_residue_entries` (withdrawal residue held while a
 member is behind; the group's shared list frees once every member has
 caught up or its session ended), and
@@ -4569,10 +4569,11 @@ bounded cause; `bgp_update_group_recovery_entries`,
 expose retained keys, current charge, and peak reservation charge. A healthy
 empty ledger still contributes its fixed header to the byte gauges.
 
-The registry releases compiled policy contents after their final live group
-and transition disappear. Small chain-ID slots and group keys remain as
-historical identity metadata; IDs are never reassigned. A content-equal reload
-keeps a live group's ID, but reinstalling a fully retired policy gets a new ID.
+The registry releases compiled policy contents and their group keys when
+no group or transition needs them. It keeps profiles without an export
+policy for reuse. `bgp_update_group_keys` counts allocations, not stored
+keys. IDs are never reassigned. A content-equal reload keeps a live group's
+ID, but reinstalling a fully retired policy gets a new ID.
 
 To compare two configured peers without depending on process-local `group:N`
 identifiers, query their live memberships directly:
