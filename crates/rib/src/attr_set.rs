@@ -123,8 +123,8 @@ pub struct AttrSet {
     relays_no_advertise: bool,
     // Allocation provenance only, never part of equality or the cached hash.
     export_lifetime: Option<rustbgpd_telemetry::metrics::LiveExportAttrSet>,
-    /// The attribute list's hash, so a sharded intern lookup (shard choice
-    /// plus table probe) and a rehash never walk the list again.
+    /// Mix the list and policy provenance once per edit, not on every
+    /// shard lookup, table probe and rehash.
     hash: u64,
 }
 
@@ -176,16 +176,24 @@ impl AttrSet {
 
     fn build(attrs: Vec<PathAttribute>, relays_no_advertise: bool) -> Arc<Self> {
         let summary = SelectionSummary::compute(&attrs);
-        let hash = content_hash(&attrs);
-        Arc::new(Self {
+        let mut set = Self {
             attrs,
             summary,
             export_policy_med: false,
             export_prepend_len: 0,
             relays_no_advertise,
             export_lifetime: None,
-            hash,
-        })
+            hash: 0,
+        };
+        set.hash = set.identity_hash();
+        Arc::new(set)
+    }
+
+    fn identity_hash(&self) -> u64 {
+        content_hash(&self.attrs)
+            ^ u64::from(self.export_policy_med)
+            ^ (u64::from(self.export_prepend_len) << 1)
+            ^ (u64::from(self.relays_no_advertise) << 9)
     }
 
     /// The cached selection summary.
@@ -203,28 +211,28 @@ impl AttrSet {
             SelectionSummary::compute(&self.attrs),
             "stale attribute selection summary"
         );
-        debug_assert_eq!(self.hash, content_hash(&self.attrs), "stale attribute hash");
+        debug_assert_eq!(self.hash, self.identity_hash(), "stale attribute hash");
     }
 
     /// Edit the attribute list copy-on-write (`Arc::make_mut`) and rebuild
     /// the summary and hash, including if the callback unwinds.
     pub fn edit<R>(this: &mut Arc<Self>, f: impl FnOnce(&mut Vec<PathAttribute>) -> R) -> R {
-        Arc::make_mut(this).edit_attrs(f)
+        Arc::make_mut(this).edit_identity(|set| f(&mut set.attrs))
     }
 
-    fn edit_attrs<R>(&mut self, f: impl FnOnce(&mut Vec<PathAttribute>) -> R) -> R {
+    fn edit_identity<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         struct RebuildSummary<'a>(&'a mut AttrSet);
 
         impl Drop for RebuildSummary<'_> {
             fn drop(&mut self) {
                 self.0.summary = SelectionSummary::compute(&self.0.attrs);
-                self.0.hash = content_hash(&self.0.attrs);
                 self.0.relays_no_advertise &= has_no_advertise(&self.0.attrs);
+                self.0.hash = self.0.identity_hash();
             }
         }
 
         let guard = RebuildSummary(self);
-        f(&mut guard.0.attrs)
+        f(guard.0)
     }
 
     /// Whether the local export policy supplied the MED on this advertisement.
@@ -251,16 +259,16 @@ impl AttrSet {
         this: &mut Arc<Self>,
         mods: &rustbgpd_policy::RouteModifications,
     ) -> Option<rustbgpd_policy::NextHopAction> {
-        Arc::make_mut(this).apply_policy(mods)
+        Arc::make_mut(this).edit_identity(|set| set.apply_policy(mods))
     }
 
-    /// Edit the list as policy asks; a `NO_ADVERTISE` it adds is ours.
+    /// Called inside `edit_identity`; a `NO_ADVERTISE` policy adds is ours.
     fn apply_policy(
         &mut self,
         mods: &rustbgpd_policy::RouteModifications,
     ) -> Option<rustbgpd_policy::NextHopAction> {
         self.relays_no_advertise &= !mods.communities_add.contains(&COMMUNITY_NO_ADVERTISE);
-        self.edit_attrs(|attrs| rustbgpd_policy::apply_modifications(attrs, mods))
+        rustbgpd_policy::apply_modifications(&mut self.attrs, mods)
     }
 
     /// Apply an outbound policy result, retaining the provenance needed at
@@ -290,14 +298,15 @@ impl AttrSet {
         mods: &rustbgpd_policy::RouteModifications,
         export_prepend_len: u8,
     ) -> Option<rustbgpd_policy::NextHopAction> {
-        let set = Arc::make_mut(this);
-        set.export_prepend_len = export_prepend_len;
-        let next_hop = set.apply_policy(mods);
-        set.export_policy_med |= mods.set_med.is_some();
-        if !mods.is_empty() {
-            set.export_lifetime.get_or_insert_default();
-        }
-        next_hop
+        Arc::make_mut(this).edit_identity(|set| {
+            set.export_prepend_len = export_prepend_len;
+            let next_hop = set.apply_policy(mods);
+            set.export_policy_med |= mods.set_med.is_some();
+            if !mods.is_empty() {
+                set.export_lifetime.get_or_insert_default();
+            }
+            next_hop
+        })
     }
 
     /// The attributes other than `NEXT_HOP`, for an encoder that emits the
@@ -357,12 +366,7 @@ impl PartialEq<Vec<PathAttribute>> for AttrSet {
 
 impl std::hash::Hash for AttrSet {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(
-            self.hash
-                ^ u64::from(self.export_policy_med)
-                ^ (u64::from(self.export_prepend_len) << 1)
-                ^ (u64::from(self.relays_no_advertise) << 9),
-        );
+        state.write_u64(self.hash);
     }
 }
 
@@ -469,9 +473,21 @@ mod tests {
             apply(&mut ours, &add(&[COMMUNITY_NO_ADVERTISE]));
             assert_eq!(ours.as_slice(), client.as_slice());
             assert!(!ours.relays_no_advertise());
+            assert_eq!(ours, added);
+            assert!(Arc::ptr_eq(&table.get(&ours).unwrap(), &added));
         }
         let mut removed = Arc::clone(&client);
         AttrSet::edit(&mut removed, Vec::clear);
+        assert_eq!(removed, AttrSet::new(vec![]));
+
+        let mut removed = Arc::clone(&client);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            AttrSet::edit(&mut removed, |attrs| {
+                attrs.clear();
+                panic!("interrupted after removing NO_ADVERTISE");
+            });
+        }));
+        assert!(result.is_err());
         assert_eq!(removed, AttrSet::new(vec![]));
     }
 
