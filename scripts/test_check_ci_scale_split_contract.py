@@ -670,8 +670,8 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("if: matrix.part == 'rib'", "if: matrix.part == 'none'"),
             ("CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.part == 'rib' && '1' || '0' }}", "CARGO_PROFILE_TEST_OPT_LEVEL: '0'"),
             (
+                "- run: cargo test --locked --workspace --doc\n        if: matrix.part == 'rest' && matrix.shard == 1",
                 "- run: cargo test --locked --workspace --doc\n        if: matrix.part == 'rest'",
-                "- run: cargo test --locked --workspace --doc\n        if: matrix.part == 'none'",
             ),
             ("cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation", "true"),
             ("- name: Smoke benchmark targets without dedicated checks\n        run: bash bench/smoke-benches.sh --locked", "- name: Smoke benchmark targets without dedicated checks\n        run: true"),
@@ -761,10 +761,21 @@ class ScaleSplitContractTests(unittest.TestCase):
 
     def test_sharded_jobs_fail_closed(self) -> None:
         # Occurrence 0 is bench_smoke, occurrence 1 is core_tests.
-        self.mutate("        shard: [1, 2]\n", "        shard: [1]\n")
         for occurrence in (0, 1):
             with self.subTest(occurrence=occurrence):
+                self.mutate("        shard: [1, 2]\n", "        shard: [1]\n", occurrence)
                 self.mutate("      fail-fast: false\n      matrix:\n", "      matrix:\n", occurrence)
+        self.mutate("        shard: [1, 2]\n", "        shard: [1, 2]\n        exclude:\n          - {part: rest, shard: 2}\n", 1)
+        self.mutate("--partition slice:${{ matrix.shard }}/2", "--partition slice:1/2")
+        self.mutate('tests="not ($tests)"', 'tests="($tests)"')
+        self.mutate("kind(test) - package(rustbgpctl)", "kind(test)")
+        self.mutate("nextest-junit-${{ matrix.part }}-${{ matrix.shard }}", "nextest-junit-${{ matrix.part }}")
+        self.mutate(
+            "      - name: Build the binaries root tests start through nested Cargo\n"
+            "        if: matrix.part == 'rest' && matrix.shard == 1",
+            "      - name: Build the binaries root tests start through nested Cargo\n"
+            "        if: matrix.part == 'rest' && matrix.shard == 2",
+        )
         sharded = '--shard "${{ matrix.shard }}"'
         cases = (
             # Unsharded, the script would run every target in both shards.
