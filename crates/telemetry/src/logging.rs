@@ -210,7 +210,10 @@ fn build_filter(rust_log: Option<&str>) -> (EnvFilter, Option<String>) {
         Some(value) => {
             let valid: Vec<&str> = value
                 .split(',')
-                .filter(|s| !s.trim().is_empty())
+                // `Directive` finds its delimiters in the trimmed text but
+                // slices the original, so a leading space shifts every part.
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .filter(|s| match s.parse::<Directive>() {
                     Ok(_) => true,
                     Err(e) => {
@@ -589,6 +592,20 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tracing_subscriber::fmt;
+
+    #[test]
+    fn spaces_around_rust_log_directives_are_ignored() {
+        let (filter, warning) =
+            build_filter(Some("info, rustbgpd_rib=debug ,\trustbgpd_bfd=trace"));
+        assert_eq!(warning, None);
+        let filter = filter.to_string();
+        assert!(filter.contains("rustbgpd_rib=debug"), "{filter}");
+        assert!(filter.contains("rustbgpd_bfd=trace"), "{filter}");
+
+        // A multibyte character after the space used to panic at startup.
+        let (_, warning) = build_filter(Some(" \u{e9}="));
+        assert_eq!(warning, None);
+    }
 
     #[test]
     fn init_logging_installs_once_and_refuses_a_second_install() {
