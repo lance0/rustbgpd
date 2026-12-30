@@ -38,6 +38,31 @@ fn local_injection_address_cannot_name_a_neighbor() {
 }
 
 #[test]
+fn unspecified_ipv6_neighbor_rejected_on_load_reload_and_transaction() {
+    let file = NamedTempFile::new().unwrap();
+    let source = tier_authorized_uds_test_config(valid_toml());
+    fs::write(file.path(), &source).unwrap();
+    let prior = AcceptedConfigSnapshot::load(file.path(), None).unwrap();
+    let bindings = &prior.config_ref().policy.dataset_bindings;
+
+    for address in ["::", "0:0:0:0:0:0:0:0"] {
+        let candidate = source.replace("10.0.0.2", address);
+        fs::write(file.path(), &candidate).unwrap();
+        for result in [
+            AcceptedConfigSnapshot::load(file.path(), None).map(drop),
+            AcceptedConfigSnapshot::load_for_reload(file.path(), &prior, bindings).map(drop),
+        ] {
+            let error = result.expect_err("an unspecified address cannot name a peer");
+            assert!(error.contains("unspecified IPv6 address"), "{error}");
+        }
+        assert!(matches!(
+            Config::load_rpc_candidate(&candidate, "transaction", true, None),
+            Err(CandidateLoadError::Invalid(reason)) if reason.contains("unspecified IPv6 address")
+        ));
+    }
+}
+
+#[test]
 fn duplicate_neighbor_address_rejected() {
     let toml_str = format!(
         r#"

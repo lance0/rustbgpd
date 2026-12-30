@@ -1349,13 +1349,15 @@ impl Config {
                         },
                     }
                 })?;
-                if addr == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+                if addr.is_unspecified() {
+                    let reason = match addr {
+                        IpAddr::V4(_) => "0.0.0.0 is reserved for local injection",
+                        IpAddr::V6(_) => ":: is the unspecified IPv6 address",
+                    };
                     return Err(ConfigError::InvalidNeighborConfig {
                         address: neighbor.label(),
                         field: "address".to_string(),
-                        reason:
-                            "0.0.0.0 is reserved for local injection; use the peer's actual address"
-                                .to_string(),
+                        reason: format!("{reason}; use the peer's actual address"),
                     });
                 }
                 // A mapped address can only ever work actively: its passive
