@@ -1878,6 +1878,84 @@ fn adopting_a_prepared_table_preserves_an_unrelated_founders_retirement() {
     }
 }
 
+// Drive the two retirements at their production handoff points. A single
+// dataset swap would invalidate both profiles, so detach an unused batch
+// table first, then invalidate the preparation that shares its policy.
+fn shared_policy_retirement(evict_first: bool) {
+    use crate::loc_rib::TEST_PAGE_ROWS;
+    use crate::manager::distribution::ExportMemo;
+    use crate::manager::tests::local_route_export::allowed_dataset_chain;
+
+    let (policy, _handle) = allowed_dataset_chain(
+        "policy p { term block { if route.prefix in allowed { reject } accept } }",
+        false,
+    );
+    let old = one_row_tag_chain(0xfde8_2101);
+    let mut fixture = mixed_profile_fixture(4, &old, &policy, false);
+    let manager = &mut fixture.manager;
+    let (source, detached) = manager
+        .clean_policy_transition_destination(fixture.ibgp_peers[0], Some(&policy))
+        .unwrap();
+    let table = manager.reload_group_table(source, Some(&policy));
+    assert!(manager.publish_first_group(detached, table).is_none());
+    manager.stage_policy_transition_group_chunk(
+        detached,
+        &[0, 1, 2, 3].map(|i| Prefix::V4(row(i))),
+        &mut ExportMemo::default(),
+    );
+    assert_eq!(manager.group_ribs[&detached].table.len(), 4);
+    let (_, optional) = complete_prestage(manager, fixture.ebgp_peers[0], &policy);
+    assert_ne!(optional, detached);
+    manager.retire_unused_batch_destinations(vec![detached]);
+    manager.reclaim_unused_update_group_policies();
+    assert_eq!(manager.prepared_destination, Some(optional));
+
+    // Below the build threshold the retirement match is the only reason
+    // this registration cannot install a fresh table synchronously.
+    manager.first_group_build_min_routes = usize::MAX;
+    let peer = peer_v4(Ipv4Addr::new(10, 48, 1, 1));
+    let mut writer = super::registry_history::join(manager, peer, 1, None, Some(policy));
+    assert!(manager.registration_waits_for_optional_destination(peer));
+    let page = TEST_PAGE_ROWS.replace(1);
+    assert_eq!(manager.advance_optional_destination_retirement(), 1);
+    assert!(manager.optional_destination_retirement_active());
+    if evict_first {
+        manager.retire_dataset_founders(None);
+        assert_eq!(manager.prepared_destination, None);
+    }
+    while manager.optional_destination_retirement_active() {
+        assert!(manager.registration_waits_for_optional_destination(peer));
+        manager.walk_pending_registrations(false);
+        assert!(manager.pending_initial_registrations.contains(&peer));
+        assert!(writer.is_empty());
+        assert_eq!(manager.advance_optional_destination_retirement(), 1);
+    }
+    TEST_PAGE_ROWS.set(page);
+    assert!(!manager.registration_waits_for_optional_destination(peer));
+    if !evict_first {
+        // This profile was still reusable at its last page. Evict the
+        // remaining owner with no intervening ownership sweep.
+        assert!(manager.update_groups.group_key(detached).is_some());
+        assert!(!manager.claim_registration_slot(None));
+        drain_optional_retirement_bounded(manager);
+    }
+    assert!(manager.update_groups.group_key(detached).is_none());
+    assert!(manager.update_groups.group_key(optional).is_none());
+    manager.walk_pending_registrations(false);
+    assert!(manager.grouped_member_of(peer).unwrap() > optional);
+    assert_eq!(writer.try_recv().map(delivered).unwrap().announce.len(), 4);
+}
+
+#[test]
+fn shared_policy_waits_until_the_detached_profiles_last_page() {
+    shared_policy_retirement(true);
+}
+
+#[test]
+fn shared_policy_eviction_after_the_last_page_releases_both_profiles() {
+    shared_policy_retirement(false);
+}
+
 fn register_mixed_peer(
     manager: &mut RibManager,
     ip: Ipv4Addr,

@@ -581,10 +581,18 @@ impl UpdateGroupRegistry {
     /// Waiting registrations compare the table's profile through its last
     /// retirement page, even after its policy left the intern registry.
     pub(super) fn finish_group_retirement(&mut self, gid: usize) {
-        if let Some(chain) = self.group_key(gid).and_then(|key| key.chain)
-            && !self.chains.contains_key(&chain)
-        {
+        let Some(chain) = self.group_key(gid).and_then(|key| key.chain) else {
+            return;
+        };
+        if !self.chains.contains_key(&chain) {
             self.groups.remove(&gid);
+        } else if let Some(owner) = &mut self.optional_chain_owner
+            && owner.chain == chain
+            && owner.gid != gid
+        {
+            // The last sweep excluded this profile while the table drained.
+            // It is reusable now, but the sole owner can leave before another sweep.
+            owner.other_groups.push(gid);
         }
     }
 }
@@ -6770,12 +6778,14 @@ impl RibManager {
             let Some(chain) = group.key.chain else {
                 continue;
             };
+            // Neither this sweep nor a later optional eviction may drop a
+            // profile that still gates registrations. A declined reload
+            // enters its retirement slot immediately after this sweep.
+            if retiring.contains(&id) || self.reload_destination_matches(id) {
+                continue;
+            }
             if !chains.contains(&chain) {
-                // A declined reload moves from the terminal planner to a
-                // retirement slot immediately after this sweep.
-                if !retiring.contains(&id) && !self.reload_destination_matches(id) {
-                    retired.push(id);
-                }
+                retired.push(id);
             } else if let Some(owner) = &mut owner
                 && chain == owner.chain
                 && id != owner.gid
