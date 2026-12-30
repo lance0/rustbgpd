@@ -642,6 +642,8 @@ async fn presence_create_preserves_raw_inheritance_over_disk_actor_and_reload() 
 #[tokio::test(start_paused = true)]
 async fn add_neighbor_rejects_unspecified_addresses_without_mutation() {
     let mut rig = PersistenceRig::start();
+    let original = rig.peer(PersistenceRig::PEER).await.unwrap();
+    assert_eq!(original.state, SessionState::Established);
     let config_before = rig.config_bytes();
     let history_before = rig.session_history().await;
 
@@ -649,7 +651,16 @@ async fn add_neighbor_rejects_unspecified_addresses_without_mutation() {
         let error = rig.add_neighbor(address, 65009).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
         assert!(error.message().contains("peer's actual address"), "{error}");
-        assert!(rig.peer(address).await.is_none());
+        let peers = rig.list_peers().await;
+        let [peer] = peers.as_slice() else {
+            panic!("expected only the original live peer after refusing {address}");
+        };
+        assert_eq!(peer.address, original.address, "{address}");
+        assert_eq!(
+            observable_session(peer),
+            observable_session(&original),
+            "{address}"
+        );
         assert_eq!(rig.config_bytes(), config_before);
         assert_eq!(rig.session_history().await, history_before);
     }

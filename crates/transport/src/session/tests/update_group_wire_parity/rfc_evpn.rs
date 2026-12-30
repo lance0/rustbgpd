@@ -214,6 +214,76 @@ async fn rfc_rule_evpn_zero_label_overlay_indices() {
     run.finish().await;
 }
 
+/// RFC 8214 §4: a single-homed VPWS per-EVI route has an all-zero ESI.
+#[tokio::test]
+async fn zero_esi_per_evi_on_the_wire() {
+    let mut run = reflector().await;
+    let ad = nlri(1, &[&[0; 10], &100_u32.to_be_bytes(), &[0, 0x06, 0x41]]);
+    for update in [reach(&ad, &[], false), unreach(&ad)] {
+        run.receivers[0].session.process_update(update).await;
+        run.settle().await;
+    }
+    let output = run.finish().await;
+    let client = trace(&output.frames[&B]);
+    assert_eq!(client.events.len(), 1);
+    let events = &client.events[&nlri_key((25, 70), &ad)];
+    let [(received, Some(_)), (_, None)] = events.as_slice() else {
+        panic!("expected an announcement and its withdrawal: {events:?}");
+    };
+    assert_eq!(received, &ad);
+}
+
+/// RFC 9135 §9.1.1: the zero-length MAC has no usable key. Treat-as-withdraw
+/// applies to its sibling, not to the existing 48-bit MAC with the same bytes.
+#[tokio::test]
+async fn zero_mac_sibling_on_the_wire() {
+    let mut run = reflector().await;
+    let mac = |len, last| {
+        nlri(
+            2,
+            &[
+                &[0; 10],
+                &[0; 4],
+                &[len, 2, 1, 2, 3, 4, last, 0],
+                &[0, 0x06, 0x41],
+            ],
+        )
+    };
+    let original = mac(48, 5);
+    let sibling = mac(48, 6);
+    let mut client = WireTrace::default();
+    for (update, remaining) in [
+        (
+            reach(&[original.as_slice(), &sibling].concat(), &[], false),
+            2,
+        ),
+        (reach(&[mac(0, 5), sibling.clone()].concat(), &[], false), 1),
+        (unreach(&original), 0),
+    ] {
+        run.receivers[0].session.process_update(update).await;
+        assert_eq!(
+            run.receivers[0].session.fsm.state(),
+            SessionState::Established
+        );
+        run.settle().await;
+        let frames = run.receivers[1].collect_wire().await;
+        decode_updates(&mut client, &frames, |_, _, _| {});
+        assert_eq!(client.state.len(), remaining, "{client:?}");
+        if remaining == 1 {
+            assert!(client.state.contains_key(&nlri_key((25, 70), &original)));
+        }
+    }
+    assert_eq!(client.events.len(), 2);
+    for route in [&original, &sibling] {
+        let events = &client.events[&nlri_key((25, 70), route)];
+        assert!(
+            matches!(events.as_slice(), [(_, Some(_)), (_, None)]),
+            "{events:?}"
+        );
+    }
+    run.finish().await;
+}
+
 #[tokio::test]
 async fn rfc_rule_evpn_per_es_label_and_encapsulation() {
     let mut run = reflector().await;

@@ -1179,6 +1179,88 @@ async fn wire_parity_trace_detects_attribute_and_eor_perturbations() {
     assert_ne!(trace(&early), baseline, "premature EoR undetected");
 }
 
+/// Stripping a source's `NO_ADVERTISE` cannot make it eligible. An ordinary
+/// marker on both candidates proves the stripping policy actually ran.
+#[tokio::test]
+async fn no_advertise_runner_up_on_the_wire() {
+    const MARKER: u32 = 0xfde8_0099;
+    const STOP: u32 = rustbgpd_wire::COMMUNITY_NO_ADVERTISE;
+    const TRANSPARENT: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 14);
+
+    let mut run = Run::start(false);
+    for (addr, asn) in [(A, 64496), (B, 64497), (C, 64498), (TRANSPARENT, 64499)] {
+        let mut peer = PeerConfig::new(LOCAL_ASN, asn, CLUSTER_ID);
+        peer.families = vec![(Afi::Ipv4, Safi::Unicast)];
+        let mut config = TransportConfig::new(peer, SocketAddr::new(addr.into(), 179));
+        config.route_server_client = true;
+        config.per_client_best = true;
+        config.interpret_rfc1997 = addr == C;
+        let mut permit = retention_statement(None, PolicyAction::Permit);
+        if addr == C {
+            permit.modifications.communities_remove = vec![STOP, MARKER];
+        }
+        let policy = PolicyChain::new(vec![Policy {
+            entries: vec![permit],
+            default_action: PolicyAction::Deny,
+        }]);
+        run.establish(addr, config, policy).await;
+    }
+
+    // A wins on path length. Its replacement changes only the communities.
+    let announce = |hop, path, communities| {
+        UpdateMessage::build(
+            &[Ipv4NlriEntry {
+                prefix: v4_prefix(99),
+                path_id: 0,
+            }],
+            &[],
+            &[
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(path)],
+                }),
+                PathAttribute::NextHop(hop),
+                PathAttribute::Communities(communities),
+            ],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )
+    };
+    for (index, update) in [
+        (0, announce(A, vec![64496], vec![MARKER])),
+        (1, announce(B, vec![64497, 64497], vec![MARKER])),
+        (0, announce(A, vec![64496], vec![MARKER, STOP])),
+    ] {
+        run.receivers[index].session.process_update(update).await;
+        run.settle().await;
+    }
+
+    let output = run.finish().await;
+    for (peer, next, transparent) in [(C, B, false), (TRANSPARENT, A, true)] {
+        let client = trace(&output.frames[&peer]);
+        let events = &client.events[&nlri_key((1, 1), &[24, 10, 200, 99])];
+        let [(_, Some(initial)), (_, Some(replacement))] = events.as_slice() else {
+            panic!("{peer}: expected an implicit replacement without withdrawal: {events:?}");
+        };
+        for (attrs, hop, tagged) in [(initial, A, false), (replacement, next, transparent)] {
+            let attrs =
+                rustbgpd_wire::attribute::decode_path_attributes(&attrs.0, true, &[]).unwrap();
+            assert!(
+                attrs.contains(&PathAttribute::NextHop(hop)),
+                "{peer}: {attrs:?}"
+            );
+            let has = |tag| {
+                attrs
+                    .iter()
+                    .any(|attr| attr.communities().is_some_and(|v| v.contains(&tag)))
+            };
+            assert_eq!(has(MARKER), transparent, "{peer}: {attrs:?}");
+            assert_eq!(has(STOP), tagged, "{peer}: {attrs:?}");
+        }
+    }
+}
+
 mod forced_hold;
 mod initial_replay;
 mod joined_pages;
