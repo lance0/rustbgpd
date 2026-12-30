@@ -261,6 +261,8 @@ impl Reservation {
     /// Take over `other`'s charge, which must come from the same budget.
     pub(crate) fn absorb(&mut self, mut other: Self) {
         debug_assert!(Arc::ptr_eq(&self.budget, &other.budget));
+        let generation = |r: &Self| r.cache.as_ref().map(Arc::as_ptr);
+        debug_assert_eq!(generation(self), generation(&other));
         self.records += std::mem::take(&mut other.records);
         self.withdrawn += std::mem::take(&mut other.withdrawn);
     }

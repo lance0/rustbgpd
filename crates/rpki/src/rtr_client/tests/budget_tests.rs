@@ -11,6 +11,49 @@ async fn three_cache_churn_then_reset_fits_record_budget() {
     }
 }
 
+#[tokio::test]
+async fn queued_full_refund_cannot_change_a_newer_full_table() {
+    let addr = "127.0.0.1:3323".parse().unwrap();
+    let (attachment, updates, _queries) = CacheInventoryAttachment::new([addr]);
+    let budget = RecordBudget::new(4);
+    let mut client = zero_retry_client(addr, updates).with_record_limits(3, Arc::clone(&budget));
+    let (tx, mut tables) = mpsc::channel(2);
+    let manager = VrpManager::new(attachment, tx);
+
+    // Don't start the manager until both full tables are queued.
+    for (serial, hosts, total) in [(1, &[1, 1, 2][..], 3), (2, &[3][..], 4)] {
+        let response = host_prefixes_and_end_of_data(serial, hosts);
+        fetch_direct(&mut client, &response, QueryKind::Reset)
+            .await
+            .unwrap();
+        assert_eq!(client.held_records.load(Ordering::Acquire), hosts.len());
+        assert_eq!(budget.used(), total);
+        assert!(tables.is_empty());
+    }
+
+    // Sample at each commit, before the manager can take the next update.
+    let current = Arc::clone(&client.held_records);
+    let shared = Arc::clone(&budget);
+    let (tx, mut commits) = mpsc::unbounded_channel();
+    let manager = manager.with_record_observer(move |_, row, _| {
+        let live = row.unwrap().vrp_v4_count;
+        tx.send((current.load(Ordering::Acquire), shared.used(), live))
+            .unwrap();
+    });
+    drop(client);
+    manager.run().await;
+
+    // Deduplication refunds one old record, then replacement releases two.
+    for expected in [(1, 3, 2), (1, 1, 1)] {
+        assert_eq!(commits.try_recv().unwrap(), expected);
+        assert_eq!(
+            tables.try_recv().unwrap().vrps.unwrap().table.len(),
+            expected.2
+        );
+    }
+    assert_eq!(budget.used(), 0);
+}
+
 async fn scenario(version: u8) {
     let mut listeners = Vec::new();
     for _ in 0..3 {
