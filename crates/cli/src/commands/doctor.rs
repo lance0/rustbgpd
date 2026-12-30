@@ -2934,9 +2934,14 @@ fn host_ipv6_is_local(connection: Option<&Connection>, daemon_address: &str) -> 
     let Some(process) = connection.local_process() else {
         return false;
     };
+    shares_network_namespace(process.pid) && connection.local_process() == Some(process)
+}
+
+#[cfg(target_os = "linux")]
+fn shares_network_namespace(pid: impl std::fmt::Display) -> bool {
     let local = fs::read_link("/proc/self/ns/net");
-    let daemon = fs::read_link(format!("/proc/{}/ns/net", process.pid));
-    let shared = match (local, daemon) {
+    let daemon = fs::read_link(format!("/proc/{}/ns/net", pid));
+    match (local, daemon) {
         (Ok(local), Ok(daemon)) => local == daemon,
         (Ok(_), Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             use std::os::unix::fs::MetadataExt as _;
@@ -2944,12 +2949,11 @@ fn host_ipv6_is_local(connection: Option<&Connection>, daemon_address: &str) -> 
             // Linux can deny access to another user's namespace link even for
             // socket group members. The net/dev inode belongs to the network namespace.
             let local = fs::metadata("/proc/self/net/dev");
-            let daemon = fs::metadata(format!("/proc/{}/net/dev", process.pid));
+            let daemon = fs::metadata(format!("/proc/{}/net/dev", pid));
             matches!((local, daemon), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
         }
         _ => false,
-    };
-    shared && connection.local_process() == Some(process)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -12744,6 +12748,23 @@ paths = ["x"]
             listener_probe_summary(neither_family, false, false).status,
             CheckStatus::Fail
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_namespace_check_works_when_the_link_is_denied() {
+        assert!(shares_network_namespace(std::process::id()));
+        assert!(!shares_network_namespace(u32::MAX));
+
+        // Without root, another user's namespace link is denied. Init runs as
+        // root, so an unprivileged test run takes the fallback. Skip it when
+        // the tests run in a network namespace of their own.
+        let denied = fs::read_link("/proc/1/ns/net")
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+        let interfaces = |pid: &str| fs::read_to_string(format!("/proc/{pid}/net/if_inet6"));
+        if denied && interfaces("1").ok() == interfaces("self").ok() {
+            assert!(shares_network_namespace(1));
+        }
     }
 
     #[tokio::test]
