@@ -419,7 +419,12 @@ fn missing_field_label(source: &str, span: Range<usize>, message: &str) -> Optio
         return Some(message.to_string());
     }
     let table = owner_at(source, span.start)?;
-    Some(format!("missing field `{field}` in {table}"))
+    let hint = if field == "router_id" && table == "[global]" {
+        "; use a nonzero dotted quad even on an IPv6-only host"
+    } else {
+        ""
+    };
+    Some(format!("missing field `{field}` in {table}{hint}"))
 }
 
 /// Name the duplicated key or table.
@@ -1798,11 +1803,16 @@ runtime_state_dir = \"/tmp/state\"
 log_format = \"json\"
 ";
 
-        let cases: [(&str, String, &[&str]); 12] = [
+        let cases: [(&str, String, &[&str]); 13] = [
             (
                 "missing required field",
                 "[global]\nasn = 65001\nlisten_port = 179\n".to_string(),
                 &["missing field `router_id`", "[global]"],
+            ),
+            (
+                "unbracketed IPv6 metrics address",
+                authorized(&(base.to_string() + "prometheus_addr = \"::1:9179\"\n")),
+                &["prometheus_addr", "127.0.0.1:9179", "[::1]:9179"],
             ),
             (
                 "wrong type",
@@ -1978,6 +1988,8 @@ log_format = \"json\"
     #[test]
     fn a_parse_error_names_only_the_table_at_fault() {
         let mut wrong = Vec::new();
+        let missing_router_id = "^ missing field `router_id` in [global]; \
+                                 use a nonzero dotted quad even on an IPv6-only host";
         for (source, expected) in [
             (
                 "[security.grpc]\nenforcement = \"tier\"\n",
@@ -1987,14 +1999,8 @@ log_format = \"json\"
                 "[global.telemetry]\nlog_format = \"json\"\n",
                 "^ missing field `asn`",
             ),
-            (
-                "[global]\nasn = 1\n",
-                "^ missing field `router_id` in [global]",
-            ),
-            (
-                "global = { asn = 1 }\n",
-                "^ missing field `router_id` in [global]",
-            ),
+            ("[global]\nasn = 1\n", missing_router_id),
+            ("global = { asn = 1 }\n", missing_router_id),
             (
                 "neighbors = [\n  { address = \"10.0.0.2\" },\n]\n",
                 "^ missing field `remote_asn` in [[neighbors]]",

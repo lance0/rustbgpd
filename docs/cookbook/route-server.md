@@ -56,8 +56,11 @@ The starter already rejects ASPA-invalid paths. For observation first,
 [remove that one policy from the chain](#mark-then-reject-aspa-invalid-paths)
 before starting.
 
-Edit `rs.toml` for your ASN, router ID, RTR cache, and member addresses. Run
-the daemon in one terminal as the deployment guide's `rustbgpd` service user
+Edit `rs.toml` for your ASN, router ID, RTR cache, and member addresses.
+On an [IPv6-only host](../how-to/deployment.md#run-on-an-ipv6-only-host),
+adjust the metrics listener too.
+
+Run the daemon in one terminal as the deployment guide's `rustbgpd` service user
 with a writable state directory and permission for port 179 (see
 [deployment](../how-to/deployment.md#systemd)), or for a non-root local lab
 add a writable state directory and change the listener port before starting,

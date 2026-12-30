@@ -1961,19 +1961,35 @@ For unicast and EVPN reflection, it preserves an existing originator ID
 or supplies the originating peer's BGP identifier. You don't configure
 an originator address.
 
-Use bare IPv6 addresses for neighbors and brackets for socket addresses,
-for example `prometheus_addr = "[::1]:9179"`. The package starter file
-uses `127.0.0.1:9179`. Without IPv4 loopback that bind fails and the
-daemon exits. `rustbgpd --check --strict config.toml` validates the
-address syntax but doesn't bind it. Update the scrape target too. For a
-remote scraper, use the daemon's private IPv6 address instead of loopback.
+Use bare IPv6 addresses for neighbors and `listen_addresses`; add brackets
+when you include a port, as in `[::1]:9179`.
+
+For local scrapes, change `prometheus_addr = "127.0.0.1:9179"` to
+`prometheus_addr = "[::1]:9179"` in the package starter, the `lab` and
+`route-server` profiles from `rustbgpd --init-config`, or any
+`examples/*/config.toml` that sets it.
+Without IPv4 loopback the original bind fails and the daemon exits.
+`rustbgpd --check --strict config.toml` validates the address syntax but
+doesn't bind it.
+The `edge` profile starts on Linux with `0.0.0.0:9179`, but you can't
+scrape it over IPv6. For remote scrapes, bind to the daemon's private
+IPv6 address instead of loopback. Update the scrape target too.
 
 The default local `rbgp` socket needs neither IP family. For remote
 access use an endpoint such as `https://[2001:db8::17]:50051` with
 [client credentials](../../crates/cli/README.md#connection-and-authentication).
-For a link-local endpoint such as `https://[fe80::17%eth0]:50051`, name
-the interface on the client and pass `--tls-server-name` with the
-certificate's DNS name or bare IP address, without the zone.
+
+For link-local gRPC, set `address = "[::]:50051"` in
+`[global.telemetry.grpc_tcp]`. The server doesn't accept an interface
+name such as `%eth0` in the bind address. This wildcard listens on every
+IPv6 address, so require client certificates and restrict access with a
+firewall.
+
+On the client, include the outgoing interface in the endpoint, for
+example `https://[fe80::17%eth0]:50051`.
+`rbgp` drops the zone when it checks the certificate. If the certificate
+lists `fe80::17` as an IP address, you don't need `--tls-server-name`.
+To verify a DNS name instead, pass it with `--tls-server-name`.
 
 IPv6 transport doesn't restrict the routes a session carries. To exchange
 IPv4 routes with IPv6 next hops (RFC 8950), enable both `ipv4_unicast`

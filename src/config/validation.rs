@@ -1069,7 +1069,9 @@ impl Config {
             addr.parse::<SocketAddr>()
                 .map_err(|e| ConfigError::InvalidPrometheusAddr {
                     value: addr.clone(),
-                    reason: format!("{e}; expected an IP:port address such as 127.0.0.1:9179"),
+                    reason: format!(
+                        "{e}; expected an IP:port address such as 127.0.0.1:9179 or [::1]:9179"
+                    ),
                 })?;
         }
 
