@@ -640,6 +640,22 @@ async fn presence_create_preserves_raw_inheritance_over_disk_actor_and_reload() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn add_neighbor_rejects_unspecified_addresses_without_mutation() {
+    let mut rig = PersistenceRig::start();
+    let config_before = rig.config_bytes();
+    let history_before = rig.session_history().await;
+
+    for address in ["0.0.0.0", "::", "0:0:0:0:0:0:0:0"] {
+        let error = rig.add_neighbor(address, 65009).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        assert!(error.message().contains("peer's actual address"), "{error}");
+        assert!(rig.peer(address).await.is_none());
+        assert_eq!(rig.config_bytes(), config_before);
+        assert_eq!(rig.session_history().await, history_before);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn presence_create_rejections_leave_no_disk_history_or_live_half_state() {
     let mut rig = PersistenceRig::start();
     let config_before = rig.config_bytes();

@@ -53,6 +53,7 @@
   ```
 - For gRPC tokens, use one line of printable ASCII. The daemon and clients
   also allow tabs.
+- Replace `::` in `[[neighbors]].address` with the peer's IPv6 address.
 - If you enable `honor_blackhole`, remove 8 (Communities) from
   `discard_path_attributes`, including in peer groups. The daemon now
   rejects this combination.

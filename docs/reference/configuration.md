@@ -1215,7 +1215,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 
 | Field                  | Type     | Required | Default | Description                                      |
 |------------------------|----------|----------|---------|--------------------------------------------------|
-| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). `0.0.0.0` is reserved for local injection. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
+| `address`              | string   | yes, unless interface-only | -- | Peer IP address (IPv4 or IPv6). Neither `0.0.0.0` (reserved for local injection) nor `::` is a valid peer address. Omit it only together with `interface` for an [interface-only neighbor](#interface-only-neighbors) |
 | `interface`            | string   | IPv6 link-local only | -- | Interface name for `fe80::/10` / unnumbered peers |
 | `remote_asn`           | non-zero u32 or string | yes | --      | Peer's autonomous system number, or `"external"` (any ASN except `global.asn`) or `"internal"` (`global.asn`). Both string forms check the peer's OPEN against the running local ASN. A change to `global.asn` takes effect only after restart, even for neighbors added on reload |
 | `description`          | string   | no       | --      | Human-readable label (used in logs; defaults to address if absent) |
@@ -8482,7 +8482,7 @@ quoting it:
 | `router_id` must be a valid IPv4 dotted quad and must not be `0.0.0.0` | `invalid router_id` |
 | `listen_addresses`, when present, must be non-empty, carry at most one address per family, and list only usable unicast endpoints (unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, and IPv6 link-local are rejected) | `invalid global.listen_addresses` |
 | With explicit `listen_addresses`, every `[[neighbors]]` address and `[[dynamic_neighbors]]` prefix must use a listed family, and scoped IPv6 link-local peers and ranges are not supported | `invalid global.listen_addresses` |
-| Each `address` in `[[neighbors]]` must be a valid IP address (IPv4 or IPv6) | `invalid neighbor address` |
+| Each `address` in `[[neighbors]]` must be an IPv4 or IPv6 address other than `0.0.0.0` or `::` | `invalid neighbor address` / `use the peer's actual address` |
 | IPv4-mapped IPv6 `[[neighbors]]` addresses and `[[dynamic_neighbors]]` effective prefixes (prefix length >= 96 in `::ffff:0:0/96`) are rejected; write the IPv4 form instead | `IPv4-mapped IPv6 address ... is not usable as a neighbor; use the IPv4 form` / `IPv4-mapped IPv6 prefix ... is not usable; use the IPv4 form` |
 | A host-length (`/32` or `/128`) `[[dynamic_neighbors]]` range must not equal a static `[[neighbors]]` address (its kernel key would shadow the neighbor) | `is a host address already owned by static neighbor` |
 | A `[[dynamic_neighbors]]` range carrying TCP-AO or peer-group MD5 must not intersect `fe80::/10` while any interface-only neighbor is configured | `carries TCP-AO and intersects fe80::/10` / `requires MD5 via peer_group ... intersects fe80::/10` |
