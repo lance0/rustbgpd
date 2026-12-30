@@ -85,15 +85,13 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
         primary
             .try_send(test_routes_received(before.peer, vec![before.clone()]))
             .unwrap();
-        assert!(
-            manager.drain_ready_updates().await,
-            "the unrelated EoR was held"
-        );
-        assert!(
-            manager.drain_ready_updates().await,
-            "the marker waited behind the EoR"
-        );
-        drain_route_chunks(&mut manager);
+        // The marker can pass this other session's EoR. Finish its route
+        // chunk whichever admission it wins, before queuing the policy.
+        for _ in 0..2 {
+            assert!(manager.drain_ready_updates().await, "EoR or marker held");
+            drain_route_chunks(&mut manager);
+        }
+        assert_eq!(manager.primary_backlog(), 0);
         for receiver in &mut receivers {
             assert_marker(receiver, &before, 1);
         }
@@ -151,6 +149,92 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
         assert_marker(&mut receivers[0], &after, 0);
         assert_marker(&mut receivers[1], &after, 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_prepare_allows_unicast_past_a_wide_vpn_head() {
+    Box::pin(check_wide_vpn_head(false)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_prepare_then_apply_keeps_unicast_behind_a_wide_vpn_head() {
+    Box::pin(check_wide_vpn_head(true)).await;
+}
+
+/// The VPN head is too large for the small-head shortcut, even on its old
+/// definition. Only the retained intents differ between these two orders.
+async fn check_wide_vpn_head(apply: bool) {
+    use crate::manager::parked_primaries::OVERTAKE_ROWS;
+
+    let (mut manager, peers, mut receivers) = rs_fixture(2, 4);
+    let vpn = Ipv4Addr::new(192, 0, 2, 99);
+    register_test_peer(&mut manager, peer_v4(vpn), 0);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    commit_fenced(&mut manager, &peers, &new);
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    let (reply, prepared) = oneshot::channel();
+    tx.try_send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
+        peer: peers[0],
+        export_policy: Some(one_prefix_chain(0xFDE8_2101)),
+        reply,
+    })
+    .unwrap();
+    assert!(manager.drain_ready_updates().await);
+    assert!(manager.source_retirement_holds_policy());
+    let marker = source_route(42, 100, false);
+    let (reply, applied) = oneshot::channel();
+    if apply {
+        tx.try_send(RibUpdate::ApplyPacedExportPolicies {
+            replacements: vec![PeerExportPolicyReplacement {
+                original_registration: None,
+                peer: peers[0],
+                export_policy: Some(deny_chain(fixture_prefix(42))),
+            }],
+            cost: None,
+            reply,
+        })
+        .unwrap();
+        assert!(manager.drain_ready_updates().await);
+        assert_eq!(manager.first_group_deferred_intents.len(), 2);
+    }
+    tx.try_send(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(vpn),
+        session_id: 0,
+        announced: (0..=u8::try_from(OVERTAKE_ROWS).unwrap())
+            .map(|i| make_vpn_rib_route(vpn, i, 100, 100))
+            .collect(),
+        withdrawn: vec![],
+    })
+    .unwrap();
+    tx.try_send(test_routes_received(marker.peer, vec![marker.clone()]))
+        .unwrap();
+
+    assert_eq!(manager.drain_ready_updates().await, !apply);
+    drain_route_chunks(&mut manager);
+    assert!(manager.transition_source_retiring().is_some());
+    assert_eq!(manager.loc_rib.vpn_len(), 0);
+    if apply {
+        // Even reading ahead would take the marker out of its mailbox.
+        assert_eq!(manager.rx.len(), 1);
+    }
+    for receiver in &mut receivers {
+        assert_marker(receiver, &marker, usize::from(!apply));
+    }
+    drop(tx);
+    let end = Box::pin(manager.run_actor()).await;
+    assert_eq!(end.loc_rib.vpn_len(), OVERTAKE_ROWS + 1);
+    if apply {
+        // The effective replacement discards the unfinished preparation.
+        assert_eq!(applied.await.unwrap().unwrap().applied, 1);
+        assert!(prepared.await.is_err());
+    } else {
+        prepared.await.unwrap().unwrap();
+    }
+    assert_marker(&mut receivers[0], &marker, 0);
+    assert_marker(&mut receivers[1], &marker, usize::from(apply));
 }
 
 // Poll the real actor once at a time. Record both the RIB's selected marker

@@ -514,6 +514,69 @@ async fn queued_routes_of_other_families_do_not_hold_a_small_update_for_a_depart
     }
 }
 
+/// A refresh answer is many small UPDATEs, not one large one. The first
+/// withdrawal is the handshake: only then queue the replies and the marker.
+/// Keep the preparation's reply open throughout, with no timeout to free it.
+#[tokio::test(start_paused = true)]
+async fn small_refresh_replies_do_not_delay_unrelated_unicast_until_departure_finishes() {
+    const REPLIER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 99);
+    let mut results = Vec::new();
+    for (vpn, replies) in [(true, 0), (true, 64), (false, 64)] {
+        let rows = 4 * ROWS;
+        let (_, mut manager, mut receivers, _source) = fixture(Shape::Grouped, 8, rows);
+        let (tx, rx) = mpsc::channel(128);
+        manager.rx = rx;
+        register_test_peer(&mut manager, peer_v4(REPLIER), 0);
+        let (reply, mut prepared) = oneshot::channel();
+        let policy = super::super::update_groups::community_chain(0xFDE8_2102);
+        manager.begin_destination_prestage(
+            peer_v4(Ipv4Addr::new(192, 0, 2, 1)),
+            Some(&policy),
+            reply,
+        );
+        assert!(manager.pending_destination_prestage.is_some());
+        manager.handle_update(down(SOURCE));
+        while receivers[0].is_empty() {
+            assert!(manager.source_departure.is_some());
+            manager.poll_source_departure_turn();
+        }
+        let mut stream = vec![delivered(receivers[0].try_recv().unwrap())];
+        assert!(stream[0].unicast_withdrawals().next().is_some());
+        assert!(manager.source_departure.is_some());
+        let budget = crate::ingest_budget::IngestBudget::new();
+        for i in 0..replies {
+            let update = if vpn {
+                RibUpdate::VpnRoutesReceived {
+                    peer: peer_v4(REPLIER),
+                    session_id: 0,
+                    announced: vec![make_vpn_rib_route(REPLIER, i, 100, 100)],
+                    withdrawn: vec![],
+                }
+            } else {
+                evpn_update(REPLIER, 0, vec![mac(REPLIER, u32::from(i))])
+            };
+            tx.try_send(update.metered(&budget)).unwrap();
+        }
+        tx.try_send(announce(OTHER, probe_prefix())).unwrap();
+        drop(tx);
+        let end = Box::pin(manager.run_actor()).await;
+        prepared.try_recv().unwrap().unwrap();
+        assert_eq!(budget.unfinished(), 0);
+        assert_eq!(
+            end.loc_rib.vpn_len() + end.loc_rib.evpn_len(),
+            usize::from(replies)
+        );
+        stream.extend(std::iter::from_fn(|| {
+            receivers[0].try_recv().ok().map(delivered)
+        }));
+        results.push(assert_departed(&stream, Shape::Grouped, rows));
+    }
+    assert_eq!(
+        results, [true; 3],
+        "marker before last withdrawal: bare, VPN, EVPN"
+    );
+}
+
 /// A query behind the departure sees the whole of it, although routes of
 /// another source passed the query's own wait.
 #[tokio::test(start_paused = true)]
