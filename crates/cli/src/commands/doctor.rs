@@ -12757,12 +12757,18 @@ paths = ["x"]
         assert!(!shares_network_namespace(u32::MAX));
 
         // Without root, another user's namespace link is denied. Init runs as
-        // root, so an unprivileged test run takes the fallback. Skip it when
-        // the tests run in a network namespace of their own.
+        // root, so an unprivileged test run takes the fallback. Run the
+        // assertion only when both processes see the same net/dev inode.
+        use std::os::unix::fs::MetadataExt as _;
         let denied = fs::read_link("/proc/1/ns/net")
             .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
-        let interfaces = |pid: &str| fs::read_to_string(format!("/proc/{pid}/net/if_inet6"));
-        if denied && interfaces("1").ok() == interfaces("self").ok() {
+        let netdev = |pid: &str| fs::metadata(format!("/proc/{pid}/net/dev")).ok();
+        let same_namespace = matches!(
+            (netdev("self"), netdev("1")),
+            (Some(local), Some(daemon))
+                if (local.dev(), local.ino()) == (daemon.dev(), daemon.ino())
+        );
+        if denied && same_namespace {
             assert!(shares_network_namespace(1));
         }
     }

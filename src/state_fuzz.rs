@@ -425,8 +425,19 @@ pub fn check_commit_confirm_v3_resealed(
         Ok(Some(_reverted)) => {
             let after = std::fs::read(&config_path)
                 .map_err(|e| format!("read restored config.toml: {e}"))?;
-            if !with_undo_match && after != raw_prior_bytes {
-                return Err("boot_revert_check accepted without restoring raw prior bytes".into());
+            let (expected, mismatch) = if with_undo_match {
+                (
+                    candidate_bytes,
+                    "boot_revert_check accepted but did not retain the candidate on undo_sha256 match",
+                )
+            } else {
+                (
+                    raw_prior_bytes,
+                    "boot_revert_check accepted without restoring raw prior bytes",
+                )
+            };
+            if after != expected {
+                return Err(mismatch.into());
             }
             if identity.locator_path().exists() {
                 return Err("boot_revert_check accepted but left locator behind".into());

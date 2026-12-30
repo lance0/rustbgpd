@@ -64,7 +64,10 @@ fn check_raw_decompression(payload: &[u8], cap: u64) {
                     "decompressed output {} exceeded cap {cap}",
                     actual.len()
                 );
-                assert_eq!(actual, ref_out, "decompressed bytes disagreed with reference");
+                assert_eq!(
+                    actual, ref_out,
+                    "decompressed bytes disagreed with reference"
+                );
                 if let Ok(mut reader) = SnapshotReader::new(&actual) {
                     while reader.next().is_some() {}
                 }
@@ -126,7 +129,10 @@ struct RecordedRow {
     bytes: Vec<u8>,
 }
 
-fn drain_messages(bytes: Vec<u8>, max_records: usize) -> (Vec<RecordedRow>, u64, u64, Option<String>) {
+fn drain_messages(
+    bytes: Vec<u8>,
+    max_records: usize,
+) -> (Vec<RecordedRow>, u64, u64, Option<String>) {
     let Ok(mut reader) = MessageReader::from_buf_read(Cursor::new(bytes)) else {
         return (Vec::new(), 0, 0, Some("open failed".to_string()));
     };
