@@ -26,6 +26,16 @@ const HANDSHAKE_PREFIX: &str = concat!(
 
 const SENTINEL_PING: &str = r#"{"jsonrpc":"2.0","id":"__fuzz_ping","method":"ping"}"#;
 
+/// Pick a request id that does not occur in `payload`, so a client request in
+/// the fuzz input cannot impersonate the sentinel.
+fn sentinel_id(payload: &[u8], base: &str) -> String {
+    let mut id = base.to_string();
+    while payload.windows(id.len()).any(|w| w == id.as_bytes()) {
+        id.push('_');
+    }
+    id
+}
+
 #[derive(Clone)]
 struct SharedWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -249,24 +259,28 @@ pub fn fuzz_mcp_jsonrpc(data: &[u8]) {
     };
     let prepend_handshake = flags & 1 != 0;
     let max_line_length = if flags & 2 != 0 { 256 } else { 4096 };
+    let init_id = sentinel_id(payload, "__fuzz_init");
+    let ping_id = sentinel_id(payload, "__fuzz_ping");
+    let handshake = HANDSHAKE_PREFIX.replace("__fuzz_init", &init_id);
+    let sentinel_ping = SENTINEL_PING.replace("__fuzz_ping", &ping_id);
 
     let mut input = Vec::with_capacity(
         payload.len()
             + if prepend_handshake {
-                HANDSHAKE_PREFIX.len() + SENTINEL_PING.len() + 2
+                handshake.len() + sentinel_ping.len() + 2
             } else {
                 0
             },
     );
     if prepend_handshake {
-        input.extend_from_slice(HANDSHAKE_PREFIX.as_bytes());
+        input.extend_from_slice(handshake.as_bytes());
     }
     input.extend_from_slice(payload);
     if prepend_handshake {
         if !payload.ends_with(b"\n") {
             input.push(b'\n');
         }
-        input.extend_from_slice(SENTINEL_PING.as_bytes());
+        input.extend_from_slice(sentinel_ping.as_bytes());
         input.push(b'\n');
     }
 
@@ -281,8 +295,8 @@ pub fn fuzz_mcp_jsonrpc(data: &[u8]) {
     if prepend_handshake {
         let init = responses
             .iter()
-            .find(|r| r.get("id").and_then(serde_json::Value::as_str) == Some("__fuzz_init"))
-            .expect("initialized MCP session must answer __fuzz_init");
+            .find(|r| r.get("id").and_then(serde_json::Value::as_str) == Some(init_id.as_str()))
+            .expect("initialized MCP session must answer the sentinel initialize request");
         assert_eq!(
             init["result"]["serverInfo"]["name"].as_str(),
             Some("rustbgpd-mcp"),
@@ -290,7 +304,7 @@ pub fn fuzz_mcp_jsonrpc(data: &[u8]) {
         );
         let ping = responses
             .iter()
-            .find(|r| r.get("id").and_then(serde_json::Value::as_str) == Some("__fuzz_ping"))
+            .find(|r| r.get("id").and_then(serde_json::Value::as_str) == Some(ping_id.as_str()))
             .expect("initialized MCP session stalled before answering trailing sentinel ping");
         if !payload.windows(10).any(|w| w == b"initialize") {
             assert!(

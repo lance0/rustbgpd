@@ -167,7 +167,11 @@ fn fuzz_client_tls_and_sni(payload: &[u8]) {
     let (ca, cert, key) = split_three(payload);
     let r1 = rustbgpd_tls::client_config(ca, None);
     let r2 = rustbgpd_tls::client_config(ca, None);
-    assert_eq!(r1.is_ok(), r2.is_ok(), "client_config(None) non-deterministic");
+    assert_eq!(
+        r1.is_ok(),
+        r2.is_ok(),
+        "client_config(None) non-deterministic"
+    );
     if ca.is_empty() {
         assert!(r1.is_err(), "client_config accepted empty CA");
     }

@@ -39,7 +39,7 @@ struct FuzzHarness {
     ready_probe: CoreReadinessProbe,
     unready_probe: CoreReadinessProbe,
     shared: SharedConnectionState,
-    _dp_tx: watch::Sender<WorkerProgressState>,
+    dp_tx: watch::Sender<WorkerProgressState>,
     dp_probe: Vec<DataplaneWorkerProbe>,
 }
 
@@ -92,7 +92,7 @@ fn harness() -> &'static FuzzHarness {
             ready_probe,
             unready_probe,
             shared: SharedConnectionState::new(MAX_SCRAPES),
-            _dp_tx: dp_tx,
+            dp_tx,
             dp_probe,
         }
     })
@@ -193,6 +193,10 @@ fn invoke_handler(
     with_dp: bool,
 ) -> (std::io::Result<()>, Vec<u8>, usize) {
     let h = harness();
+    // Refresh the worker checkpoint on every run: a long-lived fuzz process
+    // must not age past the fixture's freshness window.
+    h.dp_tx
+        .send_modify(|state| state.observed_at = Instant::now());
     let probe = if ready {
         &h.ready_probe
     } else {

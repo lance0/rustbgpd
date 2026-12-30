@@ -24,14 +24,12 @@ use std::path::{Path, PathBuf};
 use libfuzzer_sys::fuzz_target;
 use rs_config_render::ixp_manager_host::Binding;
 use rs_config_render::{prune, recover};
-use rustbgpd::state_fuzz::{
-    check_commit_confirm_v3_raw_files, check_commit_confirm_v3_resealed,
-};
+use rustbgpd::state_fuzz::{check_commit_confirm_v3_raw_files, check_commit_confirm_v3_resealed};
 use sha2::{Digest as _, Sha256};
 
 const MAX_INPUT_BYTES: usize = 65_536;
 
-const CANDIDATE_TOML: &[u8] = br#"config_epoch = 3
+const CANDIDATE_TOML: &[u8] = br#"config_epoch = 2
 dynamic_neighbors = []
 evpn_instances = []
 ethernet_segments = []
@@ -212,9 +210,15 @@ fn fuzz_render_receipt(payload: &[u8], reseal: bool) {
         if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(payload) {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("host".to_string(), serde_json::to_value(&runtime).unwrap());
-                if let Some(files) = obj.get_mut("generated_files").and_then(|v| v.as_object_mut()) {
+                if let Some(files) = obj
+                    .get_mut("generated_files")
+                    .and_then(|v| v.as_object_mut())
+                {
                     files.clear();
-                    files.insert("config.toml".to_string(), serde_json::Value::String(config_sha));
+                    files.insert(
+                        "config.toml".to_string(),
+                        serde_json::Value::String(config_sha),
+                    );
                 }
             }
             serde_json::to_vec(&val).unwrap_or_else(|_| payload.to_vec())
@@ -226,10 +230,14 @@ fn fuzz_render_receipt(payload: &[u8], reseal: bool) {
     };
 
     write_private(&gen_dir.join("render-receipt.json"), &receipt_bytes);
-    symlink(format!("generations/{gen_digest}"), activation.join("current"))
-        .expect("create current symlink");
+    symlink(
+        format!("generations/{gen_digest}"),
+        activation.join("current"),
+    )
+    .expect("create current symlink");
 
-    let (report, _plan) = check_renderer_readonly_and_cross_checks(temp.path(), &binding, &activation);
+    let (report, _plan) =
+        check_renderer_readonly_and_cross_checks(temp.path(), &binding, &activation);
     let expected_target = format!("generations/{gen_digest}");
     if report.get("current") == Some(expected_target.as_str()) {
         // Tamper with config.toml (keeping valid TOML and identical binding
@@ -280,11 +288,16 @@ fuzz_target!(|data: &[u8]| {
             let dir2 = tempfile::tempdir().expect("v3 raw dir2");
             fs::set_permissions(dir1.path(), fs::Permissions::from_mode(0o700)).expect("chmod 1");
             fs::set_permissions(dir2.path(), fs::Permissions::from_mode(0o700)).expect("chmod 2");
-            let r1 = check_commit_confirm_v3_raw_files(dir1.path(), CANDIDATE_TOML, loc, meta, prior)
-                .expect("commit-confirm v3 raw invariants 1");
-            let r2 = check_commit_confirm_v3_raw_files(dir2.path(), CANDIDATE_TOML, loc, meta, prior)
-                .expect("commit-confirm v3 raw invariants 2");
-            assert_eq!(r1, r2, "raw commit-confirm v3 outcome was non-deterministic");
+            let r1 =
+                check_commit_confirm_v3_raw_files(dir1.path(), CANDIDATE_TOML, loc, meta, prior)
+                    .expect("commit-confirm v3 raw invariants 1");
+            let r2 =
+                check_commit_confirm_v3_raw_files(dir2.path(), CANDIDATE_TOML, loc, meta, prior)
+                    .expect("commit-confirm v3 raw invariants 2");
+            assert_eq!(
+                r1, r2,
+                "raw commit-confirm v3 outcome was non-deterministic"
+            );
         }
         3 => fuzz_render_receipt(payload, false),
         4 => fuzz_render_receipt(payload, true),
@@ -297,7 +310,10 @@ fuzz_target!(|data: &[u8]| {
             let (temp, binding, activation, host) = make_renderer_env();
             let (journal_bytes, fence_bytes, receipt_bytes) = split_three(payload);
             if !journal_bytes.is_empty() {
-                write_private(&activation.join("ixp-manager-lifecycle.json"), journal_bytes);
+                write_private(
+                    &activation.join("ixp-manager-lifecycle.json"),
+                    journal_bytes,
+                );
             }
             if !fence_bytes.is_empty() {
                 write_private(&host.join("ixp-manager-host-fence.json"), fence_bytes);

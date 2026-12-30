@@ -23,10 +23,7 @@ struct DrainOutcome {
     remaining_len: usize,
 }
 
-fn drain_buffer(
-    buf: &mut ReadBuffer,
-    frames: &mut Vec<(Message, Vec<u8>)>,
-) -> Option<DecodeError> {
+fn drain_buffer(buf: &mut ReadBuffer, frames: &mut Vec<(Message, Vec<u8>)>) -> Option<DecodeError> {
     loop {
         let complete = buf.has_complete_frame();
         if buf.buffered_len() < HEADER_LEN {
