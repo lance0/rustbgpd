@@ -42,6 +42,8 @@ to the local address the other routers expect. This binds the listener
 Configure the clients to source their sessions from their own loopbacks
 too. These IPv4 sessions carry both unicast families. If you add peers
 over IPv6, include a local IPv6 address in the list as well.
+For an [IPv6-only host](../how-to/deployment.md#run-on-an-ipv6-only-host),
+adjust the metrics listener too.
 
 ```toml
 [global]

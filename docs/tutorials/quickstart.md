@@ -108,6 +108,9 @@ rustbgpd --init-config lab > config.toml
 $EDITOR config.toml
 ```
 
+For an [IPv6-only host](../how-to/deployment.md#run-on-an-ipv6-only-host),
+adjust the starter before you run it.
+
 For a real peer, set at least the local ASN, router ID, and peer address; the
 [test peer](#bring-up-a-test-peer) below needs only the peer address changed.
 The `edge` profile is an eBGP edge skeleton with a default-route-dropping

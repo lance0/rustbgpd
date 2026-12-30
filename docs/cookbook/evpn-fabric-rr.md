@@ -47,6 +47,8 @@ event stream remain alpha.
 
 For loopback sessions, [bind the reflector's local endpoint](route-reflector.md#config)
 and check underlay reachability both ways. `router_id` is not a TCP source setting.
+On an [IPv6-only host](../how-to/deployment.md#run-on-an-ipv6-only-host),
+adjust the metrics listener too.
 
 ```toml
 [global]
