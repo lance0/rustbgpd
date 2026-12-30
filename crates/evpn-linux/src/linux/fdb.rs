@@ -1850,7 +1850,7 @@ pub(super) fn classify_apply_error(err: &rtnetlink::Error) -> DataplaneError {
 }
 
 /// `true` when the netlink error is the kernel's reply `errno`.
-/// Used by the L3 neighbor install path's ADR-0082 retry-once shape
+/// Used by the L3 neighbor install path's ADR-0082 stamp check
 /// (a strict-validation kernel without the `NDA_PROTOCOL` neighbor
 /// attribute rejects the stamped message with `EINVAL`).
 pub(super) fn is_errno(err: &rtnetlink::Error, errno: i32) -> bool {

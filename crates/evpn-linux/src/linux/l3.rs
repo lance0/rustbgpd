@@ -370,9 +370,9 @@ fn build_ip_route_ecmp_message(
     Ok(msg)
 }
 
-/// Latched `true` once a kernel rejects the `NDA_PROTOCOL` ownership
-/// stamp on an L3 neighbor install with `EINVAL` and the unstamped
-/// retry succeeds (ADR-0082 decision 5: a strict-validation kernel
+/// Latched `true` only after two stamped writes return `EINVAL`
+/// around a successful unstamped write on the same neighbor
+/// (ADR-0082 decision 5: a strict-validation kernel
 /// predating the neighbor protocol attribute, Linux < 5.0 — outside
 /// the EVPN kernel baseline we test, but fail-soft). Subsequent
 /// installs skip the stamp for the rest of the run; under the
@@ -424,13 +424,9 @@ fn build_l3_neighbor_message(
 /// This is what the kernel consults when building the inner
 /// Ethernet header during symmetric-IRB encapsulation.
 ///
-/// Installs carry the ADR-0082 ownership stamp; if a stamped install
-/// fails with `EINVAL` the kernel may be a strict-validation one
-/// without the neighbor protocol attribute, so it is retried once
-/// unstamped — on success, stamping is latched off for the rest of
-/// the run (warned once). The errno alone cannot prove the attribute
-/// caused the rejection; if the unstamped retry also fails, that
-/// error propagates normally.
+/// Confirm an apparent rejection of the ADR-0082 ownership stamp
+/// before disabling it: IPv6 can return `EINVAL` while the device
+/// MTU is below 1280 and recover before the unstamped retry.
 ///
 /// # Errors
 ///
@@ -443,17 +439,41 @@ pub(crate) async fn apply_add_l3_neighbor(
     next_hop: IpAddr,
     router_mac: MacAddress,
 ) -> Result<(), DataplaneError> {
-    let stamp = !L3_NEIGHBOR_STAMP_UNAVAILABLE.load(Ordering::Relaxed);
+    install_l3_neighbor(
+        request,
+        l3vxlan_ifindex,
+        next_hop,
+        router_mac,
+        &L3_NEIGHBOR_STAMP_UNAVAILABLE,
+    )
+    .await
+}
+
+pub(super) async fn install_l3_neighbor(
+    request: &mut FdbRequest,
+    l3vxlan_ifindex: u32,
+    next_hop: IpAddr,
+    router_mac: MacAddress,
+    stamp_unavailable: &AtomicBool,
+) -> Result<(), DataplaneError> {
+    let stamp = !stamp_unavailable.load(Ordering::Relaxed);
     match send_l3_neighbor(request, l3vxlan_ifindex, next_hop, router_mac, stamp).await? {
         Ok(()) => Ok(()),
         Err(e) if stamp && is_errno(&e, libc::EINVAL) => {
             send_l3_neighbor(request, l3vxlan_ifindex, next_hop, router_mac, false)
                 .await?
                 .map_err(|retry_err| classify_apply_error(&retry_err))?;
-            if !L3_NEIGHBOR_STAMP_UNAVAILABLE.swap(true, Ordering::Relaxed) {
+            // Restore ownership on this row if the device recovered. A lost
+            // reply here is for the stamped replace, not the unstamped retry.
+            match send_l3_neighbor(request, l3vxlan_ifindex, next_hop, router_mac, true).await? {
+                Ok(()) => return Ok(()),
+                Err(e) if is_errno(&e, libc::EINVAL) => {}
+                Err(e) => return Err(classify_apply_error(&e)),
+            }
+            if !stamp_unavailable.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
-                    "kernel rejected the NDA_PROTOCOL ownership stamp on an L3 \
-                     neighbor install (EINVAL) but accepted the unstamped retry; \
+                    "kernel rejected the NDA_PROTOCOL ownership stamp twice on an L3 \
+                     neighbor install (EINVAL) but accepted the unstamped write; \
                      disabling stamping for the rest of this run — a restart \
                      cannot adopt this kernel's unstamped rows (ADR-0082 strict \
                      rule; crash leftovers are preserved untouched, never reaped)"

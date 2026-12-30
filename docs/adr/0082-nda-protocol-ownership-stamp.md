@@ -151,11 +151,12 @@ stamp-or-legacy migration window.**
    common failure mode is *not* an install error we can catch once:
    AF_BRIDGE ignores the attribute silently, and kernels before the IP
    neighbor protocol attribute are outside the EVPN kernel baseline we test.
-   Defensive shape: if a stamped neighbor install does fail with `EINVAL`
-   where the unstamped shape succeeds (strict-validation kernel without the
-   attr), retry once unstamped, log once per process, and latch
-   stamping-unavailable: adoption then stays on the legacy markers
-   permanently for that run. The authoritative signal for "stamp is live"
+   If a stamped IP neighbor install returns `EINVAL`, retry without the
+   stamp. If that succeeds, replace the row once more with the stamp:
+   the device may have regained IPv6 between writes. Only a second
+   stamped `EINVAL` disables stamping for the rest of the run and logs
+   a warning. Strict adoption skips unstamped rows after restart.
+   The authoritative signal for "stamp is live"
    is the dump side — our own freshly-installed row echoing `Protocol`
    back — which the adoption sweep sees for free.
 6. **Non-goals.** No `NDA_FDB_EXT_ATTRS`/activity-notify usage, no
