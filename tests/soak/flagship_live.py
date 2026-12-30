@@ -46,6 +46,17 @@ def recovery_windows(events, rounds, peers, grace, large=False, *, start, end):
     return windows
 
 
+def flap_budget(rows, budget):
+    first = previous = int(rows[0]["flaps_total"])
+    for row in rows:
+        current = int(row["flaps_total"])
+        if current < previous:
+            return {"value": f"flap counter fell at {row['elapsed_sec']} s", "limit": budget, "pass": False}
+        previous = current
+    delta = previous - first
+    return {"value": delta, "limit": budget, "pass": delta == budget}
+
+
 def session_gates(meta, events, rows, elapsed, stamps, *, trips=0, trip_windows=()):
     peers = meta["peers"]
     gates = {}
@@ -82,6 +93,5 @@ def session_gates(meta, events, rows, elapsed, stamps, *, trips=0, trip_windows=
         "value": {"violations": len(violations), "first": violations[:5]},
         "pass": not violations,
     }
-    delta = int(rows[-1]["flaps_total"]) - int(rows[0]["flaps_total"])
-    gates["flap_budget"] = {"value": delta, "limit": budget, "pass": delta == budget}
+    gates["flap_budget"] = flap_budget(rows, budget)
     return gates

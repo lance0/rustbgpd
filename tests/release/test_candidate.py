@@ -59,15 +59,31 @@ class CandidateTests(unittest.TestCase):
         with mock.patch.object(candidate, "contract_review", return_value=[]):
             return candidate.contract(self.root, tests, len(names), binaries)
 
-    def soak(self, name, **changes):
+    def soak(self, name, *, profile="release", failed=False, **changes):
         run = self.root / name
         run.mkdir(exist_ok=True)
         meta = {"git_head": SHA, "soak_seconds": 86400, **candidate.SOAKS[name], **changes}
+        if name.endswith("-flagship"):
+            meta.setdefault("live_rounds", 48)
+        if name == "soak-rs-flagship":
+            meta.setdefault("planned_reloads", 48)
+            meta.setdefault("planned_trips", 6)
+        if name == "soak-rr-flagship":
+            meta.setdefault("churn_cycle_floor", 2764800)
+        logs = [f"{'a' * 64}  /build/target/{profile}/{binary}\n" for binary in ("rustbgpd", "rbgp")]
+        if name.endswith("-flagship"):
+            logs.append(f"{'b' * 64}  /build/target/scale/reloadstall\n")
+        if name == "soak-evpn-rr":
+            logs.append(f"{'b' * 64}  /build/target/release/evpn-rr-soak\n")
+        (run / "binaries.sha256").write_text("".join(logs))
         verdict = {"verdict": "pass", "gates": {"rss": {"pass": True}}}
+        if failed:
+            verdict = {"verdict": "fail", "gates": {"unrelated_client": {"pass": False, "value": 4.2504, "limit": 1.0}}}
         (run / "run.json").write_text(json.dumps(meta))
         (run / "verdict.json").write_text(json.dumps(verdict))
-        (run / "cleanup.complete").write_text("status=normal\nexit_status=0\n")
-        with mock.patch.object(candidate, "output", return_value=json.dumps(verdict)):
+        (run / "cleanup.complete").write_text("status=failed\nexit_status=1\n" if failed else "status=normal\nexit_status=0\n")
+        analyzer = subprocess.CompletedProcess([], int(failed), json.dumps(verdict), "")
+        with mock.patch.object(candidate.subprocess, "run", return_value=analyzer):
             return candidate.manual_result(name, SHA, self.root)
 
     def test_partial_run_does_not_qualify_the_candidate(self):
@@ -391,6 +407,23 @@ class CandidateTests(unittest.TestCase):
                 status, reason = self.soak(name, **{key: "other"})
                 self.assertEqual(status, "FAIL")
                 self.assertIn(key, reason)
+
+    def test_soak_requires_release_binaries_and_full_live_plan(self):
+        for name in candidate.SOAKS:
+            status, reason = self.soak(name, profile="debug")
+            self.assertEqual(status, "FAIL")
+            self.assertIn("release", reason)
+        for name, field in (("soak-rs-flagship", "planned_reloads"), ("soak-rs-flagship", "planned_trips"),
+                            ("soak-rr-flagship", "churn_cycle_floor"), ("soak-rr-flagship", "live_rounds")):
+            status, reason = self.soak(name, **{field: 1})
+            self.assertEqual(status, "FAIL")
+            self.assertIn(field, reason)
+
+    def test_soak_reports_the_gate_that_failed_before_cleanup(self):
+        status, reason = self.soak("soak-hot-reload", failed=True)
+        self.assertEqual(status, "FAIL")
+        self.assertIn("unrelated_client", reason)
+        self.assertIn("4.2504", reason)
 
     def test_soak_of_a_modified_checkout_does_not_qualify(self):
         repo = self.root / "repo"

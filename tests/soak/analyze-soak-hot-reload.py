@@ -170,7 +170,7 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     gates = {}
 
     end = by.get("end", [])
-    wanted_samples = int(0.9 * meta["soak_seconds"] / meta["sample_interval_sec"])
+    wanted_samples = math.ceil(0.9 * meta["soak_seconds"] / meta["sample_interval_sec"])
     gap = longest_gap([float(r["elapsed_sec"]) for r in rows], 0, meta["soak_seconds"])
     gap_limit = max(GAP_LIMIT_SEC, 3 * meta["sample_interval_sec"])
     gates["complete"] = gate(
@@ -207,7 +207,7 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     log["pass"] = log["pass"] and not planned.open and log["value"]["dropped_lines"] == 0
 
     # What the run did.
-    least = max(1, int(meta["soak_seconds"] / meta["round_limit_sec"]))
+    least = math.ceil(meta["soak_seconds"] / meta["round_limit_sec"])
     gates["rounds"] = gate(len(rounds), len(rounds) >= least, limit=least)
     # Totals alone would pass a run that did its work early. A run without an end fails the gate `complete`.
     last = end[0]["t"] if end else max((e["t"] for e in events), default=0)
@@ -238,7 +238,7 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     changes = policy_changes(ops, slice_rows)
     cells = {f"{o} {k} {d}": changes[o, k, d] for o in sorted(FLIPPING) for k in sorted(KINDS) for d in ("deny", "permit")}
     by_kind = {f"{k} {d}": sum(n for (_, a, b), n in changes.items() if (a, b) == (k, d)) for k in sorted(KINDS) for d in ("deny", "permit")}
-    each = len(rounds) // 8
+    each = math.ceil(len(rounds) / 8) if len(rounds) >= 8 else 0
     missing = absent(rounds, ops, {*by_kind}, lambda o: [f"{k} {d}" for _, k, d in policy_changes([o], slice_rows)], 4)
     gates["policy_changes"] = gate(
         {"by_kind": by_kind, "rarest": sorted(cells.items(), key=lambda x: x[1])[:8]},
@@ -248,17 +248,19 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     )
 
     # Paged work. A changed row can follow its old version before End-of-RIB only if the table went out in parts.
+    # Several peers can return together. Count each kind once per completed
+    # round, not once per table or during an unfinished final round.
     paged = Counter()
-    for c in clients:
-        for table in c.get("tables", []):
-            if table.get(PAGED.get(c["kind"]), [0, 0])[1]:
-                paged[c["kind"]] += 1
+    for r in rounds:
+        paged.update({c["kind"] for c in back if r["start"] <= c["start"] and c["t"] <= r["t"]
+                      and c["kind"] in PAGED and any(table.get(PAGED[c["kind"]], [0, 0])[1]
+                                                    for table in c["tables"])})
     work = counters(metrics, "bgp_rib_actor_work_duration_seconds_count")
     departures = {k: sum(v for labels, v in work.items() if k in labels) for k in ("source_departure_input", "source_departure_private")}
     prefixes = min((e["fewest_prefixes"] for e in quiet), default=0)  # not in the samples: a source may be away
     gates["paged_work"] = gate(
         {"returns_in_pages": dict(paged), **departures, "fewest_prefixes": prefixes},
-        all(paged[k] >= max(1, len(rounds) // 4) for k in PAGED) and all(departures.values()) and prefixes >= 10000,
+        all(paged[k] >= max(1, len(rounds) / 4) for k in PAGED) and all(departures.values()) and prefixes >= 10000,
         limit="each paged kind of client in every fourth round, both kinds of departure pages, 10,000 prefixes at quiet points",
     )
     fallbacks = {k: v for k, v in counters(metrics, "bgp_rib_paced_fallback_total").items() if v}

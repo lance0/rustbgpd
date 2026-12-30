@@ -70,6 +70,7 @@ from pathlib import Path
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 from flagship_daemon_log import analyze_daemon_log  # noqa: E402
+from flagship_live import flap_budget
 from soak_evidence import (  # noqa: E402
     check_csv_columns,
     check_nonnegative,
@@ -669,13 +670,8 @@ def analyze(run_dir: str, rows: list[dict], cycle_lines: list[str], meta: dict,
     }
     gates["session_floor"] = session_floor(rows, evpn["flaps"], wire_meta)
     gates["flap_accounting"] = check_flaps(evpn["flaps"], meta)
-    flaps = [int(r["flaps_total"]) for r in rows]
     executed = gates["flap_accounting"]["value"]["executed"]
-    gates["flap_budget"] = {
-        "value": flaps[-1] - flaps[0] if flaps else None,
-        "limit": executed,
-        "pass": bool(flaps) and flaps[-1] - flaps[0] == executed,
-    }
+    gates["flap_budget"] = flap_budget(rows, executed)
     exceeded = [int(r["max_prefix_exceeded_total"]) for r in rows]
     gates["max_prefix_flat"] = {
         "value": max(exceeded) if exceeded else None, "limit": 0,

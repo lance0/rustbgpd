@@ -458,8 +458,10 @@ MANAGEMENT = {"management_metrics_interval_sec": 1, "management_cli_interval_sec
               "management_doctor_interval_sec": 600, "management_timeout_sec": 5}
 SOAKS = {
     "soak-rs-flagship": {"peers": 1000, "routes_per_peer": 400, "warmup_sec": 300, "sample_interval_sec": 30,
-                         "reload_interval_sec": 1800, "trip_interval_sec": 14400, **MANAGEMENT},
-    "soak-rr-flagship": {"peers": 1000, "routes_per_peer": 100, "warmup_sec": 300, "sample_interval_sec": 30},
+                         "reload_interval_sec": 1800, "trip_interval_sec": 14400, "total_prefixes": 400000,
+                         "trip_restart_seconds": 120, "max_prefixes": 450, **MANAGEMENT},
+    "soak-rr-flagship": {"peers": 1000, "routes_per_peer": 100, "warmup_sec": 300, "sample_interval_sec": 30,
+                         "total_prefixes": 100000, "expected_nonself": 99900},
     "soak-evpn-rr": {"peers": 150, "type2_per_client": 200, "type5_per_client": 50, "warmup_sec": 300,
                      "sample_interval_sec": 30, "epoch_sec": 60, "shift2_per_epoch": 20, "shift5_per_epoch": 5,
                      "converge_cap_sec": 60, "reestablish_cap_sec": 120, "churn_sec": 30,
@@ -507,6 +509,39 @@ def package_result(commit):
     return "PASS", receipt["url"]
 
 
+def soak_binaries(name, path):
+    # sha256sum records absolute paths on the soak host. Check the build
+    # profiles, not the host's checkout location or this machine's binaries.
+    expected = ["release/rustbgpd", "release/rbgp"]
+    if name.endswith("-flagship"):
+        expected.append("scale/reloadstall")
+    elif name == "soak-evpn-rr":
+        expected.append("release/evpn-rr-soak")
+    lines = (path / "binaries.sha256").read_text().splitlines()
+    if len(lines) != len(expected) or any(
+        not re.fullmatch(r"[0-9a-f]{64}  .*/target/" + re.escape(binary), line)
+        for line, binary in zip(lines, expected)
+    ):
+        raise ValueError(f"binaries.sha256: expected {', '.join(expected)}")
+
+
+def soak_failures(gates):
+    failures = []
+    for key, gate in gates.items():
+        if gate["pass"] is True:
+            continue
+        value = gate.get("value")
+        if isinstance(value, dict) and value.get("observation_gaps"):
+            gap = value["observation_gaps"][0]
+            key += f" (sample gap {gap['from_sec']}–{gap['to_sec']} s)"
+        elif key == "daemon_log" and value.get("examples"):
+            key += f" ({value['examples'][0][:160]})"
+        elif isinstance(value, (float, int)) and "limit" in gate:
+            key += f" (value {value}, limit {gate['limit']})"
+        failures.append(key)
+    return ", ".join(failures)
+
+
 def manual_result(name, commit, out):
     if name == "package-install":
         return package_result(commit)
@@ -517,18 +552,37 @@ def manual_result(name, commit, out):
         meta = json.loads((path / "run.json").read_text())
         if meta["git_head"] != commit:
             return "FAIL", f"different commit: {meta['git_head']}"
-        changed = [key for key, value in SOAKS[name].items() if meta[key] != value]
-        if meta["soak_seconds"] < 86400 or changed:
-            return "FAIL", f"not the full 24-hour scenario: {', '.join(changed) or 'soak_seconds'}"
-        if (path / "cleanup.complete").read_text().splitlines() != ["status=normal", "exit_status=0"]:
-            return "FAIL", "unclean shutdown"
+        seconds = meta["soak_seconds"]
+        if type(seconds) is not int or seconds < 86400:
+            return "FAIL", "not the full 24-hour scenario: soak_seconds"
+        # Historical analyzers also accept runs without live recovery.
+        plan = SOAKS[name]
+        if name == "soak-rs-flagship":
+            reloads = seconds // plan["reload_interval_sec"]
+            plan = dict(plan, planned_reloads=reloads, live_rounds=reloads,
+                        planned_trips=seconds // plan["trip_interval_sec"])
+        elif name == "soak-rr-flagship":
+            plan = dict(plan, live_rounds=(seconds + 1799) // 1800, churn_cycle_floor=32 * seconds)
+        changed = [key for key, value in plan.items() if meta.get(key) != value]
+        if changed:
+            return "FAIL", f"wrong {name} scenario: {', '.join(changed)}"
+        soak_binaries(name, path)
+        cleanup = (path / "cleanup.complete").read_text().splitlines()
         saved = json.loads((path / "verdict.json").read_text())
-        if saved["verdict"] != "pass" or not saved["gates"]:
+        # A failed gate makes the runner exit 1 and marks cleanup failed.
+        # Recompute first so the reason names the gate, not that side effect.
+        result = subprocess.run([*PY, f"tests/soak/analyze-{name}.py", str(path)],
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode not in (0, 1) or not result.stdout:
+            return "FAIL", f"analyzer exit {result.returncode}: {result.stderr.strip()[-500:]}"
+        fresh = json.loads(result.stdout)
+        if failures := soak_failures(fresh["gates"]):
+            return "FAIL", f"failed gates: {failures}"
+        if result.returncode or fresh["verdict"] != "pass" or not fresh["gates"]:
             return "FAIL", "missing or failed gates"
-        # Recompute with the candidate's own analyzer instead of duplicating
-        # gate lists or accepting a verdict copied from another directory.
-        fresh = json.loads(output(*PY, f"tests/soak/analyze-{name}.py", str(path)))
-        if fresh != saved or not all(g["pass"] is True for g in fresh["gates"].values()):
+        if cleanup != ["status=normal", "exit_status=0"]:
+            return "FAIL", "unclean shutdown (cleanup.complete)"
+        if fresh != saved:
             return "FAIL", "analyzer and saved verdict disagree"
         return "PASS", f"{len(saved['gates'])} gates on {commit}"
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as exc:
