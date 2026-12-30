@@ -263,6 +263,72 @@ fn parse_dump_datagram(
     Ok(false)
 }
 
+#[cfg(feature = "fuzz-support")]
+pub(super) fn fuzz_vlan_datagram(buf: &[u8]) {
+    let seq = 3u32;
+    let ifindex = 42u32;
+    let mut out1 = Vec::new();
+    let mut out2 = Vec::new();
+    let r1 = parse_dump_datagram(buf, seq, ifindex, &mut out1);
+    let r2 = parse_dump_datagram(buf, seq, ifindex, &mut out2);
+    assert_eq!(
+        r1.is_ok(),
+        r2.is_ok(),
+        "parse_dump_datagram non-deterministic"
+    );
+    if let (Ok(done1), Ok(done2)) = (&r1, &r2) {
+        assert_eq!(done1, done2);
+        assert_eq!(out1, out2);
+        for entry in &out1 {
+            assert!(
+                entry.vid_start <= entry.vid_end,
+                "invalid VLAN range: {entry:?}"
+            );
+            if let Some(tunnel_start) = entry.tunnel_start {
+                assert!(entries_map_vlan_to_tunnel(
+                    &out1,
+                    entry.vid_start,
+                    tunnel_start
+                ));
+                let span = u32::from(entry.vid_end - entry.vid_start);
+                assert!(entries_map_vlan_to_tunnel(
+                    &out1,
+                    entry.vid_end,
+                    tunnel_start.wrapping_add(span)
+                ));
+            }
+        }
+    }
+
+    // NLM_F_DUMP_INTR fail-closed oracle on the first well-framed matching message.
+    let mut at = 0usize;
+    while at + NLMSG_HDRLEN <= buf.len() {
+        let Some(len) = read_u32(buf, at).and_then(|l| usize::try_from(l).ok()) else {
+            break;
+        };
+        let Some(msg_seq) = read_u32(buf, at + 8) else {
+            break;
+        };
+        if len < NLMSG_HDRLEN || at + len > buf.len() {
+            break;
+        }
+        if msg_seq == seq {
+            let mut intr = buf.to_vec();
+            let flags = read_u16(&intr, at + 6).unwrap_or(0) | NLM_F_DUMP_INTR;
+            intr[at + 6..at + 8].copy_from_slice(&flags.to_ne_bytes());
+            let mut tmp = Vec::new();
+            let err = parse_dump_datagram(&intr, seq, ifindex, &mut tmp)
+                .expect_err("NLM_F_DUMP_INTR VLAN dump must fail closed");
+            assert!(
+                err.to_string().contains("interrupted"),
+                "expected interrupted error, got: {err}"
+            );
+            break;
+        }
+        at += (len + 3) & !3;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

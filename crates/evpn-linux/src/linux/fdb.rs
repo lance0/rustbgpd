@@ -882,6 +882,37 @@ impl<'a> LegacyMasterCopies<'a> {
     }
 }
 
+#[cfg(feature = "fuzz-support")]
+pub(super) fn fuzz_ingest_fdb(msgs: &[NeighbourMessage], cache: &LinkCache) {
+    let mut rows_a = DumpRows::new(cache);
+    let mut rows_b = DumpRows::new(cache);
+    for msg in msgs {
+        let p1 = parse_fdb_entry(msg, cache);
+        let p2 = parse_fdb_entry(msg, cache);
+        assert_eq!(p1, p2, "parse_fdb_entry non-deterministic");
+        if let Some((_, entry)) = &p1
+            && entry.flags.self_repair
+        {
+            assert!(
+                entry.flags.self_flag
+                    && entry.flags.extern_learn
+                    && entry.flags.noarp
+                    && !entry.flags.permanent
+                    && entry.protocol.is_none_or(|p| p == RTPROT_BGP),
+                "self_repair invariant violated: {entry:?}"
+            );
+        }
+        rows_a.absorb(msg);
+        rows_b.absorb(msg);
+    }
+    let d1 = rows_a.finish();
+    let d2 = rows_b.finish();
+    assert_eq!(d1.unicast, d2.unicast);
+    assert_eq!(d1.flood, d2.flood);
+    assert_eq!(d1.local, d2.local);
+    assert_eq!(d1.vlan_copies, d2.vlan_copies);
+}
+
 fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnapshotRow> {
     if msg.header.family != AddressFamily::Bridge {
         return None;

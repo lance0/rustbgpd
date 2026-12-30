@@ -1,0 +1,4 @@
+GET /metrics HTTP/1.1
+Host: 127.0.0.1:9179
+Accept: text/plain
+

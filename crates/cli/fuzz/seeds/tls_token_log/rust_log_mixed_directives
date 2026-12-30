@@ -1,0 +1,2 @@
+info,rustbgpd_rib=debug,bad[31m
+directive,rustbgpd_wire=trace

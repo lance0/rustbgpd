@@ -12,7 +12,7 @@ use rustbgpd_api::restart::RestartBackoff;
 use rustbgpd_evpn_linux::worker_progress::WorkerProgressState;
 use rustbgpd_telemetry::reason_labels::ReadinessProbeFailureReason;
 use rustbgpd_telemetry::{BgpMetrics, LogThrottles};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::time::Instant;
@@ -22,14 +22,14 @@ use tracing::{debug, error, info, warn};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_REQUEST_LINE: usize = 8192;
+pub(crate) const MAX_REQUEST_LINE: usize = 8192;
 const MAX_CONNECTIONS: usize = 64;
 /// Scrapes in flight at once: waiting, rendering or writing their response.
 /// Scrapes queue behind one render, so without this cap they could hold every
 /// connection permit and keep `/livez` and `/readyz` from being accepted. A
 /// scrape over the cap is rejected with 503 at once, holding its permit only
 /// to write that reply.
-const MAX_SCRAPES: usize = MAX_CONNECTIONS - 8;
+pub(crate) const MAX_SCRAPES: usize = MAX_CONNECTIONS - 8;
 /// How long a connection may wait to send its request line before a full
 /// connection budget requests its eviction. Clients send the request line with
 /// the connection, so this only closes idle or slow-sending clients.
@@ -530,7 +530,7 @@ async fn serve_incoming<S>(
 }
 
 /// What the connections of one listener share.
-struct SharedConnectionState {
+pub(crate) struct SharedConnectionState {
     scrape_slots: Semaphore,
     /// Throttle the readiness lines, one per line and failure reason: a
     /// client can repeat a request at will.
@@ -538,7 +538,7 @@ struct SharedConnectionState {
 }
 
 impl SharedConnectionState {
-    fn new(scrapes: usize) -> Self {
+    pub(crate) fn new(scrapes: usize) -> Self {
         Self {
             scrape_slots: Semaphore::new(scrapes),
             logs: LogThrottles::default(),
@@ -549,10 +549,6 @@ impl SharedConnectionState {
 /// `evicted` resolves when the accept loop requests this connection's
 /// eviction. The request is honoured only while the request line is unread; a
 /// line that is already readable wins and the connection is served.
-#[expect(
-    clippy::too_many_lines,
-    reason = "request parsing, probe diagnostics and the response write share one connection lifetime"
-)]
 async fn handle_connection(
     stream: TcpStream,
     accepted: Instant,
@@ -562,8 +558,43 @@ async fn handle_connection(
     dataplane_probe: Option<&[DataplaneWorkerProbe]>,
     shared: &SharedConnectionState,
 ) -> std::io::Result<()> {
+    let (reader, writer) = stream.into_split();
+    handle_connection_io(
+        reader,
+        writer,
+        accepted,
+        evicted,
+        metrics,
+        readiness_probe,
+        dataplane_probe,
+        shared,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "in-memory fuzzing seam preserves the exact handle_connection state arguments"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "request parsing, probe diagnostics and the response write share one connection lifetime"
+)]
+pub(crate) async fn handle_connection_io<R, W>(
+    reader: R,
+    mut writer: W,
+    accepted: Instant,
+    evicted: impl std::future::Future,
+    metrics: &BgpMetrics,
+    readiness_probe: &CoreReadinessProbe,
+    dataplane_probe: Option<&[DataplaneWorkerProbe]>,
+    shared: &SharedConnectionState,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let handler_started = Instant::now();
-    let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader.take(MAX_REQUEST_LINE as u64));
 
     // Read the HTTP request line with timeout

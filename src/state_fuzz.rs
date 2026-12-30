@@ -329,3 +329,205 @@ pub fn reseal_config_history(bytes: &[u8]) -> Option<Vec<u8>> {
     sealed.push(b'\n');
     Some(sealed)
 }
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn build_v3_bundle_files(
+    dir: &Path,
+    candidate_bytes: &[u8],
+    raw_prior_bytes: &[u8],
+    with_undo_match: bool,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).map_err(|e| format!("create state dir: {e}"))?;
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod state dir: {e}"))?;
+
+    let config_path = dir.join("config.toml");
+    write_private(&config_path, candidate_bytes)?;
+
+    let raw_path = state_dir.join("commit-confirm-v3-prior.toml");
+    write_private(&raw_path, raw_prior_bytes)?;
+    let raw_meta = std::fs::metadata(&raw_path).map_err(|e| format!("stat raw prior: {e}"))?;
+
+    let raw_sha = Sha256::digest(raw_prior_bytes);
+    let raw_sha_hex = hex_encode_bytes(&raw_sha);
+    let manifest = v2::Manifest {
+        toml_sha256: raw_sha.into(),
+        rpol_units: Vec::new(),
+        datasets: Vec::new(),
+    };
+    let source_sha = v2::manifest_source_sha256(&manifest);
+    let source_sha_hex = hex_encode_bytes(&source_sha);
+
+    let metadata_path = state_dir.join("commit-confirm-v3-metadata.json");
+    let undo_field = if with_undo_match {
+        let undo_hex = hex_encode_bytes(&Sha256::digest(candidate_bytes));
+        format!(",\"undo_sha256\":\"{undo_hex}\"")
+    } else {
+        String::new()
+    };
+    let metadata_json = format!(
+        "{{\"version\":3,\"confirm_id\":\"fuzz-v3\",\"deadline_unix_seconds\":1798467623,\"rollback_failed\":false{undo_field},\"raw_name\":{{\"encoding\":\"unix-bytes-hex\",\"value\":\"{}\"}},\"raw_length\":{},\"raw_sha256\":\"{raw_sha_hex}\",\"raw_source_sha256\":\"{source_sha_hex}\",\"raw_device\":{},\"raw_inode\":{},\"manifest\":{{\"toml_sha256\":\"{raw_sha_hex}\",\"rpol_units\":[],\"datasets\":[]}}}}\n",
+        hex_encode_bytes(b"commit-confirm-v3-prior.toml"),
+        raw_prior_bytes.len(),
+        raw_meta.dev(),
+        raw_meta.ino(),
+    );
+    write_private(&metadata_path, metadata_json.as_bytes())?;
+
+    let locator_path = dir.join("config.toml.commit-confirm-locator.json");
+    let locator_json = format!(
+        "{{\"version\":3,\"confirm_id\":\"fuzz-v3\",\"metadata_path\":{{\"encoding\":\"unix-bytes-hex\",\"value\":\"{}\"}},\"config_target\":{{\"encoding\":\"unix-bytes-hex\",\"value\":\"{}\"}},\"prior_sha256\":\"{raw_sha_hex}\",\"prior_source_sha256\":\"{source_sha_hex}\"}}\n",
+        hex_encode_bytes(metadata_path.as_os_str().as_bytes()),
+        hex_encode_bytes(config_path.as_os_str().as_bytes()),
+    );
+    write_private(&locator_path, locator_json.as_bytes())?;
+
+    Ok((config_path, state_dir, raw_path))
+}
+
+/// Exercise `v3::LaunchIdentity::boot_revert_check` on a resealed v3 bundle
+/// holding arbitrary `raw_prior_bytes` and `candidate_bytes`.
+///
+/// Verifies:
+/// 1. Any refusal leaves `config.toml` byte-for-byte unchanged.
+/// 2. Any accepted revert restores `raw_prior_bytes` (or retains `candidate`
+///    on `undo_sha256` match), removes the locator, and reloads cleanly.
+/// 3. Flipping one byte in `commit-confirm-v3-prior.toml` on a fresh copy of
+///    an accepted bundle causes `boot_revert_check` to refuse and leave
+///    `config.toml` untouched.
+pub fn check_commit_confirm_v3_resealed(
+    dir_a: &Path,
+    dir_b: &Path,
+    candidate_bytes: &[u8],
+    raw_prior_bytes: &[u8],
+    with_undo_match: bool,
+) -> Result<StateFileOutcome, String> {
+    let (config_path, state_dir, _raw_path) =
+        build_v3_bundle_files(dir_a, candidate_bytes, raw_prior_bytes, with_undo_match)?;
+    let pinned = Arc::new(PinnedRuntimeStateDirectory::prepare(&state_dir)?);
+    let identity = v3::LaunchIdentity::resolve(&config_path)
+        .map_err(|e| format!("resolve launch identity: {e}"))?
+        .with_pending_directory(pinned);
+
+    match identity.boot_revert_check() {
+        Ok(Some(_reverted)) => {
+            let after = std::fs::read(&config_path)
+                .map_err(|e| format!("read restored config.toml: {e}"))?;
+            if !with_undo_match && after != raw_prior_bytes {
+                return Err("boot_revert_check accepted without restoring raw prior bytes".into());
+            }
+            if identity.locator_path().exists() {
+                return Err("boot_revert_check accepted but left locator behind".into());
+            }
+            let after_text = std::str::from_utf8(&after)
+                .map_err(|e| format!("restored config is not UTF-8: {e}"))?;
+            Config::load_toml_with_diagnostics(after_text, "restored-v3.toml")
+                .map_err(|e| format!("restored v3 config failed to reload: {e}"))?;
+
+            // Tamper check: flipping 1 byte of raw prior on a fresh directory MUST fail closed.
+            if !raw_prior_bytes.is_empty() {
+                let (cfg_b, state_b, raw_b) = build_v3_bundle_files(
+                    dir_b,
+                    candidate_bytes,
+                    raw_prior_bytes,
+                    with_undo_match,
+                )?;
+                let mut tampered = raw_prior_bytes.to_vec();
+                tampered[0] ^= 0x01;
+                write_private(&raw_b, &tampered)?;
+                let pinned_b = Arc::new(PinnedRuntimeStateDirectory::prepare(&state_b)?);
+                let id_b = v3::LaunchIdentity::resolve(&cfg_b)
+                    .map_err(|e| format!("resolve tamper identity: {e}"))?
+                    .with_pending_directory(pinned_b);
+                if id_b.boot_revert_check().is_ok() {
+                    return Err(
+                        "boot_revert_check accepted a bundle with a tampered raw prior file".into(),
+                    );
+                }
+                let candidate_after = std::fs::read(&cfg_b)
+                    .map_err(|e| format!("read candidate after tamper refusal: {e}"))?;
+                if candidate_after != candidate_bytes {
+                    return Err(
+                        "boot_revert_check mutated config.toml after refusing tampered raw prior"
+                            .into(),
+                    );
+                }
+            }
+            Ok(StateFileOutcome::Accepted(format!(
+                "reverted={}",
+                after.len()
+            )))
+        }
+        Ok(None) => Err("boot_revert_check returned None despite present v3 locator".into()),
+        Err(reason) => {
+            let after = std::fs::read(&config_path)
+                .map_err(|e| format!("read candidate after refusal: {e}"))?;
+            if after != candidate_bytes {
+                return Err(format!(
+                    "boot_revert_check mutated config.toml after refusal: {reason}"
+                ));
+            }
+            Ok(StateFileOutcome::Refused(reason))
+        }
+    }
+}
+
+/// Exercise `v3::LaunchIdentity::boot_revert_check` on arbitrary unsealed
+/// `(locator, metadata, raw_prior)` bytes, asserting determinism and zero
+/// mutation of `config.toml` on refusal.
+pub fn check_commit_confirm_v3_raw_files(
+    dir: &Path,
+    candidate_bytes: &[u8],
+    locator_bytes: &[u8],
+    metadata_bytes: &[u8],
+    raw_prior_bytes: &[u8],
+) -> Result<StateFileOutcome, String> {
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).map_err(|e| format!("create state dir: {e}"))?;
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod state dir: {e}"))?;
+    let config_path = dir.join("config.toml");
+    write_private(&config_path, candidate_bytes)?;
+    write_private(
+        &state_dir.join("commit-confirm-v3-prior.toml"),
+        raw_prior_bytes,
+    )?;
+    write_private(
+        &state_dir.join("commit-confirm-v3-metadata.json"),
+        metadata_bytes,
+    )?;
+    write_private(
+        &dir.join("config.toml.commit-confirm-locator.json"),
+        locator_bytes,
+    )?;
+    let pinned = Arc::new(PinnedRuntimeStateDirectory::prepare(&state_dir)?);
+    let identity = v3::LaunchIdentity::resolve(&config_path)
+        .map_err(|e| format!("resolve launch identity: {e}"))?
+        .with_pending_directory(pinned);
+    match identity.boot_revert_check() {
+        Ok(Some(_)) => Ok(StateFileOutcome::Accepted("reverted".into())),
+        Ok(None) => Ok(StateFileOutcome::Accepted("none".into())),
+        Err(reason) => {
+            let after = std::fs::read(&config_path)
+                .map_err(|e| format!("read candidate after raw refusal: {e}"))?;
+            if after != candidate_bytes {
+                return Err(format!(
+                    "boot_revert_check mutated config.toml on raw-file refusal: {reason}"
+                ));
+            }
+            Ok(StateFileOutcome::Refused(reason))
+        }
+    }
+}

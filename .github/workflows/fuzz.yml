@@ -167,6 +167,10 @@ jobs:
             echo "required MRT fuzz target warm_bundle_manifest is missing" >&2
             exit 1
           fi
+          if ! grep -Fxq mrt_compressed <<<"$targets"; then
+            echo "required MRT fuzz target mrt_compressed is missing" >&2
+            exit 1
+          fi
           for t in $targets; do
             mkdir -p "fuzz/corpus/$t"
             seeds=""
@@ -247,7 +251,7 @@ jobs:
             echo "required CLI fuzz target ribsnap_convert is missing" >&2
             exit 1
           fi
-          for required in api_ingress config_diff config_load gnmi_path gobgp_bridge import_bird import_frr import_gobgp ra_packet render_exchange ribdiff_snapshot session_capture state_file; do
+          for required in api_ingress commit_confirm_and_receipts config_diff config_load gnmi_path gnmi_rpc gobgp_bridge import_bird import_frr import_gobgp mcp_jsonrpc metrics_http netlink_kernel ra_packet read_buffer_framing render_exchange ribdiff_snapshot session_capture state_file tls_token_log; do
             if ! grep -Fxq "$required" <<<"$targets"; then
               echo "required CLI fuzz target $required is missing" >&2
               exit 1

@@ -114,6 +114,52 @@ impl ReadBuffer {
     pub(crate) fn reset_storage(&mut self) {
         self.buf = BytesMut::with_capacity(MAX_MESSAGE_LEN.into());
     }
+
+    /// Append raw TCP stream bytes into the read buffer for fuzzing.
+    #[cfg(feature = "fuzz-support")]
+    #[doc(hidden)]
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Current buffered byte length for fuzzing invariants.
+    #[cfg(feature = "fuzz-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Current backing allocation capacity for fuzzing memory bounds.
+    #[cfg(feature = "fuzz-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn buffered_capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Current maximum frame length ceiling for fuzzing invariants.
+    #[cfg(feature = "fuzz-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn max_message_len_value(&self) -> u16 {
+        self.max_message_len()
+    }
+
+    /// Type octet of the next buffered frame for fuzzing invariants.
+    #[cfg(feature = "fuzz-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn next_frame_type_value(&self) -> Option<u8> {
+        self.next_frame_type()
+    }
+
+    /// Release grown backing storage while keeping the length limit.
+    #[cfg(feature = "fuzz-support")]
+    #[doc(hidden)]
+    pub fn reset_storage_for_fuzz(&mut self) {
+        self.reset_storage();
+    }
 }
 
 impl Default for ReadBuffer {

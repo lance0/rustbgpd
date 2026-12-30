@@ -426,3 +426,360 @@ fn flowspec_actions(actions: &[proto::FlowSpecAction]) -> Vec<Action> {
     }
     actions
 }
+
+fn fuzz_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("create fuzz current-thread tokio runtime")
+    })
+}
+
+fn fuzz_peer_info(
+    address: IpAddr,
+    asn: u32,
+    state: rustbgpd_fsm::SessionState,
+) -> crate::peer_types::PeerInfo {
+    crate::peer_types::PeerInfo {
+        address,
+        interface: None,
+        remote_asn: asn,
+        description: "fuzz-peer".to_string(),
+        peer_group: Some("transit".to_string()),
+        state,
+        enabled: true,
+        admin_down_reason: None,
+        graceful_shutdown_advertise_intent: false,
+        prefix_count: 10,
+        rejected_routes_retained: Some(0),
+        prefix_count_ipv4: 10,
+        prefix_count_ipv6: 0,
+        inbound_prefix_limits: Vec::new(),
+        hold_time: Some(90),
+        min_hold_time: None,
+        send_hold_time: 0,
+        max_prefixes: None,
+        max_prefix_action: "shutdown".to_string(),
+        max_prefix_restart_seconds: None,
+        max_prefix_restart_remaining_millis: None,
+        families: Vec::new(),
+        required_families: Vec::new(),
+        negotiated_session: None,
+        remove_private_as: rustbgpd_transport::RemovePrivateAs::Disabled,
+        discard_path_attributes: std::sync::Arc::from([]),
+        route_server_client: false,
+        per_client_best: false,
+        next_hop_ownership_strict_peer: false,
+        interpret_rfc1997: true,
+        accept_origin_validation_state: false,
+        rs_control_communities: false,
+        orr_vantage: None,
+        local_role: None,
+        strict_role: false,
+        remote_role: None,
+        role_negotiated: false,
+        add_path_receive: false,
+        add_path_send: false,
+        add_path_send_max: 0,
+        paths_limit_receive_max: 0,
+        peer_paths_limits: Vec::new(),
+        effective_add_path_send_limits: Vec::new(),
+        updates_received: 7,
+        updates_sent: 5,
+        notifications_received: 1,
+        notifications_sent: 0,
+        messages_received: 8,
+        messages_sent: 5,
+        route_reflector_client: false,
+        otc_routes_blocked: 0,
+        import_policy_routes_permitted: 10,
+        import_policy_routes_denied: 0,
+        export_policy_routes_permitted: 5,
+        export_policy_routes_denied: 0,
+        flap_count: 1,
+        uptime_secs: 60,
+        reconnect_in_secs: 0,
+        last_error: String::new(),
+        last_error_unix_ms: 0,
+        authentication: "plaintext".to_string(),
+        tcp_ao_info: None,
+        tcp_ao_rotation: rustbgpd_transport::TcpAoRotationStatus::default(),
+        is_dynamic: false,
+        accepted_dynamic_range: None,
+        stale: false,
+        slow_peer: false,
+        bmp_identity_excluded: false,
+        rfc8212_import_policy: crate::peer_types::Rfc8212PolicyStatus::NotRequired,
+        rfc8212_export_policy: crate::peer_types::Rfc8212PolicyStatus::NotRequired,
+        remote_asn_mode: crate::peer_types::RemoteAsnMode::Numeric,
+        negotiated_remote_asn: Some(asn),
+        interface_only: None,
+    }
+}
+
+/// Drive the real `GNmi::set` handler in-memory with a caller-supplied hook.
+///
+/// # Errors
+/// Returns the gRPC `Status` produced by `GNmi::set`.
+pub fn gnmi_set_call(
+    read_only: bool,
+    request: crate::gnmi::SetRequest,
+    handler: Option<crate::server::GnmiSetFn>,
+) -> Result<crate::gnmi::SetResponse, Status> {
+    use crate::gnmi::g_nmi_server::GNmi as _;
+
+    let tier = if read_only {
+        crate::authz::AuthTier::SensitiveRead
+    } else {
+        crate::authz::AuthTier::OperatorOnly
+    };
+    let service =
+        crate::gnmi_service::GnmiService::with_peer_snapshot(65001, "192.0.2.1", || async {
+            Ok(Vec::new())
+        })
+        .with_max_tier_for_fuzz(tier)
+        .with_set_handler(handler);
+    fuzz_runtime()
+        .block_on(service.set(tonic::Request::new(request)))
+        .map(tonic::Response::into_inner)
+}
+
+/// Drive the real `GnmiService::subscribe_from_stream` handler over a sequence
+/// of decoded `SubscribeRequest` messages and verify refusal codes, determinism,
+/// slot-permit conservation, and post-refusal baseline health.
+///
+/// # Errors
+/// Returns the initial refusal `Status` when the subscription setup is refused.
+fn drain_subscribe_once(
+    service: &crate::gnmi_service::GnmiService,
+    requests: &[crate::gnmi::SubscribeRequest],
+    is_once: bool,
+) -> Result<usize, Status> {
+    use tokio_stream::StreamExt as _;
+
+    let owned_requests: Vec<_> = requests.to_vec();
+    fuzz_runtime().block_on(async move {
+        let inbound = tokio_stream::iter(owned_requests.into_iter().map(Ok));
+        let mut stream = service.subscribe_from_stream(inbound).await?;
+        let mut count = 0usize;
+        let mut saw_sync = false;
+        let mut saw_err = false;
+        for _ in 0..32 {
+            match tokio::time::timeout(std::time::Duration::from_millis(5), stream.next()).await {
+                Ok(Some(Ok(resp))) => {
+                    count += 1;
+                    if matches!(
+                        resp.response,
+                        Some(crate::gnmi::subscribe_response::Response::SyncResponse(
+                            true
+                        ))
+                    ) {
+                        saw_sync = true;
+                    }
+                }
+                Ok(Some(Err(err))) => {
+                    saw_err = true;
+                    assert!(
+                        !err.message().is_empty(),
+                        "stream error status had empty message: {:?}",
+                        err.code()
+                    );
+                    break;
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        drop(stream);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        if is_once && !saw_err {
+            assert!(
+                saw_sync,
+                "accepted ONCE subscribe ended without sync_response"
+            );
+        }
+        Ok(count)
+    })
+}
+
+fn verify_control_once_probe(service: &crate::gnmi_service::GnmiService) {
+    use tokio_stream::StreamExt as _;
+
+    let control_path = crate::gnmi::Path {
+        #[allow(deprecated)]
+        element: Vec::new(),
+        origin: "openconfig".to_string(),
+        target: String::new(),
+        elem: vec![
+            crate::gnmi::PathElem {
+                name: "network-instances".to_string(),
+                key: std::collections::HashMap::new(),
+            },
+            crate::gnmi::PathElem {
+                name: "network-instance".to_string(),
+                key: [("name".to_string(), "DEFAULT".to_string())].into(),
+            },
+            crate::gnmi::PathElem {
+                name: "protocols".to_string(),
+                key: std::collections::HashMap::new(),
+            },
+            crate::gnmi::PathElem {
+                name: "protocol".to_string(),
+                key: [
+                    ("identifier".to_string(), "BGP".to_string()),
+                    ("name".to_string(), "BGP".to_string()),
+                ]
+                .into(),
+            },
+            crate::gnmi::PathElem {
+                name: "bgp".to_string(),
+                key: std::collections::HashMap::new(),
+            },
+            crate::gnmi::PathElem {
+                name: "global".to_string(),
+                key: std::collections::HashMap::new(),
+            },
+            crate::gnmi::PathElem {
+                name: "state".to_string(),
+                key: std::collections::HashMap::new(),
+            },
+            crate::gnmi::PathElem {
+                name: "as".to_string(),
+                key: std::collections::HashMap::new(),
+            },
+        ],
+    };
+    let control_req = crate::gnmi::SubscribeRequest {
+        request: Some(crate::gnmi::subscribe_request::Request::Subscribe(
+            crate::gnmi::SubscriptionList {
+                prefix: None,
+                subscription: vec![crate::gnmi::Subscription {
+                    path: Some(control_path),
+                    mode: crate::gnmi::SubscriptionMode::TargetDefined as i32,
+                    sample_interval: 0,
+                    suppress_redundant: false,
+                    heartbeat_interval: 0,
+                }],
+                qos: None,
+                mode: crate::gnmi::subscription_list::Mode::Once as i32,
+                allow_aggregation: false,
+                use_models: Vec::new(),
+                encoding: crate::gnmi::Encoding::JsonIetf as i32,
+                updates_only: false,
+            },
+        )),
+        extension: Vec::new(),
+    };
+    fuzz_runtime().block_on(async {
+        let mut stream = service
+            .subscribe_from_stream(tokio_stream::iter([Ok(control_req)]))
+            .await
+            .expect("control ONCE probe failed after fuzzed Subscribe");
+        let mut got_as = false;
+        let mut got_sync = false;
+        while let Some(item) = stream.next().await {
+            let resp = item.expect("control ONCE item failed");
+            match resp.response {
+                Some(crate::gnmi::subscribe_response::Response::Update(n)) => {
+                    for u in n.update {
+                        if let Some(crate::gnmi::TypedValue {
+                            value: Some(crate::gnmi::typed_value::Value::JsonIetfVal(bytes)),
+                        }) = u.val
+                            && bytes == b"65001"
+                        {
+                            got_as = true;
+                        }
+                    }
+                }
+                Some(crate::gnmi::subscribe_response::Response::SyncResponse(true)) => {
+                    got_sync = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(got_as && got_sync, "control ONCE baseline corrupted");
+    });
+}
+
+///
+/// # Panics
+/// When slot permits leak, `ONCE` misses `sync_response`, refusal status codes
+/// violate the contract, or the post-call control `ONCE` probe changes.
+pub fn gnmi_subscribe_sequence(
+    requests: &[crate::gnmi::SubscribeRequest],
+    with_on_change: bool,
+) -> Result<usize, Status> {
+    let peers = vec![
+        fuzz_peer_info(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            65002,
+            rustbgpd_fsm::SessionState::Established,
+        ),
+        fuzz_peer_info(
+            IpAddr::V6("2001:db8::10".parse().expect("valid IPv6")),
+            65003,
+            rustbgpd_fsm::SessionState::Active,
+        ),
+    ];
+    let (event_tx, _event_rx) = tokio::sync::broadcast::channel(8);
+    let mut service =
+        crate::gnmi_service::GnmiService::with_peer_snapshot(65001, "192.0.2.1", move || {
+            let peers = peers.clone();
+            async move { Ok(peers) }
+        });
+    if with_on_change {
+        let tx = event_tx.clone();
+        service = service.with_session_events_for_fuzz(move || {
+            let rx = tx.subscribe();
+            async move { Ok(rx) }
+        });
+    }
+
+    let is_once = requests.first().is_some_and(|req| {
+        matches!(
+            &req.request,
+            Some(crate::gnmi::subscribe_request::Request::Subscribe(list))
+                if list.mode == crate::gnmi::subscription_list::Mode::Once as i32
+        )
+    });
+
+    let first = drain_subscribe_once(&service, requests, is_once);
+
+    // Wait briefly if a spawned task is still unwinding its permit drop.
+    fuzz_runtime().block_on(async {
+        for _ in 0..16 {
+            let (avail_sub, max_sub) = service.subscribe_slot_permits();
+            let (avail_ren, max_ren) = service.render_slot_permits();
+            if avail_sub == max_sub && avail_ren == max_ren {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let (avail_sub, max_sub) = service.subscribe_slot_permits();
+    let (avail_ren, max_ren) = service.render_slot_permits();
+    assert_eq!(
+        avail_sub, max_sub,
+        "gNMI Subscribe leaked subscribe_slots permits"
+    );
+    assert_eq!(
+        avail_ren, max_ren,
+        "gNMI Subscribe leaked render_slots permits"
+    );
+
+    if let Err(err) = &first {
+        let second = drain_subscribe_once(&service, requests, is_once)
+            .expect_err("refused Subscribe succeeded on replay");
+        assert_eq!(
+            (err.code(), err.message()),
+            (second.code(), second.message()),
+            "refused Subscribe was non-deterministic"
+        );
+    }
+
+    verify_control_once_probe(&service);
+    first
+}

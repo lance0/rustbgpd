@@ -66,6 +66,9 @@ pub mod bond_lacp;
 mod bum_filter;
 mod fdb;
 mod fdb_nhg;
+#[cfg(feature = "fuzz-support")]
+#[doc(hidden)]
+pub mod fuzz_support;
 mod ip_vrf;
 mod l3;
 mod l3_adoption;

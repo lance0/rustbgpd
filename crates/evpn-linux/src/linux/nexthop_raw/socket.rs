@@ -973,6 +973,137 @@ fn parse_dump_message_for_class(
     Ok(Some(KernelNexthop { id: nh_id, kind }))
 }
 
+#[cfg(feature = "fuzz-support")]
+pub(crate) fn fuzz_nexthop_datagram(buf: &[u8]) {
+    let seq = 1u32;
+
+    // 1. ACK / error response parser determinism.
+    let r1 = parse_response_for_seq(buf, seq);
+    let r2 = parse_response_for_seq(buf, seq);
+    assert_eq!(
+        r1.is_ok(),
+        r2.is_ok(),
+        "parse_response_for_seq non-deterministic"
+    );
+    assert_eq!(
+        r1.as_ref().ok().map(|o| o.as_ref().map(|a| match a {
+            AckOutcome::Ok => 0,
+            AckOutcome::Errno(e) => *e,
+        })),
+        r2.as_ref().ok().map(|o| o.as_ref().map(|a| match a {
+            AckOutcome::Ok => 0,
+            AckOutcome::Errno(e) => *e,
+        })),
+        "parse_response_for_seq non-deterministic"
+    );
+
+    // 2. Multipart dump parsers (L2 NHG, L3 NHG, FDB NHID census, group census).
+    let mut l2_a = Vec::new();
+    let mut l2_b = Vec::new();
+    let d_l2_a = drain_dump_datagram_for_class(buf, seq, NexthopDumpClass::L2FdbNhg, &mut l2_a);
+    let d_l2_b = drain_dump_datagram_for_class(buf, seq, NexthopDumpClass::L2FdbNhg, &mut l2_b);
+    assert_eq!(d_l2_a.is_ok(), d_l2_b.is_ok());
+    assert_eq!(l2_a, l2_b);
+    for entry in &l2_a {
+        assert!(
+            NhIdAllocator::is_ours(entry.id),
+            "L2 dump returned non-L2 NHID {:#x}",
+            entry.id
+        );
+    }
+
+    let mut l3_a = Vec::new();
+    let mut l3_b = Vec::new();
+    let d_l3_a = drain_dump_datagram_for_class(buf, seq, NexthopDumpClass::L3FdbNhg, &mut l3_a);
+    let d_l3_b = drain_dump_datagram_for_class(buf, seq, NexthopDumpClass::L3FdbNhg, &mut l3_b);
+    assert_eq!(d_l3_a.is_ok(), d_l3_b.is_ok());
+    assert_eq!(l3_a, l3_b);
+    for entry in &l3_a {
+        assert!(
+            NhIdAllocator::is_l3_ours(entry.id),
+            "L3 dump returned non-L3 NHID {:#x}",
+            entry.id
+        );
+    }
+
+    let mut neigh_a = BTreeSet::new();
+    let mut neigh_b = BTreeSet::new();
+    let neigh_res_a = drain_neigh_dump_datagram(buf, seq, &mut neigh_a);
+    let neigh_res_b = drain_neigh_dump_datagram(buf, seq, &mut neigh_b);
+    assert_eq!(neigh_res_a.is_ok(), neigh_res_b.is_ok());
+    assert_eq!(neigh_a, neigh_b);
+
+    let mut grp_a = BTreeMap::new();
+    let mut grp_b = BTreeMap::new();
+    let grp_res_a = drain_group_dump_datagram(buf, seq, &mut grp_a);
+    let grp_res_b = drain_group_dump_datagram(buf, seq, &mut grp_b);
+    assert_eq!(grp_res_a.is_ok(), grp_res_b.is_ok());
+    assert_eq!(grp_a, grp_b);
+
+    fuzz_nexthop_body_and_intr(buf, seq);
+}
+
+#[cfg(feature = "fuzz-support")]
+fn fuzz_nexthop_body_and_intr(buf: &[u8], seq: u32) {
+    // 3. Direct body decoders + independent NDA_NH_ID TLV walk agreement.
+    let nh_id = parse_neigh_nh_id(buf);
+    assert_eq!(nh_id.is_ok(), parse_neigh_nh_id(buf).is_ok());
+    if let Ok(parsed_id) = nh_id {
+        let mut cursor = &buf[NDMSG_SIZE..];
+        let mut ref_id = None;
+        while !cursor.is_empty() {
+            let nla_len = usize::from(u16::from_ne_bytes([cursor[0], cursor[1]]));
+            let nla_type = u16::from_ne_bytes([cursor[2], cursor[3]]) & NLA_TYPE_MASK;
+            if nla_type == NDA_NH_ID {
+                ref_id = Some(u32::from_ne_bytes([
+                    cursor[4], cursor[5], cursor[6], cursor[7],
+                ]));
+            }
+            let step = nla_align(nla_len);
+            if step > cursor.len() {
+                break;
+            }
+            cursor = &cursor[step..];
+        }
+        assert_eq!(
+            parsed_id, ref_id,
+            "parse_neigh_nh_id disagreed with independent TLV walk"
+        );
+    }
+    let _ = parse_nexthop_attrs(buf);
+    let _ = parse_group_dump_message(buf);
+    let _ = parse_dump_message_for_class(buf, NexthopDumpClass::L2FdbNhg);
+    let _ = parse_dump_message_for_class(buf, NexthopDumpClass::L3FdbNhg);
+
+    // 4. NLM_F_DUMP_INTR fail-closed oracle: if the first frame matching `seq`
+    // is well-framed and we set NLM_F_DUMP_INTR on it, every dump drainer must
+    // reject the datagram as DumpIncomplete("NLM_F_DUMP_INTR").
+    let mut offset = 0usize;
+    while offset + NLMSGHDR_SIZE <= buf.len() {
+        let hdr = &buf[offset..offset + NLMSGHDR_SIZE];
+        let nlmsg_len = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let nlmsg_seq = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        if nlmsg_len < NLMSGHDR_SIZE || offset + nlmsg_len > buf.len() {
+            break;
+        }
+        if nlmsg_seq == seq {
+            let mut intr = buf.to_vec();
+            let flags = u16::from_ne_bytes([intr[offset + 6], intr[offset + 7]]) | NLM_F_DUMP_INTR;
+            intr[offset + 6..offset + 8].copy_from_slice(&flags.to_ne_bytes());
+            let mut tmp_l2 = Vec::new();
+            let err =
+                drain_dump_datagram_for_class(&intr, seq, NexthopDumpClass::L2FdbNhg, &mut tmp_l2)
+                    .expect_err("NLM_F_DUMP_INTR datagram must fail closed");
+            assert!(
+                matches!(err, NexthopError::DumpIncomplete("NLM_F_DUMP_INTR")),
+                "unexpected error for NLM_F_DUMP_INTR: {err:?}"
+            );
+            break;
+        }
+        offset += nla_align(nlmsg_len);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

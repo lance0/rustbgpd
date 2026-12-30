@@ -1,0 +1,3 @@
+not-json-at-all
+[{"jsonrpc":"2.0","id":1,"method":"ping"}]
+{"jsonrpc":"2.0","method":"notifications/custom"}

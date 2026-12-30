@@ -160,6 +160,14 @@ fn recv_reply(socket: &Socket, timeout: Duration) -> Result<Vec<u8>, LacpPartner
     }
 }
 
+/// Fuzz helper exposing `lacp_partner_from_link`.
+#[cfg(feature = "fuzz-support")]
+pub(super) fn fuzz_lacp_partner_from_link(
+    link: &LinkMessage,
+) -> Result<LacpPartner, LacpPartnerError> {
+    lacp_partner_from_link(link)
+}
+
 /// Project one `RTM_NEWLINK` message onto the bond's LACP partner.
 fn lacp_partner_from_link(link: &LinkMessage) -> Result<LacpPartner, LacpPartnerError> {
     let infos = link

@@ -16,6 +16,7 @@ readme = "README.md"
 # Enabled by the root `jemalloc` feature so the gauges exist exactly
 # when jemalloc is the global allocator.
 jemalloc = ["tikv-jemalloc-ctl"]
+fuzz-support = []
 
 [dependencies]
 prometheus.workspace = true

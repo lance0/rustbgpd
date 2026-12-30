@@ -37,12 +37,10 @@ const NOT_MIRRORED: &[&str] = &[
     "evpn_segment",
     "evpn_svi",
     "fib_table_control",
-    "gnmi_set_bridge",
     // Host diagnostics are main/CLI consumers, outside config's lib closure.
     "host_ipv6",
     "host_ipv6_runtime",
     "link_failover",
-    "metrics_server",
     "mrt_check",
     "peer_manager",
     "policy_admin",
@@ -59,6 +57,8 @@ const NOT_MIRRORED: &[&str] = &[
 /// `ra_discovery` submodules they read without the rest of those modules.
 const LIB_ONLY: &[&str] = &[
     "blackhole_owned_state",
+    "gnmi_fuzz",
+    "metrics_http_fuzz",
     "ra_fuzz",
     "ra_packet",
     "state_fuzz",
