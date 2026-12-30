@@ -351,6 +351,7 @@ message StreamApplyConfigMetadata {
   string client_request_id = 4;
   string comment = 5;
   string confirm_id = 6;
+  // Same timeout rules as ApplyConfigTransactionRequest.confirm_timeout_seconds.
   uint32 confirm_timeout_seconds = 7;
 }
 
@@ -440,8 +441,9 @@ message ApplyConfigTransactionRequest {
   // ConfirmConfigTransaction is called with the same value before the timeout.
   // This is a correlation handle, not an authorization credential.
   string confirm_id = 5;
-  // Optional confirmed-commit timeout in seconds. A zero value uses the daemon
-  // default when confirm_id is set and is ignored otherwise.
+  // A positive timeout requires confirm_id. Without it, the daemon returns
+  // INVALID_ARGUMENT. With confirm_id, zero selects the default of 600 seconds.
+  // Values above 86400 seconds are rejected.
   uint32 confirm_timeout_seconds = 6;
 }
 

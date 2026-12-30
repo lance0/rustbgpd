@@ -885,7 +885,7 @@ enum ConfigAction {
         #[arg(long, value_name = "ID")]
         confirm_id: Option<String>,
 
-        /// Confirmed-commit timeout in seconds; daemon default is 600, max is 86400
+        /// Timeout in seconds; requires --confirm-id. Zero uses 600, maximum 86400
         #[arg(
             long = "confirm-timeout",
             value_name = "SECONDS",
@@ -961,7 +961,7 @@ enum ConfigAction {
         #[arg(long, value_name = "ID")]
         confirm_id: Option<String>,
 
-        /// Confirmed-commit timeout in seconds; daemon default is 600, max is 86400
+        /// Timeout in seconds; requires --confirm-id. Zero uses 600, maximum 86400
         #[arg(
             long = "confirm-timeout",
             value_name = "SECONDS",
