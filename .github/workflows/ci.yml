@@ -114,14 +114,6 @@ jobs:
           bash -n .github/scripts/apt-install.sh
           shellcheck .github/scripts/apt-install.sh
           bash .github/scripts/apt-install.sh --self-test
-      - name: Prove CI image-primer contract
-        run: |
-          bash -n .github/scripts/retry-docker-image.sh
-          shellcheck .github/scripts/retry-docker-image.sh
-          shellcheck .github/scripts/assert-lab-torn-down.sh .github/scripts/report-bundled-scenarios.sh
-          python3 -m unittest -v scripts/test_retry_docker_image.py
-          python3 -m unittest -v scripts/test_check_ci_image_primer_contract.py
-          python3 scripts/check_ci_image_primer_contract.py
       - name: Prove CI scale split contract
         run: |
           python3 -m unittest -v scripts/test_check_ci_scale_split_contract.py
@@ -169,13 +161,6 @@ jobs:
       # The released-state fixture recapture helper has no other CI executor.
       - name: Prove released-state capture helper
         run: python3 -m unittest -v scripts/test_capture_released_state.py
-      # A reintroduced floating toolchain stays invisible until an upstream
-      # compiler break takes the scheduled campaign down, and the failure then
-      # reads as if it came from this repository.
-      - name: Prove every fuzz-toolchain consumer reads the reviewed pin
-        run: |
-          python3 -m unittest -v scripts/test_check_fuzz_toolchain_pin.py
-          python3 scripts/check_fuzz_toolchain_pin.py
       # The scheduled fuzz campaign restores and seals its corpus through this
       # helper; nothing else executes its boundary tests.
       - name: Prove fuzz corpus cache boundary
@@ -184,9 +169,6 @@ jobs:
       - name: Install receipt-tool dependencies
         run: |
           .github/scripts/apt-install.sh --command rg ripgrep
-      - run: cargo fmt --check
-      # Each fuzz crate is its own workspace, so the root check skips it.
-      - run: rustfmt --check --edition 2024 crates/*/fuzz/fuzz_targets/*.rs
       - name: Check clippy suppression reasons
         run: |
           python3 -m unittest -v scripts/test_check_clippy_reasons.py
@@ -502,22 +484,17 @@ jobs:
         if: matrix.shard == 2
         run: cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec
 
-  # Every workspace test runs in one of the two parts. Run binaries
-  # sequentially: CLI doctor tests discover live daemons and some tests own
-  # process-global signals.
+  # Keep the optimized RIB build separate from the daemon's test build:
+  # together they exceed runner memory. Each build has two test shards.
   core_tests:
-    name: core tests / rustdoc (${{ matrix.part }})
+    name: core tests / rustdoc (${{ matrix.part }} ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        # The RIB's tests took three quarters of all test time, nearly all of
-        # it in unoptimized RIB code. Optimized a little, they need a fifth of
-        # that, but build more slowly. So one runner builds and runs only them,
-        # and the other never builds them. Together with the daemon's tests,
-        # that build also needs more memory than a runner has.
         part: [rib, rest]
+        shard: [1, 2]
     env:
       # For the RIB's tests and all they link. Debug assertions and overflow
       # checks stay on. The variable is part of the cache key.
@@ -530,11 +507,12 @@ jobs:
         with:
           toolchain: stable
       - uses: ./.github/actions/install-protobuf
-      # Each part builds its own dependencies and keeps its own cache.
+      # Share the existing main cache within each pair. Shard 1 also builds
+      # the nested binaries and docs, so it saves the wider dependency set.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - name: Resolve pinned cargo-nextest checksum
         id: nextest-pin
         shell: bash
@@ -585,42 +563,51 @@ jobs:
       # command per package keeps each package's own feature resolution, so the
       # nested runs find fresh fingerprints.
       - name: Build the binaries root tests start through nested Cargo
-        if: matrix.part == 'rest'
+        if: matrix.part == 'rest' && matrix.shard == 1
         run: |
           cargo build --locked -p rustbgpctl --bin rbgp
           cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter
           cargo build --locked -p rs-config-render --bin rs-config-render
-      - name: Run every other test
+      # Keep CLI doctor away from integration tests that start live daemons.
+      # API and policy balance the time left after shard 1's one-off builds.
+      # Both UDP/3784 tests stay in the daemon binary's nextest group.
+      - name: Run the non-RIB shard
         if: matrix.part == 'rest'
-        run: cargo nextest run --locked --workspace --exclude rustbgpd-rib --profile ci
+        run: |
+          tests='(kind(test) - package(rustbgpctl)) | package(rustbgpd-api) | package(rustbgpd-policy)'
+          if [[ ${{ matrix.shard }} == 2 ]]; then tests="not ($tests)"; fi
+          cargo nextest run --locked --workspace --exclude rustbgpd-rib --profile ci -E "$tests"
       # Without its features, the RIB's tests that other packages switch on in a
       # workspace build would be missing.
       - name: Build and run the RIB's tests
         if: matrix.part == 'rib'
+        env:
+          # Skip line tables in this build, not debug assertions or overflow checks.
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           cargo nextest run --locked -p rustbgpd-rib --all-features --no-run
-          cargo nextest run --locked -p rustbgpd-rib --all-features --profile ci
+          cargo nextest run --locked -p rustbgpd-rib --all-features --profile ci --partition slice:${{ matrix.shard }}/2
       # The harness=false allocation binary cannot be listed by nextest; the
       # ci profile's default filter excludes it and it runs under cargo test.
       - run: cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation
-        if: matrix.part == 'rest'
+        if: matrix.part == 'rest' && matrix.shard == 1
       - run: cargo doc --locked --workspace --lib --bin rustbgpd --bin rbgp --no-deps --document-private-items
-        if: matrix.part == 'rest'
+        if: matrix.part == 'rest' && matrix.shard == 1
         env:
           RUSTDOCFLAGS: "-D warnings"
       - run: cargo doc --locked -p rustbgpd-wire --lib --no-deps --features tokio-codec
-        if: matrix.part == 'rest'
+        if: matrix.part == 'rest' && matrix.shard == 1
         env:
           RUSTDOCFLAGS: "-D warnings"
       - run: cargo test --locked --workspace --doc
-        if: matrix.part == 'rest'
+        if: matrix.part == 'rest' && matrix.shard == 1
       - run: cargo test --locked -p rustbgpd-wire --features tokio-codec
-        if: matrix.part == 'rest'
+        if: matrix.part == 'rest' && matrix.shard == 1
       - name: Upload JUnit XML
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: nextest-junit-${{ matrix.part }}
+          name: nextest-junit-${{ matrix.part }}-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: error
           retention-days: 7
@@ -646,6 +633,25 @@ jobs:
       - name: Install receipt-tool dependencies
         run: |
           .github/scripts/apt-install.sh --command rg ripgrep
+      # These checks need no build and use tools already on this runner.
+      - name: Prove CI image-primer contract
+        run: |
+          bash -n .github/scripts/retry-docker-image.sh
+          shellcheck .github/scripts/retry-docker-image.sh
+          shellcheck .github/scripts/assert-lab-torn-down.sh .github/scripts/report-bundled-scenarios.sh
+          python3 -m unittest -v scripts/test_retry_docker_image.py
+          python3 -m unittest -v scripts/test_check_ci_image_primer_contract.py
+          python3 scripts/check_ci_image_primer_contract.py
+      # A reintroduced floating toolchain stays invisible until an upstream
+      # compiler break takes the scheduled campaign down, and the failure then
+      # reads as if it came from this repository.
+      - name: Prove every fuzz-toolchain consumer reads the reviewed pin
+        run: |
+          python3 -m unittest -v scripts/test_check_fuzz_toolchain_pin.py
+          python3 scripts/check_fuzz_toolchain_pin.py
+      - run: cargo fmt --check
+      # Each fuzz crate is its own workspace, so the root check skips it.
+      - run: rustfmt --check --edition 2024 crates/*/fuzz/fuzz_targets/*.rs
       - name: Check scale harnesses and receipt classifiers
         run: |
           set -euo pipefail

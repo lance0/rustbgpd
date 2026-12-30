@@ -100,26 +100,33 @@ BENCH_SMOKE_COMMANDS = (
     "cargo test --locked -p rustbgpd-mrt --features snapshot-allocation-diagnostics --bench snapshot_allocation -- diagnostic --candidate --smoke",
     "cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec",
 )
-# One part builds and runs the RIB's tests, optimized. The other excludes
-# exactly that package and does all the rest: the other tests, the steps nextest
-# cannot run (the harness=false allocation binary, doc tests and the wire codec
-# tests) and both rustdoc builds.
-# The binaries root tests start through a nested Cargo `run -p` build first,
-# one package per command, so no test compiles them inside its own timeout.
-CORE_TESTS_RIB_STEP = """\
-      - name: Build and run the RIB's tests
-        if: matrix.part == 'rib'
-        run: |
-          cargo nextest run --locked -p rustbgpd-rib --all-features --no-run
-          cargo nextest run --locked -p rustbgpd-rib --all-features --profile ci
+# Pin the complete product: an extra exclude can drop just one shard.
+CORE_TESTS_MATRIX = """\
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [rib, rest]
+        shard: [1, 2]
+    env:
 """
 CORE_TESTS_OPT_LEVEL = "      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.part == 'rib' && '1' || '0' }}\n"
-CORE_TESTS_COMMANDS = (
+CORE_TESTS_RIB = (
+    "cargo nextest run --locked -p rustbgpd-rib --all-features --no-run",
+    "cargo nextest run --locked -p rustbgpd-rib --all-features --profile ci --partition slice:${{ matrix.shard }}/2",
+)
+CORE_TESTS_REST = (
     "cargo nextest run --locked --workspace --exclude rustbgpd-rib --no-run",
+    'cargo nextest run --locked --workspace --exclude rustbgpd-rib --profile ci -E "$tests"',
+)
+CORE_TESTS_REST_FILTER = """\
+          tests='(kind(test) - package(rustbgpctl)) | package(rustbgpd-api) | package(rustbgpd-policy)'
+          if [[ ${{ matrix.shard }} == 2 ]]; then tests="not ($tests)"; fi
+"""
+# Only the shard with the root integration tests needs the nested builds.
+CORE_TESTS_ONCE = (
     "cargo build --locked -p rustbgpctl --bin rbgp",
     "cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter",
     "cargo build --locked -p rs-config-render --bin rs-config-render",
-    "cargo nextest run --locked --workspace --exclude rustbgpd-rib --profile ci",
     "cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation",
     "cargo test --locked --workspace --doc",
     "cargo test --locked -p rustbgpd-wire --features tokio-codec",
@@ -498,20 +505,28 @@ def check(root: Path) -> list[str]:
             errors.append(f"{command} must run {where}")
 
     core_tests = jobs.get("core_tests", "")
-    # Whole commands: an exclusion or filter added at the end would drop tests from both parts.
+    if CORE_TESTS_MATRIX not in core_tests:
+        errors.append("core_tests must run both shards of rib and rest without fail-fast")
+    if CORE_TESTS_OPT_LEVEL not in core_tests:
+        errors.append("core_tests must optimize the RIB tests separately")
+    if 'name: nextest-junit-${{ matrix.part }}-${{ matrix.shard }}\n' not in core_tests:
+        errors.append("core_tests must upload distinct JUnit artifacts for all four shards")
+    # Match whole commands: extra filters at the end can silently drop tests.
     core_test_lines = Counter(re.sub(r"^(?:- )?run: ", "", line) for line in _logical_lines(core_tests))
-    for command in CORE_TESTS_COMMANDS:
-        if text.count(command) != 1 or core_test_lines[command] != 1:
-            errors.append(f"{command} must exist exactly once in core_tests")
-    if "        part: [rib, rest]\n" not in core_tests or "      fail-fast: false\n" not in core_tests:
-        errors.append("core_tests must run both parts on separate matrix runners without canceling either")
-    if CORE_TESTS_RIB_STEP not in core_tests or CORE_TESTS_OPT_LEVEL not in core_tests:
-        errors.append("core_tests must build and run the RIB's tests, optimized, in their own part")
     core_steps = re.split(r"(?m)^ {6}- ", core_tests)[1:]
-    for command in CORE_TESTS_COMMANDS:
-        guards = [re.findall(r"(?m)^ {8}if: (.*)$", step) for step in core_steps if command in step]
-        if guards != [["matrix.part == 'rest'"]]:
-            errors.append(f"{command} must run in the rest part")
+    for guard, commands in (
+        ("matrix.part == 'rib'", CORE_TESTS_RIB),
+        ("matrix.part == 'rest'", CORE_TESTS_REST),
+        ("matrix.part == 'rest' && matrix.shard == 1", CORE_TESTS_ONCE),
+    ):
+        for command in commands:
+            if text.count(command) != 1 or core_test_lines[command] != 1:
+                errors.append(f"{command} must exist exactly once in core_tests")
+            guards = [re.findall(r"(?m)^ {8}if: (.*)$", step) for step in core_steps if command in step]
+            if guards != [[guard]]:
+                errors.append(f"{command} must run only when {guard}")
+    if CORE_TESTS_REST_FILTER + "          " + CORE_TESTS_REST[1] not in core_tests:
+        errors.append("core_tests must run complementary non-RIB filters with CLI and daemon tests apart")
     if core_tests.count('RUSTDOCFLAGS: "-D warnings"') != 2:
         errors.append("core_tests rustdoc warnings contract drifted")
 
