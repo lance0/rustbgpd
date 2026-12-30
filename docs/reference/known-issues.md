@@ -333,6 +333,16 @@ resolved.
   and this shape, not other client counts, table sizes, address families,
   hardware or versions.
 
+- **A policy reload just after a large neighbor goes down holds other updates
+  until its routes are gone.** The reload waits for that cleanup, and every
+  route update behind it waits too. With one IPv4 neighbor leaving and four
+  receivers, the longest wait of an unrelated update was 52 ms at 10,000
+  routes, 580 ms at 100,000 and 3.1 s at 500,000. Sessions stayed up and
+  `/readyz` answered within 12 ms. If the reload starts before the neighbor
+  goes down, other updates keep moving. v0.90.4 behaves the same way.
+  **What to do:** after a neighbor with a full table drops, give the daemon a
+  few seconds before you reload policy.
+
 - **A burst of peers negotiating unicast and FlowSpec can delay other
   updates during initial replay if the RIB holds FlowSpec rules.** Eligible
   single-best group clients now [receive unicast in pages](rib-lifecycle.md)
