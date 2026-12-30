@@ -1624,12 +1624,14 @@ Use SIGHUP for these edits.
 CLI equivalent:
 
 ```bash
-rbgp config diff /tmp/new-config.toml
-rbgp --json config diff /tmp/new-config.toml
-# The runtime snapshot token printed by plan is opaque — capture it and pass
-# it back verbatim:
-RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan /tmp/new-config.toml \
-  | jq -er 'select(.status == "committable") | .runtime_snapshot_token')" || exit 1
+# Diff exits 1 for changes. Plan exits 2 for a committable candidate.
+rbgp config diff /tmp/new-config.toml || [ "$?" -eq 1 ] || exit 1
+rbgp --json config diff /tmp/new-config.toml || [ "$?" -eq 1 ] || exit 1
+plan_rc=0
+plan=$(rbgp --json config plan /tmp/new-config.toml) || plan_rc=$?
+[ "$plan_rc" -eq 2 ] || exit 1
+RUNTIME_SNAPSHOT_TOKEN=$(jq -er 'select(.status == "committable")
+  | .runtime_snapshot_token | strings | select(length > 0)' <<<"$plan") || exit 1
 # For an ordinary commit instead, omit the confirmation options below.
 rbgp config apply /tmp/new-config.toml \
   --expected-runtime-snapshot-token "$RUNTIME_SNAPSHOT_TOKEN" \
@@ -1765,8 +1767,9 @@ observations stay valid. Start a fresh list to retry the complete inventory.
 
 `AddDynamicNeighbor` requires `range` with a CIDR `prefix` and an existing
 `peer_group`. `DeleteDynamicNeighbor` takes the range prefix, not a member
-address. A nonzero `range.remote_asn` requires an exact match. Zero (also
-the default) admits any ASN except that a group with `route_server_client`
+address. A nonzero `range.remote_asn` requires an exact match. For RR or ORR
+clients, set it to the local ASN. Zero or omission rejects the range.
+For other groups, zero (the default) admits any ASN except that a group with `route_server_client`
 enabled, `role`, `next_hop_ownership` or `remove_private_as` excludes the
 local ASN. An empty description means no description.
 
