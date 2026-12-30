@@ -14,6 +14,7 @@ use rustbgpd_policy::{
 
 use super::*;
 
+mod departure_history;
 mod grouped_first_page_totals;
 mod grouped_fleet_hold;
 mod held_policy;

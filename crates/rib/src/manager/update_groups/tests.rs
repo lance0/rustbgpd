@@ -11,6 +11,20 @@ use rustbgpd_wire::{
 use super::*;
 use crate::manager::distribution::OutboundCommitBatch;
 
+impl UpdateGroupRegistry {
+    /// Construct the holes left by distinct retired policies without a quadratic reload loop.
+    pub(in crate::manager) fn add_retired_groups(&mut self, count: usize) {
+        let template = self.groups[0].clone();
+        for _ in 0..count {
+            self.groups.push(GroupKey {
+                chain: Some(self.chains.len()),
+                ..template.clone()
+            });
+            self.chains.push(None);
+        }
+    }
+}
+
 #[test]
 fn canceled_update_group_snapshot_does_not_invoke_builder() {
     let (reply, receiver) = tokio::sync::oneshot::channel::<UpdateGroupSnapshot>();

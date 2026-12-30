@@ -51,7 +51,8 @@ pub(crate) fn count(unit: &'static str, number: usize) {
     });
 }
 
-/// N/G/B/E/C/X, each as (live entries or historical slots, allocated capacity).
+/// N/G/B/E/C/X, each as (entries or historical slots, scan bound).
+/// The ordered live table map visits its length, not a hash bucket array.
 pub(crate) fn input_shape(manager: &RibManager) {
     OBSERVER.with_borrow_mut(|state| {
         if let Some(poll) = &mut state.active {
@@ -62,7 +63,7 @@ pub(crate) fn input_shape(manager: &RibManager) {
                     manager.outbound_peers.capacity(),
                 ),
                 groups,
-                (manager.group_ribs.len(), manager.group_ribs.capacity()),
+                (manager.group_ribs.len(), manager.group_ribs.len()),
                 manager.export_chains.fleet_projection_shape(),
                 chains,
                 (
