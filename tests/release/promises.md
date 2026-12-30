@@ -1,7 +1,7 @@
 # Candidate evidence for the v1 contract
 
 [The contract](../../docs/reference/v1-stable-contract.md) defines the scope.
-This table was reviewed for its text with `git hash-object` `ca6042d7fea160406423f3abab455d9ec7f0e3ac`.
+This table was reviewed for its text with `git hash-object` `33402165457adebdb631cd2803760c9ba8e5214a`.
 After a change there, review the rows and record the new hash.
 Each row names the tests the [candidate check](candidate.py) must see pass.
 The first word identifies the Cargo package and target or the Python module
@@ -68,7 +68,7 @@ outside the stable inventory does not add it to the contract.
 | 3.21 | Lease renewal never creates/resurrects; expired/superseded/unknown incl. exact deadline → `FAILED_PRECONDITION` | `rustbgpd-rib:lib renewal_at_the_deadline_loses_and_never_resurrects`<br>`rustbgpd-rib:lib expired_renewal_fails_and_readd_starts_a_new_generation`<br>`rustbgpd-api:lib remaining_zero_means_the_renewal_is_refused`<br>`rustbgpd-api:lib leased_injection_renewal_and_read_back` |
 | 3.22 | Daemon restart invalidates every lease generation even at same sequence | `rustbgpd-rib:lib incarnations_differ_between_tables_and_fence_generations`<br>`rustbgpd-rib:lib a_restart_invalidates_every_generation` |
 | 3.23 | Lease expiry removes only expired owner's local intent | `rustbgpd-rib:lib expiry_withdraws_both_families_and_reaches_the_peer`<br>`rustbgpd-rib:lib expiry_spares_other_owners_and_unowned_intent`<br>`rustbgpd-rib:lib expiry_removes_ipv6_unicast_and_flowspec_only_for_expired_owner` |
-| 3.24 | Leased add creates leased state or none; unserved RPC → `UNIMPLEMENTED` | `rustbgpd-api:lib leased_adds_never_fall_back_to_permanent_injection`<br>`rustbgpd-api:lib leased_add_validation_rejects_before_the_rib` |
+| 3.24 | Leased add creates leased state or none; unserved RPC after authorization → `UNIMPLEMENTED` | `rustbgpd-api:lib leased_adds_never_fall_back_to_permanent_injection`<br>`rustbgpd-api:lib leased_add_validation_rejects_before_the_rib` |
 | 3.25 | Ownership/generation refusals carry single `ErrorInfo` | `rustbgpd-api:lib lease_conflicts_carry_a_machine_readable_reason`<br>`rustbgpd-rib:lib ownership_mismatches_are_failed_precondition_and_change_nothing` |
 | 3.26 | `ListLeasedKeys` returns ordered delete keys and the live generation for one owner. Foreign tokens yield `INVALID_ARGUMENT`; expiry, restart or generation change yields `ABORTED` (`WALK_INVALIDATED`). | `rustbgpd-rib:lib a_leased_key_walk_refuses_a_page_after_expiry_without_readd`<br>`rustbgpd-api:lib a_leased_key_token_from_a_previous_process_is_aborted`<br>`rustbgpd-rib:lib leased_keys_list_only_the_owners_keys_in_order`<br>`rustbgpd-rib:lib leased_key_pages_report_the_walks_generation`<br>`rustbgpd-rib:lib a_leased_key_walk_refuses_a_restarted_daemon`<br>`rustbgpd-rib:lib a_leased_key_walk_refuses_a_new_generation`<br>`rustbgpd-rib:lib a_leased_key_walk_refuses_a_generation_that_came_and_went`<br>`rustbgpd-api:lib list_leased_keys_returns_delete_keys_and_resumes_by_token`<br>`rustbgpd-api:lib list_leased_keys_token_binds_watermark_without_a_live_lease` |
 | 3.27 | Unknown-outcome leased add retryable as same leased add | `rustbgpd-rib:lib late_expiry_of_an_old_generation_spares_a_retagged_key`<br>`rustbgpd-rib:lib an_add_queued_across_the_deadline_starts_a_new_generation`<br>`rustbgpd-rib:lib an_unchanged_flowspec_readd_does_constant_work_and_sends_nothing` |
@@ -81,7 +81,7 @@ outside the stable inventory does not add it to the contract.
 | 3.34 | Guarded namespace isolation from legacy methods except `DeleteFlowSpec` `override_owner` | `rustbgpd-rib:lib legacy_entry_points_cannot_reach_a_guarded_owner`<br>`rustbgpd-api:lib legacy_rpcs_cannot_reach_a_guarded_owner`<br>`rustbgpd-rib:lib guarded_names_are_unreachable_by_legacy_names` |
 | 3.35 | `admission_revision` read-back only on guarded local intent; `ListLeasedKeys` accepts `guarded:<owner>` | `rustbgpd-api:lib admission_revision_reads_back_only_on_guarded_local_intent`<br>`rustbgpd-api:lib guarded_read_back_reports_owner_and_revision`<br>`rustbgpd-api:lib guarded_destinationless_return_leg_rule_qualifies`<br>`rustbgpd-api:lib list_leased_keys_returns_delete_keys_and_resumes_by_token` |
 | 3.36 | Guarded refusals change nothing; `RESOURCE_EXHAUSTED` at 64 live windows/owner (`OWNER_WINDOW_LIMIT`) and 4,096/daemon (`GLOBAL_WINDOW_LIMIT`) | `rustbgpd-api:lib guarded_rpcs_map_every_definitive_refusal`<br>`rustbgpd-rib:lib window_caps_refuse_and_change_nothing`<br>`rustbgpd-api:lib the_window_cap_is_resource_exhausted_and_changes_nothing`<br>`rustbgpd-api:lib mutation_windows_report_the_global_limit` |
-| 3.37 | Older daemon answers `UNIMPLEMENTED` on all 4 guarded RPCs and changes nothing | `rustbgpd-api:lib an_older_daemon_refuses_every_guarded_method_and_changes_nothing` |
+| 3.37 | After authorization, older daemon answers `UNIMPLEMENTED` on all 4 guarded RPCs and changes nothing | `rustbgpd-api:lib an_older_daemon_refuses_every_guarded_method_and_changes_nothing` |
 
 ## 4. Scoped families and bounded queries
 

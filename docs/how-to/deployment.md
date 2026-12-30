@@ -2358,8 +2358,10 @@ running daemon, not the file on disk.
 Install or extract the new release first and keep the old daemon running. The
 new `rbgp` and regenerated client stubs work against the older daemon, but
 fields added since that daemon's release are omitted or shown as `null` or `-`.
-An RPC the older daemon does not implement returns `UNIMPLEMENTED`; the older
-daemon can silently ignore new optional request fields, so check response
+An RPC the older daemon does not implement returns `UNIMPLEMENTED` if it
+passes authorization. Unknown methods require `operator_only`, so a lower
+role or listener cap can give `PERMISSION_DENIED` first. The older daemon
+can silently ignore new optional request fields, so check response
 acknowledgements first.
 An older client still works against a newer daemon for the commands it knows,
 but it omits fields and columns added after its release and can show older
@@ -2409,8 +2411,10 @@ once on VPN, labeled and BGP-LS route listings.
    that guarantee for other keys or for 0.x upgrades.
 2. Extract the package where the service user can run the **new** binary.
    If `/tmp` is mounted `noexec`, first set `TMPDIR` to a suitable directory
-   and export it. `chmod` alone cannot override `noexec`. Check the config
-   that the service will use:
+   and export it. `chmod` alone cannot override `noexec`. For both checks
+   below, use the paths from the unit's `ExecStart`. The examples use
+   `rustbgpd.service`. For `rustbgpd@<handle>`, use `--runtime-state-dir
+   /var/lib/rustbgpd/<handle>` and `/var/lib/rustbgpd/<handle>/activation/current/config.toml`:
 
    ```sh
    candidate_pkg=/path/to/rustbgpd_X.Y.Z_amd64.deb # or the .rpm
@@ -2437,8 +2441,9 @@ once on VPN, labeled and BGP-LS route listings.
    --offline [--dry-run] CONFIG_PATH` rewrites in place (see
    [`CONFIGURATION.md`](../reference/configuration.md) → `config_epoch`); stop or quiesce
    the daemon first — `--offline` is an operator assertion, not a daemon probe.
-   This check validates candidate config bytes only: it does **not** inspect
-   `runtime_state_dir` or config-adjacent commit-confirm authority.
+   `--check` validates the candidate and rejects a `--runtime-state-dir`
+   path that is a symlink or differs from the configured directory. It does
+   not read saved runtime state or the commit-confirm record beside the config.
 
    For the import explain and rejected-route retention capacity limit, older
    configs with `[policy.explain] cache_size` or
@@ -2574,7 +2579,8 @@ once on VPN, labeled and BGP-LS route listings.
    The package marks
    `/etc/rustbgpd/config.toml` as `config|noreplace`: a locally modified config
    stays in place. Inspect any replacement candidate reported by the package
-   manager before starting (normally `.dpkg-dist` or `.rpmnew`):
+   manager before starting (normally `.dpkg-dist` or `.rpmnew`). Recheck
+   with the same `ExecStart` paths as in step 2:
 
    ```sh
    sudo find /etc/rustbgpd -maxdepth 1 -type f \
