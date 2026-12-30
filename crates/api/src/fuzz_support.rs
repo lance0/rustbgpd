@@ -81,54 +81,90 @@ pub fn check_request(kind: u8, payload: &[u8]) -> Result<(), Status> {
     }
 }
 
+const MAX_SIGNED_CURSOR_KEY_BYTES: usize = 1024;
+
 fn list_page_params(payload: &[u8]) -> Result<(), Status> {
-    let Some((&selector, token)) = payload.split_first() else {
+    let Some((&selector, rest)) = payload.split_first() else {
         return Err(Status::invalid_argument("page parameters are empty"));
     };
-    let token = std::str::from_utf8(token)
-        .map_err(|error| Status::invalid_argument(format!("invalid page_token text: {error}")))?;
     let kinds = ["neighbors", "peer_groups"];
     let kind = kinds[usize::from(selector & 1)];
-    let other_kind = kinds[usize::from(selector & 1 ^ 1)];
+    let other_kind = kinds[usize::from((selector & 1) ^ 1)];
     let scope = "fuzz-list";
     let page_size = u32::from(selector >> 1);
-    let parsed = list_page::parse_list_page_params(page_size, token, kind, scope, |key| {
-        list_page::decode_string_cursor(key)
+    let token = if selector & 0x80 != 0 {
+        // Signed mode: build a bounded cursor from the input, sign it, and
+        // require that the list parser accepts it.
+        let key = bounded_page_key(rest);
+        let encoded_key = list_page::encode_string_cursor(&key);
+        let signed = list_page::encode_list_page_token(kind, scope, &encoded_key);
+        let parsed = list_page::parse_list_page_params(page_size, &signed, kind, scope, |value| {
+            list_page::decode_string_cursor(value)
+        })
+        .expect("a freshly signed page token was refused");
+        let (limit, key_again) = parsed.expect("a freshly signed page token has no cursor");
+        let key_again = key_again.expect("a freshly signed page token has no key");
+        assert_eq!(key_again, key, "freshly signed page token key changed");
+        check_page_token(kind, other_kind, scope, limit, &key_again);
+        return Ok(());
+    } else {
+        std::str::from_utf8(rest).map_err(|error| {
+            Status::invalid_argument(format!("invalid page_token text: {error}"))
+        })?
+    };
+    let parsed = list_page::parse_list_page_params(page_size, token, kind, scope, |value| {
+        list_page::decode_string_cursor(value)
     })?;
     if let Some((limit, Some(key))) = parsed {
-        assert!(
-            (1..=1000).contains(&limit),
-            "paged limit out of range: {limit}"
-        );
-        // An accepted cursor must re-encode to a token this list accepts and
-        // that yields the same key, while another list kind refuses it.
-        let encoded_key = list_page::encode_string_cursor(&key);
-        let reencoded = list_page::encode_list_page_token(kind, scope, &encoded_key);
-        let again = list_page::parse_list_page_params(5, &reencoded, kind, scope, |value| {
-            list_page::decode_string_cursor(value)
-        })?;
-        assert_eq!(
-            again.and_then(|(_, key)| key),
-            Some(key),
-            "page token key changed on re-encode"
-        );
-        let wrong = list_page::parse_list_page_params(5, &reencoded, other_kind, scope, |value| {
-            list_page::decode_string_cursor(value)
-        });
-        assert!(
-            wrong.is_err(),
-            "a page token was accepted by a different list kind"
-        );
-        let wrong_scope =
-            list_page::parse_list_page_params(5, &reencoded, kind, "other", |value| {
-                list_page::decode_string_cursor(value)
-            });
-        assert!(
-            wrong_scope.is_err(),
-            "a page token was accepted by a different list scope"
-        );
+        check_page_token(kind, other_kind, scope, limit, &key);
     }
     Ok(())
+}
+
+fn bounded_page_key(bytes: &[u8]) -> String {
+    let mut key = String::new();
+    for character in String::from_utf8_lossy(bytes).chars() {
+        if key.len() + character.len_utf8() > MAX_SIGNED_CURSOR_KEY_BYTES {
+            break;
+        }
+        key.push(character);
+    }
+    key
+}
+
+/// An accepted cursor must re-encode to a token this list accepts with the
+/// same key, while another list kind or scope refuses it.
+fn check_page_token(kind: &str, other_kind: &str, scope: &str, limit: usize, key: &str) {
+    assert!(
+        (1..=1000).contains(&limit),
+        "paged limit out of range: {limit}"
+    );
+    let encoded_key = list_page::encode_string_cursor(key);
+    let reencoded = list_page::encode_list_page_token(kind, scope, &encoded_key);
+    let again = list_page::parse_list_page_params(5, &reencoded, kind, scope, |value| {
+        list_page::decode_string_cursor(value)
+    })
+    .expect("a freshly encoded page token was refused");
+    let again = again.and_then(|(_, key)| key);
+    assert_eq!(
+        again.as_deref(),
+        Some(key),
+        "page token key changed on re-encode"
+    );
+    let wrong = list_page::parse_list_page_params(5, &reencoded, other_kind, scope, |value| {
+        list_page::decode_string_cursor(value)
+    });
+    assert!(
+        wrong.is_err(),
+        "a page token was accepted by a different list kind"
+    );
+    let wrong_scope = list_page::parse_list_page_params(5, &reencoded, kind, "other", |value| {
+        list_page::decode_string_cursor(value)
+    });
+    assert!(
+        wrong_scope.is_err(),
+        "a page token was accepted by a different list scope"
+    );
 }
 
 fn bearer_token(payload: &[u8]) -> Result<(), Status> {
