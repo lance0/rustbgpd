@@ -433,7 +433,7 @@ async fn rfc_fix_serial_epoch_expires_during_connected_admission() {
         }
     });
     client.select_v1_until_reprobe();
-    client.commit_end_of_data((60, 5, 600), 0, 7, 100);
+    client.commit_end_of_data((60, 5, 600), 7, 100);
     let task = tokio::spawn(async move { client.connect_and_run().await });
     let (mut stream, _) = listener.accept().await.unwrap();
     connected.await.unwrap();
@@ -461,7 +461,7 @@ async fn rfc_fix_serial_epoch_expires_during_connected_admission() {
 async fn retained_data_expiry_shortens_the_retry_sleep() {
     let (tx, _updates) = updates(8);
     let mut client = zero_retry_client("127.0.0.1:323".parse().unwrap(), tx);
-    client.commit_end_of_data((60, 100, 600), 0, 7, 100);
+    client.commit_end_of_data((60, 100, 600), 7, 100);
     advance(Duration::from_secs(595)).await;
     let start = tokio::time::Instant::now();
     client.handle_disconnected_session(false).await;
@@ -474,7 +474,7 @@ async fn rfc_fix_retry_waking_at_expiry_cannot_resume_serial() {
     let server = listener.local_addr().unwrap();
     let (tx, mut updates) = updates(8);
     let mut client = zero_retry_client(server, tx);
-    client.commit_end_of_data((60, 5, 600), 0, 7, 100);
+    client.commit_end_of_data((60, 5, 600), 7, 100);
     let (connected, accepted) = tokio::join!(TcpStream::connect(server), listener.accept());
     let mut stream = connected.unwrap();
     let (mut cache, _) = accepted.unwrap();
@@ -559,7 +559,7 @@ async fn manager_resync_does_not_void_the_idle_cache_identity() {
     let (tx, updates) = updates(8);
     let mut client = zero_retry_client(server, tx);
     client.select_v1_until_reprobe();
-    client.commit_end_of_data((60, 5, 600), 0, 7, 100);
+    client.commit_end_of_data((60, 5, 600), 7, 100);
     updates.resync.send_modify(|requests| {
         requests.insert(server, 1);
     });

@@ -188,6 +188,9 @@ impl RecordBudget {
 #[derive(Debug)]
 pub(crate) struct Reservation {
     budget: Arc<RecordBudget>,
+    /// Shared with the client from End of Data through commit or discard.
+    /// Only announcements count towards this limit.
+    cache: Option<Arc<AtomicUsize>>,
     /// All charged records, withdrawals included.
     records: usize,
     /// The withdrawals among `records`. They are charged only while their
@@ -199,12 +202,19 @@ impl Reservation {
     pub(crate) fn new(budget: Arc<RecordBudget>) -> Self {
         Self {
             budget,
+            cache: None,
             records: 0,
             withdrawn: 0,
         }
     }
 
     fn clear(&mut self) {
+        if self.records == 0 {
+            return;
+        }
+        if let Some(cache) = self.cache.take() {
+            cache.fetch_sub(self.announced(), Ordering::AcqRel);
+        }
         self.withdrawn = 0;
         self.budget.release(std::mem::take(&mut self.records));
     }
@@ -221,12 +231,28 @@ impl Reservation {
         self.budget.release(withdrawn);
     }
 
+    /// The manager owns the applied table. Refund only its surplus: a
+    /// store of the new size would erase later updates already in the queue.
+    pub(crate) fn retain(&mut self, live: usize) {
+        if self.records == live {
+            return;
+        }
+        let surplus = self.announced() - live;
+        if let Some(cache) = &self.cache {
+            cache.fetch_sub(surplus, Ordering::AcqRel);
+        }
+        self.budget.release(self.records - live);
+        self.records = live;
+        self.withdrawn = 0;
+    }
+
     /// A charge of `records` already reserved on `budget`.
     #[cfg(test)]
     pub(crate) fn charged(budget: &Arc<RecordBudget>, records: usize, withdrawn: usize) -> Self {
         assert!(budget.reserve(records + withdrawn));
         Self {
             budget: Arc::clone(budget),
+            cache: None,
             records: records + withdrawn,
             withdrawn,
         }
@@ -235,6 +261,8 @@ impl Reservation {
     /// Take over `other`'s charge, which must come from the same budget.
     pub(crate) fn absorb(&mut self, mut other: Self) {
         debug_assert!(Arc::ptr_eq(&self.budget, &other.budget));
+        let generation = |r: &Self| r.cache.as_ref().map(Arc::as_ptr);
+        debug_assert_eq!(generation(self), generation(&other));
         self.records += std::mem::take(&mut other.records);
         self.withdrawn += std::mem::take(&mut other.withdrawn);
     }
@@ -487,12 +515,10 @@ pub struct RtrClient {
     max_records: usize,
     /// Cap shared with the daemon's other clients.
     record_budget: Arc<RecordBudget>,
-    /// Records counted against `max_records` for the held data. An upper
-    /// bound on this cache's contribution: a full table sets it to the
-    /// transfer's size, and a serial delta adds its announcements without
-    /// subtracting withdrawals, so withdrawing records never held cannot
-    /// lower it.
-    held_records: usize,
+    /// Applied records plus queued announcements since the last Reset
+    /// Query. Each full table starts a new counter so a delayed commit
+    /// from an older generation cannot refund the new one.
+    held_records: Arc<AtomicUsize>,
     /// Told the effective expire interval (seconds) at start and after
     /// every End of Data; see [`Self::with_expire_observer`].
     expire_observer: Option<Box<dyn Fn(u64) + Send + Sync>>,
@@ -635,7 +661,7 @@ impl RtrClient {
             max_transaction_bytes: MAX_TRANSACTION_BYTES,
             max_records: DEFAULT_MAX_CACHE_RECORDS,
             record_budget: RecordBudget::new(DEFAULT_MAX_TOTAL_RECORDS),
-            held_records: 0,
+            held_records: Arc::default(),
             expire_observer: None,
             restart_observer: None,
             record_limit_observer: None,
@@ -651,9 +677,10 @@ impl RtrClient {
     /// A transaction that would exceed either cap is refused while it is
     /// decoded, before its records are published or applied. Each accepted
     /// update carries its charge to the [`VrpManager`](crate::VrpManager),
-    /// which releases it when that data is replaced or removed, so updates
-    /// still queued for the manager stay charged. The session
-    /// ends with [`RtrError::RecordLimit`], the cache's previously accepted
+    /// which counts distinct VRPs and current ASPA providers after applying
+    /// it. Queued announcements still count against both caps, and queued
+    /// withdrawals against the shared cap. On refusal the session ends
+    /// with [`RtrError::RecordLimit`], the cache's previously accepted
     /// data is kept, and the next connection asks for a full table with a
     /// Reset Query. If no full table fits, the kept data is dropped when it
     /// expires. Without this call a client uses
@@ -687,7 +714,11 @@ impl RtrClient {
         records: usize,
     ) -> Result<(), RtrError> {
         // A full table replaces the held data; a delta adds to it.
-        let base = if is_reset { 0 } else { self.held_records };
+        let base = if is_reset {
+            0
+        } else {
+            self.held_records.load(Ordering::Acquire)
+        };
         if base
             .saturating_add(reservation.announced())
             .saturating_add(records)
@@ -724,7 +755,7 @@ impl RtrClient {
     /// Forget the held data's count when the data is flushed. The manager
     /// releases the charge when it removes the data.
     fn release_held_records(&mut self) {
-        self.held_records = 0;
+        self.held_records = Arc::default();
     }
 
     async fn send_enhanced(&self, update: EnhancedVrpUpdate) {
@@ -1410,12 +1441,10 @@ impl RtrClient {
     fn commit_end_of_data(
         &mut self,
         (refresh, retry, expire): (u32, u32, u32),
-        held_records: usize,
         session_id: u16,
         serial: u32,
     ) -> (Instant, TokioInstant) {
         self.apply_eod_timers(refresh, retry, expire);
-        self.held_records = held_records;
         let now = TokioInstant::now();
         let expires_at = now + self.expire_interval;
         self.last_end_of_data_at = Some(now);
@@ -1998,14 +2027,6 @@ impl RtrClient {
                                 query = QueryKind::Reset;
                                 continue 'transaction;
                             }
-                            // A full table replaces the held count, a delta
-                            // adds to it. The charge leaves the transaction
-                            // with the update below.
-                            let held_records = if is_reset {
-                                reservation.announced()
-                            } else {
-                                self.held_records + reservation.announced()
-                            };
                             let mut charge = std::mem::replace(
                                 &mut reservation,
                                 Reservation::new(Arc::clone(&self.record_budget)),
@@ -2050,10 +2071,16 @@ impl RtrClient {
                             check_deadlines()?;
                             let (accepted_at, expires_at) = self.commit_end_of_data(
                                 (refresh, retry, expire),
-                                held_records,
                                 session_id,
                                 serial,
                             );
+                            if is_reset {
+                                self.held_records = Arc::new(AtomicUsize::new(charge.announced()));
+                            } else {
+                                self.held_records
+                                    .fetch_add(charge.announced(), Ordering::AcqRel);
+                            }
+                            charge.cache = Some(Arc::clone(&self.held_records));
                             let update = if is_reset {
                                 EnhancedVrpUpdate::Full {
                                     server: self.config.server_addr,
@@ -2504,6 +2531,7 @@ mod tests {
     use super::*;
     use crate::vrp_manager::CacheInventoryAttachment;
 
+    mod budget_tests;
     mod rfc_fixes;
     mod rfc_rules;
 
@@ -2533,8 +2561,8 @@ mod tests {
 
     /// The manager's end of a client's [`CacheUpdateHandle`], reduced to the
     /// data updates and removals the tests assert on. Connectivity messages
-    /// are skipped. It keeps each update's record charge the way the
-    /// manager does: a full table replaces the held charge, a delta adds its
+    /// are skipped. Unlike the manager it has no tables to reconcile:
+    /// a full table replaces the held charge, a delta adds its
     /// announcements, and a removal releases it.
     struct Updates {
         rx: mpsc::Receiver<EnhancedVrpUpdate>,
@@ -4912,7 +4940,7 @@ mod tests {
             assert!(client.data_expires_at.is_none());
             assert!(client.last_end_of_data_at.is_none());
             assert!(client.epoch.is_none());
-            assert_eq!(client.held_records, 0);
+            assert_eq!(client.held_records.load(Ordering::Acquire), 0);
             let update = rib_rx.recv().await.unwrap();
             assert!(update.vrps.unwrap().table.is_empty());
             assert!(update.aspas.unwrap().table.is_empty());

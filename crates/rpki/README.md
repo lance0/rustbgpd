@@ -39,8 +39,10 @@ newer. Release-by-release crate changes are recorded in the
   decoded. `RtrClient::run` handles `RtrError::RecordLimit` internally.
   Use `with_record_limit_observer` to learn which cap was exceeded.
   The client keeps the cache's last accepted data and sends a Reset Query
-  next. Data queued for or held by
-  `VrpManager` stays charged until the manager replaces or removes it.
+  next. Queued announcements count against both limits, and queued
+  withdrawals against the shared limit. After each update `VrpManager`
+  charges only distinct VRPs and the current ASPA providers per cache.
+  Allow room in the shared budget for both copies during a full refresh.
   Starting with `0.3.1`, `RtrClient::new` checks the configured timers
   and logs a warning when it changes one. The constructor sets no upper bound
   on refresh; End of Data keeps it below the expiry interval before first use.

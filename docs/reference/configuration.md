@@ -4846,16 +4846,20 @@ third of the total. Records are counted as each transfer is received:
   stored or published. The RTR session ends without an Error Report.
 - The cache's last accepted data stays in the validation table, and the next
   connection asks for a full table with a Reset Query.
-- A full table counts from zero. An incremental update adds its
-  announcements to the cache's count, and withdrawals do not lower it until
-  the next full table. On a long session with heavy churn, the count can
-  therefore reach the limit and trigger a full table early.
+- For the per-cache limit, a full table counts from zero. A serial update
+  needs room for its announcements on top of the cache's current records
+  and any queued announcements. Withdrawals do not free space in advance.
+- Once the manager applies an update, both limits count only the records
+  that cache retains, plus any transfers still in progress or queued.
+  Duplicate VRPs count once per cache. Withdrawing an absent record frees
+  nothing. Replacing an ASPA releases its old provider list.
 - Each withdrawal in an update counts as one record toward `max_records_total`
   until the update has been applied.
 - While a full table is received, it counts toward `max_records_total`
   together with the data it replaces. Accepted data still waiting to be
   applied to the validation table also counts, until it replaces the old data
-  or is removed.
+  or is removed. Leave room for one extra full copy to let one cache
+  resynchronize at a time, or more for simultaneous resynchronizations.
 - If no full table fits, the retained data is discarded when it expires, as
   for an unreachable cache.
 - The merged VRP and ASPA tables used for validation are copies of the data

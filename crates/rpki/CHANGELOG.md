@@ -5,6 +5,11 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.13.0 - Unreleased
 
+- **Fixed:** Serial updates no longer exhaust the record limits over time
+  when the cache's data stays the same size. Both limits release withdrawn
+  VRPs and replaced ASPA providers when the manager applies the update.
+  Duplicate announcements no longer accumulate charges.
+
 - **Breaking:** `AcceptedCacheState` gains the public field
   `effective_expire_seconds`: the lifetime of the retained data from its
   accepted End of Data, after the RFC 8210 maximum and the configured ceiling.
