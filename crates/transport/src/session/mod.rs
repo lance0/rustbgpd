@@ -2928,14 +2928,16 @@ impl PeerSession {
     }
 
     fn clear_known_routes(&mut self) {
-        self.known_plain_prefixes.clear();
-        self.known_paths.clear();
-        self.known_prefix_refcounts.clear();
+        // Release backing allocations when a session ends so idle/disconnected
+        // sessions do not pin peak-route hash tables; only called on SessionDown.
+        self.known_plain_prefixes = HashSet::new();
+        self.known_paths = HashSet::new();
+        self.known_prefix_refcounts = HashMap::new();
         self.known_unicast_v4 = 0;
         self.known_unicast_v6 = 0;
-        self.rejected_plain_prefixes.clear();
-        self.rejected_paths.clear();
-        self.rejected_prefix_refcounts.clear();
+        self.rejected_plain_prefixes = HashSet::new();
+        self.rejected_paths = HashSet::new();
+        self.rejected_prefix_refcounts = HashMap::new();
         self.path_receive_limit_logged = [false; PATH_CAP_FAMILIES.len()];
         self.rejected_only_v4 = 0;
         self.rejected_only_v6 = 0;
@@ -2943,19 +2945,17 @@ impl PeerSession {
         self.max_prefix_warned = [false; MaxPrefixScope::ALL.len()];
         self.max_prefix_blocking = [false; MaxPrefixScope::ALL.len()];
         self.unicast_announcement_withheld = false;
-        self.known_flowspec.clear();
-        self.known_evpn.clear();
-        for keys in &mut self.known_bgpls {
-            keys.clear();
-        }
-        self.known_vpn.clear();
-        self.known_labeled.clear();
-        self.known_rtc.clear();
+        self.known_flowspec = HashSet::new();
+        self.known_evpn = HashSet::new();
+        self.known_bgpls = [HashSet::new(), HashSet::new()];
+        self.known_vpn = HashSet::new();
+        self.known_labeled = HashSet::new();
+        self.known_rtc = HashSet::new();
         self.vpn_counts.clear();
         self.labeled_counts.clear();
         self.flowspec_counts = [0; 2];
         self.inherited_stale_replay = false;
-        self.received_eor_families.clear();
+        self.received_eor_families = HashSet::new();
         self.clear_refresh_accounting();
     }
 

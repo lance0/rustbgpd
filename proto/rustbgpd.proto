@@ -1996,10 +1996,10 @@ message ClearNeighborExportChainResponse {}
 //                peer. Retained as a tombstone instead of dropping
 //                to NOT_SEEN — the distinction is operationally
 //                meaningful.
-//   EVICTED    — was in the cache; pushed out by the per-peer LRU
-//                cap. The decision is gone; the eviction marker is
-//                the honest answer (rather than NOT_SEEN, which
-//                would lie).
+//   EVICTED    — the cache lost the decision or cannot rule out
+//                eviction. After eviction history overflows, every
+//                unknown key returns EVICTED until session reset.
+//                This does not prove the peer advertised the path.
 //   STALE      — a cached decision exists, but the session's
 //                import-policy generation (session-local, not a global
 //                registry) has advanced since it was recorded.
@@ -2007,10 +2007,9 @@ message ClearNeighborExportChainResponse {}
 //                value is "here's what was decided then, against
 //                the policy as it was then"), with the caveat that
 //                it no longer reflects current policy.
-//   NOT_SEEN   — the peer has not advertised this prefix on this
-//                session and the cache has no record of an
-//                eviction. This is an *evaluated* answer: the
-//                session is live and its cache is enabled.
+//   NOT_SEEN   — the live session's enabled cache has no record of
+//                a decision or eviction for the requested prefix
+//                or, if specified, the exact path ID.
 //   CACHE_DISABLED — the session is live but records no import
 //                decisions (`[policy.explain] enabled = false` when
 //                the session was built), so the question cannot be
@@ -2044,7 +2043,7 @@ message ExplainImportPolicyRequest {
   string prefix = 3;
   uint32 prefix_length = 4;
   // Add-Path path identifier (RFC 7911). When absent, the response
-  // returns every matching path_id for the prefix, up to 4096 matches.
+  // returns retained paths for the prefix, up to 4096 matches.
   // A larger answer fails with RESOURCE_EXHAUSTED; specify path_id
   // to inspect one path. Without Add-Path the implicit path_id is 0.
   optional uint32 path_id = 5;
@@ -2081,7 +2080,7 @@ message ImportExplainMatch {
 
   // Evaluation wall-clock time as Unix nanoseconds rather than a
   // string, so collectors don't have to parse. Zero for NOT_SEEN /
-  // EVICTED outcomes (no decision was recorded).
+  // EVICTED outcomes (no decision is available).
   int64 evaluated_at_unix_ns   = 11;
 
   // The session's import-policy generation at the time of evaluation.
@@ -2200,9 +2199,11 @@ message ExplainImportPolicyResponse {
   // carries a synthetic match with
   // empty fields beyond the echoed request. When the request
   // specifies `path_id` the response has exactly one element;
-  // when it does not, every matching path_id appears (Add-Path
-  // disambiguation), or the RPC fails with RESOURCE_EXHAUSTED if
-  // more than 4096 matches exist.
+  // otherwise the response includes cached and remembered evicted
+  // path IDs, or fails with RESOURCE_EXHAUSTED above 4096 matches.
+  // After eviction history overflows, evicted IDs may be missing.
+  // With no match then, a single EVICTED with path_id 0 stands for
+  // unknown history, not evidence that path 0 existed.
   repeated ImportExplainMatch matches = 6;
 
   // The session's per-peer decision-cache cap
@@ -2212,9 +2213,9 @@ message ExplainImportPolicyResponse {
   optional uint64 cache_size = 7;
 
   // Decisions pushed out by that cap since the session's last reset.
-  // Present under the same conditions as cache_size; present zero means
-  // every decision recorded on this session is still cached. An evicted
-  // prefix answers EVICTED, not NOT_SEEN, however large this count is.
+  // Present under the same conditions as cache_size. Counts eviction
+  // events, not distinct keys. The session remembers up to
+  // min(4 * cache_size, 2097152) evicted keys.
   optional uint64 evictions_since_reset = 8;
   // Scope echoed with peer_address for a scoped (IPv6 link-local)
   // neighbor; empty for a numbered one. peer_address stays a bare IP

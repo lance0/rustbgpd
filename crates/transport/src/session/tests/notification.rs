@@ -2621,12 +2621,16 @@ fn evpn_discard_warnings_are_bounded_per_type_and_connection() {
         assert_eq!(event["discarded"], "2");
     }
     let samples = counter_samples(&session.metrics, "bgp_evpn_nlri_discarded_by_type_total");
-    assert_eq!(samples.len(), 3);
-    assert!(
-        samples
-            .iter()
-            .all(|(_, count)| (*count - 5.0).abs() < f64::EPSILON)
-    );
+    assert_eq!(samples.len(), 2);
+    for (labels, count) in samples {
+        let expected = if labels["route_type"] == "other" {
+            10.0
+        } else {
+            assert_eq!(labels["route_type"], "6");
+            5.0
+        };
+        assert!((count - expected).abs() < f64::EPSILON);
+    }
     assert!(
         (counter_samples(&session.metrics, "bgp_evpn_nlri_discarded_total")[0].1 - 15.0).abs()
             < f64::EPSILON

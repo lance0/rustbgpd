@@ -3161,7 +3161,7 @@ impl BgpMetrics {
         let evpn_nlri_discarded_by_type = PeerCounterVec::new(
             Opts::new(
                 "bgp_evpn_nlri_discarded_by_type_total",
-                "Unrecognized or unsupported EVPN NLRIs discarded by peer and decimal wire route type (RFC 7606 §5.4)",
+                "Unrecognized or unsupported EVPN NLRIs discarded by peer and assigned decimal route type, or other (RFC 7606 §5.4)",
             ),
             &["peer", "route_type"],
         )
@@ -6095,7 +6095,12 @@ impl BgpMetrics {
     }
 
     /// Record a NOTIFICATION received from a peer.
-    pub fn record_notification_received(&self, peer: &str, code: &str, subcode: &str) {
+    ///
+    /// IANA-assigned `(code, subcode)` pairs use their decimal wire values;
+    /// reserved or unassigned codes map to `("other", "other")`, and assigned
+    /// codes with reserved or unassigned subcodes map to `(code, "other")`.
+    pub fn record_notification_received(&self, peer: &str, code: u8, subcode: u8) {
+        let (code, subcode) = notification_received_labels(code, subcode);
         self.0
             .notifications_received
             .with_label_values(&[peer, code, subcode])
@@ -7678,12 +7683,14 @@ impl BgpMetrics {
     }
 
     /// Record EVPN discards in both the peer aggregate and per-type counter.
-    /// The route-type label is bounded by the one-octet wire field.
+    ///
+    /// IANA-assigned EVPN route types (`1`–`11`) use their decimal wire value;
+    /// reserved or unassigned route types map to `"other"`.
     pub fn record_evpn_nlri_discarded_by_type(&self, peer: &str, route_type: u8, count: u64) {
         self.record_evpn_nlri_discarded(peer, count);
         self.0
             .evpn_nlri_discarded_by_type
-            .with_label_values(&[peer, &route_type.to_string()])
+            .with_label_values(&[peer, evpn_route_type_label(route_type)])
             .inc_by(count);
     }
 
@@ -7720,9 +7727,11 @@ impl BgpMetrics {
 
     /// Record one reported cause using the UPDATE's final applied disposition.
     ///
-    /// Type labels are decimal 0..255 or `none` for unattributable failures.
-    /// Children are created only on observation; session resets retain them,
-    /// and configured peer removal reaps them with the other peer counters.
+    /// IANA-assigned path attribute type codes use their decimal wire value,
+    /// `None` maps to `none` for unattributable failures, and reserved or
+    /// unassigned type codes map to `other`. Children are created only on
+    /// observation; session resets retain them, and configured peer removal
+    /// reaps them with the other peer counters.
     pub fn record_update_malformed_cause(
         &self,
         peer: &str,
@@ -7730,10 +7739,10 @@ impl BgpMetrics {
         reason: crate::reason_labels::MalformedUpdateReason,
         disposition: crate::reason_labels::MalformedUpdateDisposition,
     ) {
-        let type_code = type_code.map_or_else(|| "none".to_owned(), |code| code.to_string());
+        let type_code = malformed_update_type_code_label(type_code);
         self.0
             .update_malformed_causes
-            .with_label_values(&[peer, &type_code, reason.as_str(), disposition.as_str()])
+            .with_label_values(&[peer, type_code, reason.as_str(), disposition.as_str()])
             .inc();
     }
 
@@ -9786,6 +9795,132 @@ mod jemalloc_stats {
             families.extend(self.mapped.collect());
             families
         }
+    }
+}
+
+/// Label value used for reserved or unassigned wire-derived metric fields.
+pub const WIRE_OTHER_LABEL: &str = "other";
+
+/// Map a wire BGP NOTIFICATION `(code, subcode)` pair to bounded metric labels.
+///
+/// Assigned IANA error codes (`1`–`9`) and their assigned subcodes (matching
+/// `docs/reference/notification-registry.md`) emit decimal strings. Reserved or
+/// unassigned error codes map to `("other", "other")`; assigned codes with
+/// reserved or unassigned subcodes map to `(code, "other")`, except that
+/// legacy Cease without a reason retains its distinct `6/0` series.
+#[must_use]
+pub const fn notification_received_labels(code: u8, subcode: u8) -> (&'static str, &'static str) {
+    let code_label = match code {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        _ => return (WIRE_OTHER_LABEL, WIRE_OTHER_LABEL),
+    };
+    let subcode_label = match (code, subcode) {
+        (1..=6 | 8 | 9, 0) => "0",
+        (1..=3 | 5..=7, 1) => "1",
+        (1..=3 | 5..=6, 2) => "2",
+        (1..=3 | 5..=6, 3) => "3",
+        (2..=3 | 6, 4) => "4",
+        (2..=3 | 6, 5) => "5",
+        (2..=3 | 6, 6) => "6",
+        (2..=3 | 6, 7) => "7",
+        (2..=3 | 6, 8) => "8",
+        (2..=3 | 6, 9) => "9",
+        (2..=3 | 6, 10) => "10",
+        (2..=3, 11) => "11",
+        _ => WIRE_OTHER_LABEL,
+    };
+    (code_label, subcode_label)
+}
+
+/// Map an optional BGP path attribute `type_code` to a bounded metric label.
+///
+/// `None` maps to `"none"`, IANA-assigned path attribute codes (active,
+/// temporary, and deprecated: `1..=42`, `128..=129`, `241..=243`) map to
+/// decimal strings, and reserved or unassigned values map to `"other"`.
+#[must_use]
+pub const fn malformed_update_type_code_label(type_code: Option<u8>) -> &'static str {
+    let Some(code) = type_code else {
+        return "none";
+    };
+    match code {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "10",
+        11 => "11",
+        12 => "12",
+        13 => "13",
+        14 => "14",
+        15 => "15",
+        16 => "16",
+        17 => "17",
+        18 => "18",
+        19 => "19",
+        20 => "20",
+        21 => "21",
+        22 => "22",
+        23 => "23",
+        24 => "24",
+        25 => "25",
+        26 => "26",
+        27 => "27",
+        28 => "28",
+        29 => "29",
+        30 => "30",
+        31 => "31",
+        32 => "32",
+        33 => "33",
+        34 => "34",
+        35 => "35",
+        36 => "36",
+        37 => "37",
+        38 => "38",
+        39 => "39",
+        40 => "40",
+        41 => "41",
+        42 => "42",
+        128 => "128",
+        129 => "129",
+        241 => "241",
+        242 => "242",
+        243 => "243",
+        _ => WIRE_OTHER_LABEL,
+    }
+}
+
+/// Map a wire EVPN NLRI `route_type` to a bounded metric label.
+///
+/// IANA-assigned EVPN route types (`1`–`11`) map to decimal strings; reserved
+/// (`0`) and unassigned (`12`–`255`) values map to `"other"`.
+#[must_use]
+pub const fn evpn_route_type_label(route_type: u8) -> &'static str {
+    match route_type {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "10",
+        11 => "11",
+        _ => WIRE_OTHER_LABEL,
     }
 }
 
@@ -12082,7 +12217,7 @@ mod tests {
     #[test]
     fn notification_received_counter() {
         let m = BgpMetrics::new();
-        m.record_notification_received("10.0.0.2", "4", "0");
+        m.record_notification_received("10.0.0.2", 4, 0);
 
         let val =
             m.0.notifications_received
@@ -12699,7 +12834,7 @@ mod tests {
                 .iter()
                 .any(|family| family.name() == "bgp_update_malformed_causes_total")
         );
-        for type_code in [None, Some(0), Some(255)] {
+        for type_code in [None, Some(1), Some(255)] {
             for reason in MalformedUpdateReason::ALL {
                 for disposition in MalformedUpdateDisposition::ALL {
                     m.record_update_malformed_cause("10.0.0.1", type_code, reason, disposition);
@@ -13133,7 +13268,7 @@ mod tests {
         m.record_bfd_state(peer, true, false);
         m.record_bfd_state(peer, false, true); // bfd flap counter
         m.record_notification_sent(peer, "6", "0");
-        m.record_notification_received(peer, "4", "0");
+        m.record_notification_received(peer, 4, 0);
         m.record_message_sent(peer, "keepalive");
         m.record_message_received(peer, "update");
         m.set_rib_prefixes(peer, "ipv4_unicast", 42);
@@ -13186,7 +13321,7 @@ mod tests {
         m.record_bgpls_nlri_discarded(peer, 2);
         m.record_vpn_flowspec_nlri_discarded(peer, 1);
         m.record_path_attribute_discarded(peer, 4, 1);
-        m.record_evpn_nlri_discarded_by_type(peer, 0, 1);
+        m.record_evpn_nlri_discarded_by_type(peer, 7, 1);
         m.record_evpn_nlri_discarded_by_type(peer, 255, 2);
         m.record_update_malformed_cause(
             peer,
@@ -14507,6 +14642,94 @@ mod tests {
                 .with_label_values(&["10.0.0.2", "inline", "export", "deny"])
                 .get(),
             3
+        );
+    }
+
+    #[test]
+    fn wire_derived_labels_collapse_unassigned_values_to_other() {
+        use crate::reason_labels::{MalformedUpdateDisposition, MalformedUpdateReason};
+        let m = BgpMetrics::new();
+        m.record_notification_received("10.0.0.1", 0, 0);
+        m.record_notification_received("10.0.0.1", 255, 42);
+        m.record_notification_received("10.0.0.1", 6, 0);
+        m.record_notification_received("10.0.0.1", 6, 42);
+        m.record_notification_received("10.0.0.1", 6, 10);
+        m.record_update_malformed_cause(
+            "10.0.0.1",
+            Some(0),
+            MalformedUpdateReason::UnrecognizedWellKnown,
+            MalformedUpdateDisposition::TreatAsWithdraw,
+        );
+        m.record_update_malformed_cause(
+            "10.0.0.1",
+            Some(100),
+            MalformedUpdateReason::UnrecognizedWellKnown,
+            MalformedUpdateDisposition::TreatAsWithdraw,
+        );
+        m.record_update_malformed_cause(
+            "10.0.0.1",
+            Some(255),
+            MalformedUpdateReason::UnrecognizedWellKnown,
+            MalformedUpdateDisposition::TreatAsWithdraw,
+        );
+        m.record_update_malformed_cause(
+            "10.0.0.1",
+            Some(128),
+            MalformedUpdateReason::OptionalAttribute,
+            MalformedUpdateDisposition::AttributeDiscard,
+        );
+        m.record_evpn_nlri_discarded_by_type("10.0.0.1", 0, 1);
+        m.record_evpn_nlri_discarded_by_type("10.0.0.1", 99, 2);
+        m.record_evpn_nlri_discarded_by_type("10.0.0.1", 255, 3);
+        m.record_evpn_nlri_discarded_by_type("10.0.0.1", 7, 4);
+        let text = gather_text(&m);
+        assert!(
+            text.contains(
+                r#"bgp_notifications_received_total{code="other",peer="10.0.0.1",subcode="other"} 2"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"bgp_notifications_received_total{code="6",peer="10.0.0.1",subcode="0"} 1"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"bgp_notifications_received_total{code="6",peer="10.0.0.1",subcode="other"} 1"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"bgp_notifications_received_total{code="6",peer="10.0.0.1",subcode="10"} 1"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"bgp_update_malformed_causes_total{disposition="treat_as_withdraw",peer="10.0.0.1",reason="unrecognized_well_known",type_code="other"} 3"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"bgp_update_malformed_causes_total{disposition="attribute_discard",peer="10.0.0.1",reason="optional_attribute",type_code="128"} 1"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"bgp_evpn_nlri_discarded_by_type_total{peer="10.0.0.1",route_type="other"} 6"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"bgp_evpn_nlri_discarded_by_type_total{peer="10.0.0.1",route_type="7"} 4"#
+            ),
+            "{text}"
         );
     }
 }

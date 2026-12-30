@@ -374,13 +374,18 @@ The ring is replaced by exact per-session evicted-key memory:
 - The memory grows only once eviction starts. Allocator-counted
   requested bytes are about 19 B per evicted key (18.9 MB at 1M keys)
   and 27–34 B per key with a nonzero Add-Path identifier. It is capped at
-  2,097,152 keys per session: about 38 MB, or up to about 72 MB if every
-  key carries a nonzero Add-Path identifier. Past the cap the session stops recording and
-  answers `EVICTED` for any key it has no record of, so `NOT_SEEN` is
-  never a guess.
+  `min(4 × cache_size, 2,097,152)` keys per session: about 310–550 KB at
+  the default `cache_size = 4096`, and at most about 38 MB (or up to about
+  72 MB if every key carries a nonzero Add-Path identifier) at the 2,097,152
+  ceiling. This supersedes the outcome table above: after the first eviction
+  that does not fit, the session returns `EVICTED` for every unknown key
+  until reset. It still caches new decisions. With no path ID specified,
+  it lists cached and remembered paths only, or a single `EVICTED` with ID
+  zero if none match.
 - Eviction is observable: `ExplainImportPolicyResponse` carries
   `cache_size` and `evictions_since_reset`, `rbgp policy explain` prints
   them, and `bgp_import_explain_cache_evictions_total{peer}` counts them.
+  The count measures displacements, not distinct keys or overflow.
 
 The corrected reading of the original wording: a query against a
 saturated cache is a coin-flip between a real answer and `EVICTED`, and

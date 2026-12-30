@@ -318,8 +318,9 @@ never reach the live daemon. On SIGHUP with a broken file, the reload
 is rejected as a unit and the running config stays; fix and re-signal.
 
 **A route you expected `accept`ed is missing.** `rbgp policy explain`
-first: `not_seen` means it never arrived (look upstream), a term-named
-denial means your policy did it. A denied route keeps no
+first: `not_seen` means no decision was recorded this session. `evicted`
+does not prove the route arrived: eviction history can fill up. A named
+denial identifies the rejecting policy. A denied route keeps no
 modifications — a `set` executed before a later `reject` is discarded
 by design.
 

@@ -4088,7 +4088,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor (peer) address whose decision to explain]:NEIGHBOR:_default' \
 '--prefix=[Prefix in CIDR form, e.g. \`192.0.2.0/24\` or \`2001\:db8\:\:/32\`]:PREFIX:_default' \
-'--path-id=[Add-Path identifier (import only); omit to show every matching path]:PATH_ID:_default' \
+'--path-id=[Add-Path identifier (import only); omit to show all retained paths]:PATH_ID:_default' \
 '--direction=[Direction\: import or export]:DIRECTION:(import export)' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \

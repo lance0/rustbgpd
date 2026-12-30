@@ -62,7 +62,7 @@ impl<U: Eq + Hash> UniqueAfiCounts<U> {
     }
 
     /// Record a newly accepted key; `identity` is `Some` under Add-Path.
-    fn add(&mut self, afi: Afi, identity: Option<U>) {
+    pub(super) fn add(&mut self, afi: Afi, identity: Option<U>) {
         let first = identity.is_none_or(|identity| {
             let paths = self.paths.entry(identity).or_default();
             *paths += 1;
@@ -104,8 +104,12 @@ impl<U: Eq + Hash> UniqueAfiCounts<U> {
     }
 
     pub(super) fn clear(&mut self) {
-        self.paths.clear();
-        self.counts = [0; 2];
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.paths.capacity()
     }
 }
 

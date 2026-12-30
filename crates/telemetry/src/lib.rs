@@ -29,7 +29,8 @@ pub use logging::{
     peer_group_level_key, peer_level_layer, reload_per_peer_levels,
 };
 pub use metrics::{
-    BgpMetrics, evpn_es_auto_esi_states, evpn_es_core_isolation_states, interface_peer_label,
-    non_canonical_peer_labels, peer_label, scoped_peer_label,
+    BgpMetrics, WIRE_OTHER_LABEL, evpn_es_auto_esi_states, evpn_es_core_isolation_states,
+    evpn_route_type_label, interface_peer_label, malformed_update_type_code_label,
+    non_canonical_peer_labels, notification_received_labels, peer_label, scoped_peer_label,
 };
 pub use reason_labels::{NextHopOwnershipBlockReason, OtcBlockReason, RrLoopReason};

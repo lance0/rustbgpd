@@ -306,6 +306,8 @@ results say which case they are in, so the agent does not have to infer it:
   `cache_disabled`, `no_session` and `evicted` mean that the daemon cannot
   answer, and `not_seen` means there is no recorded decision. None of them is a
   rejection, and none carries `policy_generation` or `evaluated_at_unix_ns`.
+  After eviction history overflows, even an unseen path returns `evicted`
+  until session reset. Without `path_id`, evicted path IDs can be missing.
 - `rbgp_explain_evpn_route` returns a `received_note`. EVPN import rejection
   history is not retained, so an empty `received` for a peer is **not** an
   import-rejection explanation and **not** proof the peer never sent the key —

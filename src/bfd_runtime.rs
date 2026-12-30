@@ -1675,6 +1675,15 @@ mod linux {
             }
         }
 
+        /// Ceiling on post-removal `AdminDown` linger duration (5 minutes).
+        /// Unlike our receive timer, this can cut short the remote detection
+        /// window recommended by RFC 5880 §6.8.16.
+        /// Covers wire-maximum `DetectMult = 255` at the RFC 5880 §6.8.3 1 s
+        /// slow rate (`255 s < 300 s`) while preventing an untrusted peer's
+        /// `RequiredMinRx` (up to `u32::MAX` ≈ 71.58 min) or an extreme local
+        /// profile from pinning removed-peer linger state for hours or days.
+        const MAX_ADMIN_DOWN_LINGER_US: u64 = 300_000_000;
+
         /// Drain one session to `AdminDown` (RFC 5880 §6.8.16) and remove it
         /// from the active set. For a session in `Init` or `Up` with a live
         /// negotiated Tx timer, the remote's detection window is our
@@ -1687,7 +1696,8 @@ mod linux {
         /// `RequiredMinRx`, with normal jitter, until the window ends. If that
         /// window is no longer than one retry interval (for example
         /// `DetectMult` 1), extend it to two retry intervals so at least one
-        /// retry can fit before the end.
+        /// retry can fit before the end. The resulting linger duration is
+        /// capped at [`Self::MAX_ADMIN_DOWN_LINGER_US`] (5 minutes).
         fn admin_down_and_remove(&mut self, peer: IpAddr, metrics: &BgpMetrics, retired: bool) {
             let Some(entry) = self.sessions.get_mut(&peer) else {
                 return;
@@ -1713,6 +1723,7 @@ mod linux {
                     if linger_us <= retry_us {
                         linger_us = retry_us.saturating_mul(2);
                     }
+                    let linger_us = linger_us.min(Self::MAX_ADMIN_DOWN_LINGER_US);
                     (Duration::from_micros(linger_us), retry_interval_us)
                 })
             } else {
@@ -1900,8 +1911,8 @@ mod linux {
             }
         }
 
-        /// Arm the next `AdminDown` retransmission for `peer`, capped at its
-        /// remote-detection-time end deadline.
+        /// Arm the next `AdminDown` retransmission for `peer`, dropping the
+        /// linger entry immediately once no further retry fits before `end_at`.
         fn schedule_linger(&mut self, peer: IpAddr, now: Instant) {
             let (tx_interval_us, end_at, generation) = {
                 let Some(linger) = self.lingering.get(&peer) else {
@@ -1910,7 +1921,11 @@ mod linux {
                 (linger.tx_interval_us, linger.end_at, linger.generation)
             };
             let interval = self.timer_interval(TimerKind::Tx, tx_interval_us);
-            let at = (now + interval).min(end_at);
+            let at = now + interval;
+            if at >= end_at {
+                self.lingering.remove(&peer);
+                return;
+            }
             self.timers.push(Reverse(Deadline {
                 at,
                 peer,
@@ -4128,6 +4143,135 @@ mod linux {
             assert_eq!(first[0].state, SessionState::Down);
             assert_eq!(first[0].my_discriminator, new_discriminator);
             assert_ne!(first[0].state, SessionState::AdminDown);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_is_capped_at_five_minutes() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+
+            // Case 1: peer advertises u32::MAX RequiredMinRx (71.58 min).
+            // Immediate AdminDown goes out; no retry can legally fit inside
+            // the 5-minute ceiling, so no lingering state or timer is kept.
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            let ours = actor.sessions[&peer].local_discriminator;
+            let mut packet = peer_packet(peer, ours, SessionState::Up, 300_000, 3);
+            packet.packet.required_min_rx_interval = u32::MAX;
+            actor.on_packet(packet, &metrics, &status_tx);
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let immediate = recv_packets(&receiver);
+            assert_eq!(immediate.len(), 1, "immediate AdminDown");
+            assert_eq!(immediate[0].state, SessionState::AdminDown);
+            assert!(
+                !actor.lingering.contains_key(&peer),
+                "u32::MAX RequiredMinRx must not pin lingering state"
+            );
+            assert!(
+                actor
+                    .timers
+                    .iter()
+                    .all(|timer| timer.0.kind != DeadlineKind::AdminDown),
+                "no AdminDown deadline may remain when no retry fits before cap"
+            );
+
+            // Case 2: peer advertises 120s RequiredMinRx with detect_mult=5
+            // (uncapped 600s); capped to 300s so retries stop within 5 min.
+            let mut params = reload_params("127.0.0.2", 1);
+            params.detect_mult = 5;
+            params.destination = receiver.local_addr().unwrap();
+            let mut actor = socketless_actor(vec![params], &metrics, &status_tx);
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            let ours = actor.sessions[&peer].local_discriminator;
+            let mut packet = peer_packet(peer, ours, SessionState::Up, 300_000, 3);
+            packet.packet.required_min_rx_interval = 120_000_000;
+            actor.on_packet(packet, &metrics, &status_tx);
+            let removed_at = Instant::now();
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let linger = actor
+                .lingering
+                .get(&peer)
+                .expect("120s retry fits inside 300s cap");
+            assert_eq!(
+                linger.end_at.saturating_duration_since(removed_at),
+                std::time::Duration::from_secs(300)
+            );
+            // Advance through 300s in 10s steps; lingering clears by 300s.
+            for _ in 0..30u64 {
+                tokio::time::advance(std::time::Duration::from_secs(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+            }
+            assert!(
+                !actor.lingering.contains_key(&peer),
+                "linger must end by the 5-minute ceiling"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_caps_local_profile_and_preserves_below_cap() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            receiver.set_nonblocking(true).unwrap();
+
+            // Local profile above cap (120s * 5 = 600s -> capped at 300s).
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 120_000_000;
+            params.detect_mult = 5;
+            params.destination = receiver.local_addr().unwrap();
+            let mut actor = socketless_actor(vec![params], &metrics, &status_tx);
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            let removed_at = Instant::now();
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let linger = actor.lingering.get(&peer).expect("120s fits inside 300s");
+            assert_eq!(
+                linger.end_at.saturating_duration_since(removed_at),
+                std::time::Duration::from_secs(300)
+            );
+
+            // Boundary below cap (1s * 255 = 255s < 300s) is preserved.
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 1_000_000;
+            params.detect_mult = 255;
+            params.destination = receiver.local_addr().unwrap();
+            let mut actor = socketless_actor(vec![params], &metrics, &status_tx);
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            let removed_at = Instant::now();
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let linger = actor.lingering.get(&peer).expect("255s stays active");
+            assert_eq!(
+                linger.end_at.saturating_duration_since(removed_at),
+                std::time::Duration::from_secs(255)
+            );
         }
 
         /// Every accepted packet re-arms the detect timer. A flood from the

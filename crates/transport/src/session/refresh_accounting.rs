@@ -477,8 +477,13 @@ impl PeerSession {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn refresh_accounting_capacity(&self) -> usize {
+        self.refresh_accounting.windows.capacity()
+    }
+
     pub(super) fn clear_refresh_accounting(&mut self) {
-        self.refresh_accounting.windows.clear();
+        self.refresh_accounting.windows = HashMap::new();
         self.refresh_accounting_timer = None;
         // Held markers of the torn-down connection still reach the RIB in
         // order, but must not reopen or sweep this connection's windows. A

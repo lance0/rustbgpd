@@ -1269,6 +1269,8 @@ enum PolicyAction {
     ///
     /// `--direction import` explains why a prefix was permitted /
     /// denied / withdrawn, or not-seen / evicted / stale.
+    /// After eviction history fills up, unknown paths also return
+    /// `evicted` until session reset, even if never advertised.
     /// Reads the per-session decision cache; requires
     /// `[policy.explain].enabled` on the daemon (errors distinctly
     /// when the cache is disabled or the neighbor has no live session
@@ -1281,7 +1283,7 @@ enum PolicyAction {
         /// Prefix in CIDR form, e.g. `192.0.2.0/24` or `2001:db8::/32`
         #[arg(long)]
         prefix: String,
-        /// Add-Path identifier (import only); omit to show every matching path
+        /// Add-Path identifier (import only); omit to show all retained paths
         #[arg(long)]
         path_id: Option<u32>,
         /// Direction: import or export

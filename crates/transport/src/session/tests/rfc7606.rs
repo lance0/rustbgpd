@@ -3083,15 +3083,18 @@ async fn unsupported_evpn_route_type_is_observed_without_losing_supported_routes
     );
     let samples = counter_samples(&session.metrics, "bgp_evpn_nlri_discarded_by_type_total");
     assert_eq!(samples.len(), 1);
-    assert_eq!(samples[0].0["route_type"], "99");
+    assert_eq!(samples[0].0["route_type"], "other");
     assert_eq!(samples[0].0["peer"], session.peer_label);
     assert!((samples[0].1 - 2.0).abs() < f64::EPSILON);
 
-    // Withdrawals use the same observation path, including both wire bounds.
+    // Withdrawals use the same observation path, including both wire bounds
+    // and an IANA-assigned unsupported type (7, RFC 9251).
     session
         .process_update(UpdateMessage {
             withdrawn_routes: Bytes::new(),
-            path_attributes: Bytes::from_static(&[0x80, 15, 9, 0, 25, 70, 0, 0, 99, 0, 255, 0]),
+            path_attributes: Bytes::from_static(&[
+                0x80, 15, 11, 0, 25, 70, 0, 0, 99, 0, 255, 0, 7, 0,
+            ]),
             nlri: Bytes::new(),
         })
         .await;
@@ -3105,15 +3108,16 @@ async fn unsupported_evpn_route_type_is_observed_without_losing_supported_routes
     );
     assert!(rib_rx.try_recv().is_err());
     assert!(
-        (counter_samples(&session.metrics, "bgp_evpn_nlri_discarded_total")[0].1 - 5.0).abs()
+        (counter_samples(&session.metrics, "bgp_evpn_nlri_discarded_total")[0].1 - 6.0).abs()
             < f64::EPSILON
     );
     let samples = counter_samples(&session.metrics, "bgp_evpn_nlri_discarded_by_type_total");
-    assert_eq!(samples.len(), 3);
+    assert_eq!(samples.len(), 2);
     for (labels, count) in samples {
-        let expected = if labels["route_type"] == "99" {
-            3.0
+        let expected = if labels["route_type"] == "other" {
+            5.0
         } else {
+            assert_eq!(labels["route_type"], "7");
             1.0
         };
         assert!((count - expected).abs() < f64::EPSILON);
@@ -4561,7 +4565,7 @@ async fn malformed_causes_preserve_novel_as_path_errors_and_type_zero() {
     assert_eq!(
         malformed_cause_rows(&session),
         vec![(
-            "0".into(),
+            "other".into(),
             "unrecognized_well_known".into(),
             "treat_as_withdraw".into(),
             1.0

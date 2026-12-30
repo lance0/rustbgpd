@@ -56,6 +56,7 @@ output_dir = "/var/lib/rustbgpd/mrt"
 dump_interval = 3600
 compress = true
 file_prefix = "feed"
+max_files = 24  # keep the newest 24 dumps, including on-demand dumps
 
 [bmp]
 sys_name = "rustbgpd-feed"
@@ -231,7 +232,10 @@ at one instant. It includes losing paths, but only for IPv4/IPv6 unicast
 and L2VPN/EVPN. A unicast prefix has Add-Path IDs in the dump only when
 at least one path has a nonzero ID. See [what one dump shows](../reference/configuration.md#what-one-dump-shows).
 Check the [output-directory rules](../reference/configuration.md#output-files)
-for symlinks, ownership and permissions before forcing a dump:
+for symlinks, ownership and permissions before forcing a dump. Leaving
+`max_files` unset keeps every periodic and on-demand dump until removed
+externally (`rbgp doctor` warns as `mrt.retention`); set `max_files` or mount
+`output_dir` on its own filesystem so dumps cannot fill the state disk:
 
 ```console
 $ rbgp mrt-dump

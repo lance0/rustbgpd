@@ -24,20 +24,17 @@
 //!
 //! Bound: per-peer LRU cap configured via `[policy.explain] cache_size`
 //! ([`DEFAULT_EXPLAIN_CACHE_SIZE`] = 4096). When the cap
-//! is reached, the least-recently-touched entry is pushed out and its key
-//! is remembered as a 64-bit fingerprint, so a later lookup returns
-//! `Evicted` rather than a misleading `NotSeen` however many keys have
-//! been evicted since the session came up. A write for the key removes
-//! its fingerprint, and a live entry always takes precedence. The only
-//! error is a 64-bit fingerprint collision between two keys, which can
+//! is reached, the cache tracks displaced keys by fingerprint until the
+//! eviction index fills. A write for a key removes its fingerprint, and a
+//! live entry always takes precedence. Before overflow a collision can
 //! answer `Evicted` for an unseen key or, once the colliding key is
 //! re-announced, `NotSeen` for an evicted one; across `n` evicted keys a
 //! collision has probability about `n² / 2^65`.
 //!
-//! The fingerprint memory is capped at [`EVICTED_KEY_LIMIT`] keys (see
-//! that constant for its measured cost). Past the cap no new fingerprint is
-//! stored and every unknown key answers `Evicted`: the cache can no longer
-//! prove a key was never seen, so it never claims so.
+//! The fingerprint memory is capped at `min(4 * cache_size, EVICTED_KEY_LIMIT)`
+//! keys per session (see [`EVICTED_KEY_MULTIPLIER`] and [`EVICTED_KEY_LIMIT`]).
+//! Once an eviction cannot fit, every unknown key answers `Evicted` until
+//! reset, even if later writes free space for new fingerprints.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -63,12 +60,18 @@ use rustc_hash::FxHashSet;
 /// toward their expected retained-prefix count and own the memory.
 pub const DEFAULT_EXPLAIN_CACHE_SIZE: usize = 4096;
 
-/// Cap on remembered evicted keys per session. It covers a full
-/// dual-stack table plus churn; a peer cycling through distinct prefixes
-/// cannot grow the memory past it. Allocator-counted requested bytes:
-/// 18.9 MB for 1M evicted `path_id` 0 keys and 37.8 MB at the cap; 27–34 B
+/// Multiple of `cache_size` remembered in the evicted-key set per session
+/// before overflowing to conservative `Evicted` answers. At the default
+/// `cache_size = 4096`, this caps evicted fingerprints at 16,384 keys
+/// (~310 KB plain, ~550 KB nonzero Add-Path) instead of letting a small
+/// cache accumulate tens of megabytes of evicted keys under churn.
+pub const EVICTED_KEY_MULTIPLIER: usize = 4;
+
+/// Absolute ceiling on remembered evicted keys per session, regardless of
+/// `cache_size`. Allocator-counted requested bytes at this ceiling:
+/// 18.9 MB for 1M evicted `path_id` 0 keys and 37.8 MB at 2^21; 27–34 B
 /// per nonzero Add-Path key (ordered so an all-paths lookup can enumerate
-/// them), up to 72 MB at the cap.
+/// them), up to 72 MB at 2^21.
 pub const EVICTED_KEY_LIMIT: usize = 1 << 21;
 
 /// Maximum number of matches in one all-path import explain reply.
@@ -261,8 +264,7 @@ pub struct ImportDecisionCache {
     /// `None` until the first `insert`. The LRU index grows with entries,
     /// up to `cap`, rather than reserving the configured ceiling.
     entries: Option<LruCache<ImportDecisionKey, CachedDecision>>,
-    /// Every key evicted from `entries` since the last reset and not
-    /// written again. Grows on demand; empty until the first eviction.
+    /// Bounded history of evicted keys not written again.
     evicted: EvictedKeys,
     /// LRU evictions since the last reset, reported on the explain reply.
     evictions_since_reset: u64,
@@ -283,7 +285,7 @@ struct EvictedKeys {
     /// logarithmic, however many path identifiers one prefix cycles through.
     add_path: BTreeSet<AddPathKey>,
     len: usize,
-    /// Set once `len` reached [`EVICTED_KEY_LIMIT`]; every unknown key
+    /// Set on the first eviction that cannot fit; every unknown key
     /// then answers `Evicted`.
     overflowed: bool,
 }
@@ -322,8 +324,8 @@ impl EvictedKeys {
         self.state.hash_one((afi, safi, prefix))
     }
 
-    fn insert(&mut self, key: &ImportDecisionKey) {
-        if self.len >= EVICTED_KEY_LIMIT {
+    fn insert(&mut self, key: &ImportDecisionKey, limit: usize) {
+        if self.len >= limit {
             self.overflowed = true;
             return;
         }
@@ -440,6 +442,16 @@ impl ImportDecisionCache {
         self.cap.get()
     }
 
+    /// Maximum evicted keys remembered before overflowing to conservative
+    /// `Evicted` answers: `min(4 * cache_size, EVICTED_KEY_LIMIT)`.
+    #[must_use]
+    pub fn evicted_limit(&self) -> usize {
+        self.cap
+            .get()
+            .saturating_mul(EVICTED_KEY_MULTIPLIER)
+            .min(EVICTED_KEY_LIMIT)
+    }
+
     /// LRU evictions since the session's last reset.
     #[must_use]
     pub fn evictions_since_reset(&self) -> u64 {
@@ -473,6 +485,7 @@ impl ImportDecisionCache {
     pub fn insert(&mut self, key: ImportDecisionKey, decision: CachedDecision) -> bool {
         self.evicted.remove(&key);
         let cap = self.cap;
+        let evicted_limit = self.evicted_limit();
         let entries = self.entries.get_or_insert_with(|| {
             let mut entries = LruCache::unbounded();
             entries.resize(cap);
@@ -482,7 +495,7 @@ impl ImportDecisionCache {
         let replaced = key.clone();
         match entries.push(key, decision) {
             Some((victim, _)) if victim != replaced => {
-                self.evicted.insert(&victim);
+                self.evicted.insert(&victim, evicted_limit);
                 self.evictions_since_reset = self.evictions_since_reset.saturating_add(1);
                 true
             }
@@ -537,9 +550,9 @@ impl ImportDecisionCache {
     /// Resolve every cached path for `(afi, safi, prefix)` — the
     /// Add-Path / "operator omitted `--path-id`" case. Returns one
     /// [`ResolvedMatch`] per live entry, ordered by `path_id` for a
-    /// stable response. Evicted paths for the prefix are returned as
-    /// `Evicted` so the operator isn't told `NotSeen` for something
-    /// that was real. Empty only when genuinely never-seen. Returns an
+    /// stable response. Also include remembered evicted paths. After
+    /// overflow, an otherwise empty answer becomes one synthetic
+    /// `Evicted` with path ID zero. Returns an
     /// error before collecting more than [`ALL_PATH_MATCH_LIMIT`] matches.
     pub fn lookup_all_paths(
         &self,
@@ -967,11 +980,11 @@ mod tests {
     }
 
     /// More evictions than the 512-key ring that used to back `Evicted`.
-    const MANY: u32 = 4 + 512 + 64;
+    const MANY: u32 = 256 + 512 + 64;
 
     #[test]
     fn evicted_key_stays_evicted_after_many_evictions() {
-        let mut cache = ImportDecisionCache::with_capacity(4);
+        let mut cache = ImportDecisionCache::with_capacity(256);
         for i in 0..MANY {
             cache.insert(nth_key(i, 0), permit_at(0));
         }
@@ -995,8 +1008,8 @@ mod tests {
                 .expect("all paths fit")
                 .is_empty()
         );
-        assert_eq!(cache.evictions_since_reset(), u64::from(MANY - 4));
-        assert_eq!(cache.capacity(), 4);
+        assert_eq!(cache.evictions_since_reset(), u64::from(MANY - 256));
+        assert_eq!(cache.capacity(), 256);
 
         // Re-announcing clears the evicted record.
         cache.insert(nth_key(0, 0), deny_at(0));
@@ -1010,7 +1023,7 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert!(matches!(live[0].result, LookupResult::Hit(_)));
         // Evicted again, it reads as evicted again.
-        for i in MANY..MANY + 4 {
+        for i in MANY..MANY + 256 {
             cache.insert(nth_key(i, 0), permit_at(0));
         }
         assert!(matches!(
@@ -1021,7 +1034,7 @@ mod tests {
 
     #[test]
     fn add_path_evictions_are_exact_per_path_id() {
-        let mut cache = ImportDecisionCache::with_capacity(4);
+        let mut cache = ImportDecisionCache::with_capacity(256);
         for path_id in 1..=3 {
             cache.insert(nth_key(0, path_id), permit_at(0));
         }
@@ -1076,19 +1089,21 @@ mod tests {
         // number of path identifiers. Each evict, re-announce and lookup
         // must stay logarithmic in that number, not linear.
         const PATHS: u32 = 20_000;
-        let mut cache = ImportDecisionCache::with_capacity(1);
+        const CAP: usize = (PATHS as usize) / EVICTED_KEY_MULTIPLIER + 1;
+        let mut cache = ImportDecisionCache::with_capacity(CAP);
         ADD_PATH_COMPARISONS.with(|count| count.set(0));
         for path_id in 1..=PATHS {
-            cache.insert(nth_key(0, path_id), permit_at(0)); // evicts path_id - 1
+            cache.insert(nth_key(0, path_id), permit_at(0));
         }
-        for path_id in 1..PATHS {
+        let evicted_end = PATHS - u32::try_from(CAP).unwrap() + 1;
+        for path_id in 1..evicted_end {
             assert!(matches!(
                 cache.lookup(&nth_key(0, path_id), 0),
                 LookupResult::Evicted
             ));
         }
-        for path_id in 1..PATHS {
-            cache.insert(nth_key(0, path_id), permit_at(0)); // clears its record
+        for path_id in 1..evicted_end {
+            cache.insert(nth_key(0, path_id), permit_at(0));
         }
         let comparisons = ADD_PATH_COMPARISONS.with(std::cell::Cell::get);
         let operations = 4 * PATHS as usize;
@@ -1098,17 +1113,18 @@ mod tests {
             comparisons < operations * 64,
             "{comparisons} comparisons for {operations} operations",
         );
-        // Re-announcing in order evicts each predecessor again.
-        assert_eq!(cache.evicted.add_path.len(), PATHS as usize - 1);
+        assert!(!cache.evicted.overflowed);
+        assert_eq!(cache.evicted.add_path.len(), PATHS as usize - CAP);
         assert!(matches!(
-            cache.lookup(&nth_key(0, PATHS - 1), 0),
+            cache.lookup(&nth_key(0, evicted_end - 1), 0),
             LookupResult::Hit(_)
         ));
     }
 
     #[test]
     fn all_path_limit_rejects_incomplete_answers_but_preserves_point_lookups() {
-        let mut cache = ImportDecisionCache::with_capacity(1);
+        let cap = ALL_PATH_MATCH_LIMIT / EVICTED_KEY_MULTIPLIER;
+        let mut cache = ImportDecisionCache::with_capacity(cap);
         let prefix = nth_key(0, 1).prefix;
         let limit = u32::try_from(ALL_PATH_MATCH_LIMIT).expect("path limit fits u32");
         for path_id in 1..limit {
@@ -1150,7 +1166,8 @@ mod tests {
         cache.insert(key.clone(), permit_at(0));
         // Simulate a collision: the fingerprint index cannot tell this
         // entry from an evicted key with the same path ID.
-        cache.evicted.insert(&key);
+        let limit = cache.evicted_limit();
+        cache.evicted.insert(&key, limit);
         let matches = cache
             .lookup_all_paths(Afi::Ipv4, Safi::Unicast, &key.prefix, 0)
             .expect("one live path");
@@ -1207,13 +1224,13 @@ mod tests {
     #[test]
     fn evicted_memory_past_its_limit_never_claims_not_seen() {
         let mut cache = ImportDecisionCache::with_capacity(1);
-        cache.insert(key(1, 0), permit_at(0));
-        cache.insert(key(2, 0), permit_at(0)); // evicts key(1)
-        // Stand in for EVICTED_KEY_LIMIT real evictions.
-        cache.evicted.len = EVICTED_KEY_LIMIT;
-        cache.insert(key(3, 0), permit_at(0)); // evicts key(2), unrecorded
+        // Real evictions fill the 4*cap limit (4 evicted keys), then overflow.
+        for i in 1..=6 {
+            cache.insert(key(i, 0), permit_at(0));
+        }
         assert!(cache.evicted.overflowed);
-        assert!(matches!(cache.lookup(&key(2, 0), 0), LookupResult::Evicted));
+        assert_eq!(cache.evicted.len, cache.evicted_limit());
+        assert!(matches!(cache.lookup(&key(5, 0), 0), LookupResult::Evicted));
         assert!(
             matches!(cache.lookup(&key(99, 0), 0), LookupResult::Evicted),
             "past the limit an unknown key may have been evicted",
@@ -1223,9 +1240,9 @@ mod tests {
             .expect("all paths fit");
         assert_eq!(unknown.len(), 1);
         assert!(matches!(unknown[0].result, LookupResult::Evicted));
-        assert!(matches!(cache.lookup(&key(3, 0), 0), LookupResult::Hit(_)));
+        assert!(matches!(cache.lookup(&key(6, 0), 0), LookupResult::Hit(_)));
         let live = cache
-            .lookup_all_paths(Afi::Ipv4, Safi::Unicast, &key(3, 0).prefix, 0)
+            .lookup_all_paths(Afi::Ipv4, Safi::Unicast, &key(6, 0).prefix, 0)
             .expect("all paths fit");
         assert_eq!(live.len(), 1, "a live path is not also reported evicted");
         assert!(matches!(live[0].result, LookupResult::Hit(_)));
@@ -1234,5 +1251,46 @@ mod tests {
             cache.lookup(&key(99, 0), 0),
             LookupResult::NotSeen
         ));
+    }
+
+    #[test]
+    fn evicted_key_memory_is_bounded_by_cache_size_multiple() {
+        assert_eq!(
+            ImportDecisionCache::with_capacity(0).evicted_limit(),
+            EVICTED_KEY_MULTIPLIER
+        );
+        assert_eq!(
+            ImportDecisionCache::with_capacity(DEFAULT_EXPLAIN_CACHE_SIZE).evicted_limit(),
+            DEFAULT_EXPLAIN_CACHE_SIZE * EVICTED_KEY_MULTIPLIER
+        );
+        assert_eq!(
+            ImportDecisionCache::with_capacity(EVICTED_KEY_LIMIT).evicted_limit(),
+            EVICTED_KEY_LIMIT
+        );
+        for cap in [1usize, 4, 64] {
+            let mut cache = ImportDecisionCache::with_capacity(cap);
+            let limit = cap * EVICTED_KEY_MULTIPLIER;
+            let total = u32::try_from(cap + limit + 50).unwrap();
+            for i in 0..total {
+                cache.insert(nth_key(i, 0), permit_at(0));
+            }
+            assert!(
+                cache.evicted.len <= limit,
+                "cap={cap}: evicted.len={} exceeded 4*cap ({limit})",
+                cache.evicted.len
+            );
+            assert!(
+                cache.evicted.overflowed,
+                "cap={cap}: expected overflowed once evictions pass 4*cap ({limit})"
+            );
+            assert!(matches!(
+                cache.lookup(&nth_key(0, 0), 0),
+                LookupResult::Evicted
+            ));
+            assert!(matches!(
+                cache.lookup(&nth_key(total + 1, 0), 0),
+                LookupResult::Evicted
+            ));
+        }
     }
 }

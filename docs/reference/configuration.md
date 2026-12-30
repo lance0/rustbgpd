@@ -2350,10 +2350,13 @@ even if the session was already `Down`.
 If a UDP socket cannot send immediately, BFD drops that control packet and
 continues with the next scheduled transmission. Removing BFD repeats
 `AdminDown` for the remote peer's detection window (at the larger of the
-negotiated interval and the remote's current Required Min RX, with jitter).
-The peer can still time out if every send in that window fails, or if it
-advertised Required Min RX of zero and the single immediate `AdminDown` is
-lost. Check `bfd_transmit_drops_total` for local send failures.
+negotiated interval and the remote's current Required Min RX, with jitter),
+up to five minutes. For longer windows this falls short of the full
+detection time recommended by RFC 5880 §6.8.16, so a removed session cannot
+hold resources for days. If no retry fits before the deadline or the peer
+requested zero Required Min RX, only the immediate send is attempted.
+If all attempts are lost, the peer can report a timeout instead of an
+administrative shutdown. Check `bfd_transmit_drops_total` for local send failures.
 
 Detection time follows RFC 5880 §6.8.4: the peer's multiplier times the larger
 of our `min_rx_interval` and the peer's advertised Desired Min TX. The peer's
@@ -5768,14 +5771,16 @@ from any established peer, even if that peer did not advertise it. Budget
 separately for the index, decisions, AS paths and policy edits. A removal
 list for every community can roughly double the figures in the table.
 
-Each session also remembers every key the cap evicts, so an evicted prefix
+Each session also remembers keys the cap evicts, so an evicted prefix
 answers `evicted` rather than `not_seen`. That memory grows only after
 eviction starts: allocator-counted requested bytes are about 19 B per evicted
-key (18.9 MB at 1M evicted keys) and 27–34 B per key with a nonzero Add-Path
-identifier. It is capped at 2,097,152 keys per session: about 38 MB, or up to
-about 72 MB if every evicted key carries a nonzero Add-Path identifier. Past
-the cap the session stops recording and answers `evicted` for any prefix it
-has no record of.
+key and 27–34 B per key with a nonzero Add-Path identifier. It is capped at
+`min(4 × cache_size, 2,097,152)` keys per session — about 310 KB (or up to
+about 550 KB with nonzero Add-Path identifiers) at the default
+`cache_size = 4096`, and at most about 38 MB (72 MB Add-Path) at the
+2,097,152 ceiling. After overflow the cache still records new decisions,
+but every unknown key answers `evicted` until session reset. This does not
+prove that the peer advertised the path.
 
 The index grows as entries arrive. A withdrawal keeps a lightweight
 decision but releases its reference to the UPDATE. The last such release
@@ -6687,7 +6692,9 @@ directory you share on purpose keeps its mode. The dump files themselves stay
 Without `max_files`, every dump is kept: the directory grows by one full RIB
 snapshot per `dump_interval`, plus one per on-demand trigger. Put
 `output_dir` on its own filesystem, or set `max_files`, so dumps cannot fill
-the filesystem that holds runtime state and config history.
+the filesystem that holds runtime state and config history. `rbgp doctor`
+emits an advisory `mrt.retention` warning whenever `[mrt]` is configured
+without `max_files`.
 
 With `max_files = N`, each successful publish is followed by deletion of the
 oldest dumps until at most N remain, the new one included. Age is the
