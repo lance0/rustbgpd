@@ -2936,8 +2936,20 @@ fn host_ipv6_is_local(connection: Option<&Connection>, daemon_address: &str) -> 
     };
     let local = fs::read_link("/proc/self/ns/net");
     let daemon = fs::read_link(format!("/proc/{}/ns/net", process.pid));
-    matches!((local, daemon), (Ok(local), Ok(daemon)) if local == daemon)
-        && connection.local_process() == Some(process)
+    let shared = match (local, daemon) {
+        (Ok(local), Ok(daemon)) => local == daemon,
+        (Ok(_), Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::MetadataExt as _;
+
+            // Linux can deny access to another user's namespace link even for
+            // socket group members. The net/dev inode belongs to the network namespace.
+            let local = fs::metadata("/proc/self/net/dev");
+            let daemon = fs::metadata(format!("/proc/{}/net/dev", process.pid));
+            matches!((local, daemon), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+        }
+        _ => false,
+    };
+    shared && connection.local_process() == Some(process)
 }
 
 #[cfg(target_os = "linux")]
@@ -3823,10 +3835,14 @@ fn wildcard_probe_port(bound: &[SocketAddr]) -> Result<u16, Check> {
 async fn listener_reachability_check(
     document: &toml::Value,
     daemon_address: &str,
+    same_netns: bool,
     port: u16,
     bound: &[SocketAddr],
 ) -> Check {
-    let local = local_daemon(daemon_address);
+    // A mounted Unix socket can cross network namespaces. Its peer's
+    // loopback is then no more reachable than a remote daemon's.
+    let local =
+        same_netns || (!daemon_address.starts_with("unix://") && local_daemon(daemon_address));
     let explicit = config_value(document, &["global", "listen_addresses"]).is_some();
     let mut hosts = listener_probe_hosts(document, daemon_address);
     let mut tasks = Vec::new();
@@ -3838,10 +3854,10 @@ async fn listener_reachability_check(
             .find(|addr| addr.ip() == ip && (port == 0 || addr.port() == port))
     };
     let [v4, v6] = WILDCARDS;
-    // A remote wildcard probe targets just the management host. Only local
-    // probes can use this host's address inventory to explain a missing bind.
+    // Even a loopback management endpoint can be a forwarded port.
+    // Only a verified namespace match explains a missing startup bind.
     if !explicit {
-        let families = if local {
+        let families = if same_netns {
             local_listener_families()
         } else {
             [LocalFamily::Probe; 2]
@@ -4004,6 +4020,7 @@ fn listener_probe_summary(checks: Vec<Check>, probe_failed: bool, explicit: bool
 async fn reachability_checks(
     daemon_reachable: bool,
     daemon_address: &str,
+    same_netns: bool,
     document: &toml::Value,
     bound: &[SocketAddr],
 ) -> Vec<Check> {
@@ -4063,7 +4080,9 @@ async fn reachability_checks(
         .collect();
     let mut checks = Vec::new();
     if daemon_reachable && let Some(port) = config_listen_port(document) {
-        checks.push(listener_reachability_check(document, daemon_address, port, bound).await);
+        checks.push(
+            listener_reachability_check(document, daemon_address, same_netns, port, bound).await,
+        );
     }
     checks.extend(collect_probe_tasks(tasks).await.0);
     checks
@@ -7048,10 +7067,11 @@ async fn run_with_deadlines(
         Some((_, source)) => {
             if let Some(document) = document {
                 #[cfg(target_os = "linux")]
-                for check in host_ipv6_checks(
-                    document,
-                    host_ipv6_is_local(local_connection.as_ref(), opts.daemon_address),
-                ) {
+                let same_netns = host_ipv6_is_local(local_connection.as_ref(), opts.daemon_address);
+                #[cfg(not(target_os = "linux"))]
+                let same_netns = false;
+                #[cfg(target_os = "linux")]
+                for check in host_ipv6_checks(document, same_netns) {
                     reporter.record(check.name, check.status, check.detail)?;
                 }
                 if !daemon_reachable && let Some(port) = config_listen_port(document) {
@@ -7064,6 +7084,7 @@ async fn run_with_deadlines(
                 for check in reachability_checks(
                     daemon_reachable,
                     opts.daemon_address,
+                    same_netns,
                     document,
                     &bound_listeners,
                 )
@@ -11711,15 +11732,27 @@ paths = ["x"]
             dead.port()
         ))
         .unwrap();
-        let checks =
-            reachability_checks(true, "unix:///run/rustbgpd/grpc.sock", &targets, &[dead]).await;
+        let checks = reachability_checks(
+            true,
+            "unix:///run/rustbgpd/grpc.sock",
+            true,
+            &targets,
+            &[dead],
+        )
+        .await;
         let healthy = toml::from_str(&format!(
             "[global]\nlisten_port = {}\nlisten_addresses = ['{bind_ip}']",
             live.port()
         ))
         .unwrap();
-        let healthy_checks =
-            reachability_checks(true, "unix:///run/rustbgpd/grpc.sock", &healthy, &[live]).await;
+        let healthy_checks = reachability_checks(
+            true,
+            "unix:///run/rustbgpd/grpc.sock",
+            true,
+            &healthy,
+            &[live],
+        )
+        .await;
         assert_eq!(
             healthy_checks[0].status,
             CheckStatus::Ok,
@@ -11737,6 +11770,7 @@ paths = ["x"]
         let unbound = listener_reachability_check(
             &healthy,
             "unix:///run/rustbgpd/grpc.sock",
+            true,
             live.port(),
             &[dead],
         )
@@ -11746,6 +11780,7 @@ paths = ["x"]
         let legacy = listener_reachability_check(
             &healthy,
             "unix:///run/rustbgpd/grpc.sock",
+            true,
             live.port(),
             &[],
         )
@@ -11772,6 +11807,7 @@ paths = ["x"]
         let legacy_failure = listener_reachability_check(
             &targets,
             "unix:///run/rustbgpd/grpc.sock",
+            true,
             dead.port(),
             &[],
         )
@@ -11880,14 +11916,16 @@ paths = ["x"]
     #[test]
     fn listener_default_detects_ipv6_conflict_and_counts_each_family_once() {
         let unset = toml::Value::Table(toml::Table::new());
-        // A conflict on one family leaves the other usable only on a dual-stack host.
-        if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
-            return;
-        }
-        let Ok(v6) = std::net::TcpListener::bind("[::1]:0") else {
+        // Needs both families, and a port that parallel tests binding port zero
+        // cannot take between the checks: below Linux's default ephemeral range.
+        let first = 20_000 + u16::try_from(std::process::id() % 5_000).unwrap();
+        let Some((v6, port)) = (first..first + 100).find_map(|port| {
+            std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).ok()?;
+            let v6 = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)).ok()?;
+            Some((v6, port))
+        }) else {
             return;
         };
-        let port = v6.local_addr().unwrap().port();
         let busy = listener_bind_check(&unset, port);
         assert_eq!(busy.status, CheckStatus::Warn, "{}", busy.detail);
         assert!(busy.detail.contains("IPv6"), "{}", busy.detail);
@@ -11945,7 +11983,7 @@ paths = ["x"]
                 }
             }
         }
-        let up = listener_reachability_check(&unset, endpoint, 0, &bound).await;
+        let up = listener_reachability_check(&unset, endpoint, true, 0, &bound).await;
         assert_eq!(up.status, CheckStatus::Ok, "{}", up.detail);
         for socket in &live {
             let addr = socket.local_addr().unwrap();
@@ -11961,7 +11999,7 @@ paths = ["x"]
             let busy = listener_bind_check(&unset, port);
             assert_eq!(busy.status, CheckStatus::Warn, "{}", busy.detail);
             // Also check older daemons with no startup inventory.
-            let legacy = listener_reachability_check(&unset, endpoint, port, &[]).await;
+            let legacy = listener_reachability_check(&unset, endpoint, true, port, &[]).await;
             for check in [up, legacy] {
                 assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
                 assert!(check.detail.contains(&format!("No {family} loopback")));
@@ -11970,7 +12008,7 @@ paths = ["x"]
             }
         }
         drop(live);
-        let neither = listener_reachability_check(&unset, endpoint, 0, &[]).await;
+        let neither = listener_reachability_check(&unset, endpoint, true, 0, &[]).await;
         assert_eq!(neither.status, CheckStatus::Fail, "{}", neither.detail);
     }
 
@@ -12709,6 +12747,32 @@ paths = ["x"]
     }
 
     #[tokio::test]
+    async fn listener_other_namespace_ignores_cli_loopback_and_keeps_missing_bind() {
+        let document = toml::Value::Table(toml::Table::new());
+        let endpoint = "unix:///run/rustbgpd/grpc.sock";
+        // A service in the CLI's namespace must not count as the daemon.
+        let decoy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = decoy.local_addr().unwrap().port();
+        let bound = [SocketAddr::from(([0; 4], port))];
+        let check = listener_reachability_check(&document, endpoint, false, port, &bound).await;
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(check.detail.contains(&format!("did not bind [::]:{port}")));
+        assert!(check.detail.contains("cannot probe this bind"));
+        assert!(!check.detail.contains("reachable"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn listener_unknown_namespace_skips_explicit_loopback() {
+        let document = toml::from_str("[global]\nlisten_addresses = ['::1']").unwrap();
+        let endpoint = "unix:///run/rustbgpd/grpc.sock";
+        let same_netns = host_ipv6_is_local(None, endpoint);
+        let check = listener_reachability_check(&document, endpoint, same_netns, 0, &[]).await;
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(check.detail.contains("cannot probe this bind"));
+    }
+
+    #[tokio::test]
     async fn listener_remote_hostname_uses_only_an_unambiguous_wildcard_port() {
         let document = toml::from_str("[global]\nlisten_port = 0").unwrap();
         // The uppercase spelling exercises the remote hostname path on loopback.
@@ -12717,17 +12781,17 @@ paths = ["x"]
         let port = listener.local_addr().unwrap().port();
         let v4 = SocketAddr::from(([0; 4], port));
         let v6 = SocketAddr::from(([0; 8], port));
-        let shared = listener_reachability_check(&document, endpoint, 0, &[v4, v6]).await;
+        let shared = listener_reachability_check(&document, endpoint, false, 0, &[v4, v6]).await;
         assert_eq!(shared.status, CheckStatus::Ok, "{}", shared.detail);
         let reachable = format!("TCP endpoint (owner unverified) LOCALHOST:{port} reachable");
         assert!(shared.detail.contains(&reachable));
-        let single = listener_reachability_check(&document, endpoint, 0, &[v4]).await;
+        let single = listener_reachability_check(&document, endpoint, false, 0, &[v4]).await;
         assert_eq!(single.status, CheckStatus::Warn, "{}", single.detail);
         assert!(single.detail.contains("IPv6 may be unavailable"));
         assert!(single.detail.contains(&reachable));
 
         let other = SocketAddr::from(([0; 8], port - 1));
-        let split = listener_reachability_check(&document, endpoint, 0, &[v4, other]).await;
+        let split = listener_reachability_check(&document, endpoint, false, 0, &[v4, other]).await;
         assert_eq!(split.status, CheckStatus::Warn, "{}", split.detail);
         assert!(split.detail.contains("skipped TCP probe"));
         assert!(split.detail.contains(&v4.to_string()));
@@ -12740,6 +12804,7 @@ paths = ["x"]
         let check = listener_reachability_check(
             &document,
             "https://[fe80::1%no-such-test-interface]:50051",
+            false,
             0,
             &[
                 "0.0.0.0:31001".parse().unwrap(),
@@ -12776,7 +12841,7 @@ paths = ["x"]
             assert!(local_daemon(endpoint), "{endpoint}");
             assert_eq!(daemon_probe_host(endpoint).as_deref(), Some("::1"));
             // Port zero has no listener; no IPv6 family support is required.
-            let check = listener_reachability_check(&explicit, endpoint, 0, &[]).await;
+            let check = listener_reachability_check(&explicit, endpoint, false, 0, &[]).await;
             assert_eq!(
                 check.status,
                 CheckStatus::Fail,
@@ -12797,6 +12862,7 @@ paths = ["x"]
         let check = listener_reachability_check(
             &explicit,
             "unix:///run/rustbgpd/grpc.sock",
+            true,
             port,
             &[listener.local_addr().unwrap()],
         )
@@ -12806,6 +12872,7 @@ paths = ["x"]
         let check = listener_reachability_check(
             &explicit,
             "https://192.0.2.10:50051",
+            false,
             port,
             &[listener.local_addr().unwrap()],
         )

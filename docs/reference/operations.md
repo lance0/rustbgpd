@@ -5619,10 +5619,12 @@ its documented key paths. With `global.listen_addresses`, a local check uses
 every configured address, including when management uses a Unix socket; it
 does not substitute loopback. With the default wildcard listeners, either
 IPv4 or IPv6 loopback reaching the listener is sufficient, matching the
-daemon's tolerance of an unavailable address family. Local checks identify
-management through a Unix socket, `localhost`, or a loopback IP. These probes
-assume that connection reaches a daemon in the CLI's network namespace;
-forwarded management sockets do not prove that shared vantage.
+daemon's tolerance of an unavailable address family. Over a Unix socket,
+doctor probes loopback only if it can verify that the daemon shares the CLI's
+network namespace. A socket mounted from a container may cross that boundary.
+Management over `localhost` or a loopback IP still probes local TCP endpoints;
+a forwarded port can make those results misleading. Only a verified namespace
+match lets doctor use the CLI's address list to explain a missing startup bind.
 
 For a remote link-local management address, doctor keeps the interface
 zone when probing the BGP listener. If `listen_port = 0` assigns different
@@ -5679,7 +5681,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 
 | Check | What it probes | Red/yellow advice |
 |-------|----------------|-------------------|
-| `bgp.listener` | Daemon up: compare configured endpoints with the startup binds in `GetGlobal`, then probe TCP. For local wildcard listeners, skip missing loopback addresses. The daemon counts the probe as a dropped unconfigured connection and logs it as a connection from this host, at info level and throttled. Older daemons report no binds: a successful connection only proves that something answers. Daemon down: test-bind each `[global].listen_addresses` entry on the listen port, or both `0.0.0.0` and `[::]` by default, then release the sockets | With the defaults, one working family is enough if the host lacks the other. A busy port, even on both families, or an unexplained missing startup bind on one family is yellow. No family usable for another reason is red. A missing explicit bind or failed local explicit-address probe is red. If the address was bound at startup, check the current listener, firewall and [kernel limits](../how-to/size-a-host.md#plan-for-simultaneous-connections-on-linux). Remote CLI reachability failures are yellow. On a test-bind, an unassigned explicit address is red, a busy explicit address is yellow, and ports below 1024 need `CAP_NET_BIND_SERVICE` |
+| `bgp.listener` | Daemon up: compare configured endpoints with the startup binds in `GetGlobal`, then probe TCP. In a verified shared network namespace, skip missing loopback addresses for wildcard listeners. The daemon counts the probe as a dropped unconfigured connection and logs it as a connection from this host, at info level and throttled. Older daemons report no binds: a successful connection only proves that something answers. Daemon down: test-bind each `[global].listen_addresses` entry on the listen port, or both `0.0.0.0` and `[::]` by default, then release the sockets | With the defaults, one working family is enough if the host lacks the other. A busy port, even on both families, or an unexplained missing startup bind on one family is yellow. No family usable for another reason is red. A missing explicit bind or failed local explicit-address probe is red. If the address was bound at startup, check the current listener, firewall and [kernel limits](../how-to/size-a-host.md#plan-for-simultaneous-connections-on-linux). Remote CLI reachability failures are yellow. On a test-bind, an unassigned explicit address is red, a busy explicit address is yellow, and ports below 1024 need `CAP_NET_BIND_SERVICE` |
 | `rpki.vrp_table` | With configured caches and a reachable daemon, requires a nonzero complete IPv4 + IPv6 `bgp_rpki_vrps` snapshot and retained accepted complete End-of-Data readiness for every configured cache | yellow when the merged table is zero/missing/malformed/unavailable or a configured cache is not ready/missing from the readiness snapshot; this is retained readiness, not current RTR connectivity |
 | `rpki.cache.<addr>.session` | With configured caches and a reachable daemon, the daemon's `ListCaches` row for each `[rpki] cache_servers` entry | yellow when the RTR session is down (the detail says whether a contribution is still retained and its age), when the cache has no inventory row, or when `ListCaches` fails, for example because the token cannot read RPKI cache state |
 | `rpki.cache.<addr>.record_drop` | Per-cache loss warning from `bgp_rpki_cache_record_drop` | yellow while the count remains more than 2% below its pre-drop value |
