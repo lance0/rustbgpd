@@ -14,14 +14,8 @@ use crate::manager::distribution::OutboundCommitBatch;
 impl UpdateGroupRegistry {
     /// Construct the holes left by distinct retired policies without a quadratic reload loop.
     pub(in crate::manager) fn add_retired_groups(&mut self, count: usize) {
-        let template = self.groups[0].clone();
-        for _ in 0..count {
-            self.groups.push(GroupKey {
-                chain: Some(self.chains.len()),
-                ..template.clone()
-            });
-            self.chains.push(None);
-        }
+        self.next_group += count;
+        self.next_chain += count;
     }
 }
 
@@ -269,7 +263,7 @@ fn growth_snapshot(manager: &RibManager) -> GrowthSnapshot {
     let active_cells = manager.group_ribs.len();
     GrowthSnapshot {
         key_slots: manager.update_groups.groups.len(),
-        interned_chains: manager.update_groups.retained_chain_count(),
+        interned_chains: manager.update_groups.chains.len(),
         registered_members: manager.update_groups.members.len(),
         active_cells,
         active_cell_members: manager
@@ -377,8 +371,7 @@ fn repeated_regroup_delete_recreate_returns_to_bounded_state() {
     let permit = empty_policy(PolicyAction::Permit);
     let deny = empty_policy(PolicyAction::Deny);
 
-    // Historical key slots remain, but policy payloads and every live
-    // group/member/transient entry must be reaped on teardown.
+    // Only the reusable policy-free profile remains after teardown.
     let receiver = register_growth_peer(&mut manager, peer, 1);
     replace_growth_policy(&mut manager, peer, Some(permit.clone()));
     replace_growth_policy(&mut manager, peer, Some(deny.clone()));
@@ -394,24 +387,30 @@ fn repeated_regroup_delete_recreate_returns_to_bounded_state() {
     });
     drop(receiver);
 
-    let mut active = GrowthSnapshot {
-        key_slots: 3,
+    let active = GrowthSnapshot {
+        key_slots: 1,
         interned_chains: 0,
         registered_members: 1,
         active_cells: 1,
         active_cell_members: 1,
-        inactive_key_slots: 2,
+        inactive_key_slots: 0,
         dirty_peers: 0,
         regroup_baselines: 0,
         extra_withdraw_sets: 0,
     };
-    let mut quiescent = GrowthSnapshot {
-        key_slots: 3,
+    let with_policy = GrowthSnapshot {
+        key_slots: 2,
+        interned_chains: 1,
+        inactive_key_slots: 1,
+        ..active
+    };
+    let quiescent = GrowthSnapshot {
+        key_slots: 1,
         interned_chains: 0,
         registered_members: 0,
         active_cells: 0,
         active_cell_members: 0,
-        inactive_key_slots: 3,
+        inactive_key_slots: 1,
         dirty_peers: 0,
         regroup_baselines: 0,
         extra_withdraw_sets: 0,
@@ -424,24 +423,18 @@ fn repeated_regroup_delete_recreate_returns_to_bounded_state() {
         assert_eq!(growth_snapshot(&manager), active, "cycle {cycle}: join");
 
         replace_growth_policy(&mut manager, peer, Some(permit.clone()));
-        active.key_slots += 1;
-        active.inactive_key_slots += 1;
-        active.interned_chains = 1;
         assert_eq!(
             growth_snapshot(&manager),
-            active,
+            with_policy,
             "cycle {cycle}: first regroup"
         );
         replace_growth_policy(&mut manager, peer, Some(deny.clone()));
-        active.key_slots += 1;
-        active.inactive_key_slots += 1;
         assert_eq!(
             growth_snapshot(&manager),
-            active,
+            with_policy,
             "cycle {cycle}: second regroup"
         );
         replace_growth_policy(&mut manager, peer, None);
-        active.interned_chains = 0;
         assert_eq!(
             growth_snapshot(&manager),
             active,
@@ -455,8 +448,6 @@ fn repeated_regroup_delete_recreate_returns_to_bounded_state() {
             keep_series: false,
         });
         drop(receiver);
-        quiescent.key_slots = active.key_slots;
-        quiescent.inactive_key_slots = active.key_slots;
         assert_eq!(
             growth_snapshot(&manager),
             quiescent,
@@ -530,7 +521,17 @@ fn comparison_verdicts_use_runtime_identity_and_preserve_sides() {
         None,
         rustbgpd_telemetry::BgpMetrics::new(),
     );
-    manager.update_groups.groups = vec![comparison_key(), comparison_key()];
+    manager.update_groups.groups = [0, 1]
+        .map(|id| {
+            (
+                id,
+                RegisteredGroup {
+                    key: comparison_key(),
+                    published: false,
+                },
+            )
+        })
+        .into();
     manager
         .update_groups
         .members

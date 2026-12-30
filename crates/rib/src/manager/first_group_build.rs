@@ -907,6 +907,7 @@ impl RibManager {
                     "policy source retirement complete"
                 );
             }
+            self.update_groups.finish_group_retirement(table.gid);
             retirement.detached.pop();
             if budget == 0 && !retirement.detached.is_empty() {
                 return registration_page_rows();

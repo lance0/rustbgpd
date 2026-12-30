@@ -289,6 +289,8 @@ async fn same_policy_registration_waits_for_a_closed_legacy_preparation_below_th
     assert!(manager.optional_destination_retirement_active());
     assert!(manager.pending_initial_registrations.contains(&newcomer));
     assert!(!manager.group_ribs.contains_key(&gid));
+    manager.reclaim_unused_update_group_policies();
+    assert!(manager.registration_waits_for_optional_destination(newcomer));
     assert!(output.try_recv().is_err());
     let actor = tokio::spawn(manager.run_actor());
     let mut rows = BTreeSet::new();
@@ -309,8 +311,10 @@ async fn same_policy_registration_waits_for_a_closed_legacy_preparation_below_th
     );
     drop(tx);
     let manager = actor.await.unwrap();
-    let gid = manager.grouped_member_of(newcomer).unwrap();
-    assert_eq!(manager.group_ribs[&gid].table.len(), 4);
+    assert!(manager.update_groups.group_key(gid).is_none());
+    let replacement = manager.grouped_member_of(newcomer).unwrap();
+    assert!(replacement > gid);
+    assert_eq!(manager.group_ribs[&replacement].table.len(), 4);
 }
 
 const OCCUPIED_NEW_TAG: u32 = 0xFDE8_2102;

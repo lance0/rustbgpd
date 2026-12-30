@@ -200,7 +200,7 @@ pub(in crate::manager) type PolicyLabel = Arc<str>;
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GroupKey {
-    /// Index into [`UpdateGroupRegistry::chains`] — the interned
+    /// ID in [`UpdateGroupRegistry::chains`] — the interned
     /// **content** of the peer's effective export chain (per-peer if
     /// set, else the global fallback). `None` = no export chain at all.
     chain: Option<usize>,
@@ -443,7 +443,17 @@ fn grouped_differences(left: &GroupKey, right: &GroupKey) -> Vec<UpdateGroupComp
 struct OptionalChainOwner {
     gid: usize,
     chain: usize,
-    other_chains: usize,
+    // Other staging profiles can still name this chain even after their
+    // last member left. Do not search unrelated groups during slot eviction.
+    other_groups: smallvec::SmallVec<[usize; 1]>,
+}
+
+#[derive(Debug)]
+struct RegisteredGroup {
+    key: GroupKey,
+    // A memberless key may survive its last member (or never have had one).
+    // Remove its label only on the transition out of the published set.
+    published: bool,
 }
 
 /// The registry: interned chain contents, group keys, and per-peer
@@ -451,19 +461,15 @@ struct OptionalChainOwner {
 /// state — no locking.
 #[derive(Debug, Default)]
 pub(super) struct UpdateGroupRegistry {
-    /// Interned export-chain contents; a [`GroupKey::chain`] indexes
-    /// here. Content-equality (`PolicyChain: PartialEq` on `policies`)
-    /// is what keeps a no-op reload key-stable.
-    // Retired payloads leave empty slots: IDs are never reassigned, including
-    // when a previously retired policy is installed again.
-    // Historical slots and scans still grow with retired contents;
-    // compact with generation-tagged IDs only if measured metadata cost warrants it.
-    chains: Vec<Option<PolicyChain>>,
+    /// Compare live policies by content, in allocation order. Neither ID
+    /// sequence restarts when the last entry disappears.
+    chains: BTreeMap<usize, PolicyChain>,
+    next_chain: usize,
     optional_chain_owner: Option<OptionalChainOwner>,
-    /// Group id = index. Slots remain as historical identity metadata.
-    /// A key can recur while its chain remains live; after chain retirement,
-    /// reinstalling that content creates a new chain and group ID.
-    groups: Vec<GroupKey>,
+    /// A key can recur while its chain is live. Chainless keys can always
+    /// recur: only the staging profile distinguishes them.
+    groups: BTreeMap<usize, RegisteredGroup>,
+    next_group: usize,
     /// A synchronous authoritative batch preclassifies destinations before
     /// creating their group tables. Its local IDs stay pinned until return.
     pub(in crate::manager) reclamation_deferred: bool,
@@ -475,24 +481,25 @@ impl UpdateGroupRegistry {
     #[cfg(test)]
     pub(in crate::manager) fn fleet_registry_shape(&self) -> [(usize, usize); 2] {
         [
-            (self.groups.len(), self.groups.capacity()),
-            (self.chains.len(), self.chains.capacity()),
+            (self.groups.len(), self.groups.len()),
+            (self.chains.len(), self.chains.len()),
         ]
     }
 
-    /// Intern a chain by content, returning its stable index.
+    /// The lifetime allocation count, not the number of retained profiles.
+    pub(super) fn allocated_groups(&self) -> usize {
+        self.next_group
+    }
+
+    /// Intern a chain by content, returning its stable ID.
     fn intern_chain(
         &mut self,
         chain: &PolicyChain,
         mut receipt: Option<&mut super::AuthoritativeTransitionReceipt>,
     ) -> usize {
-        for (idx, candidate) in self.chains.iter().enumerate() {
+        for (&idx, candidate) in &self.chains {
             #[cfg(test)]
             super::grouped_move_work::count("intern chain slots", 1);
-
-            let Some(candidate) = candidate else {
-                continue;
-            };
             if let Some(r) = receipt.as_deref_mut() {
                 r.intern_candidates += 1;
             }
@@ -510,8 +517,10 @@ impl UpdateGroupRegistry {
         }
         #[cfg(test)]
         super::grouped_move_work::count("chain slots added", 1);
-        self.chains.push(Some(chain.clone()));
-        self.chains.len() - 1
+        let id = self.next_chain;
+        self.next_chain = id.checked_add(1).expect("chain ID space exhausted");
+        self.chains.insert(id, chain.clone());
+        id
     }
 
     /// Read-only lookahead for a waiting registration. Only the founder
@@ -524,28 +533,40 @@ impl UpdateGroupRegistry {
         #[cfg(test)]
         super::slice_timing::record_work("pending_group_lookup", 1);
         if let Some(policy) = policy {
-            key.chain = Some(
-                self.chains
-                    .iter()
-                    .position(|chain| chain.as_ref().is_some_and(|c| c.same_policies(policy)))?,
-            );
+            key.chain = Some(self.chains.iter().find_map(|(&id, chain)| {
+                #[cfg(test)]
+                super::grouped_move_work::count("existing chain slots", 1);
+                chain.same_policies(policy).then_some(id)
+            })?);
         }
-        self.groups.iter().position(|existing| existing == key)
+        self.groups.iter().find_map(|(&id, group)| {
+            #[cfg(test)]
+            super::grouped_move_work::count("existing group slots", 1);
+            (group.key == *key).then_some(id)
+        })
     }
 
     /// Look up (or create) the group for a key, returning its id.
     fn group_for(&mut self, key: GroupKey) -> usize {
-        if let Some(idx) = self.groups.iter().position(|g| {
+        for (&id, group) in &self.groups {
             #[cfg(test)]
             super::grouped_move_work::count("group key comparisons", 1);
-            *g == key
-        }) {
-            return idx;
+            if group.key == key {
+                return id;
+            }
         }
         #[cfg(test)]
         super::grouped_move_work::count("group keys added", 1);
-        self.groups.push(key);
-        self.groups.len() - 1
+        let id = self.next_group;
+        self.next_group = id.checked_add(1).expect("group ID space exhausted");
+        self.groups.insert(
+            id,
+            RegisteredGroup {
+                key,
+                published: false,
+            },
+        );
+        id
     }
 
     /// A registered peer's membership, if any.
@@ -554,12 +575,25 @@ impl UpdateGroupRegistry {
     }
 
     pub(super) fn group_key(&self, id: usize) -> Option<&GroupKey> {
-        self.groups.get(id)
+        self.groups.get(&id).map(|group| &group.key)
     }
 
-    #[cfg(test)]
-    fn retained_chain_count(&self) -> usize {
-        self.chains.iter().filter(|chain| chain.is_some()).count()
+    /// Waiting registrations compare the table's profile through its last
+    /// retirement page, even after its policy left the intern registry.
+    pub(super) fn finish_group_retirement(&mut self, gid: usize) {
+        let Some(chain) = self.group_key(gid).and_then(|key| key.chain) else {
+            return;
+        };
+        if !self.chains.contains_key(&chain) {
+            self.groups.remove(&gid);
+        } else if let Some(owner) = &mut self.optional_chain_owner
+            && owner.chain == chain
+            && owner.gid != gid
+        {
+            // The last sweep excluded this profile while the table drained.
+            // It is reusable now, but the sole owner can leave before another sweep.
+            owner.other_groups.push(gid);
+        }
     }
 }
 
@@ -6662,16 +6696,21 @@ impl RibManager {
         self.metrics
             .set_update_groups(i64::try_from(member_counts.len()).unwrap_or(i64::MAX));
         self.metrics.set_update_group_fallback_peers(fallback);
-        for id in 0..self.update_groups.groups.len() {
+        let mut changed = smallvec::SmallVec::<[(usize, bool); 4]>::new();
+        for (&id, group) in &self.update_groups.groups {
             #[cfg(test)]
             super::grouped_move_work::count("group gauge visits", 1);
 
             checkpoint();
-            match member_counts.get(&id) {
-                Some(count) => self
-                    .metrics
-                    .set_update_group_members(&id.to_string(), *count),
-                None => self.metrics.remove_update_group_members(&id.to_string()),
+            let count = member_counts.get(&id);
+            if let Some(count) = count {
+                self.metrics
+                    .set_update_group_members(&id.to_string(), *count);
+            } else if group.published {
+                self.remove_group_series(id);
+            }
+            if group.published != count.is_some() {
+                changed.push((id, count.is_some()));
             }
         }
         self.replacement_checkpoint(true);
@@ -6681,18 +6720,88 @@ impl RibManager {
         super::grouped_move_work::count("member counts released entries", member_counts.len());
         crate::adj_rib_out::release_hash_map(&mut member_counts, &mut checkpoint);
         self.replacement_checkpoint(true);
+        for (id, published) in changed {
+            self.update_groups.groups.get_mut(&id).unwrap().published = published;
+            self.replacement_checkpoint(false);
+        }
         // Group lifecycle (join builds a lane, the last leave drops
         // it) mutates lane state too, so the membership seams refresh
         // the lane gauge alongside the staging seam.
         self.refresh_lane_gauge();
     }
 
+    fn remove_group_series(&self, id: usize) {
+        #[cfg(test)]
+        super::grouped_move_work::count("group series removals", 1);
+        self.metrics.remove_update_group_members(&id.to_string());
+    }
+
+    fn retire_group_key(&mut self, id: usize) {
+        if let Some(group) = self.update_groups.groups.remove(&id)
+            && group.published
+        {
+            self.remove_group_series(id);
+        }
+    }
+
+    // Collect only departures, so checkpoints can still answer live summary
+    // reads while walking the retained registry.
+    fn release_registry_entries(
+        &mut self,
+        chains: &HashSet<usize>,
+        retiring: &HashSet<usize>,
+        exclusive: Option<(usize, usize)>,
+    ) {
+        let mut retired = smallvec::SmallVec::<[usize; 4]>::new();
+        for &id in self.update_groups.chains.keys() {
+            #[cfg(test)]
+            super::grouped_move_work::count("reclaim chain release slots", 1);
+            self.replacement_checkpoint(false);
+            if !chains.contains(&id) {
+                retired.push(id);
+            }
+        }
+        for id in retired.drain(..) {
+            self.update_groups.chains.remove(&id);
+            self.replacement_checkpoint(false);
+        }
+
+        let mut owner = exclusive.map(|(gid, chain)| OptionalChainOwner {
+            gid,
+            chain,
+            other_groups: smallvec::SmallVec::new(),
+        });
+        for (&id, group) in &self.update_groups.groups {
+            #[cfg(test)]
+            super::grouped_move_work::count("reclaim group key visits", 1);
+            self.replacement_checkpoint(false);
+            let Some(chain) = group.key.chain else {
+                continue;
+            };
+            // Neither this sweep nor a later optional eviction may drop a
+            // profile that still gates registrations. A declined reload
+            // enters its retirement slot immediately after this sweep.
+            if retiring.contains(&id) || self.reload_destination_matches(id) {
+                continue;
+            }
+            if !chains.contains(&chain) {
+                retired.push(id);
+            } else if let Some(owner) = &mut owner
+                && chain == owner.chain
+                && id != owner.gid
+            {
+                owner.other_groups.push(id);
+            }
+        }
+        for id in retired {
+            self.retire_group_key(id);
+            self.replacement_checkpoint(false);
+        }
+        self.update_groups.optional_chain_owner = owner;
+    }
+
     /// Release only registry ownership. Installed policies and prepared
     /// transition work keep their own strong references until they finish.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "registry reclamation keeps work counts adjacent to the reachability and release passes"
-    )]
     pub(in crate::manager) fn reclaim_unused_update_group_policies(&mut self) {
         #[cfg(test)]
         let _phase = super::grouped_move_work::enter("policy reclamation");
@@ -6733,20 +6842,17 @@ impl RibManager {
         if let Some(pending) = &self.pending_clean_policy_transition {
             groups.extend(pending.registry_group_ids());
         }
-        groups.extend(
-            self.pending_destination_prestage
-                .as_ref()
-                .and_then(super::distribution::DestinationPrestage::owned_destination),
-        );
+        let prestaged = self
+            .pending_destination_prestage
+            .as_ref()
+            .and_then(super::distribution::DestinationPrestage::owned_destination);
+        groups.extend(prestaged);
         groups.extend(self.first_group_build.as_ref().map(|job| job.gid));
         groups.extend(self.prepared_destination);
         self.replacement_checkpoint(true);
         let mut chains: HashSet<usize> = HashSet::with_capacity(groups.len());
         self.replacement_checkpoint(true);
-        let optional = self
-            .pending_destination_prestage
-            .as_ref()
-            .and_then(super::distribution::DestinationPrestage::owned_destination)
+        let optional = prestaged
             .or(self.prepared_destination)
             .filter(|gid| {
                 self.group_ribs
@@ -6766,11 +6872,13 @@ impl RibManager {
         }));
         self.replacement_checkpoint(true);
         let exclusive = optional.filter(|(_, chain)| chains.insert(*chain));
-        // Authority can detach a refused table while this command still has
-        // preclassified destinations. Only now can an unused registry payload
-        // move to that table's physical retirement owner.
+        // Reuse the drained set for key-only pins. Detached tables match
+        // waiting registrations by profile and their own policy contents,
+        // but must not keep the chain available for interning.
+        let mut retiring_keys = groups;
         if let Some(owner) = &mut self.optional_destination_retirement {
             for retiring in &mut owner.detached {
+                retiring_keys.insert(retiring.gid);
                 if retiring.interned_policy.is_none()
                     && let Some(id) = self
                         .update_groups
@@ -6778,47 +6886,19 @@ impl RibManager {
                         .and_then(|key| key.chain)
                     && !chains.contains(&id)
                 {
-                    retiring.interned_policy = self.update_groups.chains[id].take();
+                    retiring.interned_policy = self.update_groups.chains.remove(&id);
                 }
             }
         }
         #[cfg(test)]
-        super::grouped_move_work::count("reclaim group capacity freed", groups.capacity());
-        drop(groups);
+        super::grouped_move_work::count("reclaim group capacity freed", retiring_keys.capacity());
         self.replacement_checkpoint(true);
-        for id in 0..self.update_groups.chains.len() {
-            #[cfg(test)]
-            super::grouped_move_work::count("reclaim chain release slots", 1);
-
-            self.replacement_checkpoint(false);
-            if !chains.contains(&id) {
-                self.update_groups.chains[id] = None;
-            }
-            self.replacement_checkpoint(false);
-        }
-        // Heavy payloads reflect current ownership; small key slots remain
-        // historical metadata, including rejected or discarded preparation.
-        let retained = self
-            .update_groups
-            .chains
-            .iter()
-            .inspect(|_| {
-                #[cfg(test)]
-                super::grouped_move_work::count("reclaim retained chain slots", 1);
-                self.replacement_checkpoint(false);
-            })
-            .filter(|chain| chain.is_some())
-            .count();
-        self.update_groups.optional_chain_owner =
-            exclusive.map(|(gid, chain)| OptionalChainOwner {
-                gid,
-                chain,
-                other_chains: retained.saturating_sub(1),
-            });
-        self.metrics
-            .set_update_group_interned_chains(i64::try_from(retained).unwrap_or(i64::MAX));
+        self.release_registry_entries(&chains, &retiring_keys, exclusive);
+        self.metrics.set_update_group_interned_chains(
+            i64::try_from(self.update_groups.chains.len()).unwrap_or(i64::MAX),
+        );
         self.metrics.set_update_group_keys(
-            i64::try_from(self.update_groups.groups.len()).unwrap_or(i64::MAX),
+            i64::try_from(self.update_groups.allocated_groups()).unwrap_or(i64::MAX),
         );
         self.replacement_checkpoint(true);
         #[cfg(test)]
@@ -6837,9 +6917,14 @@ impl RibManager {
             .update_groups
             .optional_chain_owner
             .take_if(|owner| owner.gid == gid)?;
-        let chain = self.update_groups.chains[owner.chain].take()?;
+        let chain = self.update_groups.chains.remove(&owner.chain)?;
+        // The evicted table itself still gates pending registrations.
+        // Its last retirement page releases that key.
+        for id in owner.other_groups {
+            self.retire_group_key(id);
+        }
         self.metrics.set_update_group_interned_chains(
-            i64::try_from(owner.other_chains).unwrap_or(i64::MAX),
+            i64::try_from(self.update_groups.chains.len()).unwrap_or(i64::MAX),
         );
         Some(chain)
     }

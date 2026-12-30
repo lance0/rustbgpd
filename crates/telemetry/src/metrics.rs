@@ -2920,8 +2920,8 @@ impl BgpMetrics {
 
         let update_group_keys = IntGauge::new(
             "bgp_update_group_keys",
-            "Update-group fingerprint key slots created since process start. \
-             Append-only identity metadata: retired IDs are never reassigned. \
+            "Update-group fingerprint IDs allocated since process start. \
+             Retired IDs are never reassigned. \
              Reinstalling a retired policy creates a new chain and group ID.",
         )
         .expect("valid metric definition");

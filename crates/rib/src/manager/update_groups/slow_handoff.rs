@@ -316,8 +316,10 @@ impl RibManager {
         };
         let same_chain = match (expected.chain, self.export_policy_for(r.peer)) {
             (None, None) => true,
-            (Some(id), Some(chain)) => self.update_groups.chains[id]
-                .as_ref()
+            (Some(id), Some(chain)) => self
+                .update_groups
+                .chains
+                .get(&id)
                 .is_some_and(|c| c.same_policies(chain)),
             _ => false,
         };
