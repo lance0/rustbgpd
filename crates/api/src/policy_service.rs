@@ -1747,24 +1747,24 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             ),
             _ => (None, None),
         };
+        let to_proto = |resolved| {
+            resolved_match_to_proto(
+                &echo,
+                &peer,
+                &req.prefix,
+                req.prefix_length,
+                req.afi_safi,
+                resolved,
+            )
+        };
         let (current_generation, mut matches) = match reply {
-            Some(r) => {
-                let proto_matches: Vec<proto::ImportExplainMatch> = r
-                    .matches
-                    .into_iter()
-                    .map(|resolved| {
-                        resolved_match_to_proto(
-                            &echo,
-                            &peer,
-                            &req.prefix,
-                            req.prefix_length,
-                            req.afi_safi,
-                            resolved,
-                        )
-                    })
-                    .collect();
-                (r.current_generation, proto_matches)
-            }
+            // An exact lookup returns a per-path miss even when the session
+            // records no decisions. Use the synthetic CACHE_DISABLED row below.
+            Some(r) if !r.cache_enabled => (r.current_generation, Vec::new()),
+            Some(r) => (
+                r.current_generation,
+                r.matches.into_iter().map(to_proto).collect(),
+            ),
             None => (0, Vec::new()),
         };
         if matches.is_empty() {
@@ -1777,19 +1777,12 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             };
             // Same synthetic empty-field shape as NOT_SEEN, differing
             // only in the outcome value.
-            let mut synthetic = resolved_match_to_proto(
-                &echo,
-                &peer,
-                &req.prefix,
-                req.prefix_length,
-                req.afi_safi,
-                ResolvedMatch {
-                    path_id: req.path_id.unwrap_or(0),
-                    trace_superseded_by_dataset: false,
-                    result: LookupResult::NotSeen,
-                    statements: Vec::new(),
-                },
-            );
+            let mut synthetic = to_proto(ResolvedMatch {
+                path_id: req.path_id.unwrap_or(0),
+                trace_superseded_by_dataset: false,
+                result: LookupResult::NotSeen,
+                statements: Vec::new(),
+            });
             synthetic.outcome = outcome as i32;
             matches.push(synthetic);
         }
@@ -4290,36 +4283,66 @@ mod tests {
         }
     }
 
-    /// Drive `ExplainImportPolicy` against a fake peer manager that
-    /// answers with `reply`, returning the single synthetic match's
-    /// outcome (LAN-320 tri-state pins).
-    async fn explain_outcome_for(reply: Option<ImportExplainReply>) -> i32 {
-        let resp = explain_response_for(reply).await;
-        assert_eq!(resp.matches.len(), 1, "one synthetic match expected");
-        resp.matches[0].outcome
+    async fn assert_explain_misses(
+        cache_enabled: Option<bool>,
+        expected: proto::ImportExplainOutcome,
+    ) {
+        for path_id in [None, Some(0), Some(7)] {
+            let reply = cache_enabled.map(|enabled| ImportExplainReply {
+                established: true,
+                current_generation: 12,
+                cache_enabled: enabled,
+                cache_size: 4096,
+                evictions_since_reset: 3,
+                // An all-path miss returns no rows; an exact miss returns one.
+                matches: path_id
+                    .map(|path_id| ResolvedMatch {
+                        trace_superseded_by_dataset: false,
+                        path_id,
+                        result: LookupResult::NotSeen,
+                        statements: Vec::new(),
+                    })
+                    .into_iter()
+                    .collect(),
+            });
+            let resp = explain_response_for(path_id, reply).await;
+            assert_eq!(resp.matches.len(), 1);
+            assert_eq!(resp.matches[0].outcome, expected as i32, "{path_id:?}");
+            assert_eq!(resp.matches[0].path_id, path_id.unwrap_or(0));
+            assert_eq!(
+                resp.current_policy_generation,
+                if cache_enabled.is_some() { 12 } else { 0 }
+            );
+            let recorded = cache_enabled == Some(true);
+            assert_eq!(resp.cache_size, recorded.then_some(4096));
+            assert_eq!(resp.evictions_since_reset, recorded.then_some(3));
+        }
     }
 
     async fn explain_response_for(
+        path_id: Option<u32>,
         reply: Option<ImportExplainReply>,
     ) -> proto::ExplainImportPolicyResponse {
         let (peer_tx, mut peer_rx) = mpsc::channel(8);
         let svc = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None);
         tokio::spawn(async move {
-            while let Some(cmd) = peer_rx.recv().await {
-                match cmd {
-                    PeerManagerCommand::ExplainImportPolicy { reply: tx, .. } => {
-                        let outcome = reply
-                            .clone()
-                            .map_or(SessionQueryOutcome::SessionGone, |reply| {
-                                SessionQueryOutcome::Reply(Ok(reply))
-                            });
-                        let _ = tx.send(Some(outcome));
-                    }
-                    _ => panic!("unexpected peer-manager command"),
-                }
-            }
+            let Some(PeerManagerCommand::ExplainImportPolicy {
+                reply: tx,
+                path_id: requested,
+                ..
+            }) = peer_rx.recv().await
+            else {
+                panic!("expected an import explanation");
+            };
+            assert_eq!(requested, path_id);
+            let outcome = reply.map_or(SessionQueryOutcome::SessionGone, |reply| {
+                SessionQueryOutcome::Reply(Ok(reply))
+            });
+            tx.send(Some(outcome)).unwrap();
         });
-        PolicyServiceRpc::explain_import_policy(&svc, Request::new(explain_request()))
+        let mut request = explain_request();
+        request.path_id = path_id;
+        PolicyServiceRpc::explain_import_policy(&svc, Request::new(request))
             .await
             .expect("explain succeeds")
             .into_inner()
@@ -4697,10 +4720,7 @@ mod tests {
     /// incident that sends the operator down a false path.
     #[tokio::test]
     async fn explain_no_session_reports_no_session() {
-        assert_eq!(
-            explain_outcome_for(None).await,
-            proto::ImportExplainOutcome::NoSession as i32
-        );
+        assert_explain_misses(None, proto::ImportExplainOutcome::NoSession).await;
     }
 
     #[tokio::test]
@@ -4714,14 +4734,17 @@ mod tests {
                 statements: Vec::new(),
             }],
         ] {
-            let response = explain_response_for(Some(ImportExplainReply {
-                established: false,
-                current_generation: 0,
-                cache_enabled: true,
-                cache_size: 4096,
-                evictions_since_reset: 0,
-                matches,
-            }))
+            let response = explain_response_for(
+                matches.first().map(|m| m.path_id),
+                Some(ImportExplainReply {
+                    established: false,
+                    current_generation: 0,
+                    cache_enabled: true,
+                    cache_size: 4096,
+                    evictions_since_reset: 0,
+                    matches,
+                }),
+            )
             .await;
             assert_eq!(
                 response.matches[0].outcome,
@@ -4736,36 +4759,14 @@ mod tests {
     /// not `not_seen`.
     #[tokio::test]
     async fn explain_cache_disabled_reports_cache_disabled() {
-        assert_eq!(
-            explain_outcome_for(Some(ImportExplainReply {
-                established: true,
-                current_generation: 0,
-                cache_enabled: false,
-                cache_size: 4096,
-                evictions_since_reset: 0,
-                matches: Vec::new(),
-            }))
-            .await,
-            proto::ImportExplainOutcome::CacheDisabled as i32
-        );
+        assert_explain_misses(Some(false), proto::ImportExplainOutcome::CacheDisabled).await;
     }
 
     /// LAN-320: with the cache enabled and a live session, an unseen
     /// prefix is the genuine evaluated `not_seen` answer.
     #[tokio::test]
     async fn explain_enabled_unseen_prefix_reports_not_seen() {
-        assert_eq!(
-            explain_outcome_for(Some(ImportExplainReply {
-                established: true,
-                current_generation: 0,
-                cache_enabled: true,
-                cache_size: 4096,
-                evictions_since_reset: 0,
-                matches: Vec::new(),
-            }))
-            .await,
-            proto::ImportExplainOutcome::NotSeen as i32
-        );
+        assert_explain_misses(Some(true), proto::ImportExplainOutcome::NotSeen).await;
     }
 
     /// The reply carries the cache cap and eviction count only when an
@@ -4787,7 +4788,7 @@ mod tests {
                 }],
             })
         };
-        let resp = explain_response_for(reply(true)).await;
+        let resp = explain_response_for(None, reply(true)).await;
         assert_eq!(resp.cache_size, Some(4096));
         assert_eq!(resp.evictions_since_reset, Some(995_000));
         assert_eq!(
@@ -4795,10 +4796,10 @@ mod tests {
             proto::ImportExplainOutcome::Evicted as i32
         );
 
-        let disabled = explain_response_for(reply(false)).await;
+        let disabled = explain_response_for(None, reply(false)).await;
         assert_eq!(disabled.cache_size, None);
         assert_eq!(disabled.evictions_since_reset, None);
-        let gone = explain_response_for(None).await;
+        let gone = explain_response_for(None, None).await;
         assert_eq!(gone.cache_size, None);
         assert_eq!(gone.evictions_since_reset, None);
     }
