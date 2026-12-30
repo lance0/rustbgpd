@@ -116,6 +116,20 @@ class HotReloadAnalyzer(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertIsNotNone(result["gates"]["allocated_late_slope_per_hour"]["value"])
 
+    def test_fractional_round_minimum_rounds_up(self):
+        run = Run()
+        run.meta["round_limit_sec"] -= 1
+        result = self.fails(run, "rounds", "progress")
+        self.assertEqual(result["gates"]["rounds"]["limit"], ROUNDS + 1)
+
+    def test_multiple_tables_in_one_return_do_not_cover_other_rounds(self):
+        run = Run()
+        returns = [e for e in run.events if e.get("kind") == "own" and e["what"] == "return"]
+        returns[0]["tables"] *= ROUNDS
+        for event in returns[1:]:
+            event["tables"] = [{"u": [1, 0]}]
+        self.fails(run, "paged_work")
+
     def test_only_initial_sample_returns_incomplete_verdict(self):
         run = Run()
         run.samples = [dict(run.samples[0], elapsed_sec=0)]

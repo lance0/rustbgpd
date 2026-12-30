@@ -46,6 +46,7 @@ def analyze_daemon_log(run_dir, planned_error=None, require_banner=False):
     examples = []
     banner = []
     banner_seen = False
+    started = False
     first_administrative_shutdown = None
     sighup_settlements = []
 
@@ -73,7 +74,9 @@ def analyze_daemon_log(run_dir, planned_error=None, require_banner=False):
                     banner = []
                 if line == "\n":
                     continue
-                if not banner_seen and line.startswith("  rustbgpd "):
+                if line.startswith("  rustbgpd "):
+                    if banner_seen:
+                        defect(f"line {number}: daemon restarted (second startup banner)")
                     banner_seen = True
                     banner = [line]
                     continue
@@ -98,6 +101,10 @@ def analyze_daemon_log(run_dir, planned_error=None, require_banner=False):
                     defect(f"line {number}: invalid daemon record: {exc}")
                     continue
                 records += 1
+                if require_banner and fields["message"] == "starting rustbgpd":
+                    if started:
+                        defect(f"line {number}: daemon restarted (second startup record)")
+                    started = True
                 if (fields["message"] == "BGP NOTIFICATION"
                         and fields.get("direction") == "received"
                         and fields.get("code") == 6 and fields.get("subcode") == 2):

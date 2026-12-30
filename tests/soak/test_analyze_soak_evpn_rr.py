@@ -319,6 +319,11 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
         cycles = [line.replace("n=1 client=1 ", "n=1 client=0 ") for line in smoke_cycles()]
         self.assert_only_failure("flap_accounting", cycles=cycles)
 
+    def test_counter_reset_cannot_hide_a_flap(self):
+        rows = smoke_rows()
+        rows[3]["flaps_total"] += 1
+        self.assert_only_failure("flap_budget", rows=rows)
+
     def test_unplanned_daemon_flap_breaks_exact_budget(self):
         rows = smoke_rows()
         for row in rows[4:]:

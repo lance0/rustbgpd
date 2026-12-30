@@ -188,6 +188,7 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
             "fake_banner_line": daemon_record() + b"  |- ERROR hidden failure\n",
             "banner_incomplete": DAEMON_BANNER.rstrip(b"\n") + b"\n",
             "repeated_banner": DAEMON_BANNER + daemon_record() + DAEMON_BANNER,
+            "restarted": DAEMON_BANNER + daemon_record(message="starting rustbgpd") * 2,
             "emfile": daemon_record("ERROR", "listener accept failing; backing off",
                                     error="Too many open files (os error 24)"),
             "decode_error": daemon_record("ERROR", "decode error",
@@ -283,6 +284,12 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
         result, payload = run_analyzer(rows, smoke_cycles(), smoke_meta())
         self.assertEqual(result.returncode, 1)
         self.assertFalse(payload["gates"]["session_floor"]["pass"])
+
+    def test_counter_reset_cannot_hide_a_flap(self):
+        rows = smoke_rows()
+        rows[3]["flaps_total"] = "1"
+        _, payload = run_analyzer(rows, smoke_cycles(), smoke_meta())
+        self.assertFalse(payload["gates"]["flap_budget"]["pass"])
 
     def test_nonzero_flap_delta_fails(self):
         rows = smoke_rows()

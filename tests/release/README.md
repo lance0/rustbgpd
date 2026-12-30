@@ -50,9 +50,19 @@ for name in soak-rs-flagship soak-rr-flagship soak-evpn-rr soak-hot-reload; do
 done
 ```
 
-After cleanup, copy the **entire** `candidate-soaks/` tree, for example `rsync -a soak-host:candidate-soaks/ ../soaks/`. Keep the four names directly under `../soaks/`. Copy failed attempts too. Record them with `--only soaks` before moving a failed scenario directory aside intact for a retry. Never merge files from two runs.
+After cleanup, run this from the candidate checkout. Replace `soak-host` with the SSH destination. The trailing slash puts the four directories directly under `../soaks/`, not inside another `candidate-soaks/` directory.
 
-Each directory needs `run.json`, `cleanup.complete`, `verdict.json`, `samples.csv` and `rustbgpd.log`, plus these analyzer inputs:
+```bash
+mkdir -m 700 ../soaks &&
+  rsync -a soak-host:candidate-soaks/ ../soaks/ &&
+  python -B tests/release/candidate.py --commit "$(git rev-parse HEAD)" --out ../soaks --resume --only soaks
+# Once the local and package rows also pass:
+python -B tests/release/candidate.py --commit "$(git rev-parse HEAD)" --verdict ../local ../package ../soaks
+```
+
+Copy failed attempts too. Record them with `--only soaks` before moving a failed scenario directory aside intact for a retry. Never merge files from two runs.
+
+Each directory needs `run.json`, `binaries.sha256`, `cleanup.complete`, `verdict.json`, `samples.csv` and `rustbgpd.log`, plus these analyzer inputs:
 
 | Directory | Additional files |
 |---|---|
@@ -61,7 +71,7 @@ Each directory needs `run.json`, `cleanup.complete`, `verdict.json`, `samples.cs
 | `soak-evpn-rr` | Same as route server, plus `probe.jsonl` and `metrics-snapshots.txt.gz` |
 | `soak-hot-reload` | `events.jsonl`, `probe.jsonl`, `metrics.prom` |
 
-The runner compares `run.json`'s `git_head` to the full `--commit` SHA. `unknown`, `-dirty` and `-untracked` do not match. It checks the scenario settings, at least 86,400 seconds, normal cleanup with exit 0 and a nonempty passing verdict. The candidate's own analyzer must reproduce the saved verdict with every gate passing.
+The runner compares `run.json`'s `git_head` to the full `--commit` SHA. `unknown`, `-dirty` and `-untracked` do not match. It checks the recorded binary paths (`release`, except `scale` for `reloadstall`), the scenario settings including both flagships' live recovery rounds, at least 86,400 seconds and normal cleanup with exit 0. The candidate's own analyzer must reproduce the saved verdict with every gate passing.
 
 ## What runs locally
 
