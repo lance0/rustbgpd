@@ -206,7 +206,10 @@ On every pass the controller:
 
 1. Reads `ControlService.CheckLiveness.incarnation` before replaying.
 2. Lists its leased keys and their generation, and its local owned routes.
-   A paged `ABORTED` walk is restarted from an empty token.
+   A paged `ABORTED` walk is restarted from an empty token. A walk whose later
+   page token is refused with `INVALID_ARGUMENT`, for example after a daemon
+   restart between pages, also restarts from an empty token and discards the
+   earlier pages; a first-page `INVALID_ARGUMENT` remains final.
 3. Applies only the difference: a desired key missing from local routes, with
    different attributes, or held by an expired lease generation is added; an
    owned key not in the desired file is deleted. `--dry-run` prints this plan

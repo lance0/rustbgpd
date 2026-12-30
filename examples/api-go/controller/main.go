@@ -149,12 +149,22 @@ func (t *leaseTimer) due(start time.Time, gen *pb.LeaseGeneration, remaining uin
 	return !time.Now().Before(t.next)
 }
 
+// A restarted daemon can reject a token issued by its predecessor.
+func restartWalk(ctx context.Context, token string, err error) bool {
+	code := status.Code(err)
+	return ctx.Err() == nil && (code == codes.Aborted || (token != "" && code == codes.InvalidArgument))
+}
+
 func (c *controller) readPath(ctx context.Context) (*pb.Route, error) {
 	req := &pb.ListRoutesRequest{NeighborAddress: "0.0.0.0", AfiSafi: pb.AddressFamily_ADDRESS_FAMILY_IPV4_UNICAST,
 		PrefixFilter: routePrefix, PrefixFilterLength: routePrefixLen, PageSize: 100}
 	for {
 		page, err := c.rib.ListReceivedRoutes(ctx, req)
 		if err != nil {
+			if restartWalk(ctx, req.PageToken, err) {
+				req.PageToken = ""
+				continue
+			}
 			return nil, err
 		}
 		for _, r := range page.Routes {
@@ -205,7 +215,7 @@ func (c *controller) readFlow(ctx context.Context) (*pb.FlowSpecRouteEntry, erro
 	for {
 		page, err := c.rib.ListFlowSpecRoutes(ctx, req)
 		if err != nil {
-			if status.Code(err) == codes.Aborted && ctx.Err() == nil {
+			if restartWalk(ctx, req.PageToken, err) {
 				req.PageToken = ""
 				continue
 			}

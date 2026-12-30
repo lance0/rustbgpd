@@ -349,6 +349,42 @@ class ControllerTests(unittest.TestCase):
                 self.assertIn("UNAUTHENTICATED", state["fatal"])
                 self.assertTrue(wakeup.is_set())
 
+    def test_paged_listings_restart_after_a_refused_later_page_token(self):
+        import grpc
+
+        class InvalidToken(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.INVALID_ARGUMENT
+
+        pb2 = controller.rustbgpd_pb2
+        args = argparse.Namespace(owner="controller", timeout=1.0)
+        generation = pb2.LeaseGeneration(incarnation=7, sequence=1)
+        path = pb2.LeasedPathKey(prefix="198.51.100.1", prefix_length=32)
+        keys = pb2.ListLeasedKeysResponse(
+            generation=generation, next_page_token="stale",
+            keys=[pb2.LeasedKey(path=path, generation=generation)],
+        )
+        routes = pb2.ListRoutesResponse(
+            next_page_token="stale",
+            routes=[pb2.Route(prefix=path.prefix, prefix_length=32, injection_owner=args.owner)],
+        )
+        for stub, method, walk, first, empty in [
+            ("InjectionServiceStub", "ListLeasedKeys", controller.list_leased_keys, keys, (set(), set())),
+            ("RibServiceStub", "ListReceivedRoutes", controller.list_local_routes, routes, {}),
+        ]:
+            with self.subTest(method=method), patch.object(
+                controller.rustbgpd_pb2_grpc, stub
+            ) as service, patch("builtins.print"):
+                rpc = getattr(service.return_value, method)
+                rpc.side_effect = [first, InvalidToken(), type(first)(), InvalidToken()]
+                self.assertEqual(walk(object(), args, threading.Event()), empty)
+                with self.assertRaises(InvalidToken):
+                    walk(object(), args, threading.Event())
+                self.assertEqual(
+                    [call.args[0].page_token for call in rpc.call_args_list],
+                    ["", "stale", "", ""],
+                )
+
     def test_watch_reconnect_does_not_wake_before_stream_is_active(self):
         with patch.object(controller.rustbgpd_pb2_grpc, "EventServiceStub") as stub:
             stream = stub.return_value.WatchEvents.return_value

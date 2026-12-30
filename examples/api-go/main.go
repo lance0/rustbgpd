@@ -287,6 +287,10 @@ func (c *client) snapshot(neighbors pb.NeighborServiceClient, rib pb.RibServiceC
 			return neighbors.ListNeighbors(ctx, &pb.ListNeighborsRequest{PageSize: 1, PageToken: token})
 		})
 		if err != nil {
+			if token != "" && status.Code(err) == codes.InvalidArgument {
+				token, pages, rows = "", 0, 0
+				continue
+			}
 			return err
 		}
 		pages++
@@ -308,7 +312,7 @@ func (c *client) snapshot(neighbors pb.NeighborServiceClient, rib pb.RibServiceC
 			})
 		})
 		if err != nil {
-			if status.Code(err) == codes.Aborted {
+			if code := status.Code(err); code == codes.Aborted || (token != "" && code == codes.InvalidArgument) {
 				fmt.Fprintln(os.Stderr, "route listing changed; restarting walk")
 				token, rows, first = "", 0, nil
 				continue

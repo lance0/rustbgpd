@@ -244,6 +244,12 @@ def fingerprint(item: dict) -> str:
     return json.dumps(item, sort_keys=True, separators=(",", ":"))
 
 
+def restart_walk(error: grpc.RpcError, token: str) -> bool:
+    return error.code() is grpc.StatusCode.ABORTED or (
+        token != "" and error.code() is grpc.StatusCode.INVALID_ARGUMENT
+    )
+
+
 def list_leased_keys(channel, args, stop, renewer=None):
     """Return the owner's keys and those its live lease holds; renewer adopts that lease."""
     stub = rustbgpd_pb2_grpc.InjectionServiceStub(channel)
@@ -259,7 +265,7 @@ def list_leased_keys(channel, args, stop, renewer=None):
                 on_wait=renewer.renew if renewer is not None else None,
             )
         except grpc.RpcError as error:
-            if error.code() is not grpc.StatusCode.ABORTED:
+            if not restart_walk(error, token):
                 raise
             print("lease listing changed; restarting walk", file=sys.stderr, flush=True)
             owned.clear()
@@ -307,7 +313,7 @@ def list_local_routes(channel, args, stop, prefix=None, length=0, on_wait=None) 
                 on_wait=on_wait,
             )
         except grpc.RpcError as error:
-            if error.code() is not grpc.StatusCode.ABORTED:
+            if not restart_walk(error, token):
                 raise
             print("route listing changed; restarting walk", file=sys.stderr, flush=True)
             routes.clear()
