@@ -3637,8 +3637,8 @@ fn ipv4_end_of_rib() -> [u8; 23] {
 }
 
 /// Establish IPv4 unicast with Graceful Restart from `source`, send End-of-RIB,
-/// and return the connection and whether the daemon's OPEN set Restart State.
-async fn establish_gr_bgp(port: u16, source: [u8; 4], asn: u16) -> (TcpStream, bool) {
+/// and return the connection and the daemon's Restart State bit, if offered.
+async fn establish_gr_bgp(port: u16, source: [u8; 4], asn: u16) -> (TcpStream, Option<bool>) {
     establish_gr_bgp_as(port, source, asn, true).await
 }
 
@@ -3648,7 +3648,7 @@ async fn establish_gr_bgp_as(
     source: [u8; 4],
     asn: u16,
     notification: bool,
-) -> (TcpStream, bool) {
+) -> (TcpStream, Option<bool>) {
     use rustbgpd_wire::{Afi, Capability, GracefulRestartFamily, Safi};
 
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -3688,21 +3688,73 @@ async fn establish_gr_bgp_as(
     let Message::Open(open) = read_bgp_message(&mut stream) else {
         panic!("expected OPEN")
     };
-    let restart_state = open.capabilities.iter().any(|capability| {
-        matches!(
-            capability,
-            Capability::GracefulRestart {
-                restart_state: true,
-                ..
-            }
-        )
-    });
+    let restart_state = open
+        .capabilities
+        .iter()
+        .find_map(|capability| match capability {
+            Capability::GracefulRestart { restart_state, .. } => Some(*restart_state),
+            _ => None,
+        });
     stream
         .write_all(&encode_message(&Message::Keepalive).unwrap())
         .unwrap();
     assert!(matches!(read_bgp_message(&mut stream), Message::Keepalive));
     stream.write_all(&ipv4_end_of_rib()).unwrap();
     (stream, restart_state)
+}
+
+/// A settlement fail-stop skips coordinated shutdown. The helper can lose
+/// the source's route at End-of-RIB before the source reconnects.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn settlement_exit_70_cold_starts_without_waiting_for_the_source() {
+    let temp = private_tempdir();
+    let path = write_config(temp.path(), 0, 0);
+    add_loopback_neighbor(&path);
+    let config = std::fs::read_to_string(&path).unwrap().replace(
+        "graceful_restart = false",
+        "graceful_restart = true\n\n[[neighbors]]\naddress = \"127.0.0.2\"\nremote_asn = 65002",
+    );
+    std::fs::write(&path, &config).unwrap();
+    let mut daemon = spawn_daemon_with_env(
+        temp.path(),
+        &path,
+        Some(("RUSTBGPD_TEST_SIGHUP_ACK_LOSS", "reconcile")),
+    );
+    let port = wait_for_bound_bgp_port(&mut daemon);
+    daemon.wait_for_log_line("rustbgpd ready:");
+    let (mut helper, _) = establish_gr_bgp(port, [127, 0, 0, 1], 65020).await;
+    let (mut source, _) = establish_gr_bgp(port, [127, 0, 0, 2], 65002).await;
+    source.write_all(&ipv4_route([198, 18, 1], 0)).unwrap();
+    read_routes(&mut helper, 1);
+
+    std::fs::write(
+        &path,
+        format!("{config}\n[[neighbors]]\naddress = \"127.0.0.3\"\nremote_asn = 65003\n"),
+    )
+    .unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGHUP,
+    )
+    .unwrap();
+    let status = daemon.wait_within(Duration::from_secs(30));
+    assert_eq!(status.code(), Some(70), "{}", daemon.logs());
+    assert!(!notified_before_close(&mut helper));
+    let marker = temp.path().join("runtime/gr-restart.toml");
+    assert!(!marker.try_exists().unwrap());
+
+    let mut daemon = spawn_daemon(temp.path(), &path);
+    let port = wait_for_bound_bgp_port(&mut daemon);
+    daemon.wait_for_log_line("rustbgpd ready:");
+    let (mut helper, restarting) = establish_gr_bgp(port, [127, 0, 0, 1], 65020).await;
+    assert_eq!(restarting, Some(false), "{}", daemon.logs());
+    helper
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut message = [0; 23];
+    helper.read_exact(&mut message).unwrap();
+    assert_eq!(message, ipv4_end_of_rib(), "{}", daemon.logs());
 }
 
 /// A stop longer than `gr_restart_time`, while long-lived graceful restart
@@ -3737,7 +3789,7 @@ async fn a_stop_into_the_llgr_phase_still_waits_for_returning_neighbors() {
         daemon.logs()
     );
     let (mut helper, restart_state) = establish_gr_bgp(port, [127, 0, 0, 1], 65020).await;
-    assert!(restart_state, "{}", daemon.logs());
+    assert_eq!(restart_state, Some(true), "{}", daemon.logs());
     helper
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -4040,7 +4092,7 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
         assert!(text.contains("the last start is not finished"), "{text}");
         let (_keeper, restart_state) =
             establish_gr_bgp_as(port, [127, 0, 2, 1], 65003, false).await;
-        assert!(restart_state, "{name}\n{}", daemon.logs());
+        assert_eq!(restart_state, Some(true), "{name}\n{}", daemon.logs());
     }
 }
 

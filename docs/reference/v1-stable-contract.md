@@ -36,7 +36,7 @@ for affected operators and needs migration guidance.
 | **Scoped RR-only** | `route-reflector-bgp-ls` — BGP-LS / BGP-LS VPN | Receive, reflect, query, and ORR topology input. No local topology origination or general link-state controller promise. |
 | **Scoped RR-only** | `route-reflector-l3vpn` — VPNv4/VPNv6 | Single-label reflection and controller-feed use only. No PE VRF import, CE attachment, MPLS forwarding, or dataplane programming promise. |
 | **Scoped RR-only** | `route-reflector-labeled-unicast` — IPv4/IPv6 labeled-unicast | Receive, query, and [single-label reflection](rfc-notes.md#rfc-8277--label-stacks-on-labeled-unicast-and-vpn-routes). Labels are not installed in a forwarding plane. |
-| **Scoped RR-only** | `route-reflector-rtc` — RT-Constrain | Receive, reflect, query, and VPN export membership within the RR boundary. |
+| **Scoped RR-only** | `route-reflector-rtc` — RT-Constrain | Receive, reflect and query membership, and filter VPN and EVPN exports by Route Target. |
 | **Scoped RR-only** | `route-reflector-evpn` — EVPN Types 1–5 | Receive, reflect, and query through the [type-filtered best and peer views](#evpn-route-reflector-boundary). No local EVI, Ethernet segment, VTEP, IRB, or dataplane promise. |
 | **Stable** | `flowspec-controller` — IPv4/IPv6 FlowSpec controller backend | Local origination, retained local-intent reconciliation, selected routes, and committed post-export-policy advertised views through the inventoried controller RPCs (`AddFlowSpec`, `DeleteFlowSpec`, `ListFlowSpecRoutes`), plus the lease and guarded-mutation RPCs in [Injection lease lifecycle](#injection-lease-lifecycle) and [Guarded FlowSpec mutations](#guarded-flowspec-mutations). Receive-side validation and dataplane enforcement remain outside this role. |
 | **Alpha** | `evpn` — EVPN Type 6 SMET relay, VTEP, IRB, multi-homing | Functional and interop-tested slices exist, but everything outside the `route-reflector-evpn` boundary remains outside this v1 compatibility promise, including all Linux dataplane behavior. |
@@ -58,9 +58,9 @@ interface-only neighbor on that interface. `NeighborState.learned_peer_address`,
 `NeighborConfig.interface` and `NegotiatedSessionState.remote_asn` are stable
 reads: a listed or fetched neighbor reports its interface in
 `NeighborState.config.interface`, empty for an address-only neighbor.
-Configuring an interface-only neighbor (`Neighbor.interface` in TOML, or
-`NeighborConfig.interface` in an `AddNeighbor` request) and the Router
-Advertisement discovery and binding lifecycle remain alpha.
+`Neighbor.interface` in TOML is outside v1 for both interface-only and
+scoped link-local neighbors. Setting `NeighborConfig.interface` in
+`AddNeighbor` and Router Advertisement discovery and binding remain alpha.
 
 In both unicast roles, selection ignores RPKI and ASPA state by default.
 Only an explicit [`rank_by_validation`](configuration.md#validation-states)
@@ -80,16 +80,16 @@ Graceful Shutdown and long-lived graceful restart add their communities.
 | `AS_PATH` | As received. The route server does not add its own ASN or remove private ASNs. A member can ask for its own ASN to be prepended with a control community. | `route_server_client_ebgp_does_not_prepend_asn`, `route_server_client_ebgp_does_not_synthesize_as_path`, `route_server_skipped`, `prepend_toward_target_asn_only` |
 | `MULTI_EXIT_DISC` | As received. | `export_med_depends_on_session_origin_and_outbound_policy` |
 | Ordinary standard, extended and large communities | Kept, including non-transitive extended communities and the origin validation state. | `control_communities_steer_per_target_announcement_and_scrub`, `non_transitive_extended_communities_preserve_on_exempt_or_opted_in_export`, `origin_validation_state_controls_keep_the_community` |
-| [Control communities](configuration.md#route-server-control-communities-rfc-7947-232--rfc-8195-rs_control_communities) | Removed. With `rs_control_communities = false` for the receiving member they have no effect and are kept. | `control_communities_steer_per_target_announcement_and_scrub` |
+| [Control communities](configuration.md#route-server-control-communities-rfc-7947-232--rfc-8195-rs_control_communities) | Applied and removed by default for route-server clients. With `rs_control_communities = false` on the destination session, they have no effect and are kept. | `control_communities_steer_per_target_announcement_and_scrub` |
 | `ORIGINATOR_ID`, `CLUSTER_LIST` | Removed, as toward every eBGP neighbor. | `classic_export_strips_rr_attrs_only_for_ebgp` |
 | `LOCAL_PREF` | Removed, as toward every eBGP neighbor. | `route_server_client_still_strips_local_pref` |
-| `ONLY_TO_CUSTOMER` | Kept. With `role = "route_server"` for the receiving member, a route without it gets the route server's ASN (RFC 9234). | `otc_egress_preserves_existing_otc`, `otc_egress_adds_local_asn_for_provider_peer_and_route_server` |
+| `ONLY_TO_CUSTOMER` | With `role = "route_server"` on the source session, rustbgpd drops tagged announcements as leaks. On export it keeps an existing tag. With that role on the destination session, it adds the server's ASN if the tag is absent (RFC 9234). | `otc_ingress_provider_drops_tagged_unicast_from_customer_but_keeps_withdrawals`, `otc_egress_sends_tagged_unicast_to_customer_and_route_server_client`, `otc_egress_adds_local_asn_for_provider_peer_and_route_server` |
 
 Two rows can surprise you when you compare with a BIRD route server:
 
-- `ONLY_TO_CUSTOMER`: BIRD adds it under the same condition, with
-  `local role rs_server`. If your BIRD configuration sets no role and you set
-  `role` here, members receive an attribute they did not get before.
+- `ONLY_TO_CUSTOMER`: if BIRD had no local role and you set
+  `role = "route_server"` here, rustbgpd drops tagged unicast announcements
+  from that member and tags untagged routes sent to it.
 - Next hop: BIRD forwards a received link-local companion address to its
   route-server clients. rustbgpd sends only the global address unless both
   sessions are bound to the same interface.
@@ -112,6 +112,16 @@ wire capture. In particular, during a partial update-group move a single-best
 row can show the validation verdict of a newer path from the same source.
 Do not use that verdict as evidence of validation at send time.
 
+By default, unicast `ListReceivedRoutes`, `ListBestRoutes` and
+`ListAdvertisedRoutes` return `ABORTED` if the table version changes
+between pages. For one peer's received routes, only changes to that peer's
+rows or the start or end of selection release for a visible family count.
+Set `live_paging = true` to continue from the cursor in the current table.
+Human `rbgp rib` listings and `rbgp top` use live paging; `--json` and
+`--json-lines` keep the version check. In either mode, advertised reads
+can return `FAILED_PRECONDITION` while outbound admission or resync is
+incomplete, including when the peer is still owed withdrawals.
+
 ### FlowSpec controller boundary
 
 The `flowspec-controller` role uses the existing stable classification and
@@ -126,7 +136,7 @@ The exact API boundary is:
 | `InjectionService.AddFlowSpec` | Upsert a local rule identified by `(afi_safi, components)`; report `CREATED`, `REPLACED`, or `UNCHANGED` against the previous local payload, even when a received candidate wins selection. |
 | `InjectionService.DeleteFlowSpec` | Delete only local intent; report `DELETED`, or `NOT_FOUND` for an absent key unless `allow_missing` requests `NOT_PRESENT`. |
 | `RibService.ListFlowSpecRoutes`, both peer selectors empty | Return selected Loc-RIB entries in `routes`; both view acknowledgements are false. |
-| `RibService.ListFlowSpecRoutes`, `received_peer_address = "0.0.0.0"`, advertised selector empty | Return all retained local intent in `received_routes`, including outselected rules, with `received_view = true` even when empty. The stable fields are `route`, `selected` and the lease and admission fields listed below. |
+| `RibService.ListFlowSpecRoutes`, `received_peer_address = "0.0.0.0"`, advertised selector empty | Use `0.0.0.0` for both IPv4 and IPv6, not `::`. Return all retained local intent in `received_routes`, including outselected rules, with `received_view = true` even when empty. The stable fields are `route`, `selected` and the lease and admission fields listed below. |
 | `RibService.ListFlowSpecRoutes`, `advertised_peer_address` names a destination peer, received selector empty | Return committed post-export-policy entries in `routes`, with `advertised_view = true` even when empty. Each row retains its source `peer_address`, not the destination. |
 | `RibService.ListFlowSpecRoutes`, any mode above | As for unicast and EVPN route pages, zero or omitted `page_size` defaults to 100 and values above 1000 clamp to 1000. Follow `next_page_token` until empty. Rows sort by AFI, RD (global rules first), rule, source and path ID. Each page carries `total_count` and `page_version`. A token binds the mode, peer, family and the mode's table version: a malformed, tampered or foreign token returns `INVALID_ARGUMENT`, and any change in the version class returns `ABORTED`. |
 
@@ -258,17 +268,19 @@ withhold or delay an export. See the API contracts for
 `NeighborState.selection_deferral` shows per-family startup state. Ordinary
 competition resumes when selection becomes available, including when
 collision failback stages selection while completion markers remain held.
-The [restart window](configuration.md#planned-restart-window) lasts at most the
-maximum effective `gr_restart_time` (120 seconds by default), or 30 seconds if
-that is shorter and `llgr_stale_time` is set. An eligible
+The [restart window](configuration.md#planned-restart-window) ends at marker
+expiry or the longest neighbor limit, whichever comes first. Count all
+configured Graceful Restart neighbors, addressed and interface-only. Each
+limit is the effective `gr_restart_time` (default 120 seconds), raised to
+at least 30 seconds if `llgr_stale_time > 0`. An eligible
 re-established peer missing End-of-RIB still holds selection until that
 completion or the bound. End-of-RIB follows release selection and all existing
 completion gates; toward Graceful Restart helpers it also
 [waits](configuration.md#planned-restart-wait-for-returning-neighbors) for the
 configured Graceful Restart neighbors: up to 30 seconds from start for one that
 has not returned, and up to the end of the restart window for one that
-returned but has not sent End-of-RIB. `MarkReplayComplete` releases only the
-separate
+returned but has not sent End-of-RIB. `MarkReplayComplete` (outside v1)
+releases only the separate
 [End-of-RIB grace window](configuration.md#planned-restart-end-of-rib-grace-window);
 it does not end selection deferral or the other convergence and refresh
 holds. Delete and lease expiry withdraw local intent during deferral without
@@ -276,9 +288,9 @@ advertising a received fallback.
 
 The unicast RTBH exemption remains a deliberate exception to RFC 4724 §4.1;
 see the [ADR-0141 amendment](../adr/0141-injection-owner-lease.md#amendment-limit-unicast-deferral-bypass-to-rtbh-2026-10-27).
-To shorten the upper bound for re-established peers that have not sent
-End-of-RIB, lower the maximum effective `gr_restart_time` across static peers
-before the next planned restart.
+To shorten the window, lower the largest `gr_restart_time` across addressed
+and interface-only Graceful Restart neighbors before restarting. Any neighbor
+with positive `llgr_stale_time` keeps the 30-second floor on that limit.
 
 This promotion changes no configuration shape, default or release anchor.
 The existing consecutive-release configuration fixture chain remains the
@@ -314,10 +326,11 @@ A leased add with an unknown outcome may be retried as the same leased add.
 `lease_remaining_ms` 0 until the expiry pass takes it; that generation is not
 renewable. On `Route` and `FlowSpecRouteEntry`, `injection_owner`,
 `lease_generation` and `lease_remaining_ms` are set together or not at all.
-`ListAdvertisedRoutes`, `ExplainBestPath`, `LookupBestPath`, and the selected
-and advertised views of `ListFlowSpecRoutes` leave them unset: an empty
-`injection_owner` in those replies does not mean that the entry is not leased.
-An owner holds at most 16,384 keys across unicast and FlowSpec together.
+`ListAdvertisedRoutes`, `ExplainBestPath`, `LookupBestPath` (outside v1)
+and the selected and advertised views of `ListFlowSpecRoutes` leave them
+unset: an empty `injection_owner` there does not rule out a lease.
+The daemon allows 64 live owners, each with at most 16,384 keys across
+unicast and FlowSpec together.
 
 When peers withdraw an expired entry, and whether any dataplane stops
 enforcing it, are outside the guarantee. Expiry removes local intent; the
@@ -342,7 +355,7 @@ the API shape only. The following semantics are part of the promise:
 |---|---|
 | A guarded add or renewal commits only inside a live window issued to its owner by this process. An expired, unknown, foreign or previous-process window is `FAILED_PRECONDITION` with `ErrorInfo` reason `WINDOW_NOT_LIVE` and changes nothing, including when the call waited before its handler or in the RIB queue. | `a_guarded_add_stalled_past_its_window_starts_no_lease`, `only_a_live_window_of_the_same_owner_admits`, `a_call_queued_past_the_client_deadline_commits_only_inside_its_window`, `a_call_held_before_its_handler_past_its_window_is_refused` |
 | A guarded add sets the owner's deadline to `max(current, min(now + lease_seconds, window expiry))`: never shorter, never extended past its own window. A guarded renewal sets exactly `min(now + lease_seconds, window expiry)`. The lease never outlives the latest-expiring window its owner used. | `the_window_caps_the_deadline`, `a_guarded_add_never_shortens_and_never_passes_its_window`, `delayed_renewals_and_retries_never_outlive_the_latest_window`, `a_shortened_guarded_lease_expires_at_the_new_deadline` |
-| A present rule held at another revision, or at the same revision with another payload, refuses a guarded add with `REVISION_MISMATCH`; the same revision and payload is `UNCHANGED`. A guarded delete removes the rule only at its revision and reports `NOT_PRESENT` for an absent rule. Never reuse a revision for the same key: the daemon forgets it on deletion, so a late delete could remove a new admission at that revision. | `a_present_key_refuses_another_revision_or_payload`, `a_delayed_delete_spares_a_newer_admission`, `a_delayed_guarded_delete_spares_a_newer_admission`, `foreign_and_stale_mutations_are_refused_while_a_sibling_lives` |
+| For a present rule, guarded adds and deletes check ownership (`OWNER_MISMATCH` or `KEY_UNOWNED`) before revision (`REVISION_MISMATCH`). An add at the same revision is `UNCHANGED` for the same payload and `REVISION_MISMATCH` otherwise. `DeleteGuardedFlowSpec` needs no window, removes only the matching revision and reports `NOT_PRESENT` for an absent rule. Never reuse a revision for the same key: a late delete could remove the new rule. | `a_present_key_refuses_another_revision_or_payload`, `a_delayed_delete_spares_a_newer_admission`, `a_delayed_guarded_delete_spares_a_newer_admission`, `foreign_and_stale_mutations_are_refused_while_a_sibling_lives` |
 | Guarded owners live in their own namespace. `X` and `guarded:X` count separately toward the same 64 live owners. The leased and unleased methods cannot add, renew or delete a guarded owner's state, apart from `DeleteFlowSpec` with `override_owner`. | `legacy_entry_points_cannot_reach_a_guarded_owner`, `legacy_rpcs_cannot_reach_a_guarded_owner`, `guarded_names_are_unreachable_by_legacy_names` |
 | `admission_revision` is set with `injection_owner` on guarded local intent and nowhere else; `ListLeasedKeys` walks a guarded owner by its `guarded:<owner>` name. | `admission_revision_reads_back_only_on_guarded_local_intent`, `guarded_read_back_reports_owner_and_revision` |
 | Every refusal is definitive and changes nothing: `INVALID_ARGUMENT`; `FAILED_PRECONDITION` with reason `WINDOW_NOT_LIVE`, `REVISION_MISMATCH`, `OWNER_MISMATCH`, `KEY_UNOWNED` or `GENERATION_NOT_LIVE`; and `RESOURCE_EXHAUSTED` with reason `OWNER_WINDOW_LIMIT` once an owner holds 64 live windows or `GLOBAL_WINDOW_LIMIT` once the daemon holds 4,096. | `guarded_rpcs_map_every_definitive_refusal`, `mutation_windows_report_the_global_limit`, `window_caps_refuse_and_change_nothing`, `the_window_cap_is_resource_exhausted_and_changes_nothing` |
@@ -383,12 +396,13 @@ These calls and the bounded EVPN calls below default `page_size` to 100 and
 clamp values above 1000 to 1000. They clone only the page's rows, but still
 scan the selected table; this bounds response allocation, not scan work.
 Their process-local tokens bind scope and filters. A continuation is a live
-walk, not a snapshot: a table change between pages does not abort it.
+walk, not a snapshot: a table change between pages does not cause `ABORTED`.
 Advertised rows retain their source `peer_address` and prove outbound
-admission, not remote receipt.
-Group-owned advertised views, and the VPN view of a peer that left its group
-with withdrawals still owed, may return `FAILED_PRECONDITION` until resync
-completes. The [API reference](api.md#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages)
+admission, not remote receipt. Advertised EVPN and VPN pages can return
+`FAILED_PRECONDITION` during outbound recovery. This includes VPN peers
+outside a group whose initial admission is incomplete or who are still
+owed withdrawals after leaving a group.
+The [API reference](api.md#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages)
 defines the typed family selectors, filters and continuation behavior.
 
 These bounded methods replaced the unbounded `ListVpnRoutes`,
@@ -423,7 +437,7 @@ behavior.
 | `RibService.ListReceivedEvpnRoutes`, `RibService.ListAdvertisedEvpnRoutes` | Calls with `route_type_filter` 1–5: accepted post-policy Adj-RIB-In from a source peer, or committed Adj-RIB-Out toward a destination peer, with `rd_filter`, `page_size` (default 100, values above 1000 clamp to 1000) and process-local `page_token` continuation. An advertised row's `peer_address` remains its source peer. | `route_type_filter` 0 (all types) or 6. A committed row proves outbound admission, not remote receipt. |
 | `RibService.ListBestEvpnRoutes` | Installed best/Loc-RIB rows with `route_type_filter` 1–5, optional winner-source, typed RD, MAC, ESI and VNI filters, and bounded paging whose continuation is a live walk, not a snapshot. | `route_type_filter` 0 (all types) or 6. This does not promote the base CLI or additional CLI JSON. |
 | `EvpnRouteEntry` | Fields 1–16 and 19–21, `route_type` through `tunnel_type`, plus `stale`, `llgr_stale` and `peer_interface`. Labels, gateway and tunnel type are route data for query and reflection, not a programming promise. | Field 17 `prefix_sid` (SRv6 inspection) and field 18 `smet` (Type 6), both explicitly unstable. |
-| CLI | Command paths `rbgp evpn received PEER` and `rbgp evpn advertised PEER` used with `--route-type` 1–5, and the `evpn-peer-page-v1` key/type floor of their `--json` page: `view`, `neighbor`, `routes`, `next_page_token`, `total_count`, `page_version` (`epoch`, `generation`), and each row's 17 route keys. | Other flags, human-readable output, unfiltered or Type 6 output, the conditional `prefix_sid`, `smet`, `stale`, and `llgr_stale` row keys (omitted when absent/false and outside the `evpn-peer-page-v1` key/type floor), base `rbgp evpn`, `rbgp evpn explain`, and injection, runtime, instance, segment and dataplane commands. |
+| CLI | Command paths `rbgp evpn received PEER` and `rbgp evpn advertised PEER` used with `--route-type` 1–5, and the `evpn-peer-page-v1` key/type floor of their `--json` page: `view`, `neighbor`, `routes`, `next_page_token`, `total_count`, `page_version` (`epoch`, `generation`), and each row's 17 route keys. The CLI includes `peer_interface` in `peer_address` as `ADDRESS%INTERFACE`, not as a separate key. | Other flags, human-readable output, unfiltered or Type 6 output, the conditional `prefix_sid`, `smet`, `stale`, and `llgr_stale` row keys (omitted when absent/false and outside the `evpn-peer-page-v1` key/type floor), base `rbgp evpn`, `rbgp evpn explain`, and injection, runtime, instance, segment and dataplane commands. |
 | Metrics | Names, types and label sets of the nine series in the inventory's `metrics.scoped_rr_only_series`, including `family="l2vpn_evpn"` on `bgp_rib_prefixes`, `bgp_rib_loc_prefixes`, `bgp_rib_adj_out_prefixes` and `bgp_route_refresh_stale_entries`. | The EVPN table gauges count every EVPN route type, including Type 6. `bgp_gr_stale_routes` sums the routes a peer currently holds GR- or LLGR-stale across all families; it falls as routes are re-advertised, withdrawn or swept, while per-route GR and LLGR stale state is reported on `EvpnRouteEntry.stale` and `EvpnRouteEntry.llgr_stale`. VTEP `evpn_*` series stay alpha. |
 
 As a one-time pre-freeze exception, `page_version.epoch` changed in place
@@ -541,8 +555,8 @@ TCP-AO lifecycle, and the update-group diagnostics (`update_group`,
 `update_group_recovery_fallback`, `prefixes_sent_pending`, the selection
 deferral `waiter_session_id` and `ExplainAdvertisedRouteResponse.update_group_id`)
 expose process-local identifiers and reasons; all of them are explicitly
-unstable. So is
-`DiffRuntimeConfigResponse.diff_json`, an unversioned document (including its
+unstable. `NeighborState.slow_peer` and `NeighborState.paths_limits` are
+also unstable, as is `DiffRuntimeConfigResponse.diff_json`, an unversioned document (including its
 live `policy_files.datasets`, `policy_files.rpol_files` and
 `token_certificate_and_key_files` entries); automation should read that
 response's boolean summary fields. A method set may also name
@@ -619,7 +633,8 @@ and series. Metrics fall into three classes:
   - the running daemon version (`bgp_build_info{version}`, always `1`), as
     shown by `rbgp health`;
   - session state, flaps, teardown reasons, messages and NOTIFICATIONs;
-  - received, selected and advertised prefixes per canonical family;
+  - received, selected and advertised prefixes for `ipv4_unicast` and
+    `ipv6_unicast` (`l2vpn_evpn` is in the separate RR-only floor);
   - max-prefix usage, limits and actions per `family` and `stage`;
   - families withheld from export at session establishment, whose bounded
     `family` and `reason` values can grow;
@@ -877,8 +892,19 @@ Mutation-specific RPCs may remain for focused automation, but they do
 not bypass validation, persistence, or the daemon's single-writer planning
 boundary.
 
-A service error of these RPCs carries one `google.rpc.ErrorInfo`
-(`domain: "rustbgpd"`). Its `reason` names what the client can do next, as
+In 1.x, `SetPeerGroup` and `SetPolicy` replace only the fields their 1.0
+definitions cover, including policy statement fields. They are not patches:
+omission still clears ordinary optional fields, file-only group settings
+survive, and [the MD5 rules](api.md#peergroupservice) stay the same.
+Wider writes require a new method or an explicit opt-in that older servers
+reject.
+
+Handler errors from `PlanConfigTransaction`, `ApplyConfigTransaction`,
+`ConfirmConfigTransaction` and `AbortConfigTransaction` carry one
+`google.rpc.ErrorInfo` (`domain: "rustbgpd"`). Do not expect this detail
+on cancellation, authentication or authorization failures before the
+handler, or `GetConfigTransactionStatus` errors.
+The `reason` names what the client can do next, as
 listed in the [API reference](api.md#error-taxonomy). The reason is contract;
 the message text is not. Later releases can add reasons: a client handles one
 it does not know like an error without a reason.

@@ -6,7 +6,9 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import runpy
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -22,6 +24,25 @@ FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/state/v0.74.0/co
 
 
 class ReleasedStateCaptureTests(unittest.TestCase):
+    def test_documented_jq_recovers_payloads_and_refuses_metadata(self):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        for page, argument in (("how-to/deployment.md", "$1"),
+                               ("reference/configuration.md", "$newest")):
+            # Run just the documented filter, without sudo or the file replacement.
+            text = (docs / page).read_text()
+            command, = re.findall(r'\bjq ([^\n]+?) "' + re.escape(argument) + r'" >', text)
+            for version, directory in ((2, FIXTURE), (3, FIXTURE),
+                                       (4, FIXTURE.parent.parent / "v0.89.1/config-history")):
+                row, = directory.glob(f"v{version}-*.json")
+                with self.subTest(page=page, version=version):
+                    result = subprocess.run(["jq", *shlex.split(command), row],
+                                            capture_output=True, text=True, check=False)
+                    if version == 3:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout, json.loads(row.read_bytes())["normalized_toml"] + "\n")
+
     def test_only_capture_timestamp_may_differ(self):
         rows = sorted(FIXTURE.glob("*.json"))
         self.assertEqual(len(rows), 2)

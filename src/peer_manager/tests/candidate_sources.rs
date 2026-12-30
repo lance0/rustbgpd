@@ -2367,6 +2367,7 @@ async fn live_diff_names_the_configured_file_for_a_changed_import() {
     manager.replace_current_config(Config::load_toml_with_diagnostics(&toml, "running").unwrap());
     std::fs::write(module, "policy edge-in { term rest { reject } }").unwrap();
     let changed = diff(manager, toml, true).await.unwrap();
+    assert!(changed.has_any_changes, "a changed import is a difference");
     let json: serde_json::Value = serde_json::from_str(&changed.diff_json).unwrap();
     assert_eq!(
         json["policy_files"]["rpol_files"],

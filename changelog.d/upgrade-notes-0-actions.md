@@ -27,7 +27,7 @@
 - While the old daemon runs, check the proposed configuration with the
   **new** binaries. Fix errors before stopping. Read warnings even on exit 0.
   ```sh
-  sudo -u rustbgpd "$candidate_root/usr/bin/rustbgpd" --check --strict /etc/rustbgpd/config.toml
+  sudo -u rustbgpd "$candidate_root/usr/bin/rustbgpd" --check --strict --runtime-state-dir /var/lib/rustbgpd /etc/rustbgpd/config.toml
   sudo -u rustbgpd "$candidate_root/usr/bin/rbgp" doctor --pre-upgrade /etc/rustbgpd/config.toml
   ```
 - If you filter traffic by DSCP, allow CS6 on both IPv4 and IPv6 paths.
