@@ -1762,11 +1762,9 @@ pub struct RibManager {
     /// distribution path reads it: grouped peers share the staged
     /// tables in `group_ribs`; ungrouped peers keep the per-peer path.
     update_groups: update_groups::UpdateGroupRegistry,
-    /// Group-owned staged outbound tables, keyed by group id. One per
-    /// non-empty group; created (and built with a single shared staging
-    /// pass) at the first member's join, dropped at the last member's
-    /// leave. See [`update_groups::GroupRibOut`].
-    group_ribs: HashMap<usize, update_groups::GroupRibOut>,
+    /// Live staged outbound tables, including memberless preparations.
+    /// Ordered by group ID so a release can resume without walking retired IDs.
+    group_ribs: BTreeMap<usize, update_groups::GroupRibOut>,
     /// A regrouped member's previously-advertised view (old group table
     /// minus own-sourced, or the per-peer Adj-RIB-Out) — unicast plus
     /// group-owned VPN — held until its one-shot resync diff succeeds.
@@ -4101,7 +4099,7 @@ impl RibManager {
             peer_group_version: Some(initial_route_page_version()),
             peer_bgp_id: HashMap::new(),
             update_groups: update_groups::UpdateGroupRegistry::default(),
-            group_ribs: HashMap::new(),
+            group_ribs: BTreeMap::new(),
             pending_regroup_baseline: HashMap::new(),
             pending_extra_withdraws: HashMap::new(),
             hold_exempt_withdrawn: BTreeMap::new(),

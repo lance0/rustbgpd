@@ -347,20 +347,20 @@ impl RibManager {
                     }
                 };
             }
-            Phase::MemberlessGroups(mut gid) => {
-                // Unowned prestaged policy destinations also track live deltas.
-                // Historical registry slots count against the same work limit.
+            Phase::MemberlessGroups(mut next) => {
+                // Unowned prestaged destinations also track live deltas. As before,
+                // tables created behind the cursor wait for the next pass; those
+                // ahead are included if present before this scan reaches them.
+                let mut live = self.group_ribs.range(next..);
                 for _ in 0..RELEASE_MEMBERS_PER_POLL {
-                    if self.update_groups.group_key(gid).is_none() {
+                    let Some((&gid, _)) = live.next() else {
                         pass.phase = Phase::Stage;
                         return false;
-                    }
-                    if self.group_ribs.contains_key(&gid) {
-                        pass.groups.entry(Some(gid)).or_default();
-                    }
-                    gid += 1;
+                    };
+                    pass.groups.entry(Some(gid)).or_default();
+                    next = gid + 1;
                 }
-                pass.phase = Phase::MemberlessGroups(gid);
+                pass.phase = Phase::MemberlessGroups(next);
             }
             Phase::Stage => {
                 let Some((gid, peers)) = pass.groups.pop_first() else {

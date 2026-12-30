@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::PeerId;
@@ -28,7 +29,7 @@ impl RibManager {
     /// only thing that makes this lookup infallible; a future
     /// re-entrant (async) staging pass would break that exclusivity
     /// silently, so assert the invariant rather than only unwrap it.
-    fn staged_group_mut(groups: &mut HashMap<usize, GroupRibOut>, gid: usize) -> &mut GroupRibOut {
+    fn staged_group_mut(groups: &mut BTreeMap<usize, GroupRibOut>, gid: usize) -> &mut GroupRibOut {
         debug_assert!(
             groups.contains_key(&gid),
             "staging exclusivity: group {gid} read at the top of the pass must still exist at commit"
@@ -317,7 +318,7 @@ impl RibManager {
         replace_existing: bool,
         memo: &mut crate::manager::distribution::ExportMemo,
     ) -> GroupRibOut {
-        let std::collections::hash_map::Entry::Vacant(slot) = self.group_ribs.entry(gid) else {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.group_ribs.entry(gid) else {
             return table;
         };
         slot.insert(table);
