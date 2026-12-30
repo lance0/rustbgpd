@@ -668,10 +668,11 @@ run_container_cell() {
     # shellcheck disable=SC2317,SC2329 # Invoked by EXIT, including INT/TERM failures.
     cleanup_container_cell() {
         local original=$? cleanup_rc=0 sampler_rc=0
-        trap - EXIT
         # Keep teardown alive if the wrapper signals the process group again.
         # A caught no-op resets to the default in children; ignored signals do not.
+        # Disarm before dropping EXIT: an exit from here would skip teardown.
         trap ':' INT TERM
+        trap - EXIT
         # On every path, stop receivers before collecting/stopping the daemon.
         stop_owned_container "$cdir/receiver.cid" receiver || cleanup_rc=1
         if [ -n "$waiter" ]; then
@@ -707,8 +708,8 @@ run_container_cell() {
         exit "$original"
     }
     trap cleanup_container_cell EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'trap ":" INT TERM; exit 130' INT
+    trap 'trap ":" INT TERM; exit 143' TERM
     run=$(mktemp -d /tmp/ixp-container.XXXXXX) || exit 1
     local workload_hash
     workload_hash=$(provenance_sha256_file "$REPO/target/release/rustbgpd") || exit 1
