@@ -10,6 +10,9 @@ keywords.workspace = true
 categories.workspace = true
 description = "Linux netlink dataplane reconciler for EVPN VTEP — observes bridge/VXLAN topology and programs remote-MAC FDB entries (RFC 7432 / RFC 8365)"
 
+[features]
+fuzz-support = []
+
 [dependencies]
 rustbgpd-evpn.workspace = true
 thiserror.workspace = true

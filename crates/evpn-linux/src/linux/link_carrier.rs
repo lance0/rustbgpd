@@ -351,6 +351,12 @@ async fn dump_link_carrier(handle: &Handle) -> Result<BTreeMap<String, bool>, Da
     Ok(links.iter().filter_map(link_name_and_carrier).collect())
 }
 
+/// Fuzz helper exposing `link_name_and_carrier`.
+#[cfg(feature = "fuzz-support")]
+pub(super) fn fuzz_link_name_and_carrier(msg: &LinkMessage) -> Option<(String, bool)> {
+    link_name_and_carrier(msg)
+}
+
 /// Extract `(name, carrier)` from one `LinkMessage` — the name from
 /// the `IFLA_IFNAME` attribute, carrier from the `IFF_LOWER_UP` bit
 /// in the header flags (`ifi_flags`).

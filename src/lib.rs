@@ -9,6 +9,16 @@
 pub mod config;
 #[cfg(all(feature = "bench-internals", not(test)))]
 #[doc(hidden)]
+pub mod gnmi_fuzz;
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod gnmi_set_bridge;
+#[cfg(all(feature = "bench-internals", not(test)))]
+#[doc(hidden)]
+pub mod metrics_http_fuzz;
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod metrics_server;
+#[cfg(all(feature = "bench-internals", not(test)))]
+#[doc(hidden)]
 pub mod ra_fuzz;
 #[cfg(all(feature = "bench-internals", not(test)))]
 #[path = "ra_discovery/packet.rs"]

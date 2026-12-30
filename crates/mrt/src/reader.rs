@@ -748,16 +748,36 @@ fn parse_peer_index_table(
 /// Returns [`ReadError::Gzip`] on corrupt gzip data and
 /// [`ReadError::DecompressedTooLarge`] if the output exceeds the cap.
 pub fn decompress_if_gzip(data: &[u8]) -> Result<Cow<'_, [u8]>, ReadError> {
+    decompress_if_gzip_bounded(data, MAX_DECOMPRESSED_LEN)
+}
+
+/// Bounded variant of [`decompress_if_gzip`] allowing fuzz targets to exercise
+/// [`ReadError::DecompressedTooLarge`] with small memory caps.
+#[cfg(feature = "fuzz-support")]
+#[doc(hidden)]
+pub fn decompress_if_gzip_with_limit(
+    data: &[u8],
+    max_decompressed_len: u64,
+) -> Result<Cow<'_, [u8]>, ReadError> {
+    decompress_if_gzip_bounded(data, max_decompressed_len)
+}
+
+fn decompress_if_gzip_bounded(
+    data: &[u8],
+    max_decompressed_len: u64,
+) -> Result<Cow<'_, [u8]>, ReadError> {
     if data.len() < 2 || data[..2] != [0x1f, 0x8b] {
         return Ok(Cow::Borrowed(data));
     }
     let mut out = Vec::new();
-    let mut limited =
-        std::io::Read::take(flate2::read::GzDecoder::new(data), MAX_DECOMPRESSED_LEN + 1);
+    let mut limited = std::io::Read::take(
+        flate2::read::GzDecoder::new(data),
+        max_decompressed_len.saturating_add(1),
+    );
     std::io::Read::read_to_end(&mut limited, &mut out)
         .map_err(|e| ReadError::Gzip(e.to_string()))?;
     match u64::try_from(out.len()) {
-        Ok(n) if n <= MAX_DECOMPRESSED_LEN => Ok(Cow::Owned(out)),
+        Ok(n) if n <= max_decompressed_len => Ok(Cow::Owned(out)),
         _ => Err(ReadError::DecompressedTooLarge),
     }
 }

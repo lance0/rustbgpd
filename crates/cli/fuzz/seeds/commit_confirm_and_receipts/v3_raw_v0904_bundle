@@ -1,0 +1,75 @@
+Ù-{"version":3,"confirm_id":"ds-pending","metadata_path":{"encoding":"unix-bytes-hex","value":"2f7661722f6c69622f72757374626770642f636f6d6d69742d636f6e6669726d2d76332d6d657461646174612e6a736f6e"},"config_target":{"encoding":"unix-bytes-hex","value":"2f6574632f72757374626770642f636f6e6669672e746f6d6c"},"prior_sha256":"b2193253f1ee1324a09cac6f68a00772f377662344c7b988eb294da5a946f731","prior_source_sha256":"500c554a7923915fa69d1d11e406328ec4886bc7ed104949a81d2a4d1a634655"}
+{"version":3,"confirm_id":"ds-pending","deadline_unix_seconds":1798467623,"rollback_failed":false,"raw_name":{"encoding":"unix-bytes-hex","value":"636f6d6d69742d636f6e6669726d2d76332d7072696f722e746f6d6c"},"raw_length":1651,"raw_sha256":"b2193253f1ee1324a09cac6f68a00772f377662344c7b988eb294da5a946f731","raw_source_sha256":"500c554a7923915fa69d1d11e406328ec4886bc7ed104949a81d2a4d1a634655","raw_device":66306,"raw_inode":232569830,"manifest":{"toml_sha256":"b2193253f1ee1324a09cac6f68a00772f377662344c7b988eb294da5a946f731","rpol_units":[],"datasets":[]}}
+# This file is maintained by rustbgpd. Runtime configuration changes
+# rewrite it in canonical form: comments and formatting from the
+# previous file are not preserved; defaults are canonicalized and
+# default-empty collections may be omitted. Keep an annotated copy
+# under version control if you need one.
+
+config_epoch = 2
+dynamic_neighbors = []
+evpn_instances = []
+ethernet_segments = []
+evpn_ip_vrfs = []
+fib_tables = []
+bfd_profiles = []
+apply_bum_enforcement = true
+
+[global]
+asn = 65001
+router_id = "192.0.2.1"
+listen_port = 1179
+listen_addresses = ["127.0.0.1"]
+honor_graceful_shutdown = false
+honor_blackhole = false
+multipath_relax = false
+link_bandwidth_weighted = false
+install_blackhole_discard = false
+allow_blackhole_broad_prefixes = false
+ebgp_requires_policy = true
+warm_cache_checkpoint_on_shutdown = false
+max_as_path_length = 750
+runtime_state_dir = "/var/lib/rustbgpd"
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:19179"
+dataplane_readiness = false
+log_format = "json"
+
+[[neighbors]]
+address = "198.51.100.2"
+remote_asn = 65002
+description = "test-peer"
+families = ["ipv4_unicast"]
+required_families = []
+graceful_restart = true
+import_policy = []
+export_policy = []
+import_policy_chain = []
+export_policy_chain = []
+
+[peer_groups]
+
+[policy]
+import_chain = ["permit-all"]
+export_chain = ["permit-all"]
+rpol_files = []
+rpol_roots = []
+rpol_max_graph_bytes = 268435456
+require_passing_tests = false
+
+[policy.definitions.permit-all]
+default_action = "permit"
+statements = []
+
+[policy.neighbor_sets]
+
+[policy.explain]
+enabled = false
+cache_size = 4096
+
+[policy.reject_retention]
+enabled = true
+capacity = 1024
+
+[policy.datasets]

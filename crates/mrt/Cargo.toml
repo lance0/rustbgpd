@@ -16,6 +16,8 @@ readme = "README.md"
 # the snapshot allocation diagnostic binary. The timed benchmark deliberately
 # compiles without this feature so its encoder has no probe atomics.
 snapshot-allocation-diagnostics = []
+# Exposes bounded decompression and in-memory MessageReader helpers to fuzz targets.
+fuzz-support = []
 
 [dependencies]
 bytes.workspace = true

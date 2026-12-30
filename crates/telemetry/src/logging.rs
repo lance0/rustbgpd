@@ -266,6 +266,38 @@ fn escape_controls(s: &str) -> String {
         .collect()
 }
 
+/// Fuzz helper exposing `build_filter` and an independent directive count.
+#[cfg(feature = "fuzz-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_build_filter(rust_log: Option<&str>) -> (String, Option<String>, usize, usize) {
+    let (filter, report) = build_filter(rust_log);
+    let mut valid_count = 0usize;
+    let mut invalid_count = 0usize;
+    if let Some(value) = rust_log {
+        for piece in value.split(',') {
+            let piece = piece.trim();
+            if piece.is_empty() {
+                continue;
+            }
+            if piece.parse::<Directive>().is_ok() {
+                valid_count += 1;
+            } else {
+                invalid_count += 1;
+            }
+        }
+    }
+    (filter.to_string(), report, valid_count, invalid_count)
+}
+
+/// Fuzz helper exposing `PeerLevels::parse` against `LevelFilter::from_str`.
+#[cfg(feature = "fuzz-support")]
+#[doc(hidden)]
+pub fn fuzz_parse_peer_levels(levels: &[(String, String)]) -> Result<usize, String> {
+    let parsed = PeerLevels::parse(levels).map_err(|e| e.to_string())?;
+    Ok(parsed.levels.len())
+}
+
 /// Replaces the per-peer levels of a [`peer_level_layer`], as
 /// [`reload_per_peer_levels`] does for the installed subscriber.
 pub struct PeerLevelHandle(SharedPeerLevels);

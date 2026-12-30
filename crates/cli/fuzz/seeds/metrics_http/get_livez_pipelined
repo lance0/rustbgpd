@@ -1,0 +1,6 @@
+GET /livez HTTP/1.1
+Host: localhost
+Connection: keep-alive
+
+GET /readyz HTTP/1.1
+

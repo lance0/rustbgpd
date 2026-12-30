@@ -16,6 +16,9 @@ path = "src/lib.rs"
 name = "rustbgpd-mcp"
 path = "src/main.rs"
 
+[features]
+fuzz-support = []
+
 [dependencies]
 rustbgpd-api.workspace = true
 rustbgpd-policy.workspace = true

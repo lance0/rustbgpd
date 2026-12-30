@@ -8,11 +8,19 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+flate2 = "1"
 libfuzzer-sys = "0.4"
 tempfile = "3"
 
 [dependencies.rustbgpd-mrt]
 path = ".."
+features = ["fuzz-support"]
+
+[[bin]]
+name = "mrt_compressed"
+path = "fuzz_targets/mrt_compressed.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "snapshot_reader_drain"

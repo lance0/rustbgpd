@@ -1,0 +1,3 @@
+192.0.2.1=debug
+peer-group:transit=warn
+2001:db8::1=invalid_lvl

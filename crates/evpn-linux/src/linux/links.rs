@@ -1262,6 +1262,19 @@ fn preserve_unconfirmed(err: DataplaneError) -> DataplaneError {
     }
 }
 
+#[cfg(feature = "fuzz-support")]
+pub(super) fn fuzz_build_link_cache(links: &[LinkMessage], vlan_rows: &[LinkMessage]) -> LinkCache {
+    let mut vlans = BridgeVlanInventory::default();
+    for msg in vlan_rows {
+        record_bridge_vlan_rows(msg, &mut vlans);
+    }
+    let mut state = LinkDumpState::default();
+    for msg in links {
+        record_link_message(msg, &vlans, &mut state);
+    }
+    finish_link_dump(state, None)
+}
+
 fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) -> LinkCache {
     let LinkDumpState {
         mut bridges,

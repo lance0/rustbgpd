@@ -695,6 +695,153 @@ impl GnmiService {
         self
     }
 
+    #[cfg(feature = "fuzz-support")]
+    #[must_use]
+    pub(crate) fn with_max_tier_for_fuzz(mut self, tier: AuthTier) -> Self {
+        self.max_tier = tier;
+        self
+    }
+
+    #[cfg(feature = "fuzz-support")]
+    #[must_use]
+    pub(crate) fn with_session_events_for_fuzz<F, Fut>(mut self, session_events: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<
+                Output = Result<
+                    tokio::sync::broadcast::Receiver<Arc<crate::peer_types::SessionEvent>>,
+                    Status,
+                >,
+            > + Send
+            + 'static,
+    {
+        self.session_events = Arc::new(move || Box::pin(session_events()));
+        self
+    }
+
+    #[cfg(feature = "fuzz-support")]
+    pub(crate) fn subscribe_slot_permits(&self) -> (usize, usize) {
+        (
+            self.subscribe_slots.available_permits(),
+            MAX_CONCURRENT_SUBSCRIPTIONS,
+        )
+    }
+
+    #[cfg(feature = "fuzz-support")]
+    pub(crate) fn render_slot_permits(&self) -> (usize, usize) {
+        (self.render_slots.available_permits(), RENDER_SLOTS)
+    }
+
+    pub(crate) async fn subscribe_from_stream<S>(
+        &self,
+        mut inbound: S,
+    ) -> Result<SubscribeStream, Status>
+    where
+        S: Stream<Item = Result<gnmi::SubscribeRequest, Status>> + Unpin + Send + 'static,
+    {
+        use tokio_stream::StreamExt as _;
+
+        // Bound concurrent streams from handler entry, independent of the
+        // per-request path cap. A silent stream waiting for its first frame
+        // must occupy a slot; invalid requests release it on error.
+        let permit = Arc::clone(&self.subscribe_slots)
+            .try_acquire_owned()
+            .map_err(|_| {
+                Status::resource_exhausted("gNMI Subscribe stream limit reached; try again later")
+            })?;
+        let mut stopped = self.shutdown_signal();
+        let first = tokio::select! {
+            biased;
+            () = &mut stopped => return Err(shutdown_status()),
+            first = tokio::time::timeout(IDLE_TIMEOUT, inbound.next()) => match first {
+                Ok(first) => first.transpose()?,
+                Err(_) => {
+                    return Err(Status::deadline_exceeded(
+                        "gNMI Subscribe first request exceeded idle deadline",
+                    ));
+                }
+            },
+        }
+        .ok_or_else(|| Status::invalid_argument("missing initial Subscribe request"))?;
+        let list = match first.request {
+            Some(gnmi::subscribe_request::Request::Subscribe(list)) => list,
+            Some(gnmi::subscribe_request::Request::Poll(_)) => {
+                return Err(Status::invalid_argument(
+                    "first Subscribe request must carry a subscription list",
+                ));
+            }
+            None => return Err(Status::invalid_argument("empty Subscribe request")),
+        };
+        let plan = parse_subscription_list(&list)?;
+
+        match plan.mode {
+            gnmi::subscription_list::Mode::Once => {
+                let mut stopped = self.shutdown_signal();
+                let responses = tokio::select! {
+                    biased;
+                    () = &mut stopped => return Err(shutdown_status()),
+                    responses = self.render_subscription_snapshot(&plan, None, true) => responses?,
+                };
+                drop(permit);
+                Ok(Box::pin(tokio_stream::iter(responses.into_iter().map(Ok))))
+            }
+            gnmi::subscription_list::Mode::Poll => {
+                let service = self.clone();
+                let (tx, rx) = subscribe_channel(SUBSCRIBE_CHANNEL_DEPTH);
+                let stream = ShutdownSubscribeStream::new(rx, self.shutdown.clone());
+                let mut stopped = self.shutdown_signal();
+                tokio::spawn(async move {
+                    // Hold the concurrency permit for the lifetime of the task.
+                    let _permit = permit;
+                    tokio::select! {
+                        biased;
+                        () = &mut stopped => {}
+                        () = service.run_poll(plan, inbound, tx) => {}
+                    }
+                });
+                Ok(Box::pin(stream))
+            }
+            gnmi::subscription_list::Mode::Stream => {
+                let service = self.clone();
+                let (tx, rx) = subscribe_channel(SUBSCRIBE_CHANNEL_DEPTH);
+                let stream = ShutdownSubscribeStream::new(rx, self.shutdown.clone());
+                let error_tx = tx.clone();
+                let stream_mode = plan.stream_mode;
+                let mut stopped = self.shutdown_signal();
+                tokio::spawn(async move {
+                    // Hold the concurrency permit for the lifetime of the task.
+                    let _permit = permit;
+                    let producer = async move {
+                        match stream_mode {
+                            Some(gnmi::SubscriptionMode::OnChange) => {
+                                service.run_on_change(plan, tx).await;
+                            }
+                            // SAMPLE is the default for any STREAM
+                            // subscription whose `mode` field is unset or
+                            // set to SAMPLE. TARGET_DEFINED is rejected
+                            // upstream by validate_subscription_mode.
+                            _ => service.run_stream_sample(plan, tx).await,
+                        }
+                    };
+                    tokio::pin!(producer);
+                    let mut inbound = inbound;
+                    tokio::select! {
+                        biased;
+                        () = &mut stopped => {}
+                        () = async {
+                            let error = tokio::select! {
+                                () = &mut producer => return,
+                                error = Self::stream_inbound_error(&mut inbound) => error,
+                            };
+                            let _ = error_tx.send(Err(error)).await;
+                        } => {}
+                    }
+                });
+                Ok(Box::pin(stream))
+            }
+        }
+    }
+
     async fn render_get(&self, request: gnmi::GetRequest) -> Result<gnmi::GetResponse, Status> {
         validate_get_request(&request)?;
         let encoding = gnmi::Encoding::try_from(request.encoding).unwrap_or(gnmi::Encoding::Json);
@@ -3187,108 +3334,9 @@ impl gnmi::g_nmi_server::GNmi for GnmiService {
         &self,
         request: Request<tonic::Streaming<gnmi::SubscribeRequest>>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
-        // Bound concurrent streams from handler entry, independent of the
-        // per-request path cap. A silent stream waiting for its first frame
-        // must occupy a slot; invalid requests release it on error.
-        let permit = Arc::clone(&self.subscribe_slots)
-            .try_acquire_owned()
-            .map_err(|_| {
-                Status::resource_exhausted("gNMI Subscribe stream limit reached; try again later")
-            })?;
-        let mut inbound = request.into_inner();
-        let mut stopped = self.shutdown_signal();
-        let first = tokio::select! {
-            biased;
-            () = &mut stopped => return Err(shutdown_status()),
-            first = tokio::time::timeout(IDLE_TIMEOUT, inbound.message()) => match first {
-                Ok(first) => first?,
-                Err(_) => {
-                    return Err(Status::deadline_exceeded(
-                        "gNMI Subscribe first request exceeded idle deadline",
-                    ));
-                }
-            },
-        }
-        .ok_or_else(|| Status::invalid_argument("missing initial Subscribe request"))?;
-        let list = match first.request {
-            Some(gnmi::subscribe_request::Request::Subscribe(list)) => list,
-            Some(gnmi::subscribe_request::Request::Poll(_)) => {
-                return Err(Status::invalid_argument(
-                    "first Subscribe request must carry a subscription list",
-                ));
-            }
-            None => return Err(Status::invalid_argument("empty Subscribe request")),
-        };
-        let plan = parse_subscription_list(&list)?;
-
-        match plan.mode {
-            gnmi::subscription_list::Mode::Once => {
-                let mut stopped = self.shutdown_signal();
-                let responses = tokio::select! {
-                    biased;
-                    () = &mut stopped => return Err(shutdown_status()),
-                    responses = self.render_subscription_snapshot(&plan, None, true) => responses?,
-                };
-                drop(permit);
-                Ok(Response::new(Box::pin(tokio_stream::iter(
-                    responses.into_iter().map(Ok),
-                ))))
-            }
-            gnmi::subscription_list::Mode::Poll => {
-                let service = self.clone();
-                let (tx, rx) = subscribe_channel(SUBSCRIBE_CHANNEL_DEPTH);
-                let stream = ShutdownSubscribeStream::new(rx, self.shutdown.clone());
-                let mut stopped = self.shutdown_signal();
-                tokio::spawn(async move {
-                    // Hold the concurrency permit for the lifetime of the task.
-                    let _permit = permit;
-                    tokio::select! {
-                        biased;
-                        () = &mut stopped => {}
-                        () = service.run_poll(plan, inbound, tx) => {}
-                    }
-                });
-                Ok(Response::new(Box::pin(stream)))
-            }
-            gnmi::subscription_list::Mode::Stream => {
-                let service = self.clone();
-                let (tx, rx) = subscribe_channel(SUBSCRIBE_CHANNEL_DEPTH);
-                let stream = ShutdownSubscribeStream::new(rx, self.shutdown.clone());
-                let error_tx = tx.clone();
-                let stream_mode = plan.stream_mode;
-                let mut stopped = self.shutdown_signal();
-                tokio::spawn(async move {
-                    // Hold the concurrency permit for the lifetime of the task.
-                    let _permit = permit;
-                    let producer = async move {
-                        match stream_mode {
-                            Some(gnmi::SubscriptionMode::OnChange) => {
-                                service.run_on_change(plan, tx).await;
-                            }
-                            // SAMPLE is the default for any STREAM
-                            // subscription whose `mode` field is unset or
-                            // set to SAMPLE. TARGET_DEFINED is rejected
-                            // upstream by validate_subscription_mode.
-                            _ => service.run_stream_sample(plan, tx).await,
-                        }
-                    };
-                    tokio::pin!(producer);
-                    let mut inbound = inbound;
-                    tokio::select! {
-                        biased;
-                        () = &mut stopped => {}
-                        () = async {
-                            let error = tokio::select! {
-                                () = &mut producer => return,
-                                error = Self::stream_inbound_error(&mut inbound) => error,
-                            };
-                            let _ = error_tx.send(Err(error)).await;
-                        } => {}
-                    }
-                });
-                Ok(Response::new(Box::pin(stream)))
-            }
-        }
+        Ok(Response::new(
+            self.subscribe_from_stream(request.into_inner()).await?,
+        ))
     }
 }
 

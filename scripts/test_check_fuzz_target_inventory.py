@@ -46,7 +46,7 @@ class FuzzTargetInventoryTests(unittest.TestCase):
         self.assertEqual(actual, inventory.EXPECTED_TARGETS)
         self.assertEqual(
             actual["crates/mrt"],
-            ("snapshot_reader_drain", "warm_bundle_manifest"),
+            ("mrt_compressed", "snapshot_reader_drain", "warm_bundle_manifest"),
         )
         self.assertEqual(
             actual["crates/bfd"], ("bfd_session", "decode_bfd_control")
@@ -55,19 +55,26 @@ class FuzzTargetInventoryTests(unittest.TestCase):
             actual["crates/cli"],
             (
                 "api_ingress",
+                "commit_confirm_and_receipts",
                 "config_diff",
                 "config_load",
                 "gnmi_path",
+                "gnmi_rpc",
                 "gobgp_bridge",
                 "import_bird",
                 "import_frr",
                 "import_gobgp",
+                "mcp_jsonrpc",
+                "metrics_http",
+                "netlink_kernel",
                 "ra_packet",
+                "read_buffer_framing",
                 "render_exchange",
                 "ribdiff_snapshot",
                 "ribsnap_convert",
                 "session_capture",
                 "state_file",
+                "tls_token_log",
             ),
         )
         self.assertEqual(actual["crates/fsm"], ("open_negotiation",))

@@ -388,6 +388,11 @@ async fn l3mdev_rule_comes_first(
     Ok(first == Some(true))
 }
 
+#[cfg(feature = "fuzz-support")]
+pub(super) fn fuzz_rule_proves_lookup(rule: &RuleMessage) -> Option<bool> {
+    rule_proves_lookup(rule)
+}
+
 /// `Some(true)`: this rule sends every lookup through a VRF device to the
 /// VRF's table. `None`: a plain table rule, which lets the lookup go on to
 /// the next rule if its table has no match. `Some(false)`: anything else,

@@ -52,6 +52,9 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Request, Status};
 
+#[cfg(feature = "fuzz-support")]
+#[doc(hidden)]
+pub mod fuzz_support;
 #[path = "../../../crates/cli/src/grpc_size.rs"]
 mod grpc_size;
 

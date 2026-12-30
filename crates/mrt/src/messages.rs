@@ -102,6 +102,13 @@ impl MessageReader {
         Self::new(BufReader::new(File::open(path)?))
     }
 
+    /// Construct a message reader over an in-memory buffered stream for fuzzing.
+    #[cfg(feature = "fuzz-support")]
+    #[doc(hidden)]
+    pub fn from_buf_read(reader: impl BufRead + 'static) -> std::io::Result<Self> {
+        Self::new(reader)
+    }
+
     fn new(mut file: impl BufRead + 'static) -> std::io::Result<Self> {
         // Collectors append gzip members, so read all of them.
         let gzip = file.fill_buf()?.starts_with(&[0x1f, 0x8b]);
