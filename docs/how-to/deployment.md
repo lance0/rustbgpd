@@ -2411,8 +2411,8 @@ once on VPN, labeled and BGP-LS route listings.
    that guarantee for other keys or for 0.x upgrades.
 2. Extract the package where the service user can run the **new** binary.
    If `/tmp` is mounted `noexec`, first set `TMPDIR` to a suitable directory
-   and export it. `chmod` alone cannot override `noexec`. For both checks
-   below, use the paths from the unit's `ExecStart`. The examples use
+   and export it. `chmod` alone cannot override `noexec`. Use the config
+   and state paths from the unit's `ExecStart`. The examples use
    `rustbgpd.service`. For `rustbgpd@<handle>`, use `--runtime-state-dir
    /var/lib/rustbgpd/<handle>` and `/var/lib/rustbgpd/<handle>/activation/current/config.toml`:
 
@@ -2454,7 +2454,10 @@ once on VPN, labeled and BGP-LS route listings.
    the daemon. The defaults remain 4096 and 1024; zero still acts as one.
 
    Before any upgrade, use the still-running daemon to run the pre-upgrade
-   diagnostic against the file the new binary will boot:
+   diagnostic against the file the new binary will boot. The file does not
+   select the live daemon. For `rustbgpd@<handle>`, pass the instance's
+   endpoint before `doctor`, normally `--addr unix:///var/lib/rustbgpd/<handle>/grpc.sock`.
+   For the default unit:
 
    ```sh
    sudo -u rustbgpd "$candidate_root/usr/bin/rbgp" doctor --pre-upgrade /etc/rustbgpd/config.toml
@@ -2580,7 +2583,10 @@ once on VPN, labeled and BGP-LS route listings.
    `/etc/rustbgpd/config.toml` as `config|noreplace`: a locally modified config
    stays in place. Inspect any replacement candidate reported by the package
    manager before starting (normally `.dpkg-dist` or `.rpmnew`). Recheck
-   with the same `ExecStart` paths as in step 2:
+   with the binary, state directory and config from the upgraded unit's
+   effective `ExecStart`, including drop-ins. For a named instance, run
+   `systemctl show -p ExecStart -p DropInPaths rustbgpd@<handle>`.
+   For the default unit:
 
    ```sh
    sudo find /etc/rustbgpd -maxdepth 1 -type f \
