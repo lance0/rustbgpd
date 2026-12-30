@@ -26,6 +26,8 @@
   to unpack the new binaries and set `candidate_root`.
 - While the old daemon runs, check the proposed configuration with the
   **new** binaries. Fix errors before stopping. Read warnings even on exit 0.
+  For `rustbgpd@<handle>`, use `--runtime-state-dir /var/lib/rustbgpd/<handle>`
+  and that instance's `activation/current/config.toml`.
   ```sh
   sudo -u rustbgpd "$candidate_root/usr/bin/rustbgpd" --check --strict --runtime-state-dir /var/lib/rustbgpd /etc/rustbgpd/config.toml
   sudo -u rustbgpd "$candidate_root/usr/bin/rbgp" doctor --pre-upgrade /etc/rustbgpd/config.toml
