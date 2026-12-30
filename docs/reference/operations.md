@@ -442,10 +442,11 @@ JSON fields (`schema` is `rustbgpd-check-mrt/1`):
 | `neighbors[].refused`, `would_reset` | Refused UPDATEs or messages that would reset the session. `updates` counts all such messages for the entry, even across different ASNs. `first_record`, `peer_asn` and `reason` describe only the first incident in that category. |
 | `unmatched_peers[]` | One entry per `address` and `asn` without an evaluable address match, with `updates` and `in_dynamic_range`. |
 
-Exit codes: 0 = the file was read to the end and at least one UPDATE matched
-an evaluable neighbor address, whatever the verdicts; 1 = the config was
-rejected; 2 = invalid arguments, a damaged or unreadable file, too many
-routes, or no UPDATE with an evaluable address match.
+Exit codes: 0 = the file was read to the end and at least one configured
+neighbor was evaluated (`evaluated` or `partial`), whatever the verdicts;
+1 = the config was rejected; 2 = invalid arguments, a damaged or unreadable
+file, too many routes, or no configured neighbor was evaluated (all
+`no_updates` or `not_evaluated`).
 
 See [Check a config against recorded routes](../how-to/offline-import-check.md)
 for making a recording and reading the result.

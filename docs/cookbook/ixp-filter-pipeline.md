@@ -375,7 +375,7 @@ it is:
 | Exit | Meaning | Operator action |
 |------|---------|-----------------|
 | `0` | Rendered; receipt written | none |
-| `1` | Context parse error | inspect the `template-context` output |
+| `1` | Invalid input — the context or IXP Manager document is unreadable, unparseable, or carries an unknown field, or a site-local file is unreadable (also the generic failure when the final stdout line cannot be written) | confirm the file named by `--context` (and any site-local file) exists and is readable, then inspect the `template-context` output |
 | `2` | Refused — unsupported context knobs (listed on stderr) | remove the knob or wait for renderer support; repeats every run until the site config changes |
 | `3` | Implausible data — empty/collapsed member sets | usually an upstream IRR/PeeringDB outage; the previous config stays live by design |
 | `4` | Context shape mismatch — arouteserver output changed | pin the arouteserver version or update the renderer |

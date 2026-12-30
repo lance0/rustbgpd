@@ -94,9 +94,11 @@ struct UnmatchedPeer {
 }
 
 impl Report {
-    /// At least one configured neighbor has a recorded UPDATE.
-    pub(crate) fn has_updates(&self) -> bool {
-        self.neighbors.iter().any(|neighbor| neighbor.updates > 0)
+    /// At least one configured neighbor was evaluated.
+    pub(crate) fn evaluated_any(&self) -> bool {
+        self.neighbors
+            .iter()
+            .any(|neighbor| matches!(neighbor.status, Status::Evaluated | Status::Partial))
     }
 
     pub(crate) fn json(&self) -> String {
