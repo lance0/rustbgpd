@@ -200,8 +200,59 @@ func (f *fakeInj) DeleteGuardedFlowSpec(_ context.Context, req *pb.DeleteGuarded
 	return &pb.DeleteGuardedFlowSpecResponse{}, nil
 }
 
+func TestPathRestartsAfterDaemonRestart(t *testing.T) {
+	tokens := []string{"", "old", ""}
+	want := &pb.Route{PeerAddress: "0.0.0.0", Prefix: routePrefix, PrefixLength: routePrefixLen}
+	rib := &fakeRib{listRoutes: func(_ context.Context, req *pb.ListRoutesRequest) (*pb.ListRoutesResponse, error) {
+		if len(tokens) == 0 || req.PageToken != tokens[0] {
+			t.Fatalf("unexpected token %q; remaining %v", req.PageToken, tokens)
+		}
+		tokens = tokens[1:]
+		switch len(tokens) {
+		case 2:
+			return &pb.ListRoutesResponse{NextPageToken: "old"}, nil
+		case 1:
+			return nil, status.Error(codes.InvalidArgument, "foreign token")
+		default:
+			return &pb.ListRoutesResponse{Routes: []*pb.Route{want}}, nil
+		}
+	}}
+	c := controller{rib: rib}
+	if got, err := c.readPath(context.Background()); err != nil || got != want {
+		t.Fatalf("readPath: %v, %v", got, err)
+	}
+}
+
+func TestInvalidFirstPageIsFinal(t *testing.T) {
+	refused := status.Error(codes.InvalidArgument, "invalid filter")
+	calls := 0
+	check := func() {
+		calls++
+		if calls > 1 {
+			t.Fatal("retried invalid first page")
+		}
+	}
+	c := controller{rib: &fakeRib{
+		listRoutes: func(context.Context, *pb.ListRoutesRequest) (*pb.ListRoutesResponse, error) {
+			check()
+			return nil, refused
+		},
+		listFlows: func(context.Context, *pb.ListFlowSpecRequest) (*pb.ListFlowSpecResponse, error) {
+			check()
+			return nil, refused
+		},
+	}}
+	if _, err := c.readPath(context.Background()); err != refused {
+		t.Fatalf("readPath: %v", err)
+	}
+	calls = 0
+	if _, err := c.readFlow(context.Background()); err != refused {
+		t.Fatalf("readFlow: %v", err)
+	}
+}
+
 func TestWithdrawRestartsWalkDespitePathFailure(t *testing.T) {
-	tokens := []string{"", "old", "", "new"}
+	tokens := []string{"", "stale", "", "old", "", "new"}
 	rev := uint64(42)
 	inj := &fakeInj{}
 	rib := &fakeRib{listFlows: func(_ context.Context, req *pb.ListFlowSpecRequest) (*pb.ListFlowSpecResponse, error) {
@@ -211,6 +262,10 @@ func TestWithdrawRestartsWalkDespitePathFailure(t *testing.T) {
 		tokens = tokens[1:]
 		page := &pb.ListFlowSpecResponse{ReceivedView: true}
 		switch len(tokens) {
+		case 5:
+			page.NextPageToken = "stale"
+		case 4:
+			return nil, status.Error(codes.InvalidArgument, "foreign token")
 		case 3:
 			page.NextPageToken = "old"
 		case 2:

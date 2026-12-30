@@ -135,14 +135,17 @@ matrix.
   message.
 - The read-only client retries `UNAVAILABLE`, `DEADLINE_EXCEEDED` and
   `RESOURCE_EXHAUSTED` on idempotent reads with backoff (four attempts).
-  `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `INTERNAL`, `PERMISSION_DENIED`,
+  Except for the page tokens below, `INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
+  `INTERNAL`, `PERMISSION_DENIED`,
   `UNAUTHENTICATED` and `UNIMPLEMENTED` are final and exit nonzero. Check the
   per-service error answers in the [API reference](../../docs/reference/api.md)
   when a method lists a transient condition for one of those codes; do not
   retry `INTERNAL` or `FAILED_PRECONDITION` blindly.
 - Paged listings return an opaque `next_page_token`. Pass it back verbatim;
   after `ABORTED` (`WALK_INVALIDATED`) discard the partial result and restart
-  from an empty token. Never synthesize or reuse a token across a different
+  from an empty token. Do the same for `INVALID_ARGUMENT` on a continuation
+  after a daemon restart, but not on the first page.
+  Never synthesize or reuse a token across a different
   scope or filter. `ExplainBestPath` can answer `NOT_FOUND` for a route
   withdrawn after the listing; print it as no matching route rather than an
   error.
