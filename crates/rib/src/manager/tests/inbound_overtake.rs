@@ -455,11 +455,10 @@ async fn a_small_update_passes_another_sessions_routes_of_other_families() {
     }
 }
 
-/// A VPN message has no unicast rows, but a large one at the head is worth
-/// passing, and one of a few routes is not.
+/// Only a small unicast head has the same priority as the candidate.
 #[tokio::test(start_paused = true)]
-async fn a_small_update_passes_a_large_vpn_message_at_the_head() {
-    for (routes, passes) in [(OVERTAKE_ROWS, false), (OVERTAKE_ROWS + 1, true)] {
+async fn a_small_update_passes_another_sessions_vpn_head_regardless_of_size() {
+    for routes in [OVERTAKE_ROWS, OVERTAKE_ROWS + 1] {
         let (tx, manager, log) = fleet(2, 8);
         let queue = vec![
             RibUpdate::VpnRoutesReceived {
@@ -473,11 +472,7 @@ async fn a_small_update_passes_a_large_vpn_message_at_the_head() {
             rows(OTHER, 900_000, 1),
         ];
         let (manager, _) = Box::pin(run(tx, manager, &log, queue)).await;
-        assert_eq!(
-            overtakes(&manager).len(),
-            usize::from(passes),
-            "{routes} routes"
-        );
+        assert_eq!(overtakes(&manager).len(), 1, "{routes} routes");
     }
 }
 

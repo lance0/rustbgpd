@@ -166,6 +166,66 @@ async fn check_retirement_polls(following: FollowingPolicy, members: usize, rows
     }
 }
 
+/// A Prepare may wait beside the FIFO for the old table. It does not install
+/// a policy, so disjoint unicast can still pass another peer's refresh answer.
+#[tokio::test(start_paused = true)]
+async fn small_refresh_replies_do_not_delay_unrelated_unicast_behind_retained_prepare() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    let (mut manager, peers, mut receivers) = rs_fixture(2, 4);
+    let vpn = Ipv4Addr::new(192, 0, 2, 99);
+    register_test_peer(&mut manager, peer_v4(vpn), 0);
+    fill_source(&mut manager, &mut receivers, 4096);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    commit_fenced(&mut manager, &peers, &new);
+    for rx in &mut receivers {
+        while rx.try_recv().map(delivered).is_ok() {}
+    }
+    let (tx, rx) = mpsc::channel(64);
+    manager.rx = rx;
+    let (request, mut prepared) = prepare(peers[0], &one_prefix_chain(0xFDE8_2101));
+    tx.try_send(request).unwrap();
+    assert!(manager.drain_ready_updates().await);
+    assert!(manager.source_retirement_holds_policy());
+    let budget = crate::ingest_budget::IngestBudget::new();
+    for i in 0..32 {
+        let update = RibUpdate::VpnRoutesReceived {
+            peer: peer_v4(vpn),
+            session_id: 0,
+            announced: vec![make_vpn_rib_route(vpn, i, 100, 100)],
+            withdrawn: vec![],
+        };
+        tx.try_send(update.metered(&budget)).unwrap();
+    }
+    let marker = source_route(42, 100, false);
+    tx.try_send(test_routes_received(marker.peer, vec![marker]))
+        .unwrap();
+    drop(tx);
+    let mut actor = Box::pin(manager.run_actor());
+    let before = group_work();
+    let update = tokio::select! {
+        biased;
+        received = receivers[0].recv() => delivered(received.unwrap()),
+        _ = &mut actor => panic!("no unicast marker during the refresh"),
+    };
+    assert_eq!(update.announce[0].prefix, Prefix::V4(fixture_prefix(42)));
+    let retired = work_since(&before, "first_group_retired_slots");
+    let pending = budget.unfinished();
+    assert!(
+        retired < 4096 && pending > 0,
+        "marker after {retired} retired slots, {pending} VPN rows outstanding"
+    );
+    assert!(matches!(
+        prepared.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let end = actor.await;
+    prepared.try_recv().unwrap().unwrap();
+    assert_eq!(end.loc_rib.vpn_len(), 32);
+    assert_eq!(budget.unfinished(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn ninth_prepare_stays_at_its_lane_head_and_does_not_move_a_timer_cutoff() {
     for on_general in [false, true] {

@@ -6603,9 +6603,10 @@ impl RibManager {
     ///
     /// The lane is closed, and nothing is read ahead, while any owner
     /// counts or holds queued primaries: an armed expiry cutoff, a captured
-    /// first-group commit frontier, any first-group work except a single-best
-    /// founder scanning without a writer or intents, a staged release delivery, an owed
-    /// ORR rebuild, or an admitted route batch that has not finished. At the
+    /// first-group commit frontier, a first-group writer, a staged release
+    /// delivery, an owed ORR rebuild, or an unfinished route batch. A Prepare
+    /// waiting only for the old source slot installs no policy: routes may
+    /// pass it just as they do at ordinary FIFO admission. At the
     /// drain and receive seams it also stays closed until the head has been
     /// admitted once since the last overtake.
     ///
@@ -6641,7 +6642,8 @@ impl RibManager {
                 .first_group_build
                 .as_ref()
                 .is_some_and(|job| !job.allows_overtake())
-            || !self.first_group_deferred_intents.is_empty()
+            || (!self.first_group_deferred_intents.is_empty()
+                && (!self.source_retirement_holds_policy() || self.source_retirement_barrier()))
             || self.session_end_retained()
             || self.first_group_replay_due()
             || self.release_delivery_pending()

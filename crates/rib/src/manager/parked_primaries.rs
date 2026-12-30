@@ -46,10 +46,9 @@
 //! [`INSPECT_WORK_PER_SEAM`] row hashes and table lookups; a message whose
 //! rows do not fit what is left waits for the next seam. Admission is one
 //! binary search and one removal from a deque of at most [`PARK_LIMIT`]
-//! entries. Nothing is read while the head is itself a small UPDATE, unless
-//! it must wait for the running departure, so a
-//! stream of small UPDATEs, and a burst of tables with none behind it, pay
-//! no hashing at all.
+//! entries. Nothing is read past an admissible small unicast head, so a
+//! stream of small unicast UPDATEs pays no hashing cost. A stream of other
+//! families alone has no unicast prefixes to hash.
 
 use super::intake::{RouteInput, operation};
 use std::collections::{HashMap, VecDeque};
@@ -468,14 +467,6 @@ pub(super) fn take_count_visits() -> usize {
     COUNT_VISITS.replace(0)
 }
 
-fn small_routes(update: &RibUpdate, shape: RouteInput) -> bool {
-    matches!(
-        classify(update, shape),
-        Parked::Routes { announced, withdrawn, .. }
-            if announced.len() + withdrawn.len() <= OVERTAKE_ROWS
-    )
-}
-
 /// The actor's received, unadmitted primary updates.
 pub(super) struct ParkedPrimaries {
     entries: VecDeque<Entry>,
@@ -811,19 +802,20 @@ impl ParkedPrimaries {
         self.ahead.parked_rows
     }
 
-    /// The head is a small UPDATE that the ordinary FIFO path can admit. It
-    /// is not worth passing: it costs what the candidate costs. One that must
-    /// wait for the departure, or that is parked behind the head, is passed
-    /// like any other route message, when its session and prefixes differ.
-    /// Rows of every family count: a full VPN message is not small.
+    /// Give a small unicast head the same priority as the candidate, unless
+    /// it must wait for the departure. A refresh can put hundreds of small
+    /// VPN or EVPN messages ahead of it, each taking a FIFO turn of its own.
     fn small_head(
         &self,
         ribs: &HashMap<PeerId, AdjRibIn>,
         departure: Option<&SourceDeparture>,
     ) -> bool {
         self.entries.front().is_some_and(|head| {
-            small_routes(&head.update, head.shape)
-                && (head.update.unmetered().route_rows()).is_some_and(|rows| rows <= OVERTAKE_ROWS)
+            head.shape
+                .unicast_rows(head.update.unmetered())
+                .is_some_and(|(_, announced, withdrawn)| {
+                    announced.len() + withdrawn.len() <= OVERTAKE_ROWS
+                })
                 && departure.is_none_or(|work| work.independent(ribs, &head.update, head.shape))
         })
     }
@@ -839,7 +831,7 @@ impl ParkedPrimaries {
     }
 
     /// The first parked message that may pass what is ahead of it. `None`
-    /// when it is the head itself, or the head is as cheap.
+    /// when it is the head itself, or the head has the same priority.
     pub(super) fn candidate(
         &self,
         ribs: &HashMap<PeerId, AdjRibIn>,
