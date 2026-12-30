@@ -40,6 +40,23 @@ CARGO = shlex.split(os.environ["CANDIDATE_CARGO_PREFIX"]) if "CANDIDATE_CARGO_PR
 # checks. They need it to clean up when they are stopped.
 signal.signal(signal.SIGINT, signal.default_int_handler)
 
+UNITTEST = """\
+import sys, unittest
+
+module, results = sys.argv[1], sys.argv[2]
+loader = unittest.TestLoader()
+if patterns := sys.argv[3:]:
+    loader.testNamePatterns = [f"*{pattern}*" for pattern in patterns]
+suite = loader.loadTestsFromName(module)
+with open(results, "w") as log:
+    class Result(unittest.TextTestResult):
+        def addSuccess(self, test):
+            super().addSuccess(test)
+            log.write(f"ok {test.id()}\\n")
+    result = unittest.TextTestRunner(verbosity=2, resultclass=Result).run(suite)
+sys.exit(not result.wasSuccessful())
+"""
+
 
 def output(*args):
     return subprocess.check_output(args, text=True, timeout=30).strip()
@@ -83,6 +100,17 @@ def run(log, argv, *, seconds=865, cwd=None, env=None, prefix=PREFIX):
 def require(text, pattern, label):
     if not re.search(pattern, text, re.M):
         raise ValueError(f"no completed {label}")
+
+
+def test_results(path):
+    # The test runner writes its own result file, apart from test stdout.
+    return set(re.findall(r"^ok (\S+)$", path.read_text(), re.M))
+
+
+def python_contract(log, module, names, cwd=None):
+    results = log.with_suffix(".results")
+    run(log, [*PY, "-c", UNITTEST, module, str(results), *sorted(names)], cwd=cwd)
+    return {name.removeprefix(module + ".") for name in test_results(results)}
 
 
 def require_count(text, pattern, label, minimum):
@@ -162,10 +190,7 @@ def contract(root, tests, count, binaries):
                 passed = {"check-v1-stable-surface.py"}
             elif target.startswith("py:"):
                 module = "scripts." + target.split(":")[1]
-                filters = [word for test in sorted(names) for word in ("-k", test)]
-                text = run(log, [*PY, "-m", "unittest", "-v", *filters, module])
-                passed = set(re.findall(r"^\w+ \(([^)]+)\) \.\.\. ok$", text, re.M))
-                passed = {name.removeprefix(module + ".") for name in passed}
+                passed = python_contract(log, module, names)
             else:
                 path, cwd = binaries[target]
                 with tempfile.TemporaryDirectory() as tmp:
@@ -180,9 +205,10 @@ def contract(root, tests, count, binaries):
                             exact.extend(hits)
                     if not exact:
                         continue
-                    text = run(log, [path, "--test-threads=4", "--exact", *exact], cwd=cwd,
-                               env=tool_environment(tmp, "cargo", CARGO))
-                passed = set(re.findall(r"^test (\S+) \.\.\. ok$", text, re.M))
+                    results = Path(tmp) / "results"
+                    run(log, [path, "--test-threads=1", "--logfile", results, "--exact", *exact],
+                        cwd=cwd, env=tool_environment(tmp, "cargo", CARGO))
+                    passed = test_results(results)
             for name in sorted(names):
                 if not any(test == name or test.endswith(("::" + name, "." + name)) for test in passed):
                     errors.append(f"{target}: no pass for {name}")

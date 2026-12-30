@@ -33,6 +33,32 @@ class CandidateTests(unittest.TestCase):
     def checks(self):
         return json.loads((self.root / "summary.json").read_text())["checks"]
 
+    def fake_test_binary(self, available, results, stdout):
+        path = self.root / "fake-test"
+        config = json.dumps(dict(available=available, results=results, stdout=stdout))
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"config = json.loads({config!r})\n"
+            "args = sys.argv[1:]\n"
+            "if '--list' in args:\n"
+            "    print('\\n'.join(f'{name}: test' for name in config['available']))\n"
+            "    sys.exit(0)\n"
+            "if '--logfile' in args:\n"
+            "    Path(args[args.index('--logfile') + 1]).write_text(config['results'])\n"
+            "sys.stdout.write(config['stdout'])\n"
+        )
+        path.chmod(0o700)
+        return path
+
+    def check_contract(self, names, available, results, stdout):
+        binary = self.fake_test_binary(available, results, stdout)
+        tests = {"fake:bin:fake": set(names)}
+        binaries = {"fake:bin:fake": (binary, self.root)}
+        with mock.patch.object(candidate, "contract_review", return_value=[]):
+            return candidate.contract(self.root, tests, len(names), binaries)
+
     def soak(self, name, **changes):
         run = self.root / name
         run.mkdir(exist_ok=True)
@@ -292,6 +318,40 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "review promises.md"):
                 candidate.contract(self.root, {}, 0, {})
         self.assertEqual(candidate.contract(self.root, {}, 0, {}), "0 promises, 0 named tests")
+
+    def test_contract_ignores_test_output_inside_result_line(self):
+        self.assertEqual(
+            self.check_contract(["mixed"], ["mixed"], "ok mixed\n",
+                                "test mixed ... RAW-OUTPUT\nok\n"),
+            "1 promises, 1 named tests")
+
+    def test_contract_missing_test_is_red(self):
+        with self.assertRaisesRegex(ValueError, "no pass for missing"):
+            self.check_contract(["missing"], ["missing"], "ok other\n",
+                                "test missing ... ok\n")
+
+    def test_contract_ignored_test_is_red(self):
+        with self.assertRaisesRegex(ValueError, "no pass for ignored"):
+            self.check_contract(["ignored"], ["ignored"], "ignored ignored\n",
+                                "test ignored ... ok\n")
+
+    def test_python_contract_ignores_output_inside_result_line(self):
+        work = self.root / "python"
+        (work / "scripts").mkdir(parents=True)
+        (work / "scripts" / "__init__.py").write_text("")
+        (work / "scripts" / "test_mixed.py").write_text(
+            "import os, unittest\n\n"
+            "class Mixed(unittest.TestCase):\n"
+            "    def test_good(self):\n"
+            "        os.write(1, b'RAW-OUTPUT')\n"
+            "    @unittest.skip('not now')\n"
+            "    def test_skipped(self):\n"
+            "        pass\n"
+        )
+        log = self.root / "python.log"
+        passed = candidate.python_contract(
+            log, "scripts.test_mixed", ["test_good", "test_skipped"], cwd=work)
+        self.assertEqual(passed, {"Mixed.test_good"})
 
     def test_create_timeout_recovers_only_the_labeled_container(self):
         containers = {"unrelated": "another-attempt"}
