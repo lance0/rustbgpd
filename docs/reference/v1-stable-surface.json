@@ -69,7 +69,7 @@
         "RibService.ListFlowSpecRoutes: retained local intent only when received_peer_address=0.0.0.0 and advertised_peer_address is empty",
         "RibService.ListFlowSpecRoutes: committed post-export-policy Adj-RIB-Out when advertised_peer_address names a destination peer and received_peer_address is empty",
         "ListFlowSpecRequest.afi_safi: UNSPECIFIED selects IPv4 and IPv6 SAFI 133 only in every view; IPV4_FLOWSPEC or IPV6_FLOWSPEC selects one",
-        "ListFlowSpecRequest.page_size: 0 defaults to 100 rows; values above 1000 clamp to 1000. AFI, RD, rule, source and path order, continued by a signed, version-fenced page_token (INVALID_ARGUMENT when malformed or foreign, ABORTED after a change in the view's version class)",
+        "ListFlowSpecRequest.page_size: 0 defaults to 100 rows; values above 1000 clamp to 1000. complete walks in an order fixed per walk, continued by a signed, version-fenced page_token (INVALID_ARGUMENT when malformed or foreign, ABORTED after a change in the view's version class)",
         "FlowSpec-key requests whose family requires an RD are refused without one; VPN enum and scope fields remain outside v1",
         "nonempty received_peer_address other than 0.0.0.0 remains outside v1; shared receive-validation diagnostics are explicitly unstable",
         "Config.flowspec and RFC 9117 receive-side validation remain alpha and opt-in",

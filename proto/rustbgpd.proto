@@ -5383,9 +5383,9 @@ message ListFlowSpecRequest {
   // peer. A full channel leaves the previous committed rows until dirty resync;
   // this view does not prove remote acceptance, installation or enforcement.
   string advertised_peer_address = 3;
-  // Zero defaults to 100 routes; values above 1000 clamp to 1000. Order:
-  // AFI, then global before RD-scoped rules by RD, then rule, source and
-  // path ID. Follow next_page_token until empty.
+  // Zero defaults to 100 routes; values above 1000 clamp to 1000. Today's
+  // order is AFI, then global before RD-scoped rules by RD, then rule, source
+  // and path ID; a later 1.x may change it. Follow next_page_token until empty.
   uint32 page_size = 4;
   // next_page_token of the previous page; empty for the first page. Opaque
   // and process-local: it binds the view, peer and afi_safi (a different
