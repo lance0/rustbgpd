@@ -3744,6 +3744,47 @@ fn local_daemon(daemon_address: &str) -> bool {
         })
 }
 
+const WILDCARDS: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+];
+
+fn family_name(ip: IpAddr) -> &'static str {
+    if ip.is_ipv4() { "IPv4" } else { "IPv6" }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalFamily {
+    NoAddress,
+    NoLoopback,
+    Probe,
+}
+
+// A wildcard can bind even with no addresses of that family. Conversely, a
+// host without the usual loopback can still serve peers on other interfaces.
+fn local_listener_families() -> [LocalFamily; 2] {
+    let Ok(interfaces) = nix::ifaddrs::getifaddrs() else {
+        // No inventory is not evidence that a family is missing.
+        return [LocalFamily::Probe; 2];
+    };
+    let mut families = [LocalFamily::NoAddress; 2];
+    for addr in interfaces.filter_map(|interface| interface.address) {
+        let (family, loopback) = if let Some(v4) = addr.as_sockaddr_in() {
+            (&mut families[0], v4.ip() == Ipv4Addr::LOCALHOST)
+        } else if let Some(v6) = addr.as_sockaddr_in6() {
+            (&mut families[1], v6.ip() == Ipv6Addr::LOCALHOST)
+        } else {
+            continue;
+        };
+        if loopback {
+            *family = LocalFamily::Probe;
+        } else if *family == LocalFamily::NoAddress {
+            *family = LocalFamily::NoLoopback;
+        }
+    }
+    families
+}
+
 /// Explicit addresses come from `[global].listen_addresses`, including when
 /// management uses a Unix socket. Omitted addresses mean tolerant dual wildcard
 /// listeners: either family can serve if the other is unavailable.
@@ -3787,7 +3828,7 @@ async fn listener_reachability_check(
 ) -> Check {
     let local = local_daemon(daemon_address);
     let explicit = config_value(document, &["global", "listen_addresses"]).is_some();
-    let hosts = listener_probe_hosts(document, daemon_address);
+    let mut hosts = listener_probe_hosts(document, daemon_address);
     let mut tasks = Vec::new();
     let mut checks = Vec::new();
     // Port zero lets the kernel choose a different port for each socket.
@@ -3796,17 +3837,31 @@ async fn listener_reachability_check(
             .iter()
             .find(|addr| addr.ip() == ip && (port == 0 || addr.port() == port))
     };
-    let v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-    let v6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-    // A remote wildcard probe targets just the management host, but even
-    // there we can report a failed startup bind on the other family.
-    if !explicit && !bound.is_empty() {
-        for ip in [v4, v6] {
-            if binding(ip).is_none() {
+    let [v4, v6] = WILDCARDS;
+    // A remote wildcard probe targets just the management host. Only local
+    // probes can use this host's address inventory to explain a missing bind.
+    if !explicit {
+        let families = if local {
+            local_listener_families()
+        } else {
+            [LocalFamily::Probe; 2]
+        };
+        for (ip, family) in WILDCARDS.into_iter().zip(families) {
+            let missing = !bound.is_empty() && binding(ip).is_none();
+            if missing && family != LocalFamily::NoAddress {
                 checks.push(missing_listener(
                     SocketAddr::new(ip, port),
                     CheckStatus::Warn,
                 ));
+            } else if family != LocalFamily::Probe {
+                let loopback = if ip.is_ipv4() { "127.0.0.1" } else { "::1" };
+                hosts.retain(|host| host != loopback);
+                checks.push(Check {
+                    name: "bgp.listener".to_string(),
+                    // Not a successful probe: the other family must answer.
+                    status: CheckStatus::Fail,
+                    detail: format!("No {} loopback address on this host", family_name(ip)),
+                });
             }
         }
     }
@@ -3887,8 +3942,9 @@ async fn listener_reachability_check(
         });
     }
     let (results, task_failed) = collect_probe_tasks(tasks).await;
+    let no_local_target = local && !explicit && results.is_empty();
     checks.extend(results);
-    listener_probe_summary(checks, task_failed, explicit)
+    listener_probe_summary(checks, task_failed || no_local_target, explicit)
 }
 
 fn missing_listener(address: SocketAddr, status: CheckStatus) -> Check {
@@ -3897,13 +3953,13 @@ fn missing_listener(address: SocketAddr, status: CheckStatus) -> Check {
         status,
         detail: format!(
             "rustbgpd did not bind {address} at startup; {} may be unavailable on the daemon host, or another process may hold the port; check the daemon log",
-            if address.is_ipv4() { "IPv4" } else { "IPv6" }
+            family_name(address.ip())
         ),
     }
 }
 
-fn listener_probe_summary(checks: Vec<Check>, task_failed: bool, explicit: bool) -> Check {
-    let status = if checks.is_empty() || task_failed {
+fn listener_probe_summary(checks: Vec<Check>, probe_failed: bool, explicit: bool) -> Check {
+    let status = if checks.is_empty() || probe_failed {
         CheckStatus::Fail
     } else if !explicit && checks.iter().any(|check| check.status == CheckStatus::Ok) {
         // Either family can serve, but a known missing bind is still a warning.
@@ -4013,23 +4069,79 @@ async fn reachability_checks(
     checks
 }
 
-/// Daemon-down listener check: test-bind each `[global].listen_addresses`
-/// entry on the BGP listen port (the IPv4 wildcard when the list is unset)
-/// and release it, mapping bind errors to first-deploy advice. The daemon
-/// binds explicit addresses atomically, so any one failing is the verdict.
-fn listener_bind_check(document: &toml::Value, port: u16) -> Check {
-    let explicit = config_value(document, &["global", "listen_addresses"]).is_some();
-    let hosts = if explicit {
-        config_rows(document, &["global", "listen_addresses"])
-            .iter()
-            .filter_map(toml::Value::as_str)
-            .map(str::to_string)
-            .collect()
+// Match the daemon's pre-bind options. In particular, a dual-stack IPv6
+// socket would report a single IPv4 holder as a conflict on both families.
+fn test_bind_wildcard(addr: SocketAddr) -> std::io::Result<()> {
+    use nix::sys::socket::{Backlog, listen, setsockopt, sockopt};
+    use tokio::net::TcpSocket;
+
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
     } else {
-        vec!["0.0.0.0".to_string()]
+        let socket = TcpSocket::new_v6()?;
+        setsockopt(&socket, sockopt::Ipv6V6Only, &true)?;
+        socket
     };
-    let checks = hosts
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    listen(&socket, Backlog::MAXCONN)?;
+    Ok(())
+}
+
+fn wildcard_bind_check(port: u16) -> Check {
+    let mut usable = false;
+    let mut warning = false;
+    let mut busy = false;
+    let mut detail = String::new();
+    for (ip, family) in WILDCARDS.into_iter().zip(local_listener_families()) {
+        let addr = SocketAddr::new(ip, port);
+        let result = test_bind_wildcard(addr);
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        if (family == LocalFamily::NoAddress && result.is_ok())
+            || result.as_ref().is_err_and(|error| {
+                error.kind() == std::io::ErrorKind::AddrNotAvailable
+                    || error.raw_os_error() == Some(nix::libc::EAFNOSUPPORT)
+            })
+        {
+            detail.push_str(&format!("{} is unavailable on this host", family_name(ip)));
+            continue;
+        }
+        if result.is_ok() {
+            usable = true;
+        } else {
+            warning = true;
+        }
+        let check = bind_check_from_result(addr, result);
+        busy |= check.status == CheckStatus::Warn;
+        detail.push_str(family_name(ip));
+        detail.push_str(": ");
+        detail.push_str(&check.detail);
+    }
+    Check {
+        name: "bgp.listener".to_string(),
+        // A daemon this run could not reach may hold the ports.
+        status: if !usable && !busy {
+            CheckStatus::Fail
+        } else if warning {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        detail,
+    }
+}
+
+/// The daemon binds explicit addresses atomically, so any one failing is
+/// the verdict. The default wildcards can serve independently.
+fn listener_bind_check(document: &toml::Value, port: u16) -> Check {
+    if config_value(document, &["global", "listen_addresses"]).is_none() {
+        return wildcard_bind_check(port);
+    }
+    let checks = config_rows(document, &["global", "listen_addresses"])
         .iter()
+        .filter_map(toml::Value::as_str)
         .map(|host| match host.parse::<std::net::IpAddr>() {
             Ok(ip) => {
                 let addr = std::net::SocketAddr::new(ip, port);
@@ -11766,6 +11878,103 @@ paths = ["x"]
     }
 
     #[test]
+    fn listener_default_detects_ipv6_conflict_and_counts_each_family_once() {
+        let unset = toml::Value::Table(toml::Table::new());
+        // A conflict on one family leaves the other usable only on a dual-stack host.
+        if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
+            return;
+        }
+        let Ok(v6) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let port = v6.local_addr().unwrap().port();
+        let busy = listener_bind_check(&unset, port);
+        assert_eq!(busy.status, CheckStatus::Warn, "{}", busy.detail);
+        assert!(busy.detail.contains("IPv6"), "{}", busy.detail);
+        assert!(
+            busy.detail
+                .contains(&format!("[::]:{port} is already in use"))
+        );
+        assert!(busy.detail.contains(&format!("0.0.0.0:{port} is bindable")));
+
+        let _v4 = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+        let both = listener_bind_check(&unset, port);
+        assert_eq!(both.status, CheckStatus::Warn, "{}", both.detail);
+        assert_eq!(both.detail.matches("already in use").count(), 2);
+
+        drop(v6);
+        let busy = listener_bind_check(&unset, port);
+        assert_eq!(busy.status, CheckStatus::Warn, "{}", busy.detail);
+        assert!(busy.detail.contains("IPv4"), "{}", busy.detail);
+        assert!(
+            busy.detail
+                .contains(&format!("0.0.0.0:{port} is already in use"))
+        );
+        assert!(busy.detail.contains(&format!("[::]:{port} is bindable")));
+    }
+
+    // Also run in network namespaces with only 127.0.0.1 or only ::1.
+    // A wildcard can still bind on the side with no loopback address.
+    #[tokio::test]
+    async fn listener_default_probes_only_available_loopbacks() {
+        let unset = toml::Value::Table(toml::Table::new());
+        let endpoint = "unix:///run/rustbgpd/grpc.sock";
+        let down = listener_bind_check(&unset, 0);
+        assert_eq!(down.status, CheckStatus::Ok, "{}", down.detail);
+
+        let mut live = Vec::new();
+        let mut bound = Vec::new();
+        let mut absent = None;
+        for (ip, wildcard) in [
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), WILDCARDS[0]),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), WILDCARDS[1]),
+        ] {
+            match std::net::TcpListener::bind((ip, 0)) {
+                Ok(socket) => {
+                    let port = socket.local_addr().unwrap().port();
+                    bound.push(SocketAddr::new(wildcard, port));
+                    live.push(socket);
+                }
+                Err(error) => {
+                    assert!(
+                        error.kind() == std::io::ErrorKind::AddrNotAvailable
+                            || error.raw_os_error() == Some(nix::libc::EAFNOSUPPORT),
+                        "{error}"
+                    );
+                    absent = Some(family_name(ip));
+                }
+            }
+        }
+        let up = listener_reachability_check(&unset, endpoint, 0, &bound).await;
+        assert_eq!(up.status, CheckStatus::Ok, "{}", up.detail);
+        for socket in &live {
+            let addr = socket.local_addr().unwrap();
+            assert!(
+                up.detail.contains(&format!("{addr} reachable")),
+                "{}",
+                up.detail
+            );
+        }
+        if let Some(family) = absent {
+            assert!(down.detail.contains(&format!("{family} is unavailable")));
+            let port = bound[0].port();
+            let busy = listener_bind_check(&unset, port);
+            assert_eq!(busy.status, CheckStatus::Warn, "{}", busy.detail);
+            // Also check older daemons with no startup inventory.
+            let legacy = listener_reachability_check(&unset, endpoint, port, &[]).await;
+            for check in [up, legacy] {
+                assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
+                assert!(check.detail.contains(&format!("No {family} loopback")));
+                assert!(!check.detail.contains("unreachable"), "{}", check.detail);
+                assert!(!check.detail.contains("check the daemon log"));
+            }
+        }
+        drop(live);
+        let neither = listener_reachability_check(&unset, endpoint, 0, &[]).await;
+        assert_eq!(neither.status, CheckStatus::Fail, "{}", neither.detail);
+    }
+
+    #[test]
     fn listener_test_bind_maps_bind_errors_to_advice() {
         // Let the check itself allocate a free port, without a separate probe.
         let unset = toml::Value::Table(toml::Table::new());
@@ -11773,9 +11982,10 @@ paths = ["x"]
         assert_eq!(ok.status, CheckStatus::Ok);
         assert!(ok.detail.contains("bindable"), "{}", ok.detail);
 
-        // Held port: warn, not fail (a daemon we could not reach may hold it).
-        let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let busy = listener_bind_check(&unset, held.local_addr().unwrap().port());
+        // A busy explicit endpoint still warns: the daemon may hold it.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let explicit = toml::from_str("[global]\nlisten_addresses = ['127.0.0.1']").unwrap();
+        let busy = listener_bind_check(&explicit, held.local_addr().unwrap().port());
         assert_eq!(busy.status, CheckStatus::Warn);
         assert!(busy.detail.contains("already in use"), "{}", busy.detail);
 
