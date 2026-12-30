@@ -567,8 +567,6 @@ def manual_result(name, commit, out):
         if changed:
             return "FAIL", f"wrong {name} scenario: {', '.join(changed)}"
         soak_binaries(name, path)
-        cleanup = (path / "cleanup.complete").read_text().splitlines()
-        saved = json.loads((path / "verdict.json").read_text())
         # A failed gate makes the runner exit 1 and marks cleanup failed.
         # Recompute first so the reason names the gate, not that side effect.
         result = subprocess.run([*PY, f"tests/soak/analyze-{name}.py", str(path)],
@@ -580,6 +578,8 @@ def manual_result(name, commit, out):
             return "FAIL", f"failed gates: {failures}"
         if result.returncode or fresh["verdict"] != "pass" or not fresh["gates"]:
             return "FAIL", "missing or failed gates"
+        cleanup = (path / "cleanup.complete").read_text().splitlines()
+        saved = json.loads((path / "verdict.json").read_text())
         if cleanup != ["status=normal", "exit_status=0"]:
             return "FAIL", "unclean shutdown (cleanup.complete)"
         if fresh != saved:
