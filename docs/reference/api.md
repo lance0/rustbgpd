@@ -1138,6 +1138,15 @@ applies or every past ID.
   later change.
 - **Rollback:** each rollback is a commit. Repeating index 1 undoes the first.
 
+After a restart, `GetConfigTransactionStatus` starts at `NONE` with an empty
+`confirm_id` whether the daemon confirmed the change or reverted it at boot.
+Plan the original candidate again with `PlanConfigTransaction`. `NOOP` means
+no change is needed now, not that your confirmation succeeded. Another writer
+could have set the same values. `COMMITTABLE` can include unrelated edits
+you would undo. Compare the fields you manage in `GetEffectiveConfig`
+(secrets are redacted), resolve conflicts and plan against current state
+before applying again.
+
 Rollback preview is an as-of plan: it reserves neither a history index nor a
 future commit. It captures the bounded retained envelope under the existing
 config coordinator, then releases it before external-source loading or planner
@@ -1568,9 +1577,10 @@ and rebuilds the session for any other, then rolls back on apply or persistence
 failure. A plan that rebuilds a session lists `effective neighbor session
 reshape` in `supported_sections`.
 
-Catalog-only transactions can stage named policy definitions, policy
-`neighbor_sets`, peer groups, and global named policy-chain assignments before a
-static neighbor or dynamic range depends on them. They are full-snapshot commits:
+Create policies before the peer groups that reference them, then add static
+neighbors in a separate transaction. Delete in reverse order. Policies and
+peer groups can share one catalog-only transaction, along with `neighbor_sets`
+and global named policy-chain assignments. These are full-snapshot commits:
 the daemon updates the live runtime config snapshot and persists the accepted
 TOML, but does not run `SetPolicy` / `SetPeerGroup` live mutation commands.
 
@@ -4556,17 +4566,24 @@ live route events whose `event_id` was already printed. The command prints a
 history block followed by the live tail; it does not server-side merge the two
 streams by wall-clock timestamp.
 
-There is no durable event cursor. A client that reconnects opens and buffers a
-new live stream first, waits for the `WatchEvents` response headers (sent only
-after the daemon has subscribed to every requested source; no event is sent at
-stream start), then re-reads the state it needs and applies the buffered
-events, reconciling any overlap. When the daemon stops, the stream ends normally
-or with `UNAVAILABLE`; reconnect after both. In Python, see
-[how to tell that the stream is open](../../examples/python-client/README.md#watch-events-from-python).
-Only route events have a process-local `event_id`. Session and policy
-events have no equivalent ID. Equal timestamps do not identify duplicates;
-use current state to reconcile rather than replaying each notification as
-a new change.
+There is no durable event cursor. On each connection:
+
+1. Open `WatchEvents` and wait for response headers:
+   [`stream.Header()` in Go](../../examples/api-go/main.go) or
+   [`stream.initial_metadata()` in Python](../../examples/python-client/README.md#watch-events-from-python).
+   The daemon subscribes to all requested sources before sending headers.
+   Proxies must forward them without waiting for an event. An idle stream
+   may never send one.
+2. Buffer events while reading the snapshot. Neither `ListBestRoutes` nor
+   `ListNeighbors` returns an `event_id` watermark. `page_version` checks
+   route pages, not events.
+3. Drain the buffer in arrival order. Re-read affected prefixes and peers
+   and replace or remove their cached rows. Only route events have a
+   process-local `event_id`; equal timestamps do not identify duplicates.
+
+On `STREAM_LAGGED` or stream closure (even a clean end or `UNAVAILABLE`),
+start over from step 1, including while draining the buffer.
+
 The separate RPCs give no atomic
 handoff: a change between a state read and a later stream open is lost with no
 lag signal. gNMI `Subscribe` ON_CHANGE subscribes before its snapshot
@@ -5513,25 +5530,28 @@ lag from the deadline, and counts it in
 Every rejection above leaves the RIB, the lease table and the wire unchanged.
 Each ownership or generation `FAILED_PRECONDITION` carries one
 `google.rpc.ErrorInfo` detail with `domain: "rustbgpd"` in the
-`grpc-status-details-bin` trailer. Its `reason`, shown in parentheses above,
-is the contract for telling the cases apart; the status code stays
-`FAILED_PRECONDITION` and the message text is not contract. Clients read it
-with their gRPC library's rich-error support, for example `tonic-types` in
-Rust or `status.FromError(err).Details()` in Go.
+`grpc-status-details-bin` trailer. Match `reason` (in parentheses above),
+not the message. Use `tonic-types` in Rust or `status.Convert(err).Details()`
+in Go. In Python, call `grpc_status.rpc_status.from_call(error)` from
+`grpcio-status` and unpack `ErrorInfo` for the `rustbgpd` domain as in
+[`error_reason`](../../examples/python-client/controller.py).
+
 A lease is live while `now < deadline` on the daemon's monotonic clock, so a
 renewal at exactly the deadline fails. A renewal never creates or resurrects a
-lease. A controller that gets `FAILED_PRECONDITION` from `RenewLease`, or a
-generation from a leased add other than the one it holds, assumes its state
-is gone and re-adds its full desired state; the first leased add starts the
-new generation. Store a `LeaseGeneration` and compare it as an opaque pair:
+lease. On `GENERATION_NOT_LIVE` or a changed generation from a leased add,
+re-add the owner's full desired state. Run one replay pass at a time.
+Record each owner's generation on its first add. If it changes mid-pass,
+schedule another pass instead of starting one inside the add handler.
+
+Store a `LeaseGeneration` and compare it as an opaque pair:
 both `incarnation` and `sequence` must match, and neither alone orders or
 identifies a generation. `incarnation` is a random `fixed64` and `sequence`
 a `uint64`, so proto JSON (for example grpcurl output) renders both as
 strings, such as `{"incarnation": "3238451053446743976", "sequence": "1"}`;
 keep them as strings rather than parsing them into floating-point numbers. In `rbgp rib` JSON
 lines, `route.lease.generation.incarnation` is a string but `sequence` is a
-number. Use a parser that preserves 64-bit integers. Renew well inside the
-lease, for example every third of it.
+number. Use a parser that preserves 64-bit integers. For `RenewLease`, renew
+well inside the lease, for example every third of it.
 `RenewLease` is served from the lease table and never waits behind RIB work.
 
 A leased add whose outcome is unknown, such as a deadline, a lost connection
@@ -5708,34 +5728,22 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 #### Connecting a controller
 
-Mutating Injection RPCs are `operator_only` in the
-[method inventory](grpc-method-inventory.md) (the lease-read RPCs are
-`sensitive_read`), so a controller that mutates state needs the `operator`
-role. The daemon rejects a TCP listener without
-authentication at config load, so a client that only knows plaintext gRPC
-uses one of these transports:
+Injection writes require the `operator` role. For a local controller, see
+[Authentication and TLS](#authentication-and-tls) and choose either:
 
-- **Owner-only Unix socket.** Run the controller as the daemon's user and
-  connect to `unix:///var/lib/rustbgpd/grpc.sock` with insecure channel
-  credentials. Any owner-only socket without a `principal` grants the implicit
-  `local-operator` identity at operator tier. It needs no token by default;
-  `[security.grpc.roles]` rejects that reserved name. An explicit principal
-  needs a roles entry in tier mode. A configured token requirement and the
-  listener ceiling still apply. Set the
-  channel's default authority to a host name such as `localhost`: gRPC
-  otherwise sends the socket path as the HTTP/2 `:authority`, which the
-  daemon resets.
-- **Loopback TCP with a bearer token.** Configure
-  `[global.telemetry.grpc_tcp]` on `127.0.0.1` with `token_file` and a
-  `principal` mapped to `operator` in `[security.grpc.roles]`. Attach the
-  token to the channel where your library allows that without TLS, so that no
-  call can miss it: in Python with `grpc.composite_channel_credentials` over
-  `grpc.local_channel_credentials`, as in
-  [`examples/python-client`](../../examples/python-client/README.md); in Go
-  with `grpc.WithPerRPCCredentials` whose `RequireTransportSecurity` returns
-  false. Python and C++ refuse call credentials over an insecure channel, and
-  whether local credentials are enough depends on the gRPC version. Otherwise
-  add `authorization: Bearer <token>` as metadata to every call.
+- **Owner-only Unix socket.** Run as the daemon user and connect to
+  `unix:///var/lib/rustbgpd/grpc.sock` with insecure channel credentials.
+  Check the [channel authority](#client-connection-guidance) and
+  [socket path](security.md#unix-socket-path-integrity). A non-sticky
+  `0775` ancestor fails even with a private socket directory. Use daemon-owned
+  `0700` directories for the socket parent, `runtime_state_dir` and, for
+  confirmed changes, the config file's parent.
+- **Loopback TCP with a bearer token.** Send `authorization: Bearer <token>`
+  on every call. Use channel credentials where possible:
+  [Python local credentials](../../examples/python-client/README.md) or
+  Go `grpc.WithPerRPCCredentials` with `RequireTransportSecurity` returning
+  false. If your library refuses call credentials without TLS, attach
+  metadata per call.
 
 In C++ these are, for example:
 
@@ -5784,9 +5792,11 @@ match its communities instead.
 
 A window's expiry is therefore not the rule's withdrawal deadline. The
 owner's lease never outlives the latest-expiring window it used, and no
-window lives more than 120 s after it was issued. Read the lease deadline back
-(`ListInjectionLeases`, or `lease_remaining_ms` on the rule) rather than
-inferring it from a window.
+window lives more than 120 s after it was issued. Schedule renewal from
+`lease_remaining_ms` on the rule, in `ListInjectionLeases` or in the last
+renewal reply, not from `lease_seconds`. Allow for reply delay and obtain a fresh window before
+renewing. Reusing the old window cannot extend the lease past its expiry
+and can shorten it.
 
 Owners are named without a prefix in requests. The daemon keeps a guarded
 owner's rules and lease in a separate namespace and reports it as
