@@ -39,10 +39,11 @@ In particular:
   change between pages returns `ABORTED`, which snapshot consumers rely on. A
   walk of one peer's received routes is fenced on that peer's routes and on
   release edges of the families it shows, not on other peers' changes. The
-  additive `live_paging` request field opts into a live walk that finishes
-  under churn (see [Pagination](api.md#pagination)). Human `rbgp rib` listings
-  and the `rbgp top` route explorer set it; `--json` and `--json-lines` keep
-  the fence.
+  `live_paging` request field opts into a live walk despite table changes
+  (see [Pagination](api.md#pagination)). Human `rbgp rib` listings and the
+  `rbgp top` route explorer set it; `--json` and `--json-lines` keep the fence.
+  In either mode, `ListAdvertisedRoutes` can return `FAILED_PRECONDITION`
+  while the daemon catches up on outbound changes.
 - The scoped L3VPN, labeled-unicast, RT-Constrain and BGP-LS roles inventory
   the bounded `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`
   and `ListBgpLsRibRoutes` queries, with explicit best/received/advertised
@@ -54,8 +55,9 @@ In particular:
   [upgrade note](../how-to/deployment.md#bounded-family-reads). The plain CLI listings
   walk the bounded pages: their JSON arrays and rows are unchanged, in the
   pages' key order. These pages walk the live table, not a snapshot: a table
-  change between pages never aborts the walk (see
-  [the RibService notes](api.md#ribservice)).
+  change between pages does not cause `ABORTED`. Advertised VPN and EVPN
+  pages can still return `FAILED_PRECONDITION` during outbound admission
+  or recovery (see [the RibService notes](api.md#ribservice)).
 - Linux dataplane work, including FIB and managed-netdev behavior, remains
   outside the control-plane contract.
 - Experimental features remain outside the contract.
@@ -92,8 +94,9 @@ In particular:
 - `rustbgpd --check-mrt`, its text and its `rustbgpd-check-mrt/1` JSON are
   outside the inventory and may change between releases
   ([offline import check](../how-to/offline-import-check.md)).
-- File formats under `runtime_state_dir` remain outside the inventory. From
-  1.0.0, a newer 1.x release still reads or migrates the
+- File formats under `runtime_state_dir` remain outside the inventory, as
+  does the format of `<config>.commit-confirm-locator.json` beside the config.
+  From 1.0.0, a newer 1.x release still reads or migrates the
   [listed state files](v1-stable-contract.md#on-disk-runtime-state) of an older
   1.x release. Going back is not promised.
 - Unlisted RPCs and CLI commands remain alpha. For an inventoried CLI command,

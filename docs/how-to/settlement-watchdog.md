@@ -460,27 +460,27 @@ The mutation that fenced may or may not have landed. Establish which:
 
 ### 4. Know what the restart did to your BGP sessions
 
-A fail-stop restarts the process, and the session cost is real. The
-graceful-restart mitigation is exactly as strong as each peer's
-negotiated GR capability shape — no stronger. The M85 receipt
-([INTEROP.md](../interop.md)) measured both shapes against BIRD 2:
+A settlement fail-stop calls `_exit(70)`. It closes BGP connections
+without sending a NOTIFICATION or writing `gr-restart.toml`. Unless a
+[valid marker from an earlier stop](../reference/configuration.md#planned-restart-window)
+remains, rustbgpd starts cold. It advertises `R=0`, skips selection
+deferral and rebuilds its routes from peers, not from a checkpoint.
+It can send End-of-RIB before other neighbors reconnect.
 
-- A peer with a **real two-sided GR capability** (BIRD
-  `graceful restart on`: address families listed in the capability)
-  has its routes held stale-preserved through the restart — zero
-  withdraws toward surviving peers until re-establish plus the
-  End-of-RIB sweep.
-- A peer with BIRD's **default** `graceful restart aware` still sends
-  the GR capability, but with restart time 0 and no address families:
-  the restart produces **immediate withdraws with nothing preserved**.
+A Graceful Restart helper can keep routes it learned from rustbgpd as
+stale across the disconnect. What happens next depends on the family:
 
-Independently of the wire shape, the restarted daemon rebuilds its
-full RIB from its peers: the optional bounded shutdown checkpoint
-(see the graceful-restart row in [docs/project/roadmap.md](../project/roadmap.md)) shipped
-as publication only, without boot restore/adoption. Even a fully
-GR-mitigated fail-stop pays complete reconvergence. Audit which of
-your peers actually negotiate two-sided GR before assuming the
-mitigated case.
+- For a control-plane-only family, rustbgpd sets the Forwarding State
+  bit (`F=1`). The helper replaces stale routes as rustbgpd announces
+  them again. At End-of-RIB it removes any still stale. If the source
+  neighbor has not returned yet, its routes disappear until rustbgpd
+  learns and advertises them again.
+- For a family rustbgpd installs in the kernel, it advertises `F=0`.
+  The helper drops that family's stale routes on reconnect, as it does
+  if the new OPEN omits the family.
+
+A helper's timers can expire sooner. Do not count on uninterrupted
+routing through a single route server or reflector.
 
 ### 5. Decide whether to page
 

@@ -2960,12 +2960,12 @@ Each fallback carries one cause, the `cause` label of
 
 During a restart hold, if a client's sent-route record cannot grow after an
 export policy change, an update that needs more space waits as a unit, including
-any withdrawals in it. The wait can last for the remaining selection window
-(`gr_restart_time`, 120 seconds by default), then the paged sweep of the old
-routes, subject to writer availability. The same applies to a client whose
-paged first table stopped for lack of space and which still has more than 1,024
-routes to withdraw in the held family; its withdrawals in the other family go
-out at once. Look for
+any withdrawals in it. The wait can last until the
+[restart window](configuration.md#planned-restart-window) ends, then the paged
+sweep of the old routes, subject to writer availability. The same applies to a
+client whose paged first table stopped for lack of space and which still has
+more than 1,024 routes to withdraw in the held family; its withdrawals in the
+other family go out at once. Look for
 `bgp_update_group_recovery_fallback_total` by cause and
 `bgp_outbound_commit_refusals_total{reason="selection_gate"}` for the client.
 
@@ -3014,7 +3014,8 @@ yellow while a fallback cause is set or outbound work has been pending for
 60 seconds or more, and green for a shorter wait. Settled peers add no check.
 The time includes policy and dataset changes in pages, even while the pages
 are progressing. After an export-policy change during a restart hold, a
-client can also be pending until the hold ends, for up to `gr_restart_time`.
+client can also be pending until the hold ends, bounded by the
+[restart window](configuration.md#planned-restart-window).
 Nothing is retried then, and the check, like the one of the latest reload, turns
 green by itself after the hold. `rib.update_group_recovery` is yellow when the
 `peer_limit`, `daemon_limit` or `allocation_failure` count is above zero since
@@ -3044,7 +3045,8 @@ peer until selection deferral releases, then sends it with the peer's resync.
 With no record, changes to an RTBH route the peer already received do not
 wait for selection to resume. If the writer was full,
 the RIB retries the latest attributes when the writer drains, even if recovery
-proof was refused after the change. `gr_restart_time` bounds selection
+proof was refused after the change. The
+[restart window](configuration.md#planned-restart-window) bounds selection
 deferral, not the resync that follows. The
 `peer.<scoped-address>.outbound_resync` doctor warning names these cases while
 the fallback and an active selection deferral in a unicast family the peer
@@ -3082,10 +3084,11 @@ a peer becomes dirty and ends only when its resync completes, so a busy
 reflector whose dirty set never empties under churn stays quiet while each
 peer keeps resyncing; one peer that stays dirty raises it. The doctor's 60
 second per-peer warning is the early point-in-time signal; the alert waits
-longer because RFC 4724 selection-deferral holds, bounded by
-`gr_restart_time` (default 120 seconds), and graceful restarts of full-table
-peers routinely keep a peer dirty past a minute. Both gauges are sampled from RIB state on every loop
-iteration and do not depend on `bgp_rib_dirty_resync_total` outcomes. The
+longer because RFC 4724 selection-deferral holds, bounded by the
+[restart window](configuration.md#planned-restart-window), and graceful
+restarts of full-table peers routinely keep a peer dirty past a minute. Both
+gauges are sampled from RIB state on every loop iteration and do not depend on
+`bgp_rib_dirty_resync_total` outcomes. The
 Grafana "Outbound dirty peers" panel, beside the dirty-resync panel, plots the
 dirty count and the oldest age.
 
@@ -7218,7 +7221,7 @@ long it can keep the routes, and why:
 | `notification graceful restart` | yes (RFC 8538) | Cease, as on every stop |
 | `no graceful restart` | no | Cease |
 | `routes installed in the kernel` | no | Cease: the kernel routes go away with the daemon |
-| `EVPN neighbor` | no | Cease, for the same reason |
+| `EVPN neighbor` | no | Cease for every plain GR session that negotiated `l2vpn_evpn`, even on a pure EVPN route reflector |
 | `dynamic neighbor`, `interface-only neighbor` | no | Cease |
 | `not established`, `the session did not answer` | no | Cease if the session is up at the stop |
 
@@ -7231,9 +7234,9 @@ session comes back only when the neighbor connects.
 `"kernel_routes": true`) means that the neighbor keeps the routes, but this
 daemon forwards for them: it installs routes in the kernel or ends EVPN tunnels.
 That state goes away with the daemon, so the neighbor sends traffic here that is
-lost. Move the traffic away first. An EVPN neighbor of a reflector without
-EVPN instances shows only `notification graceful restart`: it keeps the routes,
-and the traffic doesn't pass here. An interface-only neighbor with notification
+lost. Move the traffic away first. On a pure EVPN reflector, a neighbor that
+negotiated RFC 8538 can keep routes without sending traffic through the
+reflector. An interface-only neighbor with notification
 graceful restart needs nothing special when the daemon does not forward for it:
 it keeps the routes, and the daemon asks for its address again at the start. If
 it also shows `routes installed in the kernel`, the warning above applies.

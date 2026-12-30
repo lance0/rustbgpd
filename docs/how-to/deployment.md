@@ -2356,9 +2356,11 @@ package says a restart is required; `rbgp health` reports the version of the
 running daemon, not the file on disk.
 
 Install or extract the new release first and keep the old daemon running. The
-new `rbgp` and regenerated client stubs work against the older daemon, with
-the field omissions and `null` or `-` values the comparison notes below list;
-a command or RPC the older daemon does not implement is refused as unsupported.
+new `rbgp` and regenerated client stubs work against the older daemon, but
+fields added since that daemon's release are omitted or shown as `null` or `-`.
+An RPC the older daemon does not implement returns `UNIMPLEMENTED`; the older
+daemon can silently ignore new optional request fields, so check response
+acknowledgements first.
 An older client still works against a newer daemon for the commands it knows,
 but it omits fields and columns added after its release and can show older
 JSON forms without a warning. The mixed period ends when the new daemon starts.
@@ -2401,8 +2403,10 @@ count, to detect a missing session snapshot. Pass the address family only
 once on VPN, labeled and BGP-LS route listings.
 
 1. Read the target release's CHANGELOG section and verify the downloaded
-   package against its release checksum. Config compatibility is not assumed
-   across minor releases.
+   package against its release checksum. Across 1.x minor releases, keys in
+   the [stable inventory](../reference/v1-stable-surface.json) stay compatible
+   except for documented security fixes that require a break. Do not assume
+   that guarantee for other keys or for 0.x upgrades.
 2. Extract the package where the service user can run the **new** binary.
    If `/tmp` is mounted `noexec`, first set `TMPDIR` to a suitable directory
    and export it. `chmod` alone cannot override `noexec`. Check the config
@@ -2422,6 +2426,7 @@ once on VPN, labeled and BGP-LS route listings.
 
    sudo -u rustbgpd \
      "$candidate_root/usr/bin/rustbgpd" --check --strict \
+     --runtime-state-dir /var/lib/rustbgpd \
      /etc/rustbgpd/config.toml
    ```
 
@@ -2450,12 +2455,14 @@ once on VPN, labeled and BGP-LS route listings.
    sudo -u rustbgpd "$candidate_root/usr/bin/rbgp" doctor --pre-upgrade /etc/rustbgpd/config.toml
    ```
 
-   It is red, with the next action, while a confirmed transaction is pending,
-   applying, rollback-failed, or ambiguous (confirm or abort it with
-   `rbgp config confirm <id>` / `rbgp config abort <id>`), while a
-   runtime-config settlement owner is still settling, when the file resolves
-   to a different RFC 8212 epoch/posture than the live daemon runs, and
-   when evidence for these three checks is unavailable or denied. A separate
+   A pending transaction turns the check red. Run `rbgp config confirm <id>`
+   or `rbgp config abort <id>`; if the apply is still running, wait first.
+   If rollback failed, retry abort, confirm, or restart for a boot revert.
+   For an ambiguous outcome, restart for a boot revert.
+
+   The check is also red while a runtime-config change is settling, if the
+   file and live daemon differ on RFC 8212 epoch or posture, or if evidence
+   for any of these checks is unavailable or denied. A separate
    credential inspection can warn even on exit 0. If doctor cannot inspect a
    file, verify its ownership and permissions with an authorized local account
    and test the authenticated connection before stopping. Doctor never confirms, aborts,
@@ -2573,6 +2580,7 @@ once on VPN, labeled and BGP-LS route listings.
    sudo find /etc/rustbgpd -maxdepth 1 -type f \
      \( -name '*.dpkg-dist' -o -name '*.rpmnew' \) -print
    sudo -u rustbgpd /usr/bin/rustbgpd --check --strict \
+     --runtime-state-dir /var/lib/rustbgpd \
      /etc/rustbgpd/config.toml
    ```
 
@@ -2732,7 +2740,7 @@ processes is unsupported even when their configuration files differ.
 | `<runtime_state_dir>/commit-confirm-v3-prior.toml` | Fixed v3 raw accepted prior; secret-bearing normalized TOML. Published first. | Until terminal cleanup; safe residue may remain |
 | `<runtime_state_dir>/commit-confirm-v3-metadata.json` | Fixed confidential provenance, digest, and file-identity metadata; no raw TOML. Published after the raw prior. | Until terminal cleanup; safe residue may remain |
 | `<absolute lexical config path>.commit-confirm-locator.json` | Confidential paths/digests and sole v3 pending boot authority; no raw TOML. Published last and checked before candidate contents. | Until durable unlink and parent sync make the transaction terminal |
-| `<recorded config target>.unconfirmed-<id>` | Unconfirmed config that a boot revert moved aside; can hold secrets. The daemon never deletes it. If deleted: only that copy is lost. | Yes |
+| `<recorded config target>.unconfirmed-<16 hex digits>` | Unconfirmed config that a boot revert moved aside; can hold secrets. The daemon never deletes it. If deleted: only that copy is lost. | Yes |
 | `config-last-persist` | Modification time of the config file when the daemon last read or wrote it. Only `rbgp doctor` reads it. If deleted: `rbgp doctor` compares with the daemon's start time and can report the daemon's own config write as an outside change, until the next start, reload or config write creates the file again. | Yes; rewritten at start |
 | `config-history/*` | Last 20 owner-private JSON rows for `rbgp config history`; newest is index 0. v2/v4 payloads retain secret-bearing TOML up to 10 MiB and hash external sources without archiving them. Rollback requires matching live sources. Larger snapshots get v3/v5 metadata rows (at most 64 KiB) without payloads, source rosters or rollback capability. v4/v5 add the recorded principal. History is independent of commit-confirm recovery. Retired TOML files are ignored and retained. | Yes |
 | `fib-owned.json` | FIB ownership receipt — which kernel routes the daemon installed (ADR-0061). Used to drain orphan installs on next start. | Yes |

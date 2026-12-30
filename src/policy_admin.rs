@@ -1387,6 +1387,24 @@ remote_asn = 65002
         assert_eq!(snapshot.default_action, "permit");
         assert_eq!(snapshot.statements.len(), 1);
         assert_eq!(snapshot.statements[0].set_community_add, vec!["65001:100"]);
+
+        // SetPolicy replaces the statement, rather than patching it.
+        let mut replacement = snapshot;
+        replacement.statements[0].set_local_pref = None;
+        replacement.statements[0].set_community_add.clear();
+        apply_config_event(
+            &mut config,
+            &ConfigEvent::SetPolicy {
+                name: "tag-internal".to_string(),
+                definition: replacement.clone(),
+                ack: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            named_policy_from_config(&config, "tag-internal"),
+            Some(replacement)
+        );
     }
 
     /// An API policy edit that would make a VPN peer's export chain set the
@@ -2212,7 +2230,7 @@ peer_group = "fabric"
                 ttl_security_hops: None,
                 required_families: Vec::new(),
                 graceful_restart: None,
-                gr_restart_time: None,
+                gr_restart_time: Some(90),
                 gr_peer_restart_time_max: None,
                 gr_stale_routes_time: None,
                 gr_eor_grace_time: None,
@@ -2232,8 +2250,10 @@ peer_group = "fabric"
         );
         let mut expected = config.peer_groups["tunnel"].clone();
         expected.hold_time = Some(45);
+        expected.gr_restart_time = None;
         let mut definition = config_peer_group_to_api(&config.peer_groups["tunnel"]);
         definition.hold_time = Some(45);
+        definition.gr_restart_time = None;
 
         apply_config_event(
             &mut config,
