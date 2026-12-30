@@ -425,6 +425,17 @@ class CandidateTests(unittest.TestCase):
         self.assertIn("unrelated_client", reason)
         self.assertIn("4.2504", reason)
 
+    def test_soak_reports_the_analyzer_error_when_no_verdict_was_saved(self):
+        self.soak("soak-hot-reload")
+        run = self.root / "soak-hot-reload"
+        (run / "verdict.json").unlink()
+        (run / "cleanup.complete").unlink()
+        analyzer = subprocess.CompletedProcess([], 2, "", "samples.csv is empty")
+        with mock.patch.object(candidate.subprocess, "run", return_value=analyzer):
+            status, detail = candidate.manual_result("soak-hot-reload", SHA, self.root)
+        self.assertEqual(status, "FAIL")
+        self.assertIn("samples.csv is empty", detail)
+
     def test_soak_of_a_modified_checkout_does_not_qualify(self):
         repo = self.root / "repo"
         for args in (["init", "-q", repo], ["-C", repo, "add", "."],
