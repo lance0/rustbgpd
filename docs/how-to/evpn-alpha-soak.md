@@ -180,9 +180,10 @@ landing, tracked here for visibility)
   `bridge link set ... flood off mcast_flood off bcast_flood off`
   triplet on the CE-facing bridge port is the chosen primitive
   (proven by the privileged netns spike at
-  `crates/evpn-linux/tests/scripts/netns-bum-filter-spike.sh`,
-  gated on `EVPN_LINUX_NETNS=1`); five load-bearing invariants
-  hold: DF allows, Non-DF blocks broadcast / multicast /
+  `crates/evpn-linux/tests/scripts/netns-bum-filter-spike.sh`; the
+  `EVPN_LINUX_NETNS=1`-gated cargo binaries driven by
+  `scripts/test-evpn-linux-netns.sh` re-verify the same triplet); five
+  load-bearing invariants hold: DF allows, Non-DF blocks broadcast / multicast /
   unknown-unicast, known-unicast forwarding survives Non-DF,
   toggle is symmetric, `extern_learn` FDB add/del succeeds
   regardless of mode. The pure-logic plan

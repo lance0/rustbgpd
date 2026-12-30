@@ -702,7 +702,7 @@ import_policy_chain = ["member-import"]
         assert_eq!(output.status.code(), Some(2));
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
-            stderr.contains("no UPDATE with an evaluable address match"),
+            stderr.contains("no configured neighbor was evaluated"),
             "{stderr}"
         );
     }
@@ -758,7 +758,11 @@ fn peers_without_an_entry_are_listed_by_address_and_as() {
 #[test]
 fn refusal_total_covers_multiple_senders_at_one_address() {
     let lab = lab(&MEMBERS.replace("remote_asn = 65003", "remote_asn = 65001"));
-    let file = lab.write(&[announce(3, 65002, 1), announce(3, 65003, 2)]);
+    let file = lab.write(&[
+        announce(3, 65002, 1),
+        announce(3, 65003, 2),
+        announce(2, 65002, 1),
+    ]);
     let member = &lab.json(&file)["neighbors"][1];
     assert_eq!(member["status"], "not_evaluated");
     assert_eq!(member["updates"], 2);
@@ -892,13 +896,13 @@ fn a_file_without_a_usable_result_exits_2() {
             "empty",
             vec![],
             true,
-            "no UPDATE with an evaluable address match",
+            "no configured neighbor was evaluated",
         ),
         (
             "only others",
             vec![announce(9, 65009, 1)],
             true,
-            "no UPDATE with an evaluable address match",
+            "no configured neighbor was evaluated",
         ),
         (
             "truncated",
@@ -921,6 +925,37 @@ fn a_file_without_a_usable_result_exits_2() {
     }
     let missing = lab.check(Path::new("/nonexistent/messages.mrt"), false);
     assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+}
+
+/// A recording whose only configured sender is refused evaluates no neighbor,
+/// so it fails even though UPDATEs matched a configured address.
+#[test]
+fn a_recording_that_evaluates_no_neighbor_exits_2() {
+    let lab = lab(&MEMBERS.replace("remote_asn = 65003", "remote_asn = 65001"));
+    let file = lab.write(&[announce(3, 65002, 1), announce(3, 65003, 2)]);
+    for json in [false, true] {
+        let output = lab.check(&file, json);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("no configured neighbor was evaluated"),
+            "{stderr}"
+        );
+    }
+}
+
+/// One refused neighbor does not fail the check when another neighbor was
+/// evaluated.
+#[test]
+fn one_evaluated_neighbor_keeps_exit_zero_despite_a_refused_neighbor() {
+    let lab = lab(&MEMBERS.replace("remote_asn = 65003", "remote_asn = 65001"));
+    let file = lab.write(&[announce(2, 65002, 1), announce(3, 65002, 1)]);
+    let output = lab.check(&file, true);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["neighbors"][0]["status"], "evaluated");
+    assert_eq!(report["neighbors"][1]["status"], "not_evaluated");
 }
 
 #[test]

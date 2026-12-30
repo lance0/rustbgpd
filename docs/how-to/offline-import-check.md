@@ -182,9 +182,9 @@ different session.
 
 | Code | Meaning |
 |---|---|
-| 0 | The file was read to the end and at least one UPDATE matched an evaluable neighbor address. Rejected routes and `partial` do not change this. |
+| 0 | The file was read to the end and at least one configured neighbor was evaluated (`evaluated` or `partial`). Rejected routes and `partial` do not change this. |
 | 1 | The config was rejected. |
-| 2 | Wrong arguments, a damaged or unreadable file, too many routes, or no UPDATE with an evaluable address match. |
+| 2 | Wrong arguments, a damaged or unreadable file, too many routes, or no configured neighbor was evaluated (all neighbors `no_updates` or `not_evaluated`). |
 
 A damaged or cut-off file gives no report, only an error with the record number.
 Do not copy the file while BIRD is still writing to it.

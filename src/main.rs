@@ -3652,8 +3652,8 @@ fn main() -> ExitCode {
             report.text()
         };
         let written = write_stdout(|writer| write!(writer, "{output}"));
-        if written.is_ok() && !report.has_updates() {
-            eprintln!("error: {file}: no UPDATE with an evaluable address match");
+        if written.is_ok() && !report.evaluated_any() {
+            eprintln!("error: {file}: no configured neighbor was evaluated");
             return ExitCode::from(2);
         }
         return stdout_exit(written);

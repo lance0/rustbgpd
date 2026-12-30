@@ -847,9 +847,9 @@ or installs remote prefixes.
 
 **Triage**:
 
-1. `rbgp evpn vrfs <name>` and read the `not_ready_reasons`
-   list. The entries are short English lines, one per failing
-   ADR-0058 §3 predicate:
+1. `rbgp evpn vrfs <name>` and read the `reasons=[...]` list (the
+   `not_ready_reasons` array under `--json`). The entries are short
+   English lines, one per failing ADR-0058 §3 predicate:
    - `vrf device missing` / `vrf device down` — the VRF master
      device must exist and be UP before the probe runs.
    - `vrf table_id mismatch (observed N, configured M)` — the
