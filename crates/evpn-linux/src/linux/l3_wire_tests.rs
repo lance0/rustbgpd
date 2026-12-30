@@ -63,6 +63,55 @@ async fn closed_l3_reply_stream_retires_request_socket() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn l3_neighbor_stamp_requires_two_refusals() {
+    use std::sync::atomic::AtomicBool;
+
+    let nh = "2001:db8::2".parse().unwrap();
+    for confirmation in [Some(0), Some(libc::EINVAL), Some(libc::EPERM), None] {
+        let unavailable = AtomicBool::new(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut replies = [Some(libc::EINVAL), Some(0), confirmation].into_iter();
+        let mut dp = requests(scripted_socket::handle(move |msg| {
+            let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(n)) = &msg.payload
+            else {
+                panic!("expected neighbor")
+            };
+            tx.send(
+                n.attributes
+                    .iter()
+                    .any(|a| matches!(a, NeighbourAttribute::Protocol(_))),
+            )
+            .unwrap();
+            replies
+                .next()
+                .unwrap_or(Some(0))
+                .map_or_else(Vec::new, reply)
+        }));
+        let result = l3::install_l3_neighbor(&mut dp, 42, nh, MAC, &unavailable).await;
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert_eq!(rx.try_recv(), Ok(true), "restore the mark on this row");
+        match confirmation {
+            None => assert!(matches!(result, Err(DataplaneError::Unconfirmed(_)))),
+            Some(libc::EPERM) => {
+                assert!(matches!(result, Err(DataplaneError::PermissionDenied(_))));
+            }
+            _ => result.unwrap(),
+        }
+        assert_eq!(
+            unavailable.load(std::sync::atomic::Ordering::Relaxed),
+            confirmation == Some(libc::EINVAL)
+        );
+        if confirmation.is_some() {
+            l3::install_l3_neighbor(&mut dp, 42, NH, MAC, &unavailable)
+                .await
+                .unwrap();
+            assert_eq!(rx.try_recv(), Ok(confirmation != Some(libc::EINVAL)));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn l3_writes_preserve_flags_and_errno_rules() {
     let base = NLM_F_REQUEST | NLM_F_ACK;
     let replace = base | NLM_F_CREATE | NLM_F_REPLACE;
