@@ -1,10 +1,14 @@
-# Go gRPC client example
+# Go gRPC client examples
 
-One read-only program over a rustbgpd Unix socket or TCP listener: it opens an
-event watch, pages neighbors, pages filtered best routes, explains the first
-match, and then prints events until interrupted. It reopens the watch and
-refreshes the snapshot after a stream gap, a disconnect, or a daemon restart.
-It is an example, not a package, and is not part of CI.
+Two programs over a rustbgpd Unix socket or TCP listener. `main.go` is a
+read-only client: it opens an event watch, pages neighbors, pages filtered
+best routes, explains the first match, and then prints events until
+interrupted. It reopens the watch and refreshes the snapshot after a stream
+gap, a disconnect, or a daemon restart. `controller/main.go` is a controller
+that writes: it adds one leased blackhole route and one guarded FlowSpec rule,
+renews their leases, reads back after a lost reply, replays after a restart,
+and removes its entries on Ctrl-C. Both are examples, not a package, and are
+not part of CI.
 
 ## Generate the stubs outside the checkout
 
@@ -16,8 +20,10 @@ files stay in a temporary module:
 ```bash
 CHECKOUT=$PWD
 cd "$(mktemp -d)"
-mkdir rustbgpdv1
+mkdir rustbgpdv1 controller
 cp "$CHECKOUT/examples/api-go/main.go" .
+cp "$CHECKOUT/examples/api-go/controller/main.go" controller/
+cp "$CHECKOUT/examples/api-go/controller/main_test.go" controller/
 go mod init example.com/rustbgpd-client
 protoc -I "$CHECKOUT/proto" \
   --go_out=paths=source_relative:rustbgpdv1 \
@@ -25,6 +31,8 @@ protoc -I "$CHECKOUT/proto" \
   "$CHECKOUT/proto/rustbgpd.proto"
 go get google.golang.org/grpc@v1.86.0 google.golang.org/protobuf@v1.36.12
 go build -o api-go .
+go build -o controller-bin ./controller
+go test ./controller
 ```
 
 For releases before v0.90.4, the schema lacks `go_package`. Add both
@@ -42,7 +50,38 @@ snapshot and then follows route events until interrupted with Ctrl-C.
 ./api-go --socket "$SOCKET" --filter 203.0.113.0/24
 ```
 
-Every RPC in this example is read-only, but rustbgpd's default owner-only
+### Controller (writes)
+
+Use a lab daemon with operator access. The controller adds
+`198.51.100.7/32` with community `65535:666` under the lease owner
+`go-controller-example`, and `203.0.113.7/32` with `traffic_rate` 0 as a
+guarded FlowSpec rule. The lease lasts 20 seconds and each mutation window
+lasts 30 seconds. It exits nonzero on final errors and logs what it is doing
+until Ctrl-C or SIGTERM.
+
+Run only one writer per owner. On Linux it locks
+`$XDG_CONFIG_HOME/rustbgpd-go-controller/owner-<owner>` (by default under
+`~/.config`) and saves the last reserved revision there before sending an add.
+Keep that directory across restarts. The lock does not coordinate writers
+on different hosts or under different accounts.
+
+```bash
+./controller-bin --socket "$SOCKET"
+./controller-bin --socket "$SOCKET" --owner my-controller
+```
+
+For a loopback TCP listener with a bearer token, the controller accepts only
+`localhost` or a loopback address and requires `--token-file`; it deliberately
+has no TLS flags. Use `main.go` for the mTLS shape.
+
+```bash
+./controller-bin --target 127.0.0.1:50051 \
+  --token-file /etc/controller/grpc.token
+```
+
+### Read-only client (`main.go`)
+
+Every RPC in `main.go` is read-only, but rustbgpd's default owner-only
 Unix socket (`mode = 0o600` without an explicit `principal`) authenticates
 local callers as operator-tier `local-operator`. Use that socket only when
 operator-level local trust is acceptable; for a least-privilege read-only
@@ -71,6 +110,19 @@ together. The example sets the 30-second / 20-second HTTP/2 keepalive on the
 channel. See the [API reference](../../docs/reference/api.md) for the listener
 matrix.
 
+## What the controller example shows
+
+- Each lease has its own loop. Every pass has a five-second deadline and
+  starts by reading local received routes (`0.0.0.0`). After `ABORTED` the
+  walk starts over. Missing entries are added again after a daemon restart.
+- If an add or renewal reply is lost, the next pass reads back before
+  retrying. Even `UNAVAILABLE` can mean the connection broke after commit.
+- Renew at one third of `lease_remaining_ms`, measured from before the read
+  or renewal. Get a fresh mutation window for every guarded add or renewal.
+- Ctrl-C and SIGTERM stop both loops. The controller tries both withdrawals
+  with separate deadlines. A failed withdrawal leaves the lease to expire.
+  An in-flight add can still commit after shutdown.
+
 ## What to copy into a controller
 
 - Reuse one `grpc.ClientConn` per daemon. Set an explicit `context.WithTimeout`
@@ -81,7 +133,7 @@ matrix.
   `status.Convert(err).Details()`: the detail is `google.rpc.ErrorInfo` with
   `domain = "rustbgpd"` and a stable `reason`. Do not parse the human-readable
   message.
-- The example retries `UNAVAILABLE`, `DEADLINE_EXCEEDED` and
+- The read-only client retries `UNAVAILABLE`, `DEADLINE_EXCEEDED` and
   `RESOURCE_EXHAUSTED` on idempotent reads with backoff (four attempts).
   `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `INTERNAL`, `PERMISSION_DENIED`,
   `UNAUTHENTICATED` and `UNIMPLEMENTED` are final and exit nonzero. Check the
@@ -94,6 +146,12 @@ matrix.
   scope or filter. `ExplainBestPath` can answer `NOT_FOUND` for a route
   withdrawn after the listing; print it as no matching route rather than an
   error.
+- A guarded rule's key and revision are separate facts: read the rule's
+  `admission_revision` and delete at that revision. To change the payload,
+  add the replacement with a new revision. Never reuse a revision, even
+  after expiry. `ListLeasedKeys`
+  for a guarded owner takes the `guarded:<owner>` name and returns each rule's
+  revision.
 - `WatchEvents` is a live stream with no backfill or durable cursor. Open it
   and wait for the response headers (sent after the daemon subscribes to every
   requested source) before reading state. On `BGP_EVENT_TYPE_STREAM_LAGGED`,

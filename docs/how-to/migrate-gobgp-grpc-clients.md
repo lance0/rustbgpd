@@ -194,6 +194,9 @@ rbgp events watch
 A worked Python controller that keeps the daemon equal to an external desired
 list across reconnects, daemon restarts, its own restarts and a clean shutdown
 is [`examples/python-client/controller.py`](../../examples/python-client/README.md#keep-routes-equal-to-a-desired-list).
+A smaller Go example covers a leased blackhole route and one guarded FlowSpec
+rule, with renewal, read-back, replay and clean removal:
+[`examples/api-go/controller/main.go`](../../examples/api-go/README.md#what-the-controller-example-shows).
 The loop it uses applies to any language:
 
 1. **Own what you write.** Put every route under one lease owner with
