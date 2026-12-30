@@ -1319,6 +1319,13 @@ provenance_sha256_file() { echo fake-binary-hash; }
         self.assertTrue(any(args[0] == "kill" for args in self.commands()))
         self.assertEqual((self.cdir / "daemon.exit-state").read_text().strip(), "137\tfalse\tfalse")
 
+    def test_second_term_as_cleanup_starts_still_removes_owned_containers(self):
+        script = self.script.read_text()
+        self.assertEqual(script.count("        trap - EXIT\n"), 1)
+        self.script.write_text(script.replace(
+            "        trap - EXIT\n", '        trap - EXIT\n        kill -TERM "$BASHPID"\n'))
+        self.interrupt_cell(group=True)
+
     def interrupt_cell(self, *, group):
         self.env.update(TEST_BLOCK_RECEIVER="1")
         child = subprocess.Popen(["bash", str(self.script)], env=self.env, start_new_session=True,
