@@ -52,10 +52,14 @@ The proto definition lives at `proto/rustbgpd.proto`. Each tagged release
 also publishes that file as a release asset; see
 [pinning the proto to a release](#pinning-the-proto-to-a-release).
 
-For a worked client in a general-purpose language — stub generation, mTLS with
+For worked clients in general-purpose languages — stub generation, mTLS with
 composed bearer-token call credentials, per-call deadlines, and the
 authorization tiers each call needs — see
-[`examples/python-client/`](../../examples/python-client/README.md).
+[`examples/python-client/`](../../examples/python-client/README.md). The
+[`examples/api-go/`](../../examples/api-go/README.md) examples include a
+read-only client and a controller that shows leased and guarded writes,
+renewal from `lease_remaining_ms`, read-back after a lost reply, replay after a
+restart, and clean removal on Ctrl-C.
 
 The project-wide API remains alpha outside the explicit native-gRPC methods
 listed in the narrow [v1 route-server / route-reflector / controller contract](v1-stable-contract.md).
@@ -5746,7 +5750,9 @@ Injection writes require the `operator` role. For a local controller, see
   [Python local credentials](../../examples/python-client/README.md) or
   Go `grpc.WithPerRPCCredentials` with `RequireTransportSecurity` returning
   false. If your library refuses call credentials without TLS, attach
-  metadata per call.
+  metadata per call; the [Go controller
+  example](../../examples/api-go/README.md#what-the-controller-example-shows)
+  does the latter.
 
 In C++ these are, for example:
 
