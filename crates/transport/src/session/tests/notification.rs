@@ -1521,6 +1521,90 @@ fn peer_open(my_as: u16) -> Event {
     })
 }
 
+async fn role_open_on_wire(local: BgpRole, strict: bool, remote: Option<u8>, accept: bool) {
+    let mut config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    config.local_role = Some(local);
+    config.strict_role = strict;
+    let mut session = make_test_session_with_peer_config(config);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    session.rib_tx = rib_tx;
+    let (client, mut wire) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    let Message::Open(sent) = read_single_bgp_message(&mut wire).await else {
+        panic!("expected OPEN");
+    };
+    assert!(
+        sent.capabilities
+            .contains(&Capability::Role { role: local })
+    );
+
+    let Event::OpenReceived(mut open) = peer_open(65002) else {
+        unreachable!()
+    };
+    // Supply the RFC code and octet directly, including unassigned values.
+    if let Some(value) = remote {
+        open.capabilities.push(Capability::Unknown {
+            code: 9,
+            data: Bytes::copy_from_slice(&[value]),
+        });
+    }
+    let messages = [Message::Open(open), Message::Keepalive];
+    for message in &messages[..=usize::from(accept)] {
+        let frame = rustbgpd_wire::encode_message(message).unwrap();
+        wire.write_all(&frame).await.unwrap();
+        while session.read_buf.buf.len() < frame.len() {
+            assert_ne!(
+                io::read_tcp(&mut session.read_half, &mut session.read_buf.buf)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        session.process_read_buffer().await;
+    }
+    let reply = read_single_bgp_message(&mut wire).await;
+    if accept {
+        assert!(
+            matches!(reply, Message::Keepalive),
+            "{local:?} {remote:?} strict={strict}: {reply:?}"
+        );
+        assert_eq!(session.fsm.state(), SessionState::Established);
+    } else {
+        let Message::Notification(n) = reply else {
+            panic!("{local:?} {remote:?} strict={strict}: expected 2/11, got {reply:?}");
+        };
+        assert_eq!((n.code.as_u8(), n.subcode), (2, 11));
+        assert_eq!(session.fsm.state(), SessionState::Idle);
+    }
+}
+
+#[tokio::test]
+async fn role_matrix_on_the_wire() {
+    // RFC 9234 Table 2: each local role has exactly one compatible octet.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (local, compatible) in [
+            (BgpRole::Provider, 3),
+            (BgpRole::RouteServer, 2),
+            (BgpRole::RouteServerClient, 1),
+            (BgpRole::Customer, 0),
+            (BgpRole::Peer, 4),
+        ] {
+            for remote in 0..=4 {
+                role_open_on_wire(local, false, Some(remote), remote == compatible).await;
+            }
+            for strict in [false, true] {
+                role_open_on_wire(local, strict, None, !strict).await;
+                for value in [5, 255] {
+                    role_open_on_wire(local, strict, Some(value), false).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Role exchange stalled");
+}
+
 /// Let the pending reconnect "fire" the way the run loop does, bring the
 /// session to Established over a fresh loopback stream, then tear it down
 /// with a peer NOTIFICATION. Returns the wait armed for the next reconnect.

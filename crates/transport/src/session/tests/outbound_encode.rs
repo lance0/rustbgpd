@@ -200,6 +200,71 @@ fn announce_only(session: &PeerSession, announce: Vec<Route>) -> OutboundRouteUp
     }
 }
 
+/// The same mixed path crosses two eBGP sessions with remove-private-AS all.
+/// Only the ordinary peer should see stripping and the local prepend.
+#[tokio::test]
+async fn private_as_member_and_ebgp_on_the_wire() {
+    let mixed = [64496, 64512, 4_200_000_001, 64497];
+    for member in [true, false] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (client, mut wire) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        install_dual_stack_session(&mut session, false);
+        session.config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+        session.config.route_server_client = member;
+        session.config.remove_private_as = RemovePrivateAs::All;
+        let expected = [AsPathSegment::AsSequence(if member {
+            mixed.to_vec()
+        } else {
+            vec![65001, 64496, 64497]
+        })];
+        for mut route in [
+            make_route(100),
+            make_v6_unicast_route("2001:db8::2".parse().unwrap()),
+        ] {
+            let prefix = route.prefix;
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                for attr in attrs {
+                    if let PathAttribute::AsPath(path) = attr {
+                        path.segments = vec![AsPathSegment::AsSequence(mixed.to_vec())];
+                    }
+                }
+            });
+            session.send_route_update(announce_only(&session, vec![route]));
+            let Message::Update(msg) =
+                tokio::time::timeout(Duration::from_secs(3), read_single_bgp_message(&mut wire))
+                    .await
+                    .expect("missing announcement")
+            else {
+                panic!("expected UPDATE");
+            };
+            let parsed = msg.parse(true, false, &[]).unwrap();
+            match prefix {
+                Prefix::V4(v4) => assert_eq!(
+                    parsed.announced,
+                    [Ipv4NlriEntry {
+                        path_id: 0,
+                        prefix: v4
+                    }]
+                ),
+                Prefix::V6(_) => assert!(parsed.attributes.iter().any(|attr| matches!(
+                    attr, PathAttribute::MpReachNlri(mp)
+                        if mp.announced == [NlriEntry { path_id: 0, prefix }]
+                ))),
+            }
+            let path = parsed.attributes.iter().find_map(|attr| match attr {
+                PathAttribute::AsPath(path) => Some(&path.segments),
+                _ => None,
+            });
+            assert_eq!(
+                path.expect("AS_PATH"),
+                &expected,
+                "member={member}, {prefix}"
+            );
+        }
+    }
+}
+
 fn update_messages_sent(session: &PeerSession) -> f64 {
     counter_samples(&session.metrics, "bgp_messages_sent_total")
         .into_iter()
