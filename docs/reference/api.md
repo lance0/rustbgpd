@@ -2420,8 +2420,8 @@ Answer "why didn't this prefix come in?" (or "what did the chain do to it?")
 from the per-session import-decision cache (ADR-0073). Side-effect-free —
 no RIB touch, no counter movement. Supply `peer_address`, an explicit IPv4
 or IPv6 unicast `afi_safi`, a bare IP in `prefix` and a matching
-`prefix_length` (0–32 or 0–128). Omit `path_id` to query all matching paths;
-an explicit zero selects path 0.
+`prefix_length` (0–32 or 0–128). Omit `path_id` for all cached paths
+and remembered evicted IDs; an explicit zero selects path 0.
 
 The cache is opt-in (`[policy.explain] enabled = true`). With an Established
 session and caching off, expect `CACHE_DISABLED` for both all-path and
@@ -2453,8 +2453,12 @@ chain stays inline. Compare a match's
 `policy_generation` to the response's `current_policy_generation` to spot a
 `STALE` decision recorded before a policy reload. When an enabled cache
 answered, the response also carries `cache_size` and `evictions_since_reset`
-(absent from older daemons). An evicted prefix answers `EVICTED`, not
-`NOT_SEEN`, however many decisions have been evicted.
+(absent from older daemons). The count measures evictions, not distinct keys.
+Once eviction history exceeds `min(4 × cache_size, 2,097,152)` keys, unknown
+keys return `EVICTED` instead of `NOT_SEEN` until session reset. This does
+not prove the peer advertised the path. Without `path_id`, evicted IDs can
+then be missing. If no path matches, a single `EVICTED` with `path_id = 0`
+stands for unknown history.
 
 A dataset refresh can change which term matches without changing the policy
 generation. When `trace_superseded_by_dataset` is true, the decision and

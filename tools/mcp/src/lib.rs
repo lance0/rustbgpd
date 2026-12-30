@@ -761,7 +761,7 @@ pub struct ExplainImportParams {
     /// `prefix` (`ipv4_unicast` for IPv4, `ipv6_unicast` for IPv6).
     #[serde(default)]
     pub family: Family,
-    /// RFC 7911 path identifier. Omit to return every matching path.
+    /// RFC 7911 path identifier. Omit to return all retained paths.
     #[serde(default)]
     pub path_id: Option<u32>,
 }
@@ -815,7 +815,9 @@ pub struct ExplainImportResult {
     /// Decisions this cache displaced since the session's last reset; `null`
     /// when `cache_size` is.
     pub evictions_since_reset: Option<u64>,
-    /// One entry per cached `(peer, prefix, path_id)` the request resolves to.
+    /// Cached decisions and remembered evictions, or a synthetic outcome
+    /// if none match. After eviction history overflows, even unseen paths
+    /// return `evicted` and the list can omit evicted path IDs.
     pub matches: Vec<ImportMatch>,
 }
 

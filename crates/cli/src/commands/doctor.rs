@@ -5284,6 +5284,24 @@ fn authz_enforcement_check(value: &toml::Value) -> Option<Check> {
     })
 }
 
+/// `mrt.retention`: warn when `[mrt]` is configured without `max_files`,
+/// since every periodic and on-demand dump is otherwise retained until
+/// removed externally.
+fn mrt_retention_check(document: &toml::Value) -> Option<Check> {
+    let mrt = document.get("mrt").and_then(toml::Value::as_table)?;
+    if mrt.contains_key("max_files") {
+        return None;
+    }
+    Some(Check {
+        name: "mrt.retention".to_string(),
+        status: CheckStatus::Warn,
+        detail: "[mrt] is configured without max_files: every periodic and on-demand dump is \
+                 kept until removed externally; set [mrt] max_files (restart-required) or \
+                 put output_dir on a separate filesystem to protect the runtime state disk"
+            .to_string(),
+    })
+}
+
 /// RFC 8212 posture resolved from one TOML document with the documented
 /// omitted-versus-explicit rules: an omitted `config_epoch` is epoch 1; an
 /// omitted `[global] ebgp_requires_policy` resolves to `false` at epoch 1
@@ -6926,6 +6944,9 @@ async fn run_with_deadlines(
                 }
                 if !daemon_reachable && let Some(port) = config_listen_port(document) {
                     let check = listener_bind_check(document, port);
+                    reporter.record(check.name, check.status, check.detail)?;
+                }
+                if let Some(check) = mrt_retention_check(document) {
                     reporter.record(check.name, check.status, check.detail)?;
                 }
                 for check in reachability_checks(
@@ -10478,6 +10499,25 @@ remote_asn = 65003
     }
 
     #[test]
+    fn mrt_retention_check_handles_absent_set_and_unset() {
+        assert!(mrt_retention_check(&toml::from_str("[global]\nasn = 65000\n").unwrap()).is_none());
+        assert!(
+            mrt_retention_check(
+                &toml::from_str("[mrt]\noutput_dir = \"/var/lib/rustbgpd/mrt\"\nmax_files = 12\n")
+                    .unwrap()
+            )
+            .is_none()
+        );
+        let check = mrt_retention_check(
+            &toml::from_str("[mrt]\noutput_dir = \"/var/lib/rustbgpd/mrt\"\n").unwrap(),
+        )
+        .expect("unset max_files must warn");
+        assert_eq!(check.name, "mrt.retention");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("max_files"));
+    }
+
+    #[test]
     fn candidate_transition_cannot_date_a_replacement_primary() {
         let events = ["primary", "inbound_candidate"].map(|role| {
             serde_json::json!({
@@ -13655,6 +13695,76 @@ paths = ["x"]
         for name in ["rpki.invalid_route_policy", "aspa.invalid_route_policy"] {
             assert_eq!(manifest_check(&manifest, name)["status"], "warn");
         }
+    }
+
+    #[tokio::test]
+    async fn doctor_warns_when_mrt_max_files_is_unset() {
+        let server = spawn_mock_server(None).await;
+        let state_dir = private_tempdir();
+        let output_dir = private_tempdir();
+        let bundle_path = output_dir.path().join("bundle.tar.gz");
+
+        // 1. [mrt] configured without max_files -> advisory warn, exit 0.
+        *server.state.config_effective_toml.lock().await = Some(format!(
+            "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n\n\
+             [mrt]\noutput_dir = \"/var/lib/rustbgpd/mrt\"\n",
+            state_dir.path().display()
+        ));
+        let code = run(
+            connect(&server.addr, None).await,
+            &DoctorOptions {
+                output: Some(&bundle_path),
+                log_file: None,
+                daemon_address: &server.addr,
+                token_file_configured: false,
+                json: true,
+                pre_upgrade: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0, "mrt.retention warning must be advisory");
+        let files = extract_bundle(&bundle_path);
+        let manifest: serde_json::Value =
+            serde_json::from_str(find(&files, "manifest.json")).unwrap();
+        let check = manifest_check(&manifest, "mrt.retention");
+        assert_eq!(check["status"], "warn");
+        assert!(
+            check["detail"].as_str().unwrap().contains("max_files"),
+            "{check}"
+        );
+
+        // 2. [mrt] with max_files set -> no mrt.retention warning.
+        *server.state.config_effective_toml.lock().await = Some(format!(
+            "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n\n\
+             [mrt]\noutput_dir = \"/var/lib/rustbgpd/mrt\"\nmax_files = 24\n",
+            state_dir.path().display()
+        ));
+        let code = run(
+            connect(&server.addr, None).await,
+            &DoctorOptions {
+                output: Some(&bundle_path),
+                log_file: None,
+                daemon_address: &server.addr,
+                token_file_configured: false,
+                json: true,
+                pre_upgrade: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        let files = extract_bundle(&bundle_path);
+        let manifest: serde_json::Value =
+            serde_json::from_str(find(&files, "manifest.json")).unwrap();
+        assert!(
+            manifest["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["name"] != "mrt.retention"),
+            "max_files set must not warn"
+        );
     }
 
     #[tokio::test]

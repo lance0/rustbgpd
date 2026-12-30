@@ -1073,8 +1073,8 @@ impl PeerSession {
                             self.config.neighbor_counters.record_notification_received();
                             self.metrics.record_notification_received(
                                 &self.peer_label,
-                                &notif.code.as_u8().to_string(),
-                                &notif.subcode.to_string(),
+                                notif.code.as_u8(),
+                                notif.subcode,
                             );
                             self.metrics
                                 .record_message_received(&self.peer_label, "notification");

@@ -20,7 +20,7 @@ The rules for a session come from RFC 5880. The properties in the next section f
 | A changed transmit interval counts from the last successful send, including a Final on the same input; extra packets do not move the periodic schedule. | §6.8.3 |
 | Outside Up, the advertised transmit interval is at least one second. | §6.8.3 |
 | After a detection time without packets, an end forgets the other's discriminator and its requested interval. | §6.8.1, §6.8.18 |
-| After a shutdown an end sends AdminDown for the other's detection time. | §6.8.16 |
+| After a shutdown the model repeats AdminDown for the other's detection time. It does not cover longer windows cut short by the runtime's five-minute cap. | §6.8.16 |
 | The other end's shutdown is not a failure, and only a session that was Up can fail (`ShutdownIsNotFailure`, `FailureOfUp`). | RFC 5882 §3.2, §4.2 |
 | Each change gives one event, and a session settles (`OneEvent`, `Settles`). | Internal consistency; no outside source |
 
@@ -105,6 +105,6 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - A shutdown from Down. It sends a single AdminDown, since the other end is not Up unless the path already failed.
 - The event channel, which keeps only the latest change of each neighbor, and the level reports that a reload adds.
 - Strict mode, where a timeout in Init counts as a failure too.
-- Echo, authentication, multipoint and the five-minute limit on the detection time.
+- Echo, authentication, multipoint, the clamp on how far the peer's Desired Min TX can extend our detection time, and the five-minute cap on post-removal `AdminDown` retries.
 - Interface scopes, sockets and encapsulation: a packet from the wrong interface, port or hop limit never reaches the session. The model treats packet loss as occurring after a successful send, not as a local send error.
 - Time finer than a tick, and an actor that falls behind.

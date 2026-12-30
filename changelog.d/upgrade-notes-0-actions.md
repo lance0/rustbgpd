@@ -477,6 +477,11 @@
 - If you use the shipped [dashboards and alerts](../docs/how-to/grafana.md#alert-rules),
   install the new files.
 - If `MrtDumpStale` fires, check clock synchronization.
+- Allow `other` in `bgp_notifications_received_total` (`code`, `subcode`),
+  `bgp_update_malformed_causes_total` (`type_code`) and
+  `bgp_evpn_nlri_discarded_by_type_total` (`route_type`). Replace filters
+  for reserved or unassigned numbers with `other`, except for legacy
+  Cease `6/0`. An unknown notification code sets both labels to `other`.
 - For `bgp_rib_readiness_query_wait_seconds`, replace `seam="selection_release"`
   with `seam="route_selection"`. Leave the fallback cause unchanged.
   Match `RIB route selection stalled` in `/readyz` output.

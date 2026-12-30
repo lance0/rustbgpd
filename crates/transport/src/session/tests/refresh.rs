@@ -835,6 +835,96 @@ async fn session_down_clears_all_known_sets() {
     assert_eq!(session.known_prefix_count(), 0);
 }
 
+#[tokio::test]
+async fn session_down_releases_route_table_capacity() {
+    const ROUTES: u32 = 100_000;
+    let mut session = make_test_session(65001, 65002);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    negotiated
+        .add_path_families
+        .insert((Afi::Ipv6, Safi::Unicast), AddPathMode::Receive);
+    install_test_negotiated_session(&mut session, negotiated.clone());
+    session.established_at = Some(tokio::time::Instant::now());
+
+    // Populate 100,000 plain unicast routes and verify SessionDown releases capacity.
+    let prefixes: Vec<Prefix> = (0..ROUTES)
+        .map(|i| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000u32 + i), 32)))
+        .collect();
+    for &p in &prefixes {
+        session.remember_known_path(p, 0);
+    }
+    assert!(session.known_plain_prefixes.capacity() >= ROUTES as usize);
+    session.execute_actions(vec![Action::SessionDown]).await;
+    assert_eq!(
+        session.known_plain_prefixes.capacity(),
+        0,
+        "known_plain_prefixes must release capacity on SessionDown"
+    );
+
+    // Reconnect and populate every remaining route-accounting collection, then
+    // verify SessionDown releases capacity on every one.
+    install_test_negotiated_session(&mut session, negotiated);
+    session.established_at = Some(tokio::time::Instant::now());
+    session.remember_known_path(prefixes[0], 0);
+    let v6 = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128));
+    session.remember_known_path(v6, 7);
+    session.remember_rejected_path(prefixes[0], 0);
+    session.remember_rejected_path(v6, 9);
+    session.known_flowspec.insert(rustbgpd_rib::FlowSpecKey {
+        afi: Afi::Ipv4,
+        rd: None,
+        rule: FlowSpecRule {
+            components: vec![FlowSpecComponent::DestinationPrefix(FlowSpecPrefix::V4(
+                Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
+            ))],
+        },
+    });
+    session
+        .known_evpn
+        .insert(rustbgpd_wire::EvpnRouteKey::Imet {
+            rd: RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]),
+            ethernet_tag: rustbgpd_wire::EthernetTagId(100),
+            originator_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        });
+    let bgpls = make_bgpls_route(1).key();
+    session.known_bgpls[0].insert(bgpls.clone());
+    session.known_bgpls[1].insert(bgpls);
+    let vpn_key = make_vpn_rib_route(100).key();
+    session.vpn_counts.add(Afi::Ipv4, Some(vpn_key.nlri_key));
+    session.known_vpn.insert(vpn_key);
+    let labeled_key = make_labeled_rib_route(200).key();
+    session
+        .labeled_counts
+        .add(Afi::Ipv4, Some(labeled_key.prefix));
+    session.known_labeled.insert(labeled_key);
+    session.known_rtc.insert(make_rtc_rib_route(300).key());
+    session
+        .received_eor_families
+        .insert((Afi::Ipv4, Safi::Unicast));
+    session.begin_refresh_accounting(Afi::Ipv4, Safi::Unicast);
+
+    session.execute_actions(vec![Action::SessionDown]).await;
+
+    assert_eq!(session.known_plain_prefixes.capacity(), 0);
+    assert_eq!(session.known_paths.capacity(), 0);
+    assert_eq!(session.known_prefix_refcounts.capacity(), 0);
+    assert_eq!(session.rejected_plain_prefixes.capacity(), 0);
+    assert_eq!(session.rejected_paths.capacity(), 0);
+    assert_eq!(session.rejected_prefix_refcounts.capacity(), 0);
+    assert_eq!(session.known_flowspec.capacity(), 0);
+    assert_eq!(session.known_evpn.capacity(), 0);
+    assert_eq!(session.known_bgpls[0].capacity(), 0);
+    assert_eq!(session.known_bgpls[1].capacity(), 0);
+    assert_eq!(session.known_vpn.capacity(), 0);
+    assert_eq!(session.known_labeled.capacity(), 0);
+    assert_eq!(session.known_rtc.capacity(), 0);
+    assert_eq!(session.vpn_counts.capacity(), 0);
+    assert_eq!(session.labeled_counts.capacity(), 0);
+    assert_eq!(session.received_eor_families.capacity(), 0);
+    assert_eq!(session.refresh_accounting_capacity(), 0);
+}
+
 /// `OutboundRouteUpdate::request_refresh_all_negotiated` (the RIB
 /// manager's failover-driven inbound recovery) emits a plain RFC 2918
 /// ROUTE-REFRESH request on the wire for EVERY negotiated family when

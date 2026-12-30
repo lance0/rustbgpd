@@ -26,7 +26,7 @@
     "docs/reference/grpc-method-inventory.md": ["crates/api/src/authz.rs"],
     "docs/reference/notification-registry.md": ["crates/wire/tests/notification_registry.rs"],
     "docs/reference/operations.md": ["crates/cli/src/main.rs", "crates/cli/tests/argument_errors.rs", "crates/telemetry/src/metrics.rs", "crates/telemetry/src/reason_labels.rs", "tests/grpc_failure_exit_code.rs"],
-    "docs/reference/path-attribute-registry.md": ["crates/wire/tests/path_attribute_registry.rs"],
+    "docs/reference/path-attribute-registry.md": ["crates/transport/src/session/tests/rfc_messages.rs", "crates/wire/tests/path_attribute_registry.rs"],
     "docs/reference/reload-matrix.md": ["src/config/tests/mod.rs"],
     "docs/reference/security.md": ["tests/birdwatcher_adapter_smoke.rs"],
     "docs/tutorials/quickstart.md": ["crates/cli/src/main.rs", "tests/quickstart_dynamic_neighbor.rs"],

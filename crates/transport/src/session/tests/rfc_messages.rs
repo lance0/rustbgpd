@@ -277,5 +277,96 @@ fn rfc_rule_unknown_notification_closes_silently_and_reports_cause() {
                 "expected EOF without a reply"
             );
         });
+        let samples = counter_samples(&session.metrics, "bgp_notifications_received_total");
+        let expected_code = if code == 6 { "6" } else { "other" };
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].0["code"], expected_code);
+        assert_eq!(samples[0].0["subcode"], "other");
+        assert!((samples[0].1 - 1.0).abs() < f64::EPSILON);
+    }
+}
+
+#[test]
+fn wire_metric_label_mappers_match_iana_registries() {
+    use rustbgpd_telemetry::{
+        WIRE_OTHER_LABEL, evpn_route_type_label, malformed_update_type_code_label,
+        notification_received_labels,
+    };
+
+    const ATTR_DOC: &str = include_str!("../../../../../docs/reference/path-attribute-registry.md");
+
+    // Pin all 65,536 BGP NOTIFICATION (code, subcode) pairs against
+    // rustbgpd_wire::notification::description (pinned to notification-registry.md).
+    for code in 0u8..=255 {
+        for subcode in 0u8..=255 {
+            let desc =
+                rustbgpd_wire::notification::description(NotificationCode::from_u8(code), subcode);
+            let (code_label, subcode_label) = notification_received_labels(code, subcode);
+            match desc {
+                "Unknown Error Code" => {
+                    assert_eq!(
+                        (code_label, subcode_label),
+                        (WIRE_OTHER_LABEL, WIRE_OTHER_LABEL)
+                    );
+                }
+                // Reserved today, but older speakers sent Cease without a reason.
+                "Unknown" if (code, subcode) == (6, 0) => {
+                    assert_eq!((code_label, subcode_label), ("6", "0"));
+                }
+                "Unknown" => {
+                    assert_eq!(code_label, code.to_string());
+                    assert_eq!(subcode_label, WIRE_OTHER_LABEL);
+                }
+                _ => {
+                    assert_eq!(code_label, code.to_string());
+                    assert_eq!(subcode_label, subcode.to_string());
+                }
+            }
+        }
+    }
+
+    // Pin all 256 path attribute type codes against docs/reference/path-attribute-registry.md.
+    assert_eq!(malformed_update_type_code_label(None), "none");
+    let census = ATTR_DOC
+        .split_once("<!-- registry-census:start -->")
+        .unwrap()
+        .1
+        .split_once("<!-- registry-census:end -->")
+        .unwrap()
+        .0;
+    let mut seen = [false; 256];
+    for line in census.lines().filter(|l| l.starts_with('|')).skip(2) {
+        let cells: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let code_cell = cells[0];
+        let name = cells[1];
+        let assigned = !(name == "Unassigned" || name.starts_with("Reserved"));
+        let (start, end): (u8, u8) = if let Some((a, b)) = code_cell.split_once('–') {
+            (a.parse().unwrap(), b.parse().unwrap())
+        } else if let Some((a, b)) = code_cell.split_once('-') {
+            (a.parse().unwrap(), b.parse().unwrap())
+        } else {
+            let v = code_cell.parse().unwrap();
+            (v, v)
+        };
+        for code in start..=end {
+            seen[usize::from(code)] = true;
+            let got = malformed_update_type_code_label(Some(code));
+            if assigned {
+                assert_eq!(got, code.to_string(), "code {code} ({name})");
+            } else {
+                assert_eq!(got, WIRE_OTHER_LABEL, "code {code} ({name})");
+            }
+        }
+    }
+    assert!(seen.iter().all(|&b| b), "census must cover 0..=255");
+
+    // Pin EVPN route types 0..=255 (IANA assigned: 1..=11).
+    for route_type in 0u8..=255 {
+        let got = evpn_route_type_label(route_type);
+        if (1..=11).contains(&route_type) {
+            assert_eq!(got, route_type.to_string());
+        } else {
+            assert_eq!(got, WIRE_OTHER_LABEL);
+        }
     }
 }

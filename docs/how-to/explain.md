@@ -352,6 +352,10 @@ size retention is **partial-table**: if a peer announces more than 4096
 distinct prefixes, a query for an older prefix may return `evicted`
 instead of a decision. The answer ends with the session's eviction count
 and `cache_size`.
+Once the session runs out of space to remember evicted keys, even a prefix
+the peer never sent returns `evicted` instead of `not_seen` until reset.
+Without `--path-id`, the list can then omit evicted paths. If no path matches,
+an `evicted` result with path ID 0 does not mean the peer sent path 0.
 `cache_size` is not a byte limit. The default cache measured about 370 B
 per entry including the index with one prefix, four ASNs, four communities
 and no edits per UPDATE. With one prefix per near-full UPDATE, community
@@ -360,8 +364,9 @@ or 268 MB for Extended Messages. Batching prefixes shares the communities
 and AS path within an UPDATE. Consecutive identical policy edits also
 share storage; different results can each retain a full removal list.
 Add about 19 B per evicted key (27–34 B
-with a nonzero Add-Path identifier), capped at 2,097,152 keys per session
-(about 38 MB, or up to about 72 MB for nonzero Add-Path identifiers).
+with a nonzero Add-Path identifier), capped at `min(4 × cache_size, 2,097,152)`
+keys per session (about 310–550 KB at the default `cache_size = 4096`, up to
+about 38–72 MB at the 2,097,152 ceiling).
 The `cache_size` ceiling is 2,097,152, and zero acts as one. Raise it
 toward a peer's retained decision count when you need fuller answers.
 Details:

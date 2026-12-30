@@ -23,7 +23,7 @@ async fn explain_command_rejects_oversized_all_path_answer() {
         false,
     );
     session.import_decision_cache =
-        super::import_decision_cache::ImportDecisionCache::with_capacity(1);
+        super::import_decision_cache::ImportDecisionCache::with_capacity(1024);
     let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
     let decision = CachedDecision {
         outcome: CachedOutcome::Permit,

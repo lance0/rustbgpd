@@ -148,7 +148,11 @@ interval, the remote's current RequiredMinRx) with the normal §6.8.7 jitter
 and are capped at the window end, forming a short bounded burst of about
 DetectMult packets. If that window is no longer than one retry interval (for
 example DetectMult 1), it is extended to two retry intervals so at least one
-retry fits before expiry. This is deliberate: AdminDown advertises
+retry fits before expiry, subject to a five-minute cap. For longer detection
+windows we deliberately stop short of the §6.8.16 SHOULD to avoid keeping
+removed sessions for days. If even the first jittered retry would reach or
+exceed the deadline, only the immediate send is attempted.
+The retry cadence uses the old interval because AdminDown advertises
 DesiredMinTx 1 s under §6.8.3, but the remote's detection timer still runs on
 our last transmitted advertisement, so a 1 s cadence could miss a short remote
 window. A remote RequiredMinRx of 0 stops our Tx timer (§6.8.7), so removal
