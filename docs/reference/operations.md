@@ -2419,6 +2419,10 @@ its last accepted data stays, and it reconnects to ask for a full table. See
 [record limits](configuration.md#record-limits); each refusal increments
 `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` and `rbgp doctor`
 flags the cache with the limit name.
+The refusal counter counts sessions, not records. After each update the
+limits count distinct VRPs and current ASPA providers per cache, not the
+history of announcements. Check for queued transfers and allow room for
+the old and new tables together during a full refresh.
 
 The client also refuses an incremental update with a malformed or unexpected
 PDU. It logs `RTR incremental update refused; asking for a full table next and

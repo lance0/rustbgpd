@@ -3394,7 +3394,7 @@ impl BgpMetrics {
         let rpki_rtr_record_limit_refusals = IntCounterVec::new(
             Opts::new(
                 "bgp_rpki_rtr_record_limit_refusals_total",
-                "Times this cache's RTR session was refused for exceeding a configured RPKI record limit; limit is per_cache (max_records_per_cache) or total (max_records_total); the cache keeps its last accepted data and the next connection asks for a full table with a Reset Query",
+                "RTR refusals when retained records and pending transfers exceed a limit: per_cache (max_records_per_cache) or total (max_records_total). Applied updates count distinct VRPs and current ASPA providers per cache. The cache keeps its last accepted data and retries with a Reset Query",
             ),
             &["cache", "limit"],
         )

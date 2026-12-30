@@ -111,6 +111,8 @@ struct ServerVrpTable {
     entries: HashSet<VrpEntry>,
     v4_count: usize,
     v6_count: usize,
+    /// Provider entries in this cache's ASPA map, not merged customers.
+    providers: usize,
     /// Record-budget charge for this cache's VRP and ASPA data, released
     /// when the table is replaced or removed.
     charge: Option<Reservation>,
@@ -150,6 +152,13 @@ impl ServerVrpTable {
             std::net::IpAddr::V6(_) => self.v6_count -= 1,
         }
         true
+    }
+
+    fn announce_aspa(&mut self, aspas: &mut HashMap<u32, Vec<u32>>, record: AspaRecord) {
+        self.providers += record.provider_asns.len().max(1);
+        if let Some(old) = aspas.insert(record.customer_asn, record.provider_asns) {
+            self.providers -= old.len().max(1);
+        }
     }
 
     fn iter(&self) -> impl Iterator<Item = &VrpEntry> {
@@ -1125,13 +1134,13 @@ impl VrpManager {
                     aspa = aspa_records.len(),
                     "full table from cache"
                 );
-                let vrps = ServerVrpTable::from_entries(entries);
+                let mut vrps = ServerVrpTable::from_entries(entries);
                 // Later PDUs for the same customer ASN replace earlier
                 // ones within a full table (8210bis replacement semantics).
-                let aspas: HashMap<u32, Vec<u32>> = aspa_records
-                    .into_iter()
-                    .map(|r| (r.customer_asn, r.provider_asns))
-                    .collect();
+                let mut aspas = HashMap::with_capacity(aspa_records.len());
+                for record in aspa_records {
+                    vrps.announce_aspa(&mut aspas, record);
+                }
                 // A table that replaces this cache's previous one changes
                 // the merged table by exactly the entries the two differ in
                 // that no other cache holds (only this cache's set changes,
@@ -1187,6 +1196,7 @@ impl VrpManager {
                         entries: old.entries.clone(),
                         v4_count: old.v4_count,
                         v6_count: old.v6_count,
+                        providers: old.providers,
                         charge: None,
                         expires_at: None,
                     });
@@ -1213,10 +1223,12 @@ impl VrpManager {
                     .map(|record| record.customer_asn)
                     .collect();
                 for w in &aspa_withdrawn {
-                    aspa_table.remove(&w.customer_asn);
+                    if let Some(old) = aspa_table.remove(&w.customer_asn) {
+                        table.providers -= old.len().max(1);
+                    }
                 }
                 for a in aspa_announced {
-                    aspa_table.insert(a.customer_asn, a.provider_asns);
+                    table.announce_aspa(&mut aspa_table, a);
                 }
                 (
                     server,
@@ -1269,15 +1281,14 @@ impl VrpManager {
     fn accept(
         table: &mut ServerVrpTable,
         state: Option<&mut InternalCacheState>,
-        mut accepted: Accepted,
+        accepted: Accepted,
     ) {
-        // The delta's withdrawals are applied; only its announcements
-        // stay charged with the table.
-        accepted.charge.release_withdrawn();
-        match &mut table.charge {
-            Some(held) => held.absorb(accepted.charge),
-            held => *held = Some(accepted.charge),
+        let mut charge = accepted.charge;
+        if let Some(old) = table.charge.take() {
+            charge.absorb(old);
         }
+        charge.retain(table.entries.len() + table.providers);
+        table.charge = Some(charge);
         table.expires_at = Some(accepted.expires_at);
         if let Some(state) = state {
             state.accepted = Some(accepted.metadata);
@@ -1300,6 +1311,15 @@ impl VrpManager {
             accepted,
         } = staged;
         let mut resynchronized = None;
+        // Drop the replaced sets before returning any of their budget.
+        match aspas {
+            Some(table) => {
+                self.server_aspa_tables.insert(server, table);
+            }
+            None => {
+                self.server_aspa_tables.remove(&server);
+            }
+        }
         match vrps {
             Some(mut table) => {
                 if incremental && let Some(old) = self.server_tables.get_mut(&server) {
@@ -1308,30 +1328,26 @@ impl VrpManager {
                     table.charge = old.charge.take();
                     table.expires_at = old.expires_at;
                 }
+                let table = self
+                    .server_tables
+                    .entry(server)
+                    .insert_entry(table)
+                    .into_mut();
                 // Every data update arrives with its acceptance; only a
                 // removal is staged without one.
                 if let Some(accepted) = accepted {
                     Self::accept(
-                        &mut table,
+                        table,
                         self.cache_inventory.states.get_mut(&server),
                         accepted,
                     );
                 }
-                self.server_tables.insert(server, table);
                 if !incremental && self.cache_inventory.resync_pending.remove(&server) {
                     resynchronized = Some(server);
                 }
             }
             None => {
                 self.server_tables.remove(&server);
-            }
-        }
-        match aspas {
-            Some(table) => {
-                self.server_aspa_tables.insert(server, table);
-            }
-            None => {
-                self.server_aspa_tables.remove(&server);
             }
         }
         if let Some(vrps) = &update.vrps {
@@ -1459,6 +1475,9 @@ fn canonical_update(update: VrpUpdate) -> VrpUpdate {
 }
 
 #[cfg(test)]
+mod budget_history;
+
+#[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex};
@@ -1563,14 +1582,16 @@ mod tests {
         }
     }
 
-    /// A zero charge on one unlimited budget shared by these tests, so a
-    /// table's charges can be merged.
+    /// Reserve room for any of the small synthetic fixtures. Acceptance
+    /// trims the reservation to the records in the fixture.
     fn test_charge() -> Reservation {
         static BUDGET: std::sync::OnceLock<Arc<crate::rtr_client::RecordBudget>> =
             std::sync::OnceLock::new();
-        Reservation::new(Arc::clone(
+        Reservation::charged(
             BUDGET.get_or_init(|| crate::rtr_client::RecordBudget::new(usize::MAX)),
-        ))
+            1000,
+            0,
+        )
     }
 
     fn server1() -> SocketAddr {
@@ -2551,13 +2572,13 @@ mod tests {
     #[tokio::test]
     async fn table_charge_is_released_when_the_data_is_replaced_or_removed() {
         let budget = crate::rtr_client::RecordBudget::new(10);
-        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
         let (attachment, _updates, _queries) = CacheInventoryAttachment::new([server1()]);
         let mut mgr = VrpManager::new(attachment, rib_tx);
-        let full = |records| EnhancedVrpUpdate::Full {
-            charge: Reservation::charged(&budget, records, 0),
+        let full = |records: u8| EnhancedVrpUpdate::Full {
+            charge: Reservation::charged(&budget, records.into(), 0),
             server: server1(),
-            entries: vec![entry(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64_496)],
+            entries: (0..records).map(host).collect(),
             aspa_records: vec![],
             version: 2,
             session_id: 7,
@@ -2568,6 +2589,7 @@ mod tests {
 
         mgr.handle_enhanced_update(full(3)).await;
         assert_eq!(budget.used(), 3);
+        let slow_reader = rib_rx.recv().await.unwrap().vrps.unwrap().table;
         let replacement = full(2);
         assert_eq!(
             budget.used(),
@@ -2605,6 +2627,7 @@ mod tests {
         })
         .await;
         assert_eq!(budget.used(), 0, "a flush released the cache's charge");
+        assert!(covers(&slow_reader, 2), "the old snapshot remains usable");
     }
 
     #[tokio::test]
@@ -2956,7 +2979,7 @@ mod tests {
                     customer_asn: u32::from(hosts[0]),
                     provider_asns: vec![64_500],
                 }],
-                charge: Reservation::charged(&self.budget, hosts.len(), 0),
+                charge: Reservation::charged(&self.budget, hosts.len() + 1, 0),
                 version: 2,
                 session_id: 7,
                 serial: 100,
@@ -3219,7 +3242,7 @@ mod tests {
             assert!(!f.mgr.server_tables.contains_key(&server1()));
             assert!(!f.mgr.server_aspa_tables.contains_key(&server1()));
             assert!(f.mgr.cache_list().rows[0].accepted.is_none());
-            assert_eq!(f.budget.used(), 2, "the removed table's charge is released");
+            assert_eq!(f.budget.used(), 3, "the removed table's charge is released");
             assert_eq!(f.faults.load(Ordering::SeqCst), 1);
             // The client that sent the removal has no epoch left, so no
             // resync is asked of it.
@@ -3321,14 +3344,14 @@ mod tests {
         let lost = f.delta(server1(), 3, 1);
         f.mgr.receive(lost).await;
         assert_eq!(f.pending(), [server1()]);
-        assert_eq!(f.budget.used(), 4);
+        assert_eq!(f.budget.used(), 6);
 
         let new_expiry = TokioInstant::now() + Duration::from_secs(500);
         let identical = EnhancedVrpUpdate::Full {
             server: server1(),
             entries: vec![host(1), host(9)],
             aspa_records: vec![aspa(1, &[64_500])],
-            charge: Reservation::charged(&f.budget, 2, 0),
+            charge: Reservation::charged(&f.budget, 3, 0),
             version: 2,
             session_id: 7,
             serial: 200,
@@ -3343,7 +3366,7 @@ mod tests {
         );
         assert!(f.rib_rx.try_recv().is_err());
         assert_eq!(f.mgr.server_tables[&server1()].expires_at, Some(new_expiry));
-        assert_eq!(f.budget.used(), 4);
+        assert_eq!(f.budget.used(), 6);
         let accepted = f
             .mgr
             .cache_list()
