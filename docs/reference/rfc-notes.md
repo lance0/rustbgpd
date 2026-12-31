@@ -1327,6 +1327,9 @@ Membership is not authorization to receive the matching routes.
   Target bits, so it also covers every Route Target. A longer partial prefix
   compares every covered Route Target bit. Lengths 1–31 cannot cover the
   origin-AS field and are rejected as malformed on decode.
+- Trailing padding bits in the final octet past the prefix length are
+  ignored on decode and masked out of the stored membership (RFC 2858 §4).
+  Encoding still rejects a membership with those bits set.
 - For a peer that negotiated RT-Constrain, the default `/0` admits any
   VPN or EVPN route through the membership filter, even a route with no
   Route Target. Every other membership, including `/32`, needs a matching

@@ -47,7 +47,7 @@ release's API, decode-acceptance and encode-behavior changes are in the
 | 4364 / 4659 | VPNv4/VPNv6 labeled NLRI substrate: label-stack + RD + IPv4/IPv6 prefix encode/decode. No daemon AFI/SAFI negotiation or RIB support by itself |
 | 4456 | Route reflector: ORIGINATOR_ID, CLUSTER_LIST |
 | 4486 | NOTIFICATION subcodes: Cease subcode constants, and `notification::description` labels for registered and deprecated code/subcode pairs, with explicit fallbacks for reserved or unassigned values |
-| 4684 | Route Target Constrain (RTC) NLRI codec (SAFI 132): `RtcNlri` encode/decode inside `MP_REACH_NLRI` / `MP_UNREACH_NLRI` with default-route and prefix-bit bounds, plus `RtcNlri::matches` membership matching over the Route Target bits after the origin-AS field (§4, §6; a /32 membership covers every two-part Route Target extended community). Capability negotiation and RT-filtered distribution live in the daemon, which also applies membership to EVPN ES-Import RTs (RFC 7432 §7.6) |
+| 4684 | Route Target Constrain (RTC) NLRI codec (SAFI 132): `RtcNlri` encode/decode inside `MP_REACH_NLRI` / `MP_UNREACH_NLRI` with default-route and prefix-bit bounds, trailing padding ignored and masked on decode (RFC 2858 §4), plus `RtcNlri::matches` membership matching over the Route Target bits after the origin-AS field (§4, §6; a /32 membership covers every two-part Route Target extended community). Capability negotiation and RT-filtered distribution live in the daemon, which also applies membership to EVPN ES-Import RTs (RFC 7432 §7.6) |
 | 4724 | Graceful restart capability |
 | 4760 | MP-BGP: `MP_REACH_NLRI` / `MP_UNREACH_NLRI` |
 | 5291 | Outbound Route Filtering (ORF) capability (code 3) + ORF-carrying Route Refresh |
@@ -341,9 +341,10 @@ cargo run -p rustbgpd-wire --features tokio-codec --example tokio_codec
 - **`rtc` module** — Route Target Constrain NLRI codec (SAFI 132, RFC 4684):
   `RtcNlri` / `RTC_SAFI` / `RTC_MAX_PREFIX_BITS` /
   `RTC_MIN_NON_DEFAULT_PREFIX_BITS`, `decode_rtc_nlri` / `encode_rtc_nlri`
-  with default-route and prefix-bit bounds, and `RtcNlri::matches` for
-  RFC 4684 §6 membership matching over two-part Route Target extended
-  communities (the daemon adds RFC 7432 §7.6 ES-Import RT handling)
+  with default-route and prefix-bit bounds, trailing padding masked on decode
+  (RFC 2858 §4), and `RtcNlri::matches` for RFC 4684 §6 membership matching
+  over two-part Route Target extended communities (the daemon adds RFC 7432
+  §7.6 ES-Import RT handling)
 - **`mrt` module** — `decode_table_dump_v2_mp_reach_next_hop`, the RFC 6396
   §4.3.4 `TABLE_DUMP_V2` RIB-entry `MP_REACH_NLRI` next-hop decoder (reduced
   and full RFC 4760 forms; returns the next hop plus the RFC 2545 link-local
