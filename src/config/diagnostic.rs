@@ -1986,6 +1986,24 @@ log_format = \"json\"
     }
 
     #[test]
+    fn spanless_source_parse_error_fallback_redacts_secret_values() {
+        use serde::de::Error as _;
+        let err =
+            toml::de::Error::custom("invalid value: string \"S3CR3T-KEY\", expected a TCP-AO key");
+        assert!(err.span().is_none(), "synthetic error has no span");
+        let rendered = super::super::Config::format_toml_parse_error(
+            "",
+            "config.toml",
+            err,
+            crate::config::ErrorText::Source,
+        );
+        assert!(
+            !rendered.contains("S3CR3T-KEY"),
+            "spanless ErrorText::Source fallback leaked secret: {rendered}"
+        );
+    }
+
+    #[test]
     fn a_parse_error_names_only_the_table_at_fault() {
         let mut wrong = Vec::new();
         let missing_router_id = "^ missing field `router_id` in [global]; \

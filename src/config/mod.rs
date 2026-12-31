@@ -794,6 +794,29 @@ impl Config {
         .map_err(RetainedConfigLoadError::into_string)
     }
 
+    fn format_toml_parse_error(
+        content: &str,
+        source_name: &str,
+        e: toml::de::Error,
+        error_text: ErrorText,
+    ) -> String {
+        match error_text {
+            ErrorText::Source => {
+                let error = ConfigError::Parse(e.clone());
+                diagnostic::render_diagnostic(content, source_name, &error).unwrap_or_else(|| {
+                    format!(
+                        "error: {source_name}: {}",
+                        diagnostic::toml_error_summary(content, &e)
+                    )
+                })
+            }
+            ErrorText::Summary => diagnostic::toml_error_summary(content, &e),
+            ErrorText::Located => {
+                diagnostic::render_location(content, source_name, &ConfigError::Parse(e))
+            }
+        }
+    }
+
     fn parse_toml_source(
         content: &str,
         source_name: &str,
@@ -810,17 +833,12 @@ impl Config {
                     ErrorText::Located => format!("{source_name}: {migration}"),
                 });
             }
-            RetainedConfigLoadError::InvalidConfig(match error_text {
-                ErrorText::Source => {
-                    let error = ConfigError::Parse(e.clone());
-                    diagnostic::render_diagnostic(content, source_name, &error)
-                        .unwrap_or_else(|| format!("error: {source_name}: {e}"))
-                }
-                ErrorText::Summary => diagnostic::toml_error_summary(content, &e),
-                ErrorText::Located => {
-                    diagnostic::render_location(content, source_name, &ConfigError::Parse(e))
-                }
-            })
+            RetainedConfigLoadError::InvalidConfig(Self::format_toml_parse_error(
+                content,
+                source_name,
+                e,
+                error_text,
+            ))
         })
     }
 
