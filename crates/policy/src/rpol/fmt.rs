@@ -425,6 +425,7 @@ fn is_starter(children: &[Node<'_>], i: usize, ctx: Ctx, prev: Tok, expr_head: b
             _ => false,
         },
         Ctx::Body => match kind {
+            Tok::ApplyKw => peek_kind(children, i, 1) != Some(Tok::LParen),
             Tok::IfKw
             | Tok::SetKw
             | Tok::AddKw
