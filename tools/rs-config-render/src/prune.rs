@@ -148,6 +148,11 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
         }
     })?;
     let generations_dir = options.state_dir.join(GENERATIONS);
+    match fs::symlink_metadata(&generations_dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(Error::Refused(GENERATIONS_UNREADABLE)),
+    }
     let mut generations: BTreeMap<String, SystemTime> = BTreeMap::new();
     // Staging leftovers (`.<digest>.<pid>.<nanos>`): a generation copy or a
     // prune removal that failed midway. Never a generation; swept by `--apply`.
