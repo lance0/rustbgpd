@@ -1925,6 +1925,10 @@ impl RibManager {
         // the ranked multipath top-N — the single-best (path_id 0) diff
         // below would not describe it, so the diff is skipped with a
         // pointer at the per-candidate view.
+        let local_source_matches = |id| {
+            rib_out.and_then(|out| out.local_export_source(&prefix, id))
+                == crate::adj_rib_out::LocalExportSource::from_route(best)
+        };
         if let Some(source) = source {
             let existing = rib_out.and_then(|out| out.get(&prefix, explain.path_id));
             let source_matches = source.peer == LOCAL_PEER
@@ -1933,6 +1937,7 @@ impl RibManager {
                     out.received_export_source(&prefix, explain.path_id) == source.path_id
                 });
             let in_sync = source_matches
+                && local_source_matches(explain.path_id)
                 && existing.is_some_and(|existing| {
                     unicast_routes_equal_for_profile(
                         existing,
@@ -2010,16 +2015,17 @@ impl RibManager {
             // Compare the exact same post-control form as the selected-source walk.
             post_policy_candidate.path_id = 0;
             let existing = rib_out.and_then(|out| out.get(&prefix, 0));
-            let in_sync = existing.is_some_and(|existing| {
-                unicast_routes_equal_for_profile(
-                    existing,
-                    rib_out.and_then(|out| out.next_hop_override(&prefix, 0)),
-                    &post_policy_candidate,
-                    post_policy_action.as_ref(),
-                    target_is_ebgp,
-                    snapshot,
-                )
-            });
+            let in_sync = local_source_matches(0)
+                && existing.is_some_and(|existing| {
+                    unicast_routes_equal_for_profile(
+                        existing,
+                        rib_out.and_then(|out| out.next_hop_override(&prefix, 0)),
+                        &post_policy_candidate,
+                        post_policy_action.as_ref(),
+                        target_is_ebgp,
+                        snapshot,
+                    )
+                });
             explain.already_advertised = in_sync;
             if in_sync {
                 gate(
