@@ -3399,8 +3399,10 @@ async fn commit_apply_family(
 /// outbound prefix maximum (ADR-0113). Kept out of the async body so the
 /// parsed candidate never sits in the transaction future.
 fn confirmed_apply_loosens_outbound_limits(rollback: &Config, candidate_toml: &str) -> bool {
-    toml::from_str::<Config>(candidate_toml)
-        .is_ok_and(|candidate| crate::config::outbound_prefix_limits_loosen(rollback, &candidate))
+    toml::from_str::<Config>(candidate_toml).is_ok_and(|mut candidate| {
+        candidate.canonicalize_neighbor_addresses();
+        crate::config::outbound_prefix_limits_loosen(rollback, &candidate)
+    })
 }
 
 /// Preflight the candidate's outbound prefix maxima and hold them inactive.
