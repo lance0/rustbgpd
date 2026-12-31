@@ -269,6 +269,9 @@ impl Rig {
         command.args(args).output().unwrap()
     }
     fn activate_cli(&self, candidate: &Path, initial: bool, limit_zero: bool) -> Output {
+        self.output(&self.activate_args(candidate, initial), limit_zero)
+    }
+    fn activate_args(&self, candidate: &Path, initial: bool) -> Vec<String> {
         let mut args = vec![
             "activate".into(), "--candidate".into(), candidate.display().to_string(),
             "--check-with".into(), self.checker.display().to_string(),
@@ -280,7 +283,7 @@ impl Rig {
         if initial {
             args.push("--initial".into());
         }
-        self.output(&args, limit_zero)
+        args
     }
     fn status_cli(&self) -> (i32, BTreeMap<String, String>, String) {
         let before = snapshot(&self.root);
@@ -575,6 +578,21 @@ fn dangling_lock_symlinks_are_refused_without_creating_target() {
             }
         }
     }
+}
+
+#[test]
+fn a_new_lock_with_write_permission_masked_out_refuses_before_fencing() {
+    let _guard = guard();
+    let rig = Rig::new();
+    fs::remove_file(rig.path(HOST_LOCK)).unwrap();
+    let out = Command::new("/bin/sh")
+        .args(["-c", "umask 0277; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_rs-config-render"))
+        .args(rig.activate_args(&rig.root.join("absent"), false))
+        .output()
+        .unwrap();
+    failed(&out, 2, &[HOST_LOCK], "masked host lock");
+    assert!(!rig.path(FENCE).exists());
 }
 
 #[test]
