@@ -758,7 +758,9 @@ fn field_form(line: &str, name: &str) -> bool {
         let end = start + name.len();
         let rest = &line[end..];
         let rest = rest
-            .strip_prefix('"')
+            .strip_prefix("\\\"")
+            .or_else(|| rest.strip_prefix("\\'"))
+            .or_else(|| rest.strip_prefix('"'))
             .or_else(|| rest.strip_prefix('\''))
             .unwrap_or(rest);
         if before_ok && rest.trim_start().starts_with([':', '=']) {
@@ -8276,6 +8278,18 @@ address = "192.0.2.1"
         assert_eq!(
             redact_text(tail),
             "[REDACTED]\n[REDACTED]\n[REDACTED]\nafter"
+        );
+    }
+
+    #[test]
+    fn redact_text_hides_json_escaped_auth_and_private_key_fields() {
+        let input = "log line {\"message\":\"{\\\"authorization\\\": \\\"Basic dXNlcjpwYXNz\\\"}\"}\n\
+                     log line {\"message\":\"{\\\"private_key\\\": \\\"S3CR3T\\\"}\"}\n\
+                     log line {\"message\":\"{\\\"note\\\": \\\"missing authorization metadata and private_key explanation\\\"}\"}";
+        assert_eq!(
+            redact_text(input),
+            "[REDACTED]\n[REDACTED]\n\
+             log line {\"message\":\"{\\\"note\\\": \\\"missing authorization metadata and private_key explanation\\\"}\"}"
         );
     }
 
