@@ -839,6 +839,101 @@ async fn owned_peer_group_reshape_reports_ambiguous_rollback_failure() {
     assert_eq!(mgr.peers[&key(a2)].hold_time, Some(45));
 }
 
+#[tokio::test]
+async fn sequential_group_reshape_keeps_the_just_rotated_keyring() {
+    use rustbgpd_transport::{TcpAoListenerKey, TcpAoListenerOwnerKind, TcpAoRotationOperation};
+    let mut old = load_test_config(EDGE_GROUP_TOML);
+    old.neighbors.truncate(1);
+    let first = crate::config::TcpAoConfig {
+        key: "first".into(),
+        send_id: 7,
+        recv_id: 9,
+        algorithm: "hmac(sha256)".into(),
+        preferred: true,
+        deprecated: false,
+    };
+    old.neighbors[0].tcp_ao = Some(first.clone().into());
+    old.validate().unwrap();
+    let mut next = old.clone();
+    next.neighbors[0]
+        .tcp_ao
+        .as_mut()
+        .unwrap()
+        .0
+        .push(crate::config::TcpAoConfig {
+            key: "second".into(),
+            send_id: 8,
+            recv_id: 10,
+            preferred: false,
+            ..first
+        });
+    next.peer_groups.get_mut("edge").unwrap().hold_time = Some(120);
+    next.validate().unwrap();
+    assert!(crate::reload::tcp_ao_live_rotation_candidate(&old, &next));
+    let addr = "10.0.0.2".parse::<IpAddr>().unwrap();
+    let peer = key(addr);
+    let ring = |cfg: &Config| {
+        crate::config::transport_tcp_ao_keyring(cfg.neighbors[0].tcp_ao.as_ref().unwrap())
+    };
+    let listener = |cfg: &Config| TcpAoListenerKey {
+        owner: TcpAoListenerOwnerKind::Static,
+        peer: addr,
+        prefix_len: 32,
+        config: ring(cfg),
+    };
+    let mut mgr = peer_group_reshape_manager(old.clone());
+    let resolved = old
+        .resolved_neighbors()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    mgr.add_peer_with_admin_state(
+        PeerManager::peer_manager_config_from_resolved(resolved, false),
+        false,
+    )
+    .await
+    .unwrap();
+    let before = mgr.peers[&peer].session_id();
+    let generation = mgr.tcp_ao_generation.next().unwrap();
+    let (reply, rx) = oneshot::channel();
+    let _ = Box::pin(
+        mgr.dispatch_command(PeerManagerCommand::ApplyTcpAoRotation {
+            generation,
+            operation: TcpAoRotationOperation::AddOnly,
+            current_listener_keys: vec![listener(&old)],
+            listener_keys: vec![listener(&next)],
+            current_static_keyrings: vec![(peer.clone(), ring(&old))],
+            static_keyrings: vec![(peer.clone(), ring(&next))],
+            reply,
+        }),
+    )
+    .await;
+    rx.await.unwrap().unwrap();
+    assert_eq!(mgr.peers[&peer].transport_config.tcp_ao, Some(ring(&next)));
+    // Before the final snapshot, only the keyring has changed.
+    assert_eq!(mgr.current_config.peer_groups["edge"].hold_time, Some(90));
+    let (reply, rx) = oneshot::channel();
+    let _ = Box::pin(
+        mgr.dispatch_command(PeerManagerCommand::SequentialSetPeerGroup {
+            name: "edge".into(),
+            definition: Box::new(edge_group_definition(Some(120))),
+            reply,
+        }),
+    )
+    .await;
+    let outcome = rx.await.unwrap();
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    let after = &mgr.peers[&peer];
+    assert_ne!(after.session_id(), before);
+    assert_eq!(after.hold_time, Some(120));
+    assert_eq!(after.transport_config.tcp_ao, Some(ring(&next)));
+    assert_eq!(after.tcp_ao_rotation.applied, generation);
+}
+
 /// ADR-0081 decision 2: a member whose resolved next config changes TCP-AO
 /// is rejected by the primitive's preflight with `RestartRequired` BEFORE
 /// any session is bounced — no delete/re-add, no partial apply.

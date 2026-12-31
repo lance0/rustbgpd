@@ -10111,7 +10111,16 @@ impl PeerManager {
                     ));
                 }
             };
-            targets.push(Self::peer_manager_config_from_resolved(resolved, false));
+            let mut target = Self::peer_manager_config_from_resolved(resolved, false);
+            // Sequential SIGHUP rotates static keys before the group step,
+            // but publishes the full neighbor records after it. A group edit
+            // cannot change the static ring. Keep the one already committed.
+            if listener_converged && target.tcp_ao.is_some() {
+                target
+                    .tcp_ao
+                    .clone_from(&self.peers[&peer_key].transport_config.tcp_ao);
+            }
+            targets.push(target);
         }
 
         // Interface-only members that will not rebind (ADR-0142) and dynamic
