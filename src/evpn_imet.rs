@@ -942,6 +942,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn imet_admission_and_reply_share_one_deadline() {
+        use tokio::time::{Duration, Instant, advance};
+
+        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(1);
+        let slot = rib_tx.reserve().await.unwrap();
+        let mut controller = EvpnImetController::new();
+        let start = Instant::now();
+        let (outcome, _held_reply) = tokio::join!(
+            biased;
+            controller.originate_instance(local_instance(100), &rib_tx),
+            async {
+                advance(Duration::from_secs(4)).await;
+                drop(slot);
+                let Some(RibUpdate::InjectEvpn { reply, .. }) = rib_rx.recv().await else {
+                    panic!("expected IMET inject");
+                };
+                assert_eq!(start.elapsed(), Duration::from_secs(4));
+                reply
+            }
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        let ImetOriginateOutcome::RibUnavailable { key } = outcome else {
+            panic!("expected ack timeout, got {outcome:?}");
+        };
+        assert_eq!(controller.originated_key(vni(100)), Some(key));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn full_rib_queue_releases_imet_lock() {
         let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(1);
         let _slot = rib_tx.reserve().await.unwrap();
