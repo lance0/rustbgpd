@@ -60,7 +60,7 @@ pub struct InterfaceAddress {
 /// One interface's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkState {
-    /// Interface name (operator output only).
+    /// Primary interface name.
     pub name: String,
     /// Alternative names, which the kernel looks up like `name`.
     pub altnames: Vec<String>,
@@ -119,8 +119,8 @@ impl LinkState {
 }
 
 impl LinkSnapshot {
-    /// The current index of the interface named `name`, when the snapshot is
-    /// valid and has one.
+    /// The current index in a valid snapshot. Prefer an exact primary name
+    /// over an alternative while the monitor catches up with a name transfer.
     #[must_use]
     pub fn ifindex_of(&self, name: &str) -> Option<u32> {
         if !self.valid {
@@ -129,6 +129,11 @@ impl LinkSnapshot {
         self.links
             .iter()
             .find_map(|(ifindex, link)| (link.name == name).then_some(*ifindex))
+            .or_else(|| {
+                self.links
+                    .iter()
+                    .find_map(|(ifindex, link)| link.answers_to(name).then_some(*ifindex))
+            })
     }
 
     /// The interface that directly carries `local` → `peer`: for a link-local
@@ -484,6 +489,33 @@ mod tests {
         links.links.get_mut(&4).unwrap().altnames.clear();
         tx.send_replace(Arc::new(links));
         assert!(feed.scope_reassigned("enp1s0", 4));
+    }
+
+    #[test]
+    fn snapshot_resolves_altnames_but_prefers_an_exact_primary() {
+        let mut links = snapshot(true, true, &[]);
+        links
+            .links
+            .get_mut(&4)
+            .unwrap()
+            .altnames
+            .push("swp1".into());
+        assert_eq!(links.ifindex_of("swp1"), Some(4));
+        assert_eq!(links.ifindex_of("eth0"), Some(4));
+        assert_eq!(links.ifindex_of("swp2"), None);
+        // A primary with a higher index wins even in a mixed snapshot.
+        links.links.insert(
+            7,
+            LinkState {
+                name: "swp1".into(),
+                altnames: Vec::new(),
+                admin_up: false,
+                lower_up: false,
+            },
+        );
+        assert_eq!(links.ifindex_of("swp1"), Some(7));
+        links.valid = false;
+        assert_eq!(links.ifindex_of("swp1"), None);
     }
 
     #[test]

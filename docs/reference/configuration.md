@@ -1913,10 +1913,12 @@ See the [wire formats and limits](rfc-notes.md#link-local-next-hop-capability--d
   moves or cancels it. While no address is bound, setting `admin_down` and
   clearing it again keeps an operator disable, which it would end on a bound
   neighbor.
-- **One per interface.** Each interface has at most one interface-only
-  neighbor, and none if it already has a static link-local neighbor. The name
-  must be one that Linux allows: 1–15 bytes, not `.` or `..`, without `/`, `:`
-  or whitespace.
+- **One per interface.** Use only one name per port, including static
+  link-local entries. Validation compares names, not interface indexes.
+  Aliases can select the wrong neighbor. The primary Linux name or an
+  alternative name (`altname`) must be 1–15 bytes, not `.` or `..`, without `/`,
+  `:` or whitespace. Discovery follows the configured name across primary
+  renames. Moving that name to another port ends the old session.
 - **BFD.** Single-hop BFD (`bfd = { profile = "..." }`, own or inherited) runs
   on the learned endpoint: binding an address creates the session to it on
   the interface, a new address or a recreated interface replaces it, and

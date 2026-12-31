@@ -792,13 +792,19 @@ mod netns {
     /// A veth pair with only the fixed link-local addresses (no EUI-64, no
     /// DAD), so the assertions can name them.
     fn create_veth(a: &Netns, b: &Netns) {
-        run(&["link", "add", IF_A, "type", "veth", "peer", "name", IF_B]);
-        for (ns, ifname, addr) in [(a, IF_A, "fe80::a/64"), (b, IF_B, "fe80::b/64")] {
+        // A uses an alternative name throughout discovery, B a primary.
+        run(&[
+            "link", "add", "port-a", "type", "veth", "peer", "name", IF_B,
+        ]);
+        for (ns, ifname, addr) in [(a, "port-a", "fe80::a/64"), (b, IF_B, "fe80::b/64")] {
             run(&["link", "set", ifname, "netns", &ns.0]);
             run(&["-n", &ns.0, "link", "set", ifname, "addrgenmode", "none"]);
             run(&["-n", &ns.0, "addr", "add", addr, "dev", ifname, "nodad"]);
             run(&["-n", &ns.0, "link", "set", ifname, "up"]);
         }
+        run(&[
+            "-n", &a.0, "link", "property", "add", "dev", "port-a", "altname", IF_A,
+        ]);
     }
 
     /// What a link monitor would report: ifindex and carrier from the kernel.
@@ -852,13 +858,21 @@ mod netns {
 
     impl Side {
         /// Run an actor on a thread inside `ns`, so its sockets live there.
-        fn spawn(ns: &Netns) -> Self {
+        fn spawn(ns: &Netns, name: &'static str, own: Ipv6Addr) -> Self {
             let path = format!("/run/netns/{}", ns.0);
             let (tx, rx) = std::sync::mpsc::channel();
             let (stop, stop_rx) = oneshot::channel::<()>();
             let thread = std::thread::spawn(move || {
                 let file = std::fs::File::open(path).unwrap();
                 setns(&file, CloneFlags::CLONE_NEWNET).unwrap();
+                // A peer can still be learned with no source MAC option or
+                // an empty self-address list. Check both in the socket's namespace.
+                let index = nix::net::if_::if_nametoindex(name).unwrap();
+                assert_eq!(
+                    super::super::runtime::interface_addresses(index).unwrap(),
+                    [own]
+                );
+                assert!(super::super::runtime::link_layer_address(index).is_some());
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -921,8 +935,8 @@ mod netns {
             let ns_a = Netns::create("a");
             let ns_b = Netns::create("b");
             create_veth(&ns_a, &ns_b);
-            let mut a = Side::spawn(&ns_a);
-            let mut b = Side::spawn(&ns_b);
+            let mut a = Side::spawn(&ns_a, IF_A, addr_a());
+            let mut b = Side::spawn(&ns_b, IF_B, addr_b());
 
             // 1. Each side learns the other's link-local address.
             let ev_a = up_event(&ns_a, IF_A).await;

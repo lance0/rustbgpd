@@ -715,8 +715,15 @@ impl Actor {
     fn command(&mut self, command: Command, now: Instant) {
         match command {
             Command::Start(name) => self.engine.start(&name),
-            Command::Stop(name) => self.engine.stop(&name),
-            Command::Link(event) => self.engine.on_link(&event, now),
+            Command::Stop(name) => {
+                self.local_addresses.remove(&name);
+                self.engine.stop(&name);
+            }
+            Command::Link(event) => {
+                // The configured name can move to another link within the TTL.
+                self.local_addresses.remove(&event.name);
+                self.engine.on_link(&event, now);
+            }
             Command::SessionEstablished(name, peer) => {
                 self.engine.session_established(&name, peer, now);
             }
@@ -735,7 +742,11 @@ impl Actor {
                 packet.source,
                 router_lifetime_secs,
                 now,
-                |name, source| is_local_address(local, name, source, now, interface_addresses),
+                |name, source| {
+                    is_local_address(local, name, source, now, || {
+                        interface_addresses(packet.ifindex)
+                    })
+                },
             ),
             Ok(NdMessage::RouterSolicitation) => {
                 self.engine
@@ -889,7 +900,7 @@ impl Actor {
         let Some(socket) = self.sockets.values_mut().find(|s| s.ifindex == ifindex) else {
             return false;
         };
-        let lladdr = link_layer_address(&socket.name);
+        let lladdr = link_layer_address(ifindex);
         let bytes = match transmit {
             Transmit::RouterAdvertisement {
                 router_lifetime_secs,
@@ -923,13 +934,13 @@ fn is_local_address(
     interface: &str,
     address: Ipv6Addr,
     now: Instant,
-    inventory: impl FnOnce(&str) -> io::Result<Vec<Ipv6Addr>>,
+    inventory: impl FnOnce() -> io::Result<Vec<Ipv6Addr>>,
 ) -> Option<bool> {
     let fresh = cache
         .get(interface)
         .is_some_and(|(at, _)| now.duration_since(*at) < LOCAL_ADDRESS_TTL);
     if !fresh {
-        match inventory(interface) {
+        match inventory() {
             Ok(addresses) => {
                 cache.insert(interface.to_owned(), (now, addresses));
             }
@@ -943,21 +954,26 @@ fn is_local_address(
     Some(cache[interface].1.contains(&address))
 }
 
-fn interface_addresses(interface: &str) -> io::Result<Vec<Ipv6Addr>> {
+// getifaddrs reports only primary names. Use the socket's index for both
+// inventories: RA sources are link-local, so their scope is the link index.
+pub(super) fn interface_addresses(ifindex: u32) -> io::Result<Vec<Ipv6Addr>> {
     let addrs = nix::ifaddrs::getifaddrs().map_err(io::Error::from)?;
     Ok(addrs
-        .filter(|a| a.interface_name == interface)
-        .filter_map(|a| Some(a.address?.as_sockaddr_in6()?.ip()))
+        .filter_map(|a| {
+            let address = a.address.as_ref()?.as_sockaddr_in6()?;
+            (address.scope_id() == ifindex).then(|| address.ip())
+        })
         .collect())
 }
 
 /// The interface's Ethernet address for the Source Link-Layer Address option.
-fn link_layer_address(interface: &str) -> Option<[u8; 6]> {
+pub(super) fn link_layer_address(ifindex: u32) -> Option<[u8; 6]> {
     nix::ifaddrs::getifaddrs().ok()?.find_map(|a| {
-        if a.interface_name != interface {
+        let link = a.address.as_ref()?.as_link_addr()?;
+        if link.ifindex() != ifindex as usize {
             return None;
         }
-        a.address.as_ref()?.as_link_addr()?.addr()
+        link.addr()
     })
 }
 
@@ -1177,15 +1193,37 @@ mod tests {
         let mut cache = HashMap::new();
         let local: Ipv6Addr = "fe80::1".parse().unwrap();
         let t0 = Instant::now();
-        let fail = |_: &str| Err(std::io::Error::other("netlink dump failed"));
+        let fail = || Err(std::io::Error::other("netlink dump failed"));
         assert_eq!(is_local_address(&mut cache, "x", local, t0, fail), None);
         assert!(cache.is_empty(), "the failure is not cached");
-        let ok = |_: &str| Ok(vec![local]);
+        let ok = || Ok(vec![local]);
         assert_eq!(is_local_address(&mut cache, "x", local, t0, ok), Some(true));
         // A later failure drops the stale list rather than serving it.
         let later = t0 + Duration::from_secs(2);
         assert_eq!(is_local_address(&mut cache, "x", local, later, fail), None);
         assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn moving_an_altname_discards_the_old_links_local_addresses() {
+        let (mut actor, _) = flaky_actor(0, false);
+        let now = Instant::now();
+        actor.handle(Input::Command(Command::Start("x".into())), now);
+        actor.handle(link(LinkState::Up), now);
+        let old = "fe80::1".parse().unwrap();
+        actor.local_addresses.insert("x".into(), (now, vec![old]));
+        actor.handle(
+            Input::Command(Command::Link(LinkEvent {
+                ifindex: 10,
+                name: "x".into(),
+                state: LinkState::Up,
+            })),
+            now,
+        );
+        assert_eq!(
+            is_local_address(&mut actor.local_addresses, "x", old, now, || Ok(vec![])),
+            Some(false)
+        );
     }
 
     #[tokio::test]

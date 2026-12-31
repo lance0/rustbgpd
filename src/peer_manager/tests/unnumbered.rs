@@ -2090,6 +2090,61 @@ async fn an_operator_disable_survives_a_carrier_flap() {
     assert!(!h.mgr.peers[&swp1_key(2)].enabled);
 }
 
+#[tokio::test]
+async fn interface_altname_follows_carrier_rename_and_transfer() {
+    let mut h = harness(&["swp1"], &[]);
+    assert_eq!(h.drain(), [Command::Start("swp1".into())]);
+    let links = |primary, index, up| {
+        let mut links = snapshot(true, &[(primary, 7, up), ("eth1", 9, true)]);
+        Arc::make_mut(&mut links)
+            .links
+            .get_mut(&index)
+            .unwrap()
+            .altnames
+            .push("swp1".into());
+        links
+    };
+    let event = |ifindex, state| {
+        Command::Link(LinkEvent {
+            name: "swp1".into(),
+            ifindex,
+            state,
+        })
+    };
+
+    h.links_changed(links("eth0", 7, true));
+    assert_eq!(h.drain(), [event(7, LinkState::Up)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let session = h.mgr.peers[&swp1_key(2)].session_id();
+    h.links_changed(links("renamed", 7, true));
+    h.reconcile().await;
+    assert_eq!(h.drain(), []);
+    assert_eq!(h.mgr.peers[&swp1_key(2)].session_id(), session);
+
+    h.links_changed(links("renamed", 7, false));
+    assert_eq!(h.drain(), [event(7, LinkState::Down)]);
+    h.reconcile().await;
+    assert_eq!(h.peers_at(ll(2)), []);
+
+    h.links_changed(links("renamed", 7, true));
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    h.drain();
+    h.links_changed(links("renamed", 9, true));
+    assert_eq!(h.drain(), [event(9, LinkState::Up)]);
+    h.reconcile().await;
+    assert_eq!(h.peers_at(ll(2)), []);
+    assert_eq!(h.drain(), [Command::SessionFailed("swp1".into())]);
+    h.bind("swp1", Some(endpoint(2, 9))).await;
+    assert_eq!(
+        h.mgr.peers[&swp1_key(2)].transport_config.peer_scope_id,
+        Some(9)
+    );
+    h.links_changed(snapshot(true, &[("renamed", 7, true), ("eth1", 9, true)]));
+    assert_eq!(h.drain(), [event(9, LinkState::Removed)]);
+    h.reconcile().await;
+    assert_eq!(h.peers_at(ll(2)), []);
+}
+
 /// The monitor may report a same-name recreation as Up on the old index,
 /// then Up on the new one, with no Down between them. The old scoped peer
 /// is retired at once even though discovery never cleared its binding.
