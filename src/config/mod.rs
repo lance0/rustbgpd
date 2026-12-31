@@ -3784,6 +3784,10 @@ pub struct ConfigDiff {
     /// cannot atomically settle the BFD actor with their peer mutations.
     #[serde(skip)]
     pub(crate) bfd_members_changed: bool,
+    /// Only attachments left after restart-only settings are pinned can
+    /// require the SIGHUP coordinator. Transactions check the raw edit.
+    #[serde(skip)]
+    pub(crate) bfd_members_reload_applied_changed: bool,
     /// An enabled-BFD dynamic range was added or removed. SIGHUP applies it
     /// through the existing socket-family path; only a v1 transaction must
     /// refuse it up front.
@@ -5245,7 +5249,7 @@ impl SighupReloadFamilies {
             || diff.interface_only_neighbors_changed;
         Self {
             generation,
-            bfd_members: diff.bfd_members_changed,
+            bfd_members: diff.bfd_members_reload_applied_changed,
             datasets: diff.policy.dataset_contents_changed(),
             dataset_bindings: diff.policy.datasets_changed,
             dynamic_ranges: diff.dynamic_neighbors_reload_applied_changed,
@@ -7063,6 +7067,14 @@ pub fn diff_config_running(
         unnumbered_changed: unnumbered_settings_changed(old, new),
         bfd_changed,
         bfd_members_changed,
+        bfd_members_reload_applied_changed: if tcp_mss_changed
+            || (!tcp_ao_live_rotation
+                && (neighbor_tcp_ao_changed || dynamic_neighbor_tcp_ao_changed))
+        {
+            bfd_member_attachments_changed(old, &reload_new)
+        } else {
+            bfd_members_changed
+        },
         dynamic_range_bfd_member_changed: dynamic_range_bfd_added(old, new)
             || dynamic_range_bfd_added(new, old),
         dynamic_range_bfd_changed: dynamic_range_bfd_changed(old, new),
