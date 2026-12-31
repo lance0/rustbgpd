@@ -16,6 +16,25 @@ fn fixture() -> (RibManager, Ipv4Addr) {
     )
 }
 
+fn vpn_export_key(route: &crate::route::VpnRibRoute) -> (Prefix, RouteDistinguisher) {
+    let prefix = match route.nlri.prefix {
+        VpnPrefix::V4 { addr, len } => Prefix::V4(Ipv4Prefix::new(addr, len)),
+        VpnPrefix::V6 { addr, len } => Prefix::V6(Ipv6Prefix::new(addr, len)),
+    };
+    (prefix, route.nlri.route_distinguisher)
+}
+
+fn explain_vpn_export(
+    manager: &mut RibManager,
+    peer: PeerId,
+    route: &crate::route::VpnRibRoute,
+) -> Result<crate::update::ExplainAdvertisedRoute, crate::update::ExplainAdvertisedRouteError> {
+    let (prefix, rd) = vpn_export_key(route);
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_explain_advertised_route(peer, prefix, Some(rd), false, None, reply);
+    response.try_recv().unwrap()
+}
+
 fn vpn_page(
     manager: &mut RibManager,
     scope: RouteQueryScope,
@@ -634,6 +653,10 @@ fn vpn_grouped_pages_apply_rtc_split_horizon_and_encoder_rejections() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one full-channel transcript checks staged announces, owed withdrawals, refusal, and explain agreement"
+)]
 fn vpn_grouped_page_refuses_unadmitted_announces_and_undelivered_withdraws() {
     use super::exportability::MockExactExportEncoder;
     let (mut manager, source) = fixture();
@@ -710,6 +733,13 @@ fn vpn_grouped_page_refuses_unadmitted_announces_and_undelivered_withdraws() {
         vpn_page(&mut manager, scope, None, None, 1).unwrap_err(),
         RoutePageError::ResyncInProgress
     );
+    assert!(
+        matches!(
+            explain_vpn_export(&mut manager, destination, &unexportable),
+            Err(crate::update::ExplainAdvertisedRouteError::FailedPrecondition(_))
+        ),
+        "explain must refuse a dirty grouped VPN member like the listing"
+    );
     let old_cursor = Some((old.nlri.key(), PageSource::of(old.peer), old.path_id));
     assert_eq!(
         vpn_page(&mut manager, scope, old_cursor, Some(first.version), 1).unwrap_err(),
@@ -734,6 +764,66 @@ fn vpn_grouped_page_refuses_unadmitted_announces_and_undelivered_withdraws() {
             .any(|key| key.nlri_key == old.nlri.key()),
         "the admitted old route is withdrawn during recovery"
     );
+}
+
+#[test]
+fn vpn_grouped_explain_refuses_pending_extra_withdrawals_after_leaving_group() {
+    let (mut manager, source) = fixture();
+    let destination = PeerId::from_addr("192.0.2.2".parse().unwrap());
+    let (outbound_tx, mut receiver) = mpsc::channel(8);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: destination,
+        session_id: 0,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: outbound_tx.clone(),
+        export_policy: None,
+        sendable_families: vec![(Afi::Ipv4, Safi::MplsVpn)],
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    while receiver.try_recv().is_ok() {}
+    let owed = make_vpn_rib_route(source, 1, 100, 100);
+    manager.handle_vpn_routes_received(peer_v4(source), vec![owed.clone()], vec![]);
+    while receiver.try_recv().is_ok() {}
+    let permits = outbound_tx
+        .try_reserve_many(outbound_tx.max_capacity())
+        .unwrap();
+    manager
+        .pending_group_admitted
+        .fail_next_allocation_for_test();
+    manager.handle_vpn_routes_received(peer_v4(source), vec![], vec![owed.key()]);
+    let gid = manager.vpn_grouped_member_of(destination).unwrap();
+    let owed_key = owed.key();
+    assert!(
+        manager.group_ribs[&gid]
+            .vpn_tombstones
+            .contains(&owed_key.nlri_key)
+    );
+    manager
+        .replace_peer_export_policy_synchronously(
+            destination,
+            Some(super::update_groups::peer_context_chain()),
+        )
+        .unwrap();
+    assert!(manager.vpn_grouped_member_of(destination).is_none());
+    assert!(
+        manager.pending_extra_withdraws[&destination]
+            .vpn
+            .contains(&owed_key.nlri_key)
+    );
+    assert!(matches!(
+        explain_vpn_export(&mut manager, destination, &owed),
+        Err(crate::update::ExplainAdvertisedRouteError::FailedPrecondition(_))
+    ));
+    drop(permits);
 }
 
 #[test]
@@ -794,6 +884,15 @@ fn vpn_grouped_page_rejects_closed_receiver_until_fresh_session() {
         RoutePageError::ResyncInProgress,
         "closed delivery must not expose the staged announcement or hide the owed withdrawal"
     );
+    for route in [&new, &old] {
+        assert!(
+            matches!(
+                explain_vpn_export(&mut manager, destination, route),
+                Err(crate::update::ExplainAdvertisedRouteError::FailedPrecondition(_))
+            ),
+            "explain must refuse a closed grouped VPN member"
+        );
+    }
 
     manager.handle_update(RibUpdate::PeerDown {
         peer: destination,

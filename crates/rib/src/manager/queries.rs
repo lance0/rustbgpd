@@ -1141,21 +1141,7 @@ impl RibManager {
                 return Err(RoutePageError::Invalidated);
             }
             if let RouteQueryScope::Advertised { peer } = scope
-                && (self.private_vpn_admission_incomplete(peer)
-                    || self
-                        .pending_extra_withdraws
-                        .get(&peer)
-                        .is_some_and(|extras| !extras.vpn.is_empty())
-                    || self.vpn_grouped_member_of(peer).is_some_and(|gid| {
-                        self.outbound_channel_gone(peer)
-                            || self.dirty_peers.contains(&peer)
-                            || (self.retain_initial_group_admitted(peer)
-                                && self.initial_group_admitted(peer).is_none())
-                            || self
-                                .group_ribs
-                                .get(&gid)
-                                .is_some_and(|group| group.dirty_members.contains(&peer))
-                    }))
+                && self.vpn_advertised_state_incomplete(peer)
             {
                 return Err(RoutePageError::ResyncInProgress);
             }
@@ -2716,20 +2702,8 @@ impl RibManager {
         }
         if (rd.is_none()
             && !labeled
-            && self.grouped_unicast_admission_unknown(peer, || Some(prefix_family(&prefix).0))
-            && !self.selection_rtbh_admission_known(peer, &prefix)
-            && !self
-                .frozen_group_local_row(peer, &prefix)
-                .is_some_and(|row| {
-                    source.is_none_or(|source| {
-                        source.peer == LOCAL_PEER && row.source.path_id == source.path_id
-                    })
-                }))
-            || (rd.is_some()
-                && (self.private_vpn_admission_incomplete(peer)
-                    || (self.vpn_grouped_member_of(peer).is_some()
-                        && self.retain_initial_group_admitted(peer)
-                        && self.initial_group_admitted(peer).is_none())))
+            && self.unicast_admission_unknown_for_source(peer, &prefix, source))
+            || (rd.is_some() && self.vpn_advertised_state_incomplete(peer))
         {
             let _ = reply.send(Err(ExplainAdvertisedRouteError::FailedPrecondition(
                 "advertised state is resynchronizing; no admitted baseline is available"
@@ -3213,14 +3187,15 @@ impl RibManager {
         if let Some((reason, detail)) = self.unexported_family(peer, family) {
             return row(Withheld, &reason, "family_not_sendable", detail);
         }
-        let resyncing = (self.dirty_peers.contains(&peer)
-            && !self.selection_partial_caught_up(peer))
-            || self.private_reload_since(peer).is_some()
-            || self.outbound_channel_gone(peer);
         let source = crate::update::RouteSourceIdentity {
             peer: LOCAL_PEER,
             path_id: route.path_id,
         };
+        let resyncing = (self.dirty_peers.contains(&peer)
+            && !self.selection_partial_caught_up(peer))
+            || self.private_reload_since(peer).is_some()
+            || self.outbound_channel_gone(peer)
+            || self.unicast_admission_unknown_for_source(peer, &prefix, Some(source));
         if self.selection_deferred(family) && !unicast_deferral_exempt(route) {
             return self.local_deferred_export(peer, destination, route, resyncing);
         }
@@ -3838,6 +3813,51 @@ impl RibManager {
                     || (self.retain_initial_group_admitted(peer)
                         && self.initial_group_admitted(peer).is_none()))
                 && !self.pending_regroup_baseline.contains_key(&peer))
+    }
+
+    /// Whether unicast export state for `prefix` is unsettled for `peer`,
+    /// except when the exact local source is a frozen held row or an RTBH row
+    /// whose admission is known. Shared by advertised export explain and the
+    /// local export read-back.
+    fn unicast_admission_unknown_for_source(
+        &self,
+        peer: PeerId,
+        prefix: &Prefix,
+        source: Option<crate::update::RouteSourceIdentity>,
+    ) -> bool {
+        self.grouped_unicast_admission_unknown(peer, || Some(prefix_family(prefix).0))
+            && !self.selection_rtbh_admission_known(peer, prefix)
+            && !self
+                .frozen_group_local_row(peer, prefix)
+                .is_some_and(|row| {
+                    source.is_none_or(|source| {
+                        source.peer == LOCAL_PEER && row.source.path_id == source.path_id
+                    })
+                })
+    }
+
+    /// Whether VPN export state is unsettled for `peer`: private admission
+    /// is incomplete, VPN withdrawals are still owed, or a grouped member
+    /// missed delivery, closed its channel, retains no admitted proof, or
+    /// still has a regroup baseline awaiting resync. Shared by the advertised
+    /// VPN listing and export explain.
+    fn vpn_advertised_state_incomplete(&self, peer: PeerId) -> bool {
+        self.private_vpn_admission_incomplete(peer)
+            || self
+                .pending_extra_withdraws
+                .get(&peer)
+                .is_some_and(|extras| !extras.vpn.is_empty())
+            || self.vpn_grouped_member_of(peer).is_some_and(|gid| {
+                self.outbound_channel_gone(peer)
+                    || self.dirty_peers.contains(&peer)
+                    || (self.retain_initial_group_admitted(peer)
+                        && self.initial_group_admitted(peer).is_none())
+                    || self.pending_regroup_baseline.contains_key(&peer)
+                    || self
+                        .group_ribs
+                        .get(&gid)
+                        .is_some_and(|group| group.dirty_members.contains(&peer))
+            })
     }
 
     /// The admitted unicast state of an unsettled grouped member that retains

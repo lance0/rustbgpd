@@ -4751,3 +4751,106 @@ fn vpn_proof_refused_by_the_release_still_delivers_the_table_before_end_of_rib()
     assert!(ended);
     assert!(!manager.dirty_peers.contains(&observer));
 }
+
+#[test]
+fn refused_proof_rtbh_local_readback_waits_for_resync() {
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let observer = peer_v4(OBSERVER);
+    let mut rx = connect(&mut manager, OBSERVER, 1, false, false);
+    rx.try_recv().map(delivered).unwrap();
+    let ordinary = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: u64::from(SOURCE.octets()[3]),
+        announced: vec![make_route(ordinary, SOURCE)],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    let mut wire = std::collections::HashMap::new();
+    apply_wire(&mut rx, &mut wire);
+    assert_eq!(wire.len(), 1, "ordinary /24 admitted before the hold");
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+    inject_host(
+        &mut manager,
+        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32),
+    );
+    inject_host(
+        &mut manager,
+        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32),
+    );
+    apply_wire(&mut rx, &mut wire);
+    manager
+        .pending_group_admitted
+        .fail_next_allocation_for_test();
+    manager.distribute_resync_request();
+    apply_wire(&mut rx, &mut wire);
+    assert_eq!(wire.len(), 3);
+    assert!(manager.selection_partial_caught_up(observer));
+    assert!(manager.dirty_peers.contains(&observer));
+    assert!(manager.pending_group_admitted.get(&observer).is_none());
+    assert!(manager.group_recovery_fallback(observer).is_some());
+
+    let rtbh = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    inject_aggregate(&mut manager, rtbh, 0, true);
+    let updates = apply_wire(&mut rx, &mut wire);
+    assert!(
+        updates.iter().all(|update| update
+            .announce
+            .iter()
+            .all(|route| route.prefix != Prefix::V4(rtbh))),
+        "a refused proof skips the clean-sibling RTBH announce"
+    );
+    assert!(manager.selection_partial_caught_up(observer));
+    let readback = |manager: &mut RibManager| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::QueryLocalRouteExport {
+            keys: vec![Some((Prefix::V4(rtbh), 0))],
+            managed: None,
+            resume: None,
+            page_size: 10,
+            reply,
+        });
+        let page = response.try_recv().unwrap().unwrap();
+        let row = page.routes[0]
+            .peers
+            .iter()
+            .find(|row| row.peer == observer.addr())
+            .expect("observer row");
+        (row.disposition, row.reason.clone())
+    };
+    assert_eq!(
+        readback(&mut manager),
+        (
+            crate::update::RouteExportDisposition::Pending,
+            "outbound_resync".to_string(),
+        ),
+        "the skipped RTBH announce is not committed"
+    );
+
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: u64::from(WAITER.octets()[3]),
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    for _ in 0..4 {
+        manager.distribute_resync_request();
+        apply_wire(&mut rx, &mut wire);
+    }
+    assert!(wire.contains_key(&(Prefix::V4(rtbh), 0)));
+    assert_eq!(
+        readback(&mut manager),
+        (
+            crate::update::RouteExportDisposition::Committed,
+            String::new(),
+        ),
+        "readback commits after the resync sends the RTBH"
+    );
+}

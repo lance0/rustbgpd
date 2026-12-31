@@ -341,6 +341,10 @@ enum Later {
 /// VPN rows must not make the list and explain views read as "nothing sent",
 /// and the VPN view keeps reading it.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table-driven transcript covers every first-limit and later-move shape and checks unicast and VPN views"
+)]
 fn unicast_views_refuse_while_a_first_limit_rebuilds_the_rows() {
     for (limits, later) in [
         ((Some(5), None), Later::Nothing),
@@ -411,27 +415,31 @@ fn unicast_views_refuse_while_a_first_limit_rebuilds_the_rows() {
             }
         }
         assert_eq!(views(&mut m), (None, None), "{case}");
-        let (reply, mut response) = oneshot::channel();
-        m.handle_update(RibUpdate::ExplainAdvertisedRoute {
-            peer,
-            prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24)),
-            rd: Some(vpn.nlri.route_distinguisher),
-            labeled: false,
-            source: None,
-            reply,
-        });
-        let explained = response.try_recv().unwrap().unwrap();
-        if m.pending_regroup_baseline
-            .get(&peer)
-            .is_some_and(|baseline| !baseline.vpn.is_empty())
-        {
-            assert!(explained.already_advertised, "{case}");
-        } else {
-            assert!(
-                matches!(later, Later::LeftTheGroup | Later::Rejoined),
-                "{case}"
-            );
-        }
+        let vpn_prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24));
+        let vpn_views = |m: &mut RibManager| {
+            let (reply, mut response) = oneshot::channel();
+            m.handle_update(RibUpdate::ExplainAdvertisedRoute {
+                peer,
+                prefix: vpn_prefix,
+                rd: Some(vpn.nlri.route_distinguisher),
+                labeled: false,
+                source: None,
+                reply,
+            });
+            let explained = response.try_recv().unwrap().is_ok();
+            let (reply, mut page) = oneshot::channel();
+            m.handle_update(RibUpdate::QueryVpnRoutesPage {
+                scope: crate::update::RouteQueryScope::Advertised { peer },
+                filter: None,
+                after: None,
+                expected_version: None,
+                page_size: 10,
+                reply,
+            });
+            let listed = page.try_recv().unwrap().is_ok();
+            (explained, listed)
+        };
+        assert_eq!(vpn_views(&mut m), (false, false), "{case}");
 
         drop(full);
         for _ in 0..4 {
@@ -441,5 +449,10 @@ fn unicast_views_refuse_while_a_first_limit_rebuilds_the_rows() {
         }
         assert_eq!(wire.len(), 5, "{case}");
         assert_eq!(views(&mut m), (Some(true), Some(5)), "{case}");
+        assert!(
+            !m.pending_regroup_baseline.contains_key(&peer),
+            "{case}: settled resync removes the baseline"
+        );
+        assert_eq!(vpn_views(&mut m), (true, true), "{case}");
     }
 }

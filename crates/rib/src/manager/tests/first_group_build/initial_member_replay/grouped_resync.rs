@@ -331,6 +331,69 @@ impl Lagged {
 }
 
 #[test]
+fn reconcile_local_route_readback_waits_until_its_page_is_sent() {
+    let mut lagged = Lagged::new(V4_ROWS, 2, 0);
+    assert_eq!(lagged.tick(), 0, "the tick enrolls the reconcile");
+    assert!(lagged.reconciling());
+    let prefix = prefixes(42)[0];
+    let mut local = make_route(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0), SOURCE);
+    local.prefix = prefix;
+    set_peer(&mut local, crate::PeerId::LOCAL);
+    local.origin_type = crate::route::RouteOrigin::Local;
+    local.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(400),
+    ]);
+    let (reply, mut response) = oneshot::channel();
+    lagged.manager.handle_update(RibUpdate::InjectRoute {
+        route: local,
+        reply,
+    });
+    response.try_recv().unwrap().unwrap();
+    assert!(
+        lagged
+            .manager
+            .initial_member_replay_changes_pending(lagged.peer)
+    );
+    let peer = lagged.peer;
+    let readback = |manager: &mut RibManager| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::QueryLocalRouteExport {
+            keys: vec![Some((prefix, 0))],
+            managed: None,
+            resume: None,
+            page_size: 10,
+            reply,
+        });
+        let page = response.try_recv().unwrap().unwrap();
+        let row = page.routes[0]
+            .peers
+            .iter()
+            .find(|row| row.peer == peer.addr())
+            .expect("member row");
+        (row.disposition, row.reason.clone())
+    };
+    assert_eq!(
+        readback(&mut lagged.manager),
+        (
+            crate::update::RouteExportDisposition::Pending,
+            "outbound_resync".to_string(),
+        ),
+        "a local route queued behind the reconcile is not committed"
+    );
+    lagged.settle(|_, _| {});
+    assert_eq!(
+        readback(&mut lagged.manager),
+        (
+            crate::update::RouteExportDisposition::Committed,
+            String::new(),
+        ),
+        "readback commits once the reconcile sends the local route"
+    );
+}
+
+#[test]
 fn private_rewind_repairs_both_sides_of_a_deleted_cursor() {
     let mut lagged = Lagged::new(V4_ROWS, 2, 0);
     let cursor = u16::try_from(REGISTRATION_PAGE_SIZE - 1).unwrap();

@@ -604,6 +604,10 @@ async fn dual_stack_member_replays_both_families_before_either_marker() {
 // still names both keys, so the advertised listing and export explain must
 // refuse rather than show the unsent replacement or drop the withdrawn row.
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one replay transcript checks queued received changes, a local route, readback, explain, and recovery"
+)]
 async fn queued_changes_to_admitted_keys_hide_the_group_view_until_sent() {
     use crate::update::{ExplainAdvertisedRouteError, RoutePageError, RouteQueryScope};
 
@@ -628,6 +632,27 @@ async fn queued_changes_to_admitted_keys_hide_the_group_view_until_sent() {
             reply,
         });
         response.try_recv().unwrap()
+    }
+    fn local_export(
+        manager: &mut RibManager,
+        peer: PeerId,
+        prefix: Prefix,
+    ) -> (crate::update::RouteExportDisposition, String) {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::QueryLocalRouteExport {
+            keys: vec![Some((prefix, 0))],
+            managed: None,
+            resume: None,
+            page_size: 10,
+            reply,
+        });
+        let page = response.try_recv().unwrap().unwrap();
+        let row = page.routes[0]
+            .peers
+            .iter()
+            .find(|row| row.peer == peer.addr())
+            .expect("member row");
+        (row.disposition, row.reason.clone())
     }
 
     let (mut manager, _tx, _) = replay_fixture();
@@ -678,6 +703,21 @@ async fn queued_changes_to_admitted_keys_hide_the_group_view_until_sent() {
             "explain of {prefix} read the unsent group view"
         );
     }
+    let local_prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute {
+        route: super::super::local_route(local_prefix, 400),
+        reply,
+    });
+    response.try_recv().unwrap().unwrap();
+    assert_eq!(
+        local_export(&mut manager, peer, local_prefix),
+        (
+            crate::update::RouteExportDisposition::Pending,
+            "outbound_resync".to_string(),
+        ),
+        "readback must not call a queued local route committed"
+    );
 
     // Once the writer accepts both changes, the group view is admitted again.
     drop(first);
@@ -699,6 +739,14 @@ async fn queued_changes_to_admitted_keys_hide_the_group_view_until_sent() {
     );
     let explained = explain(&mut manager, peer, replaced).expect("explain resumes");
     assert_eq!(explained.route_peer, Some(peer_v4(OTHER)));
+    assert_eq!(
+        local_export(&mut manager, peer, local_prefix),
+        (
+            crate::update::RouteExportDisposition::Committed,
+            String::new(),
+        ),
+        "readback commits once the writer accepts the queued local route"
+    );
 }
 
 /// Close the actor while a paced member replay is ready, rewinding, being
