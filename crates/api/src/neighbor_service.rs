@@ -1947,11 +1947,14 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         request: Request<proto::GetNeighborStateRequest>,
     ) -> Result<Response<proto::NeighborState>, Status> {
         let mut req = request.into_inner();
-        if let Some(unbound) = self.read_interface_only_selector(&mut req).await? {
+        // Interface selection can await ListPeers while startup completes.
+        let initial_roster_pending = self.initial_roster_pending();
+        let selected = self.read_interface_only_selector(&mut req).await;
+        if let Some(unbound) =
+            crate::peer_selector::map_selector_not_found(initial_roster_pending, selected)?
+        {
             return Ok(Response::new(unbound));
         }
-        // Snapshot before the lookup: completion may race an absent reply.
-        let initial_roster_pending = self.initial_roster_pending();
         let peer = self.roster_neighbor(initial_roster_pending, &req.address, &req.interface)?;
         if req.compare_address.is_empty() && !req.compare_interface.trim().is_empty() {
             return Err(Status::invalid_argument(
@@ -8406,13 +8409,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_neighbor_state_maps_a_scoped_selector_while_the_roster_is_pending() {
+    async fn get_neighbor_state_maps_interface_misses_across_roster_completion() {
         let (watchdog, _terminal) =
             crate::runtime_config_settlement::RuntimeConfigSettlementWatchdog::for_crate_test(
                 Duration::from_secs(60),
             );
         let gate = DaemonGate::new();
-        gate.arm_initial_roster();
         let mut peer = crate::import_roster::test_support::peer(
             "fe80::1",
             tokio::sync::watch::channel(None).1,
@@ -8424,26 +8426,29 @@ mod tests {
         let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None)
             .with_runtime_config_settlement((*watchdog).clone(), gate.clone())
             .with_peer_roster(roster.reader());
+        let completing = gate.clone();
         let responder = tokio::spawn(async move {
             while let Some(command) = peer_rx.recv().await {
-                match command {
-                    PeerManagerCommand::ListPeers { reply } => {
-                        let _ = reply.send(Vec::new());
-                    }
-                    _ => panic!("unexpected peer-manager command"),
-                }
+                let PeerManagerCommand::ListPeers { reply } = command else {
+                    panic!("unexpected peer-manager command");
+                };
+                completing.complete_initial_roster();
+                reply.send(Vec::new()).unwrap();
             }
         });
-        for code in [tonic::Code::Unavailable, tonic::Code::NotFound] {
-            let error = svc
-                .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
-                    address: "fe80::1%eth1".into(),
-                    ..Default::default()
-                }))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), code, "{error:?}");
-            gate.complete_initial_roster();
+        for (address, interface) in [("fe80::1%eth1", ""), ("", "eth1")] {
+            gate.arm_initial_roster();
+            for code in [tonic::Code::Unavailable, tonic::Code::NotFound] {
+                let error = svc
+                    .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
+                        address: address.into(),
+                        interface: interface.into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), code, "{error:?}");
+            }
         }
         drop(svc);
         responder.await.unwrap();
