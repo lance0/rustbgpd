@@ -1,4 +1,4 @@
 ### Fixed
 
-- EVPN route changes now count time waiting for space in the RIB queue toward the
-  five-second acknowledgment limit.
+- EVPN route changes share one five-second limit for entering the RIB queue and waiting
+  for acknowledgment.
