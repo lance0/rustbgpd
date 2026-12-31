@@ -3236,7 +3236,16 @@ impl PeerSession {
                 )
                 .map_err(|context| {
                     let reason = malformed_subcode_reason(context.error.subcode);
-                    (context.error, context.type_code, reason)
+                    let mut error = context.error;
+                    if error.subcode
+                        == rustbgpd_wire::notification::update_subcode::INVALID_NEXT_HOP
+                        && let Some(raw) = update.and_then(|update| {
+                            raw_path_attribute(&update.path_attributes, context.type_code)
+                        })
+                    {
+                        error.data = raw.to_vec();
+                    }
+                    (error, context.type_code, reason)
                 })
             })
             .and_then(|()| {
