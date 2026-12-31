@@ -375,7 +375,7 @@ The API uses gRPC status codes consistently across services:
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range | The existing object can have other settings: read it before you treat the call as done |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled, a policy object still being referenced, a stale config-transaction token, no pending transaction to confirm, or a lease that is no longer live | The code alone is not enough. Where the error carries `google.rpc.ErrorInfo` (`domain: "rustbgpd"`), act on its `reason`; the [InjectionService](#injectionservice) rules explain each one. For a stale snapshot token, the daemon restarted or another change came first. Add such a change to your [candidate's source](#configservice), or the candidate undoes it. Then plan again and check the listed changes before you apply. Otherwise the message names what must change first; do not retry unchanged unless the method's section below lists the condition as transient |
 | `ABORTED` | A listing or policy dry run lost its consistency check, or a later `PrepareRestart` or cancel superseded this call. | For `WALK_INVALIDATED` (the routes, policy, dataset, session or lease changed, or the daemon restarted), discard partial results and restart the walk. On unicast route lists, `live_paging` allows table changes. For `PrepareRestart`, check who changed the preparation. |
-| `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window cap is reached (64 live owners, 16,384 keys per owner, 64 live windows per owner, 4,096 total). The refused request changed nothing. | Make the request smaller, close unused streams, name a `path_id` for the explain, or wait for leases or windows to expire. Then retry with backoff |
+| `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window limit is reached (see limits below). The refused request changed nothing. | Make the request smaller, close unused streams, name a `path_id` for the explain, or wait for leases or windows to expire. Then retry with backoff |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read, or the client's own deadline, expired; this does not mean the targeted runtime state is absent | Retry a read. After a change the outcome is unknown: read the state back first. `DisableNeighbor` with the trailing metadata `rustbgpd-neighbor-outcome: disabled` took effect; do not repeat it |
 | `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet. Clients can also report it when they cannot connect | Retry a read with backoff. After a change the outcome can be unknown: read the state back first. Check certificate requirements and TLS compatibility if handshakes keep failing. `GetHealth` with `ErrorInfo` reason `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE` stays so until the daemon restarts |
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset | Do not retry; compare the daemon version with the one the client was built for |
@@ -3702,9 +3702,10 @@ not the number of rules the RIB visits.
 #### Paging FlowSpec listings
 
 All three views return pages. Zero or omitted `page_size` means up to 100
-rows per page. Values above 1000 clamp to 1000. Rows are
-ordered by AFI (IPv4 first), then RD with global rules first, then rule,
-source and path ID. `total_count` is the number of rows the whole walk
+rows per page. Values above 1000 clamp to 1000. This release orders rows by
+AFI (IPv4 first), RD (global rules first), rule, source and path ID. Only
+the order within a walk is guaranteed. Sort before comparing walks.
+`total_count` is the number of rows the whole walk
 returns: the same view, peer and family (every RD of a VPN family), counted
 in the RIB turn that drew `page_version`, independent of the cursor.
 `page_version` is the page's consistency fence
@@ -5526,8 +5527,8 @@ lag from the deadline, and counts it in
 | `owner` | 1-64 bytes of `[A-Za-z0-9._-]`, else `INVALID_ARGUMENT` |
 | `lease_seconds` | 5-3600, else `INVALID_ARGUMENT` |
 | Leased add, owner has a live lease | Joins it; the deadline becomes `max(current, now + lease_seconds)` and never moves earlier |
-| Leased add, no live lease | Starts a new generation; at most 64 live owners across both namespaces (`X` and `guarded:X` use two slots), else `RESOURCE_EXHAUSTED` (`LEASE_OWNER_LIMIT`) |
-| Leased add of a key the owner does not hold | At most 16,384 keys per owner, unicast and FlowSpec together, else `RESOURCE_EXHAUSTED` (`LEASE_KEY_LIMIT`); keys awaiting expiry still count |
+| Leased add, no live lease | Starts a new generation. The current limit is 64 live owners across both namespaces (`X` and `guarded:X` use two slots), else `RESOURCE_EXHAUSTED` (`LEASE_OWNER_LIMIT`) |
+| Leased add of a key the owner does not hold | The current limit is 16,384 keys per owner, unicast and FlowSpec together, else `RESOURCE_EXHAUSTED` (`LEASE_KEY_LIMIT`); keys awaiting expiry still count |
 | `RenewLease(owner, generation, lease_seconds)` | Sets the deadline to exactly `now + lease_seconds`, which may shorten it; `FAILED_PRECONDITION` (`GENERATION_NOT_LIVE`) unless `generation` is the owner's live lease |
 | Leased add on a key held by another owner | `FAILED_PRECONDITION` (`OWNER_MISMATCH`) |
 | Leased add on a key held by no owner | `FAILED_PRECONDITION` (`KEY_UNOWNED`); delete the unowned entry first or, for unicast, add under another `path_id` |
@@ -5637,8 +5638,8 @@ existing `t1` cursor preserves that complete identity, including boundaries
 between global scope and two RDs with identical components. `page_size` 0
 returns up to 100 keys, larger values are capped at 1000, and a non-empty `next_page_token`
 continues after the last key returned, so a key added or removed elsewhere
-does not shift the pages. An owner holds at most 16,384 keys. It is a
-`sensitive_read`, served on read-only listeners.
+does not shift the pages. `ListLeasedKeys` is a `sensitive_read`, served
+on read-only listeners.
 
 VPN lease keys report family 13 or 14 and their lossless RD. Echo both into
 a delete: either VPN family without its RD returns `INVALID_ARGUMENT`,
@@ -5785,7 +5786,7 @@ their API shape only.
 
 | RPC | Behavior |
 |---|---|
-| `IssueMutationWindow(owner, window_seconds)` | Issues a window living `window_seconds` (1..=120). An owner holds at most 64 live windows and the daemon 4,096; past either cap the call is `RESOURCE_EXHAUSTED` |
+| `IssueMutationWindow(owner, window_seconds)` | Issues a window living `window_seconds` (1..=120). The current limits are 64 live windows per owner and 4,096 in total. Exceeding either returns `RESOURCE_EXHAUSTED` |
 | `AddGuardedFlowSpec(rule, lease, window, admission_revision)` | A leased FlowSpec add, checked against the window when it commits. The owner's deadline becomes `max(current, min(now + lease_seconds, window expiry))`: the add caps any extension at its window but keeps a later deadline set earlier, which the new rule then shares. `admission_revision` is a nonzero client-chosen value stored with the rule |
 | `DeleteGuardedFlowSpec(rule key, owner, admission_revision)` | Removes the rule only at its admission revision: `DELETED`, or `NOT_PRESENT` for an absent rule. Needs no window |
 | `RenewGuardedLease(owner, generation, lease_seconds, window)` | Sets the deadline to exactly `min(now + lease_seconds, window expiry)`, which may shorten it |

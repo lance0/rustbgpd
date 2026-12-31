@@ -25,6 +25,3 @@
   `rr-evpn-fabric` and `evpn-vtep-leaf` set `ebgp_requires_policy = true`.
   `envoy-mtls` works with `rbgp`, and `route-collector` keeps metrics on
   loopback.
-- The Python controller checks integer path IDs and origins and array
-  paths and communities. It waits for replay to finish and stops on a
-  refused credential.

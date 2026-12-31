@@ -12,6 +12,3 @@
   it. A withdrawal in a v2 full table gets code 0 and a version above 2
   after negotiation gets code 8. See
   [RTR behavior](../docs/reference/aspa-conformance.md#changes-in-8210bis-32).
-- If an alert matches the log text of RPKI manager panics, also match
-  `VRP manager observer panicked; keeping the applied state`.
-  `bgp_rpki_task_restarts_total{task="vrp_manager"}` still counts them.

@@ -116,8 +116,8 @@ four use passive sessions, a 180-second hold time, and transparent AS_PATH and N
 Built from your checkout with `cargo build --release`. License: MIT or Apache-2.0.
 
 - No tuning settings. The policy sits in global import and export chains.
-- Reload: replace the policy file, then send `SIGHUP`. This reads only the policy files again; the
-  other three daemons read their whole configuration.
+- Reload: replace `member.rpol`, then send `SIGHUP`. The daemon rereads both `config.toml` and
+  the policy file.
 
 ### BIRD 3.4.1
 

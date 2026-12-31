@@ -1345,7 +1345,8 @@ against what it holds.
 **Graceful shutdown and `refresh-out`.** A graceful shutdown toggle or
 `rbgp neighbor PEER refresh-out` resends even unchanged routes. A peer with
 Enhanced Route Refresh gets `refresh-out` as the answer to a
-[ROUTE-REFRESH](#refresh-orf-and-rt-constrain) for every negotiated family. The
+[ROUTE-REFRESH](#refresh-orf-and-rt-constrain) for each negotiated family
+except those awaiting the peer's first ORF or plain ROUTE-REFRESH. The
 rest of this section is about the toggle, and about `refresh-out` to any other
 peer. For a settled, writable unicast group member eligible for the paged resync
 above, the RIB first records the keys the member holds, then resends in
@@ -1499,8 +1500,9 @@ the deferrals below applies (`handle_route_refresh_request` in
   drains or the operation ends (`retry_deferred_refreshes`, same file).
 
 `refresh-out` to a peer that advertised Enhanced Route Refresh (capability
-70) queues an answer for every negotiated family for a later resync tick. A
-released latch pulls the tick forward, but an answer that finds a whole-table
+70) skips families still waiting for the peer's first ORF or plain
+ROUTE-REFRESH. It queues the other negotiated families for a later resync
+tick. A released latch pulls the tick forward, but an answer that finds a whole-table
 operation still live waits for a later tick, at up to the ordinary 1 s retry
 interval. The tick answers all due families in one turn unless a selection
 hold, missing admission proof, owed End-of-RIB, another deferral above, or a
