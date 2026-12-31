@@ -537,7 +537,20 @@ impl Config {
                     != ValidationDisposition::Enforced
             });
         }
-        exports
+        if !exports || self.policy.conditional_advertisements.is_empty() {
+            return exports;
+        }
+        // Only effective attachments become gates. Both predicates can
+        // change exports independently of the ordinary policy chains.
+        self.conditional_advertisement_set().is_ok_and(|set| {
+            !set.definitions.iter().any(|gate| {
+                gate.advertise_policy.requires_validation_state()
+                    || gate
+                        .condition_policy
+                        .as_ref()
+                        .is_some_and(PolicyChain::requires_validation_state)
+            })
+        })
     }
 
     /// Check only structural chain budgets for a candidate snapshot. Registry
