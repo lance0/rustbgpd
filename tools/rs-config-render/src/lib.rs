@@ -1043,25 +1043,47 @@ fn gate_shape(
 /// scalar value (such as an unquoted numeric `password` or a duplicate key).
 fn redact_yaml_error(error: &serde_yaml::Error) -> String {
     let raw = error.to_string();
-    for kind in ["invalid type", "invalid value", "unknown variant"] {
-        if let Some(pos) = raw.find(kind) {
-            let prefix = &raw[..pos];
-            let tail = &raw[pos..];
-            return match tail.rsplit_once(", expected ") {
-                Some((_, expected)) => format!("{prefix}{kind}: expected {expected}"),
-                None => format!("{prefix}{kind}"),
-            };
+    let mut best: Option<(usize, &str)> = None;
+    for (needle, kind) in [
+        ("invalid type: ", "invalid type"),
+        ("invalid value: ", "invalid value"),
+        ("unknown variant `", "unknown variant"),
+        ("duplicate entry ", "duplicate entry"),
+    ] {
+        let mut from = 0;
+        while let Some(offset) = raw[from..].find(needle) {
+            let pos = from + offset;
+            // serde_yaml puts the path before ": " and the location after the
+            // message; match a kind only at that message start.
+            if pos == 0 || raw[..pos].ends_with(": ") {
+                let earlier = match best {
+                    Some((best_pos, _)) => pos < best_pos,
+                    None => true,
+                };
+                if earlier {
+                    best = Some((pos, kind));
+                }
+                break;
+            }
+            from = pos + needle.len();
         }
     }
-    if let Some(pos) = raw.find("duplicate entry") {
-        let prefix = &raw[..pos];
+    let Some((pos, kind)) = best else {
+        return raw;
+    };
+    let prefix = &raw[..pos];
+    if kind == "duplicate entry" {
         let location = error
             .location()
             .map(|location| format!(" at line {} column {}", location.line(), location.column()))
             .unwrap_or_default();
         return format!("{prefix}duplicate entry (key redacted){location}");
     }
-    raw
+    let tail = &raw[pos..];
+    match tail.rsplit_once(", expected ") {
+        Some((_, expected)) => format!("{prefix}{kind}: expected {expected}"),
+        None => format!("{prefix}{kind}"),
+    }
 }
 
 fn ingest_single_document(
@@ -4982,6 +5004,49 @@ mod tests {
             !text.contains("secret-key"),
             "parse error echoed duplicate key: {text}"
         );
+    }
+
+    #[test]
+    fn template_context_duplicate_key_with_error_phrase_does_not_echo_key() {
+        for key in [
+            "S3CR3T invalid type".to_owned(),
+            "S3CR3T invalid value".to_owned(),
+            "S3CR3T unknown variant".to_owned(),
+            "S3CR3T: invalid type: x".to_owned(),
+        ] {
+            let key = format!("\"{key}\"");
+            let yaml = include_str!("../tests/fixtures/context-small.yml").replace(
+                "  - id: AS4242_1\n",
+                &format!("  - id: AS4242_1\n    password: {{{key}: null, {key}: null}}\n"),
+            );
+            let err = render(&yaml, &Options::default()).unwrap_err();
+            let text = err.to_string();
+            assert_eq!(err.exit_code(), Exit::InvalidInput, "{text}");
+            assert!(
+                !text.contains("S3CR3T"),
+                "duplicate key {key} leaked: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_context_error_phrase_in_scalar_is_not_the_kind() {
+        for phrase in ["invalid type", "invalid value", "unknown variant"] {
+            let mut value: serde_yaml::Value =
+                serde_yaml::from_str(include_str!("../tests/fixtures/context-small.yml"))
+                    .expect("fixture parses");
+            value["clients"][0]["cfg"]["blackhole_filtering"]["client_community"]["action"] =
+                serde_yaml::Value::String(format!("S3CR3T {phrase}"));
+            let yaml = serde_yaml::to_string(&value).unwrap();
+            let err = render(&yaml, &Options::default()).unwrap_err();
+            let text = err.to_string();
+            assert_eq!(err.exit_code(), Exit::InvalidInput, "{text}");
+            assert!(
+                !text.contains("S3CR3T"),
+                "scalar phrase {phrase} leaked: {text}"
+            );
+            assert!(text.contains("unknown variant"), "{text}");
+        }
     }
 
     #[test]
