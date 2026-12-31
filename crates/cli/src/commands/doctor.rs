@@ -721,23 +721,78 @@ fn bfd_check(session: &BfdSnapshot) -> Check {
     }
 }
 
+/// Whether `name` appears as a header or field name (optionally quoted),
+/// followed by a colon or equals sign.
+fn field_form(line: &str, name: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut search_from = 0;
+    while let Some(pos) = line[search_from..].find(name) {
+        let start = search_from + pos;
+        let before_ok = start == 0 || {
+            let previous = bytes[start - 1];
+            !previous.is_ascii_alphanumeric() && previous != b'_'
+        };
+        let end = start + name.len();
+        let rest = &line[end..];
+        let rest = rest
+            .strip_prefix('"')
+            .or_else(|| rest.strip_prefix('\''))
+            .unwrap_or(rest);
+        if before_ok && rest.trim_start().starts_with([':', '=']) {
+            return true;
+        }
+        search_from = end.max(start + 1);
+    }
+    false
+}
+
 fn redact_text(input: &str) -> String {
-    input
-        .lines()
-        .map(|line| {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("password")
-                || lower.contains("secret")
-                || lower.contains("token")
-                || lower.contains("bearer")
-            {
-                "[REDACTED]".to_string()
-            } else {
-                line.to_string()
+    // A PEM private key spans lines that name nothing: hide the whole block.
+    let mut in_private_key = false;
+    let mut out: Vec<String> = Vec::new();
+    for line in input.lines() {
+        let lower = line.to_ascii_lowercase();
+        let starts_key = lower.contains("-----begin") && lower.contains("private key");
+        let ends_key = lower.contains("-----end") && lower.contains("private key");
+        // A log tail can start in the middle of a PEM block, with no BEGIN.
+        if !in_private_key && !starts_key && ends_key {
+            for previous in &mut out {
+                previous.clear();
+                previous.push_str("[REDACTED]");
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            out.push("[REDACTED]".to_string());
+            continue;
+        }
+        let hide = in_private_key
+            || starts_key
+            || [
+                "password",
+                "secret",
+                "token",
+                "bearer",
+                "passphrase",
+                "api_key",
+                "apikey",
+                "key_hex",
+            ]
+            .iter()
+            .any(|word| lower.contains(word))
+            || ["authorization", "private key", "private_key", "private-key"]
+                .iter()
+                .any(|name| field_form(&lower, name));
+        if starts_key {
+            in_private_key = true;
+        }
+        if in_private_key && lower.contains("-----end") {
+            in_private_key = false;
+        }
+        if hide {
+            out.push("[REDACTED]".to_string());
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
 }
 
 /// Text of a failed daemon RPC. `page_token` names a request field, so it alone
@@ -8174,6 +8229,31 @@ address = "192.0.2.1"
     fn redact_text_replaces_sensitive_lines() {
         let redacted = redact_text("ok 1\napi_token=secret\npassword = nope\nok 2");
         assert_eq!(redacted, "ok 1\n[REDACTED]\n[REDACTED]\nok 2");
+    }
+
+    /// A log tail or crash report can hold a PEM private key, whose body
+    /// lines name nothing, or an HTTP authorization header.
+    #[test]
+    fn redact_text_hides_private_key_blocks_and_authorization_headers() {
+        let input = "before\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIK1\nAoGCCqGSM49\n\
+                     -----END EC PRIVATE KEY-----\nAuthorization: Basic dXNlcjpwYXNz\n\
+                     Proxy-Authorization: Bearer abc123\ntls passphrase=hunter2\nafter";
+        let redacted = redact_text(input);
+        assert_eq!(
+            redacted,
+            "before\n[REDACTED]\n[REDACTED]\n[REDACTED]\n[REDACTED]\n[REDACTED]\n[REDACTED]\n[REDACTED]\nafter"
+        );
+        // Metric names and real diagnostics that name these words stay readable.
+        let readable = "bgp_grpc_credential_reloads_total{outcome=\"success\"} 1\n\
+                        missing authorization metadata\n\
+                        private key file /etc/rustbgpd/server.key could not be inspected: Permission denied (os error 13)";
+        assert_eq!(redact_text(readable), readable);
+        // A tail that starts inside a PEM block hides the lines before END.
+        let tail = "MHcCAQEEIK1\nAoGCCqGSM49\n-----END EC PRIVATE KEY-----\nafter";
+        assert_eq!(
+            redact_text(tail),
+            "[REDACTED]\n[REDACTED]\n[REDACTED]\nafter"
+        );
     }
 
     #[test]
