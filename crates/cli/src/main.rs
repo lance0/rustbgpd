@@ -3921,6 +3921,12 @@ fn parse_cli(binary_name: &'static str) -> Cli {
                     "--tls-cert and --tls-key must be supplied together",
                 ));
             }
+            if cli.json && cli.json_lines {
+                return Err(command.error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--json cannot be used with --json-lines",
+                ));
+            }
             if let Command::Neighbor {
                 wide: true,
                 action: Some(_),
