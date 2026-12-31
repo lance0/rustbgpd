@@ -745,7 +745,12 @@ impl PeerManager {
             }
         }
         let update_group_impact = self
-            .plan_update_group_impact(candidate, live_snapshot, &rebuild)
+            .plan_update_group_impact(
+                candidate,
+                live_snapshot,
+                &rebuild,
+                &operational_diff.effective_neighbor_impact,
+            )
             .map_err(|error| match error {
                 super::update_group_plan::UpdateGroupImpactPlanError::InvalidCandidate(message) => {
                     RuntimeConfigTransactionPlanError::InvalidCandidate(message)

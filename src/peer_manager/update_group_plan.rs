@@ -59,20 +59,35 @@ fn same_families<T: Eq>(left: &[T], right: &[T]) -> bool {
         && right.iter().all(|family| left.contains(family))
 }
 
+enum MemberEdit {
+    Keep,
+    Rebuild,
+    Remove,
+    Policy(Option<PolicyChain>),
+}
+
+fn apply_export_policy(input: &mut UpdateGroupClassifierInput, policy: Option<&PolicyChain>) {
+    // Use the same planning identity as the RIB's running snapshot.
+    input.policy_fingerprint = policy.map(|chain| chain.groupability_fingerprint().to_string());
+    input.policy_provenance = policy.map(|chain| chain.groupability_provenance().to_string());
+    input.policy_requires_peer_context = policy.is_some_and(PolicyChain::requires_peer_context);
+}
+
+fn projected_state(input: UpdateGroupClassifierInput) -> PlannedGroupability {
+    let fingerprint = format!("{input:?}");
+    raw_state(&classify_update_group(input), &fingerprint)
+}
+
 fn candidate_input(
     live: &UpdateGroupPeerSnapshot,
     candidate: &ResolvedNeighbor,
     local_asn: u32,
     conditional_advertisement: bool,
 ) -> UpdateGroupClassifierInput {
-    let policy = candidate.export_policy.as_ref();
-    UpdateGroupClassifierInput {
-        // Same planning-identity digest the RIB snapshot rows carry —
-        // live-vs-candidate comparisons only match when both sides render
-        // chain content through `groupability_fingerprint` (LAN-886).
-        policy_fingerprint: policy.map(|chain| chain.groupability_fingerprint().to_string()),
-        policy_provenance: policy.map(|chain| chain.groupability_provenance().to_string()),
-        policy_requires_peer_context: policy.is_some_and(PolicyChain::requires_peer_context),
+    let mut input = UpdateGroupClassifierInput {
+        policy_fingerprint: None,
+        policy_provenance: None,
+        policy_requires_peer_context: false,
         target_is_ebgp: candidate.transport_config.peer.remote_asn != local_asn,
         target_is_rr_client: candidate.transport_config.route_reflector_client,
         target_local_role: candidate
@@ -91,7 +106,9 @@ fn candidate_input(
         orr_vantage: candidate.transport_config.orr_vantage,
         orf_installed: live.input.orf_installed,
         conditional_advertisement,
-    }
+    };
+    apply_export_policy(&mut input, candidate.export_policy.as_ref());
+    input
 }
 
 fn raw_state(
@@ -275,16 +292,116 @@ impl PeerManager {
         })
     }
 
+    /// Project sessions without an addressed config record. They keep the
+    /// negotiated classifier unless the transaction actually replaces them.
+    fn live_member_edits(
+        &self,
+        candidate: &Config,
+        live: &BTreeMap<PeerEndpoint, UpdateGroupPeerSnapshot>,
+        impacts: &[crate::config::EffectiveNeighborImpact],
+    ) -> Result<BTreeMap<PeerEndpoint, MemberEdit>, UpdateGroupImpactPlanError> {
+        let mut groups = BTreeSet::new();
+        let mut resets = BTreeSet::new();
+        let mut ports = BTreeSet::new();
+        let ranges: BTreeMap<_, _> = candidate
+            .dynamic_neighbors
+            .iter()
+            .filter_map(|range| {
+                Some((
+                    crate::config::effective_prefix_str(&range.prefix)?,
+                    range.peer_group.as_str(),
+                ))
+            })
+            .collect();
+        for impact in impacts {
+            if impact.is_dynamic_range {
+                let Some(key) = crate::config::effective_prefix_str(&impact.address) else {
+                    continue;
+                };
+                let Some(&group) = ranges.get(&key) else {
+                    continue;
+                };
+                if impact.kind.is_policy_chain() {
+                    groups.insert(group);
+                } else {
+                    resets.insert((key.0, key.1, group));
+                }
+            } else if impact.kind.is_policy_chain()
+                && let Some(name) = impact.interface_only.as_deref()
+            {
+                ports.insert(name);
+            }
+        }
+        // Policy applies by the group that admitted the member. Reconnects
+        // instead require a range that would admit the member today.
+        let mut edits = BTreeMap::new();
+        if !groups.is_empty() {
+            for target in self
+                .dynamic_policy_deltas(candidate, |name| groups.contains(name))
+                .map_err(|error| UpdateGroupImpactPlanError::InvalidCandidate(error.message))?
+            {
+                let endpoint = PeerEndpoint::new(target.address, target.interface.as_deref());
+                if live.contains_key(&endpoint) {
+                    edits.insert(endpoint, MemberEdit::Policy(target.export_policy));
+                }
+            }
+        }
+        for (key, managed) in &self.peers {
+            if !managed.is_dynamic && key.interface.is_none() {
+                continue;
+            }
+            let endpoint = PeerEndpoint::new(key.address, key.interface.as_deref());
+            if !live.contains_key(&endpoint) {
+                continue;
+            }
+            if managed.is_dynamic {
+                if managed.enabled
+                    && !resets.is_empty()
+                    && self.readmitting_range(key, managed).is_some_and(|range| {
+                        resets.contains(&(range.addr, range.prefix_len, range.peer_group.as_str()))
+                    })
+                {
+                    edits.insert(endpoint, MemberEdit::Rebuild);
+                } else {
+                    edits.entry(endpoint).or_insert(MemberEdit::Keep);
+                }
+            } else if let Some(name) = key.interface.as_deref()
+                && self.unnumbered_bound_peer(name).as_ref() == Some(key)
+            {
+                let edit = match candidate.neighbors.interface_only_on(name) {
+                    None => MemberEdit::Remove,
+                    Some(_) if self.binding_needs_replacement(name, candidate) => {
+                        MemberEdit::Rebuild
+                    }
+                    Some(record) if ports.contains(name) => {
+                        let (_, export) = candidate
+                            .interface_only_policy_chains(record)
+                            .ok_or_else(|| {
+                                UpdateGroupImpactPlanError::InvalidCandidate(format!(
+                                    "cannot resolve policy on {name}"
+                                ))
+                            })?;
+                        MemberEdit::Policy(export)
+                    }
+                    Some(_) => MemberEdit::Keep,
+                };
+                edits.insert(endpoint, edit);
+            }
+        }
+        Ok(edits)
+    }
+
     pub(super) fn plan_update_group_impact(
         &self,
         candidate: &Config,
         snapshot: UpdateGroupSnapshot,
         rebuild: &BTreeSet<PeerEndpoint>,
+        impacts: &[crate::config::EffectiveNeighborImpact],
     ) -> Result<UpdateGroupImpactPlan, UpdateGroupImpactPlanError> {
         let current = self
             .current_comparison_transports()
             .map_err(UpdateGroupImpactPlanError::Internal)?;
-        self.plan_update_group_impact_with_current(candidate, snapshot, &current, rebuild)
+        self.plan_update_group_impact_with_current(candidate, snapshot, &current, rebuild, impacts)
     }
 
     #[expect(
@@ -297,6 +414,7 @@ impl PeerManager {
         snapshot: UpdateGroupSnapshot,
         current: &BTreeMap<PeerEndpoint, Cow<'_, TransportConfig>>,
         rebuild: &BTreeSet<PeerEndpoint>,
+        impacts: &[crate::config::EffectiveNeighborImpact],
     ) -> Result<UpdateGroupImpactPlan, UpdateGroupImpactPlanError> {
         // ADR-0137: attached static neighbors take the per-peer path.
         let conditional_peers: BTreeSet<PeerEndpoint> = candidate
@@ -314,15 +432,17 @@ impl PeerManager {
                 ))
             })
             .collect();
-        let candidate = by_peer(candidate).map_err(UpdateGroupImpactPlanError::InvalidCandidate)?;
+        let addressed = by_peer(candidate).map_err(UpdateGroupImpactPlanError::InvalidCandidate)?;
         let live = snapshot
             .peers
             .into_iter()
             .filter_map(|row| Some((row.peer.endpoint()?, row)))
             .collect::<BTreeMap<_, _>>();
+        let edits = self.live_member_edits(candidate, &live, impacts)?;
         let peers = current
             .keys()
-            .chain(candidate.keys())
+            .chain(addressed.keys())
+            .chain(edits.keys())
             .cloned()
             .collect::<BTreeSet<_>>();
 
@@ -330,9 +450,10 @@ impl PeerManager {
         let mut raw_groups = BTreeSet::new();
         for peer in peers {
             let current_cfg = current.get(&peer);
-            let candidate_cfg = candidate.get(&peer);
+            let candidate_cfg = addressed.get(&peer);
+            let member = edits.get(&peer);
             let live = live.get(&peer);
-            let current_state = if current_cfg.is_none() {
+            let current_state = if current_cfg.is_none() && member.is_none() {
                 PlannedGroupability::Absent
             } else {
                 live.map_or_else(
@@ -342,34 +463,44 @@ impl PeerManager {
                     |row| raw_state(&row.classification, &format!("{:?}", row.input)),
                 )
             };
-            let candidate_state = match (live, current_cfg, candidate_cfg) {
-                (_, _, None) => PlannedGroupability::Absent,
-                (Some(live), Some(current), Some(candidate))
+            let candidate_state = match (live, current_cfg, candidate_cfg, member) {
+                (_, _, None, None | Some(MemberEdit::Remove)) => PlannedGroupability::Absent,
+                (_, _, None, Some(MemberEdit::Keep)) => current_state.clone(),
+                (Some(live), _, None, Some(MemberEdit::Policy(export))) => {
+                    let mut input = live.input.clone();
+                    apply_export_policy(&mut input, export.as_ref());
+                    projected_state(input)
+                }
+                (Some(live), Some(current), Some(candidate), _)
                     if !rebuild.contains(&peer)
                         && preserves_negotiation(current.as_ref(), &candidate.transport_config) =>
                 {
-                    let input = candidate_input(
+                    projected_state(candidate_input(
                         live,
                         candidate,
                         self.local_asn,
                         conditional_peers.contains(&peer),
-                    );
-                    let fingerprint = format!("{input:?}");
-                    raw_state(&classify_update_group(input), &fingerprint)
+                    ))
                 }
                 _ => PlannedGroupability::Indeterminate {
                     reason: "indeterminate_session_negotiation".to_string(),
                 },
             };
-            let provenance = match (&candidate_state, candidate_cfg) {
-                (PlannedGroupability::Indeterminate { .. }, _) => "session_negotiation".to_string(),
-                (_, Some(candidate)) => candidate
+            let provenance = match (&candidate_state, candidate_cfg, member) {
+                (PlannedGroupability::Indeterminate { .. }, _, _) => "session_negotiation",
+                (_, Some(candidate), _) => candidate
                     .export_policy
                     .as_ref()
-                    .map_or("no_export_policy", PolicyChain::groupability_provenance)
-                    .to_string(),
-                _ => "session_negotiation".to_string(),
-            };
+                    .map_or("no_export_policy", PolicyChain::groupability_provenance),
+                (_, None, Some(MemberEdit::Policy(policy))) => policy
+                    .as_ref()
+                    .map_or("no_export_policy", PolicyChain::groupability_provenance),
+                (_, None, Some(MemberEdit::Keep)) => live
+                    .and_then(|row| row.input.policy_provenance.as_deref())
+                    .unwrap_or("no_export_policy"),
+                _ => "session_negotiation",
+            }
+            .to_string();
             for state in [&current_state, &candidate_state] {
                 if let PlannedGroupability::Group { id } = state {
                     raw_groups.insert(id.clone());
@@ -501,7 +632,12 @@ mod tests {
         }
         let before = crate::config::POLICY_RESOLUTIONS.with(std::cell::Cell::get);
         let plan = mgr
-            .plan_update_group_impact(&candidate, UpdateGroupSnapshot::default(), &BTreeSet::new())
+            .plan_update_group_impact(
+                &candidate,
+                UpdateGroupSnapshot::default(),
+                &BTreeSet::new(),
+                &[],
+            )
             .unwrap();
         let resolved_during_plan =
             crate::config::POLICY_RESOLUTIONS.with(std::cell::Cell::get) - before;
@@ -592,10 +728,11 @@ peer_group = "stable"
                 snapshot.clone(),
                 &old_current,
                 &BTreeSet::new(),
+                &[],
             )
             .unwrap();
         let table_plan = mgr
-            .plan_update_group_impact(&candidate, snapshot, &BTreeSet::new())
+            .plan_update_group_impact(&candidate, snapshot, &BTreeSet::new(), &[])
             .unwrap();
         assert_eq!(table_plan, old_plan);
         let transitions = table_plan
