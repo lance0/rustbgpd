@@ -3658,7 +3658,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                      mutations this pass (fail closed)"
                 );
             }
-            if let Some(live) = &l3_live {
+            if let Some(live) = &mut l3_live {
+                self.state.l3_owned.recognize_unstamped(live);
                 self.relinquish_foreign_l3(live);
                 self.state
                     .note_missing_l3(live, &ready_l3vxlan_ifindex, &intent.ip_vrfs);
@@ -3815,6 +3816,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.state.remember_l3_releases(&rows);
                 self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
                     .await;
+                self.state.l3_owned.recognize_unstamped(live);
             }
             // While a route stays, so do the rows that resolve its gateways.
             let mut held_rows = None;
@@ -6873,6 +6875,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                 }
                 ReceiptKey::Neighbor(key) => {
+                    self.state.l3_owned.unstamped.remove(&key);
                     self.state.l3_owned.kernel_neighbors.remove(&key);
                     released = L3RowKey::Neighbor(key);
                     tracing::warn!(
@@ -10403,6 +10406,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 let rows = withdrawn_l3_rows(&l3_drain_plan.ops);
                 self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
                     .await;
+                self.state.l3_owned.recognize_unstamped(live);
             }
             let mut l3_drain_withheld = self.state.pending_l3.is_some()
                 || (!l3_drain_plan.ops.is_empty() && l3_drain_live.is_none());
@@ -17181,8 +17185,8 @@ mod l3_delete_bookkeeping_tests {
     struct Fixture {
         actor: ReconcileActor<InMemoryDataplane>,
         handle: InMemoryHandle,
-        _intent_tx: watch::Sender<Arc<DataplaneIntent>>,
-        _report_rx: mpsc::Receiver<DataplaneReport>,
+        intent_tx: watch::Sender<Arc<DataplaneIntent>>,
+        report_rx: mpsc::Receiver<DataplaneReport>,
     }
 
     fn fixture() -> Fixture {
@@ -17200,8 +17204,8 @@ mod l3_delete_bookkeeping_tests {
         Fixture {
             actor,
             handle,
-            _intent_tx: intent_tx,
-            _report_rx: report_rx,
+            intent_tx,
+            report_rx,
         }
     }
 
@@ -17736,6 +17740,72 @@ mod l3_delete_bookkeeping_tests {
                 exact
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn retry_stamp(errno: Option<i32>, takeover: bool) {
+        use rustbgpd_evpn::ip_vrf::{RemoteIpPrefixEntry, RemoteIpPrefixTable};
+        let mut f = fixture();
+        f.actor.dataplane.failed_confirmation =
+            Some(crate::linux::l3_wire_tests::failed_confirmation(errno).await);
+        f.handle.set_ip_vrf_status(
+            vrf(),
+            IpVrfStatus::Ready {
+                vrf_ifindex: 41,
+                l3vxlan_ifindex: IFINDEX,
+                table_id: TABLE_ID,
+                local_vtep_ip: "10.0.0.1".parse().unwrap(),
+                router_mac: MacAddress::new([2, 0, 0, 0, 0, 16]),
+            },
+        );
+        f.handle.set_l3vxlan_ifindex(vrf(), IFINDEX);
+        let hop = members()[0];
+        let mut routes = RemoteIpPrefixTable::new();
+        routes.insert_resolved(
+            vrf(),
+            RemoteIpPrefixEntry::single(route().1, hop, 101, router_mac()),
+        );
+        let mut intent = DataplaneIntent::empty();
+        intent.ip_vrfs = Arc::new(super::l3_identity_guard_tests::current());
+        intent.remote_ip_prefixes = Arc::new(routes);
+        f.intent_tx.send_replace(Arc::new(intent));
+        f.actor.reconcile_once_for_test().await;
+        f.report_rx.try_recv().unwrap();
+        let key = (IFINDEX, hop);
+        assert!(!f.handle.l3_neighbors()[&key].marked);
+        let other = MacAddress::new([2, 0, 0, 0, 0, 7]);
+        if takeover {
+            f.handle.pre_load_l3_neighbor(IFINDEX, hop, other, false);
+        }
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        f.actor.reconcile_once_for_test().await;
+        f.report_rx.try_recv().unwrap();
+        let row = f.handle.l3_neighbors()[&key];
+        assert_eq!(row.marked, !takeover, "retry only our acknowledged row");
+        assert_eq!(row.router_mac, if takeover { other } else { router_mac() });
+        assert_eq!(f.handle.kernel_has_l3_route(TABLE_ID, route().1), !takeover);
+        assert!(f.actor.state.pending_l3.is_none());
+        if !takeover {
+            // A successful retry ends the exception, even for the same MAC.
+            f.handle
+                .pre_load_l3_neighbor(IFINDEX, hop, router_mac(), false);
+            f.actor.reconcile_once_for_test().await;
+            assert!(!f.handle.l3_neighbors()[&key].marked);
+            assert!(!f.actor.state.l3_owned.kernel_neighbors.contains_key(&key));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn stamp_confirmation_refused() {
+        retry_stamp(Some(libc::EPERM), false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn stamp_confirmation_lost_without_landing() {
+        retry_stamp(None, false).await;
+        retry_stamp(None, true).await;
     }
 
     #[tokio::test(start_paused = true)]

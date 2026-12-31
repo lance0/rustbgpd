@@ -163,6 +163,9 @@ pub struct L3OwnedState {
     /// VRF is retained so cleanup names the original owner even when
     /// no route install remains.
     pub kernel_neighbors: BTreeMap<(u32, IpAddr), L3ResolutionReceipt<MacAddress>>,
+    /// Subset of written neighbors acknowledged without a confirmed protocol
+    /// mark. Retry the mark even when the desired MAC has not changed.
+    pub unstamped: BTreeSet<(u32, IpAddr)>,
     /// `(l3vxlan_ifindex, router_mac) → receipt` for every programmed
     /// L3VXLAN FDB row. Same lifecycle as `kernel_neighbors`; the dst
     /// drives replacement on VTEP or VNI drift.
@@ -798,8 +801,9 @@ pub fn compute_l3_diff(
         let changed =
             installed.is_none_or(|r| r.vrf_id != *vrf_id || r.value != *desired_router_mac);
         let row = L3RowKey::Neighbor((*idx, *nh));
-        if changed || owned.missing.contains(&row) {
-            if !changed {
+        let missing = owned.missing.contains(&row);
+        if changed || missing || owned.unstamped.contains(&(*idx, *nh)) {
+            if !changed && missing {
                 plan.restores.insert(row);
             }
             plan.ops.push(DataplaneOp::AddL3Neighbor {
@@ -1325,8 +1329,7 @@ pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp) {
             next_hop,
             router_mac,
         } => {
-            // Insert-or-replace with the VRF whose confirmed write
-            // programmed the row.
+            owned.unstamped.remove(&(*l3vxlan_ifindex, *next_hop));
             owned.kernel_neighbors.insert(
                 (*l3vxlan_ifindex, *next_hop),
                 L3ResolutionReceipt {
@@ -1340,6 +1343,7 @@ pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp) {
             next_hop,
             ..
         } => {
+            owned.unstamped.remove(&(*l3vxlan_ifindex, *next_hop));
             owned
                 .kernel_neighbors
                 .remove(&(*l3vxlan_ifindex, *next_hop));

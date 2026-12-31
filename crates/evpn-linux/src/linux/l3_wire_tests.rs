@@ -33,6 +33,17 @@ fn requests(first: Handle) -> request::FdbRequest {
     request::FdbRequest::from_handles([first, scripted_socket::handle(|_| reply(0))])
 }
 
+pub(crate) async fn failed_confirmation(errno: Option<i32>) -> DataplaneError {
+    let mut replies = [Some(libc::EINVAL), Some(0), errno].into_iter();
+    let mut dp = requests(scripted_socket::handle(move |_| {
+        replies.next().unwrap().map_or_else(Vec::new, reply)
+    }));
+    let unavailable = std::sync::atomic::AtomicBool::new(false);
+    l3::install_l3_neighbor(&mut dp, 42, NH, MAC, &unavailable)
+        .await
+        .unwrap_err()
+}
+
 async fn lost_write(first: Handle) {
     let mut requests = requests(first);
     let route = route();
@@ -92,9 +103,17 @@ async fn l3_neighbor_stamp_requires_two_refusals() {
         assert_eq!(rx.try_recv(), Ok(false));
         assert_eq!(rx.try_recv(), Ok(true), "restore the mark on this row");
         match confirmation {
-            None => assert!(matches!(result, Err(DataplaneError::Unconfirmed(_)))),
-            Some(libc::EPERM) => {
-                assert!(matches!(result, Err(DataplaneError::PermissionDenied(_))));
+            None | Some(libc::EPERM) => {
+                let Err(DataplaneError::NeighborStampFailed(cause)) = result else {
+                    panic!("lost the acknowledged neighbor")
+                };
+                match *cause {
+                    DataplaneError::Unconfirmed(_) => assert!(confirmation.is_none()),
+                    DataplaneError::PermissionDenied(_) => {
+                        assert_eq!(confirmation, Some(libc::EPERM));
+                    }
+                    other => panic!("unexpected confirmation failure: {other}"),
+                }
             }
             _ => result.unwrap(),
         }

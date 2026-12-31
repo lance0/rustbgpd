@@ -61,6 +61,8 @@ pub struct InMemoryDataplane {
     pub(crate) reject_l3_inventory: bool,
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) lose_group_ack: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) failed_confirmation: Option<DataplaneError>,
     state: Arc<Mutex<State>>,
     events_rx: mpsc::Receiver<KernelEvent>,
     events_tx: mpsc::Sender<KernelEvent>,
@@ -382,6 +384,8 @@ impl InMemoryDataplane {
             reject_l3_inventory: false,
             #[cfg(all(test, target_os = "linux"))]
             lose_group_ack: false,
+            #[cfg(all(test, target_os = "linux"))]
+            failed_confirmation: None,
             state: Arc::new(Mutex::new(State {
                 nexthop_ops: BTreeMap::new(),
                 kernel: KernelSnapshot::new(),
@@ -587,9 +591,23 @@ impl Dataplane for InMemoryDataplane {
             DataplaneOp::RemoveFloodFdb { vni, .. } => self.silent_removal(*vni),
             _ => None,
         };
-        let result = match &silent {
-            Some(_) => Ok(()),
-            None => self.apply_inner(op),
+        let result = match (&silent, op) {
+            (Some(_), _) => Ok(()),
+            #[cfg(all(test, target_os = "linux"))]
+            (
+                None,
+                DataplaneOp::AddL3Neighbor {
+                    l3vxlan_ifindex,
+                    next_hop,
+                    router_mac,
+                    ..
+                },
+            ) if self.failed_confirmation.is_some() => {
+                self.handle()
+                    .pre_load_l3_neighbor(*l3vxlan_ifindex, *next_hop, *router_mac, false);
+                Err(self.failed_confirmation.take().unwrap())
+            }
+            (None, _) => self.apply_inner(op),
         };
         async move {
             if let Some(wait) = silent {

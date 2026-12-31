@@ -59,7 +59,13 @@ impl ActorState {
                 .get(&key)
                 .map(|r| r.value)
                 .or_else(|| self.adopted_l3_neighbors.get(&key)?.value)
-                .map(Value::Neighbor),
+                .map(|mac| {
+                    if owned.unstamped.contains(&key) {
+                        Value::Unstamped(mac)
+                    } else {
+                        Value::Neighbor(mac)
+                    }
+                }),
             L3RowKey::Fdb(key) => owned
                 .kernel_fdb
                 .get(&key)
@@ -102,6 +108,24 @@ impl ActorState {
         use crate::DataplaneError::{Unconfirmed, UnconfirmedUnstamped};
         use DataplaneOp::{
             AddRemoteIpRoute, AddRemoteIpRouteEcmp, RemoveRemoteIpRoute, RemoveRemoteIpRouteEcmp,
+        };
+        // The confirming replace starts from a known row, not from the
+        // receipt that preceded the first attempt. Only a lost reply needs
+        // settlement; a refusal follows ordinary retry backoff.
+        let error = if let crate::DataplaneError::NeighborStampFailed(cause) = error
+            && let DataplaneOp::AddL3Neighbor {
+                l3vxlan_ifindex,
+                next_hop,
+                ..
+            } = *op
+        {
+            let key = (l3vxlan_ifindex, next_hop);
+            crate::l3_diff::record_l3_success(&mut self.l3_owned, op);
+            self.l3_owned.unstamped.insert(key);
+            self.adopted_l3_neighbors.remove(&key);
+            cause.as_ref()
+        } else {
+            error
         };
         if !matches!(error, Unconfirmed(_) | UnconfirmedUnstamped(_)) {
             return false;
@@ -283,24 +307,7 @@ impl PendingWrite {
                     (None, false) => Some(Value::Absent),
                 }
             }
-            L3RowKey::Neighbor(key) => match (
-                live.neighbors.get(&key),
-                live.foreign_neighbors.contains_key(&key),
-            ) {
-                (None, true)
-                    if let Value::Unstamped(mac) = self.intended
-                        && let Some(m) = live.unstamped_neighbors.get(&key)
-                        && m.is_none_or(|v| {
-                            v == mac || self.before == Some(Value::Neighbor(v))
-                        }) =>
-                {
-                    None
-                }
-                (Some(r), false) if r.vrf_id == vrf => r.router_mac.map(Value::Neighbor),
-                (Some(_), _) => None,
-                (None, true) => Some(Value::Foreign),
-                (None, false) => Some(Value::Absent),
-            },
+            L3RowKey::Neighbor(key) => self.neighbor(live, vrf, key),
             L3RowKey::Fdb(key) => {
                 match (live.l3vxlan_fdb.get(&key), live.foreign_fdb.contains(&key)) {
                     (Some(r), false)
@@ -313,6 +320,30 @@ impl PendingWrite {
                     (None, false) => Some(Value::Absent),
                 }
             }
+        }
+    }
+
+    fn neighbor(&self, live: &L3AdoptionDump, vrf: IpVrfId, key: (u32, IpAddr)) -> Option<Value> {
+        if let Some(Value::Unstamped(mac)) = self.before
+            && live.matches_unstamped(key, mac)
+        {
+            return Some(Value::Unstamped(mac));
+        }
+        match (
+            live.neighbors.get(&key),
+            live.foreign_neighbors.contains_key(&key),
+        ) {
+            (None, true)
+                if let Value::Unstamped(mac) = self.intended
+                    && let Some(m) = live.unstamped_neighbors.get(&key)
+                    && m.is_none_or(|v| v == mac || self.before == Some(Value::Neighbor(v))) =>
+            {
+                None
+            }
+            (Some(r), false) if r.vrf_id == vrf => r.router_mac.map(Value::Neighbor),
+            (Some(_), _) => None,
+            (None, true) => Some(Value::Foreign),
+            (None, false) => Some(Value::Absent),
         }
     }
 
@@ -356,7 +387,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let pending = self.state.pending_l3.take().expect("observed above");
         self.state.progress.set_l3_hold(None);
         self.inventory_ready(InventoryRead::L3Write);
-        let landed = seen == pending.intended;
+        // An unchanged unmarked row proves only the earlier ACK, even if
+        // a later unstamped retry also lost its reply.
+        let landed = seen == pending.intended && !matches!(seen, Value::Unstamped(_));
         let installed = landed && seen != Value::Absent;
         if !installed && let Some((key, id)) = pending.created {
             self.release_adopted_l3_fdb_nhg(key, id);
@@ -396,6 +429,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             L3RowKey::Neighbor(key) => {
                 self.state.adopted_l3_neighbors.remove(&key);
                 if !installed {
+                    self.state.l3_owned.unstamped.remove(&key);
                     self.state.l3_owned.kernel_neighbors.remove(&key);
                 }
             }

@@ -162,6 +162,27 @@ impl L3CensusIndex {
 }
 
 impl L3OwnedState {
+    /// Only a receipt from this run can override the strict adoption rule.
+    /// Keep the foreign guard intact for another MAC, protocol or device.
+    pub(super) fn recognize_unstamped(&self, live: &mut L3AdoptionDump) {
+        for &key in &self.unstamped {
+            let receipt = self.kernel_neighbors[&key];
+            let vrf_id = receipt.vrf_id;
+            if live.matches_unstamped(key, receipt.value)
+                && super::l3_verified_identity(vrf_id, None, key.0, live).is_some()
+            {
+                live.foreign_neighbors.remove(&key);
+                live.neighbors.insert(
+                    key,
+                    crate::l3_adoption::AdoptedL3Neighbor {
+                        vrf_id,
+                        router_mac: Some(receipt.value),
+                    },
+                );
+            }
+        }
+    }
+
     pub(super) fn l3_receipt_scopes(&self) -> impl Iterator<Item = ReceiptScope> + '_ {
         row_scopes(
             &self.installs,
