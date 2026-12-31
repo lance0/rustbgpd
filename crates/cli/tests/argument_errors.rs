@@ -17,6 +17,8 @@ const USAGE: i32 = 64;
 
 #[test]
 fn tls_global_flags_require_a_complete_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let ca = directory.path().join("absent.pem");
     for (first, second) in [("--tls-cert", "--tls-key"), ("--tls-key", "--tls-cert")] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
         command
@@ -27,9 +29,14 @@ fn tls_global_flags_require_a_complete_identity() {
             .args(["--addr", "https://router:50051", first, "one.pem", "health"]);
         let missing = command.output().unwrap();
         assert_eq!(missing.status.code(), Some(USAGE), "{missing:?}");
-        let paired = command.args([second, "two.pem"]).output().unwrap();
+        let paired = command
+            .args([second, "two.pem", "--tls-ca"])
+            .arg(&ca)
+            .output()
+            .unwrap();
         assert!(
-            String::from_utf8_lossy(&paired.stderr).contains("HTTPS requires --tls-ca"),
+            String::from_utf8_lossy(&paired.stderr)
+                .contains(&format!("failed to read TLS CA bundle {}:", ca.display())),
             "{paired:?}"
         );
     }
