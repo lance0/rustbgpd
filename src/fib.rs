@@ -1105,7 +1105,6 @@ pub(crate) fn project_fib_intent_with_peer_groups(
 struct FibProjectionState {
     table: FibTableConfig,
     intent: FibIntent,
-    table_frozen: bool,
     route_limit_drops: RouteLimitDropCounters,
     filter_drops: BTreeMap<FibFilterDropKind, RouteLimitDropCounters>,
 }
@@ -1144,7 +1143,6 @@ impl FibIntentBuilder {
                 .map(|table| FibProjectionState {
                     table,
                     intent: FibIntent::default(),
-                    table_frozen: false,
                     route_limit_drops: RouteLimitDropCounters::default(),
                     filter_drops: BTreeMap::new(),
                 })
@@ -1155,21 +1153,23 @@ impl FibIntentBuilder {
     }
 
     pub(crate) fn push(&mut self, candidates: &[FibInstallCandidate]) {
-        let _ = self.push_inner(candidates, None);
+        let _ = self.push_inner(candidates, None, None);
     }
 
     pub(crate) fn push_until(
         &mut self,
         candidates: &[FibInstallCandidate],
         deadline: tokio::time::Instant,
+        owned: Option<&FibOwnedState>,
     ) -> bool {
-        self.push_inner(candidates, Some(deadline))
+        self.push_inner(candidates, Some(deadline), owned)
     }
 
     fn push_inner(
         &mut self,
         candidates: &[FibInstallCandidate],
         deadline: Option<tokio::time::Instant>,
+        owned: Option<&FibOwnedState>,
     ) -> bool {
         let record_filter_drops = self.record_filter_drops;
         for state in &mut self.tables {
@@ -1253,7 +1253,7 @@ impl FibIntentBuilder {
                 if let Some(limit) = table.table.max_routes
                     && record_if_over_route_limit(
                         &mut state.intent,
-                        &mut state.table_frozen,
+                        owned,
                         &mut state.route_limit_drops,
                         table.name,
                         key,
@@ -1288,7 +1288,7 @@ impl FibIntentBuilder {
                 table_id: state.table.table_id,
                 metric: state.table.metric,
             };
-            if state.table_frozen {
+            if !state.intent.frozen_tables.is_empty() {
                 annotate_route_limit_drops(
                     &mut state.intent.drops,
                     None,
@@ -1430,7 +1430,7 @@ fn annotate_filter_drops(
 
 fn record_if_over_route_limit(
     intent: &mut FibIntent,
-    table_frozen: &mut bool,
+    owned: Option<&FibOwnedState>,
     counters: &mut RouteLimitDropCounters,
     table_name: &str,
     key: FibRouteKey,
@@ -1438,18 +1438,25 @@ fn record_if_over_route_limit(
     limit: u32,
 ) -> bool {
     let projected_len = intent.routes.len() + usize::from(!intent.routes.contains_key(&key));
-    if !*table_frozen && projected_len <= limit as usize {
-        return false;
-    }
-    if !*table_frozen {
-        *table_frozen = true;
+    // Each projection state builds one table. Freeze on all eligible keys,
+    // but spend the rejection sample only on rows we do not already own.
+    let is_owned = |key: &FibRouteKey| owned.is_some_and(|state| state.routes.contains_key(key));
+    if intent.frozen_tables.is_empty() {
+        if projected_len <= limit as usize {
+            return false;
+        }
         intent.frozen_tables.insert(key.table_key());
         for projected in std::mem::take(&mut intent.routes).into_values() {
             intent.frozen_eligible_keys.insert(projected.key);
-            push_route_limit_drop(intent, table_name, &projected, limit, counters);
+            if !is_owned(&projected.key) {
+                push_route_limit_drop(intent, table_name, &projected, limit, counters);
+            }
         }
     }
     intent.frozen_eligible_keys.insert(key);
+    if is_owned(&key) {
+        return true;
+    }
     push_route_limit_drop_for_route(
         intent,
         table_name,
