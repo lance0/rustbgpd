@@ -10108,6 +10108,168 @@ policy client-x {
         assert_eq!(policy_stats_peer(&roster, &numbered).unwrap().key, numbered);
     }
 
+    async fn required_policy_selector_errors(
+        service: &PolicyService,
+        selector: &str,
+    ) -> Vec<(&'static str, Status)> {
+        let mut errors = Vec::new();
+        errors.push((
+            "GetNeighborPolicyChains",
+            PolicyServiceRpc::get_neighbor_policy_chains(
+                service,
+                Request::new(proto::GetNeighborPolicyChainsRequest {
+                    address: selector.to_string(),
+                }),
+            )
+            .await
+            .expect_err("required selector must fail"),
+        ));
+        errors.push((
+            "ExplainImportPolicy",
+            PolicyServiceRpc::explain_import_policy(
+                service,
+                Request::new(proto::ExplainImportPolicyRequest {
+                    peer_address: selector.to_string(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect_err("required selector must fail"),
+        ));
+        errors.push((
+            "ListRejectedRoutes",
+            PolicyServiceRpc::list_rejected_routes(
+                service,
+                Request::new(proto::ListRejectedRoutesRequest {
+                    peer_address: selector.to_string(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect_err("required selector must fail"),
+        ));
+        errors.push((
+            "ListPrePolicyRoutes",
+            PolicyServiceRpc::list_pre_policy_routes(
+                service,
+                Request::new(proto::ListPrePolicyRoutesRequest {
+                    peer_address: selector.to_string(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect_err("required selector must fail"),
+        ));
+        errors.push((
+            "ComparePolicy",
+            PolicyServiceRpc::compare_policy(
+                service,
+                Request::new(proto::ComparePolicyRequest {
+                    rpol_source: TEST_RPOL.to_string(),
+                    policies: vec!["customer-in(200)".to_string()],
+                    peer: selector.to_string(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect_err("required selector must fail"),
+        ));
+        errors
+    }
+
+    async fn test_policy_selector_error(service: &PolicyService, selector: &str) -> Status {
+        PolicyServiceRpc::test_policy(
+            service,
+            Request::new(proto::TestPolicyRequest {
+                peer: selector.to_string(),
+                direction: "import".to_string(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("optional dry-run selector must fail")
+    }
+
+    async fn policy_stats_selector_error(service: &PolicyService, selector: &str) -> Status {
+        PolicyServiceRpc::get_policy_stats(
+            service,
+            Request::new(proto::GetPolicyStatsRequest {
+                peer_address: selector.to_string(),
+                direction: "import".to_string(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("policy stats selector must fail")
+    }
+
+    #[tokio::test]
+    async fn selector_reads_wait_for_the_startup_roster() {
+        let mut peer = crate::import_roster::test_support::peer(
+            "fe80::1",
+            tokio::sync::watch::channel(None).1,
+        );
+        peer.key = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        let import = crate::import_roster::test_support::publisher(vec![peer], vec![]);
+        let (watchdog, _terminal) =
+            crate::runtime_config_settlement::RuntimeConfigSettlementWatchdog::for_crate_test(
+                Duration::from_secs(60),
+            );
+        let gate = DaemonGate::new();
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
+        let service = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None)
+            .with_import_roster(import.reader())
+            .with_runtime_config_settlement(watchdog.clone(), gate.clone());
+
+        gate.arm_initial_roster();
+        for (name, error) in required_policy_selector_errors(&service, "fe80::1%eth1").await {
+            assert_eq!(error.code(), tonic::Code::Unavailable, "{name}: {error:?}");
+        }
+        let error = test_policy_selector_error(&service, "fe80::1%eth1").await;
+        assert_eq!(error.code(), tonic::Code::Unavailable, "{error:?}");
+        for selector in ["fe80::1%eth1", "192.0.2.99"] {
+            let error = policy_stats_selector_error(&service, selector).await;
+            assert_eq!(
+                error.code(),
+                tonic::Code::Unavailable,
+                "{selector}: {error:?}"
+            );
+        }
+        for (name, error) in required_policy_selector_errors(&service, "not-an-ip").await {
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{name}: {error:?}"
+            );
+        }
+        let error = test_policy_selector_error(&service, "not-an-ip").await;
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error:?}");
+        let error = policy_stats_selector_error(&service, "not-an-ip").await;
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error:?}");
+
+        gate.complete_initial_roster();
+        for (name, error) in required_policy_selector_errors(&service, "fe80::1%eth1").await {
+            assert_eq!(error.code(), tonic::Code::NotFound, "{name}: {error:?}");
+        }
+        let error = test_policy_selector_error(&service, "fe80::1%eth1").await;
+        assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
+        for selector in ["fe80::1%eth1", "192.0.2.99"] {
+            let error = policy_stats_selector_error(&service, selector).await;
+            assert_eq!(error.code(), tonic::Code::NotFound, "{selector}: {error:?}");
+        }
+        for (name, error) in required_policy_selector_errors(&service, "not-an-ip").await {
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{name}: {error:?}"
+            );
+        }
+        let error = test_policy_selector_error(&service, "not-an-ip").await;
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error:?}");
+        let error = policy_stats_selector_error(&service, "not-an-ip").await;
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error:?}");
+    }
+
     fn rejected_entry(detail: &str) -> rustbgpd_transport::RejectedRouteEntry {
         use rustbgpd_telemetry::reason_labels::ImportRejectReason;
         rustbgpd_transport::RejectedRouteEntry {

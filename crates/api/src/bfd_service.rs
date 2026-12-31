@@ -260,6 +260,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_and_unknown_selectors_wait_for_the_startup_roster() {
+        let mut known = crate::actor_read::mock_known_peer_queries(
+            "10.0.0.1".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+        );
+        let mut peer = crate::import_roster::test_support::peer(
+            "fe80::1",
+            tokio::sync::watch::channel(None).1,
+        );
+        peer.key =
+            crate::peer_types::PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        let roster = crate::import_roster::test_support::publisher(vec![peer], vec![]);
+        known.roster = Some(roster.reader());
+        let gate = known.daemon_gate.clone();
+        gate.arm_initial_roster();
+        let svc =
+            BfdService::with_snapshot(std::sync::Arc::new(Vec::new)).with_known_peer_queries(known);
+        let view = |peer: &str| {
+            svc.get_bfd_sessions(Request::new(proto::GetBfdSessionsRequest {
+                peer_address: peer.to_string(),
+            }))
+        };
+        for selector in ["fe80::1%eth1", "192.0.2.99"] {
+            let error = view(selector).await.unwrap_err();
+            assert_eq!(
+                error.code(),
+                tonic::Code::Unavailable,
+                "{selector}: {error:?}"
+            );
+        }
+        let error = view("not-an-ip").await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        gate.complete_initial_roster();
+        for selector in ["fe80::1%eth1", "192.0.2.99"] {
+            let error = view(selector).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::NotFound, "{selector}: {error:?}");
+        }
+        let error = view("not-an-ip").await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
     async fn default_service_has_no_sessions() {
         let svc = BfdService::default();
         let resp = svc
