@@ -479,6 +479,9 @@ impl PeerManager {
         {
             return String::new();
         }
+        // The retained-member sweep during the trial cleared this flag
+        // without releasing disabled members. Check them against the winner.
+        self.retention.admission_dirty = true;
         self.settle_dead_lettered_pending(restore);
         if !restore {
             self.limit_trial = None;
