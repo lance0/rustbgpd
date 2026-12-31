@@ -1,4 +1,4 @@
 ### Fixed
 
-- rbgp accepts a client certificate and key on opposite sides of a subcommand and still
+- `rbgp` accepts `--tls-cert` and `--tls-key` on opposite sides of a subcommand and
   rejects an incomplete pair.
