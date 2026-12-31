@@ -453,6 +453,9 @@ struct GenerationHold {
 struct Port {
     /// Discovery's current binding.
     desired: Option<Endpoint>,
+    /// Keep the working endpoint through a settings change, not beyond
+    /// the next bind. Only discovery owns the lasting binding.
+    rebind: Option<Endpoint>,
     /// None while only BFD cleanup keeps a deleted neighbor's entry alive.
     /// A re-add starts a new discovery instance even if cleanup is pending.
     instance: Option<u64>,
@@ -798,6 +801,7 @@ impl PeerManager {
             if current.1 != LinkState::Up
                 || previous.is_some_and(|(ifindex, _)| ifindex != current.0)
             {
+                port.rebind = None;
                 unnumbered.reconcile_due = true;
             }
         }
@@ -2114,9 +2118,12 @@ impl PeerManager {
             }
             // The working address, even when discovery has meanwhile seen
             // another router's RA: a settings edit never moves the peer.
-            if let Some(endpoint) = endpoint {
-                port.desired = Some(endpoint);
-            }
+            // A link change can precede this edit in the same round.
+            // Do not resurrect an endpoint invalidated before retirement.
+            port.rebind = endpoint.filter(|ep| {
+                port.link
+                    .is_none_or(|(index, state)| state == LinkState::Up && index == ep.ifindex)
+            });
         } else {
             // The peer keeps its old settings; try again.
             self.arm_unnumbered_retry();
@@ -2210,6 +2217,7 @@ impl PeerManager {
         // The next Start must receive a Link even when the index is unchanged.
         let port = self.port_mut(name);
         port.desired = None;
+        port.rebind = None;
         port.link = None;
         if port.instance.take().is_some()
             && let Some(unnumbered) = &self.unnumbered
@@ -2352,7 +2360,8 @@ impl PeerManager {
         // A binding learned on an older index of a recreated interface is
         // stale: the link monitor may report the recreation as Up then Up.
         let desired = port
-            .desired
+            .rebind
+            .or(port.desired)
             .filter(|endpoint| current_ifindex.is_none_or(|i| i == endpoint.ifindex));
 
         if let Some(key) = bound {
@@ -2950,7 +2959,7 @@ impl PeerManager {
             info!(interface = %name, %address, "unnumbered: inbound connection on a link that is down, dropping");
             return self.refuse_inbound();
         }
-        if let Some(desired) = port.desired
+        if let Some(desired) = port.rebind.or(port.desired)
             && desired.address != address
         {
             warn!(
@@ -3599,6 +3608,7 @@ impl PeerManager {
         let settings = self.current_config.bind_time_settings(&neighbor);
         let port = self.port_mut(name);
         port.rib_peer = port.rib_peer.or(Some(rib_peer));
+        port.rebind = None;
         port.bound = Some(key.clone());
         port.settings = settings;
         self.end_trial_disable(&key);
