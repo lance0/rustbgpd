@@ -947,6 +947,11 @@ SIGHUP re-reads the CRL with the other credential files; replace the file
 before its `nextUpdate` and reload. Changing the path, or adding or removing
 the field, is restart-required. The file is public material and may be readable
 by others, but it must be a regular file, not world-writable, and at most 4 MiB.
+Revocation is checked during the TLS handshake only: an already-open mTLS
+HTTP/2 connection (kept alive by periodic pings, with no maximum connection
+age) continues to serve RPCs — including new mutating or operator-only calls —
+until the client disconnects, the daemon restarts, or a firewall drops the
+connection.
 
 Expiry metrics and successful-client metadata logs are available independently
 of `tls_expiry_warning_seconds`. A positive window adds warnings at startup,
@@ -1174,7 +1179,9 @@ log_format = "json"
 # Group-accessible socket (0o660): wider than owner-only, so under tier it
 # requires an explicit principal with a matching role entry below. An
 # owner-only socket (default 0o600) with no principal would instead ride the
-# implicit local-operator identity and need neither.
+# implicit local-operator identity and need neither. Without `token_file`,
+# unary RPCs work while `StreamPlanConfigTransaction` and
+# `StreamApplyConfigTransaction` return `UNAUTHENTICATED`.
 # Pre-create the group-searchable setgid parent as shown in the UDS section.
 [global.telemetry.grpc_uds]
 path = "/run/rustbgpd-api/grpc.sock"

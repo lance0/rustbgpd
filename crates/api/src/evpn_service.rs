@@ -6,9 +6,9 @@
 //! parsing TOML themselves. Read methods are backed by the
 //! daemon-owned ADR-0063 runtime model provider. Bounded controls go
 //! through daemon-owned hooks: duplicate-MAC clear targets one
-//! quarantine key, and `ApplyEvpnRuntime` validates full candidate
-//! TOML through the coordinator while non-noop mutations fail closed
-//! until actor convergence commands exist.
+//! quarantine key, Ethernet Segment drain toggles operator drain, and
+//! `ApplyEvpnRuntime` validates and converges full candidate TOML
+//! through the coordinator.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
