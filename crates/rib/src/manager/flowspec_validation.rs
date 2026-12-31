@@ -62,6 +62,13 @@ struct DependencyScope {
     descendants: bool,
 }
 
+fn ancestor_at(prefix: Prefix, length: u8) -> Prefix {
+    match prefix {
+        Prefix::V4(prefix) => Prefix::V4(Ipv4Prefix::new(prefix.addr, length)),
+        Prefix::V6(prefix) => Prefix::V6(Ipv6Prefix::new(prefix.addr, length)),
+    }
+}
+
 struct DependencyScan {
     scope: DependencyScope,
     change: Change,
@@ -526,6 +533,32 @@ impl ValidationState {
         }
     }
 
+    // Discovery is paged. A peer can leave with both a winning rule and
+    // its cover before discovery reaches the surviving candidates. Probe
+    // only the scopes queue_flowspec_dependencies could have enqueued.
+    fn awaiting_discovery(&self, destination: Prefix, observed: u64) -> bool {
+        if self.dependency.as_ref().is_some_and(|scan| {
+            scan.change.revision > observed
+                && (scan.scope.prefix == destination
+                    || (scan.scope.descendants && prefix_covers(scan.scope.prefix, destination)))
+        }) {
+            return true;
+        }
+        let changes = &self.changes[family_index(destination)];
+        let newer = |prefix, descendants| {
+            changes
+                .get(&DependencyScope {
+                    prefix,
+                    descendants,
+                })
+                .is_some_and(|change| change.revision > observed)
+        };
+        !changes.is_empty()
+            && (newer(destination, false)
+                || (0..=destination.prefix_len())
+                    .any(|len| newer(ancestor_at(destination, len), true)))
+    }
+
     pub(super) fn eligible(&self, route: &FlowSpecRoute, loc: &LocRib) -> bool {
         if self.local_as.is_none() || route.origin_type == RouteOrigin::Local {
             return true;
@@ -538,17 +571,22 @@ impl ValidationState {
         else {
             return false;
         };
+        let selected = || {
+            loc.get_flowspec(&key).is_some_and(|selected| {
+                selected.peer == route.peer && selected.path_id == route.path_id
+            })
+        };
         if candidate.pending {
-            candidate.retain_selected
-                && loc.get_flowspec(&key).is_some_and(|selected| {
-                    selected.peer == route.peer && selected.path_id == route.path_id
-                })
-        } else {
-            matches!(
-                candidate.completed,
-                Some(Feasibility::Feasible | Feasibility::Local)
-            )
+            return candidate.retain_selected && selected();
         }
+        matches!(
+            candidate.completed,
+            Some(Feasibility::Feasible | Feasibility::Local)
+        ) && (candidate.observed_unicast_revision == self.unicast_revision
+            || selected()
+            || !route.rule.destination_prefix().is_some_and(|destination| {
+                self.awaiting_discovery(destination, candidate.observed_unicast_revision)
+            }))
     }
 }
 
@@ -783,10 +821,7 @@ impl RibManager {
             // A changed /32 can affect a broad FlowSpec destination, but it
             // must not enqueue one duplicate job for every unicast /32.
             for length in 0..prefix.prefix_len() {
-                let ancestor = match prefix {
-                    Prefix::V4(prefix) => Prefix::V4(Ipv4Prefix::new(prefix.addr, length)),
-                    Prefix::V6(prefix) => Prefix::V6(Ipv6Prefix::new(prefix.addr, length)),
-                };
+                let ancestor = ancestor_at(*prefix, length);
                 if self
                     .flowspec_validation
                     .destinations
@@ -1306,6 +1341,15 @@ mod tests {
 
     #[tokio::test]
     async fn flowspec_validation_cover_peer_teardown_retains_flow_and_update_recovers() {
+        check_cover_departure(false);
+    }
+
+    #[tokio::test]
+    async fn flowspec_validation_does_not_promote_a_backup_after_cover_loss() {
+        check_cover_departure(true);
+    }
+
+    fn check_cover_departure(preferred: bool) {
         let (_tx, rx) = mpsc::channel(8);
         let mut manager = RibManager::new(rx, mpsc::channel(1).1, None, None, BgpMetrics::new())
             .with_flowspec_validation(65000);
@@ -1319,10 +1363,20 @@ mod tests {
         let mut cover = make_route(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 0, 0), 16), cover_peer);
         cover.origin_type = RouteOrigin::Ibgp;
         cover.attributes = AttrSet::new(attributes);
-        // Separate reflector sessions preserve one originator identity. Losing
-        // only the unicast session must leave the received FlowSpec available.
+        let mut primary = make_flowspec_route(cover_peer);
+        primary.origin_type = RouteOrigin::Ibgp;
+        primary.attributes = AttrSet::new(vec![
+            path(65001),
+            PathAttribute::OriginatorId(originator),
+            PathAttribute::LocalPref(200),
+        ]);
+        // Only one reflector supplies the cover. The other retains the rule.
         for (peer, announced, flowspec_announced) in [
-            (cover.peer, vec![cover.clone()], vec![]),
+            (
+                cover.peer,
+                vec![cover.clone()],
+                preferred.then_some(primary).into_iter().collect(),
+            ),
             (flow.peer, vec![], vec![flow.clone()]),
         ] {
             crate::manager::tests::register_test_peer(&mut manager, peer, 0);
@@ -1340,13 +1394,29 @@ mod tests {
             while manager.process_next_route_chunk() {}
         }
         drain(&mut manager);
-        assert!(selected(&manager, &flow));
+        let winner = manager.loc_rib.get_flowspec(&flow.selection_key()).unwrap();
+        assert_eq!(winner.peer, if preferred { cover.peer } else { flow.peer });
+        let mut receiver = downstream(&mut manager);
+        assert_eq!(
+            receiver.try_recv().unwrap().flowspec_announce[0].peer,
+            if preferred { cover.peer } else { flow.peer }
+        );
+        while receiver.try_recv().is_ok() {}
 
         manager.handle_update(RibUpdate::PeerDown {
             peer: cover.peer,
             session_id: 0,
         });
         drain(&mut manager);
+        let mut withdrawn = 0;
+        while let Ok(update) = receiver.try_recv() {
+            assert!(
+                update.flowspec_announce.is_empty(),
+                "the backup lost its cover too"
+            );
+            withdrawn += update.flowspec_withdraw.len();
+        }
+        assert_eq!(withdrawn, 1);
         assert!(!selected(&manager, &flow));
         let rows = manager
             .collect_received_flowspec(flow.peer, None, || false)
@@ -1450,13 +1520,9 @@ mod tests {
         assert!(selected(&manager, &flow));
     }
 
-    #[tokio::test]
-    async fn flowspec_validation_identical_re_receipt_keeps_selection_without_withdraw() {
-        let (mut manager, _tx, mut flow, _cover) = fixture();
-        drain(&mut manager);
-        assert!(selected(&manager, &flow));
+    fn downstream(manager: &mut RibManager) -> mpsc::Receiver<crate::update::OutboundRouteUpdate> {
         let downstream = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
-        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let (out_tx, out_rx) = mpsc::channel(8);
         manager.handle_update(RibUpdate::PeerUp {
             supersedes: None,
             peer: downstream,
@@ -1475,6 +1541,15 @@ mod tests {
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
+        out_rx
+    }
+
+    #[tokio::test]
+    async fn flowspec_validation_identical_re_receipt_keeps_selection_without_withdraw() {
+        let (mut manager, _tx, mut flow, _cover) = fixture();
+        drain(&mut manager);
+        assert!(selected(&manager, &flow));
+        let mut out_rx = downstream(&mut manager);
         let initial = out_rx.try_recv().expect("initial FlowSpec table");
         assert_eq!(initial.flowspec_announce.len(), 1);
         while out_rx.try_recv().is_ok() {}
