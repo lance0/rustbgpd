@@ -198,6 +198,9 @@ struct CurrentFailure {
     class: FailureClass,
     error: Option<String>,
     sequence: u64,
+    /// Keep retry state, but do not report this failure against a new
+    /// binding until a complete plan confirms the same operation.
+    binding_changed: bool,
 }
 
 #[derive(Default)]
@@ -311,6 +314,7 @@ fn retain_current_failures_for_plan(
         .map(|op| (current_failure_key(op), op))
         .collect();
     failures.retain(|key, failure| {
+        failure.binding_changed = false;
         // A failed rewrite of a flooding port has no op while it waits.
         if matches!(key, CurrentFailureKey::Bum(ifindex) if bum_rewrite.next_due_for(*ifindex).is_some())
         {
@@ -711,6 +715,7 @@ mod current_failure_tests {
                     class: FailureClass::Permanent,
                     error: Some("remove rejected".into()),
                     sequence: 1,
+                    binding_changed: false,
                 },
             ),
             (
@@ -720,6 +725,7 @@ mod current_failure_tests {
                     class: FailureClass::Transient,
                     error: None,
                     sequence: 2,
+                    binding_changed: false,
                 },
             ),
         ]);
@@ -2543,6 +2549,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state
                 .vlan_bum_failures
                 .retain(|&vni, _| previous.get(vni) == intent.instances.get(vni));
+            for (&key, failure) in &mut self.state.current_apply_failures {
+                if let Some(vni) = current_failure_scope(key)
+                    && previous.get(vni) != intent.instances.get(vni)
+                {
+                    failure.binding_changed = true;
+                }
+            }
         }
 
         if !self.withdraw_rebound_fdb(&intent).await {
@@ -5054,6 +5067,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             error: (class == FailureClass::Permanent)
                                 .then(|| bounded_apply_error(&err.to_string())),
                             sequence: self.state.current_failure_sequence,
+                            binding_changed: false,
                         },
                     );
                     let fdb_key_for_failed = (fdb_op_vni(op), fdb_op_mac(op));
@@ -9450,6 +9464,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut by_vni: BTreeMap<EvpnInstanceId, InstanceFailureSummary<'_>> = BTreeMap::new();
         let mut unscoped = InstanceFailureSummary::default();
         for (key, failure) in &self.state.current_apply_failures {
+            if failure.binding_changed {
+                continue;
+            }
             let vni = current_failure_scope(*key);
             *current_apply_failures
                 .entry((
