@@ -1947,6 +1947,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         request: Request<proto::GetNeighborStateRequest>,
     ) -> Result<Response<proto::NeighborState>, Status> {
         let mut req = request.into_inner();
+        if req.compare_address.is_empty() && !req.compare_interface.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "compare_interface requires compare_address",
+            ));
+        }
         // Interface selection can await ListPeers while startup completes.
         let initial_roster_pending = self.initial_roster_pending();
         let selected = self.read_interface_only_selector(&mut req).await;
@@ -1956,11 +1961,6 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             return Ok(Response::new(unbound));
         }
         let peer = self.roster_neighbor(initial_roster_pending, &req.address, &req.interface)?;
-        if req.compare_address.is_empty() && !req.compare_interface.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "compare_interface requires compare_address",
-            ));
-        }
         let compare_peer = if req.compare_address.is_empty() {
             None
         } else {
@@ -3964,6 +3964,19 @@ mod tests {
     #[tokio::test]
     async fn compare_address_on_an_unbound_interface_only_neighbor_is_refused() {
         let (svc, _roster, responder) = scoped_selector_service(&[], vec![unbound_swp1()]);
+        let error = svc
+            .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
+                interface: "swp1".into(),
+                compare_interface: "swp2".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        assert_eq!(
+            error.message(),
+            "compare_interface requires compare_address"
+        );
         for request in [
             proto::GetNeighborStateRequest {
                 interface: "swp1".into(),
