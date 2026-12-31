@@ -24,6 +24,7 @@ pub use projection::{
     EsiOverlayAllActiveTargetSet, ProjectedIpPrefixRoute, ProjectedOverlayIndexRoute,
     RemoteIpPrefixEntry, RemoteIpPrefixKind, RemoteIpPrefixTable, RemoteIpPrefixTargets,
     project_ip_prefix_routes, project_ip_prefix_routes_with_overlay_index,
+    project_ip_prefix_routes_with_overlay_paths,
 };
 pub use readiness::{
     IpVrfKernelSnapshot, IpVrfNotReady, IpVrfStatus, L3VxlanObservation, VrfObservation, probe,

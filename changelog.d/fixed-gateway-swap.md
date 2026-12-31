@@ -1,4 +1,4 @@
 ### Fixed
 
-- EVPN Type 5 routes that use a gateway now follow the single-active backup when the
-  original PE withdraws segment reachability.
+- EVPN Type 5 gateway routes rank the original advertisers just like the MAC table. If
+  the winner loses segment reachability, traffic uses its single-active backup.
