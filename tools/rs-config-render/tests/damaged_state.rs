@@ -938,6 +938,9 @@ fn crash_between_writes_leftovers_are_ignored_and_cleaned() {
     let staging = rig.state.join(format!("generations/.{}.999.1", rig.receipt_candidate()));
     private_dir(&staging);
     write(&staging.join("partial"), b"torn");
+    let backup = rig.state.join("generations/.saved");
+    private_dir(&backup);
+    write(&backup.join("config"), b"backup");
     let current = rig.current();
     let (code, fields, text) = rig.status_cli();
     assert_eq!(code, 0, "{text}");
@@ -945,6 +948,7 @@ fn crash_between_writes_leftovers_are_ignored_and_cleaned() {
     let output = rig.prune_cli(true);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(!staging.exists());
+    assert_eq!(fs::read(backup.join("config")).unwrap(), b"backup");
     rig.next_activation_succeeds();
     let rig = Rig::new();
     let current = rig.current();
