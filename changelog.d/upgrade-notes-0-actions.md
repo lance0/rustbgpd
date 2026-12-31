@@ -40,6 +40,9 @@
   sudo -u rustbgpd "$candidate_root/usr/bin/rustbgpd" --check --strict --runtime-state-dir /var/lib/rustbgpd /etc/rustbgpd/config.toml
   sudo -u rustbgpd "$candidate_root/usr/bin/rbgp" doctor --pre-upgrade /etc/rustbgpd/config.toml
   ```
+- Remove embedded NULs from link-local neighbor interface names. If
+  offline migration reports a size error, reduce the configuration and
+  retry the dry run. Both the file and its normalized form must fit.
 - Allow DSCP CS6 for BGP and BFD over IPv4 and IPv6.
 - Before a brief restart, move traffic off kernel routes and verify the
   alternate path. Even if a peer keeps your advertisements, local routes
@@ -167,6 +170,9 @@
 
 ##### Route reflectors and other BGP peers
 
+- For `orr_vantage = "peer_address"`, check each static client's address,
+  including clients that inherit the setting. Use a valid vantage other
+  than the reflector's router ID or a loopback address.
 - For IPv6 unicast next-hop self toward iBGP or route-server clients over
   IPv4, set `local_ipv6_nexthop` to prevent withdrawals. Check dynamic
   peers and `.rpol` too. Over IPv6, link-local sessions need negotiated
