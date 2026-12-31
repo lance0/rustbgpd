@@ -278,6 +278,24 @@ fn retired_downgrade_is_rejected_before_touching_config() {
 }
 
 #[test]
+fn migration_cannot_publish_a_file_too_large_to_boot() {
+    let (_dir, path) = config_file();
+    let mut bytes = CONFIG.as_bytes().to_vec();
+    bytes.push(b'#');
+    bytes.resize(64 * 1024 * 1024, b'x');
+    fs::write(&path, &bytes).unwrap();
+    for flags in [
+        &["pin-legacy", "--offline", "--dry-run"][..],
+        &["pin-legacy", "--offline"][..],
+    ] {
+        let output = run(&[&path], flags);
+        assert_eq!(output.status.code(), Some(1), "{:?}", text(&output));
+        assert!(text(&output).1.contains("67108864"), "{:?}", text(&output));
+        assert!(fs::read(&path).unwrap() == bytes);
+    }
+}
+
+#[test]
 fn large_source_and_stdout_failure_are_handled() {
     let (_dir, path) = config_file();
     let mut source = fs::read_to_string(&path).unwrap();
