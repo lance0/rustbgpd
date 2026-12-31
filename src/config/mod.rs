@@ -2388,16 +2388,24 @@ impl Config {
     /// segment keyed by interface with its configured ESI text, resolved
     /// ESI (`None` while an `auto-lacp` bond is not ready) and originator.
     pub(crate) fn core_isolation_snapshot(&self, esis: &AutoLacpEsis) -> CoreIsolationSnapshot {
+        // Apply collision precedence across all segments before filtering
+        // for interfaces. A losing bond must not borrow the winner's peers.
+        let resolved = self.ethernet_segment_esis(esis).ok();
         let bindings = self
             .ethernet_segments
             .iter()
-            .filter_map(|cfg| {
+            .enumerate()
+            .filter_map(|(index, cfg)| {
                 let interface = cfg.interface.clone()?;
+                let esi = resolved.as_ref().and_then(|entries| entries[index]);
+                let collision =
+                    esi.is_none() && cfg.esi == AUTO_LACP_ESI && esis.get(&interface).is_some();
                 Some((
                     interface,
                     CoreIsolationBinding {
                         esi_text: cfg.esi.clone(),
-                        esi: segment_esi(cfg, esis).ok().flatten(),
+                        esi,
+                        collision,
                         originator_ip: cfg.originator_ip.parse().ok(),
                     },
                 ))
@@ -9787,8 +9795,10 @@ pub(crate) struct CoreIsolationBinding {
     /// The configured `esi` text (hex or `auto-lacp`), recorded in the
     /// ownership receipt.
     pub esi_text: String,
-    /// The resolved ESI; `None` while an `auto-lacp` bond is not ready.
+    /// The ESI this segment owns; `None` while unready or colliding.
     pub esi: Option<EthernetSegmentIdentifier>,
+    /// A ready partner lost ESI ownership, unlike a bond parked by our own hold.
+    pub collision: bool,
     /// This PE's Type 4 originator for the segment.
     pub originator_ip: Option<IpAddr>,
 }
@@ -10582,3 +10592,5 @@ fn open_config_file(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::auto_lacp_collision;

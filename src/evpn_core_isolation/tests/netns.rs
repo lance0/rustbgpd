@@ -181,6 +181,7 @@ fn binding_snapshot(interfaces: &[&str], hold: u64, backstop: u64) -> Arc<CoreIs
                     CoreIsolationBinding {
                         esi_text: "00:00:00:00:00:00:00:00:00:01".to_string(),
                         esi: Some(esi(1)),
+                        collision: false,
                         originator_ip: Some("10.0.0.1".parse().unwrap()),
                     },
                 )

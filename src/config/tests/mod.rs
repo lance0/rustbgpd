@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) use evpn_segments::auto_lacp_collision;
 use std::{
     fs,
     path::{Path, PathBuf},

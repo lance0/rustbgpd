@@ -835,8 +835,7 @@ fn ethernet_segment_auto_lacp_resolves_the_published_esi_and_follows_changes() {
     assert_eq!(plan.ethernet_segments.deleted, vec![lacp_esi(0x66)]);
 }
 
-#[test]
-fn ethernet_segment_auto_lacp_collision_stays_not_ready() {
+pub(crate) fn auto_lacp_collision() -> (Config, AutoLacpEsis, CoreIsolationSnapshot) {
     let explicit = lacp_esi(0x77);
     let extra = format!(
         r#"
@@ -845,11 +844,23 @@ esi = "{explicit}"
 member_vnis = [200]
 originator_ip = "10.0.0.100"
 interface = "eth9"
+[evpn_core_isolation]
+enabled = true
 "#
     );
     let config = parse(&auto_lacp_toml(Some("bond0"), &extra)).unwrap();
     let esis = AutoLacpEsis::default();
+    esis.replace(BTreeMap::from([("bond0".to_string(), lacp_esi(0x55))]));
+    let prior = config.core_isolation_snapshot(&esis);
     esis.replace(BTreeMap::from([("bond0".to_string(), explicit)]));
+    (config, esis, prior)
+}
+
+#[test]
+fn ethernet_segment_auto_lacp_collision_stays_not_ready() {
+    let (config, esis, prior) = auto_lacp_collision();
+    let explicit = esis.get("bond0").unwrap();
+    assert!(!prior.bindings["bond0"].collision);
     let segments = config.resolve_ethernet_segments_with(&esis).unwrap();
     assert_eq!(segments.len(), 1, "only the explicit segment resolves");
     assert_eq!(segments[0].member_vnis.len(), 1);
@@ -862,6 +873,11 @@ interface = "eth9"
         config.auto_lacp_collisions(&esis),
         BTreeSet::from(["bond0".to_string()])
     );
+    let snapshot = config.core_isolation_snapshot(&esis);
+    assert_eq!(snapshot.bindings["bond0"].esi, None);
+    assert!(snapshot.bindings["bond0"].collision);
+    assert_eq!(snapshot.bindings["eth9"].esi, Some(explicit));
+    assert!(!snapshot.bindings["eth9"].collision);
 }
 
 #[test]
