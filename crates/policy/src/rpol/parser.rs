@@ -1779,13 +1779,13 @@ impl Parser<'_> {
             return self.apply_expr();
         }
         if self.at(Tok::RouteKw) || self.at(Tok::PeerKw) {
-            return self.predicate_expr();
+            return self.predicate_expr(height);
         }
         if self.at_exists() {
             return self.exists_expr();
         }
         if self.at(Tok::Ident) {
-            return self.ident_condition(depth);
+            return self.ident_condition(depth, height);
         }
         Err(self.error_expected(
             "a condition (`route.<field> ...`, `peer.<field> ...`, `apply(...)`, a value comparison, `!`, or `(`)",
@@ -1808,20 +1808,19 @@ impl Parser<'_> {
     /// depth × frame inside the smallest stacks compilation runs on
     /// (pinned by the 1 MiB small-stack regression tests).
     #[inline(never)]
-    fn ident_condition(&mut self, depth: u32) -> PResult<Expr> {
+    fn ident_condition(&mut self, depth: u32, height: &mut u32) -> PResult<Expr> {
         let name = self.expect_ident("a condition")?;
         if self.eat(Tok::InKw).is_some() {
             let set = self.expect_ident("a set name")?;
             return Ok(Expr::IdentIn { ident: name, set });
         }
-        let mut height = 0;
         let atom = if self.at(Tok::LParen) {
-            self.value_call(name, depth, &mut height)?
+            self.value_call(name, depth, height)?
         } else {
             ValueExprAst::Ident(name)
         };
-        let lhs = self.value_expr_from_atom(atom, &mut height)?;
-        self.value_cmp_tail(lhs)
+        let lhs = self.value_expr_from_atom(atom, height)?;
+        self.value_cmp_tail(lhs, height)
     }
 
     fn apply_expr(&mut self) -> PResult<Expr> {
@@ -2091,13 +2090,13 @@ impl Parser<'_> {
         Ok(Expr::Exists { field, span })
     }
 
-    fn predicate_expr(&mut self) -> PResult<Expr> {
+    fn predicate_expr(&mut self, height: &mut u32) -> PResult<Expr> {
         let field = self.field_path()?;
         // LAN-299: arithmetic after the field makes the whole
         // comparison a value comparison (`route.med + 50 >= p`).
         if self.peek_arith().is_some() {
-            let lhs = self.value_expr_from_atom(ValueExprAst::Field(field), &mut 0)?;
-            return self.value_cmp_tail(lhs);
+            let lhs = self.value_expr_from_atom(ValueExprAst::Field(field), height)?;
+            return self.value_cmp_tail(lhs, height);
         }
         let Some(op_token) = self.peek() else {
             return Err(self.error_expected(
@@ -2117,7 +2116,7 @@ impl Parser<'_> {
                 // open a value expression (it was a parse error before
                 // arithmetic landed), e.g. `route.med == (x + 2) * 3`.
                 if self.at(Tok::LParen) {
-                    let rhs = self.value_expr(0, &mut 0)?;
+                    let rhs = self.value_expr(0, height)?;
                     let span = field.span.to(rhs.span());
                     return Ok(Expr::ValueCmp {
                         lhs: ValueExprAst::Field(field),
@@ -2134,9 +2133,8 @@ impl Parser<'_> {
                 if self.peek_arith().is_some()
                     || (matches!(rhs, Rhs::Ident(_)) && self.at(Tok::LParen))
                 {
-                    let mut height = 0;
-                    let atom = self.rhs_into_value_atom(rhs, &mut height)?;
-                    let rhs = self.value_expr_from_atom(atom, &mut height)?;
+                    let atom = self.rhs_into_value_atom(rhs, height)?;
+                    let rhs = self.value_expr_from_atom(atom, height)?;
                     let span = field.span.to(rhs.span());
                     return Ok(Expr::ValueCmp {
                         lhs: ValueExprAst::Field(field),
@@ -2190,7 +2188,7 @@ impl Parser<'_> {
 
     /// The `<cmp-op> <value-expr>` tail of a value comparison whose
     /// left side is already parsed (LAN-299).
-    fn value_cmp_tail(&mut self, lhs: ValueExprAst) -> PResult<Expr> {
+    fn value_cmp_tail(&mut self, lhs: ValueExprAst, height: &mut u32) -> PResult<Expr> {
         let op = match self.peek().map(|t| t.kind) {
             Some(Tok::EqEq) => CmpOp::Eq,
             Some(Tok::NotEq) => CmpOp::Ne,
@@ -2203,7 +2201,11 @@ impl Parser<'_> {
             }
         };
         self.bump();
-        let rhs = self.value_expr(0, &mut 0)?;
+        // A comparison is a predicate, not another arithmetic level.
+        // Boolean operators wrap the taller operand, not their sum.
+        let mut right = 0;
+        let rhs = self.value_expr(0, &mut right)?;
+        *height = (*height).max(right);
         let span = lhs.span().to(rhs.span());
         Ok(Expr::ValueCmp { lhs, op, rhs, span })
     }
