@@ -736,8 +736,8 @@ pub struct ExplainExportResult {
     /// Absent unless `export_policy` stopped with `policy_denied`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deny_validation: Vec<String>,
-    /// Trace lines of the export policy chain, in walk order. Absent when no
-    /// export policy ran.
+    /// Trace lines of the export policy chain, in walk order, including tried
+    /// statements that did not match. Absent when no export policy ran.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<String>,
 }
@@ -790,8 +790,9 @@ pub struct ImportMatch {
     pub aspa_validation: String,
     /// Attribute modifications applied on import, as `field = value` lines.
     pub modifications: Vec<String>,
-    /// Per-term rendered trace lines for an rpol member, in walk order. Empty
-    /// for TOML members.
+    /// Deciding statement line for TOML members and per-term rendered trace
+    /// lines for rpol members, in walk order, including tried statements that
+    /// did not match.
     pub statements: Vec<String>,
     /// Policy generation of this decision; `null` when the outcome reports none.
     pub policy_generation: Option<u64>,
@@ -3000,6 +3001,15 @@ fn render_statements(statements: &[proto::ImportExplainStatementStep]) -> Vec<St
                 ));
             }
         }
+        for unmatched in &step.unmatched_statements {
+            lines.push(format!("{}: {unmatched}", step.policy_name));
+        }
+        if step.unmatched_statements_omitted > 0 {
+            lines.push(format!(
+                "{}: {} more tried statements not shown",
+                step.policy_name, step.unmatched_statements_omitted
+            ));
+        }
     }
     lines
 }
@@ -3912,6 +3922,45 @@ mod tests {
                 assert_eq!(json["add_path_send_max"], limit);
             }
         }
+    }
+
+    #[test]
+    fn toml_unmatched_statements_render_for_export_and_import() {
+        let step = |policy: &str, action: &str, omitted: u32| proto::ImportExplainStatementStep {
+            policy_name: policy.into(),
+            action: action.into(),
+            unmatched_statements: vec!["statement 0: condition does not match route value".into()],
+            unmatched_statements_omitted: omitted,
+            ..Default::default()
+        };
+        let export = explain_export_result(proto::ExplainAdvertisedRouteResponse {
+            statements: vec![step("toml_export", "permit", 2)],
+            ..Default::default()
+        });
+        assert_eq!(
+            export.statements,
+            vec![
+                "toml_export: permit",
+                "toml_export: statement 0: condition does not match route value",
+                "toml_export: 2 more tried statements not shown",
+            ]
+        );
+        let import = explain_import_result(proto::ExplainImportPolicyResponse {
+            matches: vec![proto::ImportExplainMatch {
+                outcome: proto::ImportExplainOutcome::Deny as i32,
+                statements: vec![step("toml_import", "deny", 1)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            import.matches[0].statements,
+            vec![
+                "toml_import: deny",
+                "toml_import: statement 0: condition does not match route value",
+                "toml_import: 1 more tried statements not shown",
+            ]
+        );
     }
 
     #[test]
