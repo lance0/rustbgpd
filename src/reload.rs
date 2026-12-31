@@ -16494,6 +16494,49 @@ remote_asn = 65002
     }
 
     #[tokio::test]
+    async fn pinned_bfd_member_does_not_change_the_preview_route() {
+        let initial = format!("{}\n[[bfd_profiles]]\nname = \"fast\"\n", baseline_toml());
+        let desired = initial.replace(
+            "listen_port = 179",
+            "listen_port = 179\nhonor_graceful_shutdown = true",
+        ) + "\n[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\ntcp_mss = 1200\nbfd = { profile = \"fast\" }\n";
+        let old = load_config_from_toml("bfd-mss-old", &initial);
+        let new = load_config_from_toml("bfd-mss-new", &desired);
+        let diff = config::diff_config_with(&old, &new, tcp_ao_live_rotation_candidate);
+        let (outcome, tags) = drive_reload(&initial, &desired).await;
+        let settled = outcome.expect("honor applies");
+        assert_eq!(tags, ["SetHonorGracefulShutdown(true)"]);
+        assert!(settled.runtime.global.honor_graceful_shutdown);
+        assert_eq!(settled.runtime.neighbors.len(), 1);
+        assert_eq!(settled.desired.neighbors.len(), 2);
+        assert!(matches!(
+            diff.sighup_route,
+            config::SighupReloadRoute::Sequential { .. }
+        ));
+        assert!(
+            config::classify_config_transaction_v1(&diff)
+                .unsupported_sections
+                .iter()
+                .any(|s| s.contains("BFD"))
+        );
+        let text = config::format_config_diff(&diff);
+        assert!(
+            text.contains("Global hot-applied flags:") && text.contains("honor_graceful_shutdown")
+        );
+        assert!(text.contains("[peer_groups.*].tcp_mss"));
+        let json = config::config_diff_json_value(&diff);
+        assert_eq!(
+            json["reload_applied"]["honor_graceful_shutdown_changed"],
+            true
+        );
+        assert_eq!(json["restart_required"]["tcp_mss_changed"], true);
+        assert_eq!(
+            json["reload_applied"]["neighbors"]["added"],
+            serde_json::json!([])
+        );
+    }
+
+    #[tokio::test]
     async fn reload_adds_authenticated_bfd_member_through_owned_generation() {
         let initial = format!("{}\n[[bfd_profiles]]\nname = \"fast\"\n", baseline_toml());
         let desired = format!(
