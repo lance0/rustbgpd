@@ -1771,8 +1771,9 @@ tcp_ao = [
 ]
 ```
 
-Allowed `algorithm` values are `"hmac(sha1)"`, `"hmac(sha256)"`, and
-`"cmac(aes128)"`. `key` must be 1--80 bytes. `send_id` and `recv_id` are
+For new TCP-AO keys, set `algorithm` to `"cmac(aes128)"` or `"hmac(sha256)"`
+to match the peer. Use `"hmac(sha1)"` for older peers that require it.
+`key` must be 1--80 bytes. `send_id` and `recv_id` are
 TCP-AO KeyIDs (`0..=255`). They are directional: this neighbor's `send_id`
 must equal the peer's `recv_id`, and this neighbor's `recv_id` must equal the
 peer's `send_id`. For the example above, the peer must therefore configure
