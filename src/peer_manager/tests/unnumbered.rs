@@ -173,6 +173,7 @@ impl Harness {
     async fn bind(&mut self, interface: &str, current: Option<Endpoint>) {
         self.mgr
             .handle_discovery_event(DiscoveryEvent::BindingChanged {
+                port: port_of(&self.mgr, interface),
                 interface: interface.into(),
                 previous: None,
                 current,
@@ -253,6 +254,7 @@ pub(super) async fn attach_unbound_port(mut mgr: PeerManager) -> (PeerManager, P
     .unwrap();
     let (mut mgr, channels) = attach_bound_port(mgr).await;
     mgr.handle_discovery_event(DiscoveryEvent::BindingChanged {
+        port: port_of(&mgr, "swp1"),
         interface: "swp1".into(),
         previous: None,
         current: None,
@@ -270,6 +272,7 @@ pub(super) async fn attach_bound_port(mgr: PeerManager) -> (PeerManager, PortCha
         .with_link_failover(links_rx)
         .with_unnumbered(Unnumbered::new(discovery, events_rx));
     mgr.handle_discovery_event(DiscoveryEvent::BindingChanged {
+        port: port_of(&mgr, "swp1"),
         interface: "swp1".into(),
         previous: None,
         current: Some(endpoint(2, 7)),
@@ -278,9 +281,18 @@ pub(super) async fn attach_bound_port(mgr: PeerManager) -> (PeerManager, PortCha
     (mgr, (links, commands))
 }
 
+fn port_of(mgr: &PeerManager, interface: &str) -> u64 {
+    mgr.discovery_port_number(interface).unwrap_or(u64::MAX)
+}
+
 /// `fe80::<last>` is learned on `swp1`.
 pub(super) fn learned(last: u16) -> DiscoveryEvent {
+    learned_at(last, 1)
+}
+
+fn learned_at(last: u16, port: u64) -> DiscoveryEvent {
     DiscoveryEvent::BindingChanged {
+        port,
         interface: "swp1".into(),
         previous: None,
         current: Some(endpoint(last, 7)),
@@ -370,7 +382,7 @@ async fn a_binding_becomes_a_scoped_peer_and_session_state_reaches_discovery() {
     assert_eq!(
         h.drain(),
         [
-            Command::Start("swp1".into()),
+            Command::Start("swp1".into(), 1),
             Command::Link(LinkEvent {
                 ifindex: 7,
                 name: "swp1".into(),
@@ -1279,12 +1291,14 @@ async fn two_links_discovering_one_address_admit_exactly_one_while_bmp_monitors(
     );
     h.mgr
         .handle_discovery_event(DiscoveryEvent::BindingChanged {
+            port: port_of(&h.mgr, "swp1"),
             interface: "swp1".into(),
             previous: None,
             current: Some(endpoint(2, 7)),
         });
     h.mgr
         .handle_discovery_event(DiscoveryEvent::BindingChanged {
+            port: port_of(&h.mgr, "swp2"),
             interface: "swp2".into(),
             previous: None,
             current: Some(endpoint(2, 8)),
@@ -2093,7 +2107,7 @@ async fn an_operator_disable_survives_a_carrier_flap() {
 #[tokio::test]
 async fn interface_altname_follows_carrier_rename_and_transfer() {
     let mut h = harness(&["swp1"], &[]);
-    assert_eq!(h.drain(), [Command::Start("swp1".into())]);
+    assert_eq!(h.drain(), [Command::Start("swp1".into(), 1)]);
     let links = |primary, index, up| {
         let mut links = snapshot(true, &[(primary, 7, up), ("eth1", 9, true)]);
         Arc::make_mut(&mut links)
@@ -2859,7 +2873,7 @@ async fn a_reload_adds_the_first_interface_only_neighbor_and_starts_discovery() 
     assert_eq!(
         drain_launched(&launched),
         [
-            Command::Start("swp1".into()),
+            Command::Start("swp1".into(), 1),
             Command::Link(LinkEvent {
                 ifindex: 7,
                 name: "swp1".into(),
@@ -2882,7 +2896,7 @@ async fn a_reload_adds_the_first_interface_only_neighbor_and_starts_discovery() 
     assert_eq!(
         drain_launched(&launched),
         [
-            Command::Start("swp2".into()),
+            Command::Start("swp2".into(), 2),
             Command::Link(LinkEvent {
                 ifindex: 8,
                 name: "swp2".into(),
@@ -4951,6 +4965,7 @@ async fn a_binding_between_plan_and_stage_refuses_the_static_add() {
 
     // Handshake: the owner reports the bound peer before the stage is sent.
     events_tx.send(DiscoveryEvent::BindingChanged {
+        port: 1,
         interface: "swp1".into(),
         previous: None,
         current: Some(endpoint(2, 7)),
@@ -5093,7 +5108,7 @@ async fn an_rpc_add_starts_discovery_and_carries_the_remote_asn_mode() {
     assert_eq!(launched.lock().unwrap().len(), 1, "discovery started");
     assert_eq!(
         drain_launched(&launched).first(),
-        Some(&Command::Start("swp1".into()))
+        Some(&Command::Start("swp1".into(), 1))
     );
     h.bind("swp1", Some(endpoint(2, 7))).await;
     assert_eq!(h.peers_at(ll(2)), [swp1_key(2)]);
@@ -5889,7 +5904,7 @@ async fn a_reload_that_adds_interface_only_gtsm_raises_the_listener_hop_limit() 
     );
     assert_eq!(
         drain_launched(&launched)[0],
-        Command::Start("swp1".into()),
+        Command::Start("swp1".into(), 1),
         "a failed raise still adds the neighbor"
     );
 
@@ -8578,6 +8593,7 @@ async fn bfd_removal_timeout(initially_bound: bool, readd: bool) {
         bfd.next_applied();
     }
     assert_eq!(h.mgr.peers.contains_key(&swp1_key(2)), initially_bound);
+    let queued = learned_at(3, port_of(&h.mgr, "swp1"));
     let original = h.mgr.current_config.clone();
     let peer = IpAddr::V6(ll(2));
     bfd.unanswered.store(true, Ordering::SeqCst);
@@ -8613,7 +8629,21 @@ async fn bfd_removal_timeout(initially_bound: bool, readd: bool) {
         .unnumbered_retry_at()
         .expect("existing backoff is armed");
     if readd {
+        h.drain();
         h.reload(original).await;
+        let instance = port_of(&h.mgr, "swp1");
+        assert_eq!(
+            h.drain(),
+            [
+                Command::Start("swp1".into(), instance),
+                Command::Link(LinkEvent {
+                    name: "swp1".into(),
+                    ifindex: 7,
+                    state: LinkState::Up,
+                }),
+            ],
+            "discovery must reopen even when the index did not change"
+        );
     } else {
         tokio::time::sleep_until(retry).await;
         h.mgr.unnumbered_retry_due();
@@ -8629,6 +8659,11 @@ async fn bfd_removal_timeout(initially_bound: bool, readd: bool) {
         "acknowledged set excludes the retired session"
     );
     if readd {
+        assert!(h.mgr.peers.is_empty(), "the old binding survived cleanup");
+        h.mgr.handle_discovery_event(queued);
+        h.reconcile().await;
+        assert!(h.mgr.peers.is_empty(), "a queued binding survived cleanup");
+        h.bind("swp1", Some(endpoint(2, 7))).await;
         assert_eq!(
             BfdSide::sessions(&bfd.next_applied()),
             [(peer, Some(7))],
@@ -8855,6 +8890,8 @@ async fn a_deleted_neighbor_drops_held_state_while_bfd_cleanup_is_pending() {
     h.mgr.set_graceful_shutdown(None, true).await.unwrap();
     h.links_changed(snapshot(true, &[("swp1", 7, true)]));
     h.reload(original).await;
+    assert!(h.mgr.peers.is_empty(), "wait for discovery after re-add");
+    h.bind("swp1", Some(endpoint(2, 7))).await;
     let managed = &h.mgr.peers[&key];
     assert!(
         managed.enabled,
@@ -8963,6 +9000,7 @@ async fn queued_binding_changes_do_not_churn_dropped_addresses() {
         .collect()
     }
     let change = |previous: Option<u16>, current: Option<u16>| DiscoveryEvent::BindingChanged {
+        port: 1,
         interface: "swp1".into(),
         previous: previous.map(|last| endpoint(last, 7)),
         current: current.map(|last| endpoint(last, 7)),
@@ -9624,6 +9662,7 @@ async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwa
     let mgr_task = tokio::spawn(f.mgr.run());
 
     (f.send_event)(DiscoveryEvent::BindingChanged {
+        port: 1,
         interface: "swp1".into(),
         previous: None,
         current: Some(endpoint(2, 7)),
@@ -9714,6 +9753,7 @@ async fn gtsm_listener_update_does_not_starve_readiness() {
     let mgr_task = tokio::spawn(f.mgr.run());
 
     (f.send_event)(DiscoveryEvent::BindingChanged {
+        port: 1,
         interface: "swp1".into(),
         previous: None,
         current: Some(endpoint(2, 7)),
@@ -9807,6 +9847,7 @@ async fn async_listener_rebind_orders_gtsm_selector_removal_before_replacement()
     let mgr_task = tokio::spawn(f.mgr.run());
 
     (f.send_event)(DiscoveryEvent::BindingChanged {
+        port: 1,
         interface: "swp1".into(),
         previous: None,
         current: Some(endpoint(2, 7)),
@@ -9814,6 +9855,7 @@ async fn async_listener_rebind_orders_gtsm_selector_removal_before_replacement()
     wait_for_swp1_bound(&f.tx, ll(2)).await;
 
     (f.send_event)(DiscoveryEvent::BindingChanged {
+        port: 1,
         interface: "swp1".into(),
         previous: Some(endpoint(2, 7)),
         current: Some(endpoint(3, 7)),
@@ -9874,6 +9916,7 @@ async fn startup_ra_for_gtsm_neighbor_does_not_deadlock_add_configured_peers_bef
     });
 
     (f.send_event)(DiscoveryEvent::BindingChanged {
+        port: 1,
         interface: "swp1".into(),
         previous: None,
         current: Some(endpoint(2, 7)),
@@ -10120,6 +10163,7 @@ async fn panicking_gtsm_update_clears_slot_and_retries() {
     let mgr_task = tokio::spawn(f.mgr.run());
 
     (f.send_event)(DiscoveryEvent::BindingChanged {
+        port: 1,
         interface: "swp1".into(),
         previous: None,
         current: Some(endpoint(2, 7)),
@@ -10628,4 +10672,70 @@ async fn a_failed_rebind_restores_carried_latch_crashes_and_rib_identity() {
         h.mgr.session_crash_latched(&key),
         "carried crashes restored"
     );
+}
+
+#[tokio::test]
+async fn old_discovery_binding_cannot_attach_to_a_readded_port() {
+    let mut h = harness(&["swp1", "swp2"], &[("swp1", 7, true), ("swp2", 8, true)]);
+    let (discovery, mut commands) = RaDiscovery::recording();
+    let (tx, rx) = crate::ra_discovery::event_channel();
+    h.mgr = h.mgr.with_unnumbered(Unnumbered::new(discovery, rx));
+    let started: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+    let swp1_port = started
+        .iter()
+        .find_map(|command| match command {
+            Command::Start(name, port) if name == "swp1" => Some(*port),
+            _ => None,
+        })
+        .expect("swp1 started");
+    let swp2_port = started
+        .iter()
+        .find_map(|command| match command {
+            Command::Start(name, port) if name == "swp2" => Some(*port),
+            _ => None,
+        })
+        .expect("swp2 started");
+    let original = h.mgr.current_config.clone();
+    let mut removed = original.clone();
+    removed.neighbors.set_interface_only("swp1", None);
+    tx.send(learned_at(2, swp1_port));
+    h.reload(removed).await;
+    h.reload(original).await;
+    let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+    assert!(sent.contains(&Command::Stop("swp1".into())));
+    let fresh_port = sent
+        .iter()
+        .rev()
+        .find_map(|command| match command {
+            Command::Start(name, port) if name == "swp1" => Some(*port),
+            _ => None,
+        })
+        .expect("swp1 restarted");
+    assert_ne!(fresh_port, swp1_port);
+    // The unaffected port provides a FIFO barrier, not a timer.
+    tx.send(DiscoveryEvent::BindingChanged {
+        port: swp2_port,
+        interface: "swp2".into(),
+        previous: None,
+        current: Some(endpoint(4, 8)),
+    });
+    for _ in 0..2 {
+        let event = PeerManager::receive_discovery_event(&mut h.mgr.unnumbered)
+            .await
+            .unwrap();
+        h.mgr.handle_discovery_event(event);
+        h.reconcile().await;
+        if !h.peers_at(ll(4)).is_empty() {
+            break;
+        }
+    }
+    assert_eq!(h.peers_at(ll(4)).len(), 1);
+    assert!(!h.mgr.peers.contains_key(&swp1_key(2)));
+    tx.send(learned_at(3, fresh_port));
+    let fresh = PeerManager::receive_discovery_event(&mut h.mgr.unnumbered)
+        .await
+        .unwrap();
+    h.mgr.handle_discovery_event(fresh);
+    h.reconcile().await;
+    assert!(h.mgr.peers.contains_key(&swp1_key(3)));
 }

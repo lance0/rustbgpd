@@ -74,6 +74,7 @@ async fn parked_reconcile_fixture() -> (
     for (name, scope) in [("swp1", 7), ("swp2", 8), ("swp3", 9)] {
         h.mgr
             .handle_discovery_event(DiscoveryEvent::BindingChanged {
+                port: port_of(&h.mgr, name),
                 interface: name.into(),
                 previous: Some(endpoint(2, scope)),
                 current: Some(endpoint(3, scope)),
@@ -232,6 +233,7 @@ async fn held_reconcile_fixture() -> (
     for (name, scope) in [("swp1", 7), ("swp2", 8), ("swp3", 9)] {
         h.mgr
             .handle_discovery_event(DiscoveryEvent::BindingChanged {
+                port: port_of(&h.mgr, name),
                 interface: name.into(),
                 previous: Some(endpoint(2, scope)),
                 current: Some(endpoint(3, scope)),
@@ -374,6 +376,7 @@ async fn slow_preparation_spares_the_other_port(lost: usize) {
     h.links_changed(snapshot(true, &links));
     h.mgr
         .handle_discovery_event(DiscoveryEvent::BindingChanged {
+            port: port_of(&h.mgr, ports[kept].0),
             interface: ports[kept].0.into(),
             previous: Some(endpoint(2, ports[kept].1)),
             current: Some(endpoint(3, ports[kept].1)),
@@ -482,6 +485,7 @@ async fn a_slow_delete_settlement_does_not_spend_another_ports_next_phase() {
     own_session(&mut h, &swp2, stopping).await;
     h.mgr
         .handle_discovery_event(DiscoveryEvent::BindingChanged {
+            port: port_of(&h.mgr, "swp1"),
             interface: "swp1".into(),
             previous: Some(endpoint(2, 7)),
             current: Some(endpoint(3, 7)),
@@ -553,6 +557,7 @@ async fn a_state_answer_older_than_a_handled_idle_notice_is_dropped() {
     h.links_changed(snapshot(true, &[("swp1", 7, true), ("swp2", 8, false)]));
     h.mgr
         .handle_discovery_event(DiscoveryEvent::BindingChanged {
+            port: port_of(&h.mgr, "swp1"),
             interface: "swp1".into(),
             previous: Some(endpoint(2, 7)),
             current: Some(endpoint(3, 7)),
@@ -647,6 +652,7 @@ async fn a_successful_retirement_survives_a_notice_handled_meanwhile() {
     own_session(&mut h, &swp2, stopping).await;
     h.mgr
         .handle_discovery_event(DiscoveryEvent::BindingChanged {
+            port: port_of(&h.mgr, "swp1"),
             interface: "swp1".into(),
             previous: Some(endpoint(2, 7)),
             current: Some(endpoint(3, 7)),
@@ -727,6 +733,7 @@ async fn a_state_answer_from_a_session_replaced_mid_round_is_dropped() {
     h.drain();
     h.mgr
         .handle_discovery_event(DiscoveryEvent::BindingChanged {
+            port: port_of(&h.mgr, "swp1"),
             interface: "swp1".into(),
             previous: Some(endpoint(2, 7)),
             current: Some(endpoint(3, 7)),
@@ -839,6 +846,7 @@ async fn unnumbered_round_does_not_renew_the_budget_after_the_state_reply() {
     h.replace_session(&swp1_key(2), PeerHandle::from_parts(tx, task));
     h.mgr
         .handle_discovery_event(DiscoveryEvent::BindingChanged {
+            port: port_of(&h.mgr, "swp1"),
             interface: "swp1".into(),
             previous: Some(endpoint(2, 7)),
             current: Some(endpoint(3, 7)),
@@ -1003,6 +1011,7 @@ async fn admitted_retention_reply_does_not_hold_healthy_or_conditional_ports() {
     ] {
         h.mgr
             .handle_discovery_event(DiscoveryEvent::BindingChanged {
+                port: port_of(&h.mgr, name),
                 interface: name.into(),
                 previous: None,
                 current: desired,

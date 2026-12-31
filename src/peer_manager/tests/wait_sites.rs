@@ -3203,15 +3203,14 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         "not a session: stops the discovery actor at daemon shutdown",
     ),
     (
-        "unnumbered.rs::with_unnumbered",
+        "unnumbered.rs::add_port",
         1,
         "not a session: starts discovery on an interface",
     ),
     (
         "unnumbered.rs::sync_unnumbered_ports",
-        2,
-        "not a session: starts discovery on an added interface and stops the discovery \
-         actor when the last neighbor is removed",
+        1,
+        "not a session: stops the discovery actor when the last neighbor is removed",
     ),
     (
         "unnumbered.rs::remove_port",

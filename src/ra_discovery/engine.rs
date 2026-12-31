@@ -127,6 +127,8 @@ pub enum DiscoveryEvent {
         interface: String,
         previous: Option<Endpoint>,
         current: Option<Endpoint>,
+        /// The owner port instance this binding belongs to.
+        port: u64,
     },
     /// A live RA source other than the interface's Established peer, or
     /// failing that its binding: when it is learned, or, for a source
@@ -177,6 +179,9 @@ struct Interface {
     /// layer stamps each packet with the generation it was read under, and
     /// input from an older generation is discarded.
     generation: u64,
+    /// The owner port instance, from `RaDiscovery::start`; a new port
+    /// replaces the old one and starts with no binding.
+    port: u64,
     candidates: BTreeMap<Ipv6Addr, Candidate>,
     binding: Option<Endpoint>,
     /// The neighbor's session is Established: discovery must not move the
@@ -220,16 +225,33 @@ impl Engine {
     /// Begin discovery on `name`. Nothing is received or sent until a link
     /// event supplies its ifindex; the first `Up` sends the link-up RS.
     pub(crate) fn start(&mut self, name: &str) {
-        if !self.interfaces.contains_key(name) {
-            let generation = self.next_generation();
-            self.interfaces.insert(
-                name.to_owned(),
-                Interface {
-                    generation,
-                    ..Interface::default()
-                },
-            );
+        self.start_port(name, 0);
+    }
+
+    /// Begin discovery for owner port `port`. A start for a name that
+    /// still exists takes the new port number and drops the old binding
+    /// and candidates, so the new owner can bind.
+    pub(crate) fn start_port(&mut self, name: &str, port: u64) {
+        if let Some(iface) = self.interfaces.get_mut(name) {
+            if iface.port != port {
+                // A packet already queued by the old socket must not be
+                // stamped with the new owner's port number.
+                self.last_generation += 1;
+                iface.generation = self.last_generation;
+                iface.port = port;
+                clear(name, iface, &mut self.events);
+            }
+            return;
         }
+        let generation = self.next_generation();
+        self.interfaces.insert(
+            name.to_owned(),
+            Interface {
+                generation,
+                port,
+                ..Interface::default()
+            },
+        );
     }
 
     fn next_generation(&mut self) -> u64 {
@@ -651,6 +673,7 @@ fn reselect(name: &str, iface: &mut Interface, events: &mut Vec<DiscoveryEvent>)
             interface: name.to_owned(),
             previous: iface.binding,
             current,
+            port: iface.port,
         });
         iface.binding = current;
     }
@@ -674,6 +697,7 @@ fn clear(name: &str, iface: &mut Interface, events: &mut Vec<DiscoveryEvent>) {
             interface: name.to_owned(),
             previous: Some(previous),
             current: None,
+            port: iface.port,
         });
     }
 }

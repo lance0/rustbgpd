@@ -196,11 +196,12 @@ pub struct RaDiscovery {
     commands: mpsc::UnboundedSender<Command>,
     counters: Arc<Counters>,
     task: tokio::task::JoinHandle<()>,
+    next_port: AtomicU64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
-    Start(String),
+    Start(String, u64),
     Stop(String),
     Link(LinkEvent),
     SessionEstablished(String, Ipv6Addr),
@@ -315,6 +316,7 @@ impl RaDiscovery {
                 commands,
                 counters,
                 task,
+                next_port: AtomicU64::new(0),
             },
             event_rx,
         ))
@@ -329,12 +331,17 @@ impl RaDiscovery {
             commands,
             counters: Arc::default(),
             task: tokio::spawn(async {}),
+            next_port: AtomicU64::new(0),
         };
         (handle, command_rx)
     }
 
-    pub fn start(&self, interface: &str) {
-        let _ = self.commands.send(Command::Start(interface.to_owned()));
+    pub fn start(&self, interface: &str) -> u64 {
+        let port = self.next_port.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self
+            .commands
+            .send(Command::Start(interface.to_owned(), port));
+        port
     }
 
     pub fn stop(&self, interface: &str) {
@@ -714,7 +721,7 @@ impl Actor {
 
     fn command(&mut self, command: Command, now: Instant) {
         match command {
-            Command::Start(name) => self.engine.start(&name),
+            Command::Start(name, port) => self.engine.start_port(&name, port),
             Command::Stop(name) => {
                 self.local_addresses.remove(&name);
                 self.engine.stop(&name);
@@ -988,7 +995,7 @@ mod tests {
     use socket2::{Domain, Socket, Type};
 
     use super::{Actor, Command, Input, Received, is_local_address, open_backoff};
-    use crate::ra_discovery::{DiscoveryConfig, LinkEvent, LinkState};
+    use crate::ra_discovery::{DiscoveryConfig, DiscoveryEvent, LinkEvent, LinkState};
 
     /// `ICMPv6` types the fake sender was asked to send, in order.
     type Sent = Arc<Mutex<Vec<u8>>>;
@@ -1041,7 +1048,7 @@ mod tests {
     async fn received_packets_do_not_reconcile_sockets() {
         let (mut actor, attempts) = flaky_actor(u32::MAX, false);
         let t0 = Instant::now();
-        actor.handle(Input::Command(Command::Start("x".into())), t0);
+        actor.handle(Input::Command(Command::Start("x".into(), 1)), t0);
         actor.handle(link(LinkState::Unknown), t0);
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
         // The retry is overdue at t0+5s, but a packet must not run it.
@@ -1067,7 +1074,7 @@ mod tests {
         let (mut actor, attempts) = flaky_actor(2, true);
         let sent = fake_sender(&mut actor, 0);
         let t0 = Instant::now();
-        actor.handle(Input::Command(Command::Start("x".into())), t0);
+        actor.handle(Input::Command(Command::Start("x".into(), 1)), t0);
         actor.handle(link(LinkState::Up), t0);
         actor.handle(Input::Wake, t0 + Duration::from_secs(1));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
@@ -1083,7 +1090,7 @@ mod tests {
         let (mut actor, _) = flaky_actor(0, true);
         let sent = fake_sender(&mut actor, 1);
         let t0 = Instant::now();
-        actor.handle(Input::Command(Command::Start("x".into())), t0);
+        actor.handle(Input::Command(Command::Start("x".into(), 1)), t0);
         actor.handle(link(LinkState::Up), t0);
         // The link-up RS send failed: still pending, with a 1 s retry wake.
         assert_eq!(*sent.lock().unwrap(), Vec::<u8>::new());
@@ -1099,7 +1106,10 @@ mod tests {
     fn fail_link_up_send() {
         let (mut actor, _) = flaky_actor(0, true);
         fake_sender(&mut actor, u32::MAX);
-        actor.handle(Input::Command(Command::Start("x".into())), Instant::now());
+        actor.handle(
+            Input::Command(Command::Start("x".into(), 1)),
+            Instant::now(),
+        );
         actor.handle(link(LinkState::Up), Instant::now());
     }
 
@@ -1128,7 +1138,7 @@ mod tests {
         actor.sender =
             Box::new(|_, _, _| Err(std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL)));
         let now = Instant::now();
-        actor.handle(Input::Command(Command::Start("x".into())), now);
+        actor.handle(Input::Command(Command::Start("x".into(), 1)), now);
         actor.handle(link(LinkState::Up), now);
         let first_generation = actor.sockets["x"].generation;
         assert_eq!(
@@ -1208,7 +1218,7 @@ mod tests {
     async fn moving_an_altname_discards_the_old_links_local_addresses() {
         let (mut actor, _) = flaky_actor(0, false);
         let now = Instant::now();
-        actor.handle(Input::Command(Command::Start("x".into())), now);
+        actor.handle(Input::Command(Command::Start("x".into(), 1)), now);
         actor.handle(link(LinkState::Up), now);
         let old = "fe80::1".parse().unwrap();
         actor.local_addresses.insert("x".into(), (now, vec![old]));
@@ -1231,20 +1241,205 @@ mod tests {
         // Stop: the interface is gone, nothing is sent later.
         let (mut actor, _) = flaky_actor(1, true);
         let t0 = Instant::now();
-        actor.handle(Input::Command(Command::Start("x".into())), t0);
+        actor.handle(Input::Command(Command::Start("x".into(), 1)), t0);
         actor.handle(link(LinkState::Up), t0);
         assert_eq!(actor.pending_rs.len(), 1);
         actor.handle(Input::Command(Command::Stop("x".into())), t0);
         assert!(actor.pending_rs.is_empty());
         // Down drops the old generation's RS; the next Up queues its own.
         let (mut actor, _) = flaky_actor(u32::MAX, true);
-        actor.handle(Input::Command(Command::Start("x".into())), t0);
+        actor.handle(Input::Command(Command::Start("x".into(), 1)), t0);
         actor.handle(link(LinkState::Up), t0);
         let first = actor.pending_rs["x"].generation;
         actor.handle(link(LinkState::Down), t0);
         assert!(actor.pending_rs.is_empty());
         actor.handle(link(LinkState::Up), t0);
         assert_ne!(actor.pending_rs["x"].generation, first);
+    }
+
+    /// The manager has already allocated the replacement port number when
+    /// an older Link command and packet for the removed port reach the actor.
+    /// Port identity, not link generation, decides which owner a binding
+    /// belongs to, and a Start for an existing name drops the old binding.
+    #[tokio::test]
+    async fn old_port_events_cannot_bind_the_replacement_port() {
+        use crate::ra_discovery::packet::encode_router_advertisement;
+
+        let config = DiscoveryConfig {
+            send: false,
+            ..DiscoveryConfig::default()
+        };
+        let (mut actor, events, _rx) = Actor::new(
+            config,
+            1,
+            Box::new(|_, _| Err(std::io::Error::other("no socket"))),
+        );
+        let t0 = Instant::now();
+        let start = |port| Input::Command(Command::Start("lo".into(), port));
+        let link = |state| {
+            Input::Command(Command::Link(LinkEvent {
+                ifindex: 9,
+                name: "lo".into(),
+                state,
+            }))
+        };
+        let packet = |generation, last| {
+            Input::Packet(Received {
+                ifindex: 9,
+                generation,
+                source: format!("fe80::{last}").parse().unwrap(),
+                hop_limit: Some(255),
+                payload: encode_router_advertisement(30, None),
+            })
+        };
+
+        actor.handle(start(1), t0);
+        actor.handle(link(LinkState::Up), t0);
+        actor.local_addresses.insert("lo".into(), (t0, vec![]));
+        actor.handle(packet(1, 1), t0);
+        let first = events.pop().unwrap();
+        assert!(
+            matches!(
+                first,
+                DiscoveryEvent::BindingChanged {
+                    port: 1,
+                    current: Some(_),
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+
+        // The old link drops and comes back, and an old packet is handled
+        // before the Stop; all its events keep the old port number.
+        actor.handle(link(LinkState::Down), t0);
+        let old_clear = events.pop().unwrap();
+        assert!(
+            matches!(
+                old_clear,
+                DiscoveryEvent::BindingChanged {
+                    port: 1,
+                    current: None,
+                    ..
+                }
+            ),
+            "{old_clear:?}"
+        );
+        actor.handle(link(LinkState::Up), t0);
+        let old_generation = actor.engine.bound_interfaces().next().unwrap().2;
+        actor.local_addresses.insert("lo".into(), (t0, vec![]));
+        actor.handle(packet(old_generation, 2), t0);
+        let old_rebind = events.pop().unwrap();
+        assert!(
+            matches!(
+                old_rebind,
+                DiscoveryEvent::BindingChanged {
+                    port: 1,
+                    current: Some(_),
+                    ..
+                }
+            ),
+            "{old_rebind:?}"
+        );
+
+        // Stop then Start for the replacement port 2; only a fresh packet
+        // binds under port 2 despite the old port having a newer link generation.
+        actor.handle(Input::Command(Command::Stop("lo".into())), t0);
+        actor.handle(start(2), t0);
+        actor.handle(link(LinkState::Up), t0);
+        let new_generation = actor.engine.bound_interfaces().next().unwrap().2;
+        actor.local_addresses.insert("lo".into(), (t0, vec![]));
+        actor.handle(packet(new_generation, 3), t0);
+        let second = events.pop().unwrap();
+        assert!(
+            matches!(
+                second,
+                DiscoveryEvent::BindingChanged {
+                    port: 2,
+                    current: Some(_),
+                    ..
+                }
+            ),
+            "{second:?}"
+        );
+    }
+
+    /// A Start for a name that still exists takes the new port number and
+    /// drops the old binding so the replacement port can bind.
+    #[tokio::test]
+    async fn start_for_an_existing_name_drops_the_old_binding() {
+        use crate::ra_discovery::packet::encode_router_advertisement;
+
+        let config = DiscoveryConfig {
+            send: false,
+            ..DiscoveryConfig::default()
+        };
+        let (mut actor, events, _rx) = Actor::new(
+            config,
+            1,
+            Box::new(|_, _| Err(std::io::Error::other("no socket"))),
+        );
+        let t0 = Instant::now();
+        let link = |state| {
+            Input::Command(Command::Link(LinkEvent {
+                ifindex: 9,
+                name: "lo".into(),
+                state,
+            }))
+        };
+        let packet = |generation| {
+            Input::Packet(Received {
+                ifindex: 9,
+                generation,
+                source: "fe80::1".parse().unwrap(),
+                hop_limit: Some(255),
+                payload: encode_router_advertisement(30, None),
+            })
+        };
+
+        actor.handle(Input::Command(Command::Start("lo".into(), 2)), t0);
+        actor.handle(link(LinkState::Up), t0);
+        let generation = actor.engine.bound_interfaces().next().unwrap().2;
+        actor.local_addresses.insert("lo".into(), (t0, vec![]));
+        actor.handle(packet(generation), t0);
+        assert!(matches!(
+            events.pop().unwrap(),
+            DiscoveryEvent::BindingChanged {
+                port: 2,
+                current: Some(_),
+                ..
+            }
+        ));
+
+        actor.handle(Input::Command(Command::Start("lo".into(), 3)), t0);
+        let dropped = events.pop().unwrap();
+        assert!(
+            matches!(
+                dropped,
+                DiscoveryEvent::BindingChanged {
+                    port: 3,
+                    current: None,
+                    ..
+                }
+            ),
+            "{dropped:?}"
+        );
+        actor.handle(packet(generation), t0);
+        assert_eq!(actor.events.pending(), 0, "packet from the old socket");
+        let fresh = actor.engine.bound_interfaces().next().unwrap().2;
+        actor.handle(packet(fresh), t0);
+        let rebound = events.pop().unwrap();
+        assert!(
+            matches!(
+                rebound,
+                DiscoveryEvent::BindingChanged {
+                    port: 3,
+                    current: Some(_),
+                    ..
+                }
+            ),
+            "{rebound:?}"
+        );
     }
 
     #[tokio::test]
@@ -1256,7 +1451,7 @@ mod tests {
             ..Default::default()
         });
         let t0 = Instant::now();
-        actor.handle(Input::Command(Command::Start("x".into())), t0);
+        actor.handle(Input::Command(Command::Start("x".into(), 1)), t0);
         actor.handle(link(LinkState::Unknown), t0);
         let packet = Received {
             ifindex: 9,
@@ -1460,6 +1655,7 @@ mod tests {
         assert_eq!(
             bindings,
             [&DiscoveryEvent::BindingChanged {
+                port: 0,
                 interface: "x".into(),
                 previous: None,
                 current: Some(endpoint(bound)),
@@ -1519,6 +1715,7 @@ mod tests {
             sender.send(conflict(other));
         }
         let binding = DiscoveryEvent::BindingChanged {
+            port: 1,
             interface: "b".into(),
             previous: None,
             current: Some(Endpoint {
