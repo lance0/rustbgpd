@@ -564,6 +564,52 @@ impl RibService {
             .is_some_and(|known_peers| known_peers.daemon_gate.initial_roster_pending())
     }
 
+    /// Parse a required neighbor selector with the startup roster gate.
+    fn require_roster_neighbor(
+        &self,
+        field: &str,
+        value: &str,
+        interface: &str,
+    ) -> Result<PeerKey, Status> {
+        let pending = self.initial_roster_pending();
+        let selector =
+            crate::peer_selector::require_neighbor(field, value, interface, self.roster());
+        crate::peer_selector::map_selector_not_found(pending, selector)
+    }
+
+    /// Parse an optional neighbor selector with the startup roster gate.
+    fn optional_roster_neighbor(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Result<Option<PeerKey>, Status> {
+        let pending = self.initial_roster_pending();
+        let selector = parse_optional_peer_filter(field, value, self.roster());
+        crate::peer_selector::map_selector_not_found(pending, selector)
+    }
+
+    /// Resolve a family-page selector and RIB peer under the startup gate.
+    async fn family_page_scope(
+        &self,
+        view: i32,
+        neighbor: &str,
+        source: &str,
+    ) -> Result<(RouteQueryScope, Option<PeerId>, Option<PeerKey>), Status> {
+        let roster_pending = self.initial_roster_pending();
+        let lookup = family_page_scope(&self.rib_tx, view, neighbor, source, self.roster()).await;
+        crate::peer_selector::map_selector_not_found(roster_pending, lookup)
+    }
+
+    /// Build the EVPN loc-RIB filter under the startup roster gate.
+    async fn evpn_loc_filter(
+        &self,
+        req: &proto::ListBestEvpnRoutesRequest,
+    ) -> Result<(Option<RibRowFilter<EvpnRibRoute>>, String), Status> {
+        let roster_pending = self.initial_roster_pending();
+        let lookup = evpn_loc_filter(&self.rib_tx, req, self.roster()).await;
+        crate::peer_selector::map_selector_not_found(roster_pending, lookup)
+    }
+
     /// Fail an empty listing scoped to `peer` when that peer is unknown.
     async fn require_known_peer_if_empty(&self, peer: &PeerKey, empty: bool) -> Result<(), Status> {
         match &self.known_peers {
@@ -627,11 +673,9 @@ impl RibService {
         req: &proto::ListFlowSpecRequest,
     ) -> Result<(RouteQueryScope, Option<PeerKey>), Status> {
         Ok(if req.received_peer_address.is_empty() {
-            let key = crate::peer_selector::parse_neighbor(
+            let key = self.optional_roster_neighbor(
                 "advertised_peer_address",
                 &req.advertised_peer_address,
-                "",
-                self.roster(),
             )?;
             let scope = self
                 .optional_rib_peer(key.as_ref())
@@ -641,11 +685,10 @@ impl RibService {
                 });
             (scope, key)
         } else {
-            let key = crate::peer_selector::require_neighbor(
+            let key = self.require_roster_neighbor(
                 "received_peer_address",
                 &req.received_peer_address,
                 "",
-                self.roster(),
             )?;
             let peer = self.rib_peer(&key).await?;
             (RouteQueryScope::Received { peer: Some(peer) }, Some(key))
@@ -778,12 +821,7 @@ impl RibService {
     ) -> Result<Response<proto::ListPeerEvpnRoutesResponse>, Status> {
         let filters_requested =
             !req.mac_filter.is_empty() || !req.esi_filter.is_empty() || req.vni_filter.is_some();
-        let key = crate::peer_selector::require_neighbor(
-            "neighbor_address",
-            &req.neighbor_address,
-            "",
-            self.roster(),
-        )?;
+        let key = self.require_roster_neighbor("neighbor_address", &req.neighbor_address, "")?;
         let peer = self.rib_peer(&key).await?;
         let scope = if advertised {
             RouteQueryScope::Advertised { peer }
@@ -1321,9 +1359,18 @@ thread_local! {
 }
 
 impl FibRouteFilters {
+    #[cfg(any(test, feature = "fuzz-support"))]
     pub(crate) fn from_request(
         req: &proto::ListFibRoutesRequest,
         roster: Option<&ImportRosterReader>,
+    ) -> Result<Self, Status> {
+        let key = parse_optional_peer_filter("peer_address", &req.peer_address, roster)?;
+        Self::from_request_with_peer(req, key.as_ref())
+    }
+
+    fn from_request_with_peer(
+        req: &proto::ListFibRoutesRequest,
+        key: Option<&PeerKey>,
     ) -> Result<Self, Status> {
         let table_name = (!req.table_name.is_empty()).then(|| req.table_name.clone());
         let reason = (!req.reason.is_empty()).then(|| req.reason.clone());
@@ -1332,7 +1379,6 @@ impl FibRouteFilters {
                 let (addr, len) = prefix_parts(prefix);
                 (addr, len)
             });
-        let key = parse_optional_peer_filter("peer_address", &req.peer_address, roster)?;
         let peer_address = key.as_ref().map(|key| key.address.to_string());
         let peer_interface = key.as_ref().and_then(|key| key.interface.clone());
         let peer_scope = key
@@ -3369,8 +3415,7 @@ impl proto::rib_service_server::RibService for RibService {
         let req = request.into_inner();
         validate_unicast_afi_safi(req.afi_safi)?;
 
-        let key =
-            parse_optional_peer_filter("neighbor_address", &req.neighbor_address, self.roster())?;
+        let key = self.optional_roster_neighbor("neighbor_address", &req.neighbor_address)?;
         let peer = self.optional_rib_peer(key.as_ref()).await?;
 
         let filters = RouteFilters::from_request(&req)?;
@@ -3444,12 +3489,7 @@ impl proto::rib_service_server::RibService for RibService {
             ));
         }
 
-        let key = crate::peer_selector::require_neighbor(
-            "neighbor_address",
-            &req.neighbor_address,
-            "",
-            self.roster(),
-        )?;
+        let key = self.require_roster_neighbor("neighbor_address", &req.neighbor_address, "")?;
         let peer = self.rib_peer(&key).await?;
 
         let filters = RouteFilters::from_request(&req)?;
@@ -3477,13 +3517,8 @@ impl proto::rib_service_server::RibService for RibService {
         request: Request<proto::ExplainAdvertisedRouteRequest>,
     ) -> Result<Response<proto::ExplainAdvertisedRouteResponse>, Status> {
         let req = request.into_inner();
-        let target = crate::peer_selector::require_neighbor(
-            "peer_address",
-            &req.peer_address,
-            "",
-            self.roster(),
-        )?;
         let roster_pending = self.initial_roster_pending();
+        let target = self.require_roster_neighbor("peer_address", &req.peer_address, "")?;
         let peer = self.rib_peer(&target).await?;
         let prefix = parse_prefix_request(&req.prefix, req.prefix_length)?;
         let rd = if req.rd.is_empty() {
@@ -3505,11 +3540,10 @@ impl proto::rib_service_server::RibService for RibService {
             .source
             .as_ref()
             .map(|source| {
-                crate::peer_selector::require_neighbor(
+                self.require_roster_neighbor(
                     "source peer_address",
                     &source.peer_address,
                     &source.peer_interface,
-                    self.roster(),
                 )
             })
             .transpose()?;
@@ -3523,13 +3557,11 @@ impl proto::rib_service_server::RibService for RibService {
             });
         // The handle the query sent: the roster can change during the read.
         let source_peer = source.as_ref().map(|source| source.peer);
-        let explain = self
-            .query_explain_advertised_route(peer, prefix, rd, req.labeled, source)
-            .await
-            .map_err(|status| match status.code() {
-                tonic::Code::NotFound if roster_pending => crate::actor_read::roster_pending(),
-                _ => status,
-            })?;
+        let explain = crate::peer_selector::map_selector_not_found(
+            roster_pending,
+            self.query_explain_advertised_route(peer, prefix, rd, req.labeled, source)
+                .await,
+        )?;
         // The explained source route records its scope; a selector naming
         // another interface does not identify it.
         if let Some(key) = &source_key
@@ -3628,7 +3660,8 @@ impl proto::rib_service_server::RibService for RibService {
         request: Request<proto::ListFibRoutesRequest>,
     ) -> Result<Response<proto::ListFibRoutesResponse>, Status> {
         let req = request.into_inner();
-        let filters = FibRouteFilters::from_request(&req, self.roster())?;
+        let key = self.optional_roster_neighbor("peer_address", &req.peer_address)?;
+        let filters = FibRouteFilters::from_request_with_peer(&req, key.as_ref())?;
         let page = parse_fib_page_params(&req, &filters).map_err(Status::invalid_argument)?;
         Ok(Response::new(
             self.fib_route_snapshot.list(filters, page).await?,
@@ -3702,18 +3735,10 @@ impl proto::rib_service_server::RibService for RibService {
             .key
             .ok_or_else(|| Status::invalid_argument("EVPN key is required"))?;
         let key = parse_evpn_selector(&selector)?;
-        let received_from_key = crate::peer_selector::parse_neighbor(
-            "received_from",
-            &request.received_from,
-            "",
-            self.roster(),
-        )?;
-        let advertised_to_key = crate::peer_selector::parse_neighbor(
-            "advertised_to",
-            &request.advertised_to,
-            "",
-            self.roster(),
-        )?;
+        let received_from_key =
+            self.optional_roster_neighbor("received_from", &request.received_from)?;
+        let advertised_to_key =
+            self.optional_roster_neighbor("advertised_to", &request.advertised_to)?;
         let received_from = self.optional_rib_peer(received_from_key.as_ref()).await?;
         let advertised_to = self.optional_rib_peer(advertised_to_key.as_ref()).await?;
         let companion_selector = request.srv6_argument_companion;
@@ -3766,14 +3791,9 @@ impl proto::rib_service_server::RibService for RibService {
         request: Request<proto::ListVpnRibRoutesRequest>,
     ) -> Result<Response<proto::ListVpnRibRoutesResponse>, Status> {
         let req = request.into_inner();
-        let (scope, peer, key) = family_page_scope(
-            &self.rib_tx,
-            req.view,
-            &req.neighbor_address,
-            &req.source_peer_filter,
-            self.roster(),
-        )
-        .await?;
+        let (scope, peer, key) = self
+            .family_page_scope(req.view, &req.neighbor_address, &req.source_peer_filter)
+            .await?;
         let afi = family_page_afi(
             req.afi_safi,
             proto::AddressFamily::L3vpnIpv4Unicast,
@@ -3856,14 +3876,9 @@ impl proto::rib_service_server::RibService for RibService {
         request: Request<proto::ListLabeledRibRoutesRequest>,
     ) -> Result<Response<proto::ListLabeledRibRoutesResponse>, Status> {
         let req = request.into_inner();
-        let (scope, peer, key) = family_page_scope(
-            &self.rib_tx,
-            req.view,
-            &req.neighbor_address,
-            &req.source_peer_filter,
-            self.roster(),
-        )
-        .await?;
+        let (scope, peer, key) = self
+            .family_page_scope(req.view, &req.neighbor_address, &req.source_peer_filter)
+            .await?;
         let afi = family_page_afi(
             req.afi_safi,
             proto::AddressFamily::Ipv4LabeledUnicast,
@@ -3941,14 +3956,9 @@ impl proto::rib_service_server::RibService for RibService {
         request: Request<proto::ListRtcRibRoutesRequest>,
     ) -> Result<Response<proto::ListRtcRibRoutesResponse>, Status> {
         let req = request.into_inner();
-        let (scope, peer, key) = family_page_scope(
-            &self.rib_tx,
-            req.view,
-            &req.neighbor_address,
-            &req.source_peer_filter,
-            self.roster(),
-        )
-        .await?;
+        let (scope, peer, key) = self
+            .family_page_scope(req.view, &req.neighbor_address, &req.source_peer_filter)
+            .await?;
         if req.afi_safi != proto::AddressFamily::Unspecified as i32
             && req.afi_safi != proto::AddressFamily::Ipv4RtConstrain as i32
         {
@@ -4032,14 +4042,9 @@ impl proto::rib_service_server::RibService for RibService {
         request: Request<proto::ListBgpLsRibRoutesRequest>,
     ) -> Result<Response<proto::ListBgpLsRibRoutesResponse>, Status> {
         let req = request.into_inner();
-        let (scope, peer, key) = family_page_scope(
-            &self.rib_tx,
-            req.view,
-            &req.neighbor_address,
-            &req.source_peer_filter,
-            self.roster(),
-        )
-        .await?;
+        let (scope, peer, key) = self
+            .family_page_scope(req.view, &req.neighbor_address, &req.source_peer_filter)
+            .await?;
         let family = parse_bgpls_page_family(req.afi_safi)?;
         let nlri_type = req.nlri_type_filter;
         let identity = family_query_identity("bgpls", &format!("{family:?}:{peer:?}:{nlri_type}"));
@@ -4108,7 +4113,7 @@ impl proto::rib_service_server::RibService for RibService {
         request: Request<proto::ListBestEvpnRoutesRequest>,
     ) -> Result<Response<proto::ListBestEvpnRoutesResponse>, Status> {
         let req = request.into_inner();
-        let (filter, identity) = evpn_loc_filter(&self.rib_tx, &req, self.roster()).await?;
+        let (filter, identity) = self.evpn_loc_filter(&req).await?;
         let scope = RouteQueryScope::Best;
         let (after, expected_version) = if req.page_token.is_empty() {
             (None, None)
@@ -10283,6 +10288,47 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(advertised.code(), code, "{advertised:?}");
+            gate.complete_initial_roster();
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_selectors_wait_for_the_startup_roster() {
+        let mut peer = crate::import_roster::test_support::peer(
+            "fe80::1",
+            tokio::sync::watch::channel(None).1,
+        );
+        peer.key =
+            crate::peer_types::PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        let roster = crate::import_roster::test_support::publisher(vec![peer], vec![]);
+        let mut known = crate::actor_read::mock_known_peer_queries(
+            "192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+        );
+        known.roster = Some(roster.reader());
+        let gate = known.daemon_gate.clone();
+        gate.arm_initial_roster();
+        let (tx, _rx) = mpsc::channel(1);
+        let svc = RibService::new(tx).with_known_peer_queries(known);
+        for code in [tonic::Code::Unavailable, tonic::Code::NotFound] {
+            let advertised = svc
+                .explain_advertised_route(Request::new(proto::ExplainAdvertisedRouteRequest {
+                    peer_address: "fe80::1%eth1".into(),
+                    prefix: "10.0.0.0".into(),
+                    prefix_length: 24,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(advertised.code(), code, "{advertised:?}");
+            let received = svc
+                .list_received_routes(Request::new(proto::ListRoutesRequest {
+                    neighbor_address: "fe80::1%eth1".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(received.code(), code, "{received:?}");
             gate.complete_initial_roster();
         }
     }

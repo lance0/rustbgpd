@@ -173,6 +173,24 @@ impl NeighborService {
         crate::peer_selector::rib_peer(self.roster.as_ref(), key.address, key.interface.as_deref())
     }
 
+    /// Whether startup has yet to install the configured neighbors.
+    fn initial_roster_pending(&self) -> bool {
+        self.settlement
+            .as_ref()
+            .is_some_and(|(_, gate)| gate.initial_roster_pending())
+    }
+
+    /// Parse a neighbor selector under the startup roster gate snapshot.
+    fn roster_neighbor(
+        &self,
+        pending: bool,
+        address: &str,
+        interface: &str,
+    ) -> Result<PeerKey, Status> {
+        let selector = peer_key(address, interface, self.roster.as_ref());
+        crate::peer_selector::map_selector_not_found(pending, selector)
+    }
+
     pub(crate) fn with_peer_roster(
         mut self,
         roster: crate::import_roster::ImportRosterReader,
@@ -1932,7 +1950,9 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         if let Some(unbound) = self.read_interface_only_selector(&mut req).await? {
             return Ok(Response::new(unbound));
         }
-        let peer = peer_key(&req.address, &req.interface, self.roster.as_ref())?;
+        // Snapshot before the lookup: completion may race an absent reply.
+        let initial_roster_pending = self.initial_roster_pending();
+        let peer = self.roster_neighbor(initial_roster_pending, &req.address, &req.interface)?;
         if req.compare_address.is_empty() && !req.compare_interface.trim().is_empty() {
             return Err(Status::invalid_argument(
                 "compare_interface requires compare_address",
@@ -1941,19 +1961,14 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         let compare_peer = if req.compare_address.is_empty() {
             None
         } else {
-            let compare_peer = peer_key(
+            let compare_peer = self.roster_neighbor(
+                initial_roster_pending,
                 &req.compare_address,
                 &req.compare_interface,
-                self.roster.as_ref(),
             )?;
             validate_update_group_comparison_scope(peer.address, compare_peer.address)?;
             Some(compare_peer)
         };
-        // Snapshot before the lookup: completion may race an absent reply.
-        let initial_roster_pending = self
-            .settlement
-            .as_ref()
-            .is_some_and(|(_, gate)| gate.initial_roster_pending());
         let missing_peer = |peer: &PeerKey| {
             if initial_roster_pending {
                 Status::unavailable("initial configured-peer roster not installed")
@@ -8388,6 +8403,50 @@ mod tests {
             error.message(),
             "initial configured-peer roster not installed"
         );
+    }
+
+    #[tokio::test]
+    async fn get_neighbor_state_maps_a_scoped_selector_while_the_roster_is_pending() {
+        let (watchdog, _terminal) =
+            crate::runtime_config_settlement::RuntimeConfigSettlementWatchdog::for_crate_test(
+                Duration::from_secs(60),
+            );
+        let gate = DaemonGate::new();
+        gate.arm_initial_roster();
+        let mut peer = crate::import_roster::test_support::peer(
+            "fe80::1",
+            tokio::sync::watch::channel(None).1,
+        );
+        peer.key = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".to_string()));
+        let roster = crate::import_roster::test_support::publisher(vec![peer], vec![]);
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let (rib_tx, _rib_rx) = mpsc::channel(1);
+        let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None)
+            .with_runtime_config_settlement((*watchdog).clone(), gate.clone())
+            .with_peer_roster(roster.reader());
+        let responder = tokio::spawn(async move {
+            while let Some(command) = peer_rx.recv().await {
+                match command {
+                    PeerManagerCommand::ListPeers { reply } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    _ => panic!("unexpected peer-manager command"),
+                }
+            }
+        });
+        for code in [tonic::Code::Unavailable, tonic::Code::NotFound] {
+            let error = svc
+                .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
+                    address: "fe80::1%eth1".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), code, "{error:?}");
+            gate.complete_initial_roster();
+        }
+        drop(svc);
+        responder.await.unwrap();
     }
 
     #[tokio::test]

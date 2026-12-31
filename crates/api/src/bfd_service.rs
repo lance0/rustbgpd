@@ -22,6 +22,25 @@ pub struct BfdService {
 }
 
 impl BfdService {
+    /// Parse a required neighbor selector with the startup roster gate.
+    fn require_roster_neighbor(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Result<crate::peer_types::PeerKey, Status> {
+        let known = self.known_peers.as_ref();
+        let pending = known.is_some_and(|known| known.daemon_gate.initial_roster_pending());
+        crate::peer_selector::map_selector_not_found(
+            pending,
+            crate::peer_selector::require_neighbor(
+                field,
+                value,
+                "",
+                known.and_then(|known| known.roster.as_ref()),
+            ),
+        )
+    }
+
     /// Create a BFD service backed by a live session snapshot provider.
     pub fn with_snapshot(snapshot: BfdSessionSnapshotFn) -> Self {
         Self {
@@ -61,14 +80,7 @@ impl proto::bfd_service_server::BfdService for BfdService {
             // textual representations (notably IPv6) match — mirrors the
             // address-filter handling in NeighborService / RibService. Snapshot
             // peer addresses are already `IpAddr::to_string()` (canonical).
-            let key = crate::peer_selector::require_neighbor(
-                "peer_address",
-                &filter,
-                "",
-                self.known_peers
-                    .as_ref()
-                    .and_then(|known| known.roster.as_ref()),
-            )?;
+            let key = self.require_roster_neighbor("peer_address", &filter)?;
             let wanted = key.address.to_string();
             let interface = key.interface.as_deref().unwrap_or_default();
             sessions.retain(|s| s.peer_address == wanted && s.peer_interface == interface);
