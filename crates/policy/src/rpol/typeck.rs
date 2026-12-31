@@ -452,11 +452,18 @@ fn typecheck_inner(file: &SourceFile) -> Vec<Diagnostic> {
     for policy in &file.policies {
         checker.check_policy(policy);
         checker.check_policy_frames(policy, &fn_costs, &policies, &mut frames);
-        checker.check_prepend_bound(policy);
     }
     checker.check_apply_dag();
     checker.check_apply_bounds(&fn_costs);
     checker.check_tests();
+    // Prepend analysis follows calls with concrete arguments. Only walk a
+    // validated DAG: the expansion check charges every inlined call site,
+    // even when distinct arguments prevent memo reuse.
+    if checker.diags.is_empty() {
+        for policy in &file.policies {
+            checker.check_prepend_bound(policy);
+        }
+    }
     checker.diags
 }
 
@@ -605,6 +612,11 @@ pub(super) fn policy_prepend_bound(
     bound.max(running)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PREPEND_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The most ASNs the callee of `call` can prepend, its `u32` parameters
 /// read from the call's arguments: a literal as written, a forwarded
 /// parameter through the caller's `count`. Memoized per callee and
@@ -617,6 +629,8 @@ fn call_prepend_bound(
     depth: u32,
     memo: &std::cell::RefCell<HashMap<(String, Vec<u64>), u64>>,
 ) -> u64 {
+    #[cfg(test)]
+    PREPEND_VISITS.set(PREPEND_VISITS.get() + 1);
     if depth > MAX_APPLY_DEPTH {
         return 0;
     }
@@ -5749,6 +5763,61 @@ mod tests {
             text.contains("this constant expression is invalid: remainder by zero"),
             "{text}"
         );
+    }
+
+    fn rejected_before_prepend(source: &str, diagnostic: &str) {
+        super::PREPEND_VISITS.set(0);
+        let text = rendered(source);
+        assert!(text.contains(diagnostic), "{text}");
+        assert_eq!(super::PREPEND_VISITS.get(), 0);
+    }
+
+    #[test]
+    fn prepend_skips_self_calls() {
+        let calls = "apply p; ".repeat(10);
+        rejected_before_prepend(
+            &format!("policy p {{ term t {{ {calls}accept }} }}"),
+            "`apply` cycle: p -> p",
+        );
+    }
+
+    #[test]
+    fn prepend_skips_mutual_recursion() {
+        rejected_before_prepend(
+            "policy a { term t { apply b; accept } }
+             policy b { term t { apply a; accept } }",
+            "`apply` cycle: a -> b -> a",
+        );
+    }
+
+    #[test]
+    fn prepend_visits_at_apply_expansion_limit() {
+        // Each leaf call costs 17 nodes and emits 5 terms. Each middle call
+        // costs 77 * 17 + (77 * 5 + 2) * 4 = 2857 nodes. Five bare actions
+        // bring the root to exactly 100,000; one more must stop the walk.
+        let mut source = String::from(
+            "policy leaf(x: u32, y: u32) { term t { accept } }
+             policy middle(x: u32) { term t {",
+        );
+        for y in 1..=77 {
+            writeln!(source, "apply leaf(x, {y});").unwrap();
+        }
+        source.push_str("} } policy root { term t {");
+        for x in 1..=35 {
+            writeln!(source, "apply middle({x});").unwrap();
+        }
+        source.push_str(&"set med 1; ".repeat(5));
+        let at_limit = format!("{source} }} }}");
+        super::PREPEND_VISITS.set(0);
+        super::super::RpolFile::parse(&at_limit).unwrap();
+        let visits = super::PREPEND_VISITS.get();
+        assert!(
+            visits > 0 && visits <= super::MAX_APPLY_EXPANSION,
+            "{visits}"
+        );
+
+        source.push_str("accept } }");
+        rejected_before_prepend(&source, "expands past 100000 IR nodes");
     }
 
     #[test]
