@@ -2929,6 +2929,7 @@ fn frr_timers_connect_does_not_replace_hold_time() {
                   neighbor 192.0.2.1 remote-as 64496\n\
                   neighbor 192.0.2.1 timers 3 9\n\
                   neighbor 192.0.2.1 timers connect 1\n\
+                  neighbor 192.0.2.1 timers delayopen 10\n\
                   address-family ipv4 unicast\n\
                    neighbor 192.0.2.1 activate\n\
                   exit-address-family\n!\n";
@@ -2948,6 +2949,15 @@ fn frr_timers_connect_does_not_replace_hold_time() {
             .skipped
             .iter()
             .any(|s| s.stanza.contains("timers connect")),
+        "{:?}",
+        imported.report.skipped
+    );
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.contains("timers delayopen")),
         "{:?}",
         imported.report.skipped
     );
