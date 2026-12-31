@@ -5424,7 +5424,9 @@ Run `rbgp doctor --output ./support.tar.gz` during the incident, before
 restarting the daemon or retrying a reload. Use the local Unix socket for
 host evidence. Record the UTC time, the affected peer and address family,
 and what you expected to see. **Review the archive before sharing it.**
-Redaction does not hide routing policy or topology.
+Redaction does not hide routing policy or topology. The archive and the files
+in it are created with mode `0600`; `--output` narrows an existing file to
+`0600` too.
 
 Each lightweight gRPC collection call has a 30-second response deadline,
 including response-body transfer, for both TCP and Unix sockets. A timeout

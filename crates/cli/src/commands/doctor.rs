@@ -250,7 +250,9 @@ impl Bundle {
         for (rel_path, bytes) in &self.files {
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
+            // The bundle holds the effective config and log lines; keep the
+            // extracted copies private too.
+            header.set_mode(0o600);
             header.set_mtime(mtime);
             tar.append_data(&mut header, format!("{root}/{rel_path}"), bytes.as_slice())?;
         }
@@ -263,7 +265,8 @@ impl Bundle {
         let (path, mut file) = loop {
             let path = dir.join(format!("{name}.tar.gz"));
             // Claim the name atomically, including when two runs finish together.
-            match fs::File::create_new(&path) {
+            // Owner-only, whatever the umask: the bundle can land in /tmp.
+            match private_file(&path, true) {
                 Ok(file) => break (path, file),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     suffix += 1;
@@ -306,7 +309,7 @@ impl Bundle {
                 .map(|n| n.trim_end_matches(".tar.gz").trim_end_matches(".tgz"))
                 .filter(|n| !n.is_empty())
                 .unwrap_or(&default_root);
-            fs::File::create(path)
+            private_file(path, false)
                 .and_then(|mut file| self.write_tar_gz(&mut file, root))
                 .map_err(|error| failed(path, error))?;
             return Ok(path.to_path_buf());
@@ -316,6 +319,25 @@ impl Bundle {
             .or_else(|_| self.write_default(temp, &default_root))
             .map_err(|error| failed(&temp.join(format!("{default_root}.tar.gz")), error))
     }
+}
+
+/// Open a support bundle for writing with mode 0600. An existing regular file
+/// named by `--output` is truncated and narrowed to 0600 as well; other files,
+/// such as `/dev/null`, keep their mode.
+fn private_file(path: &Path, create_new: bool) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let mut options = fs::OpenOptions::new();
+    options.write(true).mode(0o600);
+    if create_new {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.file_type().is_file() {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 #[derive(Serialize)]
@@ -12680,6 +12702,53 @@ paths = ["x"]
         // An explicit path has no fallback.
         assert!(save(Some(&cwd.join("missing/bundle.tar.gz"))).is_err());
         assert_eq!(fs::read_dir(&cwd).unwrap().count(), 1);
+    }
+
+    /// The bundle carries the effective config and log lines, so it and its
+    /// entries must be owner-only, including when it falls back to a shared
+    /// temporary directory or overwrites an existing `--output` file.
+    #[test]
+    fn bundle_file_and_entries_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = private_tempdir();
+        let bundle = Bundle {
+            files: vec![("manifest.json".into(), b"{}".to_vec())],
+        };
+        let default = bundle
+            .save(None, dir.path(), dir.path(), dir.path(), 7)
+            .unwrap();
+        let explicit = dir.path().join("explicit.tar.gz");
+        fs::write(&explicit, b"old").unwrap();
+        fs::set_permissions(&explicit, fs::Permissions::from_mode(0o644)).unwrap();
+        let written = bundle
+            .save(Some(&explicit), dir.path(), dir.path(), dir.path(), 7)
+            .unwrap();
+        for path in [default, written] {
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", path.display());
+            let file = fs::File::open(&path).unwrap();
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+            for entry in archive.entries().unwrap() {
+                assert_eq!(entry.unwrap().header().mode().unwrap() & 0o777, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_output_does_not_chmod_a_non_regular_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = private_tempdir();
+        let bundle = Bundle {
+            files: vec![("manifest.json".into(), b"{}".to_vec())],
+        };
+        let dev_null = Path::new("/dev/null");
+        let before = fs::metadata(dev_null).unwrap().permissions().mode() & 0o777;
+        let written = bundle
+            .save(Some(dev_null), dir.path(), dir.path(), dir.path(), 7)
+            .unwrap();
+        assert_eq!(written, dev_null);
+        let after = fs::metadata(dev_null).unwrap().permissions().mode() & 0o777;
+        assert_eq!(after, before, "/dev/null mode must not change");
     }
 
     fn doctor_listener_test_ip() -> std::net::IpAddr {
