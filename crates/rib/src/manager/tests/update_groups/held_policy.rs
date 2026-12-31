@@ -446,6 +446,113 @@ fn rollback_without_a_saved_list_keeps_existing_writer_admission() {
     }
 }
 
+#[test]
+fn held_policy_page_keeps_local_export_pending_after_deferral_expiry() {
+    let ordinary = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+    let host = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 32);
+    let free = Prefix::V6(Ipv6Prefix::new("2001:db8:55::".parse().unwrap(), 48));
+    let mut fleet =
+        replacement_readiness_fleet(&deny_prefixes_chain(&[ordinary, Prefix::V4(host), free]));
+    super::super::selection_deferral_dirty_rtbh::inject_host(&mut fleet.manager, host);
+    let mover = fleet.members[0];
+    while fleet.receivers[0].try_recv().is_ok() {}
+    let next = community_chain(NEW);
+    fleet
+        .manager
+        .replace_peer_export_policy_synchronously(fleet.members[3], Some(next.clone()))
+        .unwrap();
+    let _waiter = arm(&mut fleet);
+    let m = &mut fleet.manager;
+    let tx = m.outbound_peers[&mover].clone();
+    let permits: Vec<_> = (1..tx.capacity())
+        .map(|_| tx.clone().try_reserve_owned().unwrap())
+        .collect();
+    m.owe_eor(mover, FAMILY);
+    assert_eq!(
+        m.apply_export_policy_replacements_deferring_residual(batch_replacements(&[mover], &next))
+            .unwrap(),
+        [] as [PeerId; 0]
+    );
+    let mut client = Client::default();
+    client.read(&mut fleet.receivers[0]);
+    assert!(!client.routes.contains_key(&(ordinary, 0)));
+    m.expire_selection_deferral();
+    assert!(!m.selection_deferred(FAMILY));
+    assert!(m.held_policy_page(mover, 0).is_some());
+
+    let Prefix::V4(ordinary_v4) = ordinary else {
+        unreachable!()
+    };
+    let mut local = make_route(ordinary_v4, Ipv4Addr::new(198, 51, 100, 54));
+    set_peer(&mut local, crate::PeerId::LOCAL);
+    local.origin_type = crate::route::RouteOrigin::Local;
+    local.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(400),
+    ]);
+    let (reply, mut result) = oneshot::channel();
+    m.handle_update(RibUpdate::InjectRoute {
+        route: local,
+        reply,
+    });
+    result.try_recv().unwrap().unwrap();
+    assert!(m.held_policy_page(mover, 0).is_some());
+
+    let readback = |m: &mut RibManager| {
+        let (reply, mut response) = oneshot::channel();
+        m.handle_update(RibUpdate::QueryLocalRouteExport {
+            keys: vec![Some((ordinary, 0))],
+            managed: None,
+            resume: None,
+            page_size: 10,
+            reply,
+        });
+        let page = response.try_recv().unwrap().unwrap();
+        let row = page.routes[0]
+            .peers
+            .iter()
+            .find(|row| row.peer == mover.addr())
+            .expect("member row");
+        (row.disposition, row.reason.clone())
+    };
+    assert_eq!(
+        readback(m),
+        (
+            crate::update::RouteExportDisposition::Pending,
+            "outbound_resync".to_string(),
+        ),
+        "a held policy page keeps the local row uncommitted after deferral expiry"
+    );
+
+    drop(permits);
+    let mut saw_ordinary = false;
+    for _ in 0..64 {
+        while let Ok(update) = fleet.receivers[0].try_recv().map(delivered) {
+            saw_ordinary |= update
+                .announce
+                .iter()
+                .any(|r| r.prefix == ordinary && r.path_id == 0 && r.communities().contains(&NEW));
+        }
+        if m.unicast_release_runnable() {
+            m.advance_unicast_release();
+        } else if m.resync_tick_pending() {
+            m.resync_dirty_peers_bounded();
+        } else {
+            break;
+        }
+    }
+    assert!(saw_ordinary);
+    assert_eq!(
+        readback(m),
+        (
+            crate::update::RouteExportDisposition::Committed,
+            String::new(),
+        ),
+        "the released local row is committed"
+    );
+}
+
 mod actor_schedules;
 mod double_move;
 mod fallback_counts;

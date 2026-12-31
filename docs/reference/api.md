@@ -5227,7 +5227,7 @@ export explanation can show both stops.
 | `exact_export_rejected:<reason>` | Withheld | The session's encoder refuses the route's exact wire form, for example `exact_export_rejected:missing_ipv6_next_hop`. A bare `exact_export_rejected` means a fresh probe no longer reproduces the refusal. |
 | `export_rule` | Withheld | Another export gate stops the route, such as split horizon, `NO_ADVERTISE`, `NO_EXPORT`, route-server control communities, LLGR, an ORF filter, OTC or conditional advertisement. For per-client best, `explain_code` names the injected path's own stop; the unsourced export explanation's ladder can end at `per_client_none_exportable` when some paths were suppressed before ranking and none of the ranked paths passed. |
 | `selection_deferred` | Pending | Graceful Restart selection deferral holds injected unicast other than local `/32`, `/128` or BLACKHOLE `65535:666` routes. An exact match to the peer's retained admitted row reports `COMMITTED`. |
-| `outbound_resync` | Pending | Outbound delivery to the peer is resynchronizing, including a policy change sent in pages or an export-policy re-evaluation after a dataset change. |
+| `outbound_resync` | Pending | Outbound delivery to the peer is resynchronizing, including a policy change sent in pages, a held policy page, grouped admission reconciliation, queued initial-replay changes, or an export-policy re-evaluation after a dataset change. |
 | `orf_pending` | Pending | The peer negotiated ORF and has not sent its first ROUTE-REFRESH. |
 | `not_yet_committed` | Pending | The route is staged but the Adj-RIB-Out does not hold it yet. |
 | `not_established` | Not established | The RIB has no outbound registration for this peer. |
