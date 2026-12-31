@@ -50,6 +50,18 @@ FLIPPING = OPERATIONS - {"dataset", "refused"}
 # Jobs whose fallback is a whole table in one turn. The other jobs try a shortcut first, and their fallback is normal.
 PAGED_JOBS = ("first_group_build", "initial_replay", "per_client_best_build",
               "reload_build", "source_departure", "source_retirement")
+# PacedFallbackCause::ALL in crates/telemetry/src/reason_labels.rs. The daemon
+# initializes every job/cause series at zero, so the roster is evidence too.
+PAGED_CAUSES = (
+    "group_changed", "already_dirty", "scan_repair_limit", "cohort_lag", "change_outside_scan",
+    "missing_proof", "peer_limit", "daemon_limit", "allocation_failure", "writer_unavailable",
+    "commit_refused", "release_fanout", "forced_resync", "selection_release", "ineligible_shape",
+    "ungrouped", "replay_cap", "unpublished_table", "prefix_limit", "retained_proof",
+    "orf_pending", "proof_state", "proof_budget", "policy_evaluation", "source_changed",
+    "lag", "slot_busy", "clean_transition", "owed_row_cap", "inventory_missing",
+    "inventory_incomplete", "inventory_rejected", "rs_control_changed", "rs_control_member",
+    "dirty_proof_retired", "exact_export", "small_departure", "outbound_credit", "probe_cache_cap",
+)
 KINDS = {"shared", "own", "addpath", "dataset", "vpn", "ownvpn", "flowspec", "evpn"}
 # The kinds whose first table goes out in pages, and the family of that table.
 PAGED = {"shared": "u", "own": "u", "addpath": "u", "dataset": "u", "flowspec": "u", "ownvpn": "v", "evpn": "e"}
@@ -271,11 +283,12 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
     for labels, value in samples.items():
         fields = dict(re.findall(r'(\w+)="([^"]+)"', labels))
         job, cause = fields.get("job"), fields.get("cause")
-        if job in causes and cause and cause != "ineligible_shape":
+        if job in causes and cause:
             causes[job].add(cause)
-            counted += value
-    expected = causes[PAGED_JOBS[0]]
-    complete = bool(expected) and all(seen == expected for seen in causes.values())
+            if cause != "ineligible_shape":
+                counted += value
+    expected = set(PAGED_CAUSES)
+    complete = all(seen == expected for seen in causes.values())
     fallbacks = {k: v for k, v in samples.items() if v}
     share = counted / max(1, len(ops) + sum(returned.values()))
     gates["paged_fallbacks"] = gate(round(share, 4), complete and share <= FALLBACK_SHARE_LIMIT,

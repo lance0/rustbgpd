@@ -316,8 +316,13 @@ def check_flaps(flaps: dict[int, dict], meta: dict) -> dict:
         ms = flap.get("reestablish_ms")
         if ms is None or not 0 <= ms <= bound_ms:
             bad.append(f"reestablish_ms={ms} outside 0..{bound_ms}")
-        if "down" in flap and "up" in flap and flap["up"] < flap["down"]:
-            bad.append("up precedes down")
+        if "down" in flap and "up" in flap:
+            if flap["up"] < flap["down"]:
+                bad.append("up precedes down")
+            elif flap["up"] - flap["down"] > meta["reestablish_cap_sec"]:
+                bad.append(
+                    f"recovery interval {flap['up'] - flap['down']:.3f}s "
+                    f"exceeds {meta['reestablish_cap_sec']}s")
         if bad and len(defects) < 20:
             defects.append(f"flap {n}: " + ", ".join(bad))
     executed = sum(1 for f in flaps.values() if "down" in f and "up" in f)
@@ -656,6 +661,15 @@ def analyze(run_dir: str, rows: list[dict], cycle_lines: list[str], meta: dict,
     cycles = rs.parse_cycles(cycle_lines)
     current = "reflector_version" in meta
     evpn = parse_evpn_cycles(cycle_lines, current)
+    if current:
+        measured_start = rs.parse_ts(rows[0]["timestamp"])
+        measured_end = rs.parse_ts(rows[-1]["timestamp"])
+        for n, flap in evpn["flaps"].items():
+            for state in ("down", "up"):
+                if state in flap and not (
+                        measured_start - 2 <= flap[state] <= measured_end + 2):
+                    raise ValueError(
+                        f"flap {n} {state} time {flap[state]} outside measured run")
     wire_meta = {**meta, "peers": meta["peers"] + 2} if current else meta
     daemon_log = analyze_daemon_log(run_dir, require_banner=True)
     cycles["sighup_settled"] = daemon_log["value"]["sighup_settlements_unix"]

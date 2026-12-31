@@ -146,6 +146,18 @@ class M67AnalyzerContracts(unittest.TestCase):
                 rows[-1][field] = value
                 self.assertEqual(analyze_rows(rows)[0].returncode, 1)
 
+    def test_counters_must_be_exact_decimals(self):
+        for field, value in (("failures", "-1e-400"),
+                             ("pe1_restart_count", "1.0000000000000001")):
+            with self.subTest(field=field, value=value):
+                rows = make_rows(["1"] * 31, ["1"] * 31)
+                if field == "pe1_restart_count":
+                    for row in rows:
+                        row[field] = value
+                else:
+                    rows[1][field] = value
+                self.assertEqual(analyze_rows(rows)[0].returncode, 1)
+
     def test_three_unanswered_probes_in_a_row_fail(self):
         count = 31
         sustained = ["1"] * count

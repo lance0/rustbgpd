@@ -31,7 +31,7 @@ GOOD_MONITOR = {
 
 def run_analyzer(states, *, terminal=None, omit_header=False, monitor=GOOD_MONITOR,
                  include_monitor_flag=True, row_mutator=None, observe_sec=60,
-                 extra_args=()):
+                 extra_args=(), write_plan=True):
     rows = []
     for index, state in enumerate(states):
         rows.append({
@@ -48,7 +48,8 @@ def run_analyzer(states, *, terminal=None, omit_header=False, monitor=GOOD_MONIT
     fields = [f for f in FIELDS if not (omit_header and f == "bgp_sessions_established")]
     with tempfile.TemporaryDirectory() as tmp:
         samples = Path(tmp) / "samples.csv"
-        samples.with_name("run.json").write_text(json.dumps({"count_per_tester": 25000}))
+        if write_plan:
+            samples.with_name("run.json").write_text(json.dumps({"count_per_tester": 25000}))
         with samples.open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
@@ -237,6 +238,27 @@ class M33AnalyzerContracts(unittest.TestCase):
             any("monitor" in failure for failure in payload["failures"]),
             payload["failures"],
         )
+
+    def test_missing_monitor_plan_fails_closed(self):
+        result, payload = run_analyzer(["1", "1", "1"], write_plan=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(
+            any("monitor plan" in failure for failure in payload["failures"]),
+            payload["failures"],
+        )
+
+    def test_counters_must_be_exact_decimals(self):
+        for value in ("1.0000000000000001", "-1e-400"):
+            with self.subTest(value=value):
+                def mutate(rows, value=value):
+                    rows[1]["session_flaps_total"] = value
+                result, payload = run_analyzer(
+                    ["1", "1", "1"], row_mutator=mutate)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertTrue(
+                    any("session_flaps_total" in failure for failure in payload["failures"]),
+                    payload["failures"],
+                )
 
     def test_monitor_observation_window_must_cover_requested_duration(self):
         def without(key):

@@ -100,9 +100,9 @@ def smoke_cycles(epoch_over=None, drop=(), extra=()):
         if n % 4 == 0:
             k = n // 4
             client = 1 + (k - 1) % (PEERS - 1)
-            lines.append(cline(start, f"evpn_flap n={k} client={client} down wall_us=1"))
+            lines.append(cline(start, f"evpn_flap n={k} client={client} down wall_us={wall_us(start)}"))
             lines.append(cline(start + 1, (
-                f"evpn_flap n={k} client={client} up wall_us=2 reestablish_ms=900")))
+                f"evpn_flap n={k} client={client} up wall_us={wall_us(start + 1)} reestablish_ms=900")))
         if n % 3 == 0:
             lines.append(cline(start + 9, f"reload {n // 3} complete"))
         lines.append(cline(start + 10, epoch_line(n, **(epoch_over or {}).get(n, {}))))
@@ -788,6 +788,22 @@ class ReflectorContracts(unittest.TestCase):
         lines = [line.replace("down wall_us=", "down other=") for line in reflector_cycles()]
         result, _ = run_analyzer(**{**reflector_run(), "cycles": lines})
         self.assertEqual(result.returncode, 2)
+
+    def test_flap_time_must_be_inside_the_measured_run(self):
+        lines = [re.sub(r"(evpn_flap n=1 client=11 down) wall_us=\d+", r"\1 wall_us=1",
+                        line) for line in reflector_cycles()]
+        self.assertNotEqual(lines, reflector_cycles())
+        result, _ = run_analyzer(**{**reflector_run(), "cycles": lines})
+        self.assertEqual(result.returncode, 2)
+
+    def test_flap_interval_must_fit_the_recovery_bound(self):
+        lines = reflector_cycles()
+        for index, line in enumerate(lines):
+            if "evpn_flap n=11 client=1 down" in line:
+                lines[index] = re.sub(r"wall_us=\d+", f"wall_us={wall_us(0)}", line)
+            elif "evpn_flap n=11 client=1 up" in line:
+                lines[index] = re.sub(r"wall_us=\d+", f"wall_us={wall_us(201)}", line)
+        self.failure("flap_accounting", cycles=lines)
 
     def test_flap_time_after_a_small_clock_step_is_accepted(self):
         lines = reflector_cycles()
