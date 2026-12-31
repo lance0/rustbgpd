@@ -398,7 +398,7 @@ replication (`0x06`).
 | `0x00`-`0x08`, `0x0a`-`0x0d`, `0xff` | accepted assigned type; type 0 requires an empty identifier and type 6 requires exactly 4 or 16 identifier octets |
 | `0x7b`-`0x7e`, `0xfb`-`0xfe` | accepted experimental type with opaque identifier |
 | `0x80`-`0xfa` | accepted only when the low seven bits name an assigned base other than 0 or 6 |
-| `0x09`, `0x0e`-`0x7a`, `0x7f`, invalid composite | malformed field; revised decoding omits the attribute and records treat-as-withdraw |
+| `0x09`, `0x0e`-`0x7a`, `0x7f`, invalid composite | Optional Attribute Error (3/9) with the received attribute bytes on UPDATE decode (`MalformedField` from standalone `PmsiTunnel::decode`); revised decoding omits the attribute and records treat-as-withdraw (length errors on accepted types use Attribute Length Error, 3/5) |
 
 For a valid RFC 8317 composite, decoding checks only the generic 3-octet
 receiver-label prefix framing; it does not interpret the underlying transmit

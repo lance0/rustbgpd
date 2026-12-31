@@ -1206,18 +1206,24 @@ the ADR-0063 EVPN runtime coordinator on SIGHUP for the same supported live
 shapes as `EvpnService.ApplyEvpnRuntime`: single L2VNI/IP-VRF/ES
 add/delete/redefine within the documented identity bounds, atomic tenant
 teardown, `ip_vrf` relink, additive build-up, and standalone L2VNI swaps that
-only combine L2VNI adds with standalone L2VNI deletes, plus L2VNI-only batch
-redefines that do not relink IP-VRF membership. Mixed edits beyond those
-shapes now hot-apply through the **[#268 plan decomposer](https://github.com/lance0/rustbgpd/issues/268)**: the candidate is
+only combine L2VNI adds with standalone L2VNI deletes without reusing a
+retiring IMET key (`(rd, ethernet_tag, local_vtep_ip)`), plus L2VNI-only batch
+redefines that neither relink IP-VRF membership nor reuse another L2VNI's IMET
+key. Mixed edits beyond those shapes — including an L2VNI swap that reuses a
+retiring IMET key, which separates into delete then add — now hot-apply
+through the **[#268 plan decomposer](https://github.com/lance0/rustbgpd/issues/268)**: the candidate is
 split into an ordered sequence of already-supported primitive plans (deletes
 → redefines → `ip_vrf` relink → adds), each committing **its own runtime
 generation** — one SIGHUP produces N generations in `rbgp`/gRPC runtime
 snapshots and logs, one per step. Every step is validated up front, before
 anything commits; a candidate with an unsupported step (an IP-VRF
-L3VNI/device/table identity redefine, or a shape the fixed phase order
-cannot express — relink away from an IP-VRF deleted in the same candidate,
-relink onto an IP-VRF added in the same candidate, an ES left memberless
-mid-sequence) fails closed naming the offending step. A residual
+L3VNI/device/table identity redefine, an L2VNI redefine reusing another
+L2VNI's IMET key, or a shape that violates an invariant under the fixed phase
+order — relink away from an IP-VRF deleted in the same candidate, relink onto
+an IP-VRF added in the same candidate, an ES left memberless or assigning a
+VNI still owned by another ES mid-sequence, a `gateway_ip` IP-VRF left
+without a linked L2VNI mid-sequence, or an IP-VRF redefine reusing a route
+distinguisher still in use) fails closed naming the offending step. A residual
 mid-sequence convergence failure stops the sequence: generations committed by
 earlier steps stay committed (no cross-step rollback). A fully compensated
 failing step preserves the prior model; unrestored or unacknowledged effects pin

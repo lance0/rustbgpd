@@ -7824,11 +7824,14 @@ MACs, and master bond of the member; the lock file
 `evpn-core-isolation-owned.json.lock` beside it is never removed. A link is
 raised only when every recorded field still matches exactly one link and the
 link is still down. A different boot ID discards the entry. Any other mismatch
-(renamed, recreated, a member removed from the bond, more than one candidate)
-leaves the link down, keeps the entry, and reports `ownership_ambiguous`. Raise
-(or delete) the link by hand: the release helper and the next start drop an
-ambiguous entry once no link with its ifindex or name is left down, and keep it
-otherwise. Dropping an entry never raises a link. Held links are released:
+(another network namespace, renamed, recreated, a member removed from the bond,
+more than one candidate) leaves the link down, keeps the entry, and reports
+`ownership_ambiguous`. Raise (or delete) the link by hand: in the entry's own
+network namespace, the release helper and the next start drop an ambiguous entry
+once no link with its ifindex or name is left down, and keep it otherwise. An
+entry recorded in another network namespace is kept until released or checked in
+that namespace (or discarded after a reboot). Dropping an entry never raises a
+link. Held links are released:
 
 - on clean shutdown, after the EVPN sessions close;
 - after any exit by `rustbgpd --release-core-isolation --runtime-state-dir DIR`,
