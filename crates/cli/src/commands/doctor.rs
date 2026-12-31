@@ -286,6 +286,30 @@ impl Bundle {
         Ok(path)
     }
 
+    /// Write `root` to `--output`. An existing regular file is replaced by a
+    /// fresh 0600 file written beside it and renamed into place; a failed
+    /// write removes the temporary file and leaves the old bundle. A symlink
+    /// is followed as before: its target is truncated and narrowed to 0600
+    /// when regular. Non-regular outputs such as `/dev/null` are written in
+    /// place.
+    fn write_output(&self, path: &Path, root: &str) -> std::io::Result<()> {
+        let existing_regular =
+            fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file());
+        if !existing_regular {
+            let mut file = private_file(path, false)?;
+            return self.write_tar_gz(&mut file, root);
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        self.write_tar_gz(file.as_file_mut(), root)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
     fn save(
         &self,
         output: Option<&Path>,
@@ -309,8 +333,7 @@ impl Bundle {
                 .map(|n| n.trim_end_matches(".tar.gz").trim_end_matches(".tgz"))
                 .filter(|n| !n.is_empty())
                 .unwrap_or(&default_root);
-            private_file(path, false)
-                .and_then(|mut file| self.write_tar_gz(&mut file, root))
+            self.write_output(path, root)
                 .map_err(|error| failed(path, error))?;
             return Ok(path.to_path_buf());
         }
@@ -321,9 +344,9 @@ impl Bundle {
     }
 }
 
-/// Open a support bundle for writing with mode 0600. An existing regular file
-/// named by `--output` is truncated and narrowed to 0600 as well; other files,
-/// such as `/dev/null`, keep their mode.
+/// Open a support bundle for writing with mode 0600. A symlink is followed
+/// as before: the target is truncated and narrowed to 0600 when regular.
+/// Other files, such as `/dev/null`, keep their mode.
 fn private_file(path: &Path, create_new: bool) -> std::io::Result<fs::File> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let mut options = fs::OpenOptions::new();
@@ -12812,6 +12835,75 @@ paths = ["x"]
                 assert_eq!(entry.unwrap().header().mode().unwrap() & 0o777, 0o600);
             }
         }
+    }
+
+    #[test]
+    fn bundle_output_replaces_existing_regular_file_and_keeps_it_on_failure() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = private_tempdir();
+        let bundle = Bundle {
+            files: vec![("manifest.json".into(), b"new".to_vec())],
+        };
+        let explicit = dir.path().join("explicit.tar.gz");
+        fs::write(&explicit, b"old").unwrap();
+        fs::set_permissions(&explicit, fs::Permissions::from_mode(0o644)).unwrap();
+        let old_inode = fs::metadata(&explicit).unwrap().ino();
+        let written = bundle
+            .save(Some(&explicit), dir.path(), dir.path(), dir.path(), 7)
+            .unwrap();
+        assert_eq!(written, explicit);
+        let metadata = fs::metadata(&explicit).unwrap();
+        assert_ne!(metadata.ino(), old_inode, "output must be a fresh file");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(find(&extract_bundle(&explicit), "manifest.json"), "new");
+        let inode = metadata.ino();
+        let old = fs::read(&explicit).unwrap();
+        let failing = Bundle {
+            files: vec![("bad\0name".into(), b"partial".to_vec())],
+        };
+        assert!(
+            failing
+                .save(Some(&explicit), dir.path(), dir.path(), dir.path(), 8)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(&explicit).unwrap(),
+            old,
+            "failed write replaces old"
+        );
+        assert_eq!(fs::metadata(&explicit).unwrap().ino(), inode);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bundle_output_follows_a_symlink_as_before() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let dir = private_tempdir();
+        let target = dir.path().join("target.tar.gz");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let inode = fs::metadata(&target).unwrap().ino();
+        let link = dir.path().join("link.tar.gz");
+        symlink(&target, &link).unwrap();
+        let bundle = Bundle {
+            files: vec![("manifest.json".into(), b"new".to_vec())],
+        };
+        assert_eq!(
+            bundle
+                .save(Some(&link), dir.path(), dir.path(), dir.path(), 7)
+                .unwrap(),
+            link
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let metadata = fs::metadata(&target).unwrap();
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(find(&extract_bundle(&target), "manifest.json"), "new");
     }
 
     #[test]

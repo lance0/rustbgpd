@@ -413,7 +413,9 @@
 - For [doctor](../docs/reference/operations.md#support-bundles-with-rbgp-doctor),
   distinguish failed checks (2), warnings alone (0) and command errors (1).
   Collect bundles as the account that reads them. Regular output files
-  and archive entries now use mode `0600`. Check format 2 bundles for
+  and archive entries now use mode `0600`. To replace an existing regular
+  `--output` file, the collector needs write access to its directory.
+  Reopen the path to read the new bundle. Check format 2 bundles for
   policy, communities and identities before sharing. Review permissions
   on older bundles too.
 - Check both default BGP listeners for port conflicts. Over a Unix socket,
