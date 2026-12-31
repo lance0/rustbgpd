@@ -659,6 +659,8 @@ impl PeerManager {
             // needs the learned index to retire the session on the old port.
             if config.interface_only && config.peer_scope_id != Some(v6.scope_id()) {
                 self.connection_log.accept(key);
+                self.metrics
+                    .record_inbound_connection_drop(InboundConnectionDropReason::Unconfigured);
                 connection_log!(
                     self,
                     key,

@@ -73,7 +73,7 @@ fn read(
     let conf = proc_root.join("sys/net/ipv6/conf");
     let mut dir = conf.join(interface);
     let primary;
-    let interface = if dir.try_exists()? {
+    let interface = if !matches!(interface, "all" | "default") && dir.try_exists()? {
         interface
     } else {
         // A missing IPv6 stack must not look like a missing interface.
@@ -296,6 +296,24 @@ mod tests {
         fs::write(dir.join("disable_ipv6"), "bad").unwrap();
         assert!(read("swp1", true, root.path(), &read_addresses(root.path())).is_err());
         assert!(read("../all", true, root.path(), &read_addresses(root.path())).is_err());
+        for pseudo in ["all", "default"] {
+            let dir = root.path().join("sys/net/ipv6/conf").join(pseudo);
+            fs::create_dir_all(&dir).unwrap();
+            for (name, value) in [
+                ("disable_ipv6", "0"),
+                ("forwarding", "0"),
+                ("accept_ra", "0"),
+                ("accept_ra_defrtr", "1"),
+            ] {
+                fs::write(dir.join(name), value).unwrap();
+            }
+            assert!(
+                read(pseudo, true, root.path(), &read_addresses(root.path()))
+                    .unwrap()
+                    .is_none(),
+                "{pseudo} is not an interface"
+            );
+        }
     }
 
     #[test]

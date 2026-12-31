@@ -647,6 +647,7 @@ impl Unnumbered {
     fn add_port(&mut self, name: &str) {
         let port = self.ports.entry(name.to_owned()).or_default();
         port.instance = Some(self.discovery.start(name));
+        port.last_address = None;
     }
 }
 
