@@ -270,7 +270,7 @@ fn probe_vxlan_attrs(
             ),
         };
     }
-    if vxlan.local_ip != inst.local_vtep_ip {
+    if vxlan.local_ip.is_unspecified() || vxlan.local_ip != inst.local_vtep_ip {
         return InstanceProbe::NotReady {
             reason: format!(
                 "VXLAN local IP {} does not match instance local_vtep_ip {}",

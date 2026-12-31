@@ -288,6 +288,11 @@ fn find_unique_vxlan_for_vni(
         }
     }
 
+    if found.is_some_and(|port| port.local_ip.is_unspecified()) {
+        return Err(DataplaneError::InvalidArgument(format!(
+            "fixed VXLAN port for VNI {vni} has no local address"
+        )));
+    }
     Ok(found.zip(found_bridge))
 }
 
@@ -1553,7 +1558,7 @@ fn attach_fixed_vxlan(
     // Keep the legacy single-port slot only while the bridge has one
     // VXLAN member. VLAN-aware probing uses `vxlan_ports` to select the
     // member matching the configured VNI.
-    if bridge.vxlan_attach_count == 1 {
+    if bridge.vxlan_attach_count == 1 && !vxlan.info.local_ip.is_unspecified() {
         bridge.vxlan = Some(vxlan.info);
     } else {
         // Clear the legacy slot so non-VLAN-aware probing reports NotReady
@@ -1929,7 +1934,10 @@ fn parsed_vxlan_to_port(parsed: &ParsedVxlanLink) -> Option<VxlanPort> {
             ifindex: link.ifindex,
             up: link.up,
             vni: link.vni?,
-            local_ip: link.local_ip?,
+            // Linux omits LOCAL for a wildcard. It still counts as a VNI member.
+            local_ip: link
+                .local_ip
+                .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
             learning_disabled: link.learning_disabled,
         },
     }))
@@ -2469,6 +2477,52 @@ mod tests {
                 InfoKind::Vlan,
             )]));
         assert!(parse_vlan_upper_link(&without_vlan).is_none());
+    }
+
+    #[test]
+    fn wildcard_fixed_member_prevents_legacy_attribution_and_duplicate_selection() {
+        for wildcard_first in [false, true] {
+            let mut state = LinkDumpState::default();
+            state.bridges.insert(
+                "br0".into(),
+                BridgeLink {
+                    ifindex: 10,
+                    up: true,
+                    ..BridgeLink::default()
+                },
+            );
+            state.bridge_ifindex_to_name.insert(10, "br0".into());
+            for wildcard in [wildcard_first, !wildcard_first] {
+                let mut msg = LinkMessage::default();
+                msg.header.index = if wildcard { 21 } else { 20 };
+                msg.attributes.push(LinkAttribute::Controller(10));
+                let mut attrs = vec![
+                    InfoVxlan::Id(100),
+                    InfoVxlan::Port(if wildcard { 4790 } else { 4789 }),
+                ];
+                if !wildcard {
+                    attrs.push(InfoVxlan::Local("10.0.0.1".parse().unwrap()));
+                }
+                msg.attributes.push(LinkAttribute::LinkInfo(vec![
+                    LinkInfo::Kind(InfoKind::Vxlan),
+                    LinkInfo::Data(InfoData::Vxlan(attrs)),
+                ]));
+                record_named_vxlan_link(
+                    &msg,
+                    format!("vx{}", msg.header.index),
+                    &mut state.vxlan_ports,
+                    &mut state.vxlan_links,
+                );
+            }
+            let cache = finish_link_dump(state, None);
+            let bridge = &cache.bridges["br0"];
+            assert_eq!(bridge.vxlan_attach_count, 2);
+            assert!(bridge.vxlan.is_none());
+            assert!(matches!(
+                unique_fdb_vxlan_target_for_vni(&cache, vni(100)),
+                Err(DataplaneError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[test]
