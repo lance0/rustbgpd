@@ -645,6 +645,9 @@ async fn run_loop<F>(
                             // adoptable on restart and retried by the periodic
                             // reconcile.
                             let candidate = std::mem::replace(&mut config.tables, previous);
+                            if pass.is_some() {
+                                restore_rolled_back_table_names(&config, &mut owned, &mut unresolved, &status_tx);
+                            }
                             let restored = if matches!(
                                 signature_write,
                                 Err(AtomicPublishError::NotPublished(_))
@@ -1456,6 +1459,21 @@ where
 
     let in_flight_resolved = resolve_in_flight(owned, &kernel);
     fib.worker_progress().checkpoint();
+    let tables_by_key = table_names(config);
+    // Frozen routes retain their forwarding and provenance, not the old configuration label.
+    let mut renamed = false;
+    if !intent.frozen_tables.is_empty() {
+        for (key, route) in &mut owned.routes {
+            let table = key.table_key();
+            if intent.frozen_tables.contains(&table)
+                && let Some(&name) = tables_by_key.get(&table)
+                && route.table_name != name
+            {
+                name.clone_into(&mut route.table_name);
+                renamed = true;
+            }
+        }
+    }
     let mut plan = compute_fib_diff(&intent, owned, &kernel);
     let capped_tables: BTreeSet<FibTableKey> = config
         .tables
@@ -1526,6 +1544,7 @@ where
         && outcome.confirmed_adds == plan.ops.len()
         && owned.routes.len() == prior_keys + plan.ops.len();
     if in_flight_resolved
+        || renamed
         || (!already_durable && (outcome.owned_changed || outcome.write_ahead_persisted))
     {
         // This cleanup drops unattempted targets from the batch receipt. If
@@ -1547,7 +1566,7 @@ where
         }
     }
     let mut statuses = build_statuses(
-        config,
+        &tables_by_key,
         &intent,
         owned,
         unresolved,
@@ -1557,6 +1576,64 @@ where
     statuses.extend(outcome.failures);
     status_tx.send_replace(Arc::new(statuses));
     ReconcilePassOutcome::ReachedApply
+}
+
+fn table_names(config: &FibRuntimeConfig) -> BTreeMap<FibTableKey, &str> {
+    config
+        .tables
+        .iter()
+        .map(|table| {
+            (
+                FibTableKey {
+                    table_id: table.table_id,
+                    metric: table.metric,
+                },
+                table.name.as_str(),
+            )
+        })
+        .collect()
+}
+
+// Reconcile may have published candidate labels before another table's
+// withdrawal failed. Keep candidate-only rows identifiable for cleanup.
+fn restore_rolled_back_table_names(
+    config: &FibRuntimeConfig,
+    owned: &mut FibOwnedState,
+    unresolved: &mut UnresolvedHolds,
+    status_tx: &watch::Sender<Arc<Vec<FibRuntimeStatus>>>,
+) {
+    let names = table_names(config);
+    for route in owned
+        .routes
+        .values_mut()
+        .chain(owned.in_flight.values_mut())
+        .chain(unresolved.routes.values_mut().map(|held| &mut held.route))
+    {
+        if let Some(&name) = names.get(&route.key.table_key())
+            && route.table_name != name
+        {
+            name.clone_into(&mut route.table_name);
+        }
+    }
+    let restored_name = |status: &FibRuntimeStatus| {
+        let table = FibTableKey {
+            table_id: status.table_id,
+            metric: status.metric,
+        };
+        names
+            .get(&table)
+            .copied()
+            .filter(|name| *name != status.table_name)
+    };
+    let mut statuses = status_tx.borrow().clone();
+    if statuses.iter().any(|row| restored_name(row).is_some()) {
+        for row in Arc::make_mut(&mut statuses) {
+            if let Some(name) = restored_name(row) {
+                name.clone_into(&mut row.table_name);
+            }
+        }
+        status_tx.send_replace(statuses);
+    }
 }
 
 /// Runs one active reconcile pass, accounts for its planning outcome, and
@@ -3156,7 +3233,7 @@ fn drop_reason(drop: &FibDrop) -> &'static str {
 }
 
 fn build_statuses(
-    config: &FibRuntimeConfig,
+    tables_by_key: &BTreeMap<FibTableKey, &str>,
     intent: &FibIntent,
     owned: &FibOwnedState,
     unresolved: &UnresolvedHolds,
@@ -3164,19 +3241,6 @@ fn build_statuses(
     failed_keys: &BTreeSet<FibRouteKey>,
 ) -> Vec<FibRuntimeStatus> {
     let mut out = Vec::new();
-    let tables_by_key: BTreeMap<FibTableKey, &str> = config
-        .tables
-        .iter()
-        .map(|table| {
-            (
-                FibTableKey {
-                    table_id: table.table_id,
-                    metric: table.metric,
-                },
-                table.name.as_str(),
-            )
-        })
-        .collect();
     let dropped_keys = plan
         .drops
         .iter()
@@ -3191,7 +3255,7 @@ fn build_statuses(
         })
         .collect::<BTreeSet<_>>();
     for drop in &plan.drops {
-        out.push(status_for_drop(&tables_by_key, intent, owned, drop));
+        out.push(status_for_drop(tables_by_key, intent, owned, drop));
     }
     let mut desired = ordered_lookup(&intent.routes);
     for (key, route) in &owned.routes {
@@ -13567,6 +13631,142 @@ metric = 200
         assert_eq!(sampling.suppressed_rows, 0);
         assert_eq!(sampling.total_rows, 2);
         assert_eq!(sampling.max_routes, 1);
+    }
+
+    #[tokio::test]
+    async fn frozen_table_rename_updates_status_without_changing_forwarding() {
+        let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
+        table.max_routes = Some(1);
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let prefix = v4(24);
+        let old = ip("192.0.2.1");
+        reconcile_config_for_test(
+            config_with(vec![table.clone()]),
+            rib_with_routes(vec![route(prefix, old)]),
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        let overflow = rib_with_routes(vec![
+            route(prefix, ip("192.0.2.2")),
+            route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 114, 0), 24)),
+                old,
+            ),
+        ]);
+        for name in ["edge", "new", "new"] {
+            table.name = name.to_string();
+            let statuses = reconcile_config_for_test(
+                config_with(vec![table.clone()]),
+                overflow.clone(),
+                &mut fib,
+                &mut owned,
+            )
+            .await;
+            let installed = statuses
+                .iter()
+                .find(|s| s.state == FibRuntimeState::Installed)
+                .unwrap();
+            assert_eq!(installed.table_name, name);
+            assert_eq!(installed.next_hop, Some(old));
+            assert_eq!(fib.applied.len(), 1);
+        }
+        reconcile_config_for_test(
+            config_with(vec![table]),
+            rib_with_routes(vec![]),
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        assert!(
+            matches!(fib.applied.last(), Some(FibOp::Remove(row)) if row.table_name == "new" && row.target.primary() == old)
+        );
+    }
+
+    #[tokio::test]
+    async fn frozen_table_rename_rollback_restores_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut edge = table("edge", 1000, 200, &["ipv4_unicast"]);
+        edge.max_routes = Some(1);
+        let blue = table("blue", 1001, 200, &["ipv4_unicast"]);
+        let mut cfg = config_with(vec![edge.clone(), blue.clone()]);
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+
+        let edge_prefix = v4(24);
+        let edge_overflow = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 114, 0), 24));
+        let blue_prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let edge_route = fib_route_in("edge", 1000, 200, edge_prefix, ip("192.0.2.1"));
+        let blue_route = fib_route_in("blue", 1001, 200, blue_prefix, ip("192.0.2.2"));
+        let edge_key = edge_route.key;
+        let owned = FibOwnedState {
+            routes: BTreeMap::from([(edge_key, edge_route), (blue_route.key, blue_route)]),
+            ..Default::default()
+        };
+        persist_owned_state(&cfg, &owned, &metrics()).unwrap();
+
+        let (rib_tx, _count, _events, _candidates) = rib_with_events(vec![
+            route(edge_prefix, ip("192.0.2.1")),
+            route(edge_overflow, ip("192.0.2.3")),
+            route(blue_prefix, ip("192.0.2.2")),
+        ]);
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fib = FakeFib {
+            fail_apply_signal: Some(fail_flag.clone()),
+            ..FakeFib::default()
+        };
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let handle = spawn_with_fib(
+            cfg.clone(),
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics(),
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx
+                .borrow()
+                .iter()
+                .filter(|status| status.state == FibRuntimeState::Installed)
+                .count()
+                < 2
+            {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        fail_flag.store(true, Ordering::SeqCst);
+        let mut renamed = edge.clone();
+        renamed.name = "renamed".to_string();
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![renamed],
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome.await.unwrap(),
+            OwnedFibReplaceOutcome::CompensationAmbiguous(_)
+        ));
+        let statuses = status_rx.borrow().clone();
+        let edge_status = statuses
+            .iter()
+            .find(|status| status.prefix == edge_prefix)
+            .expect("edge route status");
+        assert_eq!(edge_status.table_name, "edge");
+        let loaded = load_owned_state(&cfg);
+        assert_eq!(loaded.routes[&edge_key].table_name, "edge");
+        handle.shutdown().await;
     }
 
     #[tokio::test]
