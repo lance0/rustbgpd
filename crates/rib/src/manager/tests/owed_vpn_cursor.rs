@@ -1204,25 +1204,33 @@ fn dataset_swap_behind_a_vpn_cursor(skipped_generation: bool) {
             !receivers[0].wire.holds(P4, index) && !receivers[0].wire.holds(P4, index ^ 1)
         })
         .unwrap();
+    let swap = |manager: &mut RibManager, receivers: &mut [Receiver], rows: &[u32], skip: bool| {
+        assert_eq!(manager.outbound_convergence().pending_peers, 0);
+        let prior = handle.pin();
+        if skip {
+            assert!(handle.refresh(allowed(&[])).is_some());
+        }
+        assert!(handle.refresh(allowed(rows)).is_some());
+        let (reply, mut result) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+            peers: vec![peer],
+            swaps: Some(vec![crate::update::DatasetSwap {
+                handle: Arc::clone(&handle),
+                prior,
+            }]),
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+        assert_eq!(manager.outbound_convergence().pending_peers, 1);
+        assert!(manager.neighbor_rib_snapshot(peer).outbound_resync.pending);
+        drain(manager, receivers);
+        assert_eq!(manager.outbound_convergence().pending_peers, 0);
+        assert!(!manager.neighbor_rib_snapshot(peer).outbound_resync.pending);
+    };
     // Deny both prefixes: both RDs of each go.
     let denied = [read, read ^ 1, unread, unread ^ 1];
     let kept: Vec<u32> = (0..ROWS).filter(|index| !denied.contains(index)).collect();
-    let prior = handle.pin();
-    if skipped_generation {
-        assert!(handle.refresh(allowed(&[])).is_some());
-    }
-    assert!(handle.refresh(allowed(&kept)).is_some());
-    let (reply, mut result) = oneshot::channel();
-    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
-        peers: vec![peer],
-        swaps: Some(vec![crate::update::DatasetSwap {
-            handle: Arc::clone(&handle),
-            prior,
-        }]),
-        reply,
-    });
-    result.try_recv().unwrap().unwrap();
-    drain(&mut manager, &mut receivers);
+    swap(&mut manager, &mut receivers, &kept, skipped_generation);
     let expected = table_of(
         P4,
         &kept.iter().map(|&index| (index, 100)).collect::<Vec<_>>(),
@@ -1231,6 +1239,14 @@ fn dataset_swap_behind_a_vpn_cursor(skipped_generation: bool) {
     let wire = &receivers[0].wire;
     assert_eq!(wire.count(P4, read), (1, 1), "sent, then withdrawn");
     assert_eq!(wire.count(P4, unread), (0, 0), "never sent");
+
+    // Now the initial cursor is gone. Ordinary backpressure alone is not
+    // a reload. A second swap leaves keyed withdrawals on that same writer.
+    receivers[0].stall(&manager);
+    received(&mut manager, P4, &[(kept[0], 101)], &[]);
+    assert!(!manager.owes_whole(peer, F4));
+    swap(&mut manager, &mut receivers, &[], false);
+    assert!(receivers[0].wire.table.is_empty());
 }
 
 /// A dataset reevaluation stages a private target's VPN keys inside the

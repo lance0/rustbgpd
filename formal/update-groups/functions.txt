@@ -1,4 +1,4 @@
-reviewed: 71c9a0bd508bfd7e
+reviewed: f26ab9b715084d7f
 crates/rib/src/manager/distribution/release_fanout.rs ReleaseProof::new dc8b4cbcfea893ad
 crates/rib/src/manager/distribution/release_fanout.rs ReleaseProof::for_member 24defc30f19abdef
 crates/rib/src/manager/update_groups/admitted_recovery.rs AdmittedRecovery::record_pool faf086226bc6d398
@@ -9,7 +9,7 @@ crates/rib/src/manager/update_groups.rs dataset_generations fce48dca358ce403
 crates/rib/src/manager/update_groups.rs RibManager::handle_reevaluate_peer_export_policies cce6d41fd622758c
 crates/rib/src/manager/update_groups.rs RibManager::group_datasets_current 023a877c1bf94886
 crates/rib/src/manager/update_groups.rs RibManager::dataset_generations_after 42545d7eae9bf371
-crates/rib/src/manager/update_groups.rs RibManager::dataset_reevaluation_targets 5a8a5527f433fff2
+crates/rib/src/manager/update_groups.rs RibManager::dataset_reevaluation_targets 612eb1ee24e1d4ed
 crates/rib/src/manager/update_groups.rs RibManager::reevaluate_full_pass_by_group 4ac99b951156ff81
 crates/rib/src/manager/update_groups.rs RibManager::reevaluate_peer_export_policies_synchronously 0f3f2a513ca78ee5
 crates/rib/src/manager/update_groups.rs GroupRibOut::reads_swapped_dataset 97eb01ba25789dc7

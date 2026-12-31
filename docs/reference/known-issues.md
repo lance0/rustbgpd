@@ -607,8 +607,12 @@ resolved.
 
 ## Resolved
 
-- **`rbgp config last-reload` could report `converged` too early (affected:
-  v0.90.0 to v0.90.4).** This happened when an export policy or a dataset
+- **`rbgp config last-reload` could report `converged` too early.** From
+  v0.82.0 through v0.90.4, a dataset change could leave a VPNv4 or VPNv6
+  update or withdrawal waiting for a client outside the update groups
+  without showing pending work. Check the VPN routes on the client.
+
+  For unicast (v0.90.0 to v0.90.4), this happened when an export policy or a dataset
   changed while a client that rustbgpd serves outside the update groups still
   got a first table of 10,000 routes or more, or when a dataset changed while
   such a client was behind on reading. These clients use Add-Path,
