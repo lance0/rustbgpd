@@ -91,13 +91,7 @@ pub(super) async fn handle_observation(
     // drained, fresh kernel events must not (re-)originate routes —
     // but the local observation caches must keep tracking them so an
     // undrain replays the latest kernel state, not a stale snapshot.
-    let obs_vni = match *obs {
-        LocalMacObservation::Learned { vni, .. }
-        | LocalMacObservation::Aged { vni, .. }
-        | LocalMacObservation::IpAdded { vni, .. }
-        | LocalMacObservation::IpRemoved { vni, .. }
-        | LocalMacObservation::ObservedOnVxlanPort { vni, .. } => vni,
-    };
+    let obs_vni = obs.vni();
     let resolved = match *obs {
         LocalMacObservation::IpRemoved { vni, mac, ip } => {
             let Some(owner) = mac.or_else(|| state.ip_owners.get(&(vni, ip)).copied()) else {

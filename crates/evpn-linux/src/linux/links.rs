@@ -26,6 +26,7 @@ use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, MacAddress};
 
 use super::netlink_request::collect_dump_message;
 use crate::error::DataplaneError;
+use crate::local_hosts::HostBinding;
 use crate::snapshot::{
     KernelBridgePortVlanInfo, KernelBridgeVlanFlags, KernelBridgeVlanInfo,
     KernelBridgeVlanTunnelInfo, KernelSvdVxlanInfo, KernelVlanUpperLinkInfo, KernelVrfLinkInfo,
@@ -181,7 +182,7 @@ pub(crate) struct LinkCache {
     /// Bridge configured for a VNI, and whether the instance names a VLAN on
     /// it. A VNI without a configured bridge has no entry, and any bridge
     /// counts.
-    pub(crate) configured_bridges: HashMap<u32, (String, bool)>,
+    pub(crate) configured_bridges: HashMap<u32, std::sync::Arc<HostBinding>>,
     /// VLAN-aware non-VXLAN bridge-port attribution:
     /// `(port_ifindex, bridge_vlan) -> VNI`. Populated only from
     /// configured `bridge_vlan` instances whose observed topology has
@@ -580,7 +581,7 @@ impl LinkCache {
         // With a configured VLAN, a VLAN interface holds the IPs instead.
         self.configured_bridges
             .get(&vni)
-            .is_none_or(|(own, has_vlan)| own == name && !has_vlan)
+            .is_none_or(|binding| binding.bridge == name && binding.vlan.is_none())
             .then_some(vni)
     }
 
@@ -632,7 +633,8 @@ impl LinkCache {
     /// Whether both inventories assign every bridge FDB and IP neighbor row
     /// to the same VNI and role.
     pub(crate) fn attributes_hosts_like(&self, other: &Self) -> bool {
-        self.bridge_port_to_vni == other.bridge_port_to_vni
+        self.configured_bridges == other.configured_bridges
+            && self.bridge_port_to_vni == other.bridge_port_to_vni
             && self.bridge_port_vlan_to_vni == other.bridge_port_vlan_to_vni
             && self.bridge_ports_requiring_vlan_attribution
                 == other.bridge_ports_requiring_vlan_attribution
@@ -650,13 +652,21 @@ impl LinkCache {
     /// not bind to an L2VNI. Only explicit `bridge_vlan` config creates
     /// an observation map entry.
     pub(crate) fn bind_local_mac_vlan_attribution(&mut self, instances: &EvpnInstanceTable) {
+        self.set_host_bindings(instances);
+        self.rebuild_local_mac_vlan_attribution();
+    }
+
+    pub(super) fn set_host_bindings(&mut self, instances: &EvpnInstanceTable) {
         self.local_mac_vlan_bindings.clear();
         self.configured_bridges.clear();
         for inst in instances.iter() {
             if let Some(bridge) = &inst.bridge {
                 self.configured_bridges.insert(
                     inst.id.as_u32(),
-                    (bridge.clone(), inst.bridge_vlan.is_some()),
+                    std::sync::Arc::new(HostBinding {
+                        bridge: bridge.clone(),
+                        vlan: inst.bridge_vlan,
+                    }),
                 );
             }
             let (Some(bridge), Some(bridge_vlan)) = (&inst.bridge, inst.bridge_vlan) else {
@@ -668,7 +678,6 @@ impl LinkCache {
                 inst.id.as_u32(),
             );
         }
-        self.rebuild_local_mac_vlan_attribution();
     }
 
     /// The older VLAN row that alone keeps `vlan` on `bridge` from reaching
@@ -748,7 +757,7 @@ impl LinkCache {
             if self
                 .configured_bridges
                 .get(&vxlan.vni)
-                .is_some_and(|(own, _)| own != name)
+                .is_some_and(|binding| binding.bridge != *name)
             {
                 continue;
             }

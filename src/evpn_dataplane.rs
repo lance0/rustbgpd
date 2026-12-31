@@ -55,9 +55,10 @@ use std::time::Duration;
 use rustbgpd_evpn::ip_vrf::{IpVrfTable, RemoteIpPrefixTable};
 use rustbgpd_evpn::{
     BumEnforcementTable, DataplaneIntent, DataplaneReport, DuplicateMacKey, EvpnInstanceTable,
-    FdbNhgDriftCounters, L3AdoptionCounters, LocalMacObservation, ManagedNetdevTable,
-    ProjectedEvpnEadPerEvi, ProjectedEvpnRoute, RemoteMacTable, SameEsiBiasTable,
+    FdbNhgDriftCounters, L3AdoptionCounters, ManagedNetdevTable, ProjectedEvpnEadPerEvi,
+    ProjectedEvpnRoute, RemoteMacTable, SameEsiBiasTable,
 };
+use rustbgpd_evpn_linux::local_hosts::LocalMacEvent;
 use rustbgpd_evpn_linux::worker_progress::{WorkerProgress, WorkerProgressState};
 use rustbgpd_evpn_linux::{Dataplane, ReconcileActor, ReconcileActorConfig};
 use rustbgpd_rib::{RibUpdate, route::EvpnRibRoute};
@@ -200,11 +201,11 @@ pub struct EvpnDataplaneHandle {
     pub(crate) actor_join: tokio::task::JoinHandle<()>,
     pub(crate) supervisor_progress: watch::Receiver<WorkerProgressState>,
     pub(crate) reconciler_progress: watch::Receiver<WorkerProgressState>,
-    /// Upward `LocalMacObservation` receiver, taken once from the
+    /// Upward `LocalMacEvent` receiver, taken once from the
     /// dataplane at construction time and handed to the originator actor.
     /// If the daemon never spawns the originator (e.g., during testing),
     /// it can drop the receiver and observations will fall on the floor.
-    pub local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
+    pub local_mac_rx: Option<mpsc::Receiver<LocalMacEvent>>,
     /// Handle that compares the originator's local hosts with the kernel,
     /// taken once from the dataplane like `local_mac_rx`.
     pub local_host_reader: Option<rustbgpd_evpn_linux::LocalHostReader>,

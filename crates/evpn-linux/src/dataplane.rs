@@ -29,10 +29,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use rustbgpd_evpn::ip_vrf::{IpVrfRouteDump, IpVrfStatus, IpVrfTable};
-use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
+use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, MacAddress};
 use tokio::sync::mpsc;
 
 use crate::error::{DataplaneError, ProbeError};
+use crate::local_hosts::LocalMacEvent;
 use crate::snapshot::{InstanceProbes, KernelFdbEntry, KernelSnapshot};
 
 /// Single dataplane operation the actor asks the implementation to
@@ -879,7 +880,7 @@ pub trait Dataplane: Send {
     /// that case.
     fn next_event(&mut self) -> impl Future<Output = Option<KernelEvent>> + Send;
 
-    /// Take ownership of the upward `LocalMacObservation` channel
+    /// Take ownership of the upward `LocalMacEvent` channel
     /// receiver, if the implementation surfaces one.
     ///
     /// Called **once** at construction time by the daemon; subsequent
@@ -898,7 +899,7 @@ pub trait Dataplane: Send {
     /// Implementations that do not surface local MAC observations return
     /// `None`. The originator treats `None` as "no live observation feed
     /// available" and stays quiescent.
-    fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacObservation>> {
+    fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacEvent>> {
         // Default impl returns None — implementations override only
         // when they actually surface observations. This keeps the
         // trait extension non-breaking for downstream impls.

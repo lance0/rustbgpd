@@ -38,6 +38,7 @@ use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
     L3FdbDst, L3RowKey, PriorTableRoute, own_route_metric,
 };
+use crate::local_hosts::LocalMacEvent;
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
     InstanceProbe, InstanceProbes, KernelBridgePortVlanInfo, KernelBridgeVlanFlags,
@@ -66,15 +67,15 @@ pub struct InMemoryDataplane {
     state: Arc<Mutex<State>>,
     events_rx: mpsc::Receiver<KernelEvent>,
     events_tx: mpsc::Sender<KernelEvent>,
-    /// Upward `LocalMacObservation` channel — handed to the daemon's
+    /// Upward `LocalMacEvent` channel — handed to the daemon's
     /// originator via [`Dataplane::take_local_mac_rx`]. Held as
     /// `Option` so the take-once semantic surfaces cleanly: returns
     /// `Some(rx)` on the first call, `None` thereafter.
-    local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
+    local_mac_rx: Option<mpsc::Receiver<LocalMacEvent>>,
     /// Sender side — kept alive on the dataplane so the test handle's
     /// `inject_local_mac_observation` can publish even after the
     /// originator has taken the receiver.
-    local_mac_tx: mpsc::Sender<LocalMacObservation>,
+    local_mac_tx: mpsc::Sender<LocalMacEvent>,
 }
 
 /// Changes one dump.
@@ -933,7 +934,7 @@ impl Dataplane for InMemoryDataplane {
         self.events_rx.recv()
     }
 
-    fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacObservation>> {
+    fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacEvent>> {
         self.local_mac_rx.take()
     }
 
@@ -2659,7 +2660,7 @@ impl NexthopOps for InMemoryDataplane {
 pub struct InMemoryHandle {
     state: Arc<Mutex<State>>,
     events_tx: mpsc::Sender<KernelEvent>,
-    local_mac_tx: mpsc::Sender<LocalMacObservation>,
+    local_mac_tx: mpsc::Sender<LocalMacEvent>,
 }
 
 // Every method panics only on Mutex lock-poisoning, which is
@@ -3010,7 +3011,7 @@ impl InMemoryHandle {
         let _ = self.events_tx.send(event).await;
     }
 
-    /// Inject an upward `LocalMacObservation` for the daemon-side
+    /// Inject an upward `LocalMacEvent` for the daemon-side
     /// originator to consume.
     ///
     /// Tests typically:
@@ -3018,7 +3019,13 @@ impl InMemoryHandle {
     ///    the originator under test;
     /// 2. Call this method to push synthetic Learn / Aged events.
     pub async fn inject_local_mac_observation(&self, obs: LocalMacObservation) {
-        let _ = self.local_mac_tx.send(obs).await;
+        let _ = self
+            .local_mac_tx
+            .send(LocalMacEvent {
+                observation: obs,
+                binding: None,
+            })
+            .await;
     }
 
     /// Synchronous, non-async variant — `try_send` returns
@@ -3031,7 +3038,19 @@ impl InMemoryHandle {
         &self,
         obs: LocalMacObservation,
     ) -> Result<(), mpsc::error::TrySendError<LocalMacObservation>> {
-        self.local_mac_tx.try_send(obs)
+        self.local_mac_tx
+            .try_send(LocalMacEvent {
+                observation: obs,
+                binding: None,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(event) => {
+                    mpsc::error::TrySendError::Full(event.observation)
+                }
+                mpsc::error::TrySendError::Closed(event) => {
+                    mpsc::error::TrySendError::Closed(event.observation)
+                }
+            })
     }
 
     /// Total apply attempts recorded so far.
@@ -4521,9 +4540,12 @@ mod tests {
         .await;
 
         let learned = rx.recv().await.unwrap();
-        assert!(matches!(learned, LocalMacObservation::Learned { .. }));
+        assert!(matches!(
+            learned.observation,
+            LocalMacObservation::Learned { .. }
+        ));
         let aged = rx.recv().await.unwrap();
-        assert!(matches!(aged, LocalMacObservation::Aged { .. }));
+        assert!(matches!(aged.observation, LocalMacObservation::Aged { .. }));
     }
 
     #[tokio::test]

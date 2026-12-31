@@ -380,6 +380,20 @@ pub enum LocalMacObservation {
     },
 }
 
+impl LocalMacObservation {
+    /// Instance used to classify this observation.
+    #[must_use]
+    pub const fn vni(&self) -> EvpnInstanceId {
+        match *self {
+            Self::Learned { vni, .. }
+            | Self::Aged { vni, .. }
+            | Self::IpAdded { vni, .. }
+            | Self::IpRemoved { vni, .. }
+            | Self::ObservedOnVxlanPort { vni, .. } => vni,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
