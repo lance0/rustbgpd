@@ -580,6 +580,30 @@ async fn takeover_open_refused_keeps_old_and_hold_timer_keeps_stale_routes() {
     rib_task.abort();
 }
 
+#[tokio::test]
+async fn removing_a_range_refuses_a_new_collision_during_open_sent() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut first = accept(&mut mgr).await;
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bgp_message(&mut first, &mut buf)
+        )
+        .await
+        .unwrap(),
+        Message::Open(_)
+    ));
+    let session = mgr.peers[&key(MEMBER)].session_id();
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    let mut second = accept_at(&mut mgr, MEMBER).await;
+    let member = &mgr.peers[&key(MEMBER)];
+    assert!(member.pending_inbound.is_none());
+    assert_eq!(member.session_id(), session);
+    assert_eq!(read_to_close(&mut second).await.len(), 0);
+    rib_task.abort();
+}
+
 /// Case 3 + admission gates: deleting the range before accept or mid-takeover,
 /// staging a config snapshot, or a TCP-AO protection mismatch all refuse
 /// takeover and keep the Established session untouched.
