@@ -19,7 +19,7 @@ import rustbgpd_pb2 as pb
 import rustbgpd_pb2_grpc as stubs
 
 HERE = Path(__file__).resolve().parent
-BIN = HERE.parents[2] / 'target' / os.getenv('PROFILE', 'debug')
+BIN = Path(os.getenv('BIN', HERE.parents[2] / 'target' / os.getenv('PROFILE', 'debug')))
 sys.path.insert(0, str(HERE.parent / 'daemon-comparison'))
 import wire
 

@@ -370,7 +370,7 @@ LABS = {
                             r"^PASS seed=9 steps=[1-9]\d* "),
     "flowspec-histories": ([*PY, INTEROP / "flowspec-histories/run.py", "--short"],
                            r"^PASS histories=3 "),
-    "policy-reference": ([*PY, INTEROP / "policy-reference/run.py", "--bin", "target/debug"],
+    "policy-reference": ([*PY, INTEROP / "policy-reference/run.py"],
                          r"^BMP, MRT, rejected routes, events, counters and explanations agree$"),
     "documented-limits": (["bash", INTEROP / "documented-limits/run.sh"], r"^\w+\.py case_\w+$"),
     "reload-matrix": (["bash", INTEROP / "reload-matrix/run.sh"], r"^MATRIX [1-9]\d* settings$"),
@@ -419,8 +419,10 @@ def lab(root, name, folder, images):
         if name.startswith("exchange-"):
             run(root / f"{name}-build.log", ["cargo", "build", "--locked", "-p", "rs-config-render"])
         command, marker = LABS[name]
-        if name in ("flowspec-histories", "flowspec-controller"):
+        if name in ("flowspec-histories", "flowspec-controller", "operators-at-once", "monitoring"):
             command = [*command, "--bin-dir", str(folder)]
+        elif name == "policy-reference":
+            command = [*command, "--bin", str(folder)]
         log = root / f"{name}.log"
         if name == "documented-limits":
             # The key-cap case must fill 16,384 leases before the first expires.
@@ -869,6 +871,9 @@ def dispatch(stack):
         try:
             result = fn(*params)
             status, reason = result if isinstance(result, tuple) else ("PASS", result)
+            # Resume can reuse this row even if the final checkout check never runs.
+            if status == "PASS":
+                clean(args.commit)
         except Exception as exc:
             status, reason = "FAIL", f"{type(exc).__name__}: {exc}".splitlines()[0]
         elapsed = round(time.monotonic() - start, 2)
@@ -896,6 +901,7 @@ def dispatch(stack):
             # as a second qualification of the already passed build.
             try:
                 build(root, tests, binaries)
+                clean(args.commit)
             except Exception as exc:
                 old = rows["build"].copy()
                 history = old.pop("previous", [])
