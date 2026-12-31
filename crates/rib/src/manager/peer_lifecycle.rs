@@ -5077,6 +5077,7 @@ impl RibManager {
                 &mut bgpls_withdraw,
                 false, // initial dump — equality check is correct
                 &mut self.export_intern,
+                None,
                 &mut checkpoint,
             );
         }
@@ -5267,6 +5268,7 @@ impl RibManager {
                 &mut rtc_withdraw,
                 false, // initial dump — equality check is correct
                 &mut self.export_intern,
+                None,
                 &mut checkpoint,
             );
         }

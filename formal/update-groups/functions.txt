@@ -1,4 +1,4 @@
-reviewed: f26ab9b715084d7f
+reviewed: 6f1b454cbd194b17
 crates/rib/src/manager/distribution/release_fanout.rs ReleaseProof::new dc8b4cbcfea893ad
 crates/rib/src/manager/distribution/release_fanout.rs ReleaseProof::for_member 24defc30f19abdef
 crates/rib/src/manager/update_groups/admitted_recovery.rs AdmittedRecovery::record_pool faf086226bc6d398
@@ -65,7 +65,7 @@ crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbo
 crates/rib/src/manager/distribution/mod.rs RibManager::clean_policy_member_refusal 82ffba747c778f03
 crates/rib/src/manager/distribution/mod.rs RibManager::complete_held_admission a54ea5e9ff9c3da5
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::clean_policy_transition_destination 8bb1b9e5859c975b
-crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition db8317781e9c9416
+crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition e1b96564fd5572f8
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready d307a8d6d3a260fb
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::policy_transition_member_ready e7e9a2643a39fb08
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_ready_but_replay bdef389b721063a7

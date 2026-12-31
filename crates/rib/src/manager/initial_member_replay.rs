@@ -2291,12 +2291,14 @@ impl RibManager {
         let Some(operation) = self.replay_operation(peer, &mut held) else {
             return;
         };
-        if let Some(mut batch) = self.private_rtc_batch(peer) {
+        let (batch, stale) = self.private_rtc_batch(peer);
+        if let Some(mut batch) = batch {
             batch.slot = operation.slot();
             if !self.commit_initial_member_batch(peer, batch, FastSet::default(), None) {
                 return;
             }
         }
+        self.clear_exact_export_rejections(peer, stale);
         drop(held);
         let members = &mut self.initial_member_replays.members;
         let replay = members.get_mut(&peer).expect("live replay");
@@ -2308,7 +2310,7 @@ impl RibManager {
     pub(super) fn private_rtc_batch(
         &mut self,
         peer: PeerId,
-    ) -> Option<OutboundCommitBatch<'static>> {
+    ) -> (Option<OutboundCommitBatch<'static>>, Vec<ExactExportKey>) {
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint =
             || super::replacement_readiness_checkpoint_at(&readiness, "initial_export", false);
@@ -2320,7 +2322,7 @@ impl RibManager {
             .collect();
         let mut tally = crate::update::NeighborPolicyStats::default();
         let mut batch = OutboundCommitBatch::default();
-        Self::stage_rtc_routes_with_checkpoint(
+        let stale = Self::stage_rtc_routes_with_checkpoint(
             &self.loc_rib,
             &self.adj_ribs_out[&peer],
             &self.peer_is_rr_client,
@@ -2342,11 +2344,13 @@ impl RibManager {
             &mut batch.rtc_withdraw,
             false,
             &mut self.export_intern,
+            self.peer_unexportable.get(&peer),
             &mut checkpoint,
         );
         super::retire_hash_set(&mut keys, &mut checkpoint);
         super::add_export_tally(&mut self.export_policy_counters, peer, tally);
-        (!batch.rtc_announce.is_empty() || !batch.rtc_withdraw.is_empty()).then_some(batch)
+        let send = !batch.rtc_announce.is_empty() || !batch.rtc_withdraw.is_empty();
+        (send.then_some(batch), stale)
     }
 
     fn send_initial_vpn(&mut self, peer: PeerId, gid: usize) {

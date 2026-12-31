@@ -12157,9 +12157,12 @@ impl RibManager {
             } else {
                 self.clear_uncounted_admitted_receipt(peer, true);
             }
+            let mut stale_rtc = Vec::new();
             let rules = rules.and_then(|slot| {
                 if self.group_ribs[&destination].rtc_negotiated() {
-                    let mut batch = self.private_rtc_batch(peer)?;
+                    let (batch, stale) = self.private_rtc_batch(peer);
+                    stale_rtc = stale;
+                    let mut batch = batch?;
                     batch.slot = Some(slot);
                     return Some(batch);
                 }
@@ -12192,6 +12195,8 @@ impl RibManager {
                     peer,
                 );
                 self.mark_outbound_dirty(peer);
+            } else {
+                self.clear_exact_export_rejections(peer, stale_rtc);
             }
             receipt.emits_succeeded += 1;
             self.apply_batched_transition_counters(peer, &inventory);
@@ -18336,7 +18341,7 @@ impl RibManager {
 
                     let checkpoint = || self.replacement_checkpoint(false);
                     if !effective_bgpls_keys.is_empty() {
-                        Self::stage_bgpls_routes_with_checkpoint(
+                        stale_refusals.extend(Self::stage_bgpls_routes_with_checkpoint(
                             loc_rib,
                             rib_out,
                             &self.peer_is_rr_client,
@@ -18358,8 +18363,9 @@ impl RibManager {
                             &mut bgpls_withdraw,
                             is_force,
                             export_memo.partition(),
+                            self.peer_unexportable.get(&peer),
                             &mut || checkpoint(),
-                        );
+                        ));
                     }
 
                     let vpn_labeled_context = super::VpnLabeledStagingContext {
@@ -18457,7 +18463,7 @@ impl RibManager {
                     }
 
                     if !effective_rtc_keys.is_empty() {
-                        Self::stage_rtc_routes_with_checkpoint(
+                        stale_refusals.extend(Self::stage_rtc_routes_with_checkpoint(
                             loc_rib,
                             rib_out,
                             &self.peer_is_rr_client,
@@ -18479,8 +18485,9 @@ impl RibManager {
                             &mut rtc_withdraw,
                             is_force,
                             export_memo.partition(),
+                            self.peer_unexportable.get(&peer),
                             &mut || checkpoint(),
-                        );
+                        ));
                     }
 
                     crate::manager::add_export_tally(
