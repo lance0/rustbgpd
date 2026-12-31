@@ -48,7 +48,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use rustbgpd_evpn_linux::LinkCarrierMap as CarrierMap;
+use rustbgpd_evpn_linux::linux::link_carrier::LinkCarrierHistory as CarrierMap;
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_telemetry::metrics::NetlinkSubscriber;
 use rustbgpd_wire::EthernetSegmentIdentifier;
@@ -122,7 +122,7 @@ async fn run(
         .await;
     let carrier = feed.carrier_rx.borrow_and_update().clone();
     let actions = planner.replace_bindings(initial, &carrier, Instant::now());
-    apply_actions(actions, &deps, &mut planner, &bindings_rx).await;
+    apply_actions(actions, &deps, &mut planner, &bindings_rx, &feed.carrier_rx).await;
 
     loop {
         let deadline = planner.next_deadline();
@@ -158,7 +158,7 @@ async fn run(
                 planner.fire_due(Instant::now())
             }
         };
-        apply_actions(actions, &deps, &mut planner, &bindings_rx).await;
+        apply_actions(actions, &deps, &mut planner, &bindings_rx, &feed.carrier_rx).await;
     }
 }
 
@@ -167,6 +167,7 @@ async fn apply_actions(
     deps: &EsLinkDrainDeps,
     planner: &mut EsLinkDrainPlanner,
     bindings_rx: &watch::Receiver<EsLinkBindings>,
+    carrier_rx: &watch::Receiver<CarrierMap>,
 ) {
     for action in actions {
         let (esi, drained) = match action {
@@ -183,6 +184,17 @@ async fn apply_actions(
             // The watch can return to the original binding before our next read.
             planner.forget(esi);
             continue;
+        }
+        // A loss can race the timer while we wait for the apply lock.
+        // Leave the watch unread: the next evaluation must act on it.
+        // An unbinding clears Link regardless of carrier.
+        if !drained && let Some(binding) = planner.bindings.get(&esi) {
+            let latest = carrier_rx.borrow();
+            if carrier_rx.has_changed().is_err()
+                || latest.get(&binding.interface) != planner.tracked.get(&esi)
+            {
+                continue;
+            }
         }
         match apply_ethernet_segment_drain_locked(
             esi,
@@ -280,7 +292,7 @@ impl FeedState {
     fn fail_closed(&mut self, watched: BTreeSet<String>, fallback_tx: &watch::Sender<CarrierMap>) {
         self.handle = None;
         fallback_tx.send_replace(Arc::new(
-            watched.into_iter().map(|name| (name, false)).collect(),
+            watched.into_iter().map(|name| (name, (false, 0))).collect(),
         ));
         self.carrier_rx = fallback_tx.subscribe();
     }
@@ -329,7 +341,7 @@ impl FeedState {
                     links = %watched.iter().cloned().collect::<Vec<_>>().join(","),
                     "link carrier monitor started for Ethernet Segment interface bindings"
                 );
-                self.carrier_rx = handle.subscribe();
+                self.carrier_rx = handle.subscribe_with_history();
                 self.handle = Some(handle);
             }
             Err(error) => {
@@ -360,7 +372,7 @@ struct EsLinkDrainPlanner {
     /// Last carrier value acted on, per bound ES. Absence means the
     /// next evaluation applies directly (startup / new or changed
     /// binding / failed apply) — the no-hold-off path.
-    tracked: BTreeMap<EthernetSegmentIdentifier, bool>,
+    tracked: BTreeMap<EthernetSegmentIdentifier, (bool, u64)>,
     /// Armed recovery hold-offs (decision 3).
     pending: BTreeMap<EthernetSegmentIdentifier, Instant>,
     /// The ESI each `auto-lacp` bond last left under, by bond name. Taken
@@ -392,7 +404,7 @@ impl EsLinkDrainPlanner {
     fn replace_bindings(
         &mut self,
         next: EsLinkBindings,
-        carrier: &BTreeMap<String, bool>,
+        carrier: &BTreeMap<String, (bool, u64)>,
         now: Instant,
     ) -> Vec<LinkDrainAction> {
         let mut actions = Vec::new();
@@ -417,7 +429,7 @@ impl EsLinkDrainPlanner {
                 {
                     // The segment left and returned between two
                     // publishes this coordinator saw as one: a return.
-                    self.tracked.insert(*esi, false);
+                    self.tracked.insert(*esi, (false, 0));
                     self.pending.remove(esi);
                 }
                 Some(new) if *new != *old => {
@@ -437,7 +449,7 @@ impl EsLinkDrainPlanner {
                 && self.departed.remove(&binding.interface) == Some(*esi)
                 && binding.auto_lacp
             {
-                self.tracked.insert(*esi, false);
+                self.tracked.insert(*esi, (false, 0));
             }
         }
         self.bindings = next;
@@ -453,21 +465,30 @@ impl EsLinkDrainPlanner {
     /// guarantees a projection containing every watched name follows
     /// (kernel walk, fallback map, or test publish), and acting on a
     /// stale map would impose a spurious hold-off on a healthy link.
-    fn evaluate(&mut self, carrier: &BTreeMap<String, bool>, now: Instant) -> Vec<LinkDrainAction> {
+    fn evaluate(
+        &mut self,
+        carrier: &BTreeMap<String, (bool, u64)>,
+        now: Instant,
+    ) -> Vec<LinkDrainAction> {
         let mut actions = Vec::new();
         for (esi, binding) in self.bindings.iter() {
-            let Some(&up) = carrier.get(&binding.interface) else {
+            let Some(&state) = carrier.get(&binding.interface) else {
                 continue;
             };
+            let (up, _) = state;
             match self.tracked.get(esi).copied() {
-                Some(prev) if prev == up => {}
-                Some(_) => {
-                    self.tracked.insert(*esi, up);
+                Some(prev) if prev == state => {}
+                Some((was_up, _)) => {
+                    self.tracked.insert(*esi, state);
                     if up {
                         if binding.recovery_delay.is_zero() {
                             self.pending.remove(esi);
                             actions.push(LinkDrainAction::Undrain(*esi));
                         } else {
+                            if was_up {
+                                // A down/up pair coalesced into a new loss count.
+                                actions.push(LinkDrainAction::Drain(*esi));
+                            }
                             // Re-arm on EVERY up edge — flap damping
                             // (decision 3).
                             self.pending.insert(*esi, now + binding.recovery_delay);
@@ -482,7 +503,7 @@ impl EsLinkDrainPlanner {
                 None => {
                     // First probe for this binding: apply directly,
                     // no hold-off (decision 3 startup rule).
-                    self.tracked.insert(*esi, up);
+                    self.tracked.insert(*esi, state);
                     self.pending.remove(esi);
                     actions.push(if up {
                         LinkDrainAction::Undrain(*esi)
@@ -499,9 +520,7 @@ impl EsLinkDrainPlanner {
         self.pending.values().min().copied()
     }
 
-    /// Release every hold-off whose deadline has passed. Carrier is
-    /// necessarily still up for these — a down edge would have
-    /// cancelled the entry.
+    /// Plan due releases. Recheck carrier under the apply lock before publishing.
     fn fire_due(&mut self, now: Instant) -> Vec<LinkDrainAction> {
         let due: Vec<EthernetSegmentIdentifier> = self
             .pending
@@ -555,10 +574,10 @@ mod tests {
         )
     }
 
-    fn carrier(entries: &[(&str, bool)]) -> BTreeMap<String, bool> {
+    fn carrier(entries: &[(&str, bool)]) -> BTreeMap<String, (bool, u64)> {
         entries
             .iter()
-            .map(|(name, up)| ((*name).to_string(), *up))
+            .map(|(name, up)| ((*name).to_string(), (*up, 0)))
             .collect()
     }
 
@@ -912,8 +931,9 @@ mod tests {
         let now = Instant::now();
         let down = planner.replace_bindings(old.clone(), &carrier(&[("es0", false)]), now);
         let current = carrier(&[("es0", recovering)]);
+        let (_carrier_tx, carrier_rx) = watch::channel(Arc::new(current.clone()));
         let actions = if recovering {
-            apply_actions(down, &deps, &mut planner, &rx).await;
+            apply_actions(down, &deps, &mut planner, &rx, &carrier_rx).await;
             assert_eq!(planner.evaluate(&current, now), Vec::new());
             planner.fire_due(now + Duration::from_secs(30))
         } else {
@@ -921,7 +941,7 @@ mod tests {
         };
         let guard = deps.apply_lock.lock().await;
         {
-            let pending = apply_actions(actions, &deps, &mut planner, &rx);
+            let pending = apply_actions(actions, &deps, &mut planner, &rx, &carrier_rx);
             tokio::pin!(pending);
             assert!(futures::poll!(pending.as_mut()).is_pending());
             // publish_es_link_bindings preserves incarnation while the ESI
@@ -941,7 +961,7 @@ mod tests {
         tx.send_replace(old);
         let latest = rx.borrow_and_update().clone();
         let actions = planner.replace_bindings(latest, &current, now + Duration::from_secs(31));
-        apply_actions(actions, &deps, &mut planner, &rx).await;
+        apply_actions(actions, &deps, &mut planner, &rx, &carrier_rx).await;
         assert_eq!(drained(), !recovering, "es0 must reflect its carrier");
     }
 
@@ -1094,11 +1114,27 @@ mod tests {
             "cancelled recovery must not fire"
         );
 
-        // Holds carrier for the full window this time → undrains.
         rig.carrier_tx
             .send_replace(Arc::new(carrier(&[("es0", true)])));
         settle().await;
+        // A live apply holds the mutex across expiry. Both carrier
+        // changes reach the monitor before the coordinator can resume.
+        let guard = rig.apply_lock.lock().await;
         tokio::time::advance(Duration::from_secs(6)).await;
+        settle().await;
+        for up in [false, true] {
+            rig.carrier_tx
+                .send_replace(Arc::new(BTreeMap::from([("es0".to_string(), (up, 1))])));
+        }
+        drop(guard);
+        settle().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        settle().await;
+        assert!(
+            rig.drain_state.snapshot().contains(&esi(1)),
+            "the last up starts a fresh hold"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
         settle().await;
         assert!(rig.drain_state.snapshot().is_empty());
 
