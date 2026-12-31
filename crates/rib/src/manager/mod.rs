@@ -5352,13 +5352,7 @@ impl RibManager {
                 if *accept_releasing {
                     return false;
                 }
-                let afi = filter.as_ref().and_then(|filter| {
-                    crate::update::ordered_route_query(filter)
-                        .and_then(|(afi, _)| afi)
-                        .or_else(|| {
-                            crate::update::prefix_route_query(filter).map(|p| prefix_family(&p).0)
-                        })
-                });
+                let afi = filter.as_ref().and_then(crate::update::route_query_family);
                 afi.is_none_or(|afi| self.unicast_release_in_progress(afi))
             }
             RibUpdate::ExplainBestPath { prefix, .. }

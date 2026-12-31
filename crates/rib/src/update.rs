@@ -2663,10 +2663,6 @@ pub(crate) fn ordered_route_query(filter: &RouteQueryFilter) -> Option<OrderedRo
     }
 }
 
-pub(crate) fn prefix_route_query(filter: &RouteQueryFilter) -> Option<Prefix> {
-    prefix_route_query_plan(filter).map(|query| query.prefix)
-}
-
 pub(crate) fn prefix_route_query_plan(filter: &RouteQueryFilter) -> Option<PrefixRouteQuery> {
     match route_query_plan(filter)? {
         RouteQueryPlan::Prefix(query) => Some(query),
@@ -2723,12 +2719,15 @@ mod ordered_route_query_filter_tests {
 
         let prefix = Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
         let exact = prefix_route_query_filter(prefix, |_| true);
-        assert_eq!(prefix_route_query(&exact), Some(prefix));
+        assert_eq!(
+            prefix_route_query_plan(&exact).map(|q| q.prefix),
+            Some(prefix)
+        );
         assert_eq!(ordered_route_query(&exact), None);
-        assert_eq!(prefix_route_query(&all_routes), None);
+        assert!(prefix_route_query_plan(&all_routes).is_none());
         let ordinary: RouteQueryFilter = Box::new(|_: &Route| true);
         assert_eq!(ordered_route_query(&ordinary), None);
-        assert_eq!(prefix_route_query(&ordinary), None);
+        assert!(prefix_route_query_plan(&ordinary).is_none());
     }
 
     /// The family a fenced received walk masks release edges by.
@@ -2741,7 +2740,7 @@ mod ordered_route_query_filter_tests {
         let opaque = family_route_query_filter(Afi::Ipv6, |_| true);
         assert_eq!(route_query_family(&opaque), Some(Afi::Ipv6));
         assert_eq!(ordered_route_query(&opaque), None);
-        assert_eq!(prefix_route_query(&opaque), None);
+        assert!(prefix_route_query_plan(&opaque).is_none());
         let exact = prefix_route_query_filter(v6, |_| true);
         assert_eq!(route_query_family(&exact), Some(Afi::Ipv6));
         let ordered = ordered_route_query_filter(Some(Afi::Ipv4), None);
