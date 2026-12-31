@@ -41,6 +41,9 @@ pub struct AttrInternTable {
     /// Whole-table sweeps run, for work-count tests.
     #[cfg(test)]
     pub(crate) sweeps: usize,
+    /// Replacements of an incoming Arc on an intern hit.
+    #[cfg(test)]
+    replacements: usize,
     /// Zero between rounds. A single table splits only once, before any
     /// page can be outstanding; later grows never move keys across shards.
     gc_cursor: usize,
@@ -71,6 +74,14 @@ impl AttrInternTable {
     pub fn intern(&mut self, attrs: &mut Arc<AttrSet>) {
         attrs.debug_check_cached();
         if let Some((existing, ())) = self.set.get_key_value(attrs) {
+            // Routes in one UPDATE can already share the canonical allocation.
+            if Arc::ptr_eq(existing, attrs) {
+                return;
+            }
+            #[cfg(test)]
+            {
+                self.replacements += 1;
+            }
             *attrs = Arc::clone(existing);
         } else {
             self.set.insert(Arc::clone(attrs), ());
@@ -201,6 +212,23 @@ mod tests {
         table.intern(&mut b);
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn intern_skips_replacement_for_canonical_batch_members() {
+        for count in [8, 32] {
+            let mut table = AttrInternTable::new();
+            let mut batch = vec![attrs(1); count];
+            for value in &mut batch {
+                table.intern(value);
+            }
+            assert_eq!(table.replacements, 0);
+
+            let mut other = attrs(1);
+            table.intern(&mut other);
+            assert!(Arc::ptr_eq(&batch[0], &other));
+            assert_eq!(table.replacements, 1);
+        }
     }
 
     #[test]
