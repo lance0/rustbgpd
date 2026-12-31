@@ -3741,7 +3741,7 @@ fn site_chains(
     (import, export)
 }
 
-fn blackhole_export_key(b: &ResolvedBlackhole) -> String {
+fn blackhole_export_key(b: &ResolvedBlackhole, rfc8950: bool) -> String {
     let spell = |communities: &[(CommunityKind, String)]| {
         communities
             .iter()
@@ -3764,7 +3764,7 @@ fn blackhole_export_key(b: &ResolvedBlackhole) -> String {
             .join(",")
     };
     let mut key = format!(
-        "{}|{}|{}|{}",
+        "{rfc8950}|{}|{}|{}|{}",
         b.announce,
         b.add_noexport,
         b.rewrite_next_hop.as_deref().unwrap_or(""),
@@ -3788,7 +3788,7 @@ fn export_policy_names(
     let mut clients_by_name = BTreeMap::new();
     for client in clients {
         if let Some(blackhole) = &client.blackhole {
-            let key = blackhole_export_key(blackhole);
+            let key = blackhole_export_key(blackhole, client.rfc8950);
             let next = names.len() + 1;
             let name = names
                 .entry(key)
@@ -3802,6 +3802,7 @@ fn export_policy_names(
 
 fn render_blackhole_export_toml(out: &mut String, name: &str, key: &str) {
     let mut parts = key.split('|');
+    let rfc8950 = parts.next() == Some("true");
     let announce = parts.next() == Some("true");
     let noexport = parts.next() == Some("true");
     let next_hop = parts.next().unwrap_or_default();
@@ -3835,6 +3836,10 @@ fn render_blackhole_export_toml(out: &mut String, name: &str, key: &str) {
             toml_escape(marker),
             if announce { "permit" } else { "deny" }
         );
+        if rfc8950 {
+            // Only IPv6 blackhole policy is supported on dual-family sessions.
+            out.push_str("prefix = \"::/0\"\nle = 128\n");
+        }
         if announce {
             let mut adds = Vec::new();
             if !replace_blackhole {
