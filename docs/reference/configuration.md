@@ -7934,7 +7934,7 @@ ip_vrf = "tenant-blue"             # optional; omit for L2-only
 |------------------|-----------|----------|---------|-------------|
 | `name`           | string    | yes      | --      | Operator handle; `^[a-zA-Z][a-zA-Z0-9_-]*$`, unique across `[[evpn_ip_vrfs]]` |
 | `vni`            | u32       | yes      | --      | L3VNI in `1..=16_777_215`, unique across `[[evpn_ip_vrfs]]`; must not collide with any `[[evpn_instances]]` VNI |
-| `rd`             | string    | yes      | --      | Route Distinguisher (`asn:value` or `ipv4:value`) |
+| `rd`             | string    | yes      | --      | Route Distinguisher (`asn:value` or `ipv4:value`), unique across `[[evpn_ip_vrfs]]` |
 | `route_targets`  | [string]  | yes*     | `[]`    | Bidirectional RTs applied to import and export. Required unless `auto_derive_route_target = true` |
 | `auto_derive_route_target` | bool | no | `false` | Append the auto-derived L3VNI RT as plain `AS:VNI` from `[global].asn` and the L3VNI — matches FRR's default tenant-VRF auto-RT (`2-octet AS only`) |
 | `local_vtep_ip`  | string    | yes      | --      | Unicast VTEP source IP for outbound Type 5 `NEXT_HOP`. Only prefixes of the same address family are originated |
@@ -7989,7 +7989,8 @@ the transition once per state change rather than every pass.
 - `name` matches `^[a-zA-Z][a-zA-Z0-9_-]*$` and is unique across `[[evpn_ip_vrfs]]`.
 - `vni` is in `1..=16_777_215`, unique across `[[evpn_ip_vrfs]]`, and does not
   collide with any `[[evpn_instances]]` VNI.
-- `rd` parses as `asn:value` or `ipv4:value`.
+- `rd` parses as `asn:value` or `ipv4:value` and is unique across
+  `[[evpn_ip_vrfs]]`.
 - Every `route_targets` entry parses. The list is non-empty unless
   `auto_derive_route_target = true`.
 - `auto_derive_route_target = true` requires `[global].asn <= 65535`; 4-octet

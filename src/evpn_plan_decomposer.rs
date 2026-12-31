@@ -655,12 +655,24 @@ pub(crate) fn decompose_evpn_runtime_candidate(
             "cannot decompose: duplicate planned IP-VRF redefine key {dup:?}"
         )));
     }
+    let mut active_rds = std::collections::HashSet::new();
+    if !redefined_vrfs.is_empty() {
+        active_rds.extend(working.vrfs.values().map(|vrf| vrf.rd));
+    }
     for name in &redefined_vrfs {
         let row = candidate.ip_vrfs().get(name).ok_or_else(|| {
             unsupported(format!(
                 "candidate is missing planned redefined IP-VRF {name:?}"
             ))
         })?;
+        if let Some(old) = working.vrfs.get(name) {
+            active_rds.remove(&old.rd);
+            if !active_rds.insert(row.rd) {
+                return Err(unsupported(format!(
+                    "cannot decompose: IP-VRF {name:?} reuses a route distinguisher still in use"
+                )));
+            }
+        }
         note_row_clones(1);
         let delta = StepDelta::RedefineIpVrf {
             description: format!("IP-VRF {name:?} redefine"),
@@ -1927,6 +1939,17 @@ l3vxlan_device = "vxlan5002"
 table_id = 100
 "#,
         );
+        let duplicate = current.replace("rd = \"65000:5002\"", "rd = \"65000:5001\"");
+        let err = Config::load_toml_with_diagnostics(&duplicate, "duplicate RD").unwrap_err();
+        assert!(err.contains("duplicate route distinguisher"), "{err}");
+        let swapped = current
+            .replace("rd = \"65000:5001\"", "rd = \"65000:5003\"")
+            .replace("rd = \"65000:5002\"", "rd = \"65000:5001\"")
+            .replace("rd = \"65000:5003\"", "rd = \"65000:5002\"");
+        let Err(EvpnDecomposeError::Unsupported(reason)) = decompose(&current, &swapped) else {
+            panic!("an intermediate duplicate RD must fail closed");
+        };
+        assert!(reason.contains("route distinguisher"), "{reason}");
         let Err(EvpnDecomposeError::Unsupported(message)) = decompose(&current, &candidate) else {
             panic!("swapping two VRFs' table IDs must fail closed");
         };
