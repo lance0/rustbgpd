@@ -667,6 +667,29 @@ where
     I: IntoIterator<Item = ProjectedIpPrefixRoute>,
     O: IntoIterator<Item = ProjectedOverlayIndexRoute>,
 {
+    project_ip_prefix_routes_with_overlay_paths(
+        vrfs,
+        routes,
+        overlay_index_routes.into_iter().map(|route| {
+            let next_hop = route.next_hop;
+            (route, RouteDistinguisher::ZERO, next_hop)
+        }),
+    )
+}
+
+/// Like [`project_ip_prefix_routes_with_overlay_index`], with each Type 2
+/// advertisement paired with its RD and forwarding VTEP. Single-active
+/// failover changes forwarding, not the order of the advertisements.
+#[must_use]
+pub fn project_ip_prefix_routes_with_overlay_paths<I, O>(
+    vrfs: &crate::ip_vrf::IpVrfTable,
+    routes: I,
+    overlay_index_routes: O,
+) -> RemoteIpPrefixTable
+where
+    I: IntoIterator<Item = ProjectedIpPrefixRoute>,
+    O: IntoIterator<Item = (ProjectedOverlayIndexRoute, RouteDistinguisher, IpAddr)>,
+{
     // Pre-collect local VTEP IPs from every IP-VRF for the
     // self-origination filter.
     let local_vteps: Vec<(String, IpAddr)> = vrfs
@@ -864,7 +887,7 @@ fn resolve_prefix_for_vrf(
         PrefixResolution::OverlayIndex => {
             resolve_overlay_index_gateway(vrfs, vrf, route, overlay_index).map(|resolved| {
                 (
-                    RemoteIpPrefixTargets::single(resolved.next_hop),
+                    RemoteIpPrefixTargets::single(resolved.forwarding_vtep),
                     resolved.mac,
                     RemoteIpPrefixKind::Gateway {
                         route_via: match route.gateway {
@@ -889,6 +912,8 @@ struct OverlayIndexTarget {
     vni: EvpnInstanceId,
     mac: MacAddress,
     next_hop: IpAddr,
+    rd: RouteDistinguisher,
+    forwarding_vtep: IpAddr,
     mobility_sequence: Option<u32>,
     sticky: bool,
 }
@@ -897,10 +922,10 @@ type OverlayIndexMap = BTreeMap<(EvpnInstanceId, IpAddr), Vec<OverlayIndexTarget
 
 fn build_overlay_index<O>(routes: O) -> OverlayIndexMap
 where
-    O: IntoIterator<Item = ProjectedOverlayIndexRoute>,
+    O: IntoIterator<Item = (ProjectedOverlayIndexRoute, RouteDistinguisher, IpAddr)>,
 {
     let mut index: OverlayIndexMap = BTreeMap::new();
-    for route in routes {
+    for (route, rd, forwarding_vtep) in routes {
         index
             .entry((route.vni, route.host_ip))
             .or_default()
@@ -908,6 +933,8 @@ where
                 vni: route.vni,
                 mac: route.mac,
                 next_hop: route.next_hop,
+                rd,
+                forwarding_vtep,
                 mobility_sequence: route.mobility_sequence,
                 sticky: route.sticky,
             });
@@ -947,7 +974,7 @@ fn resolve_overlay_index_gateway(
     let rank = |t: &OverlayIndexTarget| (t.sticky, t.mobility_sequence.unwrap_or(0));
     let Some(best) = matches
         .clone()
-        .min_by_key(|t| (std::cmp::Reverse(rank(t)), t.next_hop))
+        .min_by_key(|t| (std::cmp::Reverse(rank(t)), t.next_hop, t.vni, t.rd))
     else {
         return Err(DropReason::UnresolvedOverlayIndexGateway {
             prefix: route.prefix,
