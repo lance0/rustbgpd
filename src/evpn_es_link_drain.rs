@@ -190,9 +190,14 @@ async fn apply_actions(
         // An unbinding clears Link regardless of carrier.
         if !drained && let Some(binding) = planner.bindings.get(&esi) {
             let latest = carrier_rx.borrow();
-            if carrier_rx.has_changed().is_err()
-                || latest.get(&binding.interface) != planner.tracked.get(&esi)
-            {
+            if carrier_rx.has_changed().is_err() {
+                // A bindings update can replace the closed monitor before
+                // we see the down fallback. The release timer is already
+                // gone, so even an identical fresh sample must be applied.
+                planner.forget(esi);
+                continue;
+            }
+            if latest.get(&binding.interface) != planner.tracked.get(&esi) {
                 continue;
             }
         }
@@ -963,6 +968,40 @@ mod tests {
         let actions = planner.replace_bindings(latest, &current, now + Duration::from_secs(31));
         apply_actions(actions, &deps, &mut planner, &rx, &carrier_rx).await;
         assert_eq!(drained(), !recovering, "es0 must reflect its carrier");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_monitor_during_release_does_not_strand_an_unchanged_binding() {
+        let probe = crate::evpn_segment::EvpnSegmentControlProbe::new();
+        let deps = test_deps(&probe);
+        let initial = bindings(&[(1, "es0", 5)]);
+        let (tx, mut rx) = watch::channel(initial.clone());
+        let mut planner = EsLinkDrainPlanner::new();
+        let down = planner.replace_bindings(initial, &carrier(&[("es0", false)]), Instant::now());
+        let up = Arc::new(carrier(&[("es0", true)]));
+        let (monitor, feed) = watch::channel(up.clone());
+        apply_actions(down, &deps, &mut planner, &rx, &feed).await;
+        assert_eq!(planner.evaluate(&up, Instant::now()), Vec::new());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let release = planner.fire_due(Instant::now());
+        let guard = deps.apply_lock.lock().await;
+        {
+            let pending = apply_actions(release, &deps, &mut planner, &rx, &feed);
+            tokio::pin!(pending);
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            drop(monitor);
+            tx.send_replace(bindings(&[(1, "es0", 5), (2, "es1", 5)]));
+            drop(guard);
+            pending.await;
+        }
+        assert!(deps.drain_state.snapshot().contains(&esi(1)));
+        // The bindings arm wins the select and respawns the monitor before
+        // the closed-feed arm gets to publish its all-down fallback.
+        let (_replacement, fresh) = watch::channel(up.clone());
+        let next = rx.borrow_and_update().clone();
+        let actions = planner.replace_bindings(next, &up, Instant::now());
+        apply_actions(actions, &deps, &mut planner, &rx, &fresh).await;
+        assert!(!deps.drain_state.snapshot().contains(&esi(1)));
     }
 
     #[tokio::test(start_paused = true)]
