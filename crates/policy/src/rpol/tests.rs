@@ -8353,6 +8353,29 @@ mod coverage {
     }
 
     #[test]
+    fn ipv6_next_hop_fallback_is_not_a_source_condition() {
+        let writes = "set next-hop 2001:db8::9; set next-hop 192.0.2.9; accept";
+        let cov = coverage_of(&format!(
+            "policy p {{ term t {{ {writes} }} }}
+             policy caller {{ term t {{ apply p; accept }} }}
+             policy choose {{ term t {{
+                 if route.med == 1 {{ {writes} }}
+                 else if route.med == 2 {{ accept }} else {{ reject }}
+             }} }}
+             test v4 {{
+                 route {{ prefix 192.0.2.0/24; family ipv4-unicast; med 1 }}
+                 expect p == accept with next-hop 192.0.2.9
+                 expect caller == accept with next-hop 192.0.2.9
+                 expect choose == accept with next-hop 192.0.2.9
+             }}"
+        ));
+        assert_eq!(term(&cov, "p", "t").matched, 2);
+        let branches = &term(&cov, "choose", "t").branches;
+        assert_eq!(branches[0].matched, 1);
+        assert_eq!(branches[1].matched, 0);
+    }
+
+    #[test]
     fn optional_field_negation_covers_optional_fields_and_nested_guards() {
         let conditions = [
             "route.prefix == 192.0.2.0/24",

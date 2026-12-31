@@ -29,7 +29,7 @@ use super::ast::{
     CallArg, CommunityKind, CommunityLit, DatasetEntryAst, ExpectDef, ExpectVerdict, NextHopArg,
     PeerField, RouteField, ScalarAttr, TestDef, WithAssertion,
 };
-use super::lower::{Lowerer, PolicyArg, ext_community_value};
+use super::lower::{LoweredBranch, Lowerer, PolicyArg, ext_community_value};
 
 /// The outcome of running a source file's `test` blocks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -333,7 +333,7 @@ pub(super) fn run_tests(
 fn record_chain_coverage(
     accum: &mut super::coverage::CoverageAccum,
     chain: &CompiledChain,
-    members: &[(Arc<CompiledChain>, Vec<Option<super::Span>>)],
+    members: &[(Arc<CompiledChain>, Vec<Option<LoweredBranch>>)],
     ctx: &RouteContext<'_>,
 ) {
     let mut evaluated = chain.zero_term_hits();
@@ -501,7 +501,7 @@ fn assemble_chain_with_branches(
 ) -> Result<
     (
         CompiledChain,
-        Vec<(Arc<CompiledChain>, Vec<Option<super::Span>>)>,
+        Vec<(Arc<CompiledChain>, Vec<Option<LoweredBranch>>)>,
     ),
     String,
 > {
