@@ -1051,6 +1051,7 @@ async fn query_fib_install_candidate_pages(
     weighted: bool,
     planning_deadline: tokio::time::Instant,
     builder: &mut FibIntentBuilder,
+    owned: &FibOwnedState,
 ) -> Result<(rustbgpd_rib::RoutePageVersion, bool), &'static str> {
     let mut after = None;
     let mut first_version = None;
@@ -1085,7 +1086,7 @@ async fn query_fib_install_candidate_pages(
         } else {
             first_version = Some(page.observed_version);
         }
-        if !builder.push_until(&page.candidates, planning_deadline) {
+        if !builder.push_until(&page.candidates, planning_deadline, Some(owned)) {
             return Err("timeout");
         }
         match page.next_cursor {
@@ -1148,7 +1149,7 @@ async fn query_fib_exact(
                 present.insert(candidate.best.prefix);
             })
             .collect();
-        if !builder.push_until(&candidates, planning_deadline) {
+        if !builder.push_until(&candidates, planning_deadline, None) {
             return Err("timeout");
         }
     }
@@ -1313,7 +1314,7 @@ where
             () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
             result = query_fib_install_candidate_pages(
                 rib_query_tx, max_install_paths(config), config.multipath_relax,
-                config.link_bandwidth_weighted, planning_deadline, &mut builder,
+                config.link_bandwidth_weighted, planning_deadline, &mut builder, owned,
             ) => match result {
                 Ok(result) => result,
                 Err(reason) => {
@@ -13619,6 +13620,63 @@ metric = 200
         assert!(statuses.iter().any(|status| {
             status.state == FibRuntimeState::Rejected && status.reason == "route_limit_exceeded"
         }));
+    }
+
+    #[tokio::test]
+    async fn max_routes_over_cap_samples_only_unowned_routes() {
+        for cap in [1_u8, 128] {
+            let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
+            table.max_routes = Some(u32::from(cap));
+            let mut fib = FakeFib::default();
+            let mut owned = FibOwnedState::default();
+            let routes = |last| {
+                (0..=last)
+                    .map(|i| {
+                        route(
+                            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, i, 0), 24)),
+                            ip("192.0.2.1"),
+                        )
+                    })
+                    .collect()
+            };
+            reconcile_config_for_test(
+                config_with(vec![table.clone()]),
+                rib_with_routes(routes(cap - 1)),
+                &mut fib,
+                &mut owned,
+            )
+            .await;
+            assert_eq!(owned.routes.len(), usize::from(cap));
+            let rib = rib_with_routes(routes(cap));
+            for _ in 0..2 {
+                let statuses = reconcile_config_for_test(
+                    config_with(vec![table.clone()]),
+                    rib.clone(),
+                    &mut fib,
+                    &mut owned,
+                )
+                .await;
+                let mut rejected = statuses
+                    .iter()
+                    .filter(|s| s.reason == "route_limit_exceeded");
+                let row = rejected.next().expect("overflow route must be visible");
+                assert_eq!(
+                    row.prefix,
+                    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, cap, 0), 24))
+                );
+                let sample = row.sampling.as_ref().unwrap();
+                assert_eq!(
+                    (
+                        sample.sampled_rows,
+                        sample.total_rows,
+                        sample.suppressed_rows
+                    ),
+                    (1, 1, 0)
+                );
+                assert!(rejected.next().is_none());
+                assert_eq!(fib.applied.len(), usize::from(cap));
+            }
+        }
     }
 
     fn make_sixteen_peer_tables() -> Vec<FibTableConfig> {
