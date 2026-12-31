@@ -4245,6 +4245,41 @@ async fn labeled_ipv4_mp_reach_next_hop_length_boundary() {
     }
 }
 
+/// RFC 4271 §6.3: an Invalid `NEXT_HOP` NOTIFICATION carries the entire
+/// erroneous attribute, not just its address octets.
+#[tokio::test]
+async fn invalid_body_next_hop_notification_carries_the_received_attribute() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, mut server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    rfc7606_drain(&mut rib_rx);
+    let attrs = [
+        0x40, 1, 1, 0, // ORIGIN
+        0x40, 2, 6, 2, 1, 0, 0, 0xFD, 0xEA, // AS_PATH
+        0x40, 3, 4, 0, 0, 0, 0, // NEXT_HOP 0.0.0.0
+    ];
+    session
+        .process_update(rfc7606_update(attrs.to_vec(), &[]))
+        .await;
+    assert_ne!(session.fsm.state(), SessionState::Established);
+    assert_single_malformed_disposition(&session, "session_reset");
+    let notification = read_until_notification(&mut server).await;
+    assert_eq!(
+        notification.code,
+        rustbgpd_wire::notification::NotificationCode::UpdateMessage
+    );
+    assert_eq!(
+        notification.subcode,
+        rustbgpd_wire::notification::update_subcode::INVALID_NEXT_HOP
+    );
+    assert_eq!(
+        notification.data.as_ref(),
+        &attrs[13..],
+        "notification data must be the received NEXT_HOP attribute"
+    );
+}
+
 pub(super) fn malformed_cause_rows(session: &PeerSession) -> Vec<(String, String, String, f64)> {
     let mut rows: Vec<_> = counter_samples(&session.metrics, "bgp_update_malformed_causes_total")
         .into_iter()

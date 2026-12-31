@@ -11,6 +11,12 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   reset the session. The older "redirect to next hop" draft form carries its
   address in this field, so that address is not retained. Export still writes
   length 0.
+- **Validation error data:** `validate_update_attributes`,
+  `validate_update_attributes_with_options` and
+  `validate_update_attributes_with_context` now return the complete erroneous
+  `NEXT_HOP` attribute (flags, type, length and value) in `UpdateError::data`
+  for invalid body next hops, as RFC 4271 §6.3 requires. Before, `data` carried
+  only the four address octets. The subcode and disposition are unchanged.
 - Upgrade `rustbgpd-fsm` to 0.18 and `rustbgpd-rpki` to 0.13 if your
   application exchanges wire types with those crates. The types that
   they exchange did not change.

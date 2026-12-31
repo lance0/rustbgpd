@@ -186,7 +186,7 @@ pub fn validate_update_attributes_with_context(
     }
     for attr in attrs {
         match attr {
-            PathAttribute::NextHop(addr) => check_next_hop(*addr),
+            PathAttribute::NextHop(addr) => check_body_next_hop(*addr),
             PathAttribute::AsPath(path) => check_as_path(path),
             // RFC 8955 §4, erratum 7654: send a zero-length MP_REACH next
             // hop and ignore the field on receipt. The decoder's 0.0.0.0
@@ -300,6 +300,19 @@ fn check_mandatory_present(
     }
     Ok(())
 }
+/// (3,8) Invalid body `NEXT_HOP`: RFC 4271 §6.3 requires the erroneous
+/// attribute (type, length and value), not only its address octets.
+fn check_body_next_hop(addr: std::net::Ipv4Addr) -> Result<(), UpdateError> {
+    check_next_hop(addr).map_err(|error| UpdateError {
+        data: attr_error_data(
+            crate::constants::attr_flags::TRANSITIVE,
+            crate::constants::attr_type::NEXT_HOP,
+            &addr.octets(),
+        ),
+        ..error
+    })
+}
+
 /// (3,8) Invalid `NEXT_HOP` address.
 fn check_next_hop(addr: std::net::Ipv4Addr) -> Result<(), UpdateError> {
     let octets = addr.octets();
@@ -603,6 +616,7 @@ mod tests {
         let attrs = basic_attrs(Ipv4Addr::UNSPECIFIED);
         let err = validate_update_attributes(&attrs, true, true).unwrap_err();
         assert_eq!(err.subcode, update_subcode::INVALID_NEXT_HOP);
+        assert_eq!(err.data, [0x40, attr_type::NEXT_HOP, 4, 0, 0, 0, 0]);
     }
     #[test]
     fn reject_next_hop_loopback() {
