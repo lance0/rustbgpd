@@ -1199,6 +1199,31 @@ fn rfc8950_blackhole_export_only_matches_ipv6() {
 
 #[test]
 fn blackhole_unknown_malformed_and_rewrite_errors_refuse() {
+    for (family, address, reason) in [
+        ("ipv4", "0.0.0.0", "unspecified"),
+        ("ipv6", "ff02::1", "multicast"),
+    ] {
+        let mut value = healthy_value();
+        set_blackhole_policy(
+            &mut value,
+            &format!("policy_{family}"),
+            Some("rewrite-next-hop"),
+        );
+        set_path(
+            &mut value,
+            &[
+                "cfg",
+                "blackhole_filtering",
+                &format!("rewrite_next_hop_{family}"),
+            ],
+            address.into(),
+        );
+        let errors = refusals(render(&to_yaml(&value), &rtr_options()));
+        assert!(
+            errors.iter().any(|item| item.contains(reason)),
+            "{errors:?}"
+        );
+    }
     let cases = [
         ("unknown", None, "unknown blackhole_filtering.policy_ipv4"),
         (

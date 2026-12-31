@@ -2834,7 +2834,11 @@ fn check_blackhole_rewrite(blackhole: &BlackholeFiltering, ipv6: bool, refusals:
             Some(ip) if ip.is_ipv6() != ipv6 => refusals.push(format!(
                 "general: rewrite_next_hop_{name} has the wrong address family"
             )),
-            Some(_) => {}
+            Some(ip) => {
+                if let Err(reason) = rustbgpd_policy::NextHopAction::check_specific(ip) {
+                    refusals.push(format!("general: rewrite_next_hop_{name}: {reason}"));
+                }
+            }
         }
     }
 }
