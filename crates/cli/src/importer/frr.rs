@@ -1092,6 +1092,12 @@ fn neighbor_line(
             text.to_owned(),
             "rustbgpd has no setting for the TCP connect-retry timer; it uses its own backoff",
         ),
+        ["timers", "delayopen", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd does not support the DelayOpen timer",
+        ),
         ["timers", keepalive, hold] => {
             if let Ok(hold_secs) = hold.parse::<u16>() {
                 warn_keepalive(model, &format!("neighbor {peer}"), keepalive, hold_secs);
