@@ -332,7 +332,9 @@ async fn vni_redefined_during_the_read_discards_the_reply_and_reads_again() {
     );
     assert!(old.reply.send(Ok(vec![aged(1), learned(2, 22)])).is_err());
     settle().await;
-    assert_eq!(r.h.advertised(), vec![macip_key_with(777, 1, None)]);
+    // The old host is neither a route nor a known host on the replacement bridge.
+    assert!(new.held.values().all(BTreeMap::is_empty));
+    assert_eq!(r.h.advertised(), Vec::new());
 
     new.reply.send(Ok(vec![aged(1), learned(3, 33)])).unwrap();
     settle().await;
