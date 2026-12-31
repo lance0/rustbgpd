@@ -1067,9 +1067,9 @@ struct ActorState {
     /// schedule without one remote's backoff gating another's.
     flood_retry: RetrySchedule<(EvpnInstanceId, IpAddr)>,
     flood_permanent_failures: BTreeMap<(EvpnInstanceId, IpAddr), DataplaneOp>,
-    /// VNIs with a flood or remote-MAC failure that reported
-    /// [`DataplaneError::LinkNotFound`] because their VXLAN target was
-    /// absent. The first later probe that resolves the target clears
+    /// VNIs whose flood or remote-MAC operation failed because the VXLAN
+    /// target was missing or lacked a local address. The first later
+    /// probe that resolves the target clears
     /// the VNI's remembered failures so the same operation is attempted
     /// again. The VNI stays here while its instance is absent (there is
     /// no probe to resolve the target) until no remembered flood or MAC
@@ -5141,8 +5141,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             );
                         }
                         FailureClass::Permanent => {
-                            if matches!(&err, DataplaneError::LinkNotFound { .. })
-                                && op_waits_for_vxlan_target(op)
+                            if matches!(
+                                &err,
+                                DataplaneError::LinkNotFound { .. }
+                                    | DataplaneError::VxlanLocalAddressMissing(_)
+                            ) && op_waits_for_vxlan_target(op)
                             {
                                 self.state.waiting_for_vxlan_target.insert(fdb_op_vni(op));
                             }
@@ -7135,7 +7138,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.state.surrendered_pairs.remove(&key);
                     self.state.confirm_remote_fdb_failed.remove(&key);
                 }
-                Err(DataplaneError::LinkNotFound { .. }) => {
+                Err(
+                    DataplaneError::LinkNotFound { .. }
+                    | DataplaneError::VxlanLocalAddressMissing(_),
+                ) => {
                     missing_target_vnis.insert(vni);
                     unconfirmed.insert(key);
                     tracing::debug!(
@@ -7827,7 +7833,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         return true;
                     }
                 }
-                Err(DataplaneError::LinkNotFound { .. } | DataplaneError::InvalidArgument(_)) => {}
+                Err(
+                    DataplaneError::LinkNotFound { .. }
+                    | DataplaneError::VxlanLocalAddressMissing(_)
+                    | DataplaneError::InvalidArgument(_),
+                ) => {}
                 Err(error) => {
                     tracing::warn!(%error, ?vni, "shutdown flood lookup failed; leaving the rest");
                     return error.stops_fdb_pass();
@@ -8524,7 +8534,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             // An ambiguous device, or a kernel without single-row reads:
             // a retry gets the same answer, so the dump has to decide.
-            Err(DataplaneError::InvalidArgument(_)) => {}
+            Err(
+                DataplaneError::InvalidArgument(_) | DataplaneError::VxlanLocalAddressMissing(_),
+            ) => {}
             Err(error) if error.is_unsupported_read() => {}
             Err(error) => return Err(error),
         }
@@ -10655,7 +10667,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         )
                         .await;
                     }
-                    Err(DataplaneError::LinkNotFound { .. }) => {
+                    Err(
+                        DataplaneError::LinkNotFound { .. }
+                        | DataplaneError::VxlanLocalAddressMissing(_),
+                    ) => {
                         missing_target_vnis.insert(vni);
                     }
                     Err(DataplaneError::InvalidArgument(_)) => {}
