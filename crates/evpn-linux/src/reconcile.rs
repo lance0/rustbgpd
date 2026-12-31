@@ -8142,7 +8142,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
         only_routes_over: Option<&BTreeSet<(u32, IpAddr)>>,
     ) {
-        if only_routes_over.is_some_and(BTreeSet::is_empty) || self.state.l3_adoption_open() {
+        if self.state.pending_l3.is_some()
+            || only_routes_over.is_some_and(BTreeSet::is_empty)
+            || self.state.l3_adoption_open()
+        {
             return;
         }
         let defer_groups = self.state.l3_nhg_adoption_open();
