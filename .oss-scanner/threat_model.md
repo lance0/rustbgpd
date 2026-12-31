@@ -52,10 +52,10 @@ Treat all of the following as attacker-controlled:
   and per-principal role ceilings are both enforced. Treat a lower-tier principal as untrusted with respect to
   anything above its tier. That covers mutation and credential exposure through read responses or audit logs. Config
   commits (`ApplyConfigTransaction`, `StreamApplyConfigTransaction`, `RollbackConfigTransaction`) are `operator_only`.
-  Several RPCs below `operator_only` parse complex, caller-supplied text. Treat these payloads as untrusted. Parsing,
-  compiling and evaluating them must not mutate state, exhaust the daemon or leak secrets:
+  Several RPCs parse complex, caller-supplied text, including ones below `operator_only`. Treat these payloads as
+  untrusted. Parsing, compiling and evaluating them must not mutate state, exhaust the daemon or leak secrets:
   - candidate TOML in `DiffRuntimeConfig`, `PlanConfigTransaction` and `StreamPlanConfigTransaction`
-    (`sensitive_read`) and in `ApplyEvpnRuntime` (`mutating`, including `validate_only`);
+    (`sensitive_read`), and in `ApplyEvpnRuntime` (`operator_only`, including `validate_only`);
   - `.rpol` policy source and inline datasets in `PolicyService.TestPolicy` and `ComparePolicy` (`sensitive_read`,
     `crates/api/src/policy_service.rs`). These reach the rpol parser, the dataset parser, policy compilation
     (including AS-path regular expressions) and a dry-run evaluation over the RIB;

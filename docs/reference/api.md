@@ -168,7 +168,7 @@ tier.
 | `EventService` | — | `WatchEvents`, `ListEvpnEvents`, `ListSessionEvents`, `ListPolicyEvents` | — | — |
 | `InjectionService` | — | `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions`, `ListInjectionLeases`, `ListLeasedKeys` | — | `AddPath`, `DeletePath`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` |
 | `ControlService` | `CheckLiveness` | `GetHealth`, `GetMetrics` | — | `Shutdown`, `PrepareRestart`, `TriggerMrtDump` |
-| `EvpnService` | — | `GetEvpnRuntime`, `ListEvpnInstances`, `ListEvpnNexthops`, `ListEthernetSegments`, `ListIpVrfs`, `ListManagedNetdevs`, `GetIpVrf`, `ListDuplicateMacQuarantines` | `ClearDuplicateMacQuarantine`, `ApplyEvpnRuntime` | `SetEthernetSegmentDrain` |
+| `EvpnService` | — | `GetEvpnRuntime`, `ListEvpnInstances`, `ListEvpnNexthops`, `ListEthernetSegments`, `ListIpVrfs`, `ListManagedNetdevs`, `GetIpVrf`, `ListDuplicateMacQuarantines` | `ClearDuplicateMacQuarantine` | `SetEthernetSegmentDrain`, `ApplyEvpnRuntime` |
 | `gnmi.gNMI` | — | `Capabilities`, `Get`, `Subscribe` | — | `Set` |
 
 ## Authentication and TLS

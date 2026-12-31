@@ -309,13 +309,12 @@ release:
 - [ ] **Dataplane-programming guardrail.** Any *new* RPC that programs
       the kernel dataplane (FIB / VXLAN / FDB / L3VNI / nexthop groups)
       must have its tier **explicitly justified in review** — it must
-      not land in `mutating` by inattention. Four methods deliberately
+      not land in `mutating` by inattention. Three methods deliberately
       sit at `Mutating` despite touching the kernel dataplane, each
-      guarded by a tier-pin test in `crates/api/src/authz.rs`:
-      - `EvpnService/ApplyEvpnRuntime` — ADR-0063 v1 is a single
-        validated, additive L2VNI/IP-VRF apply (the EVPN sibling of
-        `AddNeighbor`). If its scope widens past single-add (issue
-        #210), re-evaluate its tier via an ADR update — not the pin.
+      guarded by a tier-pin test in `crates/api/src/authz.rs`
+      (`EvpnService/ApplyEvpnRuntime` moved to `operator_only` once its
+      scope widened past ADR-0063 v1 single-add to deletes, tenant
+      teardown, ES rebinding, and `[evpn_core_isolation]`):
       - `RibService/SetFibTable` and `RibService/DeleteFibTable` —
         validated, SIGHUP-serialized, reconciler-acked, persisted
         config-surface mutations that back-fill already-learned routes
@@ -333,7 +332,7 @@ release:
         it is a restorative, per-key clear rather than operator-authored
         injection.
 
-      For any *fifth* such method, start from ADR-0074's split: a
+      For any *fourth* such method, start from ADR-0074's split: a
       validated, persisted config surface that directs already-learned
       routes may still fit `mutating`; operator-authored injection is
       `operator_only`. Reach for a dedicated `dataplane_mutating` tier

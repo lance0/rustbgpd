@@ -107,3 +107,12 @@ Rationale:
 - ADR-0061 — configured-table unicast FIB reconciler.
 - ADR-0064 — gRPC authorization tiers + roles.
 - `docs/RELEASE_CHECKLIST.md` — dataplane-programming RPC guardrail.
+
+## Amendment (2026-12-30): `ApplyEvpnRuntime` moved to `operator_only`
+
+`EvpnService/ApplyEvpnRuntime` is now `operator_only`; see the 2026-12-30
+amendment to ADR-0063. The `mutating` exception in the tier landscape above no
+longer exists. The three `mutating` methods that touch the kernel dataplane are
+`SetFibTable`, `DeleteFibTable`, and `ClearDuplicateMacQuarantine`. The
+decision for `SetFibTable`/`DeleteFibTable` stands unchanged, and the
+`ApplyEvpnRuntime` pin warning in rationale 2 is historical.

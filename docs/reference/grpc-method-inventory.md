@@ -276,7 +276,7 @@ shape itself does not raise the tier.
 | `ListDuplicateMacQuarantines` | `sensitive_read` | Bounded deterministic key-only snapshot of active duplicate-MAC local-origin quarantines. |
 | `ClearDuplicateMacQuarantine` | `mutating` | Clears one local duplicate-MAC suppression key and may replay still-live local MAC state. Reversible, per-`(VNI, MAC)` scope; not a route-injection primitive and not a clear-all. |
 | `SetEthernetSegmentDrain` | `operator_only` | ADR-0084 manual Ethernet Segment drain/undrain. Draining withdraws the ES's Type 4/EAD routes and the member VNIs' local Type 2 routes and suppresses new local-MAC origination — traffic-impacting origination control that redirects live customer traffic onto remote PEs' backup paths (a step above the per-key, restorative duplicate-MAC clear). Owns the `operator` drain reason only (ADR-0085): reasons compose, so the response's `drained` is the composed state and `reasons` lists what holds (an operator undrain does not override a `link` drain from the interface binding). Runtime-only and in-memory; restart clears it (bound segments re-evaluate carrier at startup). |
-| `ApplyEvpnRuntime` | `mutating` | ADR-0063 full-candidate EVPN runtime validation/apply entry point. `validate_only` and no-op applies are bounded; supported shapes converge live and commit a new generation (single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds). L3VNI/device/table IP-VRF identity redefine remains restart-required by design; unsupported dependency cycles fail closed before commit and later convergence failures fail-stop on the last committed generation. Request TOML can contain credentials and must be audit-redacted. Below `operator_only`, the candidate's `.rpol`, `rpol_roots` and dataset paths must resolve under the committed config's policy directories as resolved when that config was accepted at boot or SIGHUP (an `rpol_roots` entry that is a regular file admits only that file), its gRPC TLS and token paths must be the committed config's, and errors never quote those files. Operator callers may stage sources elsewhere; errors remain redacted for every caller. |
+| `ApplyEvpnRuntime` | `operator_only` | ADR-0063 full-candidate EVPN runtime validation/apply entry point. `validate_only` and no-op applies are bounded; supported shapes converge live and commit a new generation (single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds, Ethernet Segment link-binding updates, and `[evpn_core_isolation]` updates that can bring CE interfaces down). Operator-only because its scope extends to multi-object teardown, ES removal (same blast radius as `SetEthernetSegmentDrain`), and core-isolation link control. L3VNI/device/table IP-VRF identity redefine remains restart-required by design; unsupported dependency cycles fail closed before commit and later convergence failures fail-stop on the last committed generation. Request TOML can contain credentials and must be audit-redacted. Defense-in-depth source confinement for callers below `operator_only` remains in the converger; errors remain redacted for every caller. |
 
 ### gnmi.gNMI (4 RPCs)
 
@@ -293,8 +293,8 @@ shape itself does not raise the tier.
 |------|------:|--:|
 | `read` | 1 | 0.7% |
 | `sensitive_read` | 75 | 56.0% |
-| `mutating` | 22 | 16.4% |
-| `operator_only` | 36 | 26.9% |
+| `mutating` | 21 | 15.7% |
+| `operator_only` | 37 | 27.6% |
 | **Total** | **134** | **100%** |
 
 (Counts include `SetGracefulShutdown` as one `NeighborService` RPC. The total
@@ -324,12 +324,12 @@ specific method if the model warrants it.
    (including `SetFibTable` / `DeleteFibTable`). The 4-tier scheme allows
    richer enforcement (e.g., per-method capability tokens) but the
    per-service split is the cheapest first step.
-2. **`operator_only` is small enough to gate by principal role.** 36
+2. **`operator_only` is small enough to gate by principal role.** 37
    methods total; carving these out into a separate listener or
    requiring a distinct principal role (`operator` vs. `automation`) has
    low operational cost and high blast-radius reduction.
 3. **InjectionService is `operator_only` apart from its six reads.**
-   Fourteen of the thirty-six `operator_only` methods live here. The simplest model is
+   Fourteen of the thirty-seven `operator_only` methods live here. The simplest model is
    to make the whole service gated behind an `inject` capability or a
    dedicated listener — operators rarely use it for automation, and
    when they do it should be a deliberate channel.

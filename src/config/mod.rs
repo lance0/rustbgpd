@@ -441,7 +441,7 @@ pub(crate) enum CandidateLoadError {
     Invalid(String),
     /// The accepted config file was replaced on disk: a candidate that names
     /// source files can load once the daemon has reloaded. Only a caller below
-    /// `operator_only` meets this, and only `ApplyEvpnRuntime` admits one.
+    /// `operator_only` meets this.
     ConfigReplaced(String),
     /// The config directory changed during the load; retrying can succeed.
     Unavailable(String),

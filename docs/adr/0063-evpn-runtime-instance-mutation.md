@@ -314,3 +314,12 @@ must pin the runtime snapshot to the committed model and keep surfacing drift.
 - No change to EVPN dataplane defaults such as `apply_bum_enforcement` or
   `apply_aliasing_ecmp`.
 - No durable persistence of EVPN originator ratchets across daemon restart.
+
+## Amendment (2026-12-30): `ApplyEvpnRuntime` is `operator_only`
+
+The live shape set has widened past the v1 single additive L2VNI/IP-VRF apply
+this ADR first allowed. `EvpnService/ApplyEvpnRuntime` now commits multi-object
+deletes and redefines, atomic tenant teardown, decomposed mixed edits,
+Ethernet Segment removal and rebinding, and `[evpn_core_isolation]` updates
+that can bring CE interfaces down. It is therefore `operator_only` under
+ADR-0064, alongside `SetEthernetSegmentDrain`, not `mutating`.

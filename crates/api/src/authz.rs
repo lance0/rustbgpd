@@ -986,7 +986,7 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
         "rustbgpd.v1.EvpnService",
         "ApplyEvpnRuntime",
         "/rustbgpd.v1.EvpnService/ApplyEvpnRuntime",
-        AuthTier::Mutating,
+        AuthTier::OperatorOnly,
     ),
 ];
 
@@ -1331,8 +1331,8 @@ mod tests {
     fn method_matrix_tier_counts_match_inventory() {
         assert_eq!(method_count_by_tier(AuthTier::Read), 1);
         assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 75);
-        assert_eq!(method_count_by_tier(AuthTier::Mutating), 22);
-        assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 36);
+        assert_eq!(method_count_by_tier(AuthTier::Mutating), 21);
+        assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 37);
     }
 
     /// ADR-0141 §8: renewal shares the adds' tier, so an `automation`
@@ -1732,11 +1732,11 @@ mod tests {
             method_authz("/rustbgpd.v1.EvpnService/GetEvpnRuntime").map(|m| m.tier),
             Some(AuthTier::SensitiveRead)
         );
-        // DELIBERATE PIN: ClearDuplicateMacQuarantine is the fourth `Mutating`
-        // method that touches the kernel dataplane (alongside ApplyEvpnRuntime,
-        // SetFibTable, and DeleteFibTable). Clearing a quarantined MAC allows the
-        // EVPN supervisor to re-project remote-MAC intent and reinstall FDB
-        // entries via the reconciler (the same indirect pattern as SetFibTable).
+        // DELIBERATE PIN: ClearDuplicateMacQuarantine is the third `Mutating`
+        // method that touches the kernel dataplane (alongside SetFibTable and
+        // DeleteFibTable). Clearing a quarantined MAC allows the EVPN
+        // supervisor to re-project remote-MAC intent and reinstall FDB entries
+        // via the reconciler (the same indirect pattern as SetFibTable).
         // It stays `Mutating` on purpose: it is a restorative, per-key clear,
         // not operator-authored traffic steering or arbitrary injection. See the
         // dataplane-programming RPC guardrail in docs/project/release-checklist.md.
@@ -1754,23 +1754,20 @@ mod tests {
             method_authz("/rustbgpd.v1.EvpnService/SetEthernetSegmentDrain").map(|m| m.tier),
             Some(AuthTier::OperatorOnly)
         );
-        // DELIBERATE PIN (ADR-0073 audit, WS2): ApplyEvpnRuntime was the
-        // first `Mutating` method that programs the kernel dataplane. It stays
-        // `Mutating` on purpose — ADR-0063 accepts only validated
-        // shape-bounded EVPN runtime candidates, and moving it to
-        // `operator_only` would force EVPN automation to over-grant Operator
-        // credentials. Do not flip this to "fix" it; if its scope widens past
-        // ADR-0063's bounded shape set (issue #268), change the tier via a
-        // deliberate ADR update — not by editing this assertion. See the
-        // dataplane-programming RPC guardrail in docs/project/release-checklist.md.
+        // DELIBERATE PIN: ApplyEvpnRuntime widened past ADR-0063 v1 single-add
+        // to full multi-object deletes, redefines, atomic tenant teardown,
+        // decomposed multi-step commits, Ethernet Segment removal/rebinding
+        // (matching SetEthernetSegmentDrain's blast radius), and
+        // [evpn_core_isolation] updates that can admin-down CE interfaces.
+        // Pin it at `OperatorOnly` alongside SetEthernetSegmentDrain.
         assert_eq!(
             method_authz("/rustbgpd.v1.EvpnService/ApplyEvpnRuntime").map(|m| m.tier),
-            Some(AuthTier::Mutating)
+            Some(AuthTier::OperatorOnly)
         );
         // DELIBERATE PIN (ADR-0074): SetFibTable/DeleteFibTable program the
-        // kernel FIB via the ADR-0061 reconciler — the second and third
-        // `Mutating` methods that touch the kernel dataplane after
-        // ApplyEvpnRuntime. They stay `Mutating` on purpose: validated,
+        // kernel FIB via the ADR-0061 reconciler — two of the three `Mutating`
+        // methods that touch the kernel dataplane. They stay `Mutating` on
+        // purpose: validated,
         // coordinator-serialized, persisted config-surface mutations (the
         // unicast sibling of dynamic-neighbor CRUD) that back-fill
         // already-learned routes, not operator-authored injection.

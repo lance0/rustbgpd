@@ -10,8 +10,8 @@
   "tier_counts": {
     "read": 1,
     "sensitive_read": 75,
-    "mutating": 22,
-    "operator_only": 36
+    "mutating": 21,
+    "operator_only": 37
   },
   "methods": [
     { "service": "gnmi.gNMI", "method": "Capabilities", "path": "/gnmi.gNMI/Capabilities", "tier": "sensitive_read" },
@@ -147,6 +147,6 @@
     { "service": "rustbgpd.v1.EvpnService", "method": "ListDuplicateMacQuarantines", "path": "/rustbgpd.v1.EvpnService/ListDuplicateMacQuarantines", "tier": "sensitive_read" },
     { "service": "rustbgpd.v1.EvpnService", "method": "ClearDuplicateMacQuarantine", "path": "/rustbgpd.v1.EvpnService/ClearDuplicateMacQuarantine", "tier": "mutating" },
     { "service": "rustbgpd.v1.EvpnService", "method": "SetEthernetSegmentDrain", "path": "/rustbgpd.v1.EvpnService/SetEthernetSegmentDrain", "tier": "operator_only" },
-    { "service": "rustbgpd.v1.EvpnService", "method": "ApplyEvpnRuntime", "path": "/rustbgpd.v1.EvpnService/ApplyEvpnRuntime", "tier": "mutating" }
+    { "service": "rustbgpd.v1.EvpnService", "method": "ApplyEvpnRuntime", "path": "/rustbgpd.v1.EvpnService/ApplyEvpnRuntime", "tier": "operator_only" }
   ]
 }
