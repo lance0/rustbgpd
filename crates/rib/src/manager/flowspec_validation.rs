@@ -838,13 +838,18 @@ impl RibManager {
                 .take()
                 .expect("overlapping job exists");
             let next_revision = self.flowspec_validation.next_revision();
-            if let Some(candidate) = self.flowspec_validation.candidate_mut(&job.id) {
+            // A replacement can reuse the path ID while this scan is paused.
+            // Leave its observed revision alone so dependency discovery checks it.
+            if let Some(candidate) = self.flowspec_validation.candidate_mut(&job.id)
+                && candidate.pending
+                && candidate.revision == job.revision
+            {
                 candidate.revision = next_revision;
                 candidate.observed_unicast_revision = revision;
                 candidate.retain_selected = false;
+                self.flowspec_validation.enqueue(job.id.clone());
+                self.recompute_validated_flowspec(&HashSet::from([job.id.0]));
             }
-            self.flowspec_validation.enqueue(job.id.clone());
-            self.recompute_validated_flowspec(&HashSet::from([job.id.0]));
         }
     }
 
@@ -1114,6 +1119,9 @@ mod tests {
     use crate::route::Route;
     use crate::test_support::{make_flowspec_route, make_route};
     use crate::{RibUpdate, SelectionDeferralConfig, SelectionDeferralWaiterConfig};
+
+    mod actor_replacement;
+    mod revalidation_oracle;
 
     fn path(asn: u32) -> PathAttribute {
         PathAttribute::AsPath(AsPath {
