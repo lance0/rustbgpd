@@ -594,6 +594,25 @@ fn prefix_floor_is_configurable() {
         }
         other => panic!("expected floor abort, got {other:?}"),
     }
+
+    let mut value = healthy_value();
+    value["irrdb_info"]["AS197000_bundle"]["prefixes"] = serde_yaml::from_str(
+        "- {prefix: '2a10:cc40::', length: 29, exact: true}\n- {prefix: '2a10:cc40::', length: 29}",
+    )
+    .unwrap();
+    let yaml = to_yaml(&value);
+    let mut opts = rtr_options();
+    opts.min_prefixes = 2;
+    assert!(matches!(
+        render(&yaml, &opts),
+        Err(RenderError::Implausible(_))
+    ));
+    let rendered = render(&yaml, &rtr_options()).unwrap();
+    assert_eq!(rendered.receipt["clients"][1]["prefix_set_size"], 1);
+    assert_eq!(
+        rendered.files["datasets/client-as197000-1-prefixes.list"],
+        "2a10:cc40::/29\n"
+    );
 }
 
 #[test]

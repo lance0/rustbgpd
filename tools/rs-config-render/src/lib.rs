@@ -1301,7 +1301,7 @@ struct ResolvedClient<'a> {
     add_path: bool,
     per_client_best: bool,
     gtsm: bool,
-    allow_longer_prefixes: bool,
+    prefix_members: Vec<String>,
     limit_ipv4: Option<u32>,
     limit_ipv6: Option<u32>,
     /// Effective `max_prefix.count_rejected_routes`: `true` emits the
@@ -1454,7 +1454,7 @@ fn render_inner(
         if rc.enforce_prefix {
             files.insert(
                 format!("datasets/client-{}-prefixes.list", rc.slug),
-                render_prefix_dataset(rc),
+                rc.prefix_members.join("\n") + "\n",
             );
         }
         if let Some(blackhole) = &rc.blackhole {
@@ -3127,23 +3127,7 @@ fn resolve_clients<'a>(
         let (enforce_origin, enforce_prefix) = irr_enforcement(ctx, client);
 
         let mut prefixes: Vec<&PrefixEntry> = Vec::new();
-        // A client's bundles overlap (arouteserver resolves both the
-        // AS-SET and the bare origin-ASN object); the union dedupes.
-        let mut seen_prefixes = BTreeSet::new();
         let mut origins = BTreeSet::new();
-        let mut push_prefix = |prefix: &'a PrefixEntry| {
-            let key = (
-                prefix.prefix.clone(),
-                prefix.length,
-                prefix.exact,
-                prefix.ge,
-                prefix.le,
-                prefix.max_length,
-            );
-            if seen_prefixes.insert(key) {
-                prefixes.push(prefix);
-            }
-        };
         for bundle_id in &filtering.irrdb.as_set_bundle_ids {
             let bundle = ctx.irrdb_info.get(bundle_id).ok_or_else(|| {
                 RenderError::Parse(format!(
@@ -3151,9 +3135,7 @@ fn resolve_clients<'a>(
                     client.id
                 ))
             })?;
-            for prefix in &bundle.prefixes {
-                push_prefix(prefix);
-            }
+            prefixes.extend(&bundle.prefixes);
             for asn in &bundle.asns {
                 origins.insert(asn.value().map_err(RenderError::Parse)?);
             }
@@ -3162,21 +3144,26 @@ fn resolve_clients<'a>(
         // also folds them into a synthetic bundle the loop above ingested;
         // reading the raw keys keeps a hand-authored context honest and the
         // dedupe absorbs the overlap.
-        for prefix in filtering.irrdb.white_list_pref.iter().flatten() {
-            push_prefix(prefix);
-        }
+        prefixes.extend(filtering.irrdb.white_list_pref.iter().flatten());
         for asn in filtering.irrdb.white_list_asn.iter().flatten() {
             origins.insert(asn.value().map_err(RenderError::Parse)?);
         }
 
-        if enforce_prefix && (prefixes.len() as u64) < u64::from(opts.min_prefixes) {
+        // Blackhole cover uses the original bounds, not the ordinary members.
+        let mut prefix_members = prefixes
+            .iter()
+            .map(|entry| entry.render_member(false, ctx.cfg.filtering.irrdb.allow_longer_prefixes))
+            .collect::<Vec<_>>();
+        prefix_members.sort_unstable();
+        prefix_members.dedup();
+        if enforce_prefix && (prefix_members.len() as u64) < u64::from(opts.min_prefixes) {
             implausible.push(format!(
                 "client {} (AS{}): {} IRR prefix(es) resolved, floor is {} — an empty or \
                  shrunken set means the upstream IRR answer is broken, not that the \
                  client deregistered everything",
                 client.id,
                 client.asn,
-                prefixes.len(),
+                prefix_members.len(),
                 opts.min_prefixes
             ));
         }
@@ -3256,7 +3243,7 @@ fn resolve_clients<'a>(
             add_path,
             per_client_best,
             gtsm,
-            allow_longer_prefixes: ctx.cfg.filtering.irrdb.allow_longer_prefixes,
+            prefix_members,
             limit_ipv4,
             limit_ipv6,
             count_rejected_routes: max_prefix.count_rejected_routes,
@@ -4801,17 +4788,6 @@ fn render_asn_dataset(origins: &[u32]) -> String {
         + "\n"
 }
 
-fn render_prefix_dataset(rc: &ResolvedClient<'_>) -> String {
-    let mut members = rc
-        .prefixes
-        .iter()
-        .map(|entry| entry.render_member(false, rc.allow_longer_prefixes))
-        .collect::<Vec<_>>();
-    members.sort_unstable();
-    members.dedup();
-    members.join("\n") + "\n"
-}
-
 fn render_blackhole_cover_dataset(rc: &ResolvedClient<'_>, ipv6: bool) -> String {
     let mut members = Vec::new();
     for entry in rc.prefixes.iter().filter(|entry| entry.is_ipv6() == ipv6) {
@@ -4881,7 +4857,7 @@ fn build_receipt(
             "id": rc.client.id,
             "asn": rc.client.asn,
             "ip": rc.client.ip,
-            "prefix_set_size": rc.prefixes.len(),
+            "prefix_set_size": rc.prefix_members.len(),
             "origin_set_size": rc.origins.len(),
             "white_list_routes": rc.white_list_routes.len(),
             "max_prefixes_ipv4_unicast": rc.limit_ipv4.filter(|_| !rc.count_rejected_routes),
