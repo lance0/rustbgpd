@@ -229,10 +229,13 @@ class SessionRun(Run):
             await self.connect_all(peer, restarting=kind == "up")
         elif kind == "down":
             if peer == "a":
+                source = self.sessions["rust"][peer]
+                # Without GR the oracle expects immediate withdrawal, not retention.
+                if source.caps["restart"] is None:
+                    raise ValueError("source a did not negotiate Graceful Restart with rustbgpd")
                 self.phase = "gr"
                 self.stale = self.routes[peer]
                 self.routes[peer] = {}
-                source = self.sessions["rust"][peer]
                 self.replay = [
                     ["change", peer, f, [[key, pid]], [], dict(attrs, med=300)]
                     for (f, key, pid), attrs in source.sent.items()

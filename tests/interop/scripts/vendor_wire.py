@@ -73,6 +73,7 @@ def verify(out, lan):
             else:
                 need(any(e['md5'] for e in opens), f'{src}: MD5')
         need(any(e['src'] == server and e['dst'] == peer and e.get('refresh') == 0
+                 and e['afi'] == 1 and e['safi'] == 1
                  and times['route refresh'] <= e['time'] < times['deny'] for e in events),
              f'no refresh request toward {peer}')
     for src, dst in ((server, lan + '4'), (lan + '4', server)):
@@ -92,7 +93,9 @@ def verify(out, lan):
                    and e['src'] == server and e['dst'] == lan + host and 'notification' in e]
         need(any(e['notification'] in expected for e in reasons), f'{start}: {reasons}, expected {expected}')
         print(start, [e['wire'] for e in reasons])
-        if start == 'remove':
+        if start == 'planned':
+            need(reasons[0]['wire'].startswith('0602'), f'expected plain planned shutdown: {reasons}')
+        elif start == 'remove':
             need(reasons[0]['wire'] == '06090603', f'expected Hard Reset carrying Peer De-configured: {reasons}')
     tagged = [e['attrs'] for e in events if e['src'] == server and 'attrs' in e]
     need(any(a.get(250) == [0xe0, b'vendor-stimulus'.hex()] for a in tagged), 'unknown transitive attribute')

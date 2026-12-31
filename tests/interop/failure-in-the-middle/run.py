@@ -177,8 +177,13 @@ def main():
     parser.add_argument('--seed', type=int, default=14201)
     parser.add_argument('--triples', type=int, metavar='SECONDS')
     args = parser.parse_args()
-    if args.triples and len(set(args.phases)) < 2:
-        parser.error('--triples needs at least two --phases')
+    if args.triples is not None and args.triples <= 0:
+        parser.error('--triples needs positive seconds')
+    if args.triples:
+        args.events = list(dict.fromkeys(args.events))
+        args.phases = list(dict.fromkeys(args.phases))
+        if len(args.phases) < 2:
+            parser.error('--triples needs at least two --phases')
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(args.jobs) as pool:
         library = Path(tmp) / 'fault.so'
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared', HERE / 'fault.c', '-o', library], check=True)
@@ -199,7 +204,7 @@ def main():
             if failures and not args.triples:
                 break
         print(json.dumps(dict(total=count, failures=failures, elapsed=time.monotonic() - start)), flush=True)
-        return int(bool(failures))
+        return int(not count or bool(failures))
 
 
 if __name__ == '__main__':

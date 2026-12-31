@@ -442,8 +442,7 @@ ping_burst_ok "post-handover ping burst hr -> CE (via $PE2_IP)"
 
 # Let the prober record a clean recovery segment, then measure.
 sleep 3
-stop_prober drain
-if blackout_ms=$(prober_max_gap_ms drain); then
+if stop_prober drain && blackout_ms=$(prober_max_gap_ms drain); then
     log "=================================================================="
     log " MEASURED HANDOVER BLACKOUT WINDOW: ${blackout_ms} ms"
     log "   (max consecutive ${PROBE_INTERVAL_MS}ms probes lost across the"
@@ -594,8 +593,7 @@ got=$(wait_vtep_routes_at_least 2 "$PE1_IP" ".mac == \"${CE_MAC}\"" 1 60) \
 wait_ping "hr -> CE ping reply after undrain" || true
 ping_burst_ok "post-undrain ping burst hr -> CE"
 sleep 2
-stop_prober undrain
-if repin_ms=$(prober_max_gap_ms undrain); then
+if stop_prober undrain && repin_ms=$(prober_max_gap_ms undrain); then
     log "  INFO: undrain re-pin worst gap: ${repin_ms} ms (informational; both PEs advertise the CE MAC during the revert window)"
 else
     fail "undrain prober log missing or too short; re-pin gap unmeasured"
