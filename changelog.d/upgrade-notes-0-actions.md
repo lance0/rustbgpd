@@ -382,6 +382,11 @@
 
 ##### CLI scripts
 
+- Check shell variables before calling `rbgp`. Empty values now exit 64 for
+  `--expected-runtime-snapshot-token` on `config plan` or `config rollback`,
+  `--ip` on EVPN `add-mac-ip` or `delete-mac-ip`, the `rib received` peer,
+  `--explain-peer`, `rib advertised --explain --rd` and
+  `policy compare --replace`. Omit optional flags when you mean the default.
 - With `rbgp` 0.90.4 repeat connection options on `config confirm` and
   `config abort`. Preview rollback with `rbgp config diff --history N`.
   If status shows an ID with no state, restart for recovery. Check the
