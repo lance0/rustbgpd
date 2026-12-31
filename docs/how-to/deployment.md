@@ -889,6 +889,10 @@ See the [interface-only configuration](../reference/configuration.md#interface-o
 
 ### Kernel dataplane: opt-in privilege drop-in
 
+On hosts that run `systemd-networkd`, first set `ManageForeignRoutes=no`.
+Otherwise networkd can delete the routes that rustbgpd installs. See
+[`[[fib_tables]]`](../reference/configuration.md#fib_tables).
+
 If — and only if — the config programs the kernel (`[[fib_tables]]`
 per ADR-0061, `install_blackhole_discard`, or the EVPN VTEP/IRB
 dataplane), the daemon needs `CAP_NET_ADMIN` for rtnetlink route /

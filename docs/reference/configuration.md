@@ -6944,6 +6944,30 @@ shutdown cleanup. It also defers a delete if an earlier BGP route could match
 the same request. These checks use the last kernel dump and do not serialize
 changes another writer makes to the same prefix between the dump and the write.
 
+**Hosts that run systemd-networkd.** By default, networkd removes routes it
+did not configure, and that includes the routes rustbgpd installed. It does
+so when it restarts, when an interface is reconfigured, and when a reload
+finds a changed file. rustbgpd installs the routes again, but traffic can be
+lost in between. networkd also keeps its own copy of every route: about
+370 MiB with a full IPv4 and IPv6 table in a test on Debian 13. Turn both off
+before you add a table:
+
+```ini
+# /etc/systemd/networkd.conf.d/rustbgpd.conf
+[Network]
+ManageForeignRoutes=no
+```
+
+Run `systemctl restart systemd-networkd` while rustbgpd has no routes
+installed. The default also applies to routes from
+`install_blackhole_discard`.
+
+**Start after a crash.** Installed routes stay in the kernel while the daemon
+is down. When it starts again, it removes the recorded routes before the
+neighbors have sent theirs, and installs them again as they arrive. Forwarding
+for these routes stops in between. See
+[known issues](known-issues.md).
+
 **Shutdown and table retirement.** The daemon waits up to five seconds for
 the general FIB worker. It deletes the recorded rows that a kernel dump shows,
 and reads up to two more times if a recorded row is missing. A row that no
