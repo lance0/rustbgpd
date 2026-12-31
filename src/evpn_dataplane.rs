@@ -1418,7 +1418,7 @@ fn project_intent_tables(
             .filter_map(project_type5);
         let overlay_index_t2: Vec<rustbgpd_evpn::ip_vrf::ProjectedOverlayIndexRoute> = projected
             .iter()
-            .filter_map(|route| project_overlay_index(route, instances))
+            .filter_map(|route| project_overlay_index(route, instances, &single_active_index))
             .collect();
         // A route with an ESI overlay index is refused here and counted as
         // `unsupported_esi_overlay_index`.
@@ -1621,6 +1621,7 @@ fn projected_route_is_quarantined(
 fn project_overlay_index(
     route: &ProjectedEvpnRoute,
     instances: &EvpnInstanceTable,
+    single_active: &rustbgpd_evpn::SingleActiveEligibleIndex,
 ) -> Option<rustbgpd_evpn::ip_vrf::ProjectedOverlayIndexRoute> {
     let host_ip = route.host_ip?;
     let raw_vni = route.label1.as_vni();
@@ -1635,11 +1636,19 @@ fn project_overlay_index(
     if route.next_hop == local_instance.local_vtep_ip {
         return None;
     }
+    // During mass withdrawal the retained Type 2 still names the failed PE.
+    let next_hop = if route.esi != rustbgpd_wire::EthernetSegmentIdentifier::ZERO
+        && !single_active.pair_has_ead_per_es(route.next_hop, route.esi)
+    {
+        single_active.backup_pe(vni, route.esi, route.ethernet_tag, route.next_hop)?
+    } else {
+        route.next_hop
+    };
     Some(rustbgpd_evpn::ip_vrf::ProjectedOverlayIndexRoute {
         vni,
         host_ip,
         mac: route.mac,
-        next_hop: route.next_hop,
+        next_hop,
         mobility_sequence: route.mobility_sequence,
         sticky: route.sticky,
     })
@@ -4071,13 +4080,24 @@ mod tests {
         // (10.0.0.4). MAC rows are untouched downstream — the diff
         // realizes this as one membership REPLACE per group.
         let instances = local_instance_table(100, Some("br100"));
-        let ip_vrfs = IpVrfTable::new();
+        let mut ip_vrfs = ip_vrf_table_one("blue", 5000, 5000);
+        ip_vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
+        let mut host = evpn_macip_route_with_esi(
+            100,
+            0xaa,
+            "10.0.0.2",
+            EthernetSegmentIdentifier::new([7; 10]),
+        );
+        if let EvpnRoute::MacIp(macip) = &mut host.route {
+            macip.ip = Some(ipa("192.0.2.10"));
+        }
         let esi = EthernetSegmentIdentifier::new([7; 10]);
         let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(1);
         let _responder = tokio::spawn(async move {
             if let Some(RibUpdate::QueryEvpnRoutes { reply, .. }) = rib_rx.recv().await {
                 let routes = vec![
-                    evpn_macip_route_with_esi(100, 1, "10.0.0.2", esi),
+                    host,
+                    evpn_ip_prefix_route("10.1.0.0/24", "192.0.2.10", "10.0.0.9", 5000),
                     evpn_ead_per_es_route(esi, "10.0.0.3", true),
                     evpn_ead_per_es_route(esi, "10.0.0.4", true),
                     evpn_ead_per_evi_route(esi, 0, "10.0.0.3"),
@@ -4093,8 +4113,14 @@ mod tests {
                 .unwrap();
         let entry = tables
             .remote_macs
-            .get(vni(100), mac(1))
+            .get(vni(100), mac(0xaa))
             .expect("withdrawal with survivors must swap, not flush (ADR-0083 decision 3)");
+        let (_, gateway) = tables
+            .remote_ip_prefixes
+            .for_vrf(IpVrfId::new(5000).unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(gateway.next_hop, entry.remote_vtep_ip);
         assert_eq!(
             entry.remote_vtep_ip,
             ipa("10.0.0.3"),
