@@ -411,6 +411,9 @@
   cache even for path ID 0. A new CLI against 0.90.4 can still exit 0.
   After an enhanced refresh ends or times out, treat `withdrawn` for an
   omitted path as a withdrawal, not an import policy denial.
+- Validate the entire comparison snapshot. Even with `--neighbor`,
+  malformed rows or conflicting peer ASNs elsewhere now make
+  `rbgp diff advertised` exit 2 instead of 0 or 1.
 - Treat exit 2 from `rbgp diff advertised` for LLGR-stale iBGP routes as
   incomparable. Retry after recovery. Don't expect eBGP `LOCAL_PREF` differences.
 - Regenerate `from-bmp` snapshots if a global peer shares its address
