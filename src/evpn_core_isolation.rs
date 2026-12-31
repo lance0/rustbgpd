@@ -730,7 +730,10 @@ impl Controller {
     /// not sent End-of-RIB cannot present a partial Type 4 set.
     async fn poll_rib(&mut self) -> Option<BTreeMap<String, BTreeSet<IpAddr>>> {
         let Some(snapshot) = query_es_snapshot(&self.deps.rib_tx).await else {
-            // No answer: no reading, so the planner only runs its backstops.
+            // A missed reading breaks continuous sync, even if the link scan fails.
+            if let Some(planner) = self.planner.as_mut() {
+                planner.synced_since = None;
+            }
             if self.last_sessions.take().is_some() {
                 warn!(
                     "core-isolation RIB read timed out; holding the current decision until the \

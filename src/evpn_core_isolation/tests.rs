@@ -928,7 +928,9 @@ async fn stalled_rib_is_no_reading_and_cannot_pin_an_isolation_hold() {
         start: Instant::now(),
     });
     controller.snapshot = Arc::new(snapshot("bond0", Some(esi(1))));
-    controller.last_sessions = Some(EvpnSessionsSync::default());
+    controller.planner = Some(HoldPlanner::startup(&settings(10, 180), Instant::now()));
+    controller.last_sessions = Some(core_up(true, &[]).sessions);
+    controller.plan(&[], None);
     // Hold every query unanswered.
     let rib = tokio::spawn(async move {
         let mut held = Vec::new();
@@ -946,6 +948,14 @@ async fn stalled_rib_is_no_reading_and_cannot_pin_an_isolation_hold() {
         controller.last_sessions, None,
         "a timed-out poll must not replay the last reading"
     );
+    controller.plan(&[], None);
+    tokio::time::advance(Duration::from_secs(11)).await;
+    controller.last_sessions = Some(core_up(true, &[]).sessions);
+    controller.plan(&[], None);
+    assert!(hold(controller.planner.as_ref().unwrap()));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    controller.plan(&[], None);
+    assert!(!hold(controller.planner.as_ref().unwrap()));
     drop(controller);
     rib.await.unwrap();
 
