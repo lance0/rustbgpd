@@ -50,11 +50,18 @@
   can disappear at shutdown. Check that the state disk is writable and
   has space. Stop one router at a time.
   ```sh
-  sudo rbgp prepare-restart && sudo systemctl stop rustbgpd
+  sudo -u rustbgpd rbgp prepare-restart
   ```
-- If preparation reports unfinished recovery, wait and retry. Stop within
-  the preparation window. Reconnect before peers' retention timers expire.
-  Allow time for dynamic peers to dial back.
+  If preparation fails, leave the service running. For unfinished recovery,
+  wait and retry. Read **Keeps routes** for each peer: `no` means no
+  retention. Allow time for dynamic peers to dial back. If you cannot
+  reconnect in time, verify an alternate path or cancel preparation with
+  `sudo -u rustbgpd rbgp prepare-restart --cancel`.
+- Stop within five minutes of preparation. That deadline is separate from
+  the peers' retention timers.
+  ```sh
+  sudo systemctl stop rustbgpd
+  ```
   Require `systemctl is-active rustbgpd` to print `inactive` (exit 3).
   Repeat the [offline checks](../docs/how-to/deployment.md#upgrade) before installing.
 - Give every `[[evpn_ip_vrfs]]` entry a distinct `rd`. Duplicate route
@@ -276,7 +283,8 @@
   rustbgpd --diff new.toml /etc/rustbgpd/config.toml
   rbgp config plan new.toml
   ```
-  Read both results. `--diff` exits 1 for differences or a reload refusal.
+  Read both results. `--diff` exits 1 for differences or a reload refusal
+  and 2 if either config is unreadable or invalid.
   `config plan` exits 2 for committable changes and 3 for a rejected
   transaction. A transaction refusal alone does not rule out SIGHUP.
 - If an edit conflicts with a setting that stays active until restart,
