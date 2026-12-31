@@ -934,8 +934,9 @@ def check_panel_series(panel: dict[str, Any]) -> None:
         ref = target["refId"]
         name = f"{panel['title']}/{ref}"
         expr = target["expr"]
-        for grouping in re.findall(r"\b(?:sum|topk)\s*(?:by\s*\(([^)]*)\)\s*)?\(", expr):
-            if "instance" not in {label.strip() for label in grouping.split(",")}:
+        for modifier, grouping in re.findall(r"\b(?:sum|topk)\s*(?:(by|without)\s*\(([^)]*)\)\s*)?\(", expr):
+            listed = "instance" in {label.strip() for label in grouping.split(",")}
+            if listed == (modifier == "without"):
                 raise ValueError(f"{name} aggregates away instance")
         if panel["type"] != "table" and "{{instance}}" not in target.get("legendFormat", ""):
             raise ValueError(f"{name} legend omits instance")

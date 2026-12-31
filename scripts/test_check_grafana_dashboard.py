@@ -104,6 +104,15 @@ registry.register(Box::new(ready.clone())).unwrap();
         with self.assertRaisesRegex(ValueError, "aggregates away instance"):
             CHECK.check_panel_series(panel)
 
+    def test_without_must_preserve_instance(self):
+        panel = self.evpn_panel(json.loads(CHECK.DASHBOARD.read_text()), "BFD sessions")
+        target = next(t for t in panel["targets"] if t["refId"] == "B")
+        target["expr"] = target["expr"].replace("sum by (instance, peer)", "sum without (job)")
+        CHECK.check_panel_series(panel)
+        target["expr"] = target["expr"].replace("without (job)", "without (instance)")
+        with self.assertRaisesRegex(ValueError, "aggregates away instance"):
+            CHECK.check_panel_series(panel)
+
     def test_rate_unit_on_another_target_does_not_cover_a_count_axis(self):
         panel = self.evpn_panel(self.evpn_dashboard(), "Single-active failover state")
         panel["fieldConfig"]["overrides"] = [
