@@ -851,8 +851,8 @@ impl RtrClient {
     ///
     /// A panic while connecting or running a session is handled as a lost
     /// session: the cache's validated data is retained until its expire
-    /// interval, and the client reconnects after the retry interval (or when
-    /// the held data expires sooner) and resynchronizes with a Reset Query.
+    /// interval, and the client reconnects after the retry interval and
+    /// resynchronizes with a Reset Query.
     pub async fn run(mut self) {
         self.observe_expire();
         loop {
@@ -1161,9 +1161,18 @@ impl RtrClient {
     /// VRPs and ASPAs from the merged tables and redistribute, so route
     /// validation re-runs just as it does at expiry.
     async fn handle_disconnected_session(&mut self, flush_now: bool) {
-        let now = TokioInstant::now();
-        let expired = flush_now || self.data_expires_at.is_some_and(|at| now >= at);
-        if expired {
+        // §6: expiry removes the data, but only a failed attempt restarts
+        // the retry timer. Clear an elapsed deadline before the next dial.
+        let retry_at = TokioInstant::now() + self.retry_interval;
+        if !flush_now {
+            let wake_at = self.data_expires_at.map_or(retry_at, |at| at.min(retry_at));
+            tokio::time::sleep_until(wake_at).await;
+        }
+        if flush_now
+            || self
+                .data_expires_at
+                .is_some_and(|at| TokioInstant::now() >= at)
+        {
             self.flush_data(flush_now).await;
             // Data expiry is the deliberate v2 re-probe point: with
             // nothing held there is no retention to protect, so try the
@@ -1172,20 +1181,16 @@ impl RtrClient {
             // rejection, and the epoch-less fallback path re-lands v1.
             self.negotiated_version = crate::rtr_codec::RTR_VERSION_2;
             self.v2_reprobe_at = None;
+            if TokioInstant::now() < retry_at {
+                tokio::time::sleep_until(retry_at).await;
+            }
+            return;
         }
-        // Wake at expiry if it lands inside the retry window, so retained
-        // data cannot outlive its expire interval across failed retries.
-        let sleep_for = self.data_expires_at.map_or(self.retry_interval, |at| {
-            self.retry_interval.min(at.saturating_duration_since(now))
-        });
-        tokio::time::sleep(sleep_for).await;
         // An upgrade can fail before connect or after Cache Response.
         // Rearm after the retry delay: the delay itself can be an hour.
         if self.negotiated_version == crate::rtr_codec::RTR_VERSION_2
             && self.v2_reprobe_at.is_some()
-            && self
-                .data_expires_at
-                .is_some_and(|at| TokioInstant::now() < at)
+            && self.data_expires_at.is_some()
         {
             self.select_v1_until_reprobe();
         }
@@ -1231,12 +1236,6 @@ impl RtrClient {
                 return Ok(None);
             };
             let pdu_len = pdu_len as usize;
-            // §5.1: the Length field "MUST NOT exceed 65,535 octets". An
-            // over-limit length is corrupt framing — fail now instead
-            // of buffering toward a frame that can never be legal.
-            if pdu_len > MAX_PDU_LEN {
-                return Err(RtrError::Decode(RtrDecodeError::InvalidLength));
-            }
             // IPv4 and IPv6 Prefix PDUs have fixed sizes (20 and 32
             // octets). A wrong Length field is corrupt Prefix data even
             // before its body arrives, so reuse the fatal Prefix
@@ -1255,6 +1254,11 @@ impl RtrClient {
                 if expected_prefix_len.is_some_and(|expected| pdu_len != expected) {
                     return Err(RtrError::Decode(RtrDecodeError::InvalidPrefix));
                 }
+            }
+            // Enforce the §5.1 ceiling before buffering, after classifying
+            // wrong-length Prefix PDUs so they also flush above the limit.
+            if pdu_len > MAX_PDU_LEN {
+                return Err(RtrError::Decode(RtrDecodeError::InvalidLength));
             }
             if parse_buf.len() < pdu_len {
                 return Ok(None);
@@ -6203,45 +6207,56 @@ mod tests {
     /// §5: a PDU whose Length field exceeds 65,535 octets violates a
     /// MUST NOT — corrupt framing. The client sends Error Report code 0
     /// ("Corrupt Data") with the offending frame head embedded, drops
-    /// the session without publishing, and resynchronizes on reconnect.
+    /// the session, and resynchronizes on reconnect. Only a corrupt
+    /// Prefix signals a flush, even before the first table arrives.
     #[tokio::test(start_paused = true)]
     async fn pdu_length_over_65535_is_corrupt_framing() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = updates(8);
-        let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
-        let client_handle = tokio::spawn(client.run());
+        use crate::rtr_codec::{PDU_IPV4_PREFIX, PDU_SERIAL_NOTIFY};
 
-        let (mut stream, _) = listener.accept().await.unwrap();
-        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
-        // IPv4 Prefix header claiming a 65,536-octet PDU.
-        let frame: [u8; 8] = [
-            crate::rtr_codec::RTR_VERSION_2,
-            4,
-            0,
-            0,
-            0x00,
-            0x01,
-            0x00,
-            0x00,
-        ];
-        stream.write_all(&frame).await.unwrap();
+        for pdu_type in [PDU_IPV4_PREFIX, PDU_SERIAL_NOTIFY] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (vrp_tx, mut vrp_rx) = updates(8);
+            let client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
+            let client_handle = tokio::spawn(client.run());
 
-        assert_eq!(
-            read_pdu(&mut stream).await,
-            RtrPdu::ErrorReport {
-                code: 0,
-                pdu: frame.to_vec(),
-                text: "corrupt PDU".to_string(),
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+            // The header alone claims a 65,536-octet PDU.
+            let frame: [u8; 8] = [
+                crate::rtr_codec::RTR_VERSION_2,
+                pdu_type,
+                0,
+                0,
+                0x00,
+                0x01,
+                0x00,
+                0x00,
+            ];
+            stream.write_all(&frame).await.unwrap();
+
+            assert_eq!(
+                read_pdu(&mut stream).await,
+                RtrPdu::ErrorReport {
+                    code: 0,
+                    pdu: frame.to_vec(),
+                    text: "corrupt PDU".to_string(),
+                }
+            );
+
+            let (mut stream2, _) = listener.accept().await.unwrap();
+            assert_eq!(read_pdu(&mut stream2).await, RtrPdu::ResetQuery);
+            if pdu_type == PDU_IPV4_PREFIX {
+                assert_eq!(
+                    vrp_rx.try_recv(),
+                    Ok(VrpUpdate::ServerDown { server: addr })
+                );
             }
-        );
+            assert!(vrp_rx.try_recv().is_err());
 
-        let (mut stream2, _) = listener.accept().await.unwrap();
-        assert_eq!(read_pdu(&mut stream2).await, RtrPdu::ResetQuery);
-        assert!(vrp_rx.try_recv().is_err());
-
-        client_handle.abort();
-        let _ = client_handle.await;
+            client_handle.abort();
+            let _ = client_handle.await;
+        }
     }
 
     /// §5 boundary: a PDU of exactly 65,535 octets is legal and must be
@@ -8072,6 +8087,10 @@ mod tests {
             (RTR_VERSION, PDU_IPV6_PREFIX, 31usize),
             (RTR_VERSION_2, PDU_IPV4_PREFIX, 19usize),
             (RTR_VERSION_2, PDU_IPV6_PREFIX, 31usize),
+            (RTR_VERSION, PDU_IPV4_PREFIX, 65_536),
+            (RTR_VERSION, PDU_IPV6_PREFIX, 65_536),
+            (RTR_VERSION_2, PDU_IPV4_PREFIX, 65_536),
+            (RTR_VERSION_2, PDU_IPV6_PREFIX, 65_536),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -8087,23 +8106,7 @@ mod tests {
             );
             write_pdus_version(
                 &mut stream,
-                &[
-                    RtrPdu::CacheResponse { session_id: 7 },
-                    RtrPdu::Ipv4Prefix {
-                        flags: 1,
-                        prefix_len: 24,
-                        max_len: 24,
-                        prefix: Ipv4Addr::new(203, 0, 113, 0),
-                        asn: 65001,
-                    },
-                    RtrPdu::EndOfData {
-                        session_id: 7,
-                        serial: 100,
-                        refresh: 60,
-                        retry: 0,
-                        expire: 3600,
-                    },
-                ],
+                &host_prefixes_and_end_of_data(100, &[1]),
                 version,
             )
             .await;
@@ -8132,7 +8135,10 @@ mod tests {
 
             let mut frame = vec![version, pdu_type, 0, 0];
             frame.extend_from_slice(&u32::try_from(bad_len).unwrap().to_be_bytes());
-            frame.resize(bad_len, 0xaa);
+            // An oversized length must be rejected from the header alone.
+            if bad_len <= MAX_PDU_LEN {
+                frame.resize(bad_len, 0xaa);
+            }
             // One write so the paused clock cannot advance to the
             // transaction deadline between Cache Response and the frame.
             let mut response = Vec::new();

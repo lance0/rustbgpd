@@ -168,7 +168,7 @@ Disconnect(c, s, flush) ==
                THEN [NoEpoch(t) EXCEPT !.ph = "sleep", !.timer = Retry, !.exp = Off, !.ver = 2, !.rep = Off,
                      !.lost = IF s.exp = 0 THEN IF s.excuse THEN @ ELSE "expired"
                               ELSE IF s.exp = Off \/ s.fatal THEN @ ELSE "flushed"]
-               ELSE [t EXCEPT !.ph = "sleep", !.timer = IF s.exp = 0 THEN Retry ELSE Min(Retry, s.exp)],
+               ELSE [t EXCEPT !.ph = "sleep", !.timer = Retry],
          ask |-> <<>>, keep |-> FALSE,
          msg |-> IF gone THEN <<Gone(c)>> ELSE <<>>]
 
@@ -209,9 +209,12 @@ Dial(c, s) ==
                 fresh == [gone.s EXCEPT !.ver = t.ver, !.rep = t.rep]
             IN  [Ask(Fetch(fresh, Query(fresh), FALSE)) EXCEPT !.msg = gone.msg]
         ELSE Ask(Fetch(t, Query(t), FALSE))
-Wake(s) ==
-    LET failed == s.ver = 2 /\ s.rep # Off /\ s.exp \notin {0, Off} /\ Rule("rearm-after-probe")
-    IN  Again(IF failed THEN SelectV1(s) ELSE s)
+Wake(c, s) ==
+    \* Expiry clears the epoch and rearms v2 without restarting Retry.
+    IF s.exp = 0 /\ Rule("expire-while-down")
+    THEN [Disconnect(c, s, FALSE) EXCEPT !.s.timer = s.timer]
+    ELSE LET failed == s.ver = 2 /\ s.rep # Off /\ s.exp \notin {0, Off} /\ Rule("rearm-after-probe")
+         IN  Again(IF failed THEN SelectV1(s) ELSE s)
 
 \* A new query on the same connection, or a new connection for the probe.
 Requery(s, q) == IF ProbeDue(s) THEN Again(s) ELSE Ask(Fetch(s, q, TRUE))
@@ -257,6 +260,7 @@ ClientDue(c) ==
     LET s == client[c]
     IN  \/ s.ph \in {"dial", "redial"}
         \/ s.timer = 0
+        \/ s.ph = "sleep" /\ s.exp = 0 /\ Rule("expire-while-down")
         \/ Connected(c) /\ (s.exp = 0 \/ net[c] # <<>> \/ (s.ph = "wait" /\ s.resync))
 \* The client sends to the manager and waits for room before its next step.
 \* On a connection the clocks come before the next PDU.
@@ -264,7 +268,7 @@ ClientStep(c) ==
     LET s == client[c]
         read == Connected(c) /\ s.exp # 0 /\ s.timer # 0 /\ ~(s.ph = "wait" /\ s.resync)
         r == IF s.ph \in {"dial", "redial"} THEN Dial(c, s)
-             ELSE IF s.ph = "sleep" THEN Wake(s)
+             ELSE IF s.ph = "sleep" THEN Wake(c, s)
              ELSE IF s.exp = 0 THEN End(c, s, <<"expired">>)
              ELSE IF s.ph = "wait" /\ s.resync
              THEN Stay([Void(s) EXCEPT !.resync = FALSE, !.timer = Min(@, Retry)])
