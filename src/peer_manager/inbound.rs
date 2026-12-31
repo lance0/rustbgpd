@@ -260,7 +260,7 @@ impl PeerManager {
 
 impl PeerManager {
     /// Whether the range that accepted a dynamic member still selects it for
-    /// an RFC 4724 §4.2 graceful-restart reconnect, outside a staged config
+    /// a collision or RFC 4724 §4.2 reconnect, outside a staged config
     /// transaction. Static and interface-only neighbors are always admitted
     /// here (their admission gates run separately). Resolves no
     /// configuration, so an accept checks it ahead of the accept rate.
@@ -391,6 +391,13 @@ impl PeerManager {
         restart_reconnect: bool,
     ) -> bool {
         let peer_addr = peer_key.address;
+        // A new collision socket is a new accept. Refuse it before
+        // disturbing a connection admitted while the range was present.
+        if !restart_reconnect
+            && !self.dynamic_takeover_in_range(&peer_key, Some(tcp_ao_info.is_some()))
+        {
+            return false;
+        }
         self.close_silent_candidate(&peer_key).await;
         if self
             .peers
