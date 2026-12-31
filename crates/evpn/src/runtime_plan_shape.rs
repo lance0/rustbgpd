@@ -365,6 +365,28 @@ pub fn validate_l2vni_mixed(
         redefined_instances.push((old_instance, new_instance));
     }
 
+    // A mixed step injects adds before deletes and rekeys one VNI at a time.
+    // Let the decomposer separate transfers instead of withdrawing a new IMET.
+    let imet_key = |row: &crate::EvpnInstance| (row.rd, row.ethernet_tag, row.local_vtep_ip);
+    let retiring: std::collections::HashMap<_, _> = deleted_instances
+        .iter()
+        .chain(redefined_instances.iter().map(|(old, _)| old))
+        .map(|old| (imet_key(old), old.id))
+        .collect();
+    for new in added_instances
+        .iter()
+        .chain(redefined_instances.iter().map(|(_, new)| new))
+    {
+        if let Some(old) = retiring.get(&imet_key(new))
+            && *old != new.id
+        {
+            return Err(SupportedPlanShapeError::unsupported(format!(
+                "L2VNI {} reuses the IMET key of L2VNI {old}; retire the old key first",
+                new.id
+            )));
+        }
+    }
+
     Ok(L2VniMixedChanges {
         added: added_instances,
         deleted: deleted_instances,

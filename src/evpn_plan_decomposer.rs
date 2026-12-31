@@ -1107,6 +1107,42 @@ local_vtep_ip = "10.0.0.2"
     }
 
     #[test]
+    fn decompose_imet_key_transfer() {
+        let build = |a: u32, b: u32, last: u32| {
+            with_header(&format!(
+                r#"
+[[evpn_instances]]
+vni = 100
+rd = "65000:{a}"
+route_targets = ["65000:100"]
+local_vtep_ip = "10.0.0.1"
+
+[[evpn_instances]]
+vni = {last}
+rd = "65000:{b}"
+route_targets = ["65000:{last}"]
+local_vtep_ip = "10.0.0.1"
+"#
+            ))
+        };
+        let current = build(100, 200, 200);
+        let steps = decompose(&current, &build(100, 200, 300)).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(steps[0].candidate.instances().get(vni(200)).is_none());
+        assert!(steps[0].candidate.instances().get(vni(300)).is_none());
+        assert!(steps[1].candidate.instances().get(vni(300)).is_some());
+        assert!(matches!(
+            decompose(&current, &build(200, 100, 200)),
+            Err(EvpnDecomposeError::AlreadyPrimitive)
+        ));
+        let model = model_from_toml(&current);
+        let swap = candidate_from_toml(&build(200, 100, 200));
+        assert!(
+            validate_supported_plan_shape(&model, &swap, &model.plan_candidate(&swap)).is_err()
+        );
+    }
+
+    #[test]
     fn supported_single_shape_is_already_primitive() {
         let current = with_header("");
         let candidate = with_header(
