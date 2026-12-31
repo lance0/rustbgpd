@@ -294,6 +294,37 @@ fn snapshot_with(
     Arc::new(snap)
 }
 
+#[tokio::test(start_paused = true)]
+async fn removed_binding_loses_its_peer_even_without_a_rib_reading() {
+    let mut controller = controller_with_three_members();
+    controller.receipt.clear();
+    controller.startup = false;
+    let config = |id| {
+        let mut next = snapshot("bond1", Some(esi(1)));
+        if let Some(seed) = id {
+            let mut added = snapshot("bond0", Some(esi(seed)));
+            added.bindings.get_mut("bond0").unwrap().esi_text = "auto-lacp".into();
+            next.bindings.extend(added.bindings);
+        }
+        Arc::new(next)
+    };
+    controller.apply_config(config(Some(2)));
+    let up = core_up(true, &["10.0.0.2"]);
+    controller.last_sessions = Some(up.sessions);
+    controller.plan(&[], up.peers);
+    controller.last_sessions = None;
+    for next in [config(None), config(Some(3))] {
+        controller.apply_config(next);
+        controller.plan(&[], None);
+    }
+    controller.last_sessions = Some(core_lost().sessions);
+    controller.plan(&[], None);
+    assert_eq!(
+        controller.planner.unwrap().decision("bond0"),
+        HoldDecision::Release("suppressed_no_peer")
+    );
+}
+
 /// An isolated binding whose segment identity changes on a live reload
 /// loses its latch and its hold: its members go back up through the
 /// guarded release, and it is not held again until a Type 4 is seen for
