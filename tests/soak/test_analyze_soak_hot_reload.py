@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -20,18 +21,27 @@ import hot_reload_soak as soak  # noqa: E402
 
 START, SECONDS, ROUNDS = 1_700_000_000, 14400, 16
 KINDS, FLIPPING = soak.KINDS, [o for o in soak.OPERATIONS if o not in ("dataset", "refused")]
+PAGED_JOBS = ("first_group_build", "initial_replay", "per_client_best_build",
+              "reload_build", "source_departure", "source_retirement")
+PAGED_CAUSES = (
+    "group_changed", "already_dirty", "scan_repair_limit", "cohort_lag", "change_outside_scan",
+    "missing_proof", "peer_limit", "daemon_limit", "allocation_failure", "writer_unavailable",
+    "commit_refused", "release_fanout", "forced_resync", "selection_release", "ineligible_shape",
+    "ungrouped", "replay_cap", "unpublished_table", "prefix_limit", "retained_proof",
+    "orf_pending", "proof_state", "proof_budget", "policy_evaluation", "source_changed",
+    "lag", "slot_busy", "clean_transition", "owed_row_cap", "inventory_missing",
+    "inventory_incomplete", "inventory_rejected", "rs_control_changed", "rs_control_member",
+    "dirty_proof_retired", "exact_export", "small_departure", "outbound_credit", "probe_cache_cap",
+)
 METRICS = """\
 bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_input"} 40
 bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_private"} 90
 bgp_rib_paced_fallback_total{cause="ineligible_shape",job="authoritative_cohort"} 900
-bgp_rib_paced_fallback_total{cause="lag",job="initial_replay"} 2
-bgp_rib_paced_fallback_total{cause="lag",job="first_group_build"} 0
-bgp_rib_paced_fallback_total{cause="lag",job="per_client_best_build"} 0
-bgp_rib_paced_fallback_total{cause="lag",job="reload_build"} 0
-bgp_rib_paced_fallback_total{cause="lag",job="source_departure"} 0
-bgp_rib_paced_fallback_total{cause="lag",job="source_retirement"} 0
-bgp_log_lines_dropped_total 0
-"""
+""" + "".join(
+    f'bgp_rib_paced_fallback_total{{cause="{cause}",job="{job}"}} '
+    f'{2 if job == "initial_replay" and cause == "lag" else 0}\n'
+    for job in PAGED_JOBS for cause in PAGED_CAUSES
+) + "bgp_log_lines_dropped_total 0\n"
 
 
 DAEMON_BANNER = (
@@ -277,6 +287,19 @@ class HotReloadAnalyzer(unittest.TestCase):
         self.fails(run, "paged_fallbacks")
         run.metrics = METRICS + f'{name}{{cause="overflow",job="initial_replay"}} 0\n'
         self.fails(run, "paged_fallbacks")
+        # A cause missing from every paged job is not a complete scrape.
+        run = Run()
+        run.metrics = "\n".join(
+            line for line in METRICS.splitlines() if 'cause="commit_refused"' not in line) + "\n"
+        self.fails(run, "paged_fallbacks")
+        # The roster in the analyzer must match the daemon's own list.
+        spec = importlib.util.spec_from_file_location("hot_reload_analyzer", ANALYZER)
+        analyzer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(analyzer)
+        source = (HERE.parents[1] / "crates/telemetry/src/reason_labels.rs").read_text()
+        body = source.split("\nimpl PacedFallbackCause {", 1)[1].split("\nimpl ", 1)[0]
+        labels = set(re.findall(r'Self::\w+ => "(\w+)"', body))
+        self.assertEqual(set(analyzer.PAGED_CAUSES), labels)
 
     def test_restarts_without_retained_routes(self):
         """The source with graceful restart leaves as every other source does."""

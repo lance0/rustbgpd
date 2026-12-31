@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
 import json
 import math
 from pathlib import Path
@@ -71,8 +72,20 @@ def percentile(vs: list[float], p: float) -> float:
 
 
 def safe_int(s: Optional[str]) -> Optional[int]:
-    value = safe_float(s)
-    return int(value) if value is not None and value.is_integer() else None
+    if s is None or s in ("", "NaN"):
+        return None
+    try:
+        value = Decimal(s)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not value.is_finite() or value != value.to_integral_value():
+        return None
+    try:
+        if not math.isfinite(float(value)):
+            return None
+    except (OverflowError, ValueError):
+        return None
+    return int(value)
 
 
 def safe_float(s: Optional[str]) -> Optional[float]:
@@ -385,7 +398,9 @@ def main() -> int:
     monitor_failures: list[str] = []
     plan = Path(args.csv).with_name("run.json")
     planned_count = None
-    if plan.exists():
+    if not plan.exists():
+        monitor_failures.append("monitor plan run.json missing")
+    else:
         try:
             per_tester = strict_json_loads(plan.read_text())["count_per_tester"]
             if type(per_tester) is not int or per_tester <= 0:

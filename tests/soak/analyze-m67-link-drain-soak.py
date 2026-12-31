@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
 import json
 import math
 import sys
@@ -44,8 +45,20 @@ def safe_float(value: str | None) -> float | None:
 
 
 def safe_int(value: str | None) -> int | None:
-    parsed = safe_float(value)
-    return int(parsed) if parsed is not None and parsed.is_integer() else None
+    if value is None or value in ("", "NaN", "unknown", "unreachable"):
+        return None
+    try:
+        parsed = Decimal(value)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not parsed.is_finite() or parsed != parsed.to_integral_value():
+        return None
+    try:
+        if not math.isfinite(float(parsed)):
+            return None
+    except (OverflowError, ValueError):
+        return None
+    return int(parsed)
 
 
 def linreg(xs: list[float], ys: list[float]) -> float:
