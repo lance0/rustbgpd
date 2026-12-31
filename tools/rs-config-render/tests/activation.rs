@@ -1340,6 +1340,14 @@ mod prune {
         );
         assert_eq!(plan.removed, vec![g[2].clone(), g[0].clone()]);
 
+        // New journals identify the generation even if its receipt differs.
+        let mut reused = journal.clone();
+        reused["candidate_generation_sha256"] = g[0].clone().into();
+        fs::write(&journal_path, serde_json::to_vec(&reused).unwrap()).unwrap();
+        let reused_plan = rig.prune(0, false).unwrap();
+        assert!(reused_plan.kept.contains(&kept(&g[0], &["journal"])));
+        assert_eq!(reused_plan.removed, vec![g[2].clone(), g[1].clone()]);
+
         // An unparseable journal is forensic state: refuse.
         fs::write(&journal_path, b"{not json").unwrap();
         assert!(matches!(rig.prune(0, true), Err(PruneError::Refused(_))));

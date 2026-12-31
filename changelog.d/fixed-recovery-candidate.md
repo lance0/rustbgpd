@@ -1,4 +1,4 @@
 ### Fixed
 
-- Recovery now reports an IXP Manager update only when the current generation matches
-  the candidate, including after an interrupted activation.
+- IXP Manager recovery recognizes an interrupted activation even when the candidate
+  reuses a generation rendered from differently formatted input.

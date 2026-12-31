@@ -142,9 +142,15 @@ fn read_receipt(state: &Path) -> Receipt {
     }
 }
 
-/// The generation whose render receipt a lifecycle journal names.
-fn journal_generation(state: &Path, binding: &Binding, receipt_sha256: &str) -> Option<String> {
+/// A reused generation keeps its original receipt. Only legacy journals need a receipt scan.
+fn journal_generation(state: &Path, binding: &Binding, journal: &Journal) -> Option<String> {
     let generations = state.join("generations");
+    if let Some(name) = &journal.candidate_generation_sha256 {
+        return activation::verify_candidate(&generations.join(name), binding)
+            .is_ok_and(|verified| verified.digest == *name)
+            .then(|| format!("generations/{name}"));
+    }
+    let receipt_sha256 = journal.candidate_sha256.as_deref()?;
     fs::read_dir(&generations).ok()?.find_map(|entry| {
         let name = entry.ok()?.file_name().into_string().ok()?;
         (activation::valid_digest(&name)
@@ -327,10 +333,13 @@ pub fn status(options: &StatusOptions<'_>) -> Result<Report, Error> {
     // The candidate: proven by the journal when there is one; otherwise only
     // a receipt that describes the current attempt can name it.
     let candidate = match journal {
-        Some(journal) => match &journal.candidate_sha256 {
-            None => Some("none".to_owned()),
-            Some(sha256) => journal_generation(state, binding, sha256),
-        },
+        Some(journal)
+            if journal.candidate_generation_sha256.is_none()
+                && journal.candidate_sha256.is_none() =>
+        {
+            Some("none".to_owned())
+        }
+        Some(journal) => journal_generation(state, binding, journal),
         None if receipt_matches => current.clone(),
         None => None,
     };
@@ -648,8 +657,7 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
         if journal.phase != Phase::ActivationStarted && journal.activation_outcome.is_none() {
             return Ok(false);
         }
-        let candidate = journal.candidate_sha256.as_deref()
-            .and_then(|hash| journal_generation(state, binding, hash))
+        let candidate = journal_generation(state, binding, journal)
             .ok_or(Error::Refused("candidate generation unknown; inspect status and use recover release-lock with an explicit outcome"))?;
         Ok(candidate == target)
     };

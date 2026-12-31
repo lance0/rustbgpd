@@ -1104,7 +1104,7 @@ mod unix {
         !candidate.starts_with(&state) && !state.starts_with(candidate)
     }
 
-    fn activate_inner(options: &Options<'_>) -> AResult<Status> {
+    pub(crate) fn verify_activation(options: &Options<'_>) -> AResult<Verified> {
         if options.settle < Duration::from_secs(1)
             || options.settle > Duration::from_secs(120)
             || options.rbgp_addr != options.binding.rbgp_addr
@@ -1119,7 +1119,17 @@ mod unix {
                 "state directory must be a pre-created absolute mode-0700 directory",
             ));
         }
-        let candidate = verify_candidate(options.candidate, options.binding)?;
+        verify_candidate(options.candidate, options.binding)
+    }
+
+    pub(crate) fn activate_guarded(
+        options: &Options<'_>,
+        guard: &Guard,
+        candidate: &Verified,
+    ) -> AResult<Status> {
+        if !guard.owns(options.binding) {
+            return Err(Error::Refused("host guard does not own activation binding"));
+        }
         if !disjoint(options.candidate, options.state_dir) {
             return Err(Error::Refused(
                 "candidate and state directory must not overlap; choose a separate candidate directory",
@@ -1197,7 +1207,7 @@ mod unix {
         let (generation, created) = copy_generation(
             options.candidate,
             options.state_dir,
-            &candidate,
+            candidate,
             options.binding,
         )?;
         // A refusal from here until `current` is published must leave no trace:
@@ -1461,16 +1471,10 @@ mod unix {
         }
     }
 
-    pub(crate) fn activate_guarded(options: &Options<'_>, guard: &Guard) -> AResult<Status> {
-        if !guard.owns(options.binding) {
-            return Err(Error::Refused("host guard does not own activation binding"));
-        }
-        activate_inner(options)
-    }
-
     pub fn activate(options: &Options<'_>) -> AResult<Status> {
         let guard = Guard::claim_new(options.binding).map_err(host_error)?;
-        let result = activate_guarded(options, &guard);
+        let result = verify_activation(options)
+            .and_then(|candidate| activate_guarded(options, &guard, &candidate));
         if result == Err(Error::RecoveryRequired) {
             return result;
         }
@@ -1603,5 +1607,5 @@ pub use unix::activate;
 pub(crate) use unix::{
     Activation, Comparison, Health, Republished, RuntimeDiff, activate_guarded, comparison_file,
     current_target, health_probe, normalized_toml, private, republish, runtime_diff, state_lock,
-    unique_name, valid_digest, verify_candidate, write_kept_receipt,
+    unique_name, valid_digest, verify_activation, verify_candidate, write_kept_receipt,
 };
