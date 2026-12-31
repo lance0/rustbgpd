@@ -552,7 +552,10 @@ pub async fn add(
     let response = mutation_rpc(
         "AddFlowSpec",
         MUTATION_RPC_TIMEOUT,
-        "`rbgp flowspec`",
+        &format!(
+            "`rbgp flowspec received 0.0.0.0 -a {}`",
+            output::format_family(family)
+        ),
         client.add_flow_spec(AddFlowSpecRequest {
             afi_safi: family,
             components: parsed_components,
@@ -598,7 +601,10 @@ pub async fn delete(
     let response = mutation_rpc(
         "DeleteFlowSpec",
         MUTATION_RPC_TIMEOUT,
-        "`rbgp flowspec`",
+        &format!(
+            "`rbgp flowspec received 0.0.0.0 -a {}`",
+            output::format_family(family)
+        ),
         client.delete_flow_spec(DeleteFlowSpecRequest {
             afi_safi: family,
             components: parsed_components,

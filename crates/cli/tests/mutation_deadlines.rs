@@ -107,6 +107,70 @@ fn mutations_against_a_silent_daemon_report_an_unknown_outcome() {
             &["gshut", "--all", "--yes"][..],
             &["SetGracefulShutdown", apply, "`rbgp neighbor`"][..],
         ),
+        (
+            &[
+                "rib",
+                "add",
+                "203.0.113.0/24",
+                "--next-hop",
+                "192.0.2.1",
+                "--path-id",
+                "7",
+            ][..],
+            &[
+                "AddPath",
+                apply,
+                "`rbgp rib received 0.0.0.0 --prefix 203.0.113.0/24`",
+                "path ID 7",
+            ][..],
+        ),
+        (
+            &["rib", "delete", "203.0.113.0/24", "--path-id", "7"][..],
+            &[
+                "DeletePath",
+                apply,
+                "`rbgp rib received 0.0.0.0 --prefix 203.0.113.0/24`",
+                "path ID 7",
+            ][..],
+        ),
+        (
+            &[
+                "flowspec",
+                "add",
+                "-a",
+                "l3vpn_ipv6_flowspec",
+                "--rd",
+                "64500:40",
+                "--route-target",
+                "64500:777",
+                "--match",
+                "dest=2001:db8::/48",
+                "--action",
+                "drop",
+            ][..],
+            &[
+                "AddFlowSpec",
+                apply,
+                "`rbgp flowspec received 0.0.0.0 -a l3vpn_ipv6_flowspec` ".trim_end(),
+            ][..],
+        ),
+        (
+            &[
+                "flowspec",
+                "delete",
+                "-a",
+                "l3vpn_ipv4_flowspec",
+                "--rd",
+                "64500:40",
+                "--match",
+                "dest=192.0.2.0/24",
+            ][..],
+            &[
+                "DeleteFlowSpec",
+                apply,
+                "`rbgp flowspec received 0.0.0.0 -a l3vpn_ipv4_flowspec` ".trim_end(),
+            ][..],
+        ),
         // A stopped daemon answers no `rbgp health`.
         (
             &["shutdown", "--yes"][..],
