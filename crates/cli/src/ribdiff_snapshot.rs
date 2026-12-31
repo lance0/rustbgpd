@@ -443,8 +443,7 @@ pub fn parse_snapshot(
             ));
         };
         route_records += 1;
-        // A schema type rule, checked for every record as deserialization
-        // would, before the peer filter skips unselected peers.
+        // Check schema types for every record, including unselected peers.
         if integer_ext_communities
             && let Some(CommunityIn::Str(s)) = route
                 .extended_communities
@@ -473,9 +472,6 @@ pub fn parse_snapshot(
         } else if route.nlri.is_some() || route.prefix.is_none() {
             return Err(malformed(line_no, "expected unicast prefix".into()));
         }
-        if !peer_filter.is_empty() && !peer_filter.contains(&route.peer) {
-            continue;
-        }
         let (family, nlri, peer, asn, mut route_path) =
             convert_snapshot_route(route, header.capture).map_err(|msg| malformed(line_no, msg))?;
         // The bucket is created even when the family filter drops the
@@ -494,7 +490,9 @@ pub fn parse_snapshot(
                 ),
             ));
         }
-        if !family_retained(family, family_filter) {
+        if (!peer_filter.is_empty() && !peer_filter.contains(&peer))
+            || !family_retained(family, family_filter)
+        {
             continue;
         }
         if retained >= max_routes {
@@ -520,6 +518,9 @@ pub fn parse_snapshot(
              {route_records}); refusing to compare",
             trailer.routes
         ));
+    }
+    if !peer_filter.is_empty() {
+        peers.retain(|peer, _| peer_filter.contains(peer));
     }
     Ok(SnapshotData {
         capture: header.capture,

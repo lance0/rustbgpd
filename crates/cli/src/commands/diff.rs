@@ -3672,7 +3672,7 @@ mod tests {
         let file = snapshot_file(&[
             header_line(),
             route_line("10.0.0.0/24", None),
-            other_peer,
+            other_peer.clone(),
             trailer_line(2),
         ]);
         let server = server_with_pages(vec![page(vec![live_route("10.0.0.0", 0)], "", 1)]).await;
@@ -3681,6 +3681,18 @@ mod tests {
         let (rendered, code) = run_against(&server, &filtered).await.unwrap();
         assert_eq!(code, EXIT_IN_SYNC, "output was:\n{rendered}");
         assert!(!rendered.contains("203.0.113.9"));
+
+        let conflict = snapshot_file(&[
+            header_line(),
+            route_line("10.0.0.0/24", None),
+            other_peer.replace("65099", "65098"),
+            other_peer,
+            trailer_line(3),
+        ]);
+        let mut filtered = opts(conflict.path());
+        filtered.peers = vec![PEER.to_string()];
+        let err = run_against(&server, &filtered).await.unwrap_err();
+        assert!(err.to_string().contains("conflicting ASNs"), "{err}");
 
         // Records after the trailer are malformed.
         let file = snapshot_file(&[
