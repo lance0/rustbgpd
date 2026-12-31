@@ -817,7 +817,9 @@ listen_port = 179
     fn normalized_exact_ten_mib_remains_v2_and_plus_one_is_metadata_only() {
         let dir = tempfile::tempdir().unwrap();
         let toml = crate::test_support::tier_authorized_uds_test_config(
-            &(config_toml(65001) + "\n[global.telemetry]\nlog_format = \"json\"\n"),
+            &(config_toml(65001)
+                + "\n[[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\n\
+                   families = [\"ipv6_unicast\"]\n[global.telemetry]\nlog_format = \"json\"\n"),
         );
         let mut config =
             crate::config::Config::load_toml_with_diagnostics(&toml, "boundary").unwrap();
