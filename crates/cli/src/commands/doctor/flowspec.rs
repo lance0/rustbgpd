@@ -305,10 +305,16 @@ mod tests {
         use prost::Message as _;
 
         let server = crate::test_support::spawn_mock_server(None).await;
+        let destination = crate::proto::FlowSpecComponent {
+            r#type: 1,
+            prefix: "192.0.2.0/24".into(),
+            ..Default::default()
+        };
         let list = ListFlowSpecResponse {
             routes: vec![FlowSpecRouteEntry {
                 peer_address: "0.0.0.0".into(),
                 afi_safi: AddressFamily::Ipv4Flowspec.into(),
+                components: vec![destination.clone()],
                 ..Default::default()
             }],
             ..Default::default()
@@ -320,6 +326,7 @@ mod tests {
             rules: vec![FlowSpecExportDispositions {
                 key: Some(LeasedFlowSpecKey {
                     afi_safi: AddressFamily::Ipv4Flowspec.into(),
+                    components: vec![destination],
                     ..Default::default()
                 }),
                 found: true,
@@ -345,6 +352,27 @@ mod tests {
         let page = dispositions(&connection, Duration::from_secs(5))
             .await
             .unwrap();
+        // Older daemons return the entire table for a zero page size.
+        let samples = server.state.list_flowspec_requests.lock().await;
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].page_size, 100);
+        drop(samples);
+        let request = server
+            .state
+            .last_batch_flow_spec_export
+            .lock()
+            .await
+            .take()
+            .unwrap();
+        let [key] = request.keys.as_slice() else {
+            panic!("expected the selected local rule");
+        };
+        assert_eq!(key.afi_safi, AddressFamily::Ipv4Flowspec as i32);
+        assert!(key.rd.is_empty());
+        assert_eq!(key.components.len(), 1);
+        assert_eq!(key.components[0].r#type, 1);
+        assert_eq!(key.components[0].prefix, "192.0.2.0/24");
+        assert_eq!(request.page_size, 1000);
         assert_eq!(page.rules[0].peers.len(), 1000);
         assert_eq!(page.rules[0].peers[999].detail, detail);
     }
