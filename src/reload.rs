@@ -13586,7 +13586,32 @@ tcp_ao = [
             config::pin_reload_tcp_mss(&mut new, &old);
             let plan = prepare_tcp_ao_rotation_plan(&old, &new, &TcpAoRotationStatus::default());
             assert_eq!(matches!(plan, Ok(TcpAoReloadPlan::Rotation(_))), rotates);
+            let json = config::config_diff_json_value(&diff);
+            assert_eq!(json["restart_required"]["neighbor_tcp_ao_changed"], true);
+            assert_eq!(json["reload_applied"]["neighbor_tcp_ao_changed"], rotates);
         }
+
+        let range = |keys: &str| {
+            format!(
+                "{}\n[peer_groups.ranges]\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\n\
+                 peer_group = \"ranges\"\nremote_asn = 65100\ntcp_ao = {keys}\n",
+                baseline_toml()
+            )
+        };
+        let old = load_config_from_toml("range-old", &range(&one));
+        let new = load_config_from_toml("range-new", &(range(&two) + &owner));
+        let diff = config::diff_config_with(&old, &new, tcp_ao_live_rotation_candidate);
+        let json = config::config_diff_json_value(&diff);
+        for (section, rotates) in [("reload_applied", true), ("restart_required", false)] {
+            assert_eq!(json[section]["dynamic_neighbor_tcp_ao_changed"], rotates);
+            assert_eq!(json[section]["neighbor_tcp_ao_changed"], !rotates);
+        }
+        let text = config::format_config_diff(&diff);
+        assert!(
+            text.contains("[[dynamic_neighbors]].tcp_ao rotation"),
+            "{text}"
+        );
+        assert!(!text.contains("[[neighbors]].tcp_ao rotation"), "{text}");
     }
 
     #[test]

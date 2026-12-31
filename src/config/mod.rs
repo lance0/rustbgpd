@@ -3623,6 +3623,12 @@ pub struct ConfigDiff {
     pub neighbor_tcp_ao_held: Vec<String>,
     /// The reload planner accepts the TCP-AO edits as one live rotation.
     pub tcp_ao_live_rotation: bool,
+    /// The MSS pin held back a protected static owner even though
+    /// another owner's keyring can rotate.
+    #[serde(skip)]
+    static_ao_held_by_mss: bool,
+    #[serde(skip)]
+    static_ao_rotation: bool,
     /// The post-pin candidate SIGHUP would validate failed; the reload refuses
     /// it with this message, so `--diff` must not report the edit as applied.
     pub reload_validation_error: Option<String>,
@@ -4105,6 +4111,14 @@ impl ConfigDiff {
         self.tcp_ao_live_rotation && !self.applied_by_transaction
     }
 
+    fn static_ao_rotates(&self) -> bool {
+        self.static_ao_rotation && !self.applied_by_transaction
+    }
+
+    fn static_ao_needs_restart(&self) -> bool {
+        self.static_ao_held_by_mss || (self.neighbor_tcp_ao_changed && !self.live_tcp_ao_rotation())
+    }
+
     /// Give the `tcp_ao` change of every neighbor the impact it has here.
     fn set_tcp_ao_impact(&mut self) {
         let (impact, annotation) = if self.live_tcp_ao_rotation() {
@@ -4199,8 +4213,8 @@ impl ConfigDiff {
             || self.evpn_runtime_change_class.is_restart_required()
             || self.apply_bum_enforcement_changed
             || self.blackhole_fib_discard_changed
-            || ((self.neighbor_tcp_ao_changed || self.dynamic_neighbor_tcp_ao_changed)
-                && !self.live_tcp_ao_rotation())
+            || self.static_ao_needs_restart()
+            || (self.dynamic_neighbor_tcp_ao_changed && !self.live_tcp_ao_rotation())
             || self.tcp_mss_changed
             || self.unnumbered_changed
             || self.bfd_changed
@@ -6127,7 +6141,7 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "declared_datasets_count": diff.policy.declared_datasets_count,
             "honor_graceful_shutdown_changed": diff.honor_graceful_shutdown_changed,
             "honor_blackhole_changed": diff.honor_blackhole_changed,
-            "neighbor_tcp_ao_changed": rotation && diff.neighbor_tcp_ao_changed,
+            "neighbor_tcp_ao_changed": diff.static_ao_rotates(),
             "dynamic_neighbor_tcp_ao_changed": rotation && diff.dynamic_neighbor_tcp_ao_changed,
             "dynamic_neighbors_changed": diff.dynamic_neighbors_reload_applied_changed,
             "dynamic_neighbors_bfd_changed": diff.dynamic_range_bfd_changed,
@@ -6179,7 +6193,7 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "fib_tables_requires_restart": diff.fib_tables_requires_restart,
             "apply_bum_enforcement_changed": diff.apply_bum_enforcement_changed,
             "blackhole_fib_discard_changed": diff.blackhole_fib_discard_changed,
-            "neighbor_tcp_ao_changed": !rotation && diff.neighbor_tcp_ao_changed,
+            "neighbor_tcp_ao_changed": diff.static_ao_needs_restart(),
             "dynamic_neighbor_tcp_ao_changed": !rotation && diff.dynamic_neighbor_tcp_ao_changed,
             "tcp_mss_changed": diff.tcp_mss_changed,
             "unnumbered_changed": diff.unnumbered_changed,
@@ -6429,7 +6443,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         }
         if diff.live_tcp_ao_rotation() {
             for (changed, owner) in [
-                (diff.neighbor_tcp_ao_changed, "[[neighbors]]"),
+                (diff.static_ao_rotates(), "[[neighbors]]"),
                 (
                     diff.dynamic_neighbor_tcp_ao_changed,
                     "[[dynamic_neighbors]]",
@@ -6550,7 +6564,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     if diff.blackhole_fib_discard_changed {
         restart_sections.push("BLACKHOLE FIB discard");
     }
-    if diff.neighbor_tcp_ao_changed && !diff.live_tcp_ao_rotation() {
+    if diff.static_ao_needs_restart() {
         restart_sections.push("[[neighbors]].tcp_ao");
     }
     if diff.dynamic_neighbor_tcp_ao_changed && !diff.live_tcp_ao_rotation() {
@@ -6792,6 +6806,11 @@ pub fn diff_config_running(
     // `tcp_mss_changed` keeps the raw difference.
     pin_reload_tcp_mss(&mut reload_new, old);
     let tcp_ao_live_rotation = live_rotation(old, &reload_new);
+    let tcp_mss_changed = tcp_mss_restart_required_changed(old, new);
+    let static_ao_held_by_mss = tcp_ao_live_rotation
+        && tcp_mss_changed
+        && neighbor_tcp_ao_changed
+        && neighbor_tcp_ao_restart_required_changed(new, &reload_new);
     let mut dynamic_reload_new = new.clone();
     if !tcp_ao_live_rotation {
         // `dynamic_pin_error` below reports a refusal.
@@ -6799,7 +6818,6 @@ pub fn diff_config_running(
     }
     let dynamic_neighbors_reload_applied_changed =
         dynamic_ranges_changed_apart_from_bfd(old, &dynamic_reload_new);
-    let tcp_mss_changed = tcp_mss_restart_required_changed(old, new);
     let bfd_changed = !bfd_profiles_equal(&old.bfd_profiles, &new.bfd_profiles);
     let bfd_members_changed = bfd_member_attachments_changed(old, new);
     let neighbor_tcp_ao_held = if tcp_ao_live_rotation {
@@ -6849,6 +6867,17 @@ pub fn diff_config_running(
 
     let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
         old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+
+    // diff_neighbors deliberately ignores keyring-only edits. A live
+    // rotation keeps the same owners, so compare their post-pin keys.
+    let static_ao_rotation = tcp_ao_live_rotation
+        && neighbor_tcp_ao_changed
+        && (!static_ao_held_by_mss
+            || reload_new.neighbors.iter().any(|peer| {
+                old_map
+                    .get(&neighbor_key(peer))
+                    .is_some_and(|old| old.tcp_ao != peer.tcp_ao)
+            }));
 
     let mut neighbors = NeighborDiffSummary {
         added: neighbor_diff
@@ -6966,6 +6995,8 @@ pub fn diff_config_running(
         neighbor_tcp_ao_pinned: !neighbor_tcp_ao_held.is_empty(),
         neighbor_tcp_ao_held,
         tcp_ao_live_rotation,
+        static_ao_held_by_mss,
+        static_ao_rotation,
         reload_validation_error,
         config_epoch_changed: old_epoch.effective != new_epoch.effective,
         config_epoch,
