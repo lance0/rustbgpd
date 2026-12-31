@@ -120,7 +120,10 @@ docker() {
         return 0
     fi
     if [ "${3:-}" = sh ]; then
-        [ "$prober_case" != dead_before_stop ]
+        case "$prober_case" in
+            real_*) shift 3; sh "$@" ;;
+            *) [ "$prober_case" != dead_before_stop ] ;;
+        esac
         return
     fi
     case "$prober_case" in
@@ -200,5 +203,70 @@ case "$msg" in
     *'0 replies'*) ;;
     *) echo "short prober log diagnostic: $msg" >&2; exit 1 ;;
 esac
+
+# A real exited ping is a zombie in these containers: kill succeeds for it, so
+# stop_prober must reject the zombie before signaling. A live non-ping PID is
+# not a prober either.
+prober_tmp=$(mktemp -d)
+prober_pidfile=
+prober_holder=
+live=
+cleanup_prober() {
+    [ -z "${live:-}" ] || kill "$live" 2>/dev/null || true
+    [ -z "${prober_holder:-}" ] || kill "$prober_holder" 2>/dev/null || true
+    [ -z "${prober_holder:-}" ] || wait "$prober_holder" 2>/dev/null || true
+    [ -z "${prober_pidfile:-}" ] || rm -f "$prober_pidfile"
+    [ -z "${prober_tmp:-}" ] || rm -rf "$prober_tmp"
+}
+trap cleanup_prober EXIT
+cp "$(type -P sleep)" "$prober_tmp/ping"
+PROBER_PREFIX="test-wait-helper-$$"
+prober_pidfile="/tmp/${PROBER_PREFIX}-prober-zombie.pid"
+cat >"$prober_tmp/zombie.py" <<'PY'
+import os
+import sys
+import time
+
+pid = os.fork()
+if pid == 0:
+    os.execv(sys.argv[2], [sys.argv[2], "0"])
+with open(sys.argv[1], "w") as handle:
+    handle.write(str(pid))
+time.sleep(30)
+PY
+python3 "$prober_tmp/zombie.py" "$prober_pidfile" "$prober_tmp/ping" &
+prober_holder=$!
+zpid=
+for _ in $(seq 1 200); do
+    if [ -s "$prober_pidfile" ]; then
+        zpid=$(cat "$prober_pidfile")
+        if [ -r "/proc/$zpid/stat" ] &&
+            [ "$(awk '{print $3}' "/proc/$zpid/stat" 2>/dev/null)" = Z ]; then
+            break
+        fi
+    fi
+    "$(type -P sleep)" 0.05
+done
+[ -n "${zpid:-}" ]
+[ "$(awk '{print $3}' "/proc/$zpid/stat")" = Z ]
+[ "$(cat "/proc/$zpid/comm")" = ping ]
+prober_case=real_zombie
+if stop_prober zombie; then
+    echo 'accepted a zombie ping PID' >&2
+    exit 1
+fi
+"$(type -P sleep)" 30 &
+live=$!
+printf '%s\n' "$live" >"$prober_pidfile"
+prober_case=real_live
+if stop_prober zombie; then
+    echo 'accepted a live non-ping PID' >&2
+    exit 1
+fi
+kill -0 "$live"
+kill "$live" 2>/dev/null || true
+wait "$live" 2>/dev/null || true
+live=
+PROBER_PREFIX=prober
 
 echo 'shared wait helper: PASS'
