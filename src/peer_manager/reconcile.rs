@@ -729,17 +729,23 @@ impl PeerManager {
                     }),
             )
             .collect();
+        let mut rebuild = BTreeSet::new();
         for neighbor in &candidate.neighbors {
             if fresh_targets.contains(&(neighbor.address.as_str(), neighbor.interface.as_deref())) {
-                candidate
+                let resolved = candidate
                     .resolve_transaction_neighbor(neighbor, restore)
                     .map_err(|error| {
                         RuntimeConfigTransactionPlanError::InvalidCandidate(error.to_string())
                     })?;
+                let transport = resolved.transport_config;
+                rebuild.insert(rustbgpd_rib::PeerEndpoint::new(
+                    transport.remote_addr.ip(),
+                    transport.peer_interface.as_deref(),
+                ));
             }
         }
         let update_group_impact = self
-            .plan_update_group_impact(candidate, live_snapshot)
+            .plan_update_group_impact(candidate, live_snapshot, &rebuild)
             .map_err(|error| match error {
                 super::update_group_plan::UpdateGroupImpactPlanError::InvalidCandidate(message) => {
                     RuntimeConfigTransactionPlanError::InvalidCandidate(message)

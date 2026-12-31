@@ -1075,6 +1075,72 @@ fn generation_peer_up(
     (update, outbound_rx)
 }
 
+#[tokio::test]
+async fn transaction_rebuild_of_one_group_drops_only_its_negotiation() {
+    let current = load_test_config(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[peer_groups.changing]
+hold_time = 90
+families = ["ipv4_unicast"]
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+peer_group = "changing"
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+families = ["ipv4_unicast"]
+"#,
+    );
+    let mut h = GenerationHarness::new(&current);
+    h.rib.abort();
+    let (tx, rx) = mpsc::channel(16);
+    h.mgr.rib_tx = tx;
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, mpsc::channel(1).1, None, None, h.mgr.metrics.clone())
+            .run(),
+    );
+    let mut outbound = Vec::new();
+    for (key, member) in &h.mgr.peers {
+        let (up, out) = generation_peer_up(
+            h.mgr.rib_peer_of(key),
+            member.session_id(),
+            member.export_policy.clone(),
+        );
+        h.mgr.rib_tx.send(up).await.unwrap();
+        outbound.push(out);
+    }
+    let mut next = current;
+    next.peer_groups.get_mut("changing").unwrap().hold_time = Some(45);
+    let plan = h
+        .mgr
+        .plan_config_transaction(&toml::to_string_pretty(&next).unwrap(), None, true)
+        .await
+        .unwrap();
+    rib.abort();
+    let _ = rib.await;
+    h.shutdown().await;
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+    );
+    let impact = plan.update_group_impact;
+    assert_eq!(impact.entries.len(), 2);
+    assert_eq!(
+        impact.entries[0].reason,
+        "indeterminate_session_negotiation"
+    );
+    assert_eq!(impact.entries[1].transition, "no_op");
+    assert_eq!(impact.rollup.indeterminate, 1);
+    assert_eq!(impact.rollup.local_resyncs, 0);
+    assert_eq!(impact.capacity_class, "unknown");
+}
+
 /// The export chain the RIB has installed for `peer`'s outbound registration.
 async fn rib_installed_export_chain(
     rib_tx: &mpsc::Sender<RibUpdate>,
