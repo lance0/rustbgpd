@@ -1324,7 +1324,7 @@ impl<'a> Refs<'a> {
         for test in &file.tests {
             for call in test.expects.iter().flat_map(|expect| &expect.calls) {
                 refs.policies.insert(&call.policy.node);
-                refs.call_args(&call.args);
+                refs.call_args(&call.policy.node, &call.args);
             }
         }
         refs
@@ -1335,7 +1335,7 @@ impl<'a> Refs<'a> {
             match stmt {
                 Stmt::Call(call) => {
                     self.policies.insert(&call.policy.node);
-                    self.call_args(&call.args);
+                    self.call_args(&call.policy.node, &call.args);
                 }
                 Stmt::If(if_stmt) => {
                     for branch in &if_stmt.branches {
@@ -1363,9 +1363,14 @@ impl<'a> Refs<'a> {
 
     /// A set passed as an argument counts as a use. (A configured chain's
     /// arguments are not visible here, like its policy references.)
-    fn call_args(&mut self, args: &'a [Spanned<CallArg>]) {
-        for arg in args {
-            if let CallArg::Name(name) = &arg.node {
+    fn call_args(&mut self, policy: &str, args: &'a [Spanned<CallArg>]) {
+        let Some(callee) = self.file.policy(policy) else {
+            return;
+        };
+        for (arg, ty) in args.iter().zip(&callee.param_types) {
+            if ty.set_kind().is_some()
+                && let CallArg::Name(name) = &arg.node
+            {
                 self.sets.insert(name);
             }
         }
@@ -1425,7 +1430,7 @@ impl<'a> Refs<'a> {
             }
             Expr::Apply { policy, args, .. } => {
                 self.policies.insert(&policy.node);
-                self.call_args(args);
+                self.call_args(&policy.node, args);
             }
             Expr::Cmp { .. }
             | Expr::Has { .. }

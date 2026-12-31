@@ -9342,6 +9342,34 @@ test t {
     }
 
     #[test]
+    fn forwarding_a_scalar_does_not_use_a_set_of_the_same_name() {
+        for (declaration, kind) in [
+            ("asn-set n { 64500 }", LintKind::UnusedSet),
+            ("dataset asn-set n", LintKind::UnusedDataset),
+        ] {
+            for call in ["apply q(n)", "if apply(q(n)) { accept }"] {
+                let report = coverage_of(&format!(
+                    "{declaration}\n\
+                     policy q(x: u32) {{ term t {{ if route.med == x {{ accept }} }} }}\n\
+                     policy p(n: u32) {{ term t {{ {call} }} }}"
+                ));
+                assert!(report.lints.iter().any(|lint| lint.kind == kind), "{call}");
+            }
+        }
+        let report = coverage_of(
+            "asn-set n { 64500 }\n\
+             policy q(s: asn-set) { term t { if peer.asn in s { accept } } }\n\
+             policy p { term t { apply q(n) } }",
+        );
+        assert!(
+            !report
+                .lints
+                .iter()
+                .any(|lint| lint.kind == LintKind::UnusedSet)
+        );
+    }
+
+    #[test]
     fn unused_definition_lints() {
         let cov = coverage_of(
             "
