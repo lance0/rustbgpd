@@ -2424,7 +2424,7 @@ impl Config {
     /// - Each IP-VRF entry's own field constraints (delegates to
     ///   `parse_evpn_ip_vrf`).
     /// - Uniqueness of `name` and `vni` across the table (delegated to
-    ///   [`IpVrfTable::insert`]).
+    ///   [`IpVrfTable::insert`]), and unique route distinguishers.
     /// - No L3VNI collides with any L2VNI in `[[evpn_instances]]` —
     ///   the wire VNI space is shared, so reusing a number across L2
     ///   and L3 would create wire ambiguity.
@@ -2441,6 +2441,7 @@ impl Config {
         // Pre-compute the L2VNI set so we can reject any L3VNI that
         // collides with one.
         let l2_vnis: BTreeSet<u32> = self.evpn_instances.iter().map(|c| c.vni).collect();
+        let mut rds = HashSet::with_capacity(self.evpn_ip_vrfs.len());
         for cfg in &self.evpn_ip_vrfs {
             let vrf = parse_evpn_ip_vrf(cfg, self.global.asn)?;
             if l2_vnis.contains(&vrf.id.as_u32()) {
@@ -2453,11 +2454,20 @@ impl Config {
                     ),
                 });
             }
+            let rd = vrf.rd;
             table
                 .insert(vrf)
                 .map_err(|e| ConfigError::InvalidEvpnIpVrf {
                     reason: e.to_string(),
                 })?;
+            if !rds.insert(rd) {
+                return Err(ConfigError::InvalidEvpnIpVrf {
+                    reason: format!(
+                        "evpn_ip_vrfs[{}]: duplicate route distinguisher {}",
+                        cfg.name, cfg.rd
+                    ),
+                });
+            }
         }
         // Validate L2→L3 bindings + record references.
         for inst in &self.evpn_instances {

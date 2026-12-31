@@ -57,6 +57,9 @@
   Allow time for dynamic peers to dial back.
   Require `systemctl is-active rustbgpd` to print `inactive` (exit 3).
   Repeat the [offline checks](../docs/how-to/deployment.md#upgrade) before installing.
+- Give every `[[evpn_ip_vrfs]]` entry a distinct `rd`. Duplicate route
+  distinguishers now fail `--check`, startup, reload planning and
+  `ApplyEvpnRuntime`.
 - On EVPN Linux dataplane hosts, check that L3 neighbor rows show `proto bgp`
   before restarting. A temporary IPv6 MTU drop on 0.90.4 could leave them
   without the stamp, and a restart then skips them. The new daemon retries the stamp
