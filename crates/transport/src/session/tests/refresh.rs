@@ -1324,3 +1324,209 @@ async fn parked_processing_runs_no_refresh_expiry() {
     );
     assert!(session.refresh_accounting_has_window((Afi::Ipv4, Safi::Unicast)));
 }
+
+fn refresh_explain_policy(
+    kept: Ipv4Prefix,
+    omitted: Ipv4Prefix,
+    denied: Ipv4Prefix,
+) -> PolicyChain {
+    let statement =
+        |prefix: Ipv4Prefix, action: PolicyAction, local_pref: Option<u32>| -> PolicyStatement {
+            PolicyStatement {
+                prefix: Some(Prefix::V4(prefix)),
+                ge: None,
+                le: None,
+                action,
+                match_community: vec![],
+                match_as_path: None,
+                match_neighbor_set: None,
+                match_route_type: None,
+                match_evpn_route_type: None,
+                match_rpki_validation: None,
+                match_aspa_validation: None,
+                match_as_path_length_ge: None,
+                match_as_path_length_le: None,
+                match_local_pref_ge: None,
+                match_local_pref_le: None,
+                match_med_ge: None,
+                match_med_le: None,
+                match_next_hop: None,
+                modifications: RouteModifications {
+                    set_local_pref: local_pref,
+                    ..RouteModifications::default()
+                },
+            }
+        };
+    PolicyChain::new(vec![Policy {
+        entries: vec![
+            statement(denied, PolicyAction::Deny, None),
+            statement(kept, PolicyAction::Permit, Some(200)),
+            statement(omitted, PolicyAction::Permit, Some(200)),
+        ],
+        default_action: PolicyAction::Permit,
+    }])
+}
+
+fn refresh_explain_session(add_path: bool) -> (PeerSession, mpsc::Receiver<RibUpdate>) {
+    let (kept, omitted, denied) = refresh_explain_prefixes();
+    let mut peer_config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.connect_retry_secs = 30;
+    peer_config.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    peer_config.gr_restart_time = 120;
+    let mut config = TransportConfig::new(peer_config, "10.0.0.2:179".parse().unwrap());
+    config.explain_enabled = true;
+    let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let mut session = PeerSession::new(
+        config,
+        BgpMetrics::new(),
+        cmd_rx,
+        rib_tx,
+        Some(refresh_explain_policy(kept, omitted, denied)),
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast)];
+    negotiated.peer_route_refresh = true;
+    negotiated.peer_enhanced_route_refresh = true;
+    if add_path {
+        negotiated
+            .add_path_families
+            .insert((Afi::Ipv4, Safi::Unicast), AddPathMode::Both);
+    }
+    install_test_negotiated_session(&mut session, negotiated);
+    enter_test_fsm_established(&mut session);
+    (session, rib_rx)
+}
+
+fn refresh_explain_prefixes() -> (Ipv4Prefix, Ipv4Prefix, Ipv4Prefix) {
+    (
+        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
+        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 101, 0), 24),
+        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 102, 0), 24),
+    )
+}
+
+fn cached_refresh_decision(
+    session: &PeerSession,
+    prefix: Ipv4Prefix,
+    path_id: u32,
+) -> super::import_decision_cache::CachedDecision {
+    use super::import_decision_cache::{ImportDecisionKey, LookupResult};
+    let key = ImportDecisionKey {
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        prefix: Prefix::V4(prefix),
+        path_id,
+    };
+    match session
+        .import_decision_cache
+        .lookup(&key, session.import_policy_generation)
+    {
+        LookupResult::Hit(decision) => decision,
+        other => panic!("expected Hit for {prefix} path_id {path_id}, got {other:?}"),
+    }
+}
+
+async fn assert_refresh_sweep_marks_omitted_withdrawn(add_path: bool, timed_out: bool) {
+    use super::import_decision_cache::CachedOutcome;
+    let (kept, omitted, denied) = refresh_explain_prefixes();
+    let (kept_id, omitted_id, denied_id) = if add_path { (1, 2, 3) } else { (0, 0, 0) };
+    let (mut session, mut rib_rx) = refresh_explain_session(add_path);
+    for (prefix, path_id) in [(kept, kept_id), (omitted, omitted_id), (denied, denied_id)] {
+        session
+            .process_update(ipv4_announce(prefix, path_id, add_path))
+            .await;
+    }
+    let omitted_live = cached_refresh_decision(&session, omitted, omitted_id);
+    assert_eq!(omitted_live.outcome, CachedOutcome::Permit);
+    assert_eq!(omitted_live.modifications.set_local_pref, Some(200));
+    assert!(
+        omitted_live.policy_context.as_path.is_some(),
+        "the live entry carries its policy context"
+    );
+    while rib_rx.try_recv().is_ok() {}
+
+    buffer_route_refresh(
+        &mut session,
+        Afi::Ipv4,
+        Safi::Unicast,
+        RouteRefreshSubtype::BoRR,
+    );
+    session.process_read_buffer().await;
+    assert!(matches!(
+        rib_rx.try_recv(),
+        Ok(RibUpdate::BeginRouteRefresh { .. })
+    ));
+    session
+        .process_update(ipv4_announce(kept, kept_id, add_path))
+        .await;
+    assert!(matches!(
+        rib_rx.try_recv(),
+        Ok(RibUpdate::RoutesReceived { .. })
+    ));
+    if timed_out {
+        tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+        session.expire_refresh_accounting_windows().unwrap();
+        assert!(matches!(
+            rib_rx.try_recv(),
+            Ok(RibUpdate::RouteRefreshTimeout { .. })
+        ));
+    } else {
+        buffer_route_refresh(
+            &mut session,
+            Afi::Ipv4,
+            Safi::Unicast,
+            RouteRefreshSubtype::EoRR,
+        );
+        session.process_read_buffer().await;
+        assert!(matches!(
+            rib_rx.try_recv(),
+            Ok(RibUpdate::EndRouteRefresh { .. })
+        ));
+    }
+
+    let omitted_swept = cached_refresh_decision(&session, omitted, omitted_id);
+    assert_eq!(omitted_swept.outcome, CachedOutcome::Withdrawn);
+    assert_eq!(omitted_swept.modifications.set_local_pref, None);
+    assert!(omitted_swept.policy_context.as_path.is_none());
+    assert_eq!(
+        cached_refresh_decision(&session, kept, kept_id).outcome,
+        CachedOutcome::Permit
+    );
+    assert_eq!(
+        cached_refresh_decision(&session, denied, denied_id).outcome,
+        CachedOutcome::Deny
+    );
+
+    session
+        .process_update(ipv4_announce(omitted, omitted_id, add_path))
+        .await;
+    let omitted_again = cached_refresh_decision(&session, omitted, omitted_id);
+    assert_eq!(omitted_again.outcome, CachedOutcome::Permit);
+    assert_eq!(omitted_again.modifications.set_local_pref, Some(200));
+}
+
+#[tokio::test]
+async fn plain_refresh_end_marker_marks_omitted_explain_withdrawn() {
+    assert_refresh_sweep_marks_omitted_withdrawn(false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_refresh_timeout_marks_omitted_explain_withdrawn() {
+    assert_refresh_sweep_marks_omitted_withdrawn(false, true).await;
+}
+
+#[tokio::test]
+async fn add_path_refresh_end_marker_marks_omitted_explain_withdrawn() {
+    assert_refresh_sweep_marks_omitted_withdrawn(true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn add_path_refresh_timeout_marks_omitted_explain_withdrawn() {
+    assert_refresh_sweep_marks_omitted_withdrawn(true, true).await;
+}

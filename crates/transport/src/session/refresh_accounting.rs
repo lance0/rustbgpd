@@ -515,11 +515,29 @@ impl PeerSession {
             RefreshStaleIdentities::UnicastPlain(keys) => {
                 for prefix in keys {
                     self.forget_known_plain(prefix);
+                    if self.import_explain_enabled {
+                        self.import_decision_cache
+                            .mark_withdrawn(&ImportDecisionKey {
+                                afi: super::prefix_afi(prefix),
+                                safi: Safi::Unicast,
+                                prefix,
+                                path_id: 0,
+                            });
+                    }
                 }
             }
             RefreshStaleIdentities::UnicastAddPath(keys) => {
                 for (prefix, path_id) in keys {
                     self.forget_known_add_path(prefix, path_id);
+                    if self.import_explain_enabled {
+                        self.import_decision_cache
+                            .mark_withdrawn(&ImportDecisionKey {
+                                afi: super::prefix_afi(prefix),
+                                safi: Safi::Unicast,
+                                prefix,
+                                path_id,
+                            });
+                    }
                 }
             }
             RefreshStaleIdentities::FlowSpec(keys) => {
