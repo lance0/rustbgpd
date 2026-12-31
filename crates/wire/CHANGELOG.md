@@ -5,6 +5,12 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.31.0 - Unreleased
 
+- **Decode behavior:** `MP_REACH_NLRI` for global and VPN `FlowSpec` ignores
+  the next-hop field and accepts any length that fits the attribute
+  (RFC 8955 §4, erratum 7654). Before, a nonzero length failed decoding and
+  reset the session. The older "redirect to next hop" draft form carries its
+  address in this field, so that address is not retained. Export still writes
+  length 0.
 - Upgrade `rustbgpd-fsm` to 0.18 and `rustbgpd-rpki` to 0.13 if your
   application exchanges wire types with those crates. The types that
   they exchange did not change.

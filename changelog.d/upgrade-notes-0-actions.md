@@ -206,6 +206,10 @@
 ##### FlowSpec controllers
 
 - Keep desired rules outside the daemon for replay.
+- Check for the older “redirect to next hop” draft before upgrading.
+  For global and VPN FlowSpec, rustbgpd ignores the address in
+  `MP_REACH_NLRI` and sends an empty next-hop field. Do not rely on
+  that field to carry a redirect through the daemon.
 - `ListFlowSpecRoutes` now returns the first 100 rows at most when you omit
   `page_size` or send zero, so follow `next_page_token` until it is empty.
   On `ABORTED`, discard the partial result and restart. After a daemon

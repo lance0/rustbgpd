@@ -4384,9 +4384,12 @@ families = ["ipv4_unicast", "ipv6_unicast", "ipv4_flowspec", "ipv6_flowspec"]
 local_ipv6_nexthop = "2001:db8::1"  # IPv6 unicast export over IPv4
 ```
 
-FlowSpec rules have no next-hop (NH length = 0 in MP_REACH_NLRI). Traffic
-actions (rate-limit, redirect, DSCP mark) are encoded as extended communities
-per RFC 8955 section 7.
+FlowSpec rules have no next-hop on export (NH length = 0 in MP_REACH_NLRI).
+On receipt, rustbgpd ignores any next-hop field that fits inside the
+attribute (RFC 8955 §4, erratum 7654). The older "redirect to next hop"
+draft carries its address in this field, so rustbgpd does not retain it.
+Traffic actions (rate-limit, redirect, DSCP mark) are
+encoded as extended communities per RFC 8955 section 7.
 
 FlowSpec routes are injected and queried via the gRPC API:
 
@@ -6120,7 +6123,8 @@ before matching. Neither the numeric comparison nor
 `match_next_hop` is exact IP equality against the route's resolved next hop.
 It applies to every family whose routes carry a next hop, such as EVPN, not only
 to unicast. FlowSpec routes do not expose a policy-matchable next hop because
-FlowSpec `MP_REACH_NLRI` carries NH length 0.
+FlowSpec `MP_REACH_NLRI` carries NH length 0 on export and a received next-hop
+field is ignored.
 
 ```toml
 [[policy.definitions.ixp-export.statements]]

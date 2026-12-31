@@ -351,14 +351,22 @@ fn malformed_second_nlri_does_not_misframe_the_first() {
 }
 
 #[test]
-fn non_zero_next_hop_length_is_refused() {
+fn non_zero_next_hop_length_is_ignored() {
+    let rules = vec![VpnFlowSpecRule {
+        rd: RouteDistinguisher([0, 0, 0xfb, 0xf4, 0, 0, 0, 0x28]),
+        rule: rule(),
+    }];
+    let mut nlri_bytes = Vec::new();
+    try_encode_vpn_flowspec_nlri_for_afi(&rules, &mut nlri_bytes, Afi::Ipv4).unwrap();
     let mut reach = vec![0x00, 0x01, 0x86, 0x04, 192, 0, 2, 1, 0x00];
-    reach.extend(nlri([0, 0, 0xfb, 0xf4, 0, 0, 0, 0x28]));
-    let detail = malformed_detail(decode(&attr(14, &reach)).unwrap_err());
-    assert!(
-        detail.contains("next-hop length 4 (expected 0)"),
-        "{detail}"
-    );
+    reach.extend_from_slice(&nlri_bytes);
+    let decoded = decode(&attr(14, &reach)).unwrap();
+    let [PathAttribute::MpReachNlri(mp)] = decoded.as_slice() else {
+        panic!("expected one MpReachNlri, got {decoded:?}");
+    };
+    assert_eq!(mp.next_hop, std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(mp.link_local_next_hop, None);
+    assert_eq!(mp.vpn_flowspec_announced, rules);
 }
 
 #[test]
@@ -708,8 +716,16 @@ fn ipv6_malformed_prefixes_and_fragments_fail_the_whole_nlri_list() {
     ] {
         assert!(decode_vpn_flowspec_nlri_for_afi(&bad, Afi::Ipv6).is_err());
     }
-    let reach = [vec![0, 2, 134, 4, 192, 0, 2, 1, 0], good].concat();
-    assert!(malformed_detail(decode(&attr(14, &reach)).unwrap_err()).contains("expected 0"));
+    let reach = [vec![0, 2, 134, 4, 192, 0, 2, 1, 0], good.clone()].concat();
+    let decoded = decode(&attr(14, &reach)).unwrap();
+    let [PathAttribute::MpReachNlri(mp)] = decoded.as_slice() else {
+        panic!("expected one MpReachNlri, got {decoded:?}");
+    };
+    assert_eq!(mp.next_hop, std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(
+        mp.vpn_flowspec_announced,
+        decode_vpn_flowspec_nlri_for_afi(&good, Afi::Ipv6).unwrap()
+    );
 }
 
 #[test]
