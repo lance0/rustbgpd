@@ -66,10 +66,17 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   - `MpReachNlri::link_local_next_hop` is outside `fe80::/10`. The field is
     `MP_REACH link-local next hop`. The check covers every family, including
     those that send no second next hop.
+  - A unicast NLRI prefix's family differs from the MP AFI. The field is
+    `MP NLRI family`.
+  - `MP_REACH_NLRI` carries an IPv4 next hop under an IPv6 AFI for unicast,
+    labeled-unicast, VPN, or RTC (`MP_REACH next hop`), or sets a second
+    link-local next hop that the selected family or primary next hop does not
+    send (`MP_REACH link-local next hop`).
 
-  Before, a release build could write these values to the wire. Use `None` or
-  a link-local address for the second next hop. Use `try_build` for unchecked
-  input: `UpdateMessage::build` panics in both cases, in release builds too.
+  Before, a release build could write these values to the wire or drop the
+  second next hop. Use `None` or a link-local address for the second next hop.
+  Use `try_build` for unchecked input: `UpdateMessage::build` panics in these
+  cases, in release builds too.
 - **Breaking (encode behavior):** `encode_optional_parameters` rejects
   capabilities that total 254 or 255 bytes. With the 2-byte parameter header
   they do not fit the one-octet OPEN length. `OpenMessage::encode` already used

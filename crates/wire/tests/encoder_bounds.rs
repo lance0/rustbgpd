@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use bytes::Bytes;
 use rustbgpd_wire::attribute::encode_path_attributes;
+use rustbgpd_wire::bgpls::{BgpLsNlri, BgpLsNlriType};
 use rustbgpd_wire::constants::attr_flags;
 use rustbgpd_wire::flowspec::{
     Ipv6PrefixOffset, try_encode_flowspec_nlri, try_encode_vpn_flowspec_nlri_for_afi,
@@ -653,4 +654,157 @@ fn partial_output_is_truncated_on_error_for_attrs_evpn_and_orf() {
     let mut orf_buf = vec![0xAB, 0xCD];
     assert!(encode_route_refresh_orf(&payload, &mut orf_buf).is_err());
     assert_eq!(orf_buf, vec![0xAB, 0xCD]);
+}
+
+#[test]
+fn mp_unicast_encoders_reject_prefix_family_mismatch() {
+    let v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8));
+    let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
+    let cases = [
+        (Afi::Ipv6, IpAddr::V6("2001:db8::1".parse().unwrap()), v4),
+        (Afi::Ipv4, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), v6),
+    ];
+    for (afi, next_hop, prefix) in cases {
+        let entry = NlriEntry { path_id: 1, prefix };
+        let reach = MpReachNlri::unicast(afi, next_hop, vec![entry]);
+        let unreach = MpUnreachNlri::unicast(afi, vec![entry]);
+        for attr in [
+            PathAttribute::MpReachNlri(Box::new(reach)),
+            PathAttribute::MpUnreachNlri(Box::new(unreach)),
+        ] {
+            let attrs = [attr];
+            let mut buf = vec![0x5a];
+            let error = encode_path_attributes(&attrs, &mut buf, true, false).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    EncodeError::ValueOutOfRange {
+                        field: "MP NLRI family",
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(buf, [0x5a]);
+        }
+    }
+}
+
+#[test]
+fn mp_reach_two_next_hop_vpnv6_and_bgpls_bytes_are_unchanged() {
+    let global: Ipv6Addr = "2001:db8::7".parse().unwrap();
+    let local: Ipv6Addr = "fe80::9".parse().unwrap();
+    let rd = RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 1]);
+    let vpn = VpnNlri {
+        labels: vec![MplsLabelEntry::try_new(100, 0, true).unwrap()],
+        route_distinguisher: rd,
+        prefix: VpnPrefix::V6 {
+            addr: "2001:db8:100::".parse().unwrap(),
+            len: 48,
+        },
+    };
+    let mut vpn_reach = empty_mp_reach(Afi::Ipv6, Safi::MplsVpn, IpAddr::V6(global));
+    vpn_reach.link_local_next_hop = Some(local);
+    vpn_reach.vpn_announced = vec![VpnNlriEntry {
+        path_id: 0,
+        nlri: vpn,
+    }];
+    let mut vpn_actual = Vec::new();
+    encode_path_attributes(
+        &[PathAttribute::MpReachNlri(Box::new(vpn_reach))],
+        &mut vpn_actual,
+        true,
+        false,
+    )
+    .unwrap();
+    let vpn_before: Vec<u8> = vec![
+        0x80, 0x0e, 0x47, 0x00, 0x02, 0x80, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x88, 0x00, 0x06, 0x41,
+        0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, 0xb8, 0x01, 0x00,
+    ];
+    assert_eq!(
+        vpn_actual, vpn_before,
+        "VPNv6 two-next-hop encoding changed"
+    );
+
+    let route = BgpLsNlri::try_new(
+        BgpLsNlriType::Node,
+        None,
+        Bytes::from_static(&[
+            2, 0, 0, 0, 0, 0, 0, 0, 42, // IS-IS L2, identifier
+            0, 1, 0, 1, 0xAA, // one descriptor TLV
+        ]),
+    )
+    .unwrap();
+    let mut ls_reach = empty_mp_reach(Afi::BgpLs, Safi::BgpLs, IpAddr::V6(global));
+    ls_reach.link_local_next_hop = Some(local);
+    ls_reach.bgpls_announced = vec![route];
+    let mut ls_actual = Vec::new();
+    encode_path_attributes(
+        &[PathAttribute::MpReachNlri(Box::new(ls_reach))],
+        &mut ls_actual,
+        true,
+        false,
+    )
+    .unwrap();
+    let ls_before: Vec<u8> = vec![
+        0x80, 0x0e, 0x37, 0x40, 0x04, 0x47, 0x20, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x00, 0x0e, 0x02,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x01, 0x00, 0x01, 0xaa,
+    ];
+    assert_eq!(ls_actual, ls_before, "BGP-LS two-next-hop encoding changed");
+}
+
+#[test]
+fn mp_reach_encoders_reject_unrepresentable_next_hops() {
+    let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let v6: IpAddr = "2001:db8::1".parse().unwrap();
+    let ll: Ipv6Addr = "fe80::1".parse().unwrap();
+    for (afi, safi, next_hop) in [
+        (Afi::Ipv6, Safi::Unicast, v4),
+        (Afi::Ipv6, Safi::LabeledUnicast, v4),
+        (Afi::Ipv6, Safi::MplsVpn, v4),
+    ] {
+        let reach = empty_mp_reach(afi, safi, next_hop);
+        let attrs = [PathAttribute::MpReachNlri(Box::new(reach))];
+        let mut buf = vec![0x6b];
+        let error = encode_path_attributes(&attrs, &mut buf, true, false).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EncodeError::ValueOutOfRange {
+                    field: "MP_REACH next hop",
+                    ..
+                }
+            ),
+            "{afi:?}/{safi:?}: {error:?}"
+        );
+        assert_eq!(buf, [0x6b]);
+    }
+    for (afi, safi, next_hop) in [
+        (Afi::Ipv4, Safi::Unicast, v4),
+        (Afi::Ipv4, Safi::MplsVpn, v4),
+        (Afi::L2Vpn, Safi::Evpn, v6),
+        (Afi::Ipv6, Safi::FlowSpec, v6),
+    ] {
+        let mut reach = empty_mp_reach(afi, safi, next_hop);
+        reach.link_local_next_hop = Some(ll);
+        let attrs = [PathAttribute::MpReachNlri(Box::new(reach))];
+        let mut buf = vec![0x7c];
+        let error = encode_path_attributes(&attrs, &mut buf, true, false).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EncodeError::ValueOutOfRange {
+                    field: "MP_REACH link-local next hop",
+                    ..
+                }
+            ),
+            "{afi:?}/{safi:?}: {error:?}"
+        );
+        assert_eq!(buf, [0x7c]);
+    }
 }
