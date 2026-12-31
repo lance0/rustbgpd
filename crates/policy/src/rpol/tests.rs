@@ -462,6 +462,10 @@ fn filter_errors_point_to_supported_expressions() {
         "policy p { term t { accept } } test a { route {} expect p == accept med 20 }",
     );
     assert!(rendered.contains("accept with med 20"), "{rendered}");
+
+    let (_, rendered) = diagnostics_of("policy p { default-action accept med 20 }");
+    assert!(rendered.contains("expected `term`"), "{rendered}");
+    assert!(!rendered.contains("accept with med 20"), "{rendered}");
 }
 
 #[test]
