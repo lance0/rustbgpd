@@ -319,7 +319,8 @@ results say which case they are in, so the agent does not have to infer it:
 - `rbgp_explain_evpn_route` returns a `selection_note`. While
   `selection_deferred` is set the installed `best` may differ from fresh
   selection, so reporting it as current state would be wrong; the note says so
-  and points at `selection_best`.
+  and points at `selection_best` when a fresh winner exists, or states that no
+  fresh candidate was selected when `selection_best` is `null`.
 
 These have no MCP tool; use `rbgp`: validation of one origin or AS path
 (`rbgp rpki validate`, `verify-path`, `aspa`), BFD sessions, route listings, policy

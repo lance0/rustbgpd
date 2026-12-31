@@ -263,8 +263,9 @@ resolve it; the operator procedure for exit 5 is the
 [activation manual-recovery runbook](../cookbook/activation-manual-recovery.md).
 
 To drive the same path directly from IXP Manager v7.4 or v7.5, create a separate
-mode-0700 candidate directory for the run and store the API key in an absolute
-mode-0600 regular file owned by `rustbgpd`:
+mode-0700 candidate directory outside the activation state directory (with no
+`..` components) for the run and store the API key in an absolute mode-0600
+regular file owned by `rustbgpd`:
 
 ```console
 sudo -u rustbgpd /usr/local/bin/rs-config-render ixp-manager-lifecycle run \
@@ -304,7 +305,7 @@ plan unless `--apply` is present.
 | `current` | The current symlink target |
 | `receipt` | The last activation receipt's candidate |
 | `predecessor` | The last activation receipt's previous generation |
-| `journal` | A generation whose render receipt is named by a pending lifecycle journal |
+| `journal` | A generation named by a pending lifecycle journal |
 | `keep-N` | The N most recently published generations; `--keep 0` keeps only referenced generations |
 
 Pruning refuses with exit 2 while a host fence or competing host command

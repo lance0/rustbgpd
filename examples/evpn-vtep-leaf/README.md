@@ -50,11 +50,16 @@ ADR-0063 EVPN runtime coordinator — through both SIGHUP file-driven reload
 and the gRPC `EvpnService.ApplyEvpnRuntime`. `--diff` classifies each edit
 as **reload-applied** or **restart-required**. What stays restart-required is
 IP-VRF L3VNI/device/table identity redefines (kernel VRF identity lifecycle),
-plus the shapes the plan decomposer's fixed phase order cannot express: a
-relink away from an IP-VRF deleted in the same candidate, a relink onto an
-IP-VRF added in the same candidate, and an Ethernet Segment left memberless
-mid-sequence. Every other mixed ES / IP-VRF edit hot-applies through the
-decomposer, one committed runtime generation per step. See ADR-0063,
+plus shapes that violate an intermediate invariant under the plan decomposer's
+fixed phase order or single-step rules: a relink away from an IP-VRF deleted
+in the same candidate, a relink onto an IP-VRF added in the same candidate, an
+Ethernet Segment left memberless or assigning a VNI still owned by another
+segment mid-sequence, a `gateway_ip` IP-VRF left without a linked L2VNI
+mid-sequence, an IP-VRF redefine reusing a route distinguisher still in use by
+another IP-VRF, or an L2VNI redefine reusing another L2VNI's IMET key
+(`(rd, ethernet_tag, local_vtep_ip)`) in the same step. Other decomposable
+mixed edits hot-apply through the decomposer, one committed runtime generation
+per step. See ADR-0063,
 `docs/reference/reload-matrix.md`, and `docs/reference/known-issues.md`.
 
 ## Pre-create the Linux bridge/VXLAN devices

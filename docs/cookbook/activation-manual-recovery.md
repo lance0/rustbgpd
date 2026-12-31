@@ -192,16 +192,25 @@ effect` line carries it). Fence, journal, receipt and upstream lock are as they
 were, and the daemon still runs what it ran before, so choose again from step
 1. If that second check fails, the verb exits 5 (`restoring current could not
 be re-proven`) and `current` may name either generation. It refuses when the
-journal shows no candidate was activated (the lock-ambiguous case: use
-`release-lock --rolled-back` and `clear`), when the target is the current
-generation, or when the target is not a published generation.
+journal shows no candidate was activated (`current` is not the journal's
+candidate, as in the lock-ambiguous case: use `release-lock --rolled-back` and
+`clear`), when an interrupted activation's candidate generation cannot be
+verified (use `release-lock` with an explicit outcome), when the target is the
+current generation, or when the target is not a verified published generation
+whose content matches its `<digest>` directory name.
 
 In both verbs the callback is the one step that can fail on its own (step 3):
 the local work is then done, the exit is 5, and the message names the retry
 (`updated callback was not delivered; upstream lock retained — retry with
-recover release-lock --kept`, or the `--rolled-back` twin). With a
-lock-ambiguous journal `keep-current` delivers `release-update-lock` instead of
-`updated`, since nothing was updated.
+recover release-lock --kept`, or the `--rolled-back` twin). `keep-current`
+delivers `updated` only when `current` matches the journal's verified candidate
+generation (`current_is_candidate: yes`). Otherwise — with a lock-ambiguous
+journal, or when `current` already points at the previous generation after an
+unverified restoration or an unsettled rollback — it delivers
+`release-update-lock` instead. If the journal names a candidate generation that
+is missing, altered, or mislabeled under the wrong digest, `keep-current`
+refuses (`candidate generation unknown; inspect status and use recover
+release-lock with an explicit outcome`).
 
 Then `status --rbgp` reads `daemon: healthy` and `runtime_equals_current:
 yes` — that is the "current and daemon agree" state every later helper run
@@ -504,13 +513,13 @@ should own them.
 | File | Damage | Repair |
 |---|---|---|
 | candidate `render-receipt.json` (or any candidate file, mode, or extra file) | `activate`/lifecycle refuse (exit 2) and leave `current` alone | Remove the candidate directory and re-render a fresh one; compare the new receipt before activating |
-| `generations/<digest>/` | A published generation fails its receipt or hash check; `status` shows `current: invalid (...)` | Restore it from backup, or remove it after re-pointing `current` (appendix B) to another published generation |
+| `generations/<digest>/` | A published generation fails its receipt or hash check, or is restored under the wrong `<digest>` directory name: `status` shows `current: invalid (...)` (when `current` points at it) or `candidate: unknown` (when the journal names it), and `recover rollback` refuses it as a target | Restore it from backup under its matching `<digest>` directory name, or remove it after re-pointing `current` (appendix B) to another published generation |
 | `current` | Not a relative symlink, dangling, or pointing at a non-published or altered generation: activation, `recover`, and `prune` refuse. Missing: `activate` (without `--initial`), `recover keep-current`, and `recover rollback` refuse (`prune`, `recover release-lock`, and `recover clear` still run) | Re-point `current` to a published generation with appendix B's atomic swap; if none exists, follow a first activation with `--initial` only when no daemon is reachable |
 | `activation.lock`, `ixp-manager-lifecycle.lock`, `ixp-manager-host.lock` | Wrong mode, symlink, directory, or extra hard link: the file must be a private mode-0600 regular file, and a symlink is refused without touching its target. A busy lock means another command is still running; wait for it | Fix the mode or remove the damaged lock file while no activation, lifecycle, or host command is running |
 | `ixp-manager-host-fence.json` | Unreadable or another handle's binding: `activate` and `ixp-manager-lifecycle run` exit 5; `ixp-manager-lifecycle resume` exits 5 on an unreadable fence and refuses (exit 2) on another handle's binding; `recover` and `prune` refuse (exit 2) | Inspect who wrote it. Remove a stale unreadable fence by hand only when no command runs; resolve a foreign fence with its own handle's binding |
 | `ixp-manager-lifecycle.json` | Wrong mode, symlink, invalid JSON, unsupported schema, or another handle's identity: `status` reads `journal: unreadable` (or `present` for another handle); `resume` and `run` exit 5 or refuse; `recover` and `prune` refuse | Read `status`: when the journal is readable, `lock: retained` or `lock: unknown` means the upstream lock is owed. Deliver the owed callback with `recover release-lock --kept --apply` (candidate stays live) or `recover release-lock --rolled-back --apply` (rolled back or nothing activated), then `recover clear --apply` removes the journal and fence. When the journal is unreadable, `status` cannot prove the lock is free (`lock: none` is not evidence); check the journal text if readable and the IXP Manager router record (`last_update_started` newer than `last_updated`), and when the lock may be held deliver the matching callback by hand from appendix B (`updated` if the candidate stays live, `release-update-lock` if rolled back or nothing was activated), because `recover` refuses an unreadable journal. Only then remove `ixp-manager-lifecycle.json` and `ixp-manager-host-fence.json` together |
 | `activation-receipt.json` | Unreadable, unparseable, or without a valid `candidate_sha256`: `status` reads `advisory_receipt: unreadable`, `recover rollback` needs `--to generations/<digest>`, and `prune` refuses. A present string `previous_generation` that is not `generations/<digest>` makes `prune` refuse. A valid `candidate_sha256` with no `status` also reads `unreadable` in `status`, but `prune` still runs and keeps that candidate (and a valid predecessor), because it checks only the digest fields | Restore it from backup or remove it when unparseable; it is advisory and the next activation rewrites it |
-| `generations/` | Unreadable directory: `activate` and `prune` refuse | Fix its permissions or restore it from backup |
+| `generations/` | Unreadable, non-directory, or symlinked: `activate` and `prune` refuse without following a symlink | Fix its permissions or replace the damaged path with a private directory restored from backup |
 | `generations/.*` staging leftovers | A crash during staging or removable pruning left a `.<digest>.<pid>.<nanos>` directory | Leave it; `prune --apply` sweeps it once its contents are writable |
 | `.activation-receipt.json.*`, `.current.*`, `.ixp-manager-lifecycle.json.*.tmp` temporary files | A crash between write and rename left a hidden temporary file | Leave it; the next successful run ignores or replaces it |
 
