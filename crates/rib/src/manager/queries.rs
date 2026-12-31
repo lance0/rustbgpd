@@ -3421,6 +3421,11 @@ impl RibManager {
         let (mut modified, action) =
             distribution::ExportMemo::default().apply(route, &explanation.modifications);
         modified.path_id = explanation.path_id;
+        distribution::rs_control::rs_control_route_rewrite(
+            &mut modified,
+            route.large_communities(),
+            self.rs_control_context(peer),
+        );
         snapshot
             .probe_announcement(crate::update::ExactExportCandidate::Unicast {
                 route: &modified,

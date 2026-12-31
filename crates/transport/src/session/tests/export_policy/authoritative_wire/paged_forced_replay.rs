@@ -36,6 +36,91 @@ fn borderline(profile: &dyn ExactExportSnapshot) -> Route {
     row
 }
 
+#[tokio::test]
+async fn local_disposition_reprobes_rs_prepend_after_policy_removes_tag() {
+    use rustbgpd_rib::update::RouteExportDisposition::{Committed, Withheld};
+    use rustbgpd_wire::LargeCommunity;
+
+    for enabled in [false, true] {
+        let (primary, rx) = mpsc::channel(16);
+        let (_query, queries) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, queries, None, None, BgpMetrics::new());
+        let (mut session, _socket) = shared_group_member(65001).await;
+        session.rib_tx = primary.clone();
+        session.peer_ip = Ipv4Addr::new(10, 0, 0, 2).into();
+        let peer = PeerId::from_addr(session.peer_ip);
+        let mut route = borderline(session.publish_export_profile().as_ref());
+        route.peer = PeerId::from_ipv4(Ipv4Addr::UNSPECIFIED);
+        route.origin_type = rustbgpd_rib::RouteOrigin::Local;
+        let tag = LargeCommunity {
+            global_admin: 65001,
+            local_data1: 103,
+            local_data2: 65002,
+        };
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            for attr in attrs.iter_mut() {
+                if let PathAttribute::Communities(values) = attr {
+                    for value in values {
+                        *value |= 65009 << 16;
+                    }
+                }
+            }
+            attrs.push(PathAttribute::LargeCommunities(vec![tag]));
+        });
+        let mut permit = retention_statement(None, PolicyAction::Permit);
+        permit.modifications.large_communities_remove.push(tag);
+        let policy = PolicyChain::new(vec![Policy {
+            entries: vec![permit],
+            default_action: PolicyAction::Deny,
+        }]);
+        if enabled {
+            primary
+                .send(RibUpdate::SetPeerRsControl {
+                    peer,
+                    session_id: 1,
+                    rs_control_asn: Some(65001),
+                })
+                .await
+                .unwrap();
+        }
+        let mut exports = register_export_session(&session, 1, Some(policy)).await;
+        manager.bench_drain_primary_updates();
+        assert_eq!(
+            next_export(&mut exports).await.end_of_rib,
+            [(Afi::Ipv4, Safi::Unicast)]
+        );
+        let key = (route.prefix, route.path_id);
+        let (reply, injected) = oneshot::channel();
+        primary
+            .send(RibUpdate::InjectRoute { route, reply })
+            .await
+            .unwrap();
+        manager.bench_drain_primary_updates();
+        injected.await.unwrap().unwrap();
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::QueryLocalRouteExport {
+                keys: vec![Some(key)],
+                managed: None,
+                resume: None,
+                page_size: 10,
+                reply,
+            })
+            .await
+            .unwrap();
+        manager.bench_drain_primary_updates();
+        let page = result.await.unwrap().unwrap();
+        let row = &page.routes[0].peers[0];
+        if enabled {
+            assert_eq!(row.disposition, Withheld);
+            assert_eq!(row.reason, "exact_export_rejected:message_too_long");
+        } else {
+            assert_eq!(row.disposition, Committed);
+            assert_eq!(row.reason, "");
+        }
+    }
+}
+
 // A nonbinding limit selects the synchronous path without changing a route.
 fn limit(manager: &mut RibManager, peer: PeerId) {
     let pair = OutboundPrefixLimitPair {
