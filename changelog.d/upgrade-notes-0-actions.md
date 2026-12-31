@@ -490,6 +490,10 @@
   shutdown. Check `CONFIG_RETRY_LATER` and `policy_preflight_busy`.
   Retry scoped peer reads after the startup roster loads if they return
   `UNAVAILABLE`. A missing peer can then return `NOT_FOUND`.
+- In `GetNeighborState`, send `compare_interface` only with
+  `compare_address`, even for an unbound interface-only neighbor.
+  Drain or close each gNMI `ONCE` response stream. An open stream
+  counts against the subscription limit.
 - Retry `ReplayOutbound` if it could not start within five seconds.
   Repeat `SetGracefulShutdown` after a busy refusal: the daemon kept the setting.
   After failed `ResetNeighbor`, check for a closed pending connection.
@@ -577,6 +581,10 @@
   IPv6 AFI or a second next hop the selected encoding cannot carry.
   `Capability::Unknown` equality now includes the reserved octet of
   an unrecognized multiprotocol capability.
+- When inspecting invalid `NEXT_HOP` errors, read the full attribute in
+  `UpdateError::data`, not just the address. Match malformed PMSI Tunnel
+  attributes as `DecodeError::UpdateAttributeError`. RTC decoding now
+  clears padding bits beyond the prefix length. Keep them zero on send.
 - If you use `VrpManager`, replace `with_aspa_tx` with one channel carrying
   `ValidationTableUpdate`. Apply both tables together. Keep the previous
   table for each field that is `None`.

@@ -2949,10 +2949,16 @@ fn evpn_route_line(entry: &proto::EvpnRouteEntry) -> EvpnRouteLine {
 /// so in the result itself.
 fn selection_note(deferred: bool, has_fresh: bool) -> String {
     if deferred {
-        return "SELECTION IS DEFERRED: the installed `best` may be stale and may differ from \
-                `selection_best`. Do not report `best` as current state; `selection_best` is the \
-                fresh winner for this query."
-            .into();
+        return if has_fresh {
+            "SELECTION IS DEFERRED: the installed `best` may be stale and may differ from \
+             `selection_best`. Do not report `best` as current state; `selection_best` is the \
+             fresh winner for this query."
+                .into()
+        } else {
+            "SELECTION IS DEFERRED: the installed `best` may be stale. Do not report `best` as \
+             current state; no fresh candidate was selected for this query."
+                .into()
+        };
     }
     if has_fresh {
         return "selection is not deferred, so the installed `best` reflects current selection"
@@ -4300,6 +4306,17 @@ mod tests {
         let settled = selection_note(false, true);
         assert!(settled.contains("reflects current selection"), "{settled}");
         assert!(!settled.contains("DEFERRED"), "{settled}");
+
+        let deferred_without_candidate = selection_note(true, false);
+        assert!(deferred_without_candidate.contains("DEFERRED"));
+        assert!(
+            !deferred_without_candidate.contains("is the fresh winner"),
+            "there is no selection_best to call a fresh winner: {deferred_without_candidate}"
+        );
+        assert!(
+            deferred_without_candidate.contains("no fresh candidate"),
+            "{deferred_without_candidate}"
+        );
     }
 
     #[test]
