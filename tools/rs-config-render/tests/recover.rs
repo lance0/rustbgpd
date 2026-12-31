@@ -1173,6 +1173,44 @@ fn dry_runs_change_nothing_and_apply_performs_exactly_the_printed_steps() {
 }
 
 #[test]
+fn recover_interrupted_activation_uses_the_published_candidate() {
+    let _guard = test_guard();
+    let rig = Rig::new();
+    let previous = rig.current();
+    let server = rig.induce_exit_5("load-then-fail", vec![Response::json(200)]);
+    let mut journal = rig.journal_value();
+    journal["phase"] = "activation_started".into();
+    journal["activation_outcome"] = serde_json::Value::Null;
+    journal["error_class"] = serde_json::Value::Null;
+    fs::write(rig.journal(), serde_json::to_vec(&journal).unwrap()).unwrap();
+    fs::remove_file(rig.receipt()).unwrap();
+    let mut rollback = rollback_args(&rig);
+    rollback.extend(["--to".to_owned(), previous]);
+    let (code, _, stderr) = rig.recover_cli(&strs(&rollback), false, Some(&server.origin));
+    assert_eq!(code, 0, "{stderr}");
+    let (code, _, stderr) = rig.recover_cli(&strs(&keep_args(&rig)), true, Some(&server.origin));
+    assert_eq!(code, 0, "{stderr}");
+    assert_request(&server.finish()[2], "POST", "updated");
+}
+
+#[test]
+fn recover_keep_after_unsettled_rollback_releases_the_lock() {
+    let _guard = test_guard();
+    let rig = Rig::new();
+    let previous = rig.current();
+    let server = rig.induce_exit_5("load-then-fail", vec![Response::json(200)]);
+    rig.set("activation-mode", "load-then-fail");
+    let (code, _, stderr) =
+        rig.recover_cli(&strs(&rollback_args(&rig)), true, Some(&server.origin));
+    assert_eq!(code, 5, "{stderr}");
+    assert_eq!(rig.runtime(), previous);
+    assert_eq!(rig.current(), previous);
+    let (code, _, stderr) = rig.recover_cli(&strs(&keep_args(&rig)), true, Some(&server.origin));
+    assert_eq!(code, 0, "{stderr}");
+    assert_request(&server.finish()[2], "POST", "release-update-lock");
+}
+
+#[test]
 fn keep_current_callback_failure_prints_only_completed_steps() {
     let _guard = test_guard();
     let rig = Rig::new();

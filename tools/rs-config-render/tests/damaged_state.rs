@@ -864,6 +864,10 @@ fn activation_receipt_write_failure_names_file_and_retry_succeeds() {
     let mut journal = rig.journal_value();
     journal["origin"] = server.origin.clone().into();
     rig.write_journal(&journal);
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(fs::read(rig.state.join(rig.current()).join(RECEIPT)).unwrap());
+    journal["candidate_sha256"] = hash.iter().fold(String::new(), |mut s, byte| { use std::fmt::Write as _; write!(s, "{byte:02x}").unwrap(); s }).into();
+    rig.write_journal(&journal);
     let before = snapshot(&rig.root);
     let verb = vec!["keep-current", "--rbgp", rig.rbgp.to_str().unwrap()];
     let output = rig.recover_cli(verb.clone(), true, &server.origin, false);
