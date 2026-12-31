@@ -280,7 +280,9 @@ applies them in place, as SIGHUP does, and the session stays up:
 - `local_ipv6_nexthop`, `remove_private_as`
 
 `log_level` is the exception: a transaction saves it, and it takes effect at the
-next SIGHUP or restart.
+next SIGHUP or restart. If a transaction deletes a static neighbor, a dynamic
+member at the same address can still use the deleted neighbor's log level
+until that reload or restart.
 
 An eBGP session without an IPv6 next hop holds back IPv6 unicast. Setting
 `local_ipv6_nexthop` on it sends those routes at once. Removing the value again,
@@ -838,7 +840,8 @@ match again, an all-hot edit installs the pending settings with it, or the
 peer reconnects.
 RIB-owned outbound prefix maxima and manager-owned max-prefix restart scheduling
 still update separately. Dynamic members use their peer group's `log_level`
-for per-peer tracing directives.
+unless a static neighbor's level is still active at that address after a
+transaction deletes the neighbor.
 
 The group edit that makes the settings match again also installs the group's
 current policies. An edit that writes out a value the member already runs, such
