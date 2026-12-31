@@ -5173,6 +5173,21 @@ fn open_state_file(path: &Path, nofollow: bool) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
+fn read_doctor_config(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut file = open_state_file(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a regular config file",
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// Read a daemon state file of at most `max_bytes`. Anything other than a
 /// regular file is refused: a pipe or device can hold any content, or no end.
 fn read_state_file(path: &Path, nofollow: bool, max_bytes: u64) -> Option<String> {
@@ -5908,6 +5923,7 @@ fn upgrade_posture_check(
             ));
         }
     };
+    // Unlike a discovered config, an explicit candidate can be a pipe.
     let candidate = match fs::read_to_string(candidate_path) {
         Ok(text) => text,
         Err(error) => {
@@ -7146,9 +7162,9 @@ async fn run_with_deadlines(
                 Some(process) => {
                     let config = proc_cmdline_config_display_path(process)?;
                     let file = open_daemon_path(&process_directory(process.pid), &config).ok()?;
-                    fs::read_to_string(descriptor_path(&file)).ok()?
+                    read_doctor_config(&descriptor_path(&file)).ok()?
                 }
-                None => fs::read_to_string(&path).ok()?,
+                None => read_doctor_config(&path).ok()?,
             };
             (local_connection
                 .as_ref()
@@ -13455,6 +13471,12 @@ paths = ["x"]
         let marker = state.join(LAST_PERSIST_FILE);
         nix::unistd::mkfifo(&marker, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let discovered = marker.clone();
+        let error = wait(&marker, "discovered config", move || {
+            read_doctor_config(&discovered).unwrap_err()
+        });
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
         let marker_inode = fs::symlink_metadata(&marker).unwrap().ino();
         let marker_state = state.clone();
         let marker_result = wait(&marker, "config-last-persist", move || {
@@ -16683,6 +16705,36 @@ paths = ["x"]
             resolve("config_epoch = 2\n").unwrap().to_string(),
             "config_epoch = 2 (explicit), ebgp_requires_policy = true (epoch_2_default)"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_upgrade_posture_accepts_explicit_pipe() {
+        let dir = private_tempdir();
+        let candidate = dir.path().join("candidate");
+        nix::unistd::mkfifo(
+            &candidate,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let config = "config_epoch = 2\n[global]\nasn = 65000\n";
+        let live = toml::from_str(config).unwrap();
+        let path = candidate.clone();
+        let writer = std::thread::spawn(move || fs::write(path, config));
+        let check = upgrade_posture_check(&candidate, Ok(&live));
+        assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
+        writer.join().unwrap().unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            let (read, mut write) = std::io::pipe().unwrap();
+            std::io::Write::write_all(&mut write, config.as_bytes()).unwrap();
+            drop(write);
+            let path = format!("/dev/fd/{}", read.as_raw_fd());
+            let check = upgrade_posture_check(Path::new(&path), Ok(&live));
+            assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
+        }
     }
 
     #[test]
