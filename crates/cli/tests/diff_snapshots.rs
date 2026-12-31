@@ -588,6 +588,25 @@ fn reflected_routes_compare_by_key_not_label() {
     }
 }
 
+const VPNV4_WITHDRAWAL: &str =
+    "ffffffffffffffffffffffffffffffff002c0200000015800f12000180708000000000fde8000000010a0100";
+
+#[test]
+fn client_withdrawals_are_checked_but_do_not_change_the_reflected_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = SESSION.lines().nth(2).unwrap();
+    let snapshot = |withdrawal: &str| {
+        let input = SESSION.replace(client, &format!("{client}{withdrawal}"));
+        from_bgp(dir.path(), &input, "vpnv4")
+    };
+    let valid = snapshot(VPNV4_WITHDRAWAL);
+    assert!(valid.status.success());
+    assert_eq!(valid.stdout, from_bgp(dir.path(), SESSION, "vpnv4").stdout);
+    let invalid = snapshot("ffffffffffffffffffffffffffffffff0018020001210000"); // IPv4 /33
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+}
+
 #[test]
 fn actual_self_reflection_is_named_not_filtered() {
     let dir = tempfile::tempdir().unwrap();
@@ -603,8 +622,7 @@ fn actual_self_reflection_is_named_not_filtered() {
 fn post_eor_withdrawal_uses_rd_and_prefix_even_with_a_different_label() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let withdrawal =
-        "ffffffffffffffffffffffffffffffff002c0200000015800f12000180708000000000fde8000000010a0100";
+    let withdrawal = VPNV4_WITHDRAWAL;
     let full = from_bgp(d, SESSION, "vpnv4").stdout;
     let empty = from_bgp(d, &format!("{}{withdrawal}\n", SESSION.trim_end()), "vpnv4").stdout;
     for (a, b, class) in [

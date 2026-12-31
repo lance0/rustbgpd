@@ -172,7 +172,7 @@ impl Key {
 
 struct Table {
     family: (Afi, Safi),
-    addpath: Vec<(Afi, Safi)>,
+    addpath: bool,
     four_octet: bool,
     validation: UpdateValidationOptions,
     routes: BTreeMap<Key, (Vec<u8>, Arc<SnapRoute>)>,
@@ -192,13 +192,19 @@ fn modes(open: &OpenMessage, mode: AddPathMode) -> impl Iterator<Item = (Afi, Sa
 }
 
 impl Table {
-    fn fold(&mut self, update: &UpdateMessage, limit: usize) -> Result<(), String> {
+    fn fold(
+        &mut self,
+        update: &UpdateMessage,
+        addpath: &[(Afi, Safi)],
+        outbound: bool,
+        limit: usize,
+    ) -> Result<(), String> {
         let (parsed, skipped) = update
             .parse_revised_observed(
                 self.four_octet,
                 true,
-                self.addpath.contains(&(Afi::Ipv4, Safi::Unicast)),
-                &self.addpath,
+                addpath.contains(&(Afi::Ipv4, Safi::Unicast)),
+                addpath,
             )
             .map_err(|e| e.to_string())?;
         if let Some(bad) = parsed.malformed.first() {
@@ -212,10 +218,14 @@ impl Table {
         // or malformed attribute never turns into a marker, while attributes
         // the decoder skips (optional non-transitive) do not hide one.
         if parsed.update.end_of_rib_family() == Some(self.family) {
-            self.eor = true;
+            self.eor |= outbound;
             return Ok(());
         }
         validate_decoded_attributes(attrs, !parsed.update.announced.is_empty(), self.validation)?;
+        // Both streams must decode, but only the reflector supplies routes.
+        if !outbound {
+            return Ok(());
+        }
         for attr in attrs {
             if let PathAttribute::MpUnreachNlri(mp) = attr
                 && (mp.afi, mp.safi) == self.family
@@ -305,15 +315,9 @@ fn prepare(
             MAX_MESSAGE_LEN
         }
     };
-    let addpath: Vec<_> = modes(&rr, AddPathMode::Send)
-        .filter(|f| modes(&client, AddPathMode::Receive).any(|r| r == *f))
-        .collect();
-    if addpath.contains(&(Afi::L2Vpn, Safi::Evpn)) {
-        return Err("EVPN Add-Path is not supported".into());
-    }
     let mut table = Table {
         family: family.wire(),
-        addpath,
+        addpath: false,
         four_octet: [&rr, &client].iter().all(|open| {
             open.capabilities
                 .iter()
@@ -323,14 +327,26 @@ fn prepare(
         routes: BTreeMap::new(),
         eor: false,
     };
-    for (stream, max, outbound) in [
-        (&mut sent, limit(&client), true),
-        (&mut received, limit(&rr), false),
+    for (stream, sender, receiver, outbound) in [
+        (&mut sent, &rr, &client, true),
+        (&mut received, &client, &rr, false),
     ] {
+        let max = limit(receiver);
+        let addpath: Vec<_> = modes(sender, AddPathMode::Send)
+            .filter(|f| modes(receiver, AddPathMode::Receive).any(|r| r == *f))
+            .collect();
+        if addpath.contains(&(Afi::L2Vpn, Safi::Evpn)) {
+            return Err("EVPN Add-Path is not supported".into());
+        }
+        if outbound {
+            table.addpath = addpath.contains(&table.family);
+        }
         while !stream.is_empty() {
             match message(stream, max)? {
-                Message::Update(update) if outbound => table.fold(&update, limits.routes)?,
-                Message::Update(_) | Message::Keepalive => {}
+                Message::Update(update) => {
+                    table.fold(&update, &addpath, outbound, limits.routes)?;
+                }
+                Message::Keepalive => {}
                 other => return Err(format!("unexpected {other} during initial capture")),
             }
         }
@@ -386,7 +402,7 @@ fn spool(
     let mut size = file.stream_position()? + trailer.len() as u64;
     for (key, (bytes, attrs)) in &table.routes {
         let path_id = match key {
-            Key::Vpn(_, id) if table.addpath.contains(&table.family) => Some(*id),
+            Key::Vpn(_, id) if table.addpath => Some(*id),
             _ => None,
         };
         let mut route = route_fields(
