@@ -9267,6 +9267,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 return;
             }
+            self.state.last_l3_drop_counts.retain(|(name, _), _| {
+                previous
+                    .get(name)
+                    .is_some_and(|old| current.get(name) == Some(old))
+            });
             for old in previous.iter() {
                 if current.get(&old.name) == Some(old) {
                     continue;

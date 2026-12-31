@@ -6937,10 +6937,17 @@ async fn l3_changed_vrf_definition_does_not_reuse_stale_ready_on_failed_inventor
 async fn l3_removed_vrf_does_not_resurrect_stale_ready_across_failed_probes() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    let mut prefixes = l3_single_prefix(l3_router_mac(), "10.0.0.3");
+    prefixes.insert_resolved(
+        l3_vrf_id(),
+        RemoteIpPrefixEntry::single(l3_prefix(), ipa("10.0.0.2"), 101, l3_router_mac()),
+    );
     h.intent_tx
-        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
         .unwrap();
     let report = wait_for_generation(&mut h, 1).await;
+    let conflict = ("vrf101".to_string(), "router_mac_conflict".to_string());
+    assert_eq!(report.ip_vrf_install_drop_counts.get(&conflict), Some(&2));
     assert!(
         report
             .ip_vrf_status
@@ -6961,6 +6968,8 @@ async fn l3_removed_vrf_does_not_resurrect_stale_ready_across_failed_probes() {
         report.ip_vrf_status
     );
 
+    assert!(!report.ip_vrf_install_drop_counts.contains_key(&conflict));
+
     // Same table reappears while the inventory is still unreadable.
     h.intent_tx
         .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
@@ -6974,6 +6983,7 @@ async fn l3_removed_vrf_does_not_resurrect_stale_ready_across_failed_probes() {
         "a re-added VRF must not resurrect the pre-removal Ready: {:?}",
         report.ip_vrf_status
     );
+    assert!(!report.ip_vrf_install_drop_counts.contains_key(&conflict));
 
     // A complete inventory restores readiness.
     h.handle.set_ip_vrf_probe_unknown(false);
