@@ -99,25 +99,30 @@ impl MessageReader {
     ///
     /// Returns the I/O error of opening or first reading the file.
     pub fn open(path: &Path) -> std::io::Result<Self> {
-        Self::new(BufReader::new(File::open(path)?))
+        Self::new(BufReader::new(File::open(path)?), None)
     }
 
-    /// Construct a message reader over an in-memory buffered stream for fuzzing.
+    /// Construct a message reader over an in-memory buffered stream for fuzzing,
+    /// capping the decoded (post-gunzip) input at `max_bytes`.
     #[cfg(feature = "fuzz-support")]
     #[doc(hidden)]
-    pub fn from_buf_read(reader: impl BufRead + 'static) -> std::io::Result<Self> {
-        Self::new(reader)
+    pub fn from_buf_read(reader: impl BufRead + 'static, max_bytes: u64) -> std::io::Result<Self> {
+        Self::new(reader, Some(max_bytes))
     }
 
-    fn new(mut file: impl BufRead + 'static) -> std::io::Result<Self> {
+    fn new(mut file: impl BufRead + 'static, max_bytes: Option<u64>) -> std::io::Result<Self> {
         // Collectors append gzip members, so read all of them.
         let gzip = file.fill_buf()?.starts_with(&[0x1f, 0x8b]);
+        let input: Box<dyn BufRead> = match (gzip, max_bytes) {
+            (true, Some(max_bytes)) => {
+                Box::new(BufReader::new(MultiGzDecoder::new(file).take(max_bytes)))
+            }
+            (true, None) => Box::new(BufReader::new(MultiGzDecoder::new(file))),
+            (false, Some(max_bytes)) => Box::new(BufReader::new(file.take(max_bytes))),
+            (false, None) => Box::new(file),
+        };
         Ok(Self {
-            input: if gzip {
-                Box::new(BufReader::new(MultiGzDecoder::new(file)))
-            } else {
-                Box::new(file)
-            },
+            input,
             offset: 0,
             records: 0,
             other_records: 0,
@@ -332,7 +337,7 @@ mod tests {
     }
 
     fn read(file: Vec<u8>) -> (Vec<RecordedMessage>, u64, Option<MessageReadError>) {
-        let mut reader = MessageReader::new(Cursor::new(file)).unwrap();
+        let mut reader = MessageReader::new(Cursor::new(file), None).unwrap();
         let mut messages = Vec::new();
         loop {
             match reader.next_message() {

@@ -4,6 +4,7 @@
 //! with an in-memory reader/writer and a failing lazy gRPC connector (zero
 //! sockets, zero subprocesses, zero 30s timeouts).
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,14 +27,65 @@ const HANDSHAKE_PREFIX: &str = concat!(
 
 const SENTINEL_PING: &str = r#"{"jsonrpc":"2.0","id":"__fuzz_ping","method":"ping"}"#;
 
-/// Pick a request id that does not occur in `payload`, so a client request in
-/// the fuzz input cannot impersonate the sentinel.
-fn sentinel_id(payload: &[u8], base: &str) -> String {
-    let mut id = base.to_string();
-    while payload.windows(id.len()).any(|w| w == id.as_bytes()) {
-        id.push('_');
+/// Collect decodable JSON-RPC request ids from `payload`, including batch
+/// arrays; a JSON escape decodes to the same id the server matches.
+fn decoded_request_ids(payload: &[u8]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return ids;
+    };
+    for line in text.lines() {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            collect_request_ids(&value, &mut ids);
+        }
     }
-    id
+    ids
+}
+
+fn collect_request_ids(value: &serde_json::Value, ids: &mut HashSet<String>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(serde_json::Value::String(id)) = object.get("id") {
+                ids.insert(id.clone());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_request_ids(item, ids);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pick a request id absent from `used` with a bounded counter suffix, so the
+/// generated line stays within the transport's line limit.
+fn sentinel_id(
+    used: &mut HashSet<String>,
+    base: &str,
+    max_line_length: usize,
+    render: impl Fn(&str) -> String,
+) -> String {
+    let mut counter = 0u32;
+    loop {
+        let candidate = if counter == 0 {
+            base.to_string()
+        } else {
+            format!("{base}_{counter}")
+        };
+        let rendered = render(&candidate);
+        assert!(
+            rendered.lines().all(|line| line.len() <= max_line_length),
+            "MCP fuzz sentinel line exceeds max_line_length {max_line_length}: {rendered:?}"
+        );
+        if !used.contains(&candidate) {
+            used.insert(candidate.clone());
+            return candidate;
+        }
+        counter = counter
+            .checked_add(1)
+            .expect("MCP fuzz sentinel id counter overflow");
+    }
 }
 
 #[derive(Clone)]
@@ -259,8 +311,13 @@ pub fn fuzz_mcp_jsonrpc(data: &[u8]) {
     };
     let prepend_handshake = flags & 1 != 0;
     let max_line_length = if flags & 2 != 0 { 256 } else { 4096 };
-    let init_id = sentinel_id(payload, "__fuzz_init");
-    let ping_id = sentinel_id(payload, "__fuzz_ping");
+    let mut used_ids = decoded_request_ids(payload);
+    let init_id = sentinel_id(&mut used_ids, "__fuzz_init", max_line_length, |id| {
+        HANDSHAKE_PREFIX.replace("__fuzz_init", id)
+    });
+    let ping_id = sentinel_id(&mut used_ids, "__fuzz_ping", max_line_length, |id| {
+        SENTINEL_PING.replace("__fuzz_ping", id)
+    });
     let handshake = HANDSHAKE_PREFIX.replace("__fuzz_init", &init_id);
     let sentinel_ping = SENTINEL_PING.replace("__fuzz_ping", &ping_id);
 
