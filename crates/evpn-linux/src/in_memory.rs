@@ -38,7 +38,7 @@ use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
     L3FdbDst, L3RowKey, PriorTableRoute, own_route_metric,
 };
-use crate::local_hosts::LocalMacEvent;
+use crate::local_hosts::{HostBinding, LocalMacEvent};
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
     InstanceProbe, InstanceProbes, KernelBridgePortVlanInfo, KernelBridgeVlanFlags,
@@ -124,6 +124,7 @@ struct State {
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     l3_dump_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
+    host_bindings: HashMap<EvpnInstanceId, Arc<HostBinding>>,
     /// Per-VNI override for whether the fake probe resolves a VXLAN
     /// target. Absent means the fake's bridge/VXLAN target is present.
     probe_target_resolved: BTreeMap<EvpnInstanceId, bool>,
@@ -403,6 +404,7 @@ impl InMemoryDataplane {
                 snapshot_gate: None,
                 l3_dump_gate: None,
                 probes: InstanceProbes::new(),
+                host_bindings: HashMap::new(),
                 probe_target_resolved: BTreeMap::new(),
                 failures: VecDeque::new(),
                 apply_count: 0,
@@ -515,7 +517,20 @@ impl Dataplane for InMemoryDataplane {
         state.probe_dump_failures = state.probe_dump_failures.saturating_sub(1);
         let mut probes = InstanceProbes::new();
         let overrides = state.probe_target_resolved.clone();
+        // A failed probe leaves the previous inventory published, as on Linux.
+        if !failed {
+            state.host_bindings.clear();
+        }
         for inst in instances.iter() {
+            if !failed && let Some(bridge) = &inst.bridge {
+                state.host_bindings.insert(
+                    inst.id,
+                    Arc::new(HostBinding {
+                        bridge: bridge.clone(),
+                        vlan: inst.bridge_vlan,
+                    }),
+                );
+            }
             if let Some(probe) = state.probes.get(inst.id) {
                 probes.insert(inst.id, probe.clone());
                 if let Some(mac) = state.probes.bridge_mac(inst.id) {
@@ -3011,6 +3026,15 @@ impl InMemoryHandle {
         let _ = self.events_tx.send(event).await;
     }
 
+    fn local_mac_event(&self, observation: LocalMacObservation) -> LocalMacEvent {
+        let state = self.state.lock().expect("poisoned");
+        let binding = state.host_bindings.get(&observation.vni()).cloned();
+        LocalMacEvent {
+            binding,
+            observation,
+        }
+    }
+
     /// Inject an upward `LocalMacEvent` for the daemon-side
     /// originator to consume.
     ///
@@ -3019,13 +3043,7 @@ impl InMemoryHandle {
     ///    the originator under test;
     /// 2. Call this method to push synthetic Learn / Aged events.
     pub async fn inject_local_mac_observation(&self, obs: LocalMacObservation) {
-        let _ = self
-            .local_mac_tx
-            .send(LocalMacEvent {
-                observation: obs,
-                binding: None,
-            })
-            .await;
+        let _ = self.local_mac_tx.send(self.local_mac_event(obs)).await;
     }
 
     /// Synchronous, non-async variant — `try_send` returns
@@ -3039,10 +3057,7 @@ impl InMemoryHandle {
         obs: LocalMacObservation,
     ) -> Result<(), mpsc::error::TrySendError<LocalMacObservation>> {
         self.local_mac_tx
-            .try_send(LocalMacEvent {
-                observation: obs,
-                binding: None,
-            })
+            .try_send(self.local_mac_event(obs))
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(event) => {
                     mpsc::error::TrySendError::Full(event.observation)
@@ -4515,6 +4530,46 @@ mod tests {
             refs.groups,
             BTreeMap::from([(0x4000_0001, vec![0x3000_0001])])
         );
+    }
+
+    #[tokio::test]
+    async fn injected_events_keep_the_last_successful_probe_binding() {
+        use rustbgpd_evpn::{BridgeVlan, EvpnInstance, RouteDistinguisher, RouteTarget};
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        let mut rx = dp.take_local_mac_rx().unwrap();
+        let mut instances = EvpnInstanceTable::new();
+        let instance = EvpnInstance::new(
+            vni(100),
+            RouteDistinguisher::ZERO,
+            vec![RouteTarget::TwoOctetAs {
+                asn: 65001,
+                value: 100,
+            }],
+            ip("10.0.0.1"),
+            Some("br100".into()),
+            false,
+        )
+        .unwrap()
+        .with_bridge_vlan(Some(BridgeVlan::new(30).unwrap()));
+        instances.insert(instance.clone()).unwrap();
+        dp.probe(&instances).await.unwrap();
+        let event = || LocalMacObservation::Aged {
+            vni: vni(100),
+            mac: mac(1),
+        };
+        h.inject_local_mac_observation(event()).await;
+        h.inject_probe_dump_failure();
+        let empty = EvpnInstanceTable::new();
+        assert!(dp.probe(&empty).await.is_err());
+        h.try_inject_local_mac_observation(event()).unwrap();
+        dp.probe(&empty).await.unwrap();
+        h.try_inject_local_mac_observation(event()).unwrap();
+        for _ in 0..2 {
+            let queued = rx.try_recv().unwrap();
+            assert!(HostBinding::matches(queued.binding.as_deref(), &instance));
+        }
+        assert_eq!(rx.try_recv().unwrap().binding, None);
     }
 
     #[tokio::test]
