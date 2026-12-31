@@ -7,6 +7,7 @@ use rustbgpd_wire::notification::open_subcode;
 use rustbgpd_wire::{Capability, OpenMessage};
 
 use super::*;
+use crate::test_support::EventCount;
 
 const BASE: &str = r#"
 [global]
@@ -902,15 +903,6 @@ fn an_interface_only_neighbor_on_an_impossible_interface_name_is_rejected() {
     }
     for interface in ["fifteen-bytes-0", "uplink%1"] {
         parse(&with(&SWP1.replace("swp1", interface))).unwrap();
-    }
-}
-
-/// Counts the events a filter lets through.
-struct EventCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCount {
-    fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

@@ -9,6 +9,15 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Counts the events a filter lets through.
+pub(crate) struct EventCount(pub(crate) Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCount {
+    fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// How many seeded histories a test runs. `RELOAD_HISTORIES` runs more of them.
 pub(crate) fn reload_histories(default: u64) -> u64 {
     std::env::var("RELOAD_HISTORIES").map_or(default, |count| count.parse().unwrap())

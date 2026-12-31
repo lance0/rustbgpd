@@ -1013,6 +1013,7 @@ pub struct PeerManager {
     policy_events_tx: broadcast::Sender<Arc<PolicyEvent>>,
     policy_event_history: VecDeque<Arc<PolicyEvent>>,
     current_config: Config,
+    peer_log_levels: Option<rustbgpd_telemetry::PeerLevelHandle>,
     diagnostics: watch::Sender<rustbgpd_transport::config::DiagnosticSettings>,
     configured_owners: configured_owners::ConfiguredOwners,
     /// Ordered RIB updates a deletion queued while the RIB mailbox was full.
@@ -2421,6 +2422,7 @@ impl PeerManager {
         Self {
             fib_reconciler_running: !current_config.fib_tables.is_empty(),
             evpn_actors: crate::config::EvpnActors::of(&current_config),
+            peer_log_levels: rustbgpd_telemetry::PeerLevelHandle::installed(),
             peers: PeerTable::new(&current_config),
             configured_owners: configured_owners::ConfiguredOwners::new(&current_config),
             deferred_rib: DeferredRibUpdates::default(),
@@ -3028,12 +3030,25 @@ impl PeerManager {
                         boxed(|| self.owned_runtime_create_peer(spec)).await
                     }
                     OwnedNeighborMutation::Delete(peer) => {
+                        let address = peer.address;
+                        let scoped = peer.interface.is_some();
                         let limit = self.outbound_prefix_limit_removal(
                             OutboundPrefixLimitOwner::Neighbor(peer.rib_endpoint()),
                         );
                         let label = self.peer_metric_label(&peer);
                         match boxed(|| self.delete_peer_runtime(peer, true)).await {
                             Ok(_) => {
+                                // Scoped siblings can share a bare logging key.
+                                if let Some(levels) = &self.peer_log_levels
+                                    && (!scoped
+                                        || !self
+                                            .current_config
+                                            .neighbors
+                                            .iter()
+                                            .any(|n| n.address.parse() == Ok(address)))
+                                {
+                                    levels.remove_address(address);
+                                }
                                 if let Some(limit) = limit {
                                     let _ = self.defer_rib_update(Some(label), limit);
                                 }
