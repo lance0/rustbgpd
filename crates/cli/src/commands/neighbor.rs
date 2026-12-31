@@ -1827,7 +1827,7 @@ fn add_next_step(address: &str) -> String {
         format!("check discovery and the session: rbgp neighbor {address}")
     } else {
         format!(
-            "watch the session establish: rbgp watch {address} (or check: rbgp neighbor {address})"
+            "check the session: rbgp neighbor {address} (watch route updates: rbgp watch {address})"
         )
     }
 }
@@ -2232,8 +2232,8 @@ mod tests {
             assert_eq!(
                 add_next_step(address),
                 format!(
-                    "watch the session establish: rbgp watch {address} \
-                     (or check: rbgp neighbor {address})"
+                    "check the session: rbgp neighbor {address} \
+                     (watch route updates: rbgp watch {address})"
                 )
             );
         }
