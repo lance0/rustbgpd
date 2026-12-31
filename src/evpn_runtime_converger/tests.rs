@@ -13035,7 +13035,7 @@ async fn link_lost_during_the_converge_keeps_the_added_segment_drained() {
     let baseline = load_runtime_test_config(&two_segment_toml(100, false), "baseline");
     let candidate = load_runtime_test_config(&two_segment_toml(100, true), "candidate");
     let rig = segment_add_drain_rig(&baseline, &baseline, false, None);
-    let set_bond1 = |up| {
+    let set_bond1 = |up: bool| {
         rig.carrier_tx.send_modify(|carrier| {
             let (previous, losses) = Arc::make_mut(carrier).get_mut("bond1").unwrap();
             *losses += u64::from(*previous && !up);
