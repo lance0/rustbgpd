@@ -13,7 +13,8 @@ use super::{BucketIndex, IndexedNetwork, VrpEntry, VrpGroup, VrpTable, mask_v4, 
 /// Maximum number of effective rows a single [`VrpTable::list_page`] call
 /// examines before stopping with a continuation cursor. Moving a filter that
 /// matches nothing through a large table therefore costs a bounded scan per
-/// page instead of one whole-table pass.
+/// page instead of one whole-table pass. One further row is read, but
+/// not returned, to tell whether the listing continues.
 pub const VRP_LIST_SCAN_BUDGET: usize = 4096;
 
 /// Which VRP prefixes a [`VrpTable::list_page`] prefix filter selects.
@@ -350,17 +351,12 @@ impl VrpTable {
                 state.consume_until_stopped(&mut walk)
             };
             if state.stopped {
-                if more || (family == 0 && self.v6_has_listed_row()) {
+                if more || (family == 0 && self.v6_count > 0) {
                     state.next = state.last.clone();
                 }
                 break;
             }
         }
-    }
-
-    fn v6_has_listed_row(&self) -> bool {
-        let mut walk = HeapWalk::<u128>::new(&self.v6, &self.v6_lengths, None, None, 0);
-        walk.next().is_some()
     }
 }
 
