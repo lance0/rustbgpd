@@ -1340,6 +1340,43 @@ peer_group = "rr-clients"
 }
 
 #[test]
+fn effective_members_show_inherited_and_overridden_export_settings() {
+    let input = tier_authorized_uds_test_config(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[peer_groups.edge]
+role = "peer"
+strict_role = true
+remove_private_as = "all"
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+peer_group = "edge"
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65003
+peer_group = "edge"
+role = "provider"
+remove_private_as = "replace"
+"#,
+    );
+    let mut config = Config::load_toml_with_diagnostics(&input, "effective").unwrap();
+    let output = config.effective_redacted_toml().unwrap();
+    let table: toml::Table = toml::from_str(&output).unwrap();
+    let rows = table["neighbors"].as_array().unwrap();
+    for (row, role, removal) in [(&rows[0], "peer", "all"), (&rows[1], "provider", "replace")] {
+        assert_eq!(row["strict_role"].as_bool(), Some(true));
+        assert_eq!(row["role"].as_str(), Some(role));
+        assert_eq!(row["remove_private_as"].as_str(), Some(removal));
+    }
+}
+
+#[test]
 fn effective_redacted_never_leaks_secrets() {
     let toml_str = r#"
 [global]

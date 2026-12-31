@@ -4849,6 +4849,10 @@ impl Config {
                     .or_else(|| group.and_then(|g| g.rs_control_communities))
                     .unwrap_or_else(|| neighbor.route_server_client == Some(true)),
             );
+            neighbor.role = neighbor.role.or_else(|| group.and_then(|g| g.role));
+            if neighbor.remove_private_as.is_none() {
+                neighbor.remove_private_as = group.and_then(|g| g.remove_private_as.clone());
+            }
             neighbor.strict_role = Some(
                 neighbor
                     .strict_role
