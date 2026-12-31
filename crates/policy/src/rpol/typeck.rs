@@ -4822,10 +4822,39 @@ fn if_terms<'a>(
         if body.is_empty() {
             out(path.cost(), 1, None, 0);
         }
+        let mut pending_ipv6 = false;
         for stmt in body {
+            // An IPv4 write after a usable IPv6 choice gives one of the two
+            // writes an extra family guard. An IP parameter can be either
+            // family. As in lowering, ordinary staged edits keep the choice.
+            let mut guard = path;
+            match stmt {
+                Stmt::Action(ActionStmt::SetNextHop(arg, _)) => {
+                    if pending_ipv6
+                        && !matches!(
+                            arg,
+                            NextHopArg::Self_(_) | NextHopArg::Addr(std::net::IpAddr::V6(_), _)
+                        )
+                    {
+                        guard = path.with(1);
+                    }
+                    pending_ipv6 = !matches!(arg, NextHopArg::Addr(std::net::IpAddr::V4(_), _));
+                }
+                Stmt::Action(ActionStmt::Community {
+                    arg:
+                        CommunityArg::All(_)
+                        | CommunityArg::InSet { .. }
+                        | CommunityArg::LargeAdminWildcard(_),
+                    ..
+                })
+                | Stmt::Call(_)
+                | Stmt::If(_)
+                | Stmt::For(_) => pending_ipv6 = false,
+                Stmt::Action(_) => {}
+            }
             match stmt {
                 Stmt::Action(action) => out(
-                    path.cost(),
+                    guard.cost(),
                     guarded_action_terms(std::slice::from_ref(action), fns),
                     Some(action),
                     0,
