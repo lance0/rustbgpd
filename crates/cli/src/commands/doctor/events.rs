@@ -116,13 +116,18 @@ impl Events {
             });
         }
         for (owner, count) in self.expiries {
+            let listed_owner = if owner == "literal:_other" {
+                "_other"
+            } else {
+                &owner
+            };
             let state = match leases {
                 _ if owner == "_other" => "aggregated owners, current generations unknown",
                 None => "current generation unknown",
                 Some(rows)
                     if rows
                         .iter()
-                        .any(|row| row.owner == owner && row.lease_remaining_ms > 0) =>
+                        .any(|row| row.owner == listed_owner && row.lease_remaining_ms > 0) =>
                 {
                     continue;
                 }
@@ -213,6 +218,13 @@ mod tests {
             lease_remaining_ms: ms,
             ..Default::default()
         };
+        let history = Events::read(
+            r#"bgp_injection_lease_expiries_total{owner="literal:_other"} 1
+bgp_injection_lease_expiries_total{owner="_other"} 2"#,
+        )
+        .checks(Some(&[lease("_other", 1)]));
+        assert_eq!(history.len(), 1);
+        assert!(history[0].detail.contains("aggregated"));
         let checks = |rows: &[InjectionLeaseEntry]| Events::read(sample).checks(Some(rows));
         assert!(checks(&[lease("controller", 1)]).is_empty());
         assert!(
