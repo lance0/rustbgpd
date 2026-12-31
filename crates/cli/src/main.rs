@@ -506,7 +506,7 @@ enum Command {
         /// and policy, and the paths within the peer's Add-Path send
         /// limit are tagged with their outbound path ID. Omit for the
         /// global Loc-RIB view.
-        #[arg(long, requires = "explain")]
+        #[arg(long, requires = "explain", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         explain_peer: Option<String>,
 
         /// Filter by origin ASN (last ASN in AS_PATH; 0 is rejected)
@@ -1930,6 +1930,7 @@ enum RibAction {
     #[command(visible_alias = "recv")]
     Received {
         /// Neighbor address
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         address: String,
         /// Address family filter
         #[arg(short = 'a', long, value_parser = family_value)]
@@ -1982,7 +1983,7 @@ enum RibAction {
         /// Route Distinguisher ("asn:nn", "ip:nn", or 0x/0X plus 16 hex digits) - explain the
         /// VPNv4/VPNv6 export ladder for the (RD, prefix) identity,
         /// including the RFC 4684 RT-Constrain membership gate
-        #[arg(long, requires = "explain")]
+        #[arg(long, requires = "explain", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         rd: Option<String>,
         /// Explain the labeled-unicast (SAFI 4, RFC 8277) export ladder
         /// for the prefix instead of the plain unicast ladder
@@ -9892,6 +9893,33 @@ printf '%s\n' "${COMPREPLY[@]}"
             0,
             "invalid inherited options must not reach LookupBestPath"
         );
+    }
+
+    #[test]
+    fn empty_rib_selectors_do_not_change_the_view() {
+        for args in [
+            &["received", "", "--count"][..],
+            &["received", "", "--json-lines"],
+            &[
+                "--prefix",
+                "192.0.2.0/24",
+                "--explain",
+                "--explain-peer",
+                "",
+            ],
+            &[
+                "advertised",
+                "192.0.2.1",
+                "--prefix",
+                "192.0.2.0/24",
+                "--explain",
+                "--rd",
+                "",
+            ],
+        ] {
+            let command = ["rbgp", "rib"].into_iter().chain(args.iter().copied());
+            assert!(Cli::try_parse_from(command).is_err(), "{args:?}");
+        }
     }
 
     #[test]
