@@ -303,6 +303,67 @@ async fn ip_events_during_the_read_do_not_hide_a_lost_host() {
     r.h.originator.shutdown().await;
 }
 
+async fn replacement_read_after_binding_refusal(publish_first: Option<bool>) {
+    let mut r = ManualReader::spawn(&instance_table(100));
+    r.start_with(&[]).await;
+    let next = instance_table_with(evpn_instance(
+        65000,
+        100,
+        777,
+        Some("br-new".to_owned()),
+        false,
+    ));
+    assert!(r.h.originator.replace_runtime_model(
+        next,
+        Arc::new(BTreeMap::new()),
+        Arc::new(BTreeSet::new())
+    ));
+    let (query, _) = r.query().await;
+    assert_eq!(
+        query.instances.get(vni(100)).unwrap().bridge.as_deref(),
+        Some("br-new")
+    );
+    let mut start = tokio::time::Instant::now();
+    if publish_first == Some(true) {
+        r.needed.notify_one();
+        // Let the actor consume the notification while the reply is pending.
+        settle().await;
+    }
+    query
+        .reply
+        .send(Err(DataplaneError::HostBindingPending))
+        .unwrap();
+    if publish_first == Some(false) {
+        settle().await;
+        start = tokio::time::Instant::now();
+        r.needed.notify_one();
+    }
+    let (retry, _) = r.query().await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_secs(if publish_first.is_some() { 1 } else { 10 })
+    );
+    retry.reply.send(Ok(vec![learned(3, 33)])).unwrap();
+    settle().await;
+    assert_eq!(r.h.advertised(), vec![macip_key_with(777, 3, None)]);
+    r.h.originator.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn binding_retry_after_inventory_publication() {
+    replacement_read_after_binding_refusal(Some(false)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn binding_retry_keeps_publication_before_refusal() {
+    replacement_read_after_binding_refusal(Some(true)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn binding_retry_without_publication_waits_ten_seconds() {
+    replacement_read_after_binding_refusal(None).await;
+}
+
 /// The old reply describes the old bridge, so it must not be applied, and
 /// the new bridge is read at once.
 #[tokio::test(start_paused = true)]

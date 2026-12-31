@@ -107,6 +107,10 @@ pub enum DataplaneError {
     #[error("kernel check unanswered: {0}")]
     Unanswered(String),
 
+    /// The link inventory does not yet describe the requested bridge or VLAN.
+    #[error("local host read waiting for bridge or VLAN binding")]
+    HostBindingPending,
+
     /// Generic kernel-side error not classified above. Retried on the
     /// failed-op backoff schedule.
     #[error("kernel error: {0}")]
@@ -125,6 +129,7 @@ impl DataplaneError {
             | Self::NeighborStampFailed(_)
             | Self::Unconfirmed(_)
             | Self::Unanswered(_)
+            | Self::HostBindingPending
             | Self::Other(_) => FailureClass::Transient,
             Self::InvalidArgument(_)
             | Self::LinkNotFound { .. }
