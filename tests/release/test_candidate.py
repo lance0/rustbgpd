@@ -267,11 +267,29 @@ class CandidateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "flowspec-controller"):
                     candidate.lab(self.root, "flowspec-controller", self.root, {})
 
-    def test_flowspec_controller_uses_the_candidate_binaries(self):
+    def test_labs_use_the_candidate_binaries(self):
         folder = self.root / "artifacts" / "debug"
-        with mock.patch.object(candidate, "run", return_value="PASS seed=9 steps=17 elapsed=1.0s\n") as run:
-            candidate.lab(self.root, "flowspec-controller", folder, {})
-        self.assertEqual(run.call_args.args[1][-2:], ["--bin-dir", str(folder)])
+        for name, flag, marker in (
+            ("flowspec-controller", "--bin-dir", "PASS seed=9 steps=17 elapsed=1.0s"),
+            ("operators-at-once", "--bin-dir", "PASS histories=32 elapsed=1.0s"),
+            ("monitoring", "--bin-dir", "Replayed 2 alerts with original holds and series expiry"),
+            ("policy-reference", "--bin", "BMP, MRT, rejected routes, events, counters and explanations agree"),
+        ):
+            with self.subTest(name=name), mock.patch.object(candidate, "image"), \
+                    mock.patch.object(candidate, "run", return_value=marker) as run:
+                candidate.lab(self.root, name, folder, {})
+                self.assertEqual(run.call_args.args[1][-2:], [flag, str(folder)])
+
+    def test_reload_matrix_mounts_the_selected_binaries(self):
+        folder = self.root / "artifacts" / "debug"
+        folder.mkdir(parents=True)
+        for name, body in (("uv", "exit 0"), ("docker", 'printf "%s\\n" "$@"')):
+            stub = self.root / name
+            stub.write_text(f"#!/bin/sh\n{body}\n")
+            stub.chmod(0o755)
+        env = dict(os.environ, BIN=str(folder), PATH=f"{self.root}:{os.environ['PATH']}")
+        argv = subprocess.check_output(["bash", "tests/interop/reload-matrix/run.sh"], env=env, text=True)
+        self.assertIn(f"{folder}:/bin-under-test:ro", argv.splitlines())
 
     def test_flowspec_histories_uses_the_candidate_binaries(self):
         folder = self.root / "artifacts" / "debug"
@@ -312,9 +330,25 @@ class CandidateTests(unittest.TestCase):
         status, checks = self.main("--only", "check-model-functions", run=mock.Mock(side_effect=IndexError))
         self.assertEqual((status, checks["check-model-functions"]["result"]), (1, "FAIL"))
 
+    def test_resume_retries_a_pass_from_a_dirty_interrupted_run(self):
+        name = "check-model-functions"
+        clean = mock.Mock()
+
+        def review(*args):
+            clean.side_effect = ValueError("dirty candidate: M x")
+            return "1 models: no listed function changed"
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.main("--only", name, "package-install", clean=clean, run=review,
+                      manual_result=mock.Mock(side_effect=KeyboardInterrupt))
+        retry = mock.Mock(side_effect=ValueError("model changed"))
+        status, checks = self.main("--resume", "--only", name, run=retry)
+        self.assertEqual(status, 1)
+        self.assertIn("dirty candidate", checks[name]["previous"][0]["reason"])
+
     def test_checkout_changed_during_the_run_fails_its_checks(self):
         reviewed = mock.Mock(return_value="1 models: no listed function changed")
-        dirty = mock.Mock(side_effect=[None, ValueError("dirty candidate: M x")])
+        dirty = mock.Mock(side_effect=[None, None, ValueError("dirty candidate: M x")])
         _, checks = self.main("--only", "check-model-functions", run=reviewed, clean=dirty)
         self.assertEqual(checks["check-model-functions"]["result"], "FAIL")
 
