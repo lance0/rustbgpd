@@ -509,7 +509,13 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
     let cfg = neighbor.config.as_ref();
     let retained = neighbor.retention_only == Some(true);
     let absent = || absent_posture_label(neighbor).to_string();
-    let title = format!(" Peer Detail: {address} | r Routes | Esc peer table | j/k scroll ");
+    let warning = if app.neighbors_freshness == Some(Freshness::Stale) {
+        "stale | "
+    } else {
+        ""
+    };
+    let title =
+        format!(" {warning}Peer Detail: {address} | r Routes | Esc peer table | j/k scroll ");
 
     let block = Block::default()
         .title(title)
@@ -1774,6 +1780,19 @@ mod tests {
             line.contains(expected),
             "detail row {label:?} did not contain {expected:?}: {line:?}"
         );
+    }
+
+    #[test]
+    fn peer_detail_marks_stale_roster_until_recovery() {
+        let mut app = App::new();
+        app.on_data(snapshot(vec![safety_neighbor()], Freshness::Fresh));
+        app.view = View::PeerDetail("192.0.2.2".into());
+        app.on_data(snapshot(Vec::new(), Freshness::Stale));
+        assert!(rendered_detail(&mut app, 80, 12).contains("stale | Peer Detail"));
+        app.on_data(snapshot(vec![safety_neighbor()], Freshness::Fresh));
+        let recovered = rendered_detail(&mut app, 80, 12);
+        assert!(recovered.contains("Peer Detail"));
+        assert!(!recovered.contains("stale | Peer Detail"));
     }
 
     #[test]
