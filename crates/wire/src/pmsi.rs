@@ -51,6 +51,28 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::error::DecodeError;
+use crate::notification::update_subcode;
+
+struct PmsiDecodeFailure {
+    subcode: u8,
+    detail: String,
+}
+
+impl PmsiDecodeFailure {
+    fn length(detail: String) -> Self {
+        Self {
+            subcode: update_subcode::ATTRIBUTE_LENGTH_ERROR,
+            detail,
+        }
+    }
+
+    fn value(detail: String) -> Self {
+        Self {
+            subcode: update_subcode::OPTIONAL_ATTRIBUTE_ERROR,
+            detail,
+        }
+    }
+}
 
 /// PMSI tunnel type (RFC 6514 §5, IANA registry RFC 7385 §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,15 +164,14 @@ const fn composite_tunnel_type(value: u8) -> bool {
     }
 }
 
-fn validate_tunnel_type(value: u8) -> Result<(), DecodeError> {
+fn validate_tunnel_type(value: u8) -> Result<(), PmsiDecodeFailure> {
     let experimental = matches!(value, 0x7b..=0x7e | 0xfb..=0xfe);
     if assigned_tunnel_type(value) || experimental || composite_tunnel_type(value) {
         Ok(())
     } else {
-        Err(DecodeError::MalformedField {
-            message_type: "UPDATE",
-            detail: format!("PMSI Tunnel type {value:#04x} is unassigned or invalid"),
-        })
+        Err(PmsiDecodeFailure::value(format!(
+            "PMSI Tunnel type {value:#04x} is unassigned or invalid"
+        )))
     }
 }
 
@@ -262,14 +283,33 @@ impl PmsiTunnel {
     /// - has a composite identifier shorter than the RFC 8317 receiver-label
     ///   prefix.
     pub fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode_inner(value).map_err(|error| DecodeError::MalformedField {
+            message_type: "UPDATE",
+            detail: error.detail,
+        })
+    }
+
+    /// Decode a PMSI Tunnel attribute value for UPDATE error reporting,
+    /// carrying the erroneous attribute bytes and the matching RFC 4271
+    /// error subcode.
+    pub(crate) fn decode_update_attribute(
+        value: &[u8],
+        flags: u8,
+        type_code: u8,
+    ) -> Result<Self, DecodeError> {
+        Self::decode_inner(value).map_err(|error| DecodeError::UpdateAttributeError {
+            subcode: error.subcode,
+            data: crate::attribute::attr_error_data(flags, type_code, value),
+            detail: error.detail,
+        })
+    }
+
+    fn decode_inner(value: &[u8]) -> Result<Self, PmsiDecodeFailure> {
         if value.len() < 5 {
-            return Err(DecodeError::MalformedField {
-                message_type: "UPDATE",
-                detail: format!(
-                    "PMSI Tunnel attribute truncated: need ≥5 bytes (flags+type+label), got {}",
-                    value.len()
-                ),
-            });
+            return Err(PmsiDecodeFailure::length(format!(
+                "PMSI Tunnel attribute truncated: need ≥5 bytes (flags+type+label), got {}",
+                value.len()
+            )));
         }
         let flags = value[0];
         let tunnel_type_value = value[1];
@@ -279,24 +319,18 @@ impl PmsiTunnel {
         let rest = &value[5..];
 
         if composite_tunnel_type(tunnel_type_value) && rest.len() < 3 {
-            return Err(DecodeError::MalformedField {
-                message_type: "UPDATE",
-                detail: format!(
-                    "composite PMSI Tunnel type {tunnel_type_value:#04x} identifier length {} (expected at least 3)",
-                    rest.len()
-                ),
-            });
+            return Err(PmsiDecodeFailure::length(format!(
+                "composite PMSI Tunnel type {tunnel_type_value:#04x} identifier length {} (expected at least 3)",
+                rest.len()
+            )));
         }
 
         let tunnel_identifier = match (tunnel_type, rest.len()) {
             (PmsiTunnelType::NoTunnelInfo, 0) => PmsiTunnelIdentifier::Empty,
             (PmsiTunnelType::NoTunnelInfo, len) => {
-                return Err(DecodeError::MalformedField {
-                    message_type: "UPDATE",
-                    detail: format!(
-                        "PMSI Tunnel type 0 requires an empty identifier, got {len} octets"
-                    ),
-                });
+                return Err(PmsiDecodeFailure::length(format!(
+                    "PMSI Tunnel type 0 requires an empty identifier, got {len} octets"
+                )));
             }
             (PmsiTunnelType::IngressReplication, 4) => {
                 let mut o = [0u8; 4];
@@ -309,12 +343,9 @@ impl PmsiTunnel {
                 PmsiTunnelIdentifier::Ipv6(Ipv6Addr::from(o))
             }
             (PmsiTunnelType::IngressReplication, len) => {
-                return Err(DecodeError::MalformedField {
-                    message_type: "UPDATE",
-                    detail: format!(
-                        "PMSI Tunnel type 6 identifier length {len} (expected 4 or 16)"
-                    ),
-                });
+                return Err(PmsiDecodeFailure::length(format!(
+                    "PMSI Tunnel type 6 identifier length {len} (expected 4 or 16)"
+                )));
             }
             (_, 0) => PmsiTunnelIdentifier::Empty,
             _ => PmsiTunnelIdentifier::Raw(rest.to_vec()),
