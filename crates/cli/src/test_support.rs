@@ -364,6 +364,8 @@ pub(crate) struct MockState {
     pub(crate) last_list_evpn_page: Mutex<Option<server_proto::ListBestEvpnRoutesRequest>>,
     pub(crate) list_evpn_page_response: Mutex<server_proto::ListBestEvpnRoutesResponse>,
     pub(crate) list_flowspec_response: Mutex<server_proto::ListFlowSpecResponse>,
+    pub(crate) last_batch_flow_spec_export:
+        Mutex<Option<server_proto::BatchListFlowSpecExportDispositionsRequest>>,
     pub(crate) batch_flow_spec_export_response:
         Mutex<Option<server_proto::BatchListFlowSpecExportDispositionsResponse>>,
     // Later FlowSpec pages, served by the request's page_token.
@@ -1961,8 +1963,9 @@ impl rustbgpd_api::proto::injection_service_server::InjectionService for MockInj
 
     async fn batch_list_flow_spec_export_dispositions(
         &self,
-        _request: Request<server_proto::BatchListFlowSpecExportDispositionsRequest>,
+        request: Request<server_proto::BatchListFlowSpecExportDispositionsRequest>,
     ) -> Result<Response<server_proto::BatchListFlowSpecExportDispositionsResponse>, Status> {
+        *self.state.last_batch_flow_spec_export.lock().await = Some(request.into_inner());
         match self
             .state
             .batch_flow_spec_export_response
