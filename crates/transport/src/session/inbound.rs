@@ -3505,14 +3505,23 @@ impl PeerSession {
         // have different next hops. Reject only the affected announcements.
         let body_next_hop = Self::body_next_hop(&parsed.attributes);
         let is_local = |hop: IpAddr| {
-            !hop.is_unspecified()
-                && self.connection.is_some_and(|c| {
-                    let local = c.local.ip().to_canonical();
-                    local != c.remote.ip().to_canonical()
+            if hop.is_unspecified() {
+                return false;
+            }
+            match self.connection {
+                Some(connection) => {
+                    let local = connection.local.ip().to_canonical();
+                    local != connection.remote.ip().to_canonical()
                         && (hop.to_canonical() == local
                             || Some(hop) == self.config.local_address
                             || Some(hop) == self.config.local_ipv6_nexthop.map(IpAddr::V6))
-                })
+                }
+                None => {
+                    hop.to_canonical() != self.peer_ip.to_canonical()
+                        && (Some(hop) == self.config.local_address
+                            || Some(hop) == self.config.local_ipv6_nexthop.map(IpAddr::V6))
+                }
+            }
         };
         let self_body = has_body_nlri && self.ipv4_body_eligible() && is_local(body_next_hop);
         let self_mp = if has_mp_reach_attr {
