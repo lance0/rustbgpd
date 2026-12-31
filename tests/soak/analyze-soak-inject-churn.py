@@ -234,8 +234,13 @@ def generation(text: str):
     return int(incarnation), int(sequence)
 
 
-def analyze_leases(run_dir: str, meta: dict) -> dict:
+def analyze_leases(run_dir: str, meta: dict, elapsed: list[float]) -> dict:
     owners, events, samples, readyz = load_lease_evidence(run_dir, meta)
+    # Only the baseline and the final sample after controller shutdown
+    # are unpaired. The first periodic row can also be at second zero.
+    if len(samples) != len(elapsed) - 2 or any(
+            row["elapsed_sec"] != elapsed[i] for i, row in enumerate(samples, 1)):
+        raise ValueError("lease samples do not match the periodic CSV rows")
     keys, lease = meta["lease_keys_per_owner"], meta["lease_seconds"]
     flapper, healthy = owners[-1], owners[:-1]
 
@@ -253,9 +258,15 @@ def analyze_leases(run_dir: str, meta: dict) -> dict:
         if row["elapsed_sec"] < meta["warmup_sec"]:
             continue
         checked += 1
-        live = {entry.get("owner") for entry in row["leases"]
-                if isinstance(entry, dict)
-                and safe_float(str(entry.get("leaseRemainingMs", 0))) not in (None, 0.0)}
+        live = set()
+        for entry in row["leases"]:
+            remaining = entry.get("leaseRemainingMs", 0) if isinstance(entry, dict) else None
+            if isinstance(remaining, str) and remaining.isdecimal():
+                remaining = int(remaining)
+            if type(remaining) is not int or not 0 <= remaining <= 0xffffffff:
+                raise ValueError("invalid leaseRemainingMs")
+            if remaining:
+                live.add(entry.get("owner"))
         for index, owner in enumerate(healthy):
             if row["frr_counts"][index] != keys or owner not in live:
                 presence_violations.append(
@@ -435,7 +446,7 @@ def main() -> int:
         return 2
     if lease_mode:
         try:
-            result["gates"].update(analyze_leases(args.run_dir, meta))
+            result["gates"].update(analyze_leases(args.run_dir, meta, elapsed_values))
         except (OSError, ValueError) as exc:
             print(f"error reading lease evidence: {exc}", file=sys.stderr)
             return 2

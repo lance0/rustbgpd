@@ -276,7 +276,7 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
     # after the final row reaches the planned hold duration.
     if stamps and cycles["receipt_ts"] is not None:
         tail = cycles["receipt_ts"] - stamps[-1]
-        if tail >= 2 * grace:
+        if not 0 <= tail < 2 * grace:
             observation_gaps.append(
                 {"from_sec": elapsed[-1], "to_sec": elapsed[-1] + tail})
 
@@ -468,6 +468,7 @@ def main() -> int:
     if not rows:
         print("error: samples.csv is empty", file=sys.stderr)
         return 2
+    previous_stamp = None
     for line, row in enumerate(rows, 2):
         for column in REQUIRED - {"timestamp"}:
             value = safe_float(row.get(column))
@@ -484,7 +485,10 @@ def main() -> int:
                       file=sys.stderr)
                 return 2
         try:
-            parse_ts(row["timestamp"])
+            stamp = parse_ts(row["timestamp"])
+            if previous_stamp is not None and stamp < previous_stamp:
+                raise ValueError("timestamp went backwards")
+            previous_stamp = stamp
         except ValueError:
             print(f"error: row {line}: invalid timestamp", file=sys.stderr)
             return 2

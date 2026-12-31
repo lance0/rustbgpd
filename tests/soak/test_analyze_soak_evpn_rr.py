@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -700,6 +701,15 @@ class ReflectorContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 0, payload or result.stderr)
         self.assertEqual(payload["gates"]["progress"]["value"]["longest_gap_sec"], 80)
 
+    def test_final_table_has_the_same_deadline_as_each_step(self):
+        for ms, status in ((10000, 0), (10001, 1)):
+            run = reflector_run()
+            run["cycles"] = [line.replace("converge_ms=412", f"converge_ms={ms}")
+                             if "evpn_epoch n=2 " in line else line for line in run["cycles"]]
+            result, payload = run_analyzer(**run)
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(payload["gates"]["evpn_convergence"]["pass"], status == 0)
+
     def test_rss_ceiling_follows_the_current_rounds(self):
         rows = reflector_run()["rows"]
         rows[4]["rss_mb"] = 1700.0
@@ -768,6 +778,28 @@ class ReflectorContracts(unittest.TestCase):
             with self.subTest(which=which, before=before):
                 lines = [line.replace(before, after) if which in line else line for line in reflector_cycles()]
                 self.failure("evpn_steps", cycles=lines)
+
+    def test_log_copy_delay_cannot_extend_the_flap_window(self):
+        run = reflector_run()
+        run["rows"][5]["established"] = PEERS + 1  # +150s; last recovery +119s, copied +121s
+        self.failure("session_floor", **run)
+
+    def test_current_flap_requires_a_driver_time(self):
+        lines = [line.replace("down wall_us=", "down other=") for line in reflector_cycles()]
+        result, _ = run_analyzer(**{**reflector_run(), "cycles": lines})
+        self.assertEqual(result.returncode, 2)
+
+    def test_flap_time_after_a_small_clock_step_is_accepted(self):
+        lines = reflector_cycles()
+        indices = [i for i, line in enumerate(lines) if "evpn_flap" in line][:2]
+        for index, offset in zip(indices, (1_000_000, 1_500_000)):
+            stamp = re.search(r"^\[[^\]]+\]", lines[index]).group(0)
+            copied = datetime.fromisoformat(stamp[1:-1]).replace(tzinfo=timezone.utc)
+            wall = int((copied.timestamp() + 1) * 1_000_000) + offset - 1_000_000
+            lines[index] = re.sub(r"wall_us=\d+", f"wall_us={wall}", lines[index])
+        result, payload = run_analyzer(**{**reflector_run(), "cycles": lines})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(payload["gates"]["flap_accounting"]["pass"])
 
     def test_invalid_or_ambiguous_cycle_evidence(self):
         for replacement in ("plain=1.5", "plain=0 plain=1"):

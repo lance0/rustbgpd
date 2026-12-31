@@ -205,7 +205,16 @@ def parse_evpn_cycles(lines: list[str], current: bool) -> dict:
             flap.setdefault("client", fields.get("client"))
             if flap["client"] != fields.get("client"):
                 flap["client_mismatch"] = True
-            flap[state] = ts
+            if current:
+                # The runner can copy several events together after recovery.
+                # Allow one copied second for a small backward clock step that
+                # puts the log line before the driver's event second.
+                wall_us = fields.get("wall_us", 0)
+                if not 0 < wall_us < (ts + 2) * 1_000_000:
+                    raise ValueError(f"cycles.log:{line}: invalid flap wall_us={wall_us}")
+                flap[state] = wall_us / 1_000_000
+            else:
+                flap[state] = ts
             if state == "up":
                 flap["reestablish_ms"] = fields.get("reestablish_ms")
         elif current and body.startswith("evpn_"):
@@ -239,8 +248,11 @@ def epoch_defects(e: dict, meta: dict) -> list[str]:
     if not isinstance(e.get("check_wall_us"), int) or e["check_wall_us"] <= 0:
         bad.append(f"check_wall_us={e.get('check_wall_us')} (driver check time missing)")
     ms = e.get("converge_ms")
-    if ms is None or not 0 <= ms <= meta["converge_cap_sec"] * 1000:
-        bad.append(f"converge_ms={ms} outside 0..{meta['converge_cap_sec'] * 1000}")
+    cap_ms = meta["converge_cap_sec"] * 1000
+    if "reflector_version" in meta:
+        cap_ms = min(cap_ms, STEP_LIMIT_MS)
+    if ms is None or not 0 <= ms <= cap_ms:
+        bad.append(f"converge_ms={ms} outside 0..{cap_ms}")
     return bad
 
 

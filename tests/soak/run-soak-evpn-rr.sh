@@ -523,9 +523,8 @@ main() {
     if [[ -z ${SOAK_BIN_DIR:-} ]]; then
         log "building daemon + rbgp + evpn-rr-soak (--release), locked"
         SOURCE_COMMIT="$(soak_source_commit)"
-        (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target \
-            -p rustbgpd -p rustbgpctl -p rustbgpd-evpn-load \
-            --bin rustbgpd --bin rbgp --bin evpn-rr-soak) >"$RUN_DIR/build.log" 2>&1
+        soak_build release rustbgpd:rustbgpd rustbgpctl:rbgp rustbgpd-evpn-load:evpn-rr-soak \
+            >"$RUN_DIR/build.log" 2>&1
         SOAK_BIN_DIR="$REPO_ROOT/target/release"
     fi
     DAEMON="$SOAK_BIN_DIR/rustbgpd"

@@ -548,6 +548,14 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse(payload["gates"]["session_floor"]["pass"])
 
+    def test_countdown_must_be_observed_during_its_trip(self):
+        for age, valid in ((59, False), (60, True), (81, True), (200, False)):
+            with self.subTest(age=age):
+                cycles = [line.replace(ts(63), ts(age)) if "trip 1 countdown_ms" in line else line
+                          for line in smoke_cycles()]
+                _, payload = run_analyzer(smoke_rows(), cycles, smoke_meta())
+                self.assertEqual(payload["gates"]["trip_accounting"]["pass"], valid)
+
     def test_missing_countdown_evidence_fails(self):
         cycles = [l for l in smoke_cycles() if "trip 2 countdown_ms" not in l]
         result, payload = run_analyzer(smoke_rows(), cycles, smoke_meta())
@@ -691,6 +699,15 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertEqual(gate["value"]["longest_consecutive"], 2)
         self.assertEqual(gate["value"]["observation_gap_count"], 1)
 
+    def test_reversed_sample_clock_is_not_a_trip_window(self):
+        rows = smoke_rows()
+        rows[7]["established"] = "11"
+        self.assertEqual(run_analyzer(rows, smoke_cycles(), smoke_meta())[0].returncode, 1)
+        rows[7]["timestamp"] = ts(60)
+        result, _ = run_analyzer(rows, smoke_cycles(), smoke_meta())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("timestamp", result.stderr)
+
     def test_readyz_observation_gap_at_window_edges_fails(self):
         for rows in (long_rows()[2:], long_rows()[:-2]):
             result, payload = run_analyzer(rows, long_cycles(), long_meta())
@@ -764,7 +781,9 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
                 copied = (Path(run_dir) / "cycles.log").read_text().splitlines()
             if not timed:
                 copied = [line.split(" wall_us=")[0] for line in copied]
-            evidence = [line for line in trip_block(1, 60) if any(
+            # The CLI observed the countdown when the runner copied the breach.
+            observed = copied[0].split("]", 1)[0].lstrip("[")
+            evidence = [line.replace(ts(63), observed) for line in trip_block(1, 60) if any(
                 word in line for word in ("exceeded_total", "countdown_ms", "complete"))]
             cycles = analyzer.parse_cycles(
                 [line for line in smoke_cycles() if " trip 1 " not in line] + copied + evidence)

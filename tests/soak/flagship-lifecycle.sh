@@ -41,6 +41,32 @@ soak_source_commit() {
     printf '%s\n' "$commit${untracked:+-untracked}"
 }
 
+# A configured build.target puts executables under target/<triple>/ even
+# with --target-dir. Never stamp an older target/<profile>/ binary as ours.
+soak_build() (
+    local profile=$1 pair
+    shift
+    local -a args=()
+    for pair in "$@"; do
+        args+=(-p "${pair%:*}" --bin "${pair#*:}")
+    done
+    cd "$REPO_ROOT"
+    cargo build --profile "$profile" --locked --target-dir target \
+        --message-format=json-render-diagnostics "${args[@]}" | python3 -c '
+import json, sys
+from pathlib import Path
+
+folder = Path.cwd() / "target" / sys.argv[1]
+expected = {folder / pair.split(":")[1] for pair in sys.argv[2:]}
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["reason"] == "compiler-artifact" and message.get("executable"):
+        expected.discard(Path(message["executable"]))
+if expected:
+    sys.exit("Cargo did not build: " + ", ".join(map(str, sorted(expected))))
+' "$profile" "$@"
+)
+
 start_flagship_lifecycle() {
     local boot start identity_tmp coproc_input runner_pid=$BASHPID
     # shellcheck disable=SC2153 # both flagship runners assign RUN_DIR.

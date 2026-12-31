@@ -155,6 +155,16 @@ class Gate9AnalyzerContracts(unittest.TestCase):
         self.assertFalse(gates["evidence_complete"]["pass"], report)
         self.assertIn("planned duration", gates["evidence_complete"]["detail"])
 
+    def test_missing_middle_of_planned_window_fails(self):
+        rows = good_rows(5)
+        for field in ("ts_unix", "elapsed_sec"):
+            rows[-1][field] = str(int(rows[-1][field]) + 86000)
+        result, report = run_analyzer(
+            rows, "--duration-sec", "86400", "--sample-interval-sec", "60")
+        self.assertEqual(result.returncode, 1)
+        gates = {gate["name"]: gate for gate in report["gates"]}
+        self.assertFalse(gates["evidence_complete"]["pass"])
+
     def test_planned_stop_boundary_tolerates_sample_interval(self):
         rows = good_rows()[:9]  # 120..600, planned 600 + interval 60
         result, report = run_analyzer(

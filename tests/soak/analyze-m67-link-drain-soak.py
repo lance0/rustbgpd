@@ -8,7 +8,7 @@ verdict for the soak-specific gates:
   - vtep sessions to both PEs have no confirmed loss or sustained probe
     gap and are Established in the final CSV row,
   - container restart counters stay flat,
-  - the run observes both drained and recovered phases,
+  - each drain has its own measured recovery,
   - pe1/pe2 DF role and link-drain gauges transition through the expected states,
   - every blackout sample was actually measured (no -1 unmeasured sentinel),
   - measured blackout and recovery-release samples remain under their bounds,
@@ -45,9 +45,7 @@ def safe_float(value: str | None) -> float | None:
 
 def safe_int(value: str | None) -> int | None:
     parsed = safe_float(value)
-    if parsed is None:
-        return None
-    return int(parsed)
+    return int(parsed) if parsed is not None and parsed.is_integer() else None
 
 
 def linreg(xs: list[float], ys: list[float]) -> float:
@@ -93,9 +91,8 @@ def false_run_stats(rows: list[dict[str, str]], key: str) -> tuple[int, int, int
 
 
 def is_flat(rows: list[dict[str, str]], key: str) -> bool:
-    values = [safe_int(row.get(key)) for row in rows]
-    values = [value for value in values if value is not None]
-    return bool(values) and len(set(values)) == 1
+    first = safe_int(rows[0].get(key))
+    return first is not None and all(safe_int(row.get(key)) == first for row in rows)
 
 
 def slope_mb_per_hour(rows: list[dict[str, str]], key: str) -> float:
@@ -117,12 +114,29 @@ def peak(rows: list[dict[str, str]], key: str) -> float:
     return max(values) if values else float("nan")
 
 
-def latest_int(rows: list[dict[str, str]], key: str) -> int | None:
-    for row in reversed(rows):
-        value = safe_int(row.get(key))
-        if value is not None:
-            return value
-    return None
+def complete_cycles(rows: list[dict[str, str]]) -> bool:
+    cycle = 0
+    pending = None
+    for index, row in enumerate(rows):
+        phase = row.get("phase")
+        if index == 0:
+            if phase != "bootstrap":
+                return False
+        elif pending is not None:
+            if (phase != "recovered" or safe_float(row.get("blackout_ms")) != pending
+                    or safe_float(row.get("release_ms")) is None):
+                return False
+            pending = None
+        elif phase == "drained":
+            cycle += 1
+            pending = safe_float(row.get("blackout_ms"))
+            if pending is None:
+                return False
+        elif phase != "idle" or not cycle:
+            return False
+        if safe_int(row.get("cycle")) != cycle:
+            return False
+    return cycle > 0 and pending is None
 
 
 def main() -> None:
@@ -192,7 +206,7 @@ def main() -> None:
                 sys.exit(2)
     runtime_sec = max(elapsed_values) - min(elapsed_values)
     max_cycle = max((safe_int(row.get("cycle")) or 0) for row in rows)
-    phases = {row.get("phase", "") for row in rows}
+    phases = {row.get("phase") or "" for row in rows}
     steady_rows = [
         row for row in rows
         if (safe_int(row.get("elapsed_sec")) or 0) >= args.warmup_sec
@@ -208,7 +222,7 @@ def main() -> None:
 
     blackout_samples = numeric_values(rows, "blackout_ms")
     release_samples = numeric_values(rows, "release_ms")
-    latest_failures = latest_int(rows, "failures")
+    bad_counts = sum(safe_int(row.get("failures")) != 0 for row in rows)
     pe1_session_stats = false_run_stats(rows, "pe1_session_established")
     pe2_session_stats = false_run_stats(rows, "pe2_session_established")
     # Historical zeroes conflated missing probes and session loss. Keep
@@ -234,8 +248,8 @@ def main() -> None:
     def gate(name: str, passed: bool, detail: str) -> None:
         gates.append({"name": name, "pass": bool(passed), "detail": detail})
 
-    gate("no_harness_failures", latest_failures == 0,
-         f"latest failures={latest_failures}")
+    gate("no_harness_failures", bad_counts == 0,
+         f"rows with missing, invalid or nonzero failures={bad_counts}")
     gate("minimum_cycles", max_cycle >= args.min_cycles,
          f"observed {max_cycle} cycle(s), required {args.min_cycles}")
     gate("sessions_stayed_established",
@@ -260,8 +274,8 @@ def main() -> None:
          and is_flat(rows, "vtep_restart_count"),
          "docker restart counters did not change")
     gate("drained_and_recovered_phases_observed",
-         "drained" in phases and "recovered" in phases,
-         f"phases={sorted(phases)}")
+         complete_cycles(rows),
+         f"expected consecutive drain/recovery pairs with timings; phases={sorted(phases)}")
     gate("link_drain_toggled",
          "1" in {row.get("pe1_link_drain") for row in rows}
          and "0" in {row.get("pe1_link_drain") for row in rows},
@@ -287,8 +301,9 @@ def main() -> None:
          f"max blackout={max(valid_blackouts) if valid_blackouts else None}ms cap={args.blackout_bound_ms}ms")
     gate("release_bounded",
          bool(release_samples)
-         and max(release_samples) < args.release_bound_ms,
-         f"max release={max(release_samples) if release_samples else None}ms cap={args.release_bound_ms}ms")
+         and min(release_samples) >= 0 and max(release_samples) < args.release_bound_ms,
+         f"release range={min(release_samples, default=None)}..{max(release_samples, default=None)}ms "
+         f"cap={args.release_bound_ms}ms")
 
     for node, slope in slopes.items():
         if slope_enforced:

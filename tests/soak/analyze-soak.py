@@ -30,6 +30,7 @@ import argparse
 import csv
 import json
 import math
+from pathlib import Path
 import sys
 from typing import Optional
 
@@ -70,12 +71,8 @@ def percentile(vs: list[float], p: float) -> float:
 
 
 def safe_int(s: Optional[str]) -> Optional[int]:
-    if s is None or s in ("", "NaN"):
-        return None
-    try:
-        return int(float(s))
-    except (TypeError, ValueError):
-        return None
+    value = safe_float(s)
+    return int(value) if value is not None and value.is_integer() else None
 
 
 def safe_float(s: Optional[str]) -> Optional[float]:
@@ -306,8 +303,10 @@ def main() -> int:
         "msgs_recv_total",
     )
     counter_invalid = {}
+    counter_resets = []
     for col in counter_columns:
         bad = 0
+        previous = None
         for line, r in enumerate(rows, 2):
             value = safe_int(r.get(col))
             if value is None:
@@ -317,6 +316,10 @@ def main() -> int:
                 check_nonnegative(value, col, line=line)
             except ValueError:
                 bad += 1
+            if (col in ("session_flaps_total", "outbound_drops_total")
+                    and previous is not None and value < previous and col not in counter_resets):
+                counter_resets.append(col)
+            previous = value
         if bad:
             counter_invalid[col] = bad
 
@@ -380,6 +383,16 @@ def main() -> int:
     # Monitor evidence is required and must prove convergence.
     monitor_summary = None
     monitor_failures: list[str] = []
+    plan = Path(args.csv).with_name("run.json")
+    planned_count = None
+    if plan.exists():
+        try:
+            per_tester = strict_json_loads(plan.read_text())["count_per_tester"]
+            if type(per_tester) is not int or per_tester <= 0:
+                raise ValueError("invalid count_per_tester")
+            planned_count = 2 * per_tester
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            monitor_failures.append(f"monitor plan unreadable: {exc}")
     if not args.monitor_json:
         monitor_failures.append("monitor.json evidence missing (no --monitor-json)")
     else:
@@ -427,6 +440,10 @@ def main() -> int:
                         ):
                             monitor_failures.append(
                                 f"monitor expected count invalid: {expected!r}"
+                            )
+                        elif planned_count is not None and expected != planned_count:
+                            monitor_failures.append(
+                                f"monitor expected {expected} routes, planned {planned_count}"
                             )
                         if (
                             isinstance(final_count, bool)
@@ -500,6 +517,7 @@ def main() -> int:
     fails: list[str] = []
     fails.extend(monitor_failures)
     fails.extend(coverage_failures)
+    fails.extend(f"{col} decreased during soak" for col in counter_resets)
     for col, bad in counter_invalid.items():
         fails.append(
             f"{col} missing or non-numeric on {bad}/{total_samples} sample(s)"

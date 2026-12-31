@@ -107,8 +107,7 @@ main() {
 
     log "building daemon + rbgp (--release), locked"
     SOURCE_COMMIT="$(soak_source_commit)"
-    (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl --bin rustbgpd --bin rbgp) \
-        >"$RUN_DIR/build.log" 2>&1
+    soak_build release rustbgpd:rustbgpd rustbgpctl:rbgp >"$RUN_DIR/build.log" 2>&1
     sha256sum "$REPO_ROOT"/target/release/{rustbgpd,rbgp} >"$RUN_DIR/binaries.sha256"
     cat >"$RUN_DIR/run.json" <<EOF
 {

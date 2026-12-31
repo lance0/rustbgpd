@@ -48,6 +48,7 @@ def run_analyzer(states, *, terminal=None, omit_header=False, monitor=GOOD_MONIT
     fields = [f for f in FIELDS if not (omit_header and f == "bgp_sessions_established")]
     with tempfile.TemporaryDirectory() as tmp:
         samples = Path(tmp) / "samples.csv"
+        samples.with_name("run.json").write_text(json.dumps({"count_per_tester": 25000}))
         with samples.open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
@@ -136,7 +137,7 @@ class M33AnalyzerContracts(unittest.TestCase):
             "session_flaps_total", "outbound_drops_total",
             "msgs_sent_total", "msgs_recv_total",
         ):
-            for bad in ("", "NaN", "wat"):
+            for bad in ("", "NaN", "wat", "-0.5", "0.5"):
                 with self.subTest(column=column, bad=bad):
                     def mutate(rows, column=column, bad=bad):
                         rows[1][column] = bad
@@ -149,6 +150,20 @@ class M33AnalyzerContracts(unittest.TestCase):
                         any(column in failure for failure in payload["failures"]),
                         payload["failures"],
                     )
+
+    def test_reset_cannot_erase_a_flap_or_drop(self):
+        for counter in ("session_flaps_total", "outbound_drops_total"):
+            def baseline(rows, counter=counter):
+                for row in rows:
+                    row[counter] = "3"
+            self.assertEqual(run_analyzer(["1"] * 3, row_mutator=baseline)[0].returncode, 0)
+            for index in (0, 1):
+                with self.subTest(counter=counter, index=index):
+                    def change(rows, index=index, counter=counter):
+                        rows[index][counter] = "1"
+                    result, payload = run_analyzer(["1"] * 3, row_mutator=change)
+                    self.assertEqual(result.returncode, 1, payload)
+                    self.assertIn(counter, " ".join(payload["failures"]))
 
     # Destructive proof: a row missing mem_mb must not be silently dropped
     # from peak/slope evidence.
@@ -189,6 +204,7 @@ class M33AnalyzerContracts(unittest.TestCase):
             ("not_converged", dict(GOOD_MONITOR, converged=False)),
             ("zero_final_count", dict(GOOD_MONITOR, final_count=0)),
             ("negative_final_count", dict(GOOD_MONITOR, final_count=-1)),
+            ("smaller_run", dict(GOOD_MONITOR, expected=10000, final_count=10000)),
             ("one_route_missing", dict(GOOD_MONITOR, final_count=49999)),
             ("extra_route", dict(GOOD_MONITOR, final_count=50001)),
             ("timeout", dict(GOOD_MONITOR, timed_out=True)),
