@@ -453,6 +453,9 @@ struct GenerationHold {
 struct Port {
     /// Discovery's current binding.
     desired: Option<Endpoint>,
+    /// None while only BFD cleanup keeps a deleted neighbor's entry alive.
+    /// A re-add starts a new discovery instance even if cleanup is pending.
+    instance: Option<u64>,
     /// The link state last passed to discovery.
     link: Option<(u32, LinkState)>,
     /// The peer created for the binding.
@@ -640,9 +643,18 @@ impl Unnumbered {
     pub(super) async fn shutdown(self) {
         self.discovery.shutdown().await;
     }
+
+    fn add_port(&mut self, name: &str) {
+        let port = self.ports.entry(name.to_owned()).or_default();
+        port.instance = Some(self.discovery.start(name));
+    }
 }
 
 impl PeerManager {
+    pub(super) fn discovery_port_number(&self, name: &str) -> Option<u64> {
+        self.unnumbered.as_ref()?.ports.get(name)?.instance
+    }
+
     /// Enforce interface-only neighbors' `ttl_security` at `listener`, for
     /// neighbors configured at startup and those a reload or transaction adds.
     #[must_use]
@@ -709,8 +721,7 @@ impl PeerManager {
         for neighbor in self.current_config.neighbors.interface_only() {
             if let Some(interface) = neighbor.interface.clone() {
                 self.publish_unbound_metrics(&interface, neighbor);
-                unnumbered.discovery.start(&interface);
-                unnumbered.ports.insert(interface, Port::default());
+                unnumbered.add_port(&interface);
             }
         }
         self.unnumbered = Some(Box::new(unnumbered));
@@ -756,6 +767,9 @@ impl PeerManager {
             return;
         }
         for (name, port) in &mut unnumbered.ports {
+            if port.instance.is_none() {
+                continue;
+            }
             let current = match snapshot.ifindex_of(name) {
                 Some(ifindex) => {
                     let link = &snapshot.links[&ifindex];
@@ -797,9 +811,19 @@ impl PeerManager {
                 interface,
                 previous,
                 current,
+                port: event_port,
             } => {
-                info!(%interface, ?previous, ?current, "unnumbered: binding changed");
                 if let Some(port) = unnumbered.ports.get_mut(&interface) {
+                    if Some(event_port) != port.instance {
+                        debug!(
+                            %interface,
+                            event_port,
+                            current = ?port.instance,
+                            "unnumbered: stale binding from an earlier port ignored"
+                        );
+                        return;
+                    }
+                    info!(%interface, ?previous, ?current, "unnumbered: binding changed");
                     // A second router beside an Established peer is counted
                     // from discovery's `Conflict`, even when that peer was
                     // learned from an inbound connection: its address goes
@@ -1918,7 +1942,8 @@ impl PeerManager {
         self.remove_stale_gtsm_selectors();
         let added: Vec<_> = configured
             .iter()
-            .filter_map(|(name, (index, _))| (!existing.contains(name)).then_some((name, *index)))
+            .filter(|(name, _)| self.discovery_port_number(name).is_none())
+            .map(|(name, (index, _))| (name, *index))
             .collect();
         for name in self.unnumbered_runtime.awaiting_discovery.drain(..) {
             if !configured.contains_key(&name) {
@@ -1942,8 +1967,7 @@ impl PeerManager {
         if let Some(unnumbered) = self.unnumbered.as_mut() {
             for (name, _) in &added {
                 info!(interface = %name, "unnumbered: interface-only neighbor added");
-                unnumbered.discovery.start(name);
-                unnumbered.ports.insert((*name).clone(), Port::default());
+                unnumbered.add_port(name);
             }
             unnumbered.reconcile_due = true;
         }
@@ -2181,6 +2205,16 @@ impl PeerManager {
                 },
             );
         }
+        // Stop discovery with the neighbor, not with the BFD acknowledgement.
+        // The next Start must receive a Link even when the index is unchanged.
+        let port = self.port_mut(name);
+        port.desired = None;
+        port.link = None;
+        if port.instance.take().is_some()
+            && let Some(unnumbered) = &self.unnumbered
+        {
+            unnumbered.discovery.stop(name);
+        }
         if !self.settle_port_bfd_removal(name).await {
             // The peer is already gone; only the port's cleanup ownership remains.
             let port = self.port_mut(name);
@@ -2210,9 +2244,6 @@ impl PeerManager {
                 );
             }
             self.release_unused_rib_peer(rib_peer);
-        }
-        if let Some(unnumbered) = self.unnumbered.as_mut() {
-            unnumbered.discovery.stop(name);
         }
         // An unbound neighbor has no peer to delete: its identity series
         // (kept across endpoints) and discovery counters end here.

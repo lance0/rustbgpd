@@ -111,6 +111,7 @@ fn candidate_that_becomes_a_local_address_is_dropped_on_refresh() {
                 address: ll(1)
             },
             DiscoveryEvent::BindingChanged {
+                port: 0,
                 interface: IF.into(),
                 previous: Some(ep(1)),
                 current: Some(ep(2))
@@ -163,6 +164,7 @@ fn first_source_binds_and_second_is_a_sticky_conflict() {
                 address: ll(5)
             },
             DiscoveryEvent::BindingChanged {
+                port: 0,
                 interface: IF.into(),
                 previous: None,
                 current: Some(ep(5))
@@ -242,6 +244,7 @@ fn late_refresh_cannot_revive_an_expired_binding() {
                 address: ll(5)
             },
             DiscoveryEvent::BindingChanged {
+                port: 0,
                 interface: IF.into(),
                 previous: Some(ep(5)),
                 current: Some(ep(1))
@@ -287,6 +290,7 @@ fn candidate_expires_at_router_lifetime_and_refresh_extends_it() {
                 address: ll(1)
             },
             DiscoveryEvent::BindingChanged {
+                port: 0,
                 interface: IF.into(),
                 previous: Some(ep(1)),
                 current: None
@@ -420,6 +424,7 @@ fn carrier_down_and_removal_clear_candidates_and_binding() {
                     address: ll(2)
                 },
                 DiscoveryEvent::BindingChanged {
+                    port: 0,
                     interface: IF.into(),
                     previous: Some(ep(1)),
                     current: None
@@ -723,6 +728,7 @@ async fn binding_wait_fails_when_the_stream_closes_or_times_out() {
     assert_eq!(seen, vec![unrelated]);
     let (tx, mut rx) = super::event_channel();
     tx.send(DiscoveryEvent::BindingChanged {
+        port: 0,
         interface: IF.into(),
         previous: None,
         current: Some(ep(1)),
