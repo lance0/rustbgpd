@@ -460,9 +460,8 @@ fn validate_effective_peer_modes(
                 "orr_vantage on neighbor {subject} requires route_reflector_client = true"
             )));
         }
-        // `peer_address` resolves per session to the peer's own peering
-        // address — not knowable here, and absent entirely for a dynamic
-        // range. The address-shape checks below only bind a literal vantage.
+        // An addressed neighbor checks `peer_address` once its effective
+        // modes are known. A dynamic range has no single peer address.
         if let OrrVantage::Address(vantage) = vantage {
             // A vantage equal to the client's own peering address is
             // legal — per RFC 9107 the vantage *is* the client's IGP location,
@@ -1563,6 +1562,16 @@ impl Config {
                 &neighbor.label(),
             )
             .map_err(|violation| violation.into_static_error(&neighbor.label()))?;
+            if matches!(modes.orr_vantage, Some(OrrVantage::PeerAddress))
+                && !neighbor.address.is_empty()
+            {
+                validate_orr_vantage_address(
+                    neighbor.family_address()?,
+                    &self.global.router_id,
+                    &neighbor.label(),
+                )
+                .map_err(|reason| ConfigError::InvalidOrrVantage { reason })?;
+            }
 
             let dampening = neighbor
                 .route_flap_dampening
