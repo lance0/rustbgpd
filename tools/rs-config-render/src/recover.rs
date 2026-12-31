@@ -729,11 +729,11 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
                 )
                 .into());
             }
-            if !target
-                .strip_prefix("generations/")
-                .is_some_and(activation::valid_digest)
-                || activation::verify_candidate(&state.join(&target), binding).is_err()
-            {
+            if !target.strip_prefix("generations/").is_some_and(|digest| {
+                activation::valid_digest(digest)
+                    && activation::verify_candidate(&state.join(&target), binding)
+                        .is_ok_and(|verified| verified.digest == digest)
+            }) {
                 return Err(Error::Refused(
                     "rollback target is not a published generation under generations/; pass --to generations/<digest>",
                 )
