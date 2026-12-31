@@ -1,7 +1,7 @@
 ### Fixed
 
-- `rbgp doctor` now redacts PEM private key blocks (header, body and footer),
-  including a log tail that starts mid-block, and header or field lines for
-  `authorization`, `private key`, `private_key`, `passphrase`, `api_key`,
-  `apikey`, or `key_hex` in support-bundle text such as `--log-file` tails and
-  crash reports.
+- `rbgp doctor` redacts PEM private keys in support bundles. If a log tail
+  starts mid-key, the closing marker lets it hide the preceding lines.
+  It also hides `authorization`, `private key`, `private-key` and
+  `private_key` headers and fields, and lines containing `passphrase`,
+  `api_key`, `apikey` or `key_hex`.

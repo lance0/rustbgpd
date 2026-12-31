@@ -2540,9 +2540,11 @@ once on VPN, labeled and BGP-LS route listings.
    ```sh
    sudo rbgp prepare-restart &&
      sudo systemctl stop rustbgpd
-   systemctl is-active rustbgpd # expected: inactive
+   test "$(systemctl is-active rustbgpd)" = inactive
    ```
 
+   `systemctl is-active` prints `inactive` and exits 3 for a stopped unit.
+   Test the output: a failed unit can also return 3.
    If `rbgp prepare-restart` fails, the daemon keeps running; fix the cause first,
    for example a [full or read-only disk](#full-or-read-only-disk).
    Run it before each normal restart. Without it, a neighbor with plain
@@ -2739,7 +2741,7 @@ below. Check the stopped daemon's transaction files as above before installing.
 
 ```sh
 sudo rbgp prepare-restart && sudo systemctl stop rustbgpd
-systemctl is-active rustbgpd # expected: inactive
+test "$(systemctl is-active rustbgpd)" = inactive
 ```
 
 Continue only if the service is inactive and the offline checks passed.

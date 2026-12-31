@@ -23,8 +23,9 @@
 - `rbgp rib --prefix PREFIX advertised PEER --explain` explains one path.
   Without `--source-peer`, it points to other possible Add-Path exports,
   even at a send limit of one. No hint appears if missing export policy or
-  the prefix limit blocks all paths, or OTC takes the only slot. gRPC,
-  CLI JSON and MCP `rbgp_explain_export` report `add_path_send_max`
+  the prefix limit blocks all paths, or if OTC or an exact export
+  rejection takes the only slot. gRPC, CLI JSON and MCP
+  `rbgp_explain_export` report `add_path_send_max`
   (both JSON outputs omit zero) and, for a prefix-wide stop, a separate
   `prefix_admission` gate. See [explain](../docs/how-to/explain.md).
 - `rbgp neighbor PEER` shows the routes sent in each family; the JSON and API
@@ -33,7 +34,9 @@
   `rbgp-json/2.1`.
 - `rbgp diff snapshot from-bgp` and `rbgp diff snapshots` compare VPNv4, VPNv6
   and EVPN types 1–5 sent to one reflector client. The receiver's OPEN sets
-  the message size limit. `from-mrt` refuses dumps with other families.
+  the message size limit. `from-bgp` checks UPDATEs in both directions but
+  counts routes and End-of-RIB markers only from the reflector.
+  `from-mrt` refuses dumps with other families.
   `from-bmp` keeps AIGP and community Partial flags. Only snapshot-to-snapshot
   comparisons check those flags. See
   [ribdiff](../docs/how-to/ribdiff.md#compare-vpn-and-evpn-reflection).

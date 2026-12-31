@@ -493,12 +493,20 @@ rbgp --json config diff /tmp/new-config.toml
 
 rbgp config plan /tmp/new-config.toml
 rbgp --json config plan /tmp/new-config.toml
+```
 
-# Apply needs the runtime snapshot token of a plan. A committable plan ends
-# with the complete apply command (`next: ...`), which carries the plan token
-# too: it applies the file only as it was planned. In a script, capture the
-# opaque tokens and pass them back verbatim:
-PLAN="$(rbgp --json config plan /tmp/new-config.toml)"
+A committable plan ends with a `next:` command. It passes both tokens so
+the file can only be applied as planned. In a script, apply only on exit 2
+(committable changes). Stop on no change (0), command error (1) or
+rejection (3).
+
+```bash
+rc=0
+PLAN="$(rbgp --json config plan /tmp/new-config.toml)" || rc=$?
+if [ "$rc" -ne 2 ]; then
+  printf '%s\n' "$PLAN"
+  exit "$rc"
+fi
 rbgp config apply /tmp/new-config.toml \
   --expected-runtime-snapshot-token "$(jq -r .runtime_snapshot_token <<<"$PLAN")" \
   --plan-token "$(jq -r .plan_token <<<"$PLAN")"
