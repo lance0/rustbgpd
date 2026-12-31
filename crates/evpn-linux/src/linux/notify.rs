@@ -360,7 +360,13 @@ fn resolve_vxlan_observation_vni(
     {
         return vlan.and_then(|vid| cache.vxlan_port_vlan_to_vni.get(&(ifindex, vid)).copied());
     }
-    cache.vxlan_ifindex_to_vni.get(&ifindex).copied()
+    let vni = *cache.vxlan_ifindex_to_vni.get(&ifindex)?;
+    if let Some((name, has_vlan)) = cache.configured_bridges.get(&vni)
+        && (*has_vlan || cache.bridges.get(name)?.vxlan.as_ref()?.ifindex != ifindex)
+    {
+        return None;
+    }
+    Some(vni)
 }
 
 pub(super) fn resolve_bridge_port_observation_vni(
@@ -866,6 +872,8 @@ pub(super) mod tests {
         let mut cache = cache_for(100, 11, 22);
         let mut foreign = cache.bridges["br100"].clone();
         foreign.ifindex = 199;
+        foreign.vxlan.as_mut().unwrap().ifindex = 12;
+        cache.vxlan_ifindex_to_vni.insert(12, 100);
         foreign.ce_port_ifindexes = vec![33];
         cache.bridges.insert("br200".to_string(), foreign);
         cache.bridge_port_to_vni.insert(33, 100);
@@ -887,6 +895,14 @@ pub(super) mod tests {
             Some(100)
         );
 
+        let takeover = neigh_msg(
+            AddressFamily::Bridge,
+            12,
+            NeighbourFlags::Controller,
+            Some(vec![2, 0, 0, 0, 0, 1]),
+        );
+        assert!(classify_neigh(NeighEventKind::New, &takeover, &cache).is_none());
+
         // A reload moves the configured bridge.
         cache
             .configured_bridges
@@ -897,6 +913,11 @@ pub(super) mod tests {
             Some(100)
         );
         assert_eq!(resolve_bridge_port_observation_vni(&cache, 22, None), None);
+
+        assert!(matches!(
+            classify_neigh(NeighEventKind::New, &takeover, &cache),
+            Some(LocalMacObservation::ObservedOnVxlanPort { .. })
+        ));
 
         // A port move follows the bridge that now owns it.
         cache
