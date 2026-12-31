@@ -171,18 +171,17 @@ fn read_kernel(name: &str) -> ProbeResult {
 }
 
 /// Publish one round of bond reads and settle the probe against it.
-/// Reporting and series removal use the bond set the locked publish
-/// settled, so a bond a reload removed during the read loses its series
-/// in this round. Returns whether the next round must retry the
-/// re-converge.
+/// Drop series for bonds removed or replaced during the read. Report
+/// the other bonds and return whether the next round must retry.
 pub(crate) async fn run_round(
     probe: &mut AutoEsiProbe,
     reload_apply: &EvpnRuntimeReloadApply,
     mut results: BTreeMap<String, ProbeResult>,
     retry: bool,
+    cutoff: u64,
 ) -> bool {
     let round = reload_apply
-        .publish_auto_lacp_round(ready(&results), retry)
+        .publish_auto_lacp_round(ready(&results), retry, cutoff)
         .await;
     results.retain(|bond, _| round.configured.contains(bond));
     let reconverge_error = round.result.as_ref().err().map(|e| format!("{e:?}"));
@@ -263,12 +262,12 @@ fn spawn(
                 () = shutdown.cancelled() => return,
                 _ = tick.tick() => {}
             }
-            let interfaces = reload_apply.committed_auto_lacp_interfaces();
+            let (cutoff, interfaces) = reload_apply.auto_lacp_read_start();
             let results = tokio::select! {
                 () = shutdown.cancelled() => return,
                 results = read_bonds(interfaces) => results,
             };
-            retry = run_round(&mut probe, &reload_apply, results, retry).await;
+            retry = run_round(&mut probe, &reload_apply, results, retry, cutoff).await;
         }
     })
 }

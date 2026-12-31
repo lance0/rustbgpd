@@ -292,9 +292,7 @@ struct EvpnRuntimeReloadState {
 /// One published `auto-lacp` probe round.
 #[derive(Debug)]
 pub(crate) struct AutoLacpRoundOutcome {
-    /// The committed config's `auto-lacp` bonds as they stood when the
-    /// round was published: the set the round settles. A bond read but
-    /// no longer here was removed by a reload during the read.
+    /// Only bonds present without interruption since the read began.
     pub(crate) configured: BTreeSet<String>,
     /// Bonds whose derived ESI collides with another segment's, so the
     /// segment stays not ready.
@@ -419,6 +417,8 @@ impl EvpnRuntimeReloadApply {
 
     /// Resolve `auto-lacp` segments through the probe's table.
     pub(crate) fn with_auto_lacp_esis(mut self, esis: AutoLacpEsis) -> Self {
+        // Number startup bonds, including those the initial probe could not read.
+        esis.retain_bonds(&self.committed_auto_lacp_interfaces());
         self.auto_lacp_esis = esis;
         self
     }
@@ -810,7 +810,15 @@ impl EvpnRuntimeReloadApply {
 
     /// Bonds named by `auto-lacp` segments in the committed config.
     pub(crate) fn committed_auto_lacp_interfaces(&self) -> BTreeSet<String> {
-        self.committed_config_locked().auto_lacp_interfaces()
+        self.committed_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .auto_lacp_interfaces()
+    }
+
+    /// Capture the last join number and the names to probe together.
+    pub(crate) fn auto_lacp_read_start(&self) -> (u64, BTreeSet<String>) {
+        self.auto_lacp_esis.read_start()
     }
 
     /// Publish one probe round and re-converge, as one operation under
@@ -821,6 +829,7 @@ impl EvpnRuntimeReloadApply {
     /// it is filtered to the committed config's `auto-lacp` bonds as
     /// they stand under the lock, so a bond removed meanwhile is dropped
     /// and one added meanwhile stays not ready until the next round.
+    /// A bond that rejoined after `cutoff` counts as newly added too.
     /// Re-converges when the table changed or `retry` is set (a previous
     /// round's re-converge failed). The config text is unchanged; only
     /// derived ESIs move, so the plan is an Ethernet Segment add, delete,
@@ -832,6 +841,7 @@ impl EvpnRuntimeReloadApply {
         &self,
         ready: BTreeMap<String, rustbgpd_wire::EthernetSegmentIdentifier>,
         retry: bool,
+        cutoff: u64,
     ) -> AutoLacpRoundOutcome {
         let this = self.clone();
         // Same ADR-0080 shield as `apply_candidate_config`.
@@ -843,7 +853,7 @@ impl EvpnRuntimeReloadApply {
             }
             let _apply_guard = this.apply_lock.lock().await;
             let config = this.committed_config_locked();
-            let configured = config.auto_lacp_interfaces();
+            let configured = esis.continuous_bonds(cutoff);
             let snapshot = ready
                 .into_iter()
                 .filter(|(bond, _)| configured.contains(bond))
@@ -876,7 +886,7 @@ impl EvpnRuntimeReloadApply {
             }
         });
         join.await.unwrap_or_else(|error| AutoLacpRoundOutcome {
-            configured: self.committed_auto_lacp_interfaces(),
+            configured: self.auto_lacp_esis.continuous_bonds(cutoff),
             collided: BTreeSet::new(),
             result: Err(apply_task_join_error("auto-ESI reconverge", &error)),
         })

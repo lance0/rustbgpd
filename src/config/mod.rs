@@ -9764,7 +9764,15 @@ pub const AUTO_LACP_ESI: &str = "auto-lacp";
 /// and re-converges the committed config. Diff classification uses
 /// [`Self::assume_ready`] instead.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct AutoLacpEsis(Arc<std::sync::RwLock<BTreeMap<String, AutoLacpEsi>>>);
+pub(crate) struct AutoLacpEsis(Arc<std::sync::RwLock<AutoLacpEsisState>>);
+
+#[derive(Debug, Default)]
+struct AutoLacpEsisState {
+    table: BTreeMap<String, AutoLacpEsi>,
+    /// Each continuous membership has its own number, even before LACP is ready.
+    joined: BTreeMap<String, u64>,
+    last_join: u64,
+}
 
 /// One bond's entry in [`AutoLacpEsis`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9795,28 +9803,29 @@ impl AutoLacpEsis {
             .filter(|esi| !explicit.contains(esi));
         let mut bonds = old.auto_lacp_interfaces();
         bonds.extend(new.auto_lacp_interfaces());
-        Self(Arc::new(std::sync::RwLock::new(
-            bonds
+        Self(Arc::new(std::sync::RwLock::new(AutoLacpEsisState {
+            table: bonds
                 .into_iter()
                 .zip(stand_ins.map(AutoLacpEsi::Ready))
                 .collect(),
-        )))
+            ..Default::default()
+        })))
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, AutoLacpEsi>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, AutoLacpEsisState> {
         self.0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn table(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<String, AutoLacpEsi>> {
+    fn table(&self) -> std::sync::RwLockWriteGuard<'_, AutoLacpEsisState> {
         self.0
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn get(&self, interface: &str) -> Option<EthernetSegmentIdentifier> {
-        match self.read().get(interface) {
+        match self.read().table.get(interface) {
             Some(AutoLacpEsi::Ready(esi)) => Some(*esi),
             Some(AutoLacpEsi::Parked(_)) | None => None,
         }
@@ -9826,18 +9835,18 @@ impl AutoLacpEsis {
     /// the ready bonds, and every other bond already in the table parks
     /// its last ESI. Returns whether any bond's ready ESI changed.
     pub(crate) fn replace(&self, snapshot: BTreeMap<String, EthernetSegmentIdentifier>) -> bool {
-        let mut table = self.table();
-        let was_ready = table.iter().filter_map(|(bond, entry)| match entry {
+        let mut state = self.table();
+        let was_ready = state.table.iter().filter_map(|(bond, entry)| match entry {
             AutoLacpEsi::Ready(esi) => Some((bond, esi)),
             AutoLacpEsi::Parked(_) => None,
         });
         let changed = !was_ready.eq(snapshot.iter());
-        for entry in table.values_mut() {
+        for entry in state.table.values_mut() {
             if let AutoLacpEsi::Ready(esi) = *entry {
                 *entry = AutoLacpEsi::Parked(esi);
             }
         }
-        table.extend(
+        state.table.extend(
             snapshot
                 .into_iter()
                 .map(|(bond, esi)| (bond, AutoLacpEsi::Ready(esi))),
@@ -9845,9 +9854,34 @@ impl AutoLacpEsis {
         changed
     }
 
-    /// Forget bonds a newly committed config no longer names.
+    /// A single cutoff suffices: any bond that rejoins gets a higher number.
+    pub(crate) fn read_start(&self) -> (u64, BTreeSet<String>) {
+        let state = self.read();
+        (state.last_join, state.joined.keys().cloned().collect())
+    }
+
+    /// Bonds that stayed configured throughout this read.
+    pub(crate) fn continuous_bonds(&self, cutoff: u64) -> BTreeSet<String> {
+        self.read()
+            .joined
+            .iter()
+            .filter(|&(_, joined)| *joined <= cutoff)
+            .map(|(bond, _)| bond.clone())
+            .collect()
+    }
+
+    /// Forget removed bonds and number only new arrivals.
     pub(crate) fn retain_bonds(&self, configured: &BTreeSet<String>) {
-        self.table().retain(|bond, _| configured.contains(bond));
+        let mut state = self.table();
+        state.table.retain(|bond, _| configured.contains(bond));
+        state.joined.retain(|bond, _| configured.contains(bond));
+        for bond in configured {
+            if !state.joined.contains_key(bond) {
+                state.last_join += 1;
+                let id = state.last_join;
+                state.joined.insert(bond.clone(), id);
+            }
+        }
     }
 
     /// Current derived ESIs of ready bonds, collision-suppressed ones
@@ -9863,6 +9897,7 @@ impl AutoLacpEsis {
 
     fn esis(&self, ready: bool) -> BTreeSet<EthernetSegmentIdentifier> {
         self.read()
+            .table
             .values()
             .filter_map(|entry| match (entry, ready) {
                 (AutoLacpEsi::Ready(esi), true) | (AutoLacpEsi::Parked(esi), false) => Some(*esi),
