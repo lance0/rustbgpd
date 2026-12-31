@@ -5554,12 +5554,8 @@ impl RibManager {
                 targets.extend(group.members.iter().copied());
             }
         }
-        let carried = [
-            (Afi::Ipv4, Safi::Unicast),
-            (Afi::Ipv6, Safi::Unicast),
-            (Afi::Ipv4, Safi::MplsVpn),
-            (Afi::Ipv6, Safi::MplsVpn),
-        ];
+        let carried =
+            super::outbound_owing::OwedFamily::DATASET.map(|family| family.afi_safis()[0]);
         targets
             .iter()
             .all(|peer| {

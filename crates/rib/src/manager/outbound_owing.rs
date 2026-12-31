@@ -786,6 +786,14 @@ impl OwedFamily {
     /// The unicast families, by AFI index ([`afi_index`]).
     const UNICAST: [Self; 2] = [Self::IPV4_UNICAST, Self::IPV6_UNICAST];
 
+    /// Families the incremental dataset pass can leave owed without a dirty mark.
+    pub(super) const DATASET: [Self; 4] = [
+        Self::IPV4_UNICAST,
+        Self::IPV6_UNICAST,
+        Self::VPNV4,
+        Self::VPNV6,
+    ];
+
     pub(super) fn is_unicast(self) -> bool {
         self == Self::IPV4_UNICAST || self == Self::IPV6_UNICAST
     }
@@ -987,7 +995,7 @@ pub(super) struct PeerOwing {
     /// The forced walk still has pages to send. Once through, a capacity
     /// repair sends only differences, but the change log still owes `resend`.
     resend_pages: bool,
-    /// The owed unicast families in which the receiver may still hold what an
+    /// The owed families in which the receiver may still hold what an
     /// earlier policy let through. A family leaves the set once the table was
     /// read under the policy of now and every change logged by then was sent:
     /// only the log has the routes that left ahead of the scan.
@@ -1109,14 +1117,17 @@ impl PeerOwing {
         self.resend & family.bit() != 0
     }
 
-    /// Owe the unicast tables under a policy or view that changed at `since`.
+    /// Owe the tables under a policy or view that changed at `since`.
     fn unsettle(&mut self, since: tokio::time::Instant) {
         if self.unsettled == 0 {
             self.unsettled_since = Some(since);
         }
-        for (index, family) in OwedFamily::UNICAST.into_iter().enumerate() {
+        for family in OwedFamily::DATASET {
             if self.owes(family) {
                 self.unsettled |= family.bit();
+                let index = family
+                    .cursor_index()
+                    .expect("dataset families have cursors");
                 if !matches!(self.marker[index], MarkerWalk::Idle) {
                     self.walk_again |= family.bit();
                 }
@@ -1585,9 +1596,11 @@ impl RibManager {
 
     /// Store `owing` back, dropping it once it owes nothing.
     fn put_owing(&mut self, peer: PeerId, mut owing: Box<PeerOwing>) {
-        for family in OwedFamily::UNICAST {
-            if !owing.owes(family) {
-                owing.unsettled &= !family.bit();
+        if owing.unsettled != 0 {
+            for family in OwedFamily::DATASET {
+                if owing.unsettled & family.bit() != 0 && !owing.owes(family) {
+                    owing.unsettled &= !family.bit();
+                }
             }
         }
         owing.walk_again &= owing.unsettled;
@@ -4469,7 +4482,9 @@ impl RibManager {
             self.settle_free_eor(peer);
         }
         let pair = family.afi_safis()[0];
-        if family.is_unicast()
+        if self
+            .owing(peer)
+            .is_some_and(|owing| owing.unsettled & family.bit() != 0)
             && !self.owes_before_marker(peer, pair)
             && let Some(mut owing) = self.take_owing(peer)
         {
@@ -4478,7 +4493,10 @@ impl RibManager {
             } else if !(self.eor.owes(peer, pair) && self.eor_retry_ready(peer, pair)) {
                 // A refused marker leaves first.
                 owing.walk_again &= !family.bit();
-                owing.marker[family.unicast_index()] = MarkerWalk::Idle;
+                let index = family
+                    .cursor_index()
+                    .expect("dataset families have cursors");
+                owing.marker[index] = MarkerWalk::Idle;
             }
             self.put_owing(peer, owing);
         }

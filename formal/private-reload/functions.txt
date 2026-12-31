@@ -1,4 +1,4 @@
-reviewed: 1b2b488abce06cda
+reviewed: d079023571cdf743
 crates/rib/src/manager/distribution/mod.rs RibManager::replace_peer_export_policy 893ea8cb832ca37d
 crates/rib/src/manager/distribution/mod.rs RibManager::apply_export_policy_replacements_synchronously_inner 208607bf7028d2c5
 crates/rib/src/manager/distribution/mod.rs RibManager::distribute_changes_with_readiness cdd87567124f08f9
@@ -6,11 +6,11 @@ crates/rib/src/loc_rib.rs LocRib::start_first_table_scan e6bfdcc8495402b4
 crates/rib/src/loc_rib.rs LocRib::restart_first_table e4ba38178f21cc8f
 crates/rib/src/loc_rib.rs LocRib::take_first_table_page a156d2abadef3bc2
 crates/rib/src/loc_rib.rs LocRib::private_reload_open 6fec2780583cfee1
-crates/rib/src/manager/outbound_owing.rs PeerOwing::unsettle 249975bb51c18d09
+crates/rib/src/manager/outbound_owing.rs PeerOwing::unsettle 43d3f70a0bab52cc
 crates/rib/src/manager/outbound_owing.rs RibManager::unsettle_since 316f799e91e5db4d
 crates/rib/src/manager/outbound_owing.rs RibManager::unsettle_all da78b5b422cde4fb
 crates/rib/src/manager/outbound_owing.rs RibManager::cursor_walks_to_mark 8a8fb50cfa182a4a
-crates/rib/src/manager/outbound_owing.rs RibManager::put_owing 2a4edab5eeab2b5d
+crates/rib/src/manager/outbound_owing.rs RibManager::put_owing 8f27584611be644a
 crates/rib/src/manager/outbound_owing.rs RibManager::private_reloads 8c13910d9c143811
 crates/rib/src/manager/outbound_owing.rs RibManager::private_reload_since 318c3752b3cd1f4c
 crates/rib/src/manager/outbound_owing.rs RibManager::start_private_reload 2622d083d4663df8
@@ -34,7 +34,7 @@ crates/rib/src/manager/outbound_owing.rs RibManager::owing_peer_step e195baecca7
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_drain_step 5bd3a76bb95b5460
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_keyed_step b69edf655beddbf6
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_cursor_step 920062173fb15a7c
-crates/rib/src/manager/outbound_owing.rs RibManager::owing_family_settled 2827bfaf4e970d00
+crates/rib/src/manager/outbound_owing.rs RibManager::owing_family_settled 551c51d5d0b962c7
 crates/rib/src/manager/outbound_owing.rs RibManager::owes_before_marker 77b3d02be1927f7e
 crates/rib/src/manager/outbound_owing.rs RibManager::check_owed_absorption 9d28915f6544823c
 crates/rib/src/manager/outbound_owing.rs RibManager::drop_peer_owing 67d0f60f27e28989
