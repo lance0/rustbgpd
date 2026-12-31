@@ -192,7 +192,8 @@ pub struct L3AdoptionDump {
     /// classified foreign — our control-plane replace of a volatile
     /// cache entry is normal operation. The value is the MAC in the row.
     pub foreign_neighbors: BTreeMap<(u32, IpAddr), Option<MacAddress>>,
-    /// Still foreign for adoption. Only a lost unstamped write needs this evidence.
+    /// Still foreign for adoption. A running actor can compare these permanent
+    /// rows with an acknowledged unmarked write or an unanswered one.
     pub unstamped_neighbors: BTreeMap<(u32, IpAddr), Option<MacAddress>>,
     /// Foreign `(l3vxlan_ifindex, router_mac)` FDB keys on managed
     /// L3VXLAN devices — any row that is not marker-matching (managed
@@ -220,6 +221,12 @@ pub(crate) fn own_route_metric(prefix: EvpnIpPrefixValue) -> u32 {
 }
 
 impl L3AdoptionDump {
+    pub(crate) fn matches_unstamped(&self, key: (u32, IpAddr), mac: MacAddress) -> bool {
+        self.unstamped_neighbors.get(&key) == Some(&Some(mac))
+            && self.foreign_neighbors.get(&key) == Some(&Some(mac))
+            && !self.neighbors.contains_key(&key)
+    }
+
     // A foreign row still blocks replacement. If it can coexist with our
     // write, it cannot settle that write, even in a verified prior table.
     pub(crate) fn check_foreign_slot(

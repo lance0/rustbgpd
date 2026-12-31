@@ -73,7 +73,7 @@ mod ip_vrf;
 mod l3;
 mod l3_adoption;
 #[cfg(test)]
-mod l3_wire_tests;
+pub(crate) mod l3_wire_tests;
 pub mod link_carrier;
 mod links;
 mod local_hosts;

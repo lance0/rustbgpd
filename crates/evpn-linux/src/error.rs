@@ -92,6 +92,10 @@ pub enum DataplaneError {
     #[error("unstamped neighbor write unconfirmed: {0}")]
     UnconfirmedUnstamped(String),
 
+    /// The unmarked neighbor was acknowledged, but restoring its mark failed.
+    #[error("neighbor installed without confirming its ownership mark: {0}")]
+    NeighborStampFailed(#[source] Box<Self>),
+
     /// A pre-write kernel check or lookup received no answer before its
     /// deadline or its reply stream closed. No mutation was sent, so no
     /// write outcome is pending settlement, but the pass stops further FDB
@@ -118,6 +122,7 @@ impl DataplaneError {
             Self::Io(_)
             | Self::UnconfirmedNexthop(_)
             | Self::UnconfirmedUnstamped(_)
+            | Self::NeighborStampFailed(_)
             | Self::Unconfirmed(_)
             | Self::Unanswered(_)
             | Self::Other(_) => FailureClass::Transient,

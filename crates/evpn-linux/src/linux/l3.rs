@@ -463,12 +463,15 @@ pub(super) async fn install_l3_neighbor(
             send_l3_neighbor(request, l3vxlan_ifindex, next_hop, router_mac, false)
                 .await?
                 .map_err(|retry_err| classify_apply_error(&retry_err))?;
-            // Restore ownership on this row if the device recovered. A lost
-            // reply here is for the stamped replace, not the unstamped retry.
-            match send_l3_neighbor(request, l3vxlan_ifindex, next_hop, router_mac, true).await? {
+            // The unmarked write has its own ACK, even if this replace fails.
+            let failed = |e| DataplaneError::NeighborStampFailed(Box::new(e));
+            match send_l3_neighbor(request, l3vxlan_ifindex, next_hop, router_mac, true)
+                .await
+                .map_err(failed)?
+            {
                 Ok(()) => return Ok(()),
                 Err(e) if is_errno(&e, libc::EINVAL) => {}
-                Err(e) => return Err(classify_apply_error(&e)),
+                Err(e) => return Err(failed(classify_apply_error(&e))),
             }
             if !stamp_unavailable.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
