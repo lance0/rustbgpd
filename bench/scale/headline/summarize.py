@@ -70,12 +70,12 @@ QUEUE_IRR = (re.compile(r"^irr-ov([\d.]+)-r(\d+)$"), lambda overlap, run: (overl
 RR = re.compile(r"^rr1000-(.+)-c(\d+)$")
 
 # (metric, labelled-line pattern, unit, scenarios where a pass must carry it).
-# flap_* patterns capture the round number first; their rows are keyed by it.
+# Reload and flap patterns capture the round number first.
 MATRIX_LINES = [
     ("established", r"^established \d+ at ([\d.]+)s", "s", {"s2", "s3"}),
     ("cold_convergence", r"^converged \(>= \d+/observer\) at ([\d.]+)s", "s", {"s2", "s3"}),
-    ("reload_completion_p50", r"^reload \d+ completion_s: p50=([\d.]+)", "s", {"s2"}),
-    ("reload_changed_maxgap_p50", r"^reload \d+ maxgap_ms: p50=([\d.]+)", "ms", {"s2"}),
+    ("reload_completion_p50", r"^reload (\d+) completion_s: p50=([\d.]+)", "s", {"s2"}),
+    ("reload_changed_maxgap_p50", r"^reload (\d+) maxgap_ms: p50=([\d.]+)", "ms", {"s2"}),
     ("flap_withdraw_p50", r"^flap (\d+) withdraw_s: p50=([\d.]+)", "s", {"s3"}),
     ("flap_reannounce_p50", r"^flap (\d+) reannounce_s: p50=([\d.]+)", "s", {"s3"}),
     ("flap_first_reannounce_p50", r"^flap (\d+) first_reann_s: p50=([\d.]+)", "s", {"s3"}),
@@ -262,10 +262,10 @@ def reload_rows(leg, phase, arm, run, daemon_log, expected, campaign):
 
 
 def cell_identity(leg, cell):
-    """Return the daemon and whether its provenance promises a native scope receipt."""
+    """Return daemon, native scope requirement and workload inputs."""
     path = cell / "provenance.json"
     if not path.exists():
-        return "rustbgpd", False
+        return "rustbgpd", False, {}
     provenance = json.loads(read_text(path))
     daemon, schema = provenance.get("cell"), provenance.get("schema")
     if type(schema) is not int or schema not in (1, 2):
@@ -274,19 +274,22 @@ def cell_identity(leg, cell):
         raise ExtractionError(f"{leg.name}: provenance.json names cell {daemon!r}, not one of {', '.join(DAEMONS)}")
     inputs = provenance.get("workload", {}).get("inputs", {})
     native = daemon == "rustbgpd" and not inputs.get("RELOADSTALL_CONTAINER_IMAGE_ID")
-    return daemon, schema == 2 and native
+    return daemon, schema == 2 and native, inputs
 
 
-def matrix_rows(source, exclusions, campaign):
+def matrix_rows(source, exclusions, campaign, schedule=None):
     rows, spans = [], []
-    for leg, (arm, run, scenario) in legs(source, "matrix", MATRIX, exclusions, QUEUE_MATRIX):
-        cell = next((leg / d for d in DAEMONS if (leg / d).is_dir()), leg)
+    selected = schedule if schedule is not None else legs(source, "matrix", MATRIX, exclusions, QUEUE_MATRIX)
+    for leg, (arm, run, scenario) in selected:
+        cell = leg / arm if schedule is not None else next((leg / d for d in DAEMONS if (leg / d).is_dir()), leg)
         status = cell / "status"
         if not status.exists() or read_text(status).strip() != "pass":
             continue
         log = read_text(cell / "reloadstall.log")
         phase = f"matrix-{scenario}"
-        daemon, measured_scope = cell_identity(leg, cell)
+        daemon, measured_scope, inputs = cell_identity(leg, cell)
+        if schedule is not None and daemon != arm:
+            raise ExtractionError(f"{leg.name}: expected {arm}, found {daemon}")
         rustbgpd = daemon == "rustbgpd"
         counts, flap_rounds = {}, {}
         for metric, pattern, unit, required in MATRIX_LINES:
@@ -294,15 +297,21 @@ def matrix_rows(source, exclusions, campaign):
             if scenario in required and not values:
                 raise ExtractionError(f"{leg.name}: passing {scenario} leg has no '{metric}' line")
             counts[metric] = len(values)
-            if metric.startswith("flap_"):
+            if metric.startswith(("reload_", "flap_")):
                 values = [(int(round_), value) for round_, value in values]
                 rounds = [round_ for round_, _ in values]
+                key = "RELOADS" if scenario == "s2" else "FLAP_ROUNDS"
+                if scenario in required and key in inputs and (
+                    len(rounds) != int(inputs[key]) or any(n != i for i, n in enumerate(rounds, 1))
+                ):
+                    raise ExtractionError(f"{leg.name}: expected {metric} rounds 1..{inputs[key]}, got {rounds}")
+            else:
+                values = list(enumerate(values, 1))
+            if metric.startswith("flap_"):
                 if len(set(rounds)) != len(rounds):
                     raise ExtractionError(f"{leg.name}: duplicate flap round in '{metric}' lines")
                 if scenario in required or values:
                     flap_rounds[metric] = frozenset(rounds)
-            else:
-                values = list(enumerate(values, 1))
             for index, value in values:
                 rows.append([phase, arm, run, metric, index, value, unit])
         if scenario == "s2" and counts["reload_completion_p50"] != counts["reload_changed_maxgap_p50"]:
@@ -481,6 +490,22 @@ def extract(source, excludes=()):
     globs = [entry for line in lines if (entry := line.split("#", 1)[0].strip())] + list(excludes)
     exclusions = (globs, [])
     campaign = (source / "arms.txt").exists() or (source / "legs").is_dir()
+    manifest = source / "manifest.txt"
+    kit = read_text(manifest) if (source / "legs").is_dir() and manifest.is_file() else ""
+    if kit.startswith("mode="):
+        # rerun.sh knows exactly which cells it checked. Never fold in a
+        # restored sibling, extra run or unrelated bundle from this directory.
+        if globs:
+            raise ExtractionError("the rerun kit does not exclude legs")
+        roster = re.search(r"^runs=([1-9]\d*) daemons=(.+)$", kit, re.M)
+        if not roster:
+            raise ExtractionError("missing rerun schedule in manifest.txt")
+        runs, daemons = roster.groups()
+        schedule = ((source / "legs" / f"matrix-{scenario}-r{run}-{arm}", (arm, str(run), scenario))
+                    for run in range(1, int(runs) + 1)
+                    for arm in daemons.split() for scenario in ("s2", "s3"))
+        matrix, spans = matrix_rows(source, exclusions, campaign, schedule)
+        return matrix, spans, []
     matrix, spans = matrix_rows(source, exclusions, campaign)
     rows = matrix + irr_rows(source, exclusions, campaign) + rr_rows(source, exclusions)
     for glob in globs:

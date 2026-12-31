@@ -32,6 +32,11 @@ every `GEN_*` and `RELOADSTALL_*` input; `builds.txt` records the binaries and i
 longer matches, the command stops before the next leg and shows the difference. Restore what
 changed, or use a new output directory. That includes a run with more or fewer daemons or runs.
 
+Keep both files and each leg's `provenance.json` with the logs. On resume the runner checks the
+saved passes against the current binaries, images and workload. Only scheduled cells contribute to
+the table. If a passing leg lacks a measurement round, restore its complete log or start a new
+campaign. A failed extraction does not update `RESULTS.md`.
+
 Check the pipeline first with the smoke mode, which fits a laptop:
 
 ```bash

@@ -37,6 +37,10 @@ def call(channel, name, body, timeout=30.0):
 
 def walk(channel, name, body, rows):
     # Check the generated key space, not just the daemon's own totals.
+    # The probe comes from peer 3. Peer 1 supplies only bulk paths.
+    probe = (name in ('ListBestRoutes', 'ListAdvertisedRoutes')
+             or (name == 'ListReceivedRoutes' and 'neighbor_address' not in body))
+    bulk = rows - int(probe)
     seen = bytearray(rows)
     total = size = largest = 0
     while True:
@@ -54,8 +58,10 @@ def walk(channel, name, body, rows):
             else:
                 ip = row.prefix.partition('/')[0]
                 key = int.from_bytes(socket.inet_aton(ip), 'big') - 0x0a000000
-                if ip == '198.51.100.9':
-                    key = rows - 1
+                if probe and ip == '198.51.100.9':
+                    key = bulk
+                elif not 0 <= key < bulk:
+                    raise ValueError(f'unexpected prefix {ip}')
             if not 0 <= key < rows or seen[key]:
                 raise ValueError(f'invalid or duplicate {key}')
             seen[key] = 1

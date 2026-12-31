@@ -96,7 +96,7 @@ async def cli(cmd, loop=False):
                 size += Path(args[-1]).stat().st_size
         peak = max(peak, int(Path('rss').read_text()))
         n += 1
-        if live or (proc.returncode and n >= 2):
+        if live or proc.returncode:
             break
     status = 'ok' if not proc.returncode else f'{proc.returncode}: {err.decode(errors="replace")[:200]}'
     return dict(ms=round(1000 * (monotonic() - start), 3), calls=n, size=size, client=peak, status=status)
