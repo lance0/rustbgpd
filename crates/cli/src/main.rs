@@ -851,7 +851,7 @@ enum ConfigAction {
         candidate: String,
 
         /// Optional runtime snapshot token to check while planning
-        #[arg(long, value_name = "TOKEN")]
+        #[arg(long, value_name = "TOKEN", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         expected_runtime_snapshot_token: Option<String>,
     },
 
@@ -946,7 +946,7 @@ enum ConfigAction {
         index: u32,
 
         /// Optional runtime snapshot token to guard against concurrent changes
-        #[arg(long, value_name = "TOKEN")]
+        #[arg(long, value_name = "TOKEN", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         expected_runtime_snapshot_token: Option<String>,
 
         /// Optional audit/correlation identifier
@@ -8853,6 +8853,19 @@ printf '%s\n' "${COMPREPLY[@]}"
     fn test_parse_global() {
         let cli = Cli::try_parse_from(["rbgp", "global"]).unwrap();
         assert!(matches!(cli.command, Command::Global));
+    }
+
+    #[test]
+    fn empty_snapshot_guard_is_not_an_omitted_guard() {
+        for (action, target) in [("plan", "candidate.toml"), ("rollback", "1")] {
+            let args = ["rbgp", "config", action, target];
+            assert!(Cli::try_parse_from(args).is_ok());
+            let guarded = args
+                .into_iter()
+                .chain(["--expected-runtime-snapshot-token"]);
+            assert!(Cli::try_parse_from(guarded.clone().chain(["kv1:old:1"])).is_ok());
+            assert!(Cli::try_parse_from(guarded.chain([""])).is_err());
+        }
     }
 
     #[test]
