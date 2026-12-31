@@ -3682,6 +3682,17 @@ mod tests {
         assert_eq!(code, EXIT_IN_SYNC, "output was:\n{rendered}");
         assert!(!rendered.contains("203.0.113.9"));
 
+        let malformed = snapshot_file(&[
+            header_line(),
+            route_line("10.0.0.0/24", None),
+            other_peer.replace("10.9.0.0/24", "bad"),
+            trailer_line(2),
+        ]);
+        let mut filtered = opts(malformed.path());
+        filtered.peers = vec![PEER.to_string()];
+        let err = run_against(&server, &filtered).await.unwrap_err();
+        assert!(err.to_string().contains(r#"invalid prefix "bad""#), "{err}");
+
         let conflict = snapshot_file(&[
             header_line(),
             route_line("10.0.0.0/24", None),
