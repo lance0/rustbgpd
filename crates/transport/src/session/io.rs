@@ -511,10 +511,8 @@ impl PeerSession {
         self.writer_superseded = true;
         // No longer the accepted connection.
         self.config.quiet_connection = false;
-        // A scoped link-local peer dials its interface's *current* index, so
-        // an interface deleted and recreated under the same name is followed.
-        // An absent or not yet BFD-permitted scope cannot be dialed: the attempt
-        // fails like an unreachable connect and the retry timer tries again.
+        // Static peers follow a new index. Learned peers must wait for the
+        // manager to retire the old binding and learn a new endpoint.
         match self.config.refresh_link_local_scope() {
             Ok(false) => {}
             Ok(true) => {
@@ -529,12 +527,15 @@ impl PeerSession {
             }
             Err(interface) => {
                 let addr = self.config.remote_addr;
+                let reason = if self.config.interface_only {
+                    "unavailable for the learned endpoint"
+                } else {
+                    "absent or awaiting BFD"
+                };
                 self.connect_task = Some(tokio::spawn(async move {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
-                        format!(
-                            "interface {interface:?} for link-local peer {addr} is absent or awaiting BFD"
-                        ),
+                        format!("interface {interface:?} for link-local peer {addr} is {reason}"),
                     ))
                 }));
                 return;

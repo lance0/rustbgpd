@@ -2310,6 +2310,52 @@ async fn inbound(h: &mut Harness, last: u16, scope: u32) -> TcpStream {
     client
 }
 
+#[tokio::test]
+async fn same_address_inbound_cannot_hide_a_port_move() {
+    let mut h = harness(&["swp1"], &[("swp1", 7, true), ("swp2", 9, true)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    let session = h.mgr.peers[&key].session_id();
+    let established = fake_peer_handle(
+        key.address,
+        SessionState::Established,
+        None,
+        Arc::new(FakePeerCounters::default()),
+    );
+    h.mgr
+        .peers
+        .replace_handle(&key, established, session)
+        .unwrap();
+    h.mgr
+        .note_unnumbered_session_state(&key, SessionState::OpenConfirm, SessionState::Established);
+
+    // Both links stay up. The listener wins the race with the manager's
+    // link notification, but the shared snapshot already names port 9.
+    h.links
+        .send_replace(snapshot(true, &[("swp2", 7, true), ("swp1", 9, true)]));
+    let _client = inbound(&mut h, 2, 9).await;
+    h.mgr.handle_links_changed();
+    h.reconcile().await;
+    assert_eq!(h.peers_at(ll(2)), [], "the session on 7 must retire");
+
+    h.bind("swp1", Some(endpoint(2, 9))).await;
+    let fresh = &h.mgr.peers[&key];
+    assert_ne!(fresh.session_id(), session);
+    assert_eq!(fresh.transport_config.peer_scope_id, Some(9));
+}
+
+#[tokio::test]
+async fn unmatched_inbound_learning_cannot_reuse_a_binding_from_another_port() {
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(
+        h.mgr.learn_inbound_endpoint("swp1", ll(2), 7).await,
+        Some(swp1_key(2))
+    );
+    h.links.send_replace(snapshot(true, &[("swp1", 9, true)]));
+    assert_eq!(h.mgr.learn_inbound_endpoint("swp1", ll(2), 9).await, None);
+}
+
 /// `bgp_inbound_connections_dropped_total` for `reason`.
 fn dropped(h: &Harness, reason: &str) -> f64 {
     inbound_drop_metric(&h.mgr.metrics, reason).expect("exported from startup")

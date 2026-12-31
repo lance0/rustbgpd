@@ -1586,8 +1586,8 @@ surfaces keep the two together:
 - Prometheus labels it with the same scoped value, `peer="fe80::5054:ff:fe00:1%eth1"`;
   see [the `peer` label](operations.md#the-peer-label).
 
-The interface is followed by name, not by the index it had when the
-configuration was loaded. Every outbound connection attempt and every inbound
+A static link-local neighbor follows the interface by name, not by the index
+it had when the configuration was loaded. Every outbound attempt and inbound
 match resolves `interface` to its current index, from the link monitor's
 snapshot when it has a complete one and from the kernel otherwise. An
 interface that is deleted and recreated under the same name is therefore
@@ -1892,10 +1892,13 @@ See the [wire formats and limits](rfc-notes.md#link-local-next-hop-capability--d
   reconnect wait, and when another neighbor has the same address and the two
   cannot share it (see [scoped neighbor identity](#scoped-neighbor-identity)).
   The connection then passes the same checks as any configured neighbor's.
-- **Binding.** The neighbor binds one learned address at a time and keeps it
-  while it stays live. Discovery never ends an Established session: an
-  address change takes effect only after the session fails (hold timer, BFD,
-  NOTIFICATION or TCP close), and the peer then moves to the new address,
+- **Binding.** The neighbor binds one learned address at a time. If the
+  interface name moves to another port, the old session ends. The neighbor
+  must learn an address on the new port before it can dial there, even if
+  the address is unchanged. On the same port, discovery never ends an
+  Established session. An address change takes effect only after the
+  session fails (hold timer, BFD, NOTIFICATION or TCP close). The peer
+  then moves to the new address,
   purging the routes learned from the old one. When the address expires with
   no replacement and the session is down, the neighbor keeps redialing it,
   and holds it against other neighbors, only while Graceful Restart or LLGR
