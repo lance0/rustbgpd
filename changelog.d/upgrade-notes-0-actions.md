@@ -596,6 +596,10 @@
   `flowspec_full_export="true"` for full FlowSpec export and `send_only="true"`
   to skip empty inbound table alerts.
   Wait for a successful scrape after each restart before checking series.
+- If an injection lease owner is named `_other`, match
+  `bgp_injection_lease_expiries_total{owner="literal:_other"}` for its
+  individual series. Keep `owner="_other"` for the aggregate beyond
+  the first 64 distinct owners to expire.
 - Group `bgp_max_prefix_exceeded_total` by `family` and `stage` or combine
   old and new series for one alert per peer and scrape target:
   ```promql

@@ -3291,7 +3291,8 @@ async fn a_lease_without_routes_still_expires() {
 #[tokio::test(start_paused = true)]
 async fn the_expiry_counter_keeps_a_bounded_number_of_owners() {
     let mut h = Harness::start().await;
-    let owners: Vec<_> = (0..MAX_LIVE_OWNERS).map(|n| format!("o{n}")).collect();
+    let mut owners: Vec<_> = (0..MAX_LIVE_OWNERS).map(|n| format!("o{n}")).collect();
+    owners[1] = "_other".into();
     for owners in [&owners[..], &["late".to_string()]] {
         for (index, owner) in (0..).zip(owners) {
             leased_route(&h.tx, local_route(index), owner, 5)
@@ -3303,7 +3304,12 @@ async fn the_expiry_counter_keeps_a_bounded_number_of_owners() {
         h.settle().await;
         h.drain();
     }
-    for (owner, expected) in [("o0", 1.0), ("_other", 1.0), ("late", 0.0)] {
+    for (owner, expected) in [
+        ("o0", 1.0),
+        ("_other", 1.0),
+        ("literal:_other", 1.0),
+        ("late", 0.0),
+    ] {
         let expiries = counter_metric_value(
             &h.metrics,
             "bgp_injection_lease_expiries_total",

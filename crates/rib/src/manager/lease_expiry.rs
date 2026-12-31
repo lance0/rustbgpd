@@ -344,7 +344,7 @@ impl RibManager {
                 "injection lease expired; withdrew the owner's routes"
             );
             let label = self.lease_owner_label(&lease.owner);
-            self.metrics.record_injection_lease_expiry(&label);
+            self.metrics.record_injection_lease_expiry(label);
         }
         self.metrics
             .set_injection_leases(gauge_val(self.injection_leases.live_owner_count()));
@@ -368,14 +368,18 @@ impl RibManager {
     }
 
     /// The bounded owner label for the expiry counter.
-    fn lease_owner_label(&mut self, owner: &Arc<str>) -> Arc<str> {
-        if self.lease_metric_owners.contains(owner) {
-            return Arc::clone(owner);
-        }
-        if self.lease_metric_owners.len() < MAX_LIVE_OWNERS {
+    fn lease_owner_label<'a>(&mut self, owner: &'a Arc<str>) -> &'a str {
+        if !self.lease_metric_owners.contains(owner) {
+            if self.lease_metric_owners.len() == MAX_LIVE_OWNERS {
+                return OTHER_OWNER_LABEL;
+            }
             self.lease_metric_owners.insert(Arc::clone(owner));
-            return Arc::clone(owner);
         }
-        Arc::from(OTHER_OWNER_LABEL)
+        // A colon cannot occur in a controller-supplied owner name.
+        if owner.as_ref() == OTHER_OWNER_LABEL {
+            "literal:_other"
+        } else {
+            owner
+        }
     }
 }
