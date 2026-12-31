@@ -1,4 +1,4 @@
-reviewed: c1d5575373519231
+reviewed: e5ad10980c2b5fde
 crates/rib/src/manager/distribution/mod.rs RibManager::owe_operator_refresh 9377379a57823861
 crates/rib/src/manager/mod.rs RibManager::set_rt_membership d7ea12c14fc24bb6
 crates/rib/src/manager/mod.rs RibManager::rtc_membership_complete fb490f6548987d21
@@ -9,7 +9,7 @@ crates/rib/src/manager/eor_hold.rs RibManager::rt_membership_completed_while_def
 crates/rib/src/manager/eor_hold.rs RibManager::publish_rebuilt_rt_memberships e480fdf7f08b84b6
 crates/rib/src/manager/eor_hold.rs RibManager::settle_eor_as 5c8df33e2b84be43
 crates/rib/src/manager/update_groups.rs RibManager::handle_peer_family_sendable abde9622efbc97df
-crates/rib/src/manager/update_groups.rs RibManager::apply_rtc_membership_delta_to_grouped_member e64cdb9c8c3949d7
+crates/rib/src/manager/update_groups.rs RibManager::apply_rtc_membership_delta_to_grouped_member 4c0b8ded5265efb9
 crates/rib/src/manager/distribution/mod.rs RibManager::handle_peer_orf_update 0c837f586819823a
 crates/rib/src/manager/route_refresh.rs RibManager::lift_orf_gate 7a793562003925fd
 crates/rib/src/manager/route_refresh.rs RibManager::resume_registration_unicast_refresh 2bd6919afd5ef7a8

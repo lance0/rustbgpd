@@ -6549,6 +6549,116 @@ fn a_forced_family_release_withdraws_a_deleted_grouped_vpn_route() {
     check_grouped_vpn_forced_release(false);
 }
 
+#[test]
+fn grouped_rtc_loss_wakes_parked_vpn_recovery() {
+    check_parked_rtc_change(false);
+}
+
+#[test]
+fn grouped_rtc_gain_wakes_parked_vpn_recovery() {
+    check_parked_rtc_change(true);
+}
+
+fn check_parked_rtc_change(gain: bool) {
+    use super::super::outbound_owing::OwedKey;
+    let vpn = (Afi::Ipv4, Safi::MplsVpn);
+    let rtc = (Afi::Ipv4, Safi::RtConstrain);
+    let mut manager = deferral_manager(vec![V4], 64);
+    manager.test_force_ungrouped = false;
+    let source = peer_v4(SOURCE);
+    let address = Ipv4Addr::new(10, 0, 43, 2);
+    let peer = peer_v4(address);
+    let families = vec![V4, vpn, rtc];
+    let _source = up(&mut manager, source, families.clone());
+    let mut output = up_session(&mut manager, peer, 0, families, 16);
+    assert!(manager.vpn_grouped_member_of(peer).is_some());
+    let interest = make_rtc_rib_route(address, 100, 100);
+    let change = |manager: &mut RibManager, peer, announced, withdrawn| {
+        manager.handle_update(RibUpdate::RtcRoutesReceived {
+            peer,
+            session_id: 0,
+            announced,
+            withdrawn,
+        });
+        drain_route_chunks(manager);
+    };
+    change(
+        &mut manager,
+        source,
+        vec![
+            make_rtc_rib_route(SOURCE, 100, 200),
+            make_rtc_rib_route(SOURCE, 200, 200),
+        ],
+        vec![],
+    );
+    if !gain {
+        change(&mut manager, peer, vec![interest.clone()], vec![]);
+    }
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer,
+        session_id: 0,
+        afi: rtc.0,
+        safi: rtc.1,
+    });
+    send_all(&mut output);
+    received(&mut manager, vec![route(0, 0)], vec![], vec![], vec![]);
+    assert_eq!(rows(&send_all(&mut output)), 1);
+    let first = make_vpn_rib_route_with_rts(SOURCE, 1, vec![rt(100)]);
+    let other = make_vpn_rib_route_with_rts(SOURCE, 2, vec![rt(200)]);
+    let target = (OwedKey::Vpn(first.key().nlri_key), 0);
+    let control = (OwedKey::Vpn(other.key().nlri_key), 0);
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: source,
+        session_id: 0,
+        announced: vec![first, other],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut manager);
+    let mut wire = TypedWire::new();
+    apply_typed_wire(&mut wire, &send_all(&mut output));
+    assert_eq!(wire.contains_key(&target), !gain);
+    assert!(!wire.contains_key(&control));
+    let _waiter = connect_families(&mut manager, Ipv4Addr::new(192, 0, 2, 83), vec![V4], true);
+    assert!(manager.selection_deferred(V4));
+    let sender = manager.outbound_peers[&peer].clone();
+    while sender.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    change(
+        &mut manager,
+        peer,
+        vec![make_rtc_rib_route(address, 200, 100)],
+        vec![],
+    );
+    assert!(manager.resync_pending(peer));
+    apply_typed_wire(&mut wire, &send_all(&mut output));
+    assert!(!wire.contains_key(&control));
+    manager.resync_dirty_peers_bounded();
+    apply_typed_wire(&mut wire, &send_all(&mut output));
+    assert!(wire.contains_key(&control));
+    assert_eq!(wire.contains_key(&target), !gain);
+    assert!(manager.selection_partial_caught_up(peer));
+    assert!(!manager.resync_pending(peer));
+    let key = interest.key();
+    assert_eq!(manager.loc_rib.get_rtc(&key).unwrap().peer, source);
+    if gain {
+        change(&mut manager, peer, vec![interest], vec![]);
+    } else {
+        change(&mut manager, peer, vec![], vec![key.clone()]);
+    }
+    assert_eq!(manager.loc_rib.get_rtc(&key).unwrap().peer, source);
+    assert_eq!(
+        manager.peer_rt_membership[&peer].matches_any(&[rt(100)]),
+        gain
+    );
+    manager.resync_dirty_peers_bounded();
+    let sent = send_all(&mut output);
+    apply_typed_wire(&mut wire, &sent);
+    assert_eq!(wire.contains_key(&target), gain);
+    assert!(wire.contains_key(&control));
+    assert!(manager.selection_deferred(V4));
+    assert!(sent.iter().all(|update| !update.end_of_rib.contains(&V4)));
+    assert!(manager.selection_partial_caught_up(peer));
+}
+
 /// A membership delta covers VPN output only. The pending forced resync
 /// must also deliver released RTC rows while unicast remains held.
 #[expect(

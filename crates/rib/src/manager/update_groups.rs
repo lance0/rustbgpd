@@ -6167,6 +6167,9 @@ impl RibManager {
             }
         }
         if is_dirty {
+            // VPN may have caught up while a different family is held.
+            // Gains need a new pass too, even without extra withdrawals.
+            self.set_selection_partial_caught_up(peer, false);
             if !vpn_withdraw.is_empty() {
                 self.pending_extra_withdraws
                     .entry(peer)
