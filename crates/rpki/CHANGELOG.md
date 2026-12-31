@@ -5,6 +5,10 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.13.0 - Unreleased
 
+- **Added:** `VrpTable::list_page` returns the effective VRPs in a stable order,
+  one bounded page at a time, all of them or those covering or below a prefix.
+  `VrpTable::version` identifies the table that a page came from.
+
 - **Fixed:** `RtrClient` removes expired data before reconnecting without
   delaying the next attempt by another retry interval. A wrong-length IPv4
   or IPv6 Prefix PDU now flushes that cache's data even when its declared
