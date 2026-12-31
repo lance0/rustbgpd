@@ -113,6 +113,36 @@ registry.register(Box::new(ready.clone())).unwrap();
         with self.assertRaisesRegex(ValueError, "aggregates away instance"):
             CHECK.check_panel_series(panel)
 
+    def test_only_label_dropping_aggregations_must_keep_instance(self):
+        panel = {
+            "title": "Selector labels",
+            "type": "timeseries",
+            "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+            "targets": [{
+                "refId": "A",
+                "legendFormat": "{{instance}}",
+                "expr": 'sum by (peer) (bgp_rib_prefixes{instance=~"$instance"})',
+            }],
+        }
+        target = panel["targets"][0]
+        for expr in (
+            'sum by (peer) (bgp_rib_prefixes{instance=~"$instance"})',
+            'sum without (instance) (bgp_rib_prefixes{instance=~"$instance"})',
+            'max by (peer) (bgp_rib_prefixes{instance=~"$instance"})',
+        ):
+            with self.subTest(expr=expr), self.assertRaisesRegex(
+                    ValueError, "aggregates away instance"):
+                target["expr"] = expr
+                CHECK.check_panel_series(panel)
+        for expr in (
+            'topk by (peer) (3, bgp_rib_prefixes{instance=~"$instance"})',
+            'bottomk without (instance) (3, bgp_rib_prefixes{instance=~"$instance"})',
+            'topk(3, bgp_rib_prefixes{instance=~"$instance"})',
+        ):
+            with self.subTest(expr=expr):
+                target["expr"] = expr
+                CHECK.check_panel_series(panel)
+
     def test_rate_unit_on_another_target_does_not_cover_a_count_axis(self):
         panel = self.evpn_panel(self.evpn_dashboard(), "Single-active failover state")
         panel["fieldConfig"]["overrides"] = [
