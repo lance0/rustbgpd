@@ -2413,9 +2413,10 @@ fallback. Check the `error` field on `RTR v2 negotiation failed, falling
 back to v1 (no ASPA)` before concluding that the cache lacks v2 support.
 A client on v1 probes v2 again at the first refresh at least an hour later.
 
-For ordinary retries the client waits
-for the effective retry interval or until retained data expires, whichever
-comes first.
+For ordinary retries the client waits for the effective retry interval.
+If retained data expires during that wait, the client removes it at expiry
+and tries v2 with a Reset Query when the retry is due. If both timers
+expire together, the client retries immediately.
 The client starts with `retry_interval` (default 600 seconds) and
 `expire_interval` (default 7200 seconds). Nonzero timers in End of Data
 replace these values, subject to protocol limits and the configured
@@ -5244,7 +5245,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `RIB manager exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `peer manager task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `RPKI subsystem task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
-| `RTR client panicked; restarting its session with the held data retained` | ERROR | One cache's RTR client panicked (`server`). It retries when the retry interval ends or retained data expires, whichever comes first. Not fatal |
+| `RTR client panicked; restarting its session with the held data retained` | ERROR | One cache's RTR client panicked (`server`). It removes expired data on schedule and retries after the retry interval. Not fatal |
 | `VRP manager panicked handling a message; continuing with its state as before it` | ERROR | The VRP manager lost one message (`what`, `server`) to a panic; validation data is as before it, and a cache whose data update was lost resynchronizes with a Reset Query. Not fatal |
 | `VRP manager observer panicked; keeping the applied state` | ERROR | The VRP manager applied a message, then the code it notifies panicked (`what="observer"`). The change stays and no resynchronization follows. Not fatal |
 | `validation-table forwarder panicked; forwarding the latest table again in full` | ERROR | The validation-table forwarder panicked; after `restart_in_ms` it forwards the latest tables again and the RIB revalidates once. Not fatal |

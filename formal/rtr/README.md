@@ -12,6 +12,7 @@ Only our documentation specifies fallback on close or silence, the hourly probe 
 | Rule | Source |
 |---|---|
 | Data is not kept past the Expire Interval, which starts at the End of Data. | §6 of both |
+| Expiry during a retry wait removes the data and selects version 2. The next attempt keeps its original deadline. | §6 of both for the independent timers; our version probe |
 | Ignore startup notifications. The model starts at the highest version, handles error 4 by trying the lower version and can resume there until the next probe. | Both §7 for notifications; draft §7 for highest-first negotiation and error 4. RFC 8210 permits retry at version 0; the model uses versions 1 and 2 |
 | A Serial Query names the session of the data in hand. Otherwise the router sends a Reset Query. | §8.1 of both |
 | After a Cache Reset the router asks for the whole table. | §8.3 of both |

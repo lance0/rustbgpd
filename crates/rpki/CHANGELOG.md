@@ -5,6 +5,11 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.13.0 - Unreleased
 
+- **Fixed:** `RtrClient` removes expired data before reconnecting without
+  delaying the next attempt by another retry interval. A wrong-length IPv4
+  or IPv6 Prefix PDU now flushes that cache's data even when its declared
+  length exceeds 65,535 octets.
+
 - **Fixed:** Serial updates no longer exhaust the record limits over time
   when the cache's data stays the same size. Both limits release withdrawn
   VRPs and replaced ASPA providers when the manager applies the update.

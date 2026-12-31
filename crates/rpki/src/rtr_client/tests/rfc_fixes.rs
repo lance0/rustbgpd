@@ -458,32 +458,61 @@ async fn rfc_fix_serial_epoch_expires_during_connected_admission() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn retained_data_expiry_shortens_the_retry_sleep() {
-    let (tx, _updates) = updates(8);
-    let mut client = zero_retry_client("127.0.0.1:323".parse().unwrap(), tx);
-    client.commit_end_of_data((60, 100, 600), 7, 100);
-    advance(Duration::from_secs(595)).await;
-    let start = tokio::time::Instant::now();
-    client.handle_disconnected_session(false).await;
-    assert_eq!(start.elapsed(), Duration::from_secs(5));
+async fn retry_at_expiry_reaches_the_recovered_cache() {
+    retry_across_expiry(590, 1).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn rfc_fix_retry_waking_at_expiry_cannot_resume_serial() {
+async fn expiry_before_retry_does_not_move_the_next_attempt() {
+    retry_across_expiry(595, 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_retries_keep_their_spacing_across_expiry() {
+    retry_across_expiry(565, 4).await;
+}
+
+// Start with a held v1 epoch. Each dial must actually wait for the test
+// to answer: an immediately ready connect could beat an elapsed timeout.
+async fn retry_across_expiry(first_failure: u64, failures: u64) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = listener.local_addr().unwrap();
-    let (tx, mut updates) = updates(8);
-    let mut client = zero_retry_client(server, tx);
-    client.commit_end_of_data((60, 5, 600), 7, 100);
     let (connected, accepted) = tokio::join!(TcpStream::connect(server), listener.accept());
-    let mut stream = connected.unwrap();
     let (mut cache, _) = accepted.unwrap();
-    advance(Duration::from_secs(595)).await;
-    client.handle_disconnected_session(false).await;
-    client.prepare_fresh_connection_attempt();
-    let task = tokio::spawn(async move { client.run_session(&mut stream).await });
-    assert_eq!(read_pdu(&mut cache).await, RtrPdu::ResetQuery);
-    assert_eq!(updates.recv().await, Some(VrpUpdate::ServerDown { server }));
+    let (tx, mut updates) = updates(8);
+    let (dial, mut attempts) = mpsc::unbounded_channel();
+    let mut client = RtrClient::new(test_config(server, 60, 10, 600), tx).with_dialer(move |_| {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        dial.send((TokioInstant::now(), reply)).unwrap();
+        async move { result.await.unwrap() }
+    });
+    client.select_v1_until_reprobe();
+    let (_, expiry) = client.commit_end_of_data((60, 10, 600), 7, 100);
+    advance(Duration::from_secs(first_failure)).await;
+    let mut due = TokioInstant::now();
+    let task = tokio::spawn(client.run());
+    for _ in 0..failures {
+        let (at, reply) = attempts.recv().await.unwrap();
+        assert_eq!(at, due);
+        assert!(updates.try_recv().is_err());
+        reply
+            .send(Err(std::io::ErrorKind::ConnectionRefused.into()))
+            .unwrap();
+        due += Duration::from_secs(10);
+    }
+
+    let removed = timeout(Duration::from_secs(11), updates.recv())
+        .await
+        .unwrap();
+    assert_eq!(removed, Some(VrpUpdate::ServerDown { server }));
+    assert_eq!(TokioInstant::now(), expiry);
+    let (at, reply) = attempts.recv().await.unwrap();
+    assert_eq!(at, due, "expiry must not start a new retry interval");
+    reply.send(connected).expect("retry was already cancelled");
+    assert_eq!(
+        read_pdu_with_version(&mut cache).await,
+        (RTR_VERSION_2, RtrPdu::ResetQuery)
+    );
     task.abort();
 }
 
