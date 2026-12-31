@@ -138,15 +138,16 @@ impl fmt::Display for RtcNlri {
 /// One codec covers both announce and withdraw: RFC 4684 has no VPN-style
 /// compatibility-field split. The default NLRI is a single `0x00` length
 /// byte; a non-default NLRI is `len` + `ceil(len/8)` value bytes. Rejects
-/// prefix lengths 1–31 and >96, truncated values, and non-canonical
-/// encodings with bits set past `prefix_len`.
+/// prefix lengths 1–31 and >96 and truncated values. Trailing padding bits
+/// are ignored as RFC 2858 §4 specifies and are masked out of the stored
+/// membership.
 ///
 /// # Errors
 ///
 /// Returns [`DecodeError::InvalidNetworkField`] for any malformed entry.
 /// For an invalid prefix length, the error data contains only the offending
-/// length octet. A truncated or noncanonical value includes the available
-/// bytes of that entry, not the rest of the NLRI list.
+/// length octet. A truncated value includes the available bytes of that
+/// entry, not the rest of the NLRI list.
 pub fn decode_rtc_nlri(mut buf: &[u8]) -> Result<Vec<RtcNlri>, DecodeError> {
     let mut entries = Vec::new();
 
@@ -184,15 +185,11 @@ pub fn decode_rtc_nlri(mut buf: &[u8]) -> Result<Vec<RtcNlri>, DecodeError> {
         for (index, byte) in value.iter().enumerate() {
             raw |= u128::from(*byte) << (88 - 8 * index);
         }
-        if mask_value(raw, prefix_len) != raw {
-            return invalid_rtc_nlri(
-                format!("RTC NLRI has non-zero bits past prefix length {prefix_len}"),
-                field_start,
-                1 + value_len,
-            );
-        }
 
-        entries.push(RtcNlri::from_masked(raw, prefix_len));
+        entries.push(RtcNlri::from_masked(
+            mask_value(raw, prefix_len),
+            prefix_len,
+        ));
     }
 
     Ok(entries)
@@ -315,8 +312,8 @@ mod proofs {
         String::new()
     }
 
-    // One membership, possibly truncated. The bits after the prefix in
-    // the last octet must be zero; the decoder must not just clear them.
+    // One membership, possibly truncated. RFC 2858 section 4 ignores
+    // trailing padding bits; the decoder masks them out.
     #[kani::proof]
     #[kani::stub(std::fmt::format, discard_message)]
     #[kani::unwind(6)]
@@ -326,18 +323,19 @@ mod proofs {
         let available: usize = kani::any();
         kani::assume(available <= 5 && available <= usize::from(bits.div_ceil(8)));
         let decoded = decode_rtc_nlri(&bytes[..=available]);
-        let padding = (8 - bits % 8) % 8;
-        let valid = bits == 0
-            || ((32..=96).contains(&bits)
-                && usize::from(bits) <= available * 8
-                && bytes[available] & ((1_u8 << padding) - 1) == 0);
+        let valid = bits == 0 || ((32..=96).contains(&bits) && usize::from(bits) <= available * 8);
         assert!(decoded.is_ok() == valid, "RTC NLRI acceptance");
         if let Ok(entries) = decoded {
             kani::cover!(bits == 33, "partial route target");
             assert!(entries.len() == 1 && entries[0].prefix_len == bits);
             let mut value = [0_u8; 16];
             value[4..4 + available].copy_from_slice(&bytes[1..=available]);
-            assert!(entries[0].value_u128() == u128::from_be_bytes(value));
+            let masked = if bits == 0 {
+                0
+            } else {
+                u128::from_be_bytes(value) & (u128::MAX << (96 - u32::from(bits)))
+            };
+            assert!(entries[0].value_u128() == masked);
         }
     }
 
@@ -490,12 +488,19 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_non_canonical_bits_past_prefix_len() {
-        // len 33 needs 5 value bytes; bits 33..40 of the fifth byte must be
-        // zero. 0x7F sets them all.
-        let buf = [33u8, 0x00, 0x00, 0xFD, 0xE9, 0x7F];
-        let err = decode_rtc_nlri(&buf).unwrap_err();
-        assert!(matches!(err, DecodeError::InvalidNetworkField { .. }));
+    fn decode_masks_trailing_bits_past_prefix_len() {
+        // len 33 needs 5 value bytes; RFC 2858 §4 makes the seven trailing
+        // bits of the fifth byte irrelevant, so 0xFF is accepted and masked.
+        let buf = [33u8, 0x00, 0x00, 0xFD, 0xE9, 0xFF];
+        let decoded = decode_rtc_nlri(&buf).unwrap();
+        assert_eq!(
+            decoded,
+            vec![RtcNlri {
+                origin_as: 65001,
+                route_target_bits: 0x8000_0000_0000_0000,
+                prefix_len: 33,
+            }]
+        );
     }
 
     #[test]

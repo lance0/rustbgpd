@@ -11,6 +11,12 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   reset the session. The older "redirect to next hop" draft form carries its
   address in this field, so that address is not retained. Export still writes
   length 0.
+- **Decode behavior:** `decode_rtc_nlri` ignores trailing padding bits past the
+  prefix length and masks them from the returned `RtcNlri`, as RFC 2858 §4
+  specifies. Before, a set trailing bit returned
+  `DecodeError::InvalidNetworkField`, resetting the session for a conforming
+  peer. Encoding still rejects an `RtcNlri` with bits set past its prefix
+  length.
 - **Validation error data:** `validate_update_attributes`,
   `validate_update_attributes_with_options` and
   `validate_update_attributes_with_context` now return the complete erroneous

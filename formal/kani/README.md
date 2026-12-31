@@ -26,7 +26,7 @@ Each harness checks for panics, arithmetic overflow and out-of-bounds access as 
 | [FlowSpec](../../crates/wire/src/flowspec.rs) IPv6 prefix component | Exactly 18 arbitrary octets: length, offset and room for 128 pattern bits | Accepts 0/0 or offset < length ≤ 128. Encoding and decoding preserve the accepted value and consumed length, not unused padding bits. |
 | FlowSpec NLRI length | 0 through 4,095 inclusive | Round trip with one octet below 240, two otherwise. |
 | [RT-Constrain](../../crates/wire/src/rtc.rs) `RtcNlri::matches` | Any public fields and any 64-bit extended community, including values the wire decoder rejects | Lengths above 96 never match. |
-| [RT-Constrain](../../crates/wire/src/rtc.rs) `decode_rtc_nlri` | One field, 1–6 octets, including truncations | Checks all length octets. Only the default and /32–40 fit; checks zero padding, decoded length and value. |
+| [RT-Constrain](../../crates/wire/src/rtc.rs) `decode_rtc_nlri` | One field, 1–6 octets, including truncations | Checks all length octets. Only the default and /32–40 fit; masks trailing padding bits and checks decoded length and value. |
 | [IPv4 and IPv6](../../crates/wire/src/nlri.rs) prefix constructors | Every address and length octet | Clamp length to the address width, preserve each network bit and clear each host bit. |
 | [IPv4 NLRI](../../crates/wire/src/nlri.rs) `decode_nlri` | One field, 1–5 octets, including truncations | Accepts exactly complete prefixes with length ≤ 32; decoded length and network address match the input with host bits cleared. |
 | [IPv6 NLRI](../../crates/wire/src/nlri.rs) `decode_ipv6_nlri` | One field, 1–17 octets, including truncations | The same length and masking contract at width 128. |
