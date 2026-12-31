@@ -246,6 +246,17 @@ async fn live(
     messages: &[Vec<u8>],
     last: &[u8],
 ) -> (Routes, usize, String) {
+    let pair = connected_stream_pair().await;
+    live_on(pair, config, open, messages, last).await
+}
+
+async fn live_on(
+    (ours, mut peer): (TcpStream, TcpStream),
+    config: TransportConfig,
+    open: &[u8],
+    messages: &[Vec<u8>],
+    last: &[u8],
+) -> (Routes, usize, String) {
     let (commands, commands_rx) = mpsc::channel(8);
     let (rib_tx, mut rib_rx) = mpsc::channel(1024);
     let mut session = PeerSession::new(
@@ -260,7 +271,6 @@ async fn live(
         None,
         false,
     );
-    let (ours, mut peer) = connected_stream_pair().await;
     session.test_install_stream(ours);
     session.drive_fsm(Event::ManualStart).await;
     let task = tokio::spawn(async move { session.run().await });
@@ -340,6 +350,42 @@ fn resetting_update() -> Vec<u8> {
     bad.extend("2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
     bad.extend([0, 200, 0x20, 0x01]);
     update(&[&bad, ORIGIN, EBGP_PATH], None)
+}
+
+/// A configured local address is a local next hop in a recorded UPDATE too,
+/// even though an offline session has no TCP connection stamp.
+#[tokio::test]
+async fn offline_import_rejects_a_configured_local_next_hop() {
+    let mut config = member();
+    config.next_hop_ownership_strict_peer = false;
+    config.local_address = Some("10.0.0.3".parse().unwrap());
+    let local_hop: &[u8] = &[0x40, 3, 4, 10, 0, 0, 3];
+    let message = update(&[ORIGIN, EBGP_PATH, local_hop], Some(1));
+    let last = resetting_update();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let (client, server) = tokio::join!(socket.connect(addr), listener.accept());
+    let pair = (client.unwrap(), server.unwrap().0);
+    let (live_routes, _, live_end) = live_on(
+        pair,
+        config.clone(),
+        &open(&config, false),
+        std::slice::from_ref(&message),
+        &last,
+    )
+    .await;
+    let (offline_routes, offline_end) = offline(config, &[message], &last).await;
+    assert_eq!(offline_routes, live_routes);
+    assert!(!live_routes.is_empty());
+    assert!(
+        live_routes
+            .values()
+            .all(|verdict| verdict.starts_with("treat_as_withdraw local_next_hop")),
+        "{live_routes:?}"
+    );
+    assert!(offline_end.contains(&live_end));
 }
 
 /// Every import verdict, and the end of the session, must agree. A new reason
