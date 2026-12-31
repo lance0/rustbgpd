@@ -888,19 +888,27 @@ async fn peer_selector(state: &AppState, peer: IpAddr) -> Result<String, HttpErr
     if !matches!(peer, IpAddr::V6(address) if address.is_unicast_link_local()) {
         return Ok(peer.to_string());
     }
-    Ok(scoped_selector(&list_neighbors(state).await?, peer))
+    link_local_selector(&list_neighbors(state).await?, peer)
 }
 
-/// `peer` scoped by its configured interface, when the neighbor has one.
-fn scoped_selector(neighbors: &[proto::NeighborState], peer: IpAddr) -> String {
+fn link_local_selector(
+    neighbors: &[proto::NeighborState],
+    peer: IpAddr,
+) -> Result<String, HttpError> {
     neighbors
         .iter()
         .filter_map(|neighbor| neighbor.config.as_ref())
         .find(|config| !config.interface.is_empty() && config.address.parse::<IpAddr>() == Ok(peer))
-        .map_or_else(
-            || peer.to_string(),
-            |config| format!("{peer}%{}", config.interface),
-        )
+        .map(|config| format!("{peer}%{}", config.interface))
+        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Protocol not found"))
+}
+
+fn scoped_selector(neighbors: &[proto::NeighborState], peer: IpAddr) -> Result<String, HttpError> {
+    if matches!(peer, IpAddr::V6(address) if address.is_unicast_link_local()) {
+        link_local_selector(neighbors, peer)
+    } else {
+        Ok(peer.to_string())
+    }
 }
 
 fn parse_upstream_peer_address(address: &str) -> Result<IpAddr, HttpError> {
@@ -2197,7 +2205,12 @@ async fn routes_filtered(
     let peer_addr = state.identities.resolve(&id)?;
 
     let mut client = proto::policy_service_client::PolicyServiceClient::new(state.upstream.clone());
-    let selector = peer_selector(&state, peer_addr).await?;
+    let selector = match peer_selector(&state, peer_addr).await {
+        Err((StatusCode::NOT_FOUND, _)) => {
+            return Ok(Json(empty_filtered_routes_body(state.max_routes)));
+        }
+        result => result?,
+    };
     let mut scan = RouteScan::default();
     let mut seen_tokens = std::collections::HashSet::new();
     let mut page_token = String::new();
@@ -2310,7 +2323,7 @@ async fn routes_table_filtered(
         let mut stores = Vec::with_capacity(inventory.len());
         let mut scan = RouteScan::default();
         for (peer, ..) in &inventory {
-            let selector = scoped_selector(&neighbors, *peer);
+            let selector = scoped_selector(&neighbors, *peer)?;
             let mut seen_tokens = std::collections::HashSet::new();
             let mut page_token = String::new();
             let mut combined: Option<proto::ListRejectedRoutesResponse> = None;
@@ -2461,7 +2474,12 @@ async fn routes_protocol_large_community_wild_xy(
         return serve_routes_for_peer(&state, peer, Some((x, y))).await;
     }
     let mut policy = proto::policy_service_client::PolicyServiceClient::new(state.upstream.clone());
-    let selector = peer_selector(&state, peer).await?;
+    let selector = match peer_selector(&state, peer).await {
+        Err((StatusCode::NOT_FOUND, _)) => {
+            return Ok(Json(empty_filtered_routes_body(state.max_routes)));
+        }
+        result => result?,
+    };
     let mut scan = RouteScan::default();
     let mut seen_tokens = std::collections::HashSet::new();
     let mut page_token = String::new();
@@ -3718,7 +3736,7 @@ mod tests {
         assert_eq!(bound.remote_asn, 65009);
         assert_eq!(neighbors[1].config.as_ref().unwrap().remote_asn, 0, "down");
         assert_eq!(
-            scoped_selector(&neighbors, "fe80::2".parse().unwrap()),
+            scoped_selector(&neighbors, "fe80::2".parse().unwrap()).unwrap(),
             "fe80::2%swp1"
         );
     }
@@ -5650,7 +5668,7 @@ mod tests {
     }
 
     /// A link-local neighbor is selected with its configured interface;
-    /// numbered and unknown peers stay bare.
+    /// numbered peers stay bare and missing link-local peers return 404.
     #[test]
     fn scoped_selector_names_a_link_local_neighbor_interface() {
         let neighbor = |address: &str, interface: &str| proto::NeighborState {
@@ -5662,10 +5680,11 @@ mod tests {
             ..Default::default()
         };
         let neighbors = [neighbor("192.0.2.1", ""), neighbor("fe80::1", "eth0")];
-        let selector = |peer: &str| scoped_selector(&neighbors, peer.parse().unwrap());
+        let selector = |peer: &str| scoped_selector(&neighbors, peer.parse().unwrap()).unwrap();
         assert_eq!(selector("fe80::1"), "fe80::1%eth0");
         assert_eq!(selector("192.0.2.1"), "192.0.2.1");
-        assert_eq!(selector("fe80::2"), "fe80::2");
+        let missing = link_local_selector(&neighbors, "fe80::2".parse().unwrap()).unwrap_err();
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
     }
 
     #[test]
