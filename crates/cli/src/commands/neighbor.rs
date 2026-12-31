@@ -355,7 +355,15 @@ pub(crate) fn rejected_only_note(state: &crate::proto::NeighborState) -> Option<
     if state.stale || state.prefixes_received > 0 {
         return None;
     }
-    let address = scoped_address(&config.address, &config.interface);
+    let address = if config.address.is_empty() {
+        &state.learned_peer_address
+    } else {
+        &config.address
+    };
+    if address.is_empty() {
+        return None;
+    }
+    let address = scoped_address(address, &config.interface);
     Some(format!(
         "{address}: no route accepted, {rejected} rejected; see `rbgp rib received {address} --rejected`"
     ))
@@ -3023,6 +3031,17 @@ mod tests {
             ["192.0.2.1: no route accepted, 12 rejected; see \
               `rbgp rib received 192.0.2.1 --rejected`"]
         );
+        let mut bound = state("", 0, Some(1));
+        bound.config.as_mut().unwrap().interface = "swp1".into();
+        bound.learned_peer_address = "fe80::1".into();
+        assert_eq!(
+            rejected_only_note(&bound).as_deref(),
+            Some(
+                "fe80::1%swp1: no route accepted, 1 rejected; see `rbgp rib received fe80::1%swp1 --rejected`"
+            )
+        );
+        bound.learned_peer_address.clear();
+        assert!(rejected_only_note(&bound).is_none());
         let many: Vec<_> = (0..8).map(|_| state("192.0.2.1", 0, Some(1))).collect();
         let notes = rejected_only_notes(&many);
         assert_eq!(notes.len(), 6);
