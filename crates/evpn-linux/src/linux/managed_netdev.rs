@@ -1054,14 +1054,9 @@ async fn create_vlan_upper(
     if !created {
         return adopt_existing_vlan_upper(request, name, link, spec, ownership_stamp).await;
     }
-    if let Err(err) = ensure_vlan_upper_attrs(name, link, spec) {
-        if let Some(unconfirmed) =
-            rollback_unstamped_create(request, link.ifindex, name, "managed VLAN upper").await
-        {
-            return Err(unconfirmed);
-        }
-        return Err(err);
-    }
+    // The add ACK did not identify an ifindex. A mismatched link found by
+    // name may be a replacement, not ours to stamp or roll back.
+    ensure_vlan_upper_attrs(name, link, spec)?;
     let stamped_ifindex = link.ifindex;
     let stamp_unconfirmed = if link.altnames.iter().any(|alt| alt == ownership_stamp) {
         None
@@ -2822,7 +2817,7 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn unconfirmed_vlan_upper_attr_mismatch_rollback_returns_unconfirmed() {
+        async fn vlan_upper_attr_mismatch_preserves_foreign_replacement() {
             let name = "br0.10";
             let stamp = "rustbgpd:vlan-upper:leaf-1:br0.10";
             let spec = ManagedVlanUpperNetdevSpec {
@@ -2845,8 +2840,7 @@ mod tests {
                         } else if created_flag.load(Ordering::Relaxed) == 0 {
                             dump_links_reply(&[bridge_msg(5, "br0", true, None)], false)
                         } else {
-                            // Post-create dump reports a mismatched VLAN id (20 != 10),
-                            // triggering `ensure_vlan_upper_attrs` rollback.
+                            // A different VLAN took the name before the first post-create dump.
                             dump_links_reply(
                                 &[
                                     bridge_msg(5, "br0", true, None),
@@ -2872,13 +2866,12 @@ mod tests {
                 create_vlan_upper(&mut req, &planned, name, &spec, stamp),
             )
             .await
-            .expect("VLAN upper attr-mismatch rollback exceeded WRITE_TIMEOUT");
+            .expect("VLAN upper attribute check exceeded WRITE_TIMEOUT");
             assert!(
-                matches!(res, Err(DataplaneError::Unconfirmed(_))),
-                "lost rollback delete reply after VLAN upper attr mismatch must return Unconfirmed: {res:?}"
+                deleted.lock().unwrap().is_empty(),
+                "deleted the replacement"
             );
-            assert!(req.is_retired());
-            assert_eq!(*deleted.lock().unwrap(), vec![12]);
+            assert!(matches!(res, Err(DataplaneError::InvalidArgument(_))));
         }
     }
 }
