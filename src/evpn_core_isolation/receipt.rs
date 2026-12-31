@@ -400,6 +400,9 @@ impl ReceiptStore {
             links: links.to_vec(),
         })
         .map_err(|error| error.to_string())?;
+        if encoded.len() as u64 > MAX_BYTES {
+            return Err(format!("{RECEIPT_FILE} exceeds {MAX_BYTES} bytes"));
+        }
         let temp_name = format!(
             "{TEMP_PREFIX}.{}.{}",
             std::process::id(),
@@ -654,6 +657,10 @@ mod tests {
         let links = vec![link(3, "bond0", None), link(7, "m0", Some(3))];
         store.publish(&[entry(&links[1], &links)]).unwrap();
         assert_eq!(store.read().unwrap().unwrap().len(), 1);
+        let previous = store.read().unwrap();
+        let oversized = vec![entry(&links[1], &links); 16_384];
+        assert!(store.publish(&oversized).is_err());
+        assert_eq!(store.read().unwrap(), previous);
         // The receipt's inode changed; the lock file did not, so a second
         // opener is still refused.
         store
