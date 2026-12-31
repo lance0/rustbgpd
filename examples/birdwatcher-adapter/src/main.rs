@@ -3027,10 +3027,8 @@ fn noexport_reason_community(gate: &str) -> [u64; 3] {
 /// extra keys (the stopping gate name and its detail line, ignored by
 /// parsers that don't know them).
 ///
-/// Returns `None` when the explain does not actually deny the route —
-/// an advertisement the snapshot diff raced (the daemon decided
-/// ADVERTISE between the two listings). Serving that as "not exported"
-/// would be a fabrication; it disappears from the view instead.
+/// Skip raced advertisements and denials for a different candidate.
+/// The receiver's ORR winner can differ from the global best.
 fn noexport_route_to_birdwatcher(
     route: &proto::Route,
     explain: &proto::ExplainAdvertisedRouteResponse,
@@ -3039,6 +3037,21 @@ fn noexport_route_to_birdwatcher(
     // Not `UnsupportedFamily`: an IPv4-only neighbor would list every IPv6
     // route here. BIRD has no channel, and so no such rows, for that family.
     if explain.decision != proto::ExplainDecision::Deny as i32 {
+        return None;
+    }
+    // Early gates can stop before recording a source.
+    if !explain.route_peer_address.is_empty()
+        && (explain.route_peer_address != route.peer_address
+            || explain.route_peer_interface != route.peer_interface)
+    {
+        return None;
+    }
+    if explain.orr_candidates.iter().any(|candidate| {
+        candidate.selected
+            && (candidate.peer_address != route.peer_address
+                || candidate.peer_interface != route.peer_interface
+                || candidate.path_id != route.path_id)
+    }) {
         return None;
     }
     let stop = explain
@@ -5237,6 +5250,23 @@ mod tests {
             json["bgp"]["large_communities"],
             serde_json::json!([[65001, 1, 2], [64496, 65521, 7]])
         );
+
+        let mut explain = explain;
+        let render = |trace: &proto::ExplainAdvertisedRouteResponse| {
+            noexport_route_to_birdwatcher(&route, trace, &IdentityResolver::default())
+        };
+        explain.route_peer_address = "192.0.2.10".into();
+        assert!(render(&explain).is_none());
+        explain.route_peer_address.clone_from(&route.peer_address);
+        explain.orr_candidates.push(proto::OrrExplainCandidate {
+            selected: true,
+            peer_address: route.peer_address.clone(),
+            path_id: 11,
+            ..Default::default()
+        });
+        assert!(render(&explain).is_none());
+        explain.orr_candidates[0].path_id = route.path_id;
+        assert!(render(&explain).is_some());
     }
 
     /// An explain that does not deny (the snapshot diff raced an

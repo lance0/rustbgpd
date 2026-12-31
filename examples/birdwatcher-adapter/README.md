@@ -475,12 +475,13 @@ Alice-LG config to render the reasons:
 ## Noexport routes and reasons
 
 `/routes/noexport/{id}` (accepts `bgp_<addr>` protocol ids and bare peer IPs)
-serves every Loc-RIB best route that is **not** in the peer's Adj-RIB-Out,
-each explained by `RibService.ExplainAdvertisedRoute` — a dry run of the same
-export staging body the live path executes, so the reason cannot drift from
-the real decision. Precisely what the view contains:
+compares Loc-RIB best routes with the peer's Adj-RIB-Out. For each missing
+prefix it asks `RibService.ExplainAdvertisedRoute` why export stopped. If the
+explanation identifies a different source or a different ORR input path, the
+adapter omits the route rather than attaching another path's reason to it.
+This can persist when ORR selects a different path for that client.
 
-- **All unicast export-ladder suppressions**, not only NO_EXPORT-community
+- **Unicast export suppressions**, not only NO_EXPORT-community
   routes: split horizon, iBGP/RFC 4456 reflection rules, RFC 9494 LLGR-stale handling, RFC 5291 ORF, well-known `NO_ADVERTISE` /
   `NO_EXPORT`, route-server control communities, conditional advertisement,
   export-policy denial, RFC 9234 OTC egress suppression, outbound prefix
@@ -489,8 +490,7 @@ the real decision. Precisely what the view contains:
   BIRD, which has no channel for that family.
 - **Prefix-granular**: a prefix with any advertised path is "exported" —
   an Add-Path peer's partially-suppressed extra paths are not reported.
-- **IPv4/IPv6 unicast, single-best candidates only** (Loc-RIB best routes
-  are the export candidate set), matching the rest of the adapter.
+- **IPv4/IPv6 unicast, single-best candidates only**.
 - **No live session ⇒ empty view** with a log line — nothing is being
   exported *or* withheld, same posture as the filtered view.
 - If the snapshot diff races an in-flight advertisement (the explain says
