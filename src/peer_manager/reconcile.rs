@@ -229,11 +229,15 @@ impl PeerManager {
         // Changed peers: re-add
         for cfg in replaced {
             let addr = PeerKey::new(cfg.address, cfg.interface.clone());
-            let was_enabled = preserved_runtime_state
+            let (was_enabled, drained) = preserved_runtime_state
                 .get(&addr)
-                .is_none_or(|(enabled, _)| *enabled);
+                .copied()
+                .unwrap_or((true, false));
+            // The new session can export before the replay below.
+            let mut replacement = cfg.clone();
+            replacement.restore_graceful_shutdown = drained;
             if let Err(e) = self
-                .add_peer_with_admin_state(cfg.clone(), was_enabled)
+                .add_peer_with_admin_state(replacement, was_enabled)
                 .await
             {
                 warn!(peer = %addr, error = %e, "reconcile: failed to re-add changed peer");
@@ -252,6 +256,15 @@ impl PeerManager {
                 // As in a runtime reconfigure: the replacement does not
                 // inherit the old incident's restart countdown.
                 self.invalidate_max_prefix_restart(&addr);
+                #[cfg(test)]
+                if self
+                    .replacement_probe
+                    .as_ref()
+                    .is_some_and(|(remote, _)| remote.ip() == addr.address)
+                {
+                    let (_, resume) = self.replacement_probe.take().unwrap();
+                    resume.await.expect("wire observation finished");
+                }
                 effects.push(PeerReconcileEffect::Replaced(addr));
             }
         }

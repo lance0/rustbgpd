@@ -2105,6 +2105,13 @@ impl PeerManager {
             config.export_policy.clone(),
         );
 
+        #[cfg(test)]
+        if let Some((remote, _)) = &self.replacement_probe
+            && remote.ip() == config.address
+        {
+            transport.remote_addr = *remote;
+        }
+
         // Whatever BMP does, state keyed by the bare address (BFD, the TCP
         // MD5/TCP-AO listener keys, and beside a static neighbor the GTSM
         // listener policy and a per-neighbor log level) cannot serve two
@@ -2166,6 +2173,10 @@ impl PeerManager {
         // A replayed rollback prior starts with the graceful-shutdown intent
         // it was captured with; a new peer starts without it.
         let advertise_graceful_shutdown = config.restore_graceful_shutdown;
+        #[cfg(test)]
+        {
+            self.drain_at_spawn = Some(advertise_graceful_shutdown);
+        }
         #[cfg(test)]
         if let Some(observations) = &mut self.dataset_generations_at_peer_construction {
             let compiled = import_policy

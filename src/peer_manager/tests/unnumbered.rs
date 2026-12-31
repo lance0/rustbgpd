@@ -3654,6 +3654,7 @@ async fn a_settings_rebind_keeps_graceful_shutdown() {
         .await;
     assert_ne!(h.session(&swp1_key(2)), session, "rebound");
     // Mutation-red: without the held flag the new peer advertises nothing.
+    assert_eq!(h.mgr.drain_at_spawn, Some(true), "before refresh replay");
     assert!(h.mgr.peers[&swp1_key(2)].advertise_graceful_shutdown);
 }
 
