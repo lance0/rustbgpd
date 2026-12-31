@@ -674,6 +674,44 @@ fn table_with_denials(count: u32) -> (LocRib, AdjRibOut, Vec<Route>) {
     (loc, table, routes)
 }
 
+#[test]
+fn replay_repairs_follow_a_reinstalled_boundary_after_slot_reuse() {
+    let count = 2 * u32::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+    let (mut loc, mut table, _) = table_with_denials(count);
+    let peer = PeerId::LOCAL;
+    loc.start_cohort_replay_scan(1);
+    loc.start_member_replay_scan(peer, Some((super::Afi::Ipv4, table.unicast_slot_count())));
+    let first = loc.take_cohort_replay_page(1, true, &table, true);
+    let boundary = *first.keys.last().unwrap();
+    let member = loc.take_member_replay_page(peer, &table, false, Vec::new);
+    assert!(member.keys.contains(&boundary));
+
+    // Reuse both the group and winner slots before either reader resumes.
+    let mut restored = loc.get(&boundary).unwrap().clone();
+    let slot = loc.routes[&boundary];
+    assert!(table.withdraw(&boundary, 0));
+    assert!(loc.recompute(boundary, std::iter::empty()));
+    let fresh = registration_route(count);
+    assert!(loc.recompute(fresh.prefix, [&fresh].into_iter()));
+    assert_eq!(loc.routes[&fresh.prefix], slot);
+    table.insert(fresh.clone());
+    restored.path_id = 42;
+    assert!(loc.recompute(boundary, [&restored].into_iter()));
+    table.insert(restored);
+
+    for repair in [
+        loc.take_cohort_replay_page(1, true, &table, true),
+        loc.take_member_replay_page(peer, &table, false, Vec::new),
+    ] {
+        assert_eq!(repair.repairs, 2);
+        let winners = repair.keys.iter().map(|key| {
+            let route = loc.get(key).unwrap();
+            (route.prefix, route.path_id)
+        });
+        assert!(winners.eq([(boundary, 42), (fresh.prefix, fresh.path_id)]));
+    }
+}
+
 // A pass reads the group table in prefix order, then the keys that have no
 // row there. One member joins in the table and one among the buckets, and the
 // row at the first one's boundary leaves the table. Each sees every key.
