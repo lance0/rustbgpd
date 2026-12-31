@@ -1,4 +1,5 @@
 ### Fixed
 
-- A bridge with a second VXLAN port no longer passes the single-port check when that
-  port has no local address.
+- A second VXLAN port without a local address still counts toward the single-port check.
+  If the only port loses its local address, pending FDB and flood removals retry when
+  the address returns.

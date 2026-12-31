@@ -32,6 +32,11 @@ pub enum DataplaneError {
         name: String,
     },
 
+    /// The port and its FDB rows can still exist. Retry when a probe
+    /// resolves the target, without treating the device as deleted.
+    #[error("fixed VXLAN port for VNI {0} has no local address")]
+    VxlanLocalAddressMissing(EvpnInstanceId),
+
     /// The netlink call returned `EOPNOTSUPP`. The `feature` string
     /// names an expected feature, such as bridge/VXLAN externally learned
     /// FDB programming (`NTF_EXT_LEARNED`, upstream Linux 4.12) or
@@ -133,6 +138,7 @@ impl DataplaneError {
             | Self::Other(_) => FailureClass::Transient,
             Self::InvalidArgument(_)
             | Self::LinkNotFound { .. }
+            | Self::VxlanLocalAddressMissing(_)
             | Self::KernelTooOld { .. }
             | Self::PermissionDenied(_)
             | Self::UnsupportedVtepDestination { .. } => FailureClass::Permanent,

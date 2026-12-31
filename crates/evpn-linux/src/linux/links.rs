@@ -290,9 +290,7 @@ fn find_unique_vxlan_for_vni(
     }
 
     if found.is_some_and(|port| port.local_ip.is_unspecified()) {
-        return Err(DataplaneError::InvalidArgument(format!(
-            "fixed VXLAN port for VNI {vni} has no local address"
-        )));
+        return Err(DataplaneError::VxlanLocalAddressMissing(vni));
     }
     Ok(found.zip(found_bridge))
 }

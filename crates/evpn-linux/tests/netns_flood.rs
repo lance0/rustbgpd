@@ -268,6 +268,29 @@ fn add_fixed_vxlan(ns: &NetnsFixture, bridge: &str, vxlan: &str, id: &str) {
     ns.exec("ip", &["link", "set", vxlan, "up"]);
 }
 
+// The port and its SELF row survive a temporary loss of the local
+// address. The same withdrawal must retry on the first resolved probe.
+async fn withdraw_across_local_address_loss(actor: &mut Actor, instances: &[EvpnInstance]) {
+    let local = |addr| {
+        run(
+            "ip",
+            &["link", "set", "vxlan100", "type", "vxlan", "local", addr],
+        )
+    };
+    let withdrawal =
+        |generation| flood_intent(generation, instances, &[(100, &[]), (200, &["10.0.0.4"])]);
+    local("0.0.0.0");
+    actor.publish_report(withdrawal(3)).await;
+    assert_eq!(flood_rows("vxlan100"), owned_rows(&["10.0.0.2"], None));
+    local(LOCAL_IP);
+    actor.publish(withdrawal(4)).await;
+    assert_eq!(
+        flood_rows("vxlan100"),
+        BTreeSet::new(),
+        "restored VXLAN target must release the withdrawal before the periodic sweep"
+    );
+}
+
 #[tokio::test]
 async fn linux_reconcile_programs_imet_flood_rows_and_spares_foreign_entry() {
     if !netns_gate() {
@@ -347,6 +370,17 @@ async fn linux_reconcile_programs_imet_flood_rows_and_spares_foreign_entry() {
     let found = found.expect("lookup").expect("owned entry");
     assert_eq!(found.dst, Some("10.0.0.2".parse().unwrap()));
     assert!(found.is_extern_learned());
+
+    withdraw_across_local_address_loss(&mut actor, &instances).await;
+    // Reinstall the row so shutdown still has an owned entry to drain.
+    actor
+        .publish(flood_intent(
+            5,
+            &instances,
+            &[(100, &["10.0.0.2"]), (200, &["10.0.0.4"])],
+        ))
+        .await;
+    assert_eq!(flood_rows("vxlan100"), owned_rows(&["10.0.0.2"], None));
 
     actor.shutdown().await;
     assert!(
