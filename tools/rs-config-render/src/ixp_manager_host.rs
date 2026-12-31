@@ -119,14 +119,14 @@ mod unix {
     /// (so a symlink is refused and its target is never created), opened
     /// without creation, and the name is checked again against the opened file.
     pub(crate) fn lock_file(path: &Path, texts: &LockTexts) -> Result<File, &'static str> {
-        let file = match OpenOptions::new()
+        let (file, prior) = match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)
         {
-            Ok(file) => file,
+            Ok(file) => (file, None),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let named = fs::symlink_metadata(path).map_err(|_| texts.private)?;
                 if !named.file_type().is_file()
@@ -141,23 +141,24 @@ mod unix {
                     .custom_flags(libc::O_NONBLOCK)
                     .open(path)
                     .map_err(|_| texts.open)?;
-                let opened = file.metadata().map_err(|_| texts.private)?;
-                // Read the name again: it may have become a link to the same
-                // file between the first check and the open.
-                let renamed = fs::symlink_metadata(path).map_err(|_| texts.private)?;
-                if !renamed.file_type().is_file()
-                    || !opened.file_type().is_file()
-                    || opened.nlink() != 1
-                    || opened.permissions().mode() & 0o777 != 0o600
-                    || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
-                    || (renamed.dev(), renamed.ino()) != (opened.dev(), opened.ino())
-                {
-                    return Err(texts.private);
-                }
-                file
+                (file, Some((named.dev(), named.ino())))
             }
             Err(_) => return Err(texts.create),
         };
+        // The umask also applies to a new lock. Check what we actually
+        // opened and that its name still points directly to it.
+        let opened = file.metadata().map_err(|_| texts.private)?;
+        let named = fs::symlink_metadata(path).map_err(|_| texts.private)?;
+        let identity = (opened.dev(), opened.ino());
+        if !named.file_type().is_file()
+            || !opened.file_type().is_file()
+            || opened.nlink() != 1
+            || opened.permissions().mode() & 0o777 != 0o600
+            || prior.is_some_and(|original| original != identity)
+            || (named.dev(), named.ino()) != identity
+        {
+            return Err(texts.private);
+        }
         file.try_lock().map_err(|error| match error {
             fs::TryLockError::WouldBlock => texts.busy,
             fs::TryLockError::Error(_) => texts.failed,
