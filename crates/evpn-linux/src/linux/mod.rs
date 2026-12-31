@@ -1967,13 +1967,26 @@ mod port_write_deadline_tests {
                 panic!("unexpected payload: {msg:?}");
             };
             match inner {
-                RouteNetlinkMessage::NewLink(link) => {
-                    let observed = links::extract_bridge_port_flood_flags(link);
-                    let flags = BumPortFlags {
-                        unicast_flood: observed.unicast_flood.expect("unicast_flood attr"),
-                        multicast_flood: observed.multicast_flood.expect("multicast_flood attr"),
-                        broadcast_flood: observed.broadcast_flood.expect("broadcast_flood attr"),
+                RouteNetlinkMessage::SetLink(link) if matches!(link.attributes.as_slice(), [LinkAttribute::ProtoInfoBridge(attrs)] if attrs.len() == 3) =>
+                {
+                    let [LinkAttribute::ProtoInfoBridge(attrs)] = link.attributes.as_slice() else {
+                        unreachable!()
                     };
+                    let read = |attr: InfoBridgePort| {
+                        let nla = attrs
+                            .iter()
+                            .find(|nla| nla.kind() == attr.kind())
+                            .expect("missing flood flag");
+                        let mut value = [0];
+                        nla.emit_value(&mut value);
+                        value[0] != 0
+                    };
+                    let flags = BumPortFlags {
+                        unicast_flood: read(InfoBridgePort::UnicastFlood(false)),
+                        multicast_flood: read(InfoBridgePort::MulticastFlood(false)),
+                        broadcast_flood: read(InfoBridgePort::BroadcastFlood(false)),
+                    };
+                    let observed = ObservedBumPortFlags::from_flags(flags);
                     self.bum_writes.push((link.header.index, flags));
                     if apply && link.header.index == PORT_IFINDEX {
                         self.flood_flags = observed;

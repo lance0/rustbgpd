@@ -23,7 +23,7 @@
 //!
 //! This module deliberately does **not** speak netlink. The
 //! [`BumPortFlagPlan`] rows it returns feed the rtnetlink-backed
-//! `RTM_NEWLINK` bridge-port `slave_data` triplet in the Linux
+//! `RTM_SETLINK` bridge-port `IFLA_PROTINFO` triplet in the Linux
 //! dataplane implementation, while this pure layer keeps the
 //! mapping contract easy to pin with unit tests.
 
@@ -209,7 +209,7 @@ pub fn compute_flag_plan(
 /// Diff two plan snapshots and return only the entries that need to
 /// change. Idempotent: an unchanged port emits nothing. Used by the
 /// reconciler to translate a level-triggered intent into the minimal
-/// set of `RTM_NEWLINK` calls.
+/// set of `RTM_SETLINK` calls.
 #[must_use]
 pub fn diff_flag_plans(prior: &[BumPortFlagPlan], new: &[BumPortFlagPlan]) -> Vec<BumPortFlagPlan> {
     use std::collections::BTreeMap;
