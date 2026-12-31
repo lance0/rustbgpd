@@ -520,9 +520,17 @@ impl Connection {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct AuthInterceptor {
     token: Option<AsciiMetadataValue>,
+}
+
+impl std::fmt::Debug for AuthInterceptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthInterceptor")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Interceptor for AuthInterceptor {
@@ -715,11 +723,13 @@ fn load_bearer_token(token_file: Option<&str>) -> Result<Option<AsciiMetadataVal
     })?;
 
     let header = format!("{BEARER_PREFIX}{token}");
-    AsciiMetadataValue::try_from(header).map(Some).map_err(|_| {
+    let mut value = AsciiMetadataValue::try_from(header).map_err(|_| {
         CliError::Argument(format!(
             "invalid token file {token_file}: the token must be one line of printable ASCII"
         ))
-    })
+    })?;
+    value.set_sensitive(true);
+    Ok(Some(value))
 }
 
 /// The settings plaintext and TLS connections share.
@@ -1415,6 +1425,27 @@ mod tests {
         let token = load_bearer_token(Some(path.to_str().unwrap())).unwrap();
 
         assert_eq!(token.unwrap(), "Bearer secret-token");
+    }
+
+    #[test]
+    fn auth_interceptor_hides_bearer_token_from_debug_and_marks_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token.txt");
+        fs::write(&path, "top-secret-bearer-value\n").unwrap();
+
+        let token = load_bearer_token(Some(path.to_str().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(
+            token.is_sensitive(),
+            "bearer header value must be marked sensitive"
+        );
+        let interceptor = AuthInterceptor { token: Some(token) };
+        let debug = format!("{interceptor:?}");
+        assert!(
+            !debug.contains("top-secret-bearer-value"),
+            "AuthInterceptor Debug leaked bearer token: {debug}"
+        );
     }
 
     #[test]
