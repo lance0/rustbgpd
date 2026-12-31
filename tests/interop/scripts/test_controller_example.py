@@ -737,13 +737,13 @@ def case_restart_gap(lab):
     required = lab.union | desired_prefixes(routes)
     lab.start_controller("ctrl-restart", "local", owner, "restart.json", lease=10, interval=1)
     lab.assert_frr_equals(required, "restart initial table")
-    stops, failures, starts = threading.Event(), [], []
+    stops, failures, completed = threading.Event(), [], []
 
     def poll():
         while not stops.is_set():
-            starts.append(time.monotonic())
             try:
                 missing = required - lab.frr_prefixes()
+                completed.append(time.monotonic())
                 if missing:
                     failures.append(f"missing {sorted(missing)} at {time.monotonic():.3f}")
             except Exception as error:
@@ -751,6 +751,7 @@ def case_restart_gap(lab):
             stops.wait(0.02)
 
     thread = threading.Thread(target=poll, daemon=True)
+    start = time.monotonic()
     thread.start()
     time.sleep(0.2)
     assert lab.stop_controller("ctrl-restart", signal.SIGTERM) == 0
@@ -761,14 +762,18 @@ def case_restart_gap(lab):
     lab.start_controller("ctrl-restart", "local", owner, "restart.json", lease=10, interval=1)
     lab.wait_log("ctrl-restart", "reconciled: desired=3 sent=0 deleted=0 refused=0", 15)
     time.sleep(1.0)
+    end = time.monotonic()
     stops.set()
     thread.join(timeout=5)
-    duration = starts[-1] - starts[0]
-    max_gap = max(b - a for a, b in zip(starts, starts[1:])) if starts[1:] else 0.0
-    print(f"neighbor poll: {len(starts)} over {duration:.2f}s, max gap {max_gap * 1000:.0f}ms",
+    assert not thread.is_alive(), "neighbor read still in progress"
+    duration = end - start
+    samples = [start, *(t for t in completed if t <= end), end]
+    max_gap = max(b - a for a, b in zip(samples, samples[1:]))
+    count = len(samples) - 2
+    print(f"neighbor poll: {count} over {duration:.2f}s, max gap {max_gap * 1000:.0f}ms",
           flush=True)
     assert not failures, failures[:3]
-    assert len(starts) >= int(duration / 0.1), (len(starts), duration)
+    assert count >= int(duration / 0.1), (count, duration)
     assert max_gap < 0.15, max_gap
     assert not lab.lease_expired(owner)
     assert lab.stop_controller("ctrl-restart", signal.SIGTERM) == 0

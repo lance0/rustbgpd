@@ -64,6 +64,12 @@ def change(peer, pid=0, *, key=KEY, **attrs):
 
 
 class KnownDifferences(unittest.TestCase):
+    def test_early_withdrawal_without_restart_does_not_prove_clear_f(self):
+        run = start(SessionRun, "evpn", "frr", "no-f")
+        run.sessions["rust"]["a"].caps["restart"] = None
+        with self.assertRaisesRegex(ValueError, "Graceful Restart"):
+            step(run, ["down", "a"])
+
     def test_kept_paths_fail_at_reconnect_with_forwarding_clear(self):
         run = start(SessionRun, "rr", "frr", "no-f")
         run.change(change("a", med=1))

@@ -361,10 +361,8 @@ ping_burst_ok "baseline ping burst hr -> CE"
 # ---------------------------------------------------------------------------
 
 log "[phase 3] starting the 100ms blackout prober on hr..."
-docker exec "$HR" sh -c "rm -f /tmp/m65-prober.log" || true
-# Record the prober's PID so teardown kills exactly this ping and
-# never an interactive diagnostic one.
-docker exec -d "$HR" sh -c "ping -i 0.1 -O $CE_HOST_IP >/tmp/m65-prober.log 2>&1 & echo \$! >/tmp/m65-prober.pid"
+PROBER_PREFIX=m65
+start_prober swap
 sleep 2
 
 log "[phase 3] injecting the AC failure: pe1 CE leg down + EAD-per-ES withdrawal"
@@ -441,8 +439,10 @@ wait_prom_value "evpn_single_active_backup_active" "1" "failover window open (ga
 
 # Let the prober record a recovery segment, then stop it and measure.
 sleep 3
-docker exec "$HR" sh -c 'kill -TERM "$(cat /tmp/m65-prober.pid)" 2>/dev/null' || true
-sleep 1
+blackout_ms=
+if stop_prober swap; then
+    blackout_ms=$(prober_max_gap_ms swap) || blackout_ms=
+fi
 
 log "[phase 3] traffic restored through the backup PE"
 wait_ping "hr -> CE ping reply via pe2" || true
@@ -457,26 +457,18 @@ ping_burst_ok "post-swap ping burst hr -> CE (via $PE2_IP)"
 # when the prober stopped). INFORMATIONAL measurement; the only hard gate
 # is the <3s sanity bound (see header). At a 100 ms grain the floor of
 # the measurable window is one probe.
-if ! prober_log=$(docker exec "$HR" cat /tmp/m65-prober.log 2>/dev/null); then
-    fail "prober log /tmp/m65-prober.log unreadable; blackout bound unmeasured"
+if [ -z "$blackout_ms" ]; then
+    fail "swap prober did not finish or supplied too few replies; blackout bound unmeasured"
 else
-    read -r max_gap prober_replies <<<"$(prober_log_gap_stats "$prober_log")"
-    if [ "${prober_replies:-0}" -lt 2 ]; then
-        fail "prober log /tmp/m65-prober.log has ${prober_replies:-0} replies; blackout bound unmeasured"
+    log "=================================================================="
+    log " MEASURED BLACKOUT WINDOW: ${blackout_ms} ms"
+    log "   AC-failure case: CE-leg down + EAD-per-ES withdrawal, including"
+    log "   the driver's ~100-200ms injection serialization gap."
+    log "=================================================================="
+    if [ "$blackout_ms" -lt "$BLACKOUT_BOUND_MS" ]; then
+        ok "blackout ${blackout_ms}ms < ${BLACKOUT_BOUND_MS}ms sanity bound (event-driven swap, not the periodic backstop)"
     else
-        missed_lines=$(grep -c 'no answer yet' <<<"$prober_log" || true)
-        blackout_ms=$(( max_gap * PROBE_INTERVAL_MS ))
-        log "=================================================================="
-        log " MEASURED BLACKOUT WINDOW: ${blackout_ms} ms"
-        log "   (${max_gap} consecutive ${PROBE_INTERVAL_MS}ms probes lost; ${missed_lines} 'no answer yet' lines)"
-        log "   AC-failure case: CE-leg down + EAD-per-ES withdrawal, including"
-        log "   the driver's ~100-200ms injection serialization gap."
-        log "=================================================================="
-        if [ "$blackout_ms" -lt "$BLACKOUT_BOUND_MS" ]; then
-            ok "blackout ${blackout_ms}ms < ${BLACKOUT_BOUND_MS}ms sanity bound (event-driven swap, not the periodic backstop)"
-        else
-            fail "blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms — repair did not ride the event path"
-        fi
+        fail "blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms — repair did not ride the event path"
     fi
 fi
 

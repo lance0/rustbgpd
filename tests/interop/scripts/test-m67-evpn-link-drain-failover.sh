@@ -486,8 +486,7 @@ ping_burst_ok "post-failover ping burst hr -> CE (via $PE2_IP)"
 
 # Let the prober record a clean recovery segment, then measure.
 sleep 3
-stop_prober fail
-if blackout_ms=$(prober_max_gap_ms fail); then
+if stop_prober fail && blackout_ms=$(prober_max_gap_ms fail); then
     log "=================================================================="
     log " MEASURED LINK-FAILURE FAILOVER BLACKOUT: ${blackout_ms} ms"
     log "   (max consecutive ${PROBE_INTERVAL_MS}ms probes lost across the"
@@ -622,8 +621,7 @@ got=$(wait_vtep_routes_at_least 2 "$PE1_IP" ".mac == \"${CE_MAC}\"" 1 120) \
 wait_ping "hr -> CE ping reply after recovery" 90 || true
 ping_burst_ok "post-recovery ping burst hr -> CE"
 sleep 2
-stop_prober recover
-if repin_ms=$(prober_max_gap_ms recover); then
+if stop_prober recover && repin_ms=$(prober_max_gap_ms recover); then
     log "  INFO: recovery re-pin worst gap: ${repin_ms} ms (informational; both PEs may advertise the CE MAC during the revert window)"
 else
     fail "recovery prober log missing or too short; re-pin gap unmeasured"

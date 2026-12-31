@@ -119,8 +119,12 @@ docker() {
     if [ "${1:-}" != exec ]; then
         return 0
     fi
+    if [ "${3:-}" = sh ]; then
+        [ "$prober_case" != dead_before_stop ]
+        return
+    fi
     case "$prober_case" in
-        good_zero)
+        good_zero | dead_before_stop)
             printf '%s\n' \
                 '64 bytes from 192.0.2.1: icmp_seq=1 ttl=64 time=0.10 ms' \
                 '64 bytes from 192.0.2.1: icmp_seq=2 ttl=64 time=0.11 ms'
@@ -160,6 +164,13 @@ docker() {
     esac
 }
 
+prober_case=dead_before_stop
+if stop_prober tag && prober_max_gap_ms tag >/dev/null; then
+    echo 'accepted warmup replies from a dead prober' >&2
+    exit 1
+fi
+prober_case=good_zero
+stop_prober tag
 [ "$(prober_max_gap_ms tag)" = 0 ]
 [ "$(prober_log_gap_stats \
     $'64 bytes from x: icmp_seq=1 ttl=64\nno answer yet for icmp_seq=2\n64 bytes from x: icmp_seq=4 ttl=64')" = '2 2' ]

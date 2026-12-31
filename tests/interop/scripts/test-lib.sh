@@ -691,7 +691,7 @@ stop_prober() {
     local tag=${1:?}
     local prefix
     prefix=$(prober_prefix)
-    docker exec "$HR" sh -c 'kill -TERM "$(cat "/tmp/$1-prober-$2.pid")" 2>/dev/null' _ "$prefix" "$tag" || true
+    docker exec "$HR" sh -c 'kill -TERM "$(cat "/tmp/$1-prober-$2.pid")" 2>/dev/null' _ "$prefix" "$tag" || return 1
     sleep 1
 }
 
