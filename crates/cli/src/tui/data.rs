@@ -515,13 +515,9 @@ async fn poll_once(
 ) -> DataSnapshot {
     // An unresponsive daemon still fails by the next tick. Once it answers,
     // leave room for the server's RIB timeout *and* delivery of the session rows.
-    let started = Instant::now();
-    let core = async {
-        let mut error = None;
-
-        let global_freshness = if state.global.is_some() {
-            Freshness::Fresh
-        } else {
+    let deadline = Instant::now() + interval;
+    let global = async {
+        if state.global.is_none() {
             let mut client = GlobalServiceClient::with_interceptor(
                 connection.channel(),
                 connection.interceptor(),
@@ -529,13 +525,10 @@ async fn poll_once(
             if let Ok(response) = client.get_global(GetGlobalRequest {}).await {
                 state.global = Some(response.into_inner());
             }
-            if state.global.is_some() {
-                Freshness::Fresh
-            } else {
-                Freshness::Unavailable
-            }
-        };
-
+        }
+    };
+    let core = async {
+        let mut error = None;
         let (health, health_fresh) = {
             let mut client = ControlServiceClient::with_interceptor(
                 connection.channel(),
@@ -553,30 +546,96 @@ async fn poll_once(
             }
         };
 
-        (global_freshness, health, health_fresh, error)
+        (health, health_fresh, error)
     };
-    let Ok((global_freshness, health, health_fresh, mut error)) =
-        tokio::time::timeout_at(started + interval, core).await
-    else {
+    let (_, core) = tokio::join!(
+        tokio::time::timeout_at(deadline, global),
+        tokio::time::timeout_at(deadline, core)
+    );
+    let Ok((health, health_fresh, mut error)) = core else {
         return timed_out_snapshot(state, interval);
+    };
+    let global_freshness = if state.global.is_some() {
+        Freshness::Fresh
+    } else {
+        Freshness::Unavailable
     };
     // The health probe may itself have waited on the RIB. Start a fresh
     // inventory deadline for the two sequential actor reads and delivery.
     let budget = crate::neighbor_observation::PEER_MANAGER_READ_TIMEOUT
         + crate::neighbor_observation::RIB_SNAPSHOT_TIMEOUT
         + interval;
+    let deadline = Instant::now() + budget;
     let inventory = async {
-        let neighbors_freshness = {
-            let mut client = connection.neighbor_listing_client();
-            let fetched: Result<(Vec<crate::proto::NeighborState>, &'static str), tonic::Status> =
-                async {
-                    let mut rows = Vec::new();
+        let mut client = connection.neighbor_listing_client();
+        let fetched: Result<(Vec<crate::proto::NeighborState>, &'static str), tonic::Status> =
+            async {
+                let mut rows = Vec::new();
+                let mut seen_tokens = std::collections::HashSet::new();
+                let mut page_token = String::new();
+                let mut rib_status = "available";
+                loop {
+                    let page = client
+                        .list_neighbors(ListNeighborsRequest {
+                            page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                            page_token,
+                        })
+                        .await?
+                        .into_inner();
+                    if !page.next_page_token.is_empty()
+                        && !seen_tokens.insert(page.next_page_token.clone())
+                    {
+                        return Err(tonic::Status::internal(
+                            "daemon repeated a ListNeighbors page token",
+                        ));
+                    }
+                    rib_status =
+                        crate::neighbor_observation::merge_rib_status(rib_status, page.rib_status);
+                    rows.extend(page.neighbors);
+                    if page.next_page_token.is_empty() {
+                        break;
+                    }
+                    page_token = page.next_page_token;
+                }
+                Ok((rows, rib_status))
+            }
+            .await;
+        match fetched {
+            Ok((rows, rib_status)) => {
+                state.neighbors = Some(rows);
+                state.neighbors_rib_status = rib_status;
+                Freshness::Fresh
+            }
+            Err(e) => {
+                if error.is_none() {
+                    error = Some(e.message().to_string());
+                }
+                if state.neighbors.is_some() {
+                    Freshness::Stale
+                } else {
+                    Freshness::Unavailable
+                }
+            }
+        }
+    };
+    let Ok(neighbors_freshness) = tokio::time::timeout_at(deadline, inventory).await else {
+        return timed_out_snapshot(state, budget);
+    };
+    let neighbors = state.neighbors.clone().unwrap_or_default();
+
+    let now = Instant::now();
+    if neighbors_freshness == Freshness::Fresh {
+        if neighbors.is_empty() {
+            if now >= state.next_dynamic_ranges_poll {
+                state.next_dynamic_ranges_poll = now + DYNAMIC_RANGES_POLL_INTERVAL;
+                let mut client = connection.neighbor_listing_client();
+                let fetched = async {
+                    let mut count = 0usize;
                     let mut seen_tokens = std::collections::HashSet::new();
                     let mut page_token = String::new();
-                    let mut rib_status = "available";
                     loop {
                         let page = client
-                            .list_neighbors(ListNeighborsRequest {
+                            .list_dynamic_neighbors(ListDynamicNeighborsRequest {
                                 page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
                                 page_token,
                             })
@@ -586,132 +645,67 @@ async fn poll_once(
                             && !seen_tokens.insert(page.next_page_token.clone())
                         {
                             return Err(tonic::Status::internal(
-                                "daemon repeated a ListNeighbors page token",
+                                "daemon repeated a ListDynamicNeighbors page token",
                             ));
                         }
-                        rib_status = crate::neighbor_observation::merge_rib_status(
-                            rib_status,
-                            page.rib_status,
-                        );
-                        rows.extend(page.neighbors);
+                        count += page.ranges.len();
                         if page.next_page_token.is_empty() {
                             break;
                         }
                         page_token = page.next_page_token;
                     }
-                    Ok((rows, rib_status))
-                }
-                .await;
-            match fetched {
-                Ok((rows, rib_status)) => {
-                    state.neighbors = Some(rows);
-                    state.neighbors_rib_status = rib_status;
-                    Freshness::Fresh
-                }
-                Err(e) => {
-                    if error.is_none() {
-                        error = Some(e.message().to_string());
+                    Ok(count)
+                };
+                match tokio::time::timeout_at(deadline, fetched).await {
+                    Ok(Ok(count)) => {
+                        state.dynamic_range_count = Some(count);
+                        state.dynamic_ranges_freshness = Freshness::Fresh;
                     }
-                    if state.neighbors.is_some() {
-                        Freshness::Stale
-                    } else {
-                        Freshness::Unavailable
+                    _ => {
+                        state.dynamic_ranges_freshness = if state.dynamic_range_count.is_some() {
+                            Freshness::Stale
+                        } else {
+                            Freshness::Unavailable
+                        };
                     }
                 }
             }
-        };
-        let neighbors = state.neighbors.clone().unwrap_or_default();
-
-        let now = Instant::now();
-        if neighbors_freshness == Freshness::Fresh {
-            if neighbors.is_empty() {
-                if now >= state.next_dynamic_ranges_poll {
-                    state.next_dynamic_ranges_poll = now + DYNAMIC_RANGES_POLL_INTERVAL;
-                    let mut client = connection.neighbor_listing_client();
-                    let fetched: Result<usize, tonic::Status> = async {
-                        let mut count = 0usize;
-                        let mut seen_tokens = std::collections::HashSet::new();
-                        let mut page_token = String::new();
-                        loop {
-                            let page = client
-                                .list_dynamic_neighbors(ListDynamicNeighborsRequest {
-                                    page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
-                                    page_token,
-                                })
-                                .await?
-                                .into_inner();
-                            if !page.next_page_token.is_empty()
-                                && !seen_tokens.insert(page.next_page_token.clone())
-                            {
-                                return Err(tonic::Status::internal(
-                                    "daemon repeated a ListDynamicNeighbors page token",
-                                ));
-                            }
-                            count += page.ranges.len();
-                            if page.next_page_token.is_empty() {
-                                break;
-                            }
-                            page_token = page.next_page_token;
-                        }
-                        Ok(count)
-                    }
-                    .await;
-                    match fetched {
-                        Ok(count) => {
-                            state.dynamic_range_count = Some(count);
-                            state.dynamic_ranges_freshness = Freshness::Fresh;
-                        }
-                        Err(_) => {
-                            state.dynamic_ranges_freshness = if state.dynamic_range_count.is_some()
-                            {
-                                Freshness::Stale
-                            } else {
-                                Freshness::Unavailable
-                            };
-                        }
-                    }
-                }
-            } else {
-                // A live roster does not need dormant-range inventory. Re-arm the
-                // deadline so the next fresh transition to empty fetches at once.
-                state.next_dynamic_ranges_poll = now;
-            }
+        } else {
+            // A live roster does not need dormant-range inventory. Re-arm the
+            // deadline so the next fresh transition to empty fetches at once.
+            state.next_dynamic_ranges_poll = now;
         }
+    }
 
-        if now >= state.next_metrics_poll {
-            state.next_metrics_poll = now + METRICS_POLL_INTERVAL;
-            let mut client = connection.control_listing_client();
-            match client.get_metrics(MetricsRequest {}).await {
-                Ok(response) => {
-                    state.rpki_vrp_count = parse_vrp_count(&response.into_inner().prometheus_text);
-                    state.metrics_freshness = Freshness::Fresh;
-                }
-                Err(_) => {
-                    if state.metrics_freshness != Freshness::Unavailable {
-                        state.metrics_freshness = Freshness::Stale;
-                    }
+    if now >= state.next_metrics_poll {
+        state.next_metrics_poll = now + METRICS_POLL_INTERVAL;
+        let mut client = connection.control_listing_client();
+        match tokio::time::timeout_at(deadline, client.get_metrics(MetricsRequest {})).await {
+            Ok(Ok(response)) => {
+                state.rpki_vrp_count = parse_vrp_count(&response.into_inner().prometheus_text);
+                state.metrics_freshness = Freshness::Fresh;
+            }
+            _ => {
+                if state.metrics_freshness != Freshness::Unavailable {
+                    state.metrics_freshness = Freshness::Stale;
                 }
             }
         }
+    }
 
-        DataSnapshot {
-            global: state.global.clone(),
-            global_freshness,
-            health,
-            health_fresh,
-            neighbors,
-            neighbors_freshness,
-            neighbors_rib_status: state.neighbors_rib_status,
-            dynamic_range_count: state.dynamic_range_count,
-            dynamic_ranges_freshness: state.dynamic_ranges_freshness,
-            rpki_vrp_count: state.rpki_vrp_count,
-            metrics_freshness: state.metrics_freshness,
-            error,
-        }
-    };
-    match tokio::time::timeout(budget, inventory).await {
-        Ok(snapshot) => snapshot,
-        Err(_) => timed_out_snapshot(state, budget),
+    DataSnapshot {
+        global: state.global.clone(),
+        global_freshness,
+        health,
+        health_fresh,
+        neighbors,
+        neighbors_freshness,
+        neighbors_rib_status: state.neighbors_rib_status,
+        dynamic_range_count: state.dynamic_range_count,
+        dynamic_ranges_freshness: state.dynamic_ranges_freshness,
+        rpki_vrp_count: state.rpki_vrp_count,
+        metrics_freshness: state.metrics_freshness,
+        error,
     }
 }
 
@@ -1661,33 +1655,49 @@ mod tests {
         assert_eq!(server.state.metrics_calls.load(Ordering::SeqCst), 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn optional_deadlines_preserve_core_and_mark_cached_counts_stale() {
+        let server = spawn_mock_server(None).await;
+        server.state.global_read_stall.store(true, Ordering::SeqCst);
+        *server.state.metrics_text.lock().await =
+            Some("bgp_rpki_vrps{afi=\"ipv4\"} 12\nbgp_rpki_vrps{afi=\"ipv6\"} 0\n".into());
+        let connection = connect(&server.addr, None).await.unwrap();
+        let mut state = FetcherState::new();
+        let interval = Duration::from_secs(2);
+        let first = poll_once(&connection, &mut state, interval).await;
+        assert_eq!(first.global_freshness, Freshness::Unavailable);
+        assert!(first.health_fresh && first.error.is_none());
+        assert_eq!(first.dynamic_range_count, Some(0));
+        assert_eq!(first.rpki_vrp_count, Some(12));
+        server
+            .state
+            .global_read_stall
+            .store(false, Ordering::SeqCst);
+        tokio::time::advance(METRICS_POLL_INTERVAL).await;
+        let ranges = server.state.list_dynamic_neighbors_response.lock().await;
+        let metrics = server.state.metrics_text.lock().await;
+        let stalled = poll_once(&connection, &mut state, interval).await;
+        drop(metrics);
+        drop(ranges);
+        let next = poll_once(&connection, &mut state, interval).await;
+        for sample in [stalled, next] {
+            assert!(sample.health_fresh && sample.error.is_none());
+            assert_eq!(sample.neighbors_freshness, Freshness::Fresh);
+            assert_eq!(sample.dynamic_range_count, Some(0));
+            assert_eq!(sample.dynamic_ranges_freshness, Freshness::Stale);
+            assert_eq!(sample.rpki_vrp_count, Some(12));
+            assert_eq!(sample.metrics_freshness, Freshness::Stale);
+        }
+    }
+
     /// A daemon that accepts the connection but never answers must surface
     /// as unavailable by the refresh deadline instead of freezing the loop.
     #[tokio::test]
     async fn unresponsive_daemon_reports_unavailable_by_the_refresh_deadline() {
-        use rustbgpd_api::proto::global_service_server::{GlobalService, GlobalServiceServer};
-
-        struct HangingGlobalService;
-
-        #[tonic::async_trait]
-        impl GlobalService for HangingGlobalService {
-            async fn get_global(
-                &self,
-                _request: tonic::Request<rustbgpd_api::proto::GetGlobalRequest>,
-            ) -> Result<tonic::Response<rustbgpd_api::proto::GlobalState>, tonic::Status>
-            {
-                std::future::pending().await
-            }
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(GlobalServiceServer::new(HangingGlobalService))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-        );
-        let connection = connect(&addr, None).await.unwrap();
+        let server = spawn_mock_server(None).await;
+        server.state.global_read_stall.store(true, Ordering::SeqCst);
+        server.state.health_read_stall.store(true, Ordering::SeqCst);
+        let connection = connect(&server.addr, None).await.unwrap();
         let (_enabled_tx, enabled_rx) = watch::channel(false);
         let (event_tx, _event_rx) = mpsc::channel(1);
         let (data_tx, mut data_rx) = mpsc::channel(1);
