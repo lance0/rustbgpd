@@ -1184,13 +1184,13 @@ impl TransportConfig {
         self.link_state.capture_bfd_permit();
     }
 
-    /// Re-resolve a scoped link-local peer's interface by name, so a deleted
-    /// and recreated interface (new index, same name) is followed. `Ok(true)`
-    /// when the index changed, `Ok(false)` when it did not or the peer is not
-    /// scoped, `Err(name)` when no usable interface has that name now.
+    /// Re-resolve the interface by name. A static peer follows a new index;
+    /// a learned address belongs only to the port where it was discovered.
+    /// Returns whether the index changed.
     ///
     /// # Errors
-    /// Returns the name when unresolved or not yet permitted by strict BFD.
+    /// Returns the name when unresolved, no longer on the learned index,
+    /// or not yet permitted by strict BFD.
     pub fn refresh_link_local_scope(&mut self) -> Result<bool, String> {
         let Some(name) = self.link_local_interface() else {
             return Ok(false);
@@ -1198,6 +1198,7 @@ impl TransportConfig {
         let Some(ifindex) = self
             .link_state
             .resolve_interface(name)
+            .filter(|&index| !self.interface_only || self.peer_scope_id == Some(index))
             .filter(|&index| self.link_state.bfd_permits_scope(index))
         else {
             return Err(name.to_owned());

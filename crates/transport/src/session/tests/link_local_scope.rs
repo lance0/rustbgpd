@@ -1,6 +1,5 @@
-//! A scoped link-local peer follows its interface by name: each connect
-//! attempt re-resolves the scope, so a deleted and recreated interface (same
-//! name, new index) is dialed at its new index.
+//! Static link-local peers follow the configured name. A learned endpoint
+//! belongs to the interface index on which it was discovered.
 
 use super::*;
 use crate::link::{LinkSnapshot, LinkState, LinkStateFeed};
@@ -196,6 +195,26 @@ async fn reconnect_requires_a_permit_for_the_resolved_scope() {
         9
     );
     session.connect_task.take().unwrap().abort();
+}
+
+#[tokio::test]
+async fn a_retry_cannot_dial_a_learned_address_on_another_port() {
+    let mut config = scoped_config("swp1", 7, snapshot_with("swp1", 9));
+    config.interface_only = true;
+    let mut session = scoped_session(config);
+    session.start_connect_attempt();
+    assert_eq!(scope_of(&session.config), Some(7));
+    assert_eq!(session.config.peer_scope_id, Some(7));
+    let task = session.connect_task.take().expect("attempt recorded");
+    let error = task
+        .await
+        .unwrap()
+        .expect_err("must wait for a new binding");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+    let mut fresh = scoped_config("swp1", 9, snapshot_with("swp1", 9));
+    fresh.interface_only = true;
+    assert_eq!(fresh.refresh_link_local_scope(), Ok(false));
 }
 
 /// The connect attempt dials the recreated interface's index and carries it

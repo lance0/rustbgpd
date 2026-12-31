@@ -2932,6 +2932,11 @@ impl PeerManager {
         if let Some(key) = bound.clone()
             && key.address == IpAddr::V6(address)
         {
+            // The snapshot can change between the peer lookup and the
+            // unmatched arrival's lookup by port. Reuse only the same endpoint.
+            if self.peers.get(&key)?.transport_config.peer_scope_id != Some(ifindex) {
+                return self.refuse_inbound();
+            }
             return Some(key);
         }
         // Checked before the current endpoint is retired, so a refused

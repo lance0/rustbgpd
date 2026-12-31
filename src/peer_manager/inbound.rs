@@ -650,14 +650,25 @@ impl PeerManager {
             return;
         }
         let accepted_generation = tcp_ao_generation.unwrap_or(self.tcp_ao_generation);
-        if let Some(key) = &peer_key {
-            if let SocketAddr::V6(v6) = peer_addr
-                && v6.ip().is_unicast_link_local()
-                && !self.peers[key]
-                    .transport_config
-                    .link_state
-                    .bfd_permits_scope(v6.scope_id())
-            {
+        if let Some(key) = &peer_key
+            && let SocketAddr::V6(v6) = peer_addr
+            && v6.ip().is_unicast_link_local()
+        {
+            let config = &self.peers[key].transport_config;
+            // The snapshot can move ahead of link reconciliation. The owner
+            // needs the learned index to retire the session on the old port.
+            if config.interface_only && config.peer_scope_id != Some(v6.scope_id()) {
+                self.connection_log.accept(key);
+                connection_log!(
+                    self,
+                    key,
+                    info,
+                    %peer_addr,
+                    "dropping inbound connection on a different port from the learned neighbor"
+                );
+                return;
+            }
+            if !config.link_state.bfd_permits_scope(v6.scope_id()) {
                 self.connection_log.accept(key);
                 connection_log!(
                     self,
