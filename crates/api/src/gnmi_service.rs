@@ -782,8 +782,13 @@ impl GnmiService {
                     () = &mut stopped => return Err(shutdown_status()),
                     responses = self.render_subscription_snapshot(&plan, None, true) => responses?,
                 };
-                drop(permit);
-                Ok(Box::pin(tokio_stream::iter(responses.into_iter().map(Ok))))
+                let stream = tokio_stream::iter(responses.into_iter().map(Ok::<_, Status>)).map(
+                    move |response| {
+                        let _ = &permit;
+                        response
+                    },
+                );
+                Ok(Box::pin(stream))
             }
             gnmi::subscription_list::Mode::Poll => {
                 let service = self.clone();
@@ -8004,6 +8009,33 @@ mod tests {
             .await
             .expect("test server did not stop")
             .unwrap();
+    }
+
+    /// A completed ONCE snapshot keeps its stream slot until the returned
+    /// response stream is dropped, so held ONCE streams cannot bypass the cap.
+    #[tokio::test]
+    async fn once_subscribe_holds_its_stream_slot_until_the_response_stream_ends() {
+        let mut service = test_service(Vec::new());
+        service.subscribe_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let list = subscription_list(
+            gnmi::subscription_list::Mode::Once,
+            gnmi::SubscriptionMode::TargetDefined,
+            mounted_path(&[pe("bgp"), pe("global"), pe("state")]),
+        );
+        let first = service
+            .subscribe_from_stream(tokio_stream::iter(vec![Ok(subscribe_msg(list.clone()))]))
+            .await
+            .unwrap();
+        assert_eq!(service.subscribe_slots.available_permits(), 0);
+        let Err(error) = service
+            .subscribe_from_stream(tokio_stream::iter(vec![Ok(subscribe_msg(list))]))
+            .await
+        else {
+            panic!("held ONCE stream must occupy the only slot")
+        };
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+        drop(first);
+        assert_eq!(service.subscribe_slots.available_permits(), 1);
     }
 
     /// A silent Subscribe left open past the first-frame idle deadline fails
