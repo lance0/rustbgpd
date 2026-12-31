@@ -52,7 +52,7 @@
 //!
 //! ## RR-only deployments
 //!
-//! When `[[evpn_ip_vrfs]]` is empty, [`spawn`] returns `None`. No task
+//! When `[[evpn_ip_vrfs]]` is empty, [`spawn_with_reports`] returns `None`. No task
 //! is created and the Prometheus gauge stays at zero-label-vector
 //! state until an originator action is observed.
 
@@ -206,7 +206,7 @@ impl EvpnL3OriginatorHandle {
 /// daemon-side spawn is the only caller.
 pub struct SpawnConfig {
     /// Configured IP-VRFs. RR-only deployments pass an empty table,
-    /// causing [`spawn`] to return `None`.
+    /// causing [`spawn_with_reports`] to return `None`.
     pub ip_vrfs: Arc<IpVrfTable>,
     /// Channel into the RIB for `InjectEvpn` / `WithdrawEvpn`.
     pub rib_tx: mpsc::Sender<RibUpdate>,
@@ -227,9 +227,64 @@ pub struct SpawnConfig {
     pub shutdown: CancellationToken,
 }
 
+fn same_binding(definitions: &IpVrfTable, vrf: &IpVrf) -> bool {
+    definitions.get_by_id(vrf.id).is_some_and(|old| {
+        old.name == vrf.name
+            && old.table_id == vrf.table_id
+            && old.vrf_device == vrf.vrf_device
+            && old.l3vxlan_device == vrf.l3vxlan_device
+    })
+}
+
 struct EffectiveIpVrfModelWatch {
+    definitions: watch::Receiver<Arc<IpVrfTable>>,
     rx: watch::Receiver<Arc<IpVrfTable>>,
     _tx_keepalive: watch::Sender<Arc<IpVrfTable>>,
+}
+
+type Observations = HashMap<IpVrfId, Vec<LocalIpRouteObservation>>;
+
+pub struct ReportPublisher {
+    pub status: watch::Sender<Vec<IpVrfDataplaneStatus>>,
+    pub observations: watch::Sender<Arc<Observations>>,
+    pub definitions: watch::Sender<Arc<IpVrfTable>>,
+}
+
+impl ReportPublisher {
+    pub fn publish(
+        &self,
+        definitions: &Arc<IpVrfTable>,
+        status: Vec<IpVrfDataplaneStatus>,
+        dump: Option<Observations>,
+    ) {
+        // Readers hold the same status lock while taking both snapshots.
+        self.status.send_modify(|current| {
+            *current = status;
+            let previous = self.definitions.send_replace(definitions.clone());
+            if let Some(rows) = dump {
+                self.observations.send_replace(Arc::new(rows));
+            } else if !Arc::ptr_eq(&previous, definitions) {
+                let unchanged = |id| {
+                    definitions
+                        .get_by_id(id)
+                        .is_some_and(|vrf| same_binding(&previous, vrf))
+                };
+                self.observations.send_if_modified(|rows| {
+                    if rows.keys().all(|&id| unchanged(id)) {
+                        return false;
+                    }
+                    Arc::make_mut(rows).retain(|&id, _| unchanged(id));
+                    true
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+pub fn spawn(cfg: SpawnConfig) -> Option<EvpnL3OriginatorHandle> {
+    let definitions = watch::channel(cfg.ip_vrfs.clone()).1;
+    spawn_with_reports(cfg, definitions)
 }
 
 /// Spawn the Type 5 originator. Returns `None` when no
@@ -238,7 +293,10 @@ struct EffectiveIpVrfModelWatch {
 #[must_use = "call `EvpnL3OriginatorHandle::shutdown` to stop the originator — \
               dropping the handle leaves the task running because \
               `CancellationToken` does not auto-cancel on drop"]
-pub fn spawn(cfg: SpawnConfig) -> Option<EvpnL3OriginatorHandle> {
+pub fn spawn_with_reports(
+    cfg: SpawnConfig,
+    definitions: watch::Receiver<Arc<IpVrfTable>>,
+) -> Option<EvpnL3OriginatorHandle> {
     if cfg.ip_vrfs.is_empty() {
         info!(
             "no EVPN IP-VRFs configured — Type 5 originator not spawned (L2-only / RR-only \
@@ -249,6 +307,7 @@ pub fn spawn(cfg: SpawnConfig) -> Option<EvpnL3OriginatorHandle> {
     let shutdown = cfg.shutdown.clone();
     let (ip_vrfs_tx, ip_vrfs_rx) = watch::channel(cfg.ip_vrfs.clone());
     let model_watch = EffectiveIpVrfModelWatch {
+        definitions,
         rx: ip_vrfs_rx,
         _tx_keepalive: ip_vrfs_tx.clone(),
     };
@@ -297,7 +356,14 @@ async fn originator_loop(mut cfg: SpawnConfig, mut ip_vrf_model: EffectiveIpVrfM
     // Eagerly drive one reconcile so startup state aligns with whatever
     // the dataplane has already reported (the watch channels may already
     // carry a snapshot from the first reconcile pass).
-    reconcile(&mut originated, &mut cfg, ip_vrfs.as_ref(), &vrf_names).await;
+    reconcile(
+        &mut originated,
+        &mut cfg,
+        ip_vrfs.as_ref(),
+        &vrf_names,
+        &ip_vrf_model.definitions,
+    )
+    .await;
 
     loop {
         tokio::select! {
@@ -313,7 +379,7 @@ async fn originator_loop(mut cfg: SpawnConfig, mut ip_vrf_model: EffectiveIpVrfM
                     drain_all(&mut originated, &cfg, &vrf_names).await;
                     return;
                 }
-                reconcile(&mut originated, &mut cfg, ip_vrfs.as_ref(), &vrf_names).await;
+                reconcile(&mut originated, &mut cfg, ip_vrfs.as_ref(), &vrf_names, &ip_vrf_model.definitions).await;
             }
             res = cfg.ip_vrf_status_rx.changed() => {
                 if res.is_err() {
@@ -321,7 +387,7 @@ async fn originator_loop(mut cfg: SpawnConfig, mut ip_vrf_model: EffectiveIpVrfM
                     drain_all(&mut originated, &cfg, &vrf_names).await;
                     return;
                 }
-                reconcile(&mut originated, &mut cfg, ip_vrfs.as_ref(), &vrf_names).await;
+                reconcile(&mut originated, &mut cfg, ip_vrfs.as_ref(), &vrf_names, &ip_vrf_model.definitions).await;
             }
             res = ip_vrf_model.rx.changed() => {
                 if res.is_err() {
@@ -346,7 +412,7 @@ async fn originator_loop(mut cfg: SpawnConfig, mut ip_vrf_model: EffectiveIpVrfM
                 ip_vrfs = next_ip_vrfs;
                 vrf_names = vrf_name_lookup(ip_vrfs.as_ref());
                 publish_all_originated_gauges(&cfg, ip_vrfs.as_ref());
-                reconcile(&mut originated, &mut cfg, ip_vrfs.as_ref(), &vrf_names).await;
+                reconcile(&mut originated, &mut cfg, ip_vrfs.as_ref(), &vrf_names, &ip_vrf_model.definitions).await;
             }
         }
     }
@@ -387,18 +453,24 @@ async fn reconcile(
     cfg: &mut SpawnConfig,
     ip_vrfs: &IpVrfTable,
     vrf_names: &BTreeMap<IpVrfId, String>,
+    definitions: &watch::Receiver<Arc<IpVrfTable>>,
 ) {
-    // Snapshot the watch values. Both `borrow()` calls are lock-free
-    // seqlock reads — the clones release the borrow before any await.
-    let observations = cfg.route_observations_rx.borrow().clone();
-    let status_rows = cfg.ip_vrf_status_rx.borrow().clone();
+    let (status_rows, reported, observations) = {
+        let status = cfg.ip_vrf_status_rx.borrow();
+        (
+            status.clone(),
+            definitions.borrow().clone(),
+            cfg.route_observations_rx.borrow().clone(),
+        )
+    };
     let ready_vrfs: HashMap<IpVrfId, &IpVrf> = ip_vrfs
         .iter()
         .filter(|vrf| {
-            status_rows
-                .iter()
-                .find(|r| r.vrf_id == vrf.id)
-                .is_some_and(|r| r.status.is_ready_for(vrf))
+            same_binding(&reported, vrf)
+                && status_rows
+                    .iter()
+                    .find(|r| r.vrf_id == vrf.id)
+                    .is_some_and(|r| r.status.is_ready_for(vrf))
         })
         .map(|vrf| (vrf.id, vrf))
         .collect();
@@ -1156,7 +1228,15 @@ mod tests {
         ) -> BTreeMap<(IpVrfId, EvpnIpPrefixValue), OriginatedEntry> {
             let ip_vrfs = cfg.ip_vrfs.clone();
             let vrf_names = vrf_name_lookup(ip_vrfs.as_ref());
-            reconcile(&mut originated, cfg, ip_vrfs.as_ref(), &vrf_names).await;
+            let definitions = watch::channel(ip_vrfs.clone()).1;
+            reconcile(
+                &mut originated,
+                cfg,
+                ip_vrfs.as_ref(),
+                &vrf_names,
+                &definitions,
+            )
+            .await;
             originated
         }
 
@@ -1490,6 +1570,88 @@ mod tests {
         drop(status_tx);
     }
 
+    fn replacement_vrf(case: &str, vtep: IpAddr) -> (IpVrf, bool) {
+        let mut new_100 = vrf(100, vtep);
+        let replacement = matches!(case, "failed_dump" | "same_name" | "renamed");
+        if replacement {
+            new_100 = redefined_vrf(100, 101, vtep);
+            new_100.vrf_device = "vrfred".into();
+            new_100.l3vxlan_device = "vxred".into();
+            if case == "renamed" {
+                new_100.name = "red".into();
+            } else if case == "failed_dump" {
+                new_100.table_id = 101;
+            }
+        }
+        (new_100, replacement)
+    }
+
+    fn start_report_test(
+        old_100: &IpVrf,
+        fence_200: &IpVrf,
+    ) -> (
+        EvpnL3OriginatorHandle,
+        ReportPublisher,
+        mpsc::Receiver<RibUpdate>,
+    ) {
+        let mut table = IpVrfTable::new();
+        table.insert(old_100.clone()).unwrap();
+        table.insert(fence_200.clone()).unwrap();
+        let (obs_tx, obs_rx) = watch::channel(Arc::new(HashMap::new()));
+        let (status_tx, status_rx) = watch::channel(Vec::<IpVrfDataplaneStatus>::new());
+        let (rib_tx, rib_rx) = mpsc::channel::<RibUpdate>(32);
+        let table = Arc::new(table);
+        let (definitions, definitions_rx) = watch::channel(table.clone());
+        let reports = ReportPublisher {
+            status: status_tx,
+            observations: obs_tx,
+            definitions,
+        };
+        let handle = spawn_with_reports(
+            SpawnConfig {
+                ip_vrfs: table,
+                rib_tx,
+                route_observations_rx: obs_rx,
+                ip_vrf_status_rx: status_rx,
+                metrics: BgpMetrics::new(),
+                originated_counts: OriginatedIpVrfRouteCounts::default(),
+                shutdown: CancellationToken::new(),
+            },
+            definitions_rx,
+        )
+        .expect("non-empty IP-VRF table should spawn originator");
+
+        (handle, reports, rib_rx)
+    }
+
+    async fn check_replacement_dump(
+        reports: &ReportPublisher,
+        rib_rx: &mut mpsc::Receiver<RibUpdate>,
+        redefined_table: &Arc<IpVrfTable>,
+        ready: Vec<IpVrfDataplaneStatus>,
+        obs_map: Observations,
+        key_200: EvpnRouteKey,
+        new_key_100: EvpnRouteKey,
+    ) {
+        // The unchanged sibling must replay alone until the replacement has a fresh dump.
+        reports
+            .status
+            .send_replace(vec![not_ready_status(100), not_ready_status(200)]);
+        assert_eq!(next_rib_call(rib_rx).await, RibCall::Withdraw(key_200));
+        reports.publish(redefined_table, ready.clone(), None);
+        assert_eq!(
+            next_rib_call(rib_rx).await,
+            RibCall::Inject(key_200),
+            "failed dump"
+        );
+        reports.publish(redefined_table, ready, Some(obs_map));
+        assert_eq!(
+            next_rib_call(rib_rx).await,
+            RibCall::Inject(new_key_100),
+            "fresh dump"
+        );
+    }
+
     #[tokio::test]
     async fn runtime_ip_vrf_redefine_of_router_mac_or_vtep_waits_for_matching_ready() {
         let base_vtep = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -1499,9 +1661,12 @@ mod tests {
         for (case, vtep, rmac) in [
             ("router_mac", base_vtep, new_mac),
             ("local_vtep_ip", new_vtep, vrf(100, base_vtep).router_mac),
+            ("failed_dump", base_vtep, vrf(100, base_vtep).router_mac),
+            ("same_name", base_vtep, vrf(100, base_vtep).router_mac),
+            ("renamed", base_vtep, vrf(100, base_vtep).router_mac),
         ] {
             let old_100 = vrf(100, base_vtep);
-            let mut new_100 = vrf(100, vtep);
+            let (mut new_100, replacement) = replacement_vrf(case, vtep);
             new_100.router_mac = rmac;
             let fence_200 = vrf(200, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
 
@@ -1513,23 +1678,9 @@ mod tests {
             let key_200 = predicted_key(&fence_200, obs_200.prefix);
             let key_200_b = predicted_key(&fence_200, obs_200_b.prefix);
 
-            let mut table = IpVrfTable::new();
-            table.insert(old_100.clone()).unwrap();
-            table.insert(fence_200.clone()).unwrap();
-            let (obs_tx, obs_rx) = watch::channel(Arc::new(HashMap::new()));
-            let (status_tx, status_rx) = watch::channel(Vec::<IpVrfDataplaneStatus>::new());
-            let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
-            let handle = spawn(SpawnConfig {
-                ip_vrfs: Arc::new(table),
-                rib_tx,
-                route_observations_rx: obs_rx,
-                ip_vrf_status_rx: status_rx,
-                metrics: BgpMetrics::new(),
-                originated_counts: OriginatedIpVrfRouteCounts::default(),
-                shutdown: CancellationToken::new(),
-            })
-            .expect("non-empty IP-VRF table should spawn originator");
-
+            let (handle, reports, mut rib_rx) = start_report_test(&old_100, &fence_200);
+            let status_tx = &reports.status;
+            let obs_tx = &reports.observations;
             let ready_200 = ready_status_for(&fence_200);
             status_tx.send_replace(vec![ready_status_for(&old_100), ready_200.clone()]);
             let mut obs_map = HashMap::new();
@@ -1545,7 +1696,8 @@ mod tests {
             let mut redefined_table = IpVrfTable::new();
             redefined_table.insert(new_100.clone()).unwrap();
             redefined_table.insert(fence_200.clone()).unwrap();
-            assert!(handle.replace_ip_vrfs(Arc::new(redefined_table)));
+            let redefined_table = Arc::new(redefined_table);
+            assert!(handle.replace_ip_vrfs(redefined_table.clone()));
             assert_eq!(
                 next_rib_call(&mut rib_rx).await,
                 RibCall::Withdraw(old_key_100),
@@ -1560,6 +1712,22 @@ mod tests {
                 RibCall::Inject(key_200),
                 "{case}"
             );
+
+            if replacement {
+                check_replacement_dump(
+                    &reports,
+                    &mut rib_rx,
+                    &redefined_table,
+                    vec![ready_status_for(&new_100), ready_200],
+                    obs_map,
+                    key_200,
+                    new_key_100,
+                )
+                .await;
+                drop(rib_rx);
+                handle.shutdown().await;
+                continue;
+            }
 
             // A subsequent NotReady must also keep VRF 100 suppressed.
             status_tx.send_replace(vec![not_ready_status(100), ready_200.clone()]);
@@ -1591,8 +1759,6 @@ mod tests {
 
             drop(rib_rx);
             handle.shutdown().await;
-            drop(obs_tx);
-            drop(status_tx);
         }
     }
 

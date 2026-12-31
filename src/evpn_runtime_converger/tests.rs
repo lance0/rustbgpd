@@ -6574,15 +6574,20 @@ async fn runtime_actor_converger_additive_build_up_rollback_restores_imet_and_mo
         Vec<rustbgpd_evpn::ip_vrf::LocalIpRouteObservation>,
     >::new()));
     let (status_tx, status_rx) = watch::channel(Vec::<rustbgpd_evpn::IpVrfDataplaneStatus>::new());
-    let l3_handle = evpn_l3_originator::spawn(evpn_l3_originator::SpawnConfig {
-        ip_vrfs: current_ip_vrfs,
-        rib_tx: rib_tx.clone(),
-        route_observations_rx: obs_rx,
-        ip_vrf_status_rx: status_rx,
-        metrics: BgpMetrics::new(),
-        originated_counts: evpn_l3_originator::OriginatedIpVrfRouteCounts::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
-    })
+    // Readiness and observations below come from the candidate tenant.
+    let reported = watch::channel(candidate_ip_vrfs.clone()).1;
+    let l3_handle = evpn_l3_originator::spawn_with_reports(
+        evpn_l3_originator::SpawnConfig {
+            ip_vrfs: current_ip_vrfs,
+            rib_tx: rib_tx.clone(),
+            route_observations_rx: obs_rx,
+            ip_vrf_status_rx: status_rx,
+            metrics: BgpMetrics::new(),
+            originated_counts: evpn_l3_originator::OriginatedIpVrfRouteCounts::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        },
+        reported,
+    )
     .expect("Type 5 originator should spawn for a non-empty current IP-VRF table");
     status_tx.send_replace(vec![runtime_ip_vrf_ready_status(
         candidate.ip_vrfs().get("tenant-green").unwrap(),
@@ -6770,15 +6775,20 @@ async fn runtime_actor_converger_additive_build_up_publishes_all_actor_models() 
         Vec<rustbgpd_evpn::ip_vrf::LocalIpRouteObservation>,
     >::new()));
     let (status_tx, status_rx) = watch::channel(Vec::<rustbgpd_evpn::IpVrfDataplaneStatus>::new());
-    let l3_handle = evpn_l3_originator::spawn(evpn_l3_originator::SpawnConfig {
-        ip_vrfs: current_ip_vrfs,
-        rib_tx: rib_tx.clone(),
-        route_observations_rx: obs_rx,
-        ip_vrf_status_rx: status_rx,
-        metrics: BgpMetrics::new(),
-        originated_counts: evpn_l3_originator::OriginatedIpVrfRouteCounts::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
-    })
+    // Readiness and observations below come from the candidate tenant.
+    let reported = watch::channel(Arc::new(candidate.ip_vrfs().clone())).1;
+    let l3_handle = evpn_l3_originator::spawn_with_reports(
+        evpn_l3_originator::SpawnConfig {
+            ip_vrfs: current_ip_vrfs,
+            rib_tx: rib_tx.clone(),
+            route_observations_rx: obs_rx,
+            ip_vrf_status_rx: status_rx,
+            metrics: BgpMetrics::new(),
+            originated_counts: evpn_l3_originator::OriginatedIpVrfRouteCounts::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        },
+        reported,
+    )
     .expect("Type 5 originator should spawn for a non-empty current IP-VRF table");
     let type5_id = rustbgpd_evpn::IpVrfId::new(6000).unwrap();
     status_tx.send_replace(vec![runtime_ip_vrf_ready_status(
