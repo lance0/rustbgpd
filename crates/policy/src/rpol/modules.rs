@@ -358,7 +358,7 @@ fn resolve_from(
         asts: Vec::new(),
         canon: Vec::new(),
         index: HashMap::new(),
-        in_progress: Vec::new(),
+        heights: Vec::new(),
         post_order: Vec::new(),
         total_bytes: 0,
         max_graph_bytes,
@@ -434,8 +434,8 @@ struct Resolver<'e> {
     canon: Vec<PathBuf>,
     /// Canonical path → module id (diamond dedupe + cycle detection).
     index: HashMap<PathBuf, u32>,
-    /// Whether a module is still on the DFS stack.
-    in_progress: Vec<bool>,
+    /// Longest path below each completed module; None while on the DFS stack.
+    heights: Vec<Option<u32>>,
     /// Dependency-first merge order.
     post_order: Vec<u32>,
     /// Running total of loaded source bytes.
@@ -478,7 +478,8 @@ impl Resolver<'_> {
             raw_sha256,
         });
         self.asts.push(ast::SourceFile::default());
-        self.in_progress.push(true);
+        self.heights.push(None);
+        let mut height = 0;
 
         // Resolve this module's imports in declaration order.
         let imports = ast.imports.clone();
@@ -490,14 +491,25 @@ impl Resolver<'_> {
                 break;
             }
             if let Some(dep) = self.resolve_import(id, import, depth) {
+                let child = self.heights[dep as usize].expect("resolved dependency is complete");
+                height = height.max(1 + child);
                 edges.push(dep);
             }
         }
         self.modules[id as usize].imports = edges;
         self.asts[id as usize] = ast;
-        self.in_progress[id as usize] = false;
+        self.heights[id as usize] = Some(height);
         self.post_order.push(id);
         id
+    }
+
+    fn depth_error(&mut self, import: &Spanned<String>) {
+        self.diags.push(Diagnostic::coded(
+            DiagnosticCode::Resolve,
+            import.span,
+            format!("imports nest more than {MAX_MODULE_DEPTH} deep"),
+            "this import exceeds the module depth budget",
+        ));
     }
 
     /// Resolve one `import "path"` declaration of module `importer` at
@@ -530,12 +542,7 @@ impl Resolver<'_> {
             return None;
         }
         if depth >= MAX_MODULE_DEPTH {
-            self.diags.push(Diagnostic::coded(
-                DiagnosticCode::Resolve,
-                import.span,
-                format!("imports nest more than {MAX_MODULE_DEPTH} deep"),
-                "this import exceeds the module depth budget",
-            ));
+            self.depth_error(import);
             return None;
         }
 
@@ -622,14 +629,14 @@ impl Resolver<'_> {
         }
 
         if let Some(&existing) = self.index.get(&canon) {
-            if self.in_progress[existing as usize] {
+            let Some(height) = self.heights[existing as usize] else {
                 // Name the cycle like the `fn` / `apply` DAG errors.
                 let start = existing as usize;
                 let mut names: Vec<String> = self
                     .modules
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| self.in_progress[*i] && *i >= start)
+                    .filter(|(i, _)| self.heights[*i].is_none() && *i >= start)
                     .map(|(_, m)| m.path.clone())
                     .collect();
                 names.push(self.modules[existing as usize].path.clone());
@@ -640,8 +647,12 @@ impl Resolver<'_> {
                     "this import closes the cycle",
                 ));
                 return None;
+            };
+            if depth + 1 + height > MAX_MODULE_DEPTH {
+                self.depth_error(import);
+                return None;
             }
-            return Some(existing); // diamond: already loaded once
+            return Some(existing);
         }
 
         if self.modules.len() >= MAX_MODULE_FILES {
@@ -1123,6 +1134,46 @@ mod tests {
             chain_one, chain_two,
             "import declaration order must not change the compiled identity"
         );
+    }
+
+    #[test]
+    fn import_depth_includes_the_tail_of_a_shared_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "leaf.rpol", BOGONS);
+        write(root, "shared.rpol", "import \"leaf.rpol\"");
+        write(root, "m7.rpol", "import \"shared.rpol\"");
+        for level in 1..7 {
+            write(
+                root,
+                &format!("m{level}.rpol"),
+                &format!("import \"m{}.rpol\"", level + 1),
+            );
+        }
+        for (first, second) in [
+            ("shared", "m2"),
+            ("m2", "shared"),
+            ("shared", "m1"),
+            ("m1", "shared"),
+        ] {
+            write(
+                root,
+                "main.rpol",
+                &format!("import \"{first}.rpol\"\nimport \"{second}.rpol\""),
+            );
+            if [first, second].contains(&"m2") {
+                assert_eq!(
+                    load(root, "main.rpol")
+                        .expect("eight edges")
+                        .modules()
+                        .len(),
+                    9
+                );
+            } else {
+                let err = load_err(root, "main.rpol");
+                assert!(err.contains("nest more than 8 deep"), "{err}");
+            }
+        }
     }
 
     #[test]
