@@ -235,6 +235,15 @@ mod unix {
                     rolled_back: journal.activation_outcome.as_deref() == Some("rolled_back"),
                 })
             }
+            Phase::ReleasePending
+                if journal.callback == Some(Callback::Release)
+                    && journal.activation_outcome.is_none()
+                    && journal.candidate_sha256.is_none()
+                    && journal.error_class.is_none()
+                    && !journal.lock_released =>
+            {
+                Some(Pending::ReleaseBeforeActivation)
+            }
             Phase::Locked if journal.callback.is_none() && journal.activation_outcome.is_none() => {
                 Some(Pending::ReleaseBeforeActivation)
             }
