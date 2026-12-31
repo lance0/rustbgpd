@@ -866,6 +866,70 @@ async fn duplicate_mac_mac_ip_quarantine_replays_multiple_live_ips_after_recover
 }
 
 #[tokio::test]
+async fn duplicate_mac_mac_ip_quarantine_move_before_recovery_poll() {
+    let instances = instance_table_with(suppress_local_instance_with(
+        100,
+        2,
+        TEST_QUARANTINE_RECOVERY,
+    ));
+    let (rib_tx, rib_rx) = mpsc::channel(16);
+    let (log, _responder) = rib_capture_responder(rib_rx);
+    let metrics = BgpMetrics::new();
+    let counts = OriginatedLocalMacCounts::default();
+    let mut state = originator_state(&instances);
+    state.remote_mac_ip_view.insert(
+        (vni(100), mac(0xAA), ipa("192.0.2.10")),
+        remote_mac_ip_view(0xAA, "192.0.2.10", Some(3)),
+    );
+    let learned = |ifindex| LocalMacObservation::Learned {
+        vni: vni(100),
+        mac: mac(0xAA),
+        ifindex,
+    };
+    let added = |ip| LocalMacObservation::IpAdded {
+        vni: vni(100),
+        mac: mac(0xAA),
+        ip: ipa(ip),
+    };
+    for obs in [
+        added("192.0.2.10"),
+        added("192.0.2.11"),
+        learned(10),
+        learned(11),
+    ] {
+        observe_test(obs, &mut state, &instances, &rib_tx, &metrics, &counts).await;
+    }
+    let key = DuplicateMacKey::new(vni(100), mac(0xAA));
+    // The helper recreates only the elapsed deadline with a one-move policy.
+    seed_elapsed_quarantine(&mut state, &suppress_local_instance(100), key);
+    log.lock().await.clear();
+    observe_test(
+        learned(12),
+        &mut state,
+        &instances,
+        &rib_tx,
+        &metrics,
+        &counts,
+    )
+    .await;
+    let runtime = originator_runtime_for_test(
+        instances,
+        rib_tx,
+        metrics,
+        counts,
+        Arc::new(BTreeMap::new()),
+    );
+    replay_pending_local_macs(&mut state, &runtime).await;
+    assert_eq!(
+        *log.lock().await,
+        vec![
+            RibAction::Inject(macip_key_with(100, 0xAA, Some("192.0.2.10"))),
+            RibAction::Inject(macip_key_with(100, 0xAA, Some("192.0.2.11"))),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn duplicate_mac_quarantine_suppresses_remote_mac_repoll_processing() {
     let instances = instance_table_with(suppress_local_instance(100));
     let route_a = evpn_macip_route(100, 0xAA, "10.0.0.2", Some(5), false);

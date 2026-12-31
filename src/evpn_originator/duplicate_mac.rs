@@ -187,6 +187,13 @@ pub(super) fn record_duplicate_mac_move(
     state.known_duplicate_mac_keys.insert(key);
     if state.duplicate_mac_detector.expire_key(key, now) {
         set_duplicate_mac_quarantine_active(state, metrics, key, false);
+        // The periodic expiry scan can no longer see this recovery. Replay
+        // all live bindings after the current observation batch settles.
+        state
+            .pending_local_replays
+            .entry(vni)
+            .or_default()
+            .insert(mac);
     }
     match state.duplicate_mac_detector.record_move(key, now, config) {
         DuplicateMacDecision::Recorded { .. } => false,
