@@ -1,23 +1,8 @@
-//! Bridge-port BUM-suppression flag set via netlink `RTM_NEWLINK`.
+//! Bridge-port BUM suppression via `RTM_SETLINK` / `AF_BRIDGE`.
 //!
-//! This module realizes the
-//! [`crate::dataplane::DataplaneOp::SetBumPortFlags`] op against a
-//! real Linux kernel by sending a single `RTM_NEWLINK` carrying
-//! `IFLA_LINKINFO` with `IFLA_INFO_PORT_KIND = "bridge"` and
-//! `IFLA_INFO_PORT_DATA` containing the
-//! `IFLA_BRPORT_UNICAST_FLOOD` / `IFLA_BRPORT_MCAST_FLOOD` /
-//! `IFLA_BRPORT_BCAST_FLOOD` triplet. This is the same wire shape
-//! `bridge link set dev <port> flood {on,off} mcast_flood {on,off}
-//! bcast_flood {on,off}` produces (verified against iproute2 source
-//! and the privileged netns spike at
-//! `tests/scripts/netns-bum-filter-spike.sh`).
-//!
-//! The rtnetlink helper to use here is
-//! [`rtnetlink::LinkHandle::set_port`] (not `set`) — the crate
-//! documents that bridge / bond port settings cannot use the
-//! plain `set()` path because the kernel expects an `RTM_NEWLINK`
-//! with the explicit `NLM_F_REQUEST | NLM_F_ACK` flags rather than
-//! the `RTM_SETLINK` shape `set()` produces.
+//! Like the AC gate, write only the intended attributes under nested
+//! `IFLA_PROTINFO`. A slave-data `RTM_NEWLINK` fires `NETDEV_CHANGE`
+//! and can reopen an already disabled single-active port.
 //!
 //! ## Idempotence + ordering
 //!
@@ -37,16 +22,16 @@
 //! - `ENODEV` (ifindex stale) → [`DataplaneError::LinkNotFound`].
 //! - Other → [`DataplaneError::Other`] for the actor's backoff.
 
-use netlink_packet_route::link::{
-    InfoBridgePort, InfoPortData, InfoPortKind, LinkAttribute, LinkInfo, LinkMessage,
-};
+use netlink_packet_core::{DefaultNla, Nla};
+use netlink_packet_route::AddressFamily;
+use netlink_packet_route::link::{InfoBridgePort, LinkAttribute, LinkMessage, LinkProtoInfoBridge};
 
 use super::request::{FdbRequest, LinkWrite};
 use crate::bum_filter::BumPortFlags;
 use crate::error::DataplaneError;
 
 /// Apply [`BumPortFlags`] to the bridge port at `ifindex` via a
-/// single `RTM_NEWLINK`. Returns `Ok(())` on `NLM_F_ACK`,
+/// single `RTM_SETLINK`. Returns `Ok(())` on `NLM_F_ACK`,
 /// [`DataplaneError::Unconfirmed`] on timeout or closed reply stream,
 /// or a classified [`DataplaneError`] on kernel NACK.
 pub(crate) async fn apply_bum_port_flags(
@@ -62,17 +47,20 @@ pub(crate) async fn apply_bum_port_flags(
 
     let mut message = LinkMessage::default();
     message.header.index = ifindex;
-    message.attributes.push(LinkAttribute::LinkInfo(vec![
-        LinkInfo::PortKind(InfoPortKind::Bridge),
-        LinkInfo::PortData(InfoPortData::BridgePort(vec![
-            InfoBridgePort::UnicastFlood(flags.unicast_flood),
-            InfoBridgePort::MulticastFlood(flags.multicast_flood),
-            InfoBridgePort::BroadcastFlood(flags.broadcast_flood),
-        ])),
+    message.header.interface_family = AddressFamily::Bridge;
+    let flag = |attr: InfoBridgePort| {
+        let mut value = vec![0; attr.value_len()];
+        attr.emit_value(&mut value);
+        LinkProtoInfoBridge::Other(DefaultNla::new(attr.kind(), value))
+    };
+    message.attributes.push(LinkAttribute::ProtoInfoBridge(vec![
+        flag(InfoBridgePort::UnicastFlood(flags.unicast_flood)),
+        flag(InfoBridgePort::MulticastFlood(flags.multicast_flood)),
+        flag(InfoBridgePort::BroadcastFlood(flags.broadcast_flood)),
     ]));
 
     request
-        .write_link_with(LinkWrite::SetPort, message, |e| {
+        .write_link_with(LinkWrite::SetLink, message, |e| {
             classify_set_port_error(e, ifindex)
         })
         .await

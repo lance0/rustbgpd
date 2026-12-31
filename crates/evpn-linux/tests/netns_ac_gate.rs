@@ -95,7 +95,9 @@ async fn linux_dataplane_set_ac_port_state_round_trip() {
     // Inner passes re-exec inside the netns and apply one transition
     // each; the outer pass builds the topology and asserts kernel
     // state between transitions.
-    if let Ok(phase @ ("block" | "unblock")) = std::env::var("RUSTBGPD_AC_GATE_INNER").as_deref() {
+    if let Ok(phase @ ("block" | "unblock" | "suppress")) =
+        std::env::var("RUSTBGPD_AC_GATE_INNER").as_deref()
+    {
         let mut dp = LinuxDataplane::connect()
             .await
             .expect("netlink connect inside netns");
@@ -103,6 +105,15 @@ async fn linux_dataplane_set_ac_port_state_round_trip() {
             std::fs::read_to_string("/sys/class/net/ce-br/ifindex").expect("read ce-br ifindex");
         let ifindex: u32 = ifindex_str.trim().parse().expect("parse ifindex");
         assert!(ifindex > 0, "got ifindex 0");
+        if phase == "suppress" {
+            dp.apply(&DataplaneOp::SetBumPortFlags {
+                ifindex,
+                flags: rustbgpd_evpn_linux::BumPortFlags::suppress_all(),
+            })
+            .await
+            .expect("suppress flood flags");
+            return;
+        }
         dp.apply(&DataplaneOp::SetAcPortState {
             ifindex,
             blocked: phase == "block",
@@ -182,6 +193,17 @@ async fn linux_dataplane_set_ac_port_state_round_trip() {
         "expected `state forwarding` after restore:\n{dump}"
     );
     assert_flood_untouched(&dump, "restore");
+
+    inner("block");
+    inner("suppress");
+    let dump = port_dump();
+    assert!(
+        dump.contains("state disabled"),
+        "flood repair reopened the AC:\n{dump}"
+    );
+    for flag in [" flood off", "mcast_flood off", "bcast_flood off"] {
+        assert!(dump.contains(flag), "missing {flag}:\n{dump}");
+    }
 }
 
 /// LAN-2909 L-E2: the AC-gate restore for a port that left management

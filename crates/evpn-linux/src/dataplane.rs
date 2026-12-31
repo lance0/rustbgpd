@@ -141,10 +141,8 @@ pub enum DataplaneOp {
     },
     /// Apply the per-port flood-flag triplet to a CE-facing bridge
     /// port (Gate 8b BUM-suppression primitive). Realized in
-    /// [`crate::LinuxDataplane`] via a single `RTM_NEWLINK`
-    /// (sent through `rtnetlink::LinkHandle::set_port`) carrying
-    /// `IFLA_LINKINFO` with `IFLA_INFO_PORT_KIND = "bridge"` and
-    /// `IFLA_INFO_PORT_DATA` holding the
+    /// [`crate::LinuxDataplane`] via one `RTM_SETLINK`/`AF_BRIDGE`
+    /// with nested `IFLA_PROTINFO` holding the
     /// `IFLA_BRPORT_UNICAST_FLOOD` / `IFLA_BRPORT_MCAST_FLOOD` /
     /// `IFLA_BRPORT_BCAST_FLOOD` triplet. Implementations failing
     /// to apply the triplet surface
@@ -167,8 +165,7 @@ pub enum DataplaneOp {
     /// port's `IFLA_BRPORT_STATE` to `BR_STATE_DISABLED` (`blocked`)
     /// or `BR_STATE_FORWARDING`. Realized in `crate::LinuxDataplane`
     /// via `RTM_SETLINK`/`AF_BRIDGE` + nested `IFLA_PROTINFO` — the
-    /// `bridge link set ... state` wire shape, deliberately NOT the
-    /// [`Self::SetBumPortFlags`] `set_port` shape, whose
+    /// `bridge link set ... state` wire shape, avoiding `set_port`, whose
     /// `NETDEV_CHANGE` side effect makes the bridge's carrier check
     /// instantly re-enable a just-disabled oper-up port (see
     /// `linux::ac_gate` module docs). The message carries **only**

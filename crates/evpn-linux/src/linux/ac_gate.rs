@@ -9,11 +9,10 @@
 //! This is the exact wire shape `bridge link set dev <port> state
 //! {disabled,forwarding}` produces (iproute2 `bridge/link.c`).
 //!
-//! ## Why NOT the BUM filter's `set_port` shape
+//! ## Why neither port primitive uses `set_port`
 //!
-//! The sibling flood-flag primitive (`super::bum_filter`) goes
-//! through `RTM_NEWLINK` + `IFLA_INFO_PORT_DATA`
-//! (`rtnetlink::LinkHandle::set_port`). That path is **silently
+//! `RTM_NEWLINK` + `IFLA_INFO_PORT_DATA`
+//! (`rtnetlink::LinkHandle::set_port`) is **silently
 //! wrong for port state**: after `br_setport` applies the attribute,
 //! `do_setlink` fires a `NETDEV_CHANGE` notifier, and the bridge's
 //! own `br_port_carrier_check` sees the port oper-up and immediately
