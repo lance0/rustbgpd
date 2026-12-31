@@ -1065,6 +1065,22 @@ async fn startup_reconcile_waits_until_the_kernel_answers() {
 }
 
 #[tokio::test]
+async fn foreign_namespace_is_not_proof_that_a_link_is_gone() {
+    let mut controller = controller_with_three_members();
+    controller.receipt.truncate(1);
+    controller.receipt[0].netns.ino += 1;
+    let entries = controller.receipt.clone();
+    let links = kernel(vec![Ok(vec![])]);
+    let kept = release_entries(&links, &host(), &[], entries.clone())
+        .await
+        .unwrap();
+    controller.links = Some(links);
+    controller.reconcile_at_start(&[]).await.unwrap();
+    assert_eq!(controller.receipt, entries);
+    assert_eq!(kept, entries);
+}
+
+#[tokio::test]
 async fn release_helper_drops_only_entries_whose_link_is_gone() {
     let entries = controller_with_three_members().receipt;
     let listed = [link(3, "bond0", None, true)];

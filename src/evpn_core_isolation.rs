@@ -848,7 +848,8 @@ impl Controller {
                 }
                 Guard::Matched { admin_up: true, .. } => {}
                 Guard::Ambiguous(_)
-                    if receipt::ambiguous_entry_is_stale(entry, links)
+                    if entry.netns == host.netns
+                        && receipt::ambiguous_entry_is_stale(entry, links)
                         && receipt::link_is_gone_or_up(
                             entry,
                             self.links.as_ref().ok_or("netlink unavailable")?,
@@ -1712,7 +1713,9 @@ async fn release_entries(
                 }
                 println!("raised {} (binding {})", entry.link.name, entry.binding);
             }
-            Guard::Ambiguous(_) if receipt::ambiguous_entry_is_stale(&entry, dump) => {
+            Guard::Ambiguous(_)
+                if entry.netns == host.netns && receipt::ambiguous_entry_is_stale(&entry, dump) =>
+            {
                 let (name, ifindex) = (&entry.link.name, entry.link.ifindex);
                 match receipt::link_is_gone_or_up(&entry, links).await {
                     Ok(true) => println!(
