@@ -1285,6 +1285,11 @@ fn a_release_holds_filtered_and_explain_reads_of_its_family_only() {
             crate::update::ordered_route_query_filter(Some(Afi::Ipv6), None),
             false,
         ),
+        (ipv6_only(), false),
+        (
+            family_route_query_filter(Afi::Ipv4, |r| matches!(r.prefix, Prefix::V4(_))),
+            true,
+        ),
         (crate::update::prefix_route_query_filter(v4, |_| true), true),
         (
             crate::update::prefix_route_query_filter(v6, |_| true),

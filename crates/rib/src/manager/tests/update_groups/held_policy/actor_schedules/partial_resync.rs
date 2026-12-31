@@ -249,6 +249,48 @@ impl Case {
 }
 
 #[test]
+fn filtered_advertised_page_ignores_the_other_family_hold() {
+    use crate::update::{
+        RoutePageError, RouteQueryFilter, RouteQueryScope, family_route_query_filter,
+        ordered_route_query_filter,
+    };
+
+    for (held, open) in [(FAMILY, V6), (V6, FAMILY)] {
+        let mut case = Case::new(held, 0);
+        let peer = case.fleet.members[0];
+        let m = &mut case.fleet.manager;
+        assert!(m.selection_deferred(held));
+        assert!(!m.dirty_peers.contains(&peer));
+        let mut page = |filter: Option<RouteQueryFilter>| {
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            m.handle_query_routes_page_versioned(
+                RouteQueryScope::Advertised { peer },
+                filter.as_ref(),
+                None,
+                None,
+                8,
+                tx,
+            );
+            rx.try_recv().unwrap()
+        };
+        let denied = case.denied;
+        let blocked = family_route_query_filter(held.0, move |r| r.prefix == denied);
+        for filter in [None, Some(blocked)] {
+            assert_eq!(page(filter).unwrap_err(), RoutePageError::ResyncInProgress);
+        }
+        let ordered = page(Some(ordered_route_query_filter(Some(open.0), None))).unwrap();
+        assert_eq!(ordered.releasing, [false; 2]);
+        let prefix = ordered.routes[0].prefix;
+        assert!(case.wire[0].contains_key(&(prefix, 0)));
+        let matching = family_route_query_filter(open.0, move |r| r.prefix == prefix);
+        let filtered = page(Some(matching)).unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.routes.len(), 1);
+        assert_eq!(filtered.routes[0].prefix, prefix);
+    }
+}
+
+#[test]
 fn timeout_release_withdraws_the_held_route_after_a_refused_partial_resync() {
     for held in [FAMILY, V6] {
         for cause in ["daemon_limit", "peer_limit", "allocation_failure"] {

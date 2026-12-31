@@ -29,7 +29,7 @@ use crate::update::{
     RouteExportPage, RouteExportPageError, RouteExportVersion, RoutePage, RoutePageError,
     RoutePageVersion, RouteQueryFilter, RouteQueryKey, RouteQueryScope, UpdateGroupPeerComparison,
     VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView, ordered_route_query,
-    prefix_route_query, prefix_route_query_plan, route_query_key,
+    prefix_route_query_plan, route_query_key,
 };
 
 #[cfg(test)]
@@ -1771,11 +1771,7 @@ impl RibManager {
         if let RouteQueryScope::Advertised { peer } = scope {
             if self.owes_unicast_withdrawals(peer)
                 || self.grouped_unicast_admission_unknown(peer, || {
-                    filter.and_then(|f| {
-                        prefix_route_query(f)
-                            .map(|p| prefix_family(&p).0)
-                            .or_else(|| ordered_route_query(f).and_then(|(afi, _)| afi))
-                    })
+                    filter.and_then(crate::update::route_query_family)
                 })
             {
                 let _ = reply.send(Err(RoutePageError::ResyncInProgress));
