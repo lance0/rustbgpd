@@ -334,6 +334,8 @@
 
 ##### Exchange tools
 
+- Compare the next RFC 8950 render before deploying it. IPv6 blackhole
+  rules no longer deny or change marked IPv4 routes.
 - Before switching `rs-config-render`, check for a nonzero IPv4 router ID,
   usable peering addresses and member ASNs different from the server's.
   For ARouteServer, clear host bits in prefixes and check length bounds,

@@ -1156,6 +1156,29 @@ test wrong-afi-never-uses-v4-cover {
 }
 
 #[test]
+fn rfc8950_blackhole_export_only_matches_ipv6() {
+    let mut value: serde_yaml::Value = serde_yaml::from_str(M107_HAND).unwrap();
+    set_blackhole_policy(&mut value, "policy_ipv6", Some("propagate-unchanged"));
+    value["cfg"]["blackhole_filtering"]["announce_to_client"] = false.into();
+    set_general_community(
+        &mut value,
+        "blackholing",
+        serde_yaml::from_str("{std: '64510:666'}").unwrap(),
+    );
+    let rendered = render(&to_yaml(&value), &Options::default()).unwrap();
+    let statements = blackhole_statements(&rendered);
+    assert_eq!(statements.len(), 2);
+    for statement in statements {
+        assert_eq!(statement["action"].as_str(), Some("deny"));
+        assert_eq!(
+            statement.get("prefix").and_then(toml::Value::as_str),
+            Some("::/0")
+        );
+        assert_eq!(statement["le"].as_integer(), Some(128));
+    }
+}
+
+#[test]
 fn blackhole_unknown_malformed_and_rewrite_errors_refuse() {
     let cases = [
         ("unknown", None, "unknown blackhole_filtering.policy_ipv4"),
