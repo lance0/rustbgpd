@@ -1,4 +1,4 @@
-reviewed: 6098c3bed8d29940
+reviewed: 34336e7ff443480b
 crates/rpki/src/rtr_client.rs RtrClient::take_resync_request 8cd18a63826d7f92
 crates/rpki/src/rtr_client.rs RtrClient::prepare_fresh_connection_attempt adc18fd55ddb2362
 crates/rpki/src/rtr_client.rs RtrClient::v2_reprobe_due 3710590d14df097a
@@ -7,7 +7,7 @@ crates/rpki/src/rtr_client.rs RtrClient::should_fallback_to_v1 a2c8ae8102b55f35
 crates/rpki/src/rtr_client.rs RtrClient::select_v1_until_reprobe 0de47d37c06d6505
 crates/rpki/src/rtr_client.rs RtrClient::run_v1_fallback_session 90ccc9c767922437
 crates/rpki/src/rtr_client.rs RtrClient::handle_disconnected_session ddce0aaa9a4f3069
-crates/rpki/src/rtr_client.rs RtrClient::flush_data b279fec43ac7d8f6
+crates/rpki/src/rtr_client.rs RtrClient::flush_data 1f918fb86fc6d88d
 crates/rpki/src/rtr_client.rs RtrClient::next_pdu 02dd9eb5e2bd85f0
 crates/rpki/src/rtr_client.rs RtrClient::current_query_kind 0bbcc993bf2caf66
 crates/rpki/src/rtr_client.rs RtrClient::commit_end_of_data 6b69b0af51901714
