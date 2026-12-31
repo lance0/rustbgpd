@@ -81,6 +81,10 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   capabilities that total 254 or 255 bytes. With the 2-byte parameter header
   they do not fit the one-octet OPEN length. `OpenMessage::encode` already used
   RFC 9072 extended lengths for them and did not change.
+- `Capability::decode` keeps the reserved octet of a MULTI_PROTOCOL capability
+  with an unrecognized AFI/SAFI, so an unknown capability re-encodes to the
+  bytes it was decoded from. `Capability::Unknown` equality now distinguishes
+  capabilities that differ only in that octet.
 - `DecodeError::MalformedOptionalParameter::offset` is now always the start of
   the enclosing parameter within the OPEN optional parameters. A malformed
   capability inside a parameter reported 0 before, and a parameter with a wrong

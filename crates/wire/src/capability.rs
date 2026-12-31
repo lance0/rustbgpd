@@ -368,7 +368,7 @@ impl Capability {
                     return Ok(Capability::Unknown { code, data });
                 }
                 let afi_raw = buf.get_u16();
-                let _reserved = buf.get_u8();
+                let reserved = buf.get_u8();
                 let safi_raw = buf.get_u8();
 
                 if let (Some(afi), Some(safi)) = (Afi::from_u16(afi_raw), Safi::from_u8(safi_raw)) {
@@ -377,7 +377,7 @@ impl Capability {
                     // Unrecognized AFI/SAFI — store as unknown
                     let mut data = bytes::BytesMut::with_capacity(4);
                     data.put_u16(afi_raw);
-                    data.put_u8(0); // reserved
+                    data.put_u8(reserved);
                     data.put_u8(safi_raw);
                     Ok(Capability::Unknown {
                         code,
@@ -1139,10 +1139,13 @@ mod tests {
 
     #[test]
     fn unrecognized_afi_safi_stored_as_unknown() {
-        let data: &[u8] = &[1, 4, 0, 99, 0, 1]; // code=1, len=4, AFI=99 (unknown)
+        let data: &[u8] = &[1, 4, 0, 99, 7, 1]; // code=1, len=4, AFI=99 (unknown)
         let mut buf = Bytes::copy_from_slice(data);
         let cap = Capability::decode(&mut buf).unwrap();
         assert!(matches!(cap, Capability::Unknown { code: 1, .. }));
+        let mut encoded = bytes::BytesMut::new();
+        cap.encode(&mut encoded).unwrap();
+        assert_eq!(encoded.as_ref(), data);
     }
 
     #[test]
