@@ -17,6 +17,16 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   `NEXT_HOP` attribute (flags, type, length and value) in `UpdateError::data`
   for invalid body next hops, as RFC 4271 §6.3 requires. Before, `data` carried
   only the four address octets. The subcode and disposition are unchanged.
+- **Decode error classification:** A malformed PMSI Tunnel attribute now
+  returns `DecodeError::UpdateAttributeError` with
+  `ATTRIBUTE_LENGTH_ERROR` or `OPTIONAL_ATTRIBUTE_ERROR` and the received
+  attribute bytes in `data`, instead of `DecodeError::MalformedField`. This
+  applies to `decode_path_attributes`, `decode_path_attributes_counted`,
+  `decode_path_attributes_revised`, and the `UpdateMessage::parse` /
+  `parse_revised` / `parse_revised_observed` /
+  `parse_revised_observed_with_error_context` decoders built on them.
+  `PmsiTunnel::decode` still returns `MalformedField`; malformed PMSI attributes
+  still take treat-as-withdraw in revised decoding.
 - Upgrade `rustbgpd-fsm` to 0.18 and `rustbgpd-rpki` to 0.13 if your
   application exchanges wire types with those crates. The types that
   they exchange did not change.

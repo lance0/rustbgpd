@@ -2429,7 +2429,7 @@ fn decode_attribute_value(
             })
         }
         attr_type::PMSI_TUNNEL => {
-            let pmsi = crate::pmsi::PmsiTunnel::decode(value)?;
+            let pmsi = crate::pmsi::PmsiTunnel::decode_update_attribute(value, flags, type_code)?;
             if flags & attr_flags::PARTIAL != 0 {
                 Ok(PathAttribute::PmsiTunnelPartial(pmsi))
             } else {
@@ -7705,7 +7705,14 @@ mod tests {
             0x00, 0x06, 0x00, 0x00,
         ];
         let err = decode_path_attributes(&buf, true, &[]).unwrap_err();
-        assert!(matches!(err, DecodeError::MalformedField { .. }));
+        assert!(matches!(
+            err,
+            DecodeError::UpdateAttributeError {
+                subcode: update_subcode::ATTRIBUTE_LENGTH_ERROR,
+                ref data,
+                ..
+            } if data == &buf
+        ));
     }
 
     fn framed_test_attribute(flags: u8, type_code: u8, value: &[u8]) -> Vec<u8> {
@@ -7905,23 +7912,43 @@ mod tests {
                 };
                 assert_eq!(malformed.type_code, type_code);
                 assert_eq!(malformed.disposition, ErrorDisposition::TreatAsWithdraw);
-                match type_code {
-                    attr_type::PMSI_TUNNEL => {
-                        assert!(matches!(
-                            malformed.error,
-                            DecodeError::MalformedField { .. }
-                        ));
-                    }
-                    _ => assert!(matches!(
-                        malformed.error,
-                        DecodeError::UpdateAttributeError {
-                            subcode: update_subcode::ATTRIBUTE_LENGTH_ERROR,
-                            ..
-                        }
-                    )),
-                }
+                assert!(matches!(
+                    malformed.error,
+                    DecodeError::UpdateAttributeError {
+                        subcode: update_subcode::ATTRIBUTE_LENGTH_ERROR,
+                        ref data,
+                        ..
+                    } if data == &wire
+                ));
             }
         }
+    }
+
+    #[test]
+    fn revised_malformed_pmsi_type_uses_optional_attribute_error() {
+        let wire = framed_test_attribute(0xc0, attr_type::PMSI_TUNNEL, &[0, 0x09, 0, 0, 0]);
+        let legacy = decode_path_attributes(&wire, true, &[]).unwrap_err();
+        assert!(matches!(
+            legacy,
+            DecodeError::UpdateAttributeError {
+                subcode: update_subcode::OPTIONAL_ATTRIBUTE_ERROR,
+                ref data,
+                ..
+            } if data == &wire
+        ));
+        let decoded = decode_path_attributes_revised(&wire, true, false, &[]).unwrap();
+        let [malformed] = decoded.malformed.as_slice() else {
+            panic!("expected one malformation");
+        };
+        assert_eq!(malformed.disposition, ErrorDisposition::TreatAsWithdraw);
+        assert!(matches!(
+            malformed.error,
+            DecodeError::UpdateAttributeError {
+                subcode: update_subcode::OPTIONAL_ATTRIBUTE_ERROR,
+                ref data,
+                ..
+            } if data == &wire
+        ));
     }
 
     #[test]
@@ -7936,8 +7963,11 @@ mod tests {
                 let legacy = decode_path_attributes(&wire, true, &[]).unwrap_err();
                 assert!(matches!(
                     legacy,
-                    DecodeError::MalformedField { ref detail, .. }
-                        if detail.contains("composite PMSI Tunnel")
+                    DecodeError::UpdateAttributeError {
+                        subcode: update_subcode::ATTRIBUTE_LENGTH_ERROR,
+                        ref data,
+                        ref detail,
+                    } if data == &wire && detail.contains("composite PMSI Tunnel")
                 ));
 
                 let revised = decode_path_attributes_revised(&wire, true, false, &[]).unwrap();
@@ -7951,7 +7981,11 @@ mod tests {
                 assert_eq!(malformed.disposition, ErrorDisposition::TreatAsWithdraw);
                 assert!(matches!(
                     malformed.error,
-                    DecodeError::MalformedField { .. }
+                    DecodeError::UpdateAttributeError {
+                        subcode: update_subcode::ATTRIBUTE_LENGTH_ERROR,
+                        ref data,
+                        ..
+                    } if data == &wire
                 ));
             }
         }

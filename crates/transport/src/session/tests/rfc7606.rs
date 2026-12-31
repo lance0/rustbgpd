@@ -4280,6 +4280,40 @@ async fn invalid_body_next_hop_notification_carries_the_received_attribute() {
     );
 }
 
+/// A malformed PMSI Tunnel value with no reachable NLRI escalates to session
+/// reset with the attribute's own length or optional-value error and bytes.
+#[tokio::test]
+async fn malformed_pmsi_without_nlri_sends_a_typed_attribute_error() {
+    for (value, subcode) in [
+        (
+            &[0xc0, 22, 4, 0, 6, 0, 0][..],
+            rustbgpd_wire::notification::update_subcode::ATTRIBUTE_LENGTH_ERROR,
+        ),
+        (
+            &[0xc0, 22, 5, 0, 0x09, 0, 0, 0][..],
+            rustbgpd_wire::notification::update_subcode::OPTIONAL_ATTRIBUTE_ERROR,
+        ),
+    ] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        let (client, mut server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        rfc7606_drain(&mut rib_rx);
+        session
+            .process_update(rfc7606_update(value.to_vec(), &[]))
+            .await;
+        assert_ne!(session.fsm.state(), SessionState::Established);
+        assert_single_malformed_disposition(&session, "session_reset");
+        let notification = read_until_notification(&mut server).await;
+        assert_eq!(
+            notification.code,
+            rustbgpd_wire::notification::NotificationCode::UpdateMessage
+        );
+        assert_eq!(notification.subcode, subcode);
+        assert_eq!(notification.data.as_ref(), value);
+    }
+}
+
 pub(super) fn malformed_cause_rows(session: &PeerSession) -> Vec<(String, String, String, f64)> {
     let mut rows: Vec<_> = counter_samples(&session.metrics, "bgp_update_malformed_causes_total")
         .into_iter()
