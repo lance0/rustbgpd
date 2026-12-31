@@ -50,7 +50,7 @@ soak_build() (
     for pair in "$@"; do
         args+=(-p "${pair%:*}" --bin "${pair#*:}")
     done
-    cd "$REPO_ROOT"
+    cd "$REPO_ROOT" || return 1
     cargo build --profile "$profile" --locked --target-dir target \
         --message-format=json-render-diagnostics "${args[@]}" | python3 -c '
 import json, sys
