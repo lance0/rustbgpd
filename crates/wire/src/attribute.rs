@@ -3865,15 +3865,23 @@ fn check_mp_family(afi: Afi, safi: Safi) -> Result<(), EncodeError> {
         value: format!("{}/{}", afi as u16, safi as u8),
     })
 }
-/// Encode `MP_REACH_NLRI` value bytes.
-///
-/// When `add_path` is true, each NLRI entry includes a 4-byte path ID
-/// prefix per RFC 7911.
-fn encode_mp_reach_nlri(
-    mp: &MpReachNlri,
-    buf: &mut Vec<u8>,
-    add_path: bool,
-) -> Result<(), EncodeError> {
+/// Reject unicast NLRI prefixes whose address family differs from the MPAFI.
+fn ensure_mp_unicast_family(afi: Afi, entries: &[NlriEntry]) -> Result<(), EncodeError> {
+    for entry in entries {
+        let actual = match entry.prefix {
+            Prefix::V4(_) => Afi::Ipv4,
+            Prefix::V6(_) => Afi::Ipv6,
+        };
+        if actual != afi {
+            return Err(EncodeError::ValueOutOfRange {
+                field: "MP NLRI family",
+                value: format!("{actual:?} prefix under {afi:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+fn validate_mp_reach(mp: &MpReachNlri) -> Result<(), EncodeError> {
     check_mp_family(mp.afi, mp.safi)?;
     if let Some(ll) = mp.link_local_next_hop
         && !ll.is_unicast_link_local()
@@ -3883,6 +3891,51 @@ fn encode_mp_reach_nlri(
             value: ll.to_string(),
         });
     }
+    if mp.safi == Safi::Unicast {
+        ensure_mp_unicast_family(mp.afi, &mp.announced)?;
+    }
+    if mp.afi == Afi::Ipv6
+        && matches!(
+            mp.safi,
+            Safi::Unicast | Safi::LabeledUnicast | Safi::MplsVpn | Safi::RtConstrain
+        )
+        && matches!(mp.next_hop, IpAddr::V4(_))
+    {
+        return Err(EncodeError::ValueOutOfRange {
+            field: "MP_REACH next hop",
+            value: mp.next_hop.to_string(),
+        });
+    }
+    if let Some(ll) = mp.link_local_next_hop {
+        let carried = mp.next_hop.is_ipv6()
+            && matches!(
+                mp.safi,
+                Safi::Unicast
+                    | Safi::LabeledUnicast
+                    | Safi::MplsVpn
+                    | Safi::RtConstrain
+                    | Safi::BgpLs
+                    | Safi::BgpLsVpn
+            );
+        if !carried {
+            return Err(EncodeError::ValueOutOfRange {
+                field: "MP_REACH link-local next hop",
+                value: ll.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+/// Encode `MP_REACH_NLRI` value bytes.
+///
+/// When `add_path` is true, each NLRI entry includes a 4-byte path ID
+/// prefix per RFC 7911.
+fn encode_mp_reach_nlri(
+    mp: &MpReachNlri,
+    buf: &mut Vec<u8>,
+    add_path: bool,
+) -> Result<(), EncodeError> {
+    validate_mp_reach(mp)?;
     buf.extend_from_slice(&(mp.afi as u16).to_be_bytes());
     buf.push(mp.safi as u8);
     // FlowSpec: NH length = 0, reserved = 0, then FlowSpec NLRI
@@ -4005,6 +4058,9 @@ fn encode_mp_unreach_nlri(
     add_path: bool,
 ) -> Result<(), EncodeError> {
     check_mp_family(mp.afi, mp.safi)?;
+    if mp.safi == Safi::Unicast {
+        ensure_mp_unicast_family(mp.afi, &mp.withdrawn)?;
+    }
     buf.extend_from_slice(&(mp.afi as u16).to_be_bytes());
     buf.push(mp.safi as u8);
     // FlowSpec: encode FlowSpec NLRI rules
