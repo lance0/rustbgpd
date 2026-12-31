@@ -904,6 +904,7 @@ jobs:
     # Bumping is a deliberate decision recorded in the diff of this
     # file alongside `Cargo.toml` and `Dockerfile`.
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (1.95)

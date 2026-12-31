@@ -30,6 +30,7 @@ jobs:
     # means the tag points at a commit that was never version-bumped
     # for this release — nothing may be built or published from it.
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -128,6 +129,7 @@ jobs:
             suffix: linux-arm64
 
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     # Build inside Debian 11 (glibc 2.31) so the published binaries —
     # and the .deb/.rpm packages repacked from them — run on every
     # deployment distro with glibc >= 2.31: Debian bookworm (2.36),
@@ -349,6 +351,7 @@ jobs:
     # gate, and both package builds all succeeded for this commit.
     needs: [verify-tag-version, release-build-features, test, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write  # create the GitHub release
     steps:
