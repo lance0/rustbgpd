@@ -1077,6 +1077,146 @@ remote_asn = 65030"#,
     .await;
 }
 
+#[tokio::test]
+async fn transaction_projects_dynamic_readmission_under_candidate_group() {
+    let current = load_test_config(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[peer_groups.edge]
+families = ["ipv4_unicast"]
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "edge"
+"#,
+    );
+    let mut h = GenerationHarness::new(&current);
+    let key = h.add_dynamic("10.9.0.7", "edge", true);
+    h.mgr.peers.get_mut(&key).unwrap().remote_asn = 65001;
+    let (id, _out) = register_plan_member(&mut h, &key, Afi::Ipv4).await;
+    let mut restricted = current.clone();
+    restricted
+        .peer_groups
+        .get_mut("edge")
+        .unwrap()
+        .remove_private_as = Some("all".into());
+    // The local-AS session survives the restriction. Removing it makes
+    // the same member eligible for a reset again.
+    let mut transitions = Vec::new();
+    for candidate in [restricted, current] {
+        let text = toml::to_string_pretty(&candidate).unwrap();
+        let plan = Box::pin(h.mgr.plan_config_transaction(&text, None, true))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.status,
+            rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+        );
+        let [row] = plan.update_group_impact.entries.as_slice() else {
+            panic!("expected one registered dynamic member");
+        };
+        assert_eq!(row.peer, key.rib_endpoint());
+        transitions.push(row.transition.clone());
+        h.mgr.replace_current_config(candidate);
+    }
+    h.rib.abort();
+    let _ = (&mut h.rib).await;
+    h.shutdown().await;
+    assert!(id.release());
+    assert_eq!(transitions, ["no_op", "indeterminate"]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transaction_projects_bound_conditional_attachment() {
+    let config = |attached: bool, action: &str| {
+        let names = if attached { "\"backup\"" } else { "" };
+        load_test_config(&format!(
+            r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy.definitions.f]
+default_action = "{action}"
+[policy.definitions.routes]
+default_action = "deny"
+[policy.conditional_advertisements.backup]
+advertise_policy = "routes"
+advertise_if = "absent"
+condition_prefixes = ["::/0"]
+[peer_groups.edge]
+conditional_advertisements = [{names}]
+[[neighbors]]
+interface = "swp1"
+peer_group = "edge"
+remote_asn = 65030
+families = ["ipv6_unicast"]
+export_policy_chain = ["f"]
+"#
+        ))
+    };
+    for (attached, expected) in [(false, "private_resync"), (true, "shared_migration")] {
+        let mut h = GenerationHarness::new(&config(attached, "permit"));
+        let key = h.add_bound_interface_only("swp1", "fe80::1", 7);
+        let (id, _out) = register_plan_member(&mut h, &key, Afi::Ipv6).await;
+        for action in ["permit", "deny"] {
+            let candidate = toml::to_string_pretty(&config(!attached, action)).unwrap();
+            let plan = Box::pin(h.mgr.plan_config_transaction(&candidate, None, true))
+                .await
+                .unwrap();
+            let row = &plan.update_group_impact.entries[0];
+            assert_eq!(row.peer, key.rib_endpoint());
+            assert_eq!(row.transition, expected, "{action}: {row:?}");
+            assert!(row.local_resync);
+            assert_eq!(
+                plan.update_group_impact.rollup.projected_private_views,
+                u32::from(!attached)
+            );
+        }
+        h.rib.abort();
+        let _ = (&mut h.rib).await;
+        h.shutdown().await;
+        assert!(id.release());
+    }
+}
+
+async fn register_plan_member(
+    h: &mut GenerationHarness,
+    key: &PeerKey,
+    family: Afi,
+) -> (PeerId, mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>) {
+    let gates = h.mgr.conditional_set(&h.mgr.current_config).unwrap();
+    let (tx, rx) = mpsc::channel(16);
+    h.rib.abort();
+    h.rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, mpsc::channel(1).1, None, None, h.mgr.metrics.clone())
+            .with_conditional_advertisements(gates)
+            .run(),
+    );
+    h.mgr.rib_tx = tx;
+    let id = PeerId::allocate(key.rib_endpoint());
+    let p = &h.mgr.peers[key];
+    let (mut up, out) = generation_peer_up(id, p.session_id(), p.export_policy.clone());
+    if let RibUpdate::PeerUp {
+        peer_asn,
+        is_ebgp,
+        sendable_families,
+        ..
+    } = &mut up
+    {
+        *peer_asn = p.remote_asn;
+        *is_ebgp = p.remote_asn != h.mgr.local_asn;
+        *sendable_families = vec![(family, Safi::Unicast)];
+    }
+    h.mgr.rib_tx.send(up).await.unwrap();
+    (id, out)
+}
+
 async fn project_live_export(
     member: &str,
     family: Afi,
@@ -1096,27 +1236,8 @@ default_action = "permit"
     ));
     let mut h = GenerationHarness::new(&current);
     let key = add(&mut h);
-    let (tx, rx) = mpsc::channel(16);
-    h.rib.abort();
-    let rib = tokio::spawn(
-        rustbgpd_rib::RibManager::new(rx, mpsc::channel(1).1, None, None, h.mgr.metrics.clone())
-            .run(),
-    );
-    h.mgr.rib_tx = tx;
-    let endpoint = rustbgpd_rib::PeerEndpoint::new(key.address, key.interface.as_deref());
-    let id = PeerId::allocate(endpoint.clone());
-    let p = &h.mgr.peers[&key];
-    let (mut up, _out) = generation_peer_up(id, p.session_id(), p.export_policy.clone());
-    if let RibUpdate::PeerUp {
-        peer_asn,
-        sendable_families,
-        ..
-    } = &mut up
-    {
-        *peer_asn = p.remote_asn;
-        *sendable_families = vec![(family, Safi::Unicast)];
-    }
-    h.mgr.rib_tx.send(up).await.unwrap();
+    let endpoint = key.rib_endpoint();
+    let (id, _out) = register_plan_member(&mut h, &key, family).await;
     let prior = toml::to_string_pretty(&current).unwrap();
     let same = h
         .mgr
@@ -1128,9 +1249,10 @@ default_action = "permit"
         .plan_config_transaction(&prior.replace("permit", "deny"), None, true)
         .await
         .unwrap();
-    rib.abort();
-    let _ = rib.await;
+    h.rib.abort();
+    let _ = (&mut h.rib).await;
     h.shutdown().await;
+    assert!(id.release());
     assert_eq!(
         plan.status,
         rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
