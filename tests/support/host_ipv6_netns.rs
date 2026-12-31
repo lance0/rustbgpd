@@ -36,7 +36,14 @@ fn address_state(ns: &str, state: &str) {
     }
 }
 
-fn check_condition(ns: &str, daemon: &mut Daemon, dir: &Path, condition: &str, occurrence: usize) {
+fn check_condition(
+    ns: &str,
+    daemon: &mut Daemon,
+    dir: &Path,
+    interface: &str,
+    condition: &str,
+    occurrence: usize,
+) {
     daemon.wait(condition, Duration::from_secs(10), |daemon| {
         daemon
             .log()
@@ -49,12 +56,13 @@ fn check_condition(ns: &str, daemon: &mut Daemon, dir: &Path, condition: &str, o
     for static_peer in [false, true] {
         let source = std::fs::read_to_string(&config).unwrap();
         let candidate = dir.join("check.toml");
+        let configured = format!("interface = \"{interface}\"");
         std::fs::write(
             &candidate,
             if static_peer {
                 source.replace(
-                    "interface = \"veth\"",
-                    "interface = \"veth\"\naddress = \"fe80::b1\"",
+                    configured.as_str(),
+                    &format!("{configured}\naddress = \"fe80::b1\""),
                 )
             } else {
                 source
@@ -95,7 +103,7 @@ fn check_condition(ns: &str, daemon: &mut Daemon, dir: &Path, condition: &str, o
         .as_array()
         .unwrap()
         .iter()
-        .find(|check| check["name"] == format!("interface.veth.{condition}"));
+        .find(|check| check["name"] == format!("interface.{interface}.{condition}"));
     assert!(
         check.is_some(),
         "missing doctor finding {condition}: {report}"
@@ -122,31 +130,57 @@ fn check_condition(ns: &str, daemon: &mut Daemon, dir: &Path, condition: &str, o
 
 #[test]
 fn host_ipv6_preconditions_warn_check_and_doctor_in_netns() {
+    check_host_ipv6("veth");
+}
+
+#[test]
+fn host_ipv6_preconditions_inspect_an_alternative_interface_name() {
+    check_host_ipv6(ALTNAME);
+}
+
+fn check_host_ipv6(interface: &str) {
     if !netns_enabled() {
         return;
     }
     let namespaces = Namespaces::create();
     let ns = &namespaces.a;
+    if interface != "veth" {
+        add_altname(ns);
+    }
     sysctl(ns, "net.ipv6.conf.veth.accept_ra=0");
     let dir = private_tempdir();
     sysctl(ns, "net.ipv6.conf.veth.disable_ipv6=1");
-    let mut daemon = Daemon::start(ns, dir.path(), 65001, "10.0.0.1");
+    let mut daemon = Daemon::start_on_interface(ns, dir.path(), 65001, "10.0.0.1", interface, "");
     daemon.wait("control plane", Duration::from_secs(30), |daemon| {
-        daemon.veth_rows().is_some()
+        daemon.rows_on(interface).is_some()
     });
 
-    check_condition(ns, &mut daemon, dir.path(), "ipv6_disabled", 1);
+    check_condition(ns, &mut daemon, dir.path(), interface, "ipv6_disabled", 1);
     sysctl(ns, "net.ipv6.conf.veth.disable_ipv6=0");
     // addrgenmode none is set by Namespaces::create, so enabling IPv6 does
     // not manufacture an address and the next state is deterministically missing.
-    check_condition(ns, &mut daemon, dir.path(), "link_local_missing", 1);
+    check_condition(
+        ns,
+        &mut daemon,
+        dir.path(),
+        interface,
+        "link_local_missing",
+        1,
+    );
 
     sysctl(ns, "net.ipv6.conf.veth.accept_dad=1");
     sysctl(ns, "net.ipv6.conf.veth.dad_transmits=1");
     sysctl(ns, "net.ipv6.neigh.veth.retrans_time_ms=60000");
     ip(&["-n", ns, "addr", "add", "fe80::dada/64", "dev", "veth"]);
     address_state(ns, "tentative");
-    check_condition(ns, &mut daemon, dir.path(), "link_local_tentative", 1);
+    check_condition(
+        ns,
+        &mut daemon,
+        dir.path(),
+        interface,
+        "link_local_tentative",
+        1,
+    );
     ip(&["-n", ns, "addr", "del", "fe80::dada/64", "dev", "veth"]);
 
     sysctl(ns, "net.ipv6.neigh.veth.retrans_time_ms=100");
@@ -162,7 +196,14 @@ fn host_ipv6_preconditions_warn_check_and_doctor_in_netns() {
     ]);
     ip(&["-n", ns, "addr", "add", "fe80::dead/64", "dev", "veth"]);
     address_state(ns, "dadfailed");
-    check_condition(ns, &mut daemon, dir.path(), "link_local_dad_failed", 1);
+    check_condition(
+        ns,
+        &mut daemon,
+        dir.path(),
+        interface,
+        "link_local_dad_failed",
+        1,
+    );
 
     ip(&["-n", ns, "addr", "del", "fe80::dead/64", "dev", "veth"]);
     link_local(ns, "fe80::a1");
@@ -174,7 +215,14 @@ fn host_ipv6_preconditions_warn_check_and_doctor_in_netns() {
     sysctl(ns, "net.ipv6.conf.veth.forwarding=0");
     sysctl(ns, "net.ipv6.conf.veth.accept_ra_defrtr=1");
     sysctl(ns, "net.ipv6.conf.veth.accept_ra=1");
-    check_condition(ns, &mut daemon, dir.path(), "ra_default_route", 1);
+    check_condition(
+        ns,
+        &mut daemon,
+        dir.path(),
+        interface,
+        "ra_default_route",
+        1,
+    );
     let recoveries = daemon
         .log()
         .matches("host IPv6 prerequisites recovered")
@@ -194,7 +242,14 @@ fn host_ipv6_preconditions_warn_check_and_doctor_in_netns() {
     sysctl(ns, "net.ipv6.conf.veth.forwarding=1");
     sysctl(ns, "net.ipv6.conf.veth.accept_ra=2");
     sysctl(ns, "net.ipv6.conf.veth.accept_ra_defrtr=1");
-    check_condition(ns, &mut daemon, dir.path(), "ra_default_route", 2);
+    check_condition(
+        ns,
+        &mut daemon,
+        dir.path(),
+        interface,
+        "ra_default_route",
+        2,
+    );
 }
 
 #[test]

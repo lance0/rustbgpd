@@ -36,6 +36,9 @@ const RA_INTERVAL_SECS: u16 = 4;
 const HOLD_TIME_SECS: u16 = 9;
 const FAILOVER_BOUND: Duration = Duration::from_secs(5);
 const RECOVERY_BOUND: Duration = Duration::from_secs(90);
+/// The longest interface name the configuration accepts, used as a Linux
+/// alternative name on the test link.
+const ALTNAME: &str = "veth-alt-15byte";
 
 fn netns_enabled() -> bool {
     let enabled = std::env::var("EVPN_LINUX_NETNS").as_deref() == Ok("1");
@@ -52,6 +55,12 @@ fn ip(args: &[&str]) {
         "ip {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn add_altname(ns: &str) {
+    ip(&[
+        "-n", ns, "link", "property", "add", "dev", "veth", "altname", ALTNAME,
+    ]);
 }
 
 fn link_local(ns: &str, address: &str) {
@@ -131,16 +140,29 @@ impl Daemon {
 
     /// [`Self::start`] with `extra` TOML on the `veth` neighbor.
     fn start_with(ns: &str, dir: &Path, asn: u32, router_id: &str, extra: &str) -> Self {
+        Self::start_on_interface(ns, dir, asn, router_id, "veth", extra)
+    }
+
+    /// [`Self::start`] with `extra` TOML on an interface-only neighbor
+    /// configured on `interface`.
+    fn start_on_interface(
+        ns: &str,
+        dir: &Path,
+        asn: u32,
+        router_id: &str,
+        interface: &str,
+        extra: &str,
+    ) -> Self {
         Self::start_neighbor(
             ns,
             dir,
             asn,
             router_id,
-            &format!("interface = \"veth\"\nremote_asn = \"external\"\n{extra}"),
+            &format!("interface = \"{interface}\"\nremote_asn = \"external\"\n{extra}"),
         )
     }
 
-    /// A daemon whose one `veth` neighbor is `neighbor` (TOML keys).
+    /// A daemon whose one neighbor is `neighbor` (TOML keys).
     fn start_neighbor(ns: &str, dir: &Path, asn: u32, router_id: &str, neighbor: &str) -> Self {
         let runtime = dir.join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
@@ -293,10 +315,10 @@ hold_time = {HOLD_TIME_SECS}
         ))
     }
 
-    /// A successful query whose `veth` neighbor is listed unbound, with no
+    /// A successful query whose neighbor is listed unbound, with no
     /// learned address and its link down.
-    fn veth_neighbor_unbound(&mut self) -> bool {
-        self.veth_rows().is_some_and(|rows| {
+    fn neighbor_unbound_on(&mut self, interface: &str) -> bool {
+        self.rows_on(interface).is_some_and(|rows| {
             rows.len() == 1
                 && rows[0].get("learned_peer_address").is_none()
                 && rows[0]["discovery_state"].as_str() == Some("link_down")
@@ -339,29 +361,44 @@ fn private_tempdir() -> tempfile::TempDir {
 
 #[test]
 fn interface_only_neighbors_discover_each_other_and_follow_an_address_change() {
+    discover_and_recover("veth");
+}
+
+#[test]
+fn interface_only_neighbors_discover_each_other_through_an_alternative_name() {
+    // Both ends need discovery: an inbound connection from a working peer
+    // could otherwise hide a missing link event.
+    discover_and_recover(ALTNAME);
+}
+
+fn discover_and_recover(interface: &str) {
     if !netns_enabled() {
         return;
     }
     let ns = Namespaces::create();
+    if interface != "veth" {
+        add_altname(&ns.a);
+        add_altname(&ns.b);
+    }
     let (dir_a, dir_b) = (private_tempdir(), private_tempdir());
-    let mut a = Daemon::start(&ns.a, dir_a.path(), 65001, "192.0.2.1");
-    let mut b = Daemon::start(&ns.b, dir_b.path(), 65002, "192.0.2.2");
+    let mut a = Daemon::start_on_interface(&ns.a, dir_a.path(), 65001, "192.0.2.1", interface, "");
+    let mut b = Daemon::start_on_interface(&ns.b, dir_b.path(), 65002, "192.0.2.2", interface, "");
 
     let elapsed = a.wait(
         "A Established with B via RA discovery",
         RECOVERY_BOUND,
-        |a| a.established_with("fe80::b1"),
+        |a| a.established_on(interface, "fe80::b1"),
     );
     eprintln!("discovery to Established took {elapsed:?}");
     b.wait("B Established with A", RECOVERY_BOUND, |b| {
-        b.established_with("fe80::a1")
+        b.established_on(interface, "fe80::a1")
     });
 
     // Confirmed carrier loss ends the session at once (A sees B's end go
     // down), and it comes back with the link.
     ip(&["-n", &ns.b, "link", "set", "veth", "down"]);
     let elapsed = a.wait("A's session gone after carrier loss", FAILOVER_BOUND, |a| {
-        a.veth_neighbor_unbound()
+        a.neighbor_unbound_on(interface)
     });
     eprintln!("carrier-loss teardown took {elapsed:?} (hold time {HOLD_TIME_SECS}s)");
     ip(&["-n", &ns.b, "link", "set", "veth", "up"]);
@@ -370,10 +407,10 @@ fn interface_only_neighbors_discover_each_other_and_follow_an_address_change() {
     a.wait(
         "A Established again after the link returns",
         RECOVERY_BOUND,
-        |a| a.established_with("fe80::b1"),
+        |a| a.established_on(interface, "fe80::b1"),
     );
     b.wait("B Established again", RECOVERY_BOUND, |b| {
-        b.established_with("fe80::a1")
+        b.established_on(interface, "fe80::a1")
     });
 
     // B's address changes. A keeps the healthy session until it fails, then
@@ -381,11 +418,11 @@ fn interface_only_neighbors_discover_each_other_and_follow_an_address_change() {
     link_local(&ns.b, "fe80::b2");
     ip(&["-n", &ns.b, "addr", "del", "fe80::b1/64", "dev", "veth"]);
     let elapsed = a.wait("A Established with B's new address", RECOVERY_BOUND, |a| {
-        a.established_with("fe80::b2")
+        a.established_on(interface, "fe80::b2")
     });
     eprintln!("address change recovery took {elapsed:?}");
     b.wait("B Established from its new address", RECOVERY_BOUND, |b| {
-        b.established_with("fe80::a1")
+        b.established_on(interface, "fe80::a1")
     });
     // The failed session retained nothing (Hold Timer expiry closes with a
     // NOTIFICATION), so when discovery is briefly unbound before the new

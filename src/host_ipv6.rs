@@ -70,17 +70,35 @@ fn read(
             "invalid interface name",
         ));
     }
-    let dir = proc_root.join("sys/net/ipv6/conf").join(interface);
-    if !dir.try_exists()? {
+    let conf = proc_root.join("sys/net/ipv6/conf");
+    let mut dir = conf.join(interface);
+    let primary;
+    let interface = if dir.try_exists()? {
+        interface
+    } else {
         // A missing IPv6 stack must not look like a missing interface.
-        if !proc_root.join("sys/net/ipv6/conf").try_exists()? {
+        if !conf.try_exists()? {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "IPv6 sysctls unavailable",
             ));
         }
-        return Ok(None);
-    }
+        // Both proc inventories use the primary name, even when the
+        // configured alternative name resolves to an existing interface.
+        let index = match nix::net::if_::if_nametoindex(interface) {
+            Ok(index) => index,
+            Err(nix::errno::Errno::ENODEV | nix::errno::Errno::ENXIO) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        primary = nix::net::if_::if_indextoname(index)?
+            .into_string()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        dir = conf.join(&primary);
+        if !dir.try_exists()? {
+            return Ok(None);
+        }
+        &primary
+    };
     let sysctl = |name: &str| -> io::Result<u32> {
         fs::read_to_string(dir.join(name))?
             .trim()
