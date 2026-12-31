@@ -511,6 +511,16 @@ fn build_candidate(
     for (vni, name) in links {
         vrf_table.mark_referenced_by_l2vni(name.clone(), *vni);
     }
+    for vrf in vrf_table.iter() {
+        if vrf.overlay_index_mode == rustbgpd_evpn::OverlayIndexMode::GatewayIp
+            && !vrf_table.is_referenced(&vrf.name)
+        {
+            return Err(unsupported(format!(
+                "cannot decompose: gateway_ip IP-VRF {:?} would have no linked L2VNI",
+                vrf.name
+            )));
+        }
+    }
     Ok(EvpnRuntimeCandidate::new(
         instance_table,
         vrf_table,
@@ -868,6 +878,14 @@ fn validate_decomposed_deltas(
                         "planned redefined IP-VRF {name:?} is not committed"
                     ))
                 })?;
+                if row.overlay_index_mode == rustbgpd_evpn::OverlayIndexMode::GatewayIp
+                    && old.overlay_index_mode != row.overlay_index_mode
+                    && !sim.links.values().any(|linked| linked == name)
+                {
+                    return Err(step_err(
+                        "gateway_ip requires a linked L2VNI before the redefine",
+                    ));
+                }
                 if let Err(err) = validate_ip_vrf_redefine_identity(name, old, row) {
                     let detail = match describe_ip_vrf_identity_conflicts(&sim.vrfs, name, row) {
                         Some(conflict) => format!("{}; {conflict}", err.message()),
@@ -1377,6 +1395,43 @@ table_id = 101
             message.contains("add the IP-VRF as its own change first"),
             "wrong-order error expected: {message}"
         );
+    }
+
+    #[test]
+    fn decompose_gateway_ip_link_gap() {
+        let build = |member: u32, rt: u32| {
+            with_header(&format!(
+                r#"
+[[evpn_instances]]
+vni = {member}
+rd = "65000:{member}"
+route_targets = ["65000:{member}"]
+local_vtep_ip = "10.0.0.1"
+ip_vrf = "blue"
+
+[[evpn_ip_vrfs]]
+name = "blue"
+vni = 5000
+rd = "65000:5000"
+route_targets = ["65000:{rt}"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:00"
+vrf_device = "vrf-blue"
+l3vxlan_device = "vxlan5000"
+table_id = 100
+overlay_index_mode = "gateway_ip"
+"#
+            ))
+        };
+        let candidate = build(200, 5001);
+        for mode in ["gateway_ip", "interface_less"] {
+            let current = build(100, 5000).replace("gateway_ip", mode);
+            let Err(EvpnDecomposeError::Unsupported(message)) = decompose(&current, &candidate)
+            else {
+                panic!("gateway_ip cannot commit without a link");
+            };
+            assert!(message.contains("gateway_ip"), "{message}");
+        }
     }
 
     #[test]
