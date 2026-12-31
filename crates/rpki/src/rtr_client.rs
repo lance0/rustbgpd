@@ -752,12 +752,6 @@ impl RtrClient {
         Ok(())
     }
 
-    /// Forget the held data's count when the data is flushed. The manager
-    /// releases the charge when it removes the data.
-    fn release_held_records(&mut self) {
-        self.held_records = Arc::default();
-    }
-
     async fn send_enhanced(&self, update: EnhancedVrpUpdate) {
         let _ = self.enhanced_tx.0.send(update).await;
     }
@@ -1141,7 +1135,6 @@ impl RtrClient {
         self.epoch = None;
         self.last_end_of_data_at = None;
         self.data_expires_at = None;
-        self.release_held_records();
     }
 
     /// Handle a lost or failed session.
@@ -4876,6 +4869,7 @@ mod tests {
         let update = rib_rx.recv().await.unwrap();
         assert_eq!(update.vrps.unwrap().table.len(), 1);
         assert_eq!(update.aspas.unwrap().table.len(), 1);
+        assert_eq!(client.record_budget.used(), 2);
         let accepted_at = client.last_end_of_data_at;
         let epoch = client.epoch;
         let timers = (
@@ -4944,10 +4938,10 @@ mod tests {
             assert!(client.data_expires_at.is_none());
             assert!(client.last_end_of_data_at.is_none());
             assert!(client.epoch.is_none());
-            assert_eq!(client.held_records.load(Ordering::Acquire), 0);
             let update = rib_rx.recv().await.unwrap();
             assert!(update.vrps.unwrap().table.is_empty());
             assert!(update.aspas.unwrap().table.is_empty());
+            assert_eq!(client.record_budget.used(), 0);
         } else {
             result.unwrap();
             assert!(client.data_expires_at.unwrap() > expiry);
