@@ -34,8 +34,8 @@ without external receipts. A three-row model trial took 14 seconds for two rows
 and 29 seconds to resume the third. Budget 2–4 hours locally with warm caches.
 
 After a stop or environment fix, repeat the same `--resume` line. Keep every
-folder and review failed attempts. Require **82 of 82** and exit 0 from
-`--verdict`. A subset's exit 0 covers only that subset. Exit 1 means failure,
+folder and review failed attempts. Require every check, such as **83 of 83**,
+and exit 0 from `--verdict`. A subset's exit 0 covers only that subset. Exit 1 means failure,
 2 invalid input, 3 incomplete. A new SHA needs fresh folders.
 
 ### From the candidate to 1.0.0
