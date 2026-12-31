@@ -98,6 +98,25 @@ const POLL_BACKSTOP_INTERVAL: Duration = Duration::from_secs(10);
 /// name with no kernel link is present and `false` (fail-closed).
 pub type LinkCarrierMap = Arc<BTreeMap<String, bool>>;
 
+/// Watched name → (carrier up, number of observed losses since first watched).
+/// Both fields travel in one watch value so a coalesced flap remains visible.
+pub type LinkCarrierHistory = Arc<BTreeMap<String, (bool, u64)>>;
+
+fn update_history(history: &mut LinkCarrierHistory, current: &BTreeMap<String, bool>) {
+    let links = Arc::make_mut(history);
+    links.retain(|name, _| current.contains_key(name));
+    for (name, &up) in current {
+        if let Some((previous, losses)) = links.get_mut(name) {
+            if *previous && !up {
+                *losses = losses.wrapping_add(1);
+            }
+            *previous = up;
+        } else {
+            links.insert(name.clone(), (up, 0));
+        }
+    }
+}
+
 /// Owning handle for the link carrier monitor.
 ///
 /// Holds the command channel and the root watch receiver; dropping
@@ -107,6 +126,7 @@ pub type LinkCarrierMap = Arc<BTreeMap<String, bool>>;
 #[derive(Debug)]
 pub struct LinkCarrierHandle {
     carrier_rx: watch::Receiver<LinkCarrierMap>,
+    history_rx: watch::Receiver<LinkCarrierHistory>,
     cmd_tx: mpsc::Sender<BTreeSet<String>>,
 }
 
@@ -117,6 +137,12 @@ impl LinkCarrierHandle {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<LinkCarrierMap> {
         self.carrier_rx.clone()
+    }
+
+    /// Subscribe to carrier and per-link loss counts for recovery timers.
+    #[must_use]
+    pub fn subscribe_with_history(&self) -> watch::Receiver<LinkCarrierHistory> {
+        self.history_rx.clone()
     }
 
     /// Most recently published projection.
@@ -211,6 +237,9 @@ where
     }
 
     let (carrier_tx, carrier_rx) = watch::channel(projection.snapshot());
+    let mut history = LinkCarrierHistory::default();
+    update_history(&mut history, projection.current());
+    let (history_tx, history_rx) = watch::channel(history);
     // Tiny command buffer: replaces are operator-cadence (SIGHUP /
     // config transactions), never bursty.
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
@@ -218,12 +247,17 @@ where
         handle,
         messages,
         carrier_tx,
+        history_tx,
         cmd_rx,
         projection,
         Arc::new(on_overrun),
     ));
 
-    Ok(LinkCarrierHandle { carrier_rx, cmd_tx })
+    Ok(LinkCarrierHandle {
+        carrier_rx,
+        history_rx,
+        cmd_tx,
+    })
 }
 
 /// Event/poll/command loop. Exits when the owning handle is dropped
@@ -235,6 +269,7 @@ async fn monitor_loop(
         netlink_sys::SocketAddr,
     )>,
     carrier_tx: watch::Sender<LinkCarrierMap>,
+    history_tx: watch::Sender<LinkCarrierHistory>,
     mut cmd_rx: mpsc::Receiver<BTreeSet<String>>,
     mut projection: CarrierProjection,
     on_overrun: Arc<dyn Fn() + Send + Sync>,
@@ -295,6 +330,7 @@ async fn monitor_loop(
         if changed {
             // Send errors mean every receiver is gone; the command
             // channel closing exits the loop on the next iteration.
+            history_tx.send_modify(|history| update_history(history, projection.current()));
             let _ = carrier_tx.send(projection.snapshot());
         }
     }
@@ -642,6 +678,18 @@ mod tests {
             &mut warned,
         ));
         assert_eq!(*projection.snapshot(), kernel(&[("es0", false)]));
+    }
+
+    #[test]
+    fn coalesced_carrier_loss_is_per_link() {
+        let mut history = LinkCarrierHistory::default();
+        for up in [true, false, true] {
+            update_history(&mut history, &kernel(&[("es0", up), ("es1", true)]));
+        }
+        assert_eq!(history["es0"], (true, 1));
+        assert_eq!(history["es1"], (true, 0));
+        update_history(&mut history, &kernel(&[("es1", true)]));
+        assert!(!history.contains_key("es0"));
     }
 
     #[test]

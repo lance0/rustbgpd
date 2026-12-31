@@ -1782,7 +1782,7 @@ async fn auto_lacp_segment_returning_under_the_same_esi_waits_for_the_recovery_h
     .await;
     // The bond keeps carrier throughout: only its LACP partner flaps.
     let (_carrier_tx, carrier_rx) =
-        watch::channel(Arc::new(BTreeMap::from([("bond0".to_string(), true)])));
+        watch::channel(Arc::new(BTreeMap::from([("bond0".to_string(), (true, 0))])));
     let shutdown = tokio_util::sync::CancellationToken::new();
     let link = crate::evpn_es_link_drain::spawn(
         bindings_rx,
@@ -12604,7 +12604,7 @@ async fn repair_with_real_link_drain(
     let esi = *bindings.keys().next().unwrap();
     let (bindings_tx, bindings_rx) = tokio::sync::watch::channel(Arc::new(bindings));
     let (_carrier_tx, carrier_rx) =
-        tokio::sync::watch::channel(Arc::new(BTreeMap::from([("bond0".to_string(), true)])));
+        tokio::sync::watch::channel(Arc::new(BTreeMap::from([("bond0".to_string(), (true, 0))])));
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _task = crate::evpn_es_link_drain::spawn(
         bindings_rx,
@@ -12833,7 +12833,8 @@ struct SegmentAddDrainRig {
     _probe: evpn_segment::EvpnSegmentControlProbe,
     /// Keeps the injected carrier feed live; dropping it makes the link
     /// coordinator fail closed and drain every bound segment.
-    carrier_tx: tokio::sync::watch::Sender<Arc<BTreeMap<String, bool>>>,
+    carrier_tx:
+        tokio::sync::watch::Sender<rustbgpd_evpn_linux::linux::link_carrier::LinkCarrierHistory>,
 }
 
 /// Run a link coordinator with segment A's carrier up and B's down over
@@ -12899,8 +12900,8 @@ fn segment_add_drain_rig(
             .expect("the simulated partial commit advances the model");
     }
     let (carrier_tx, carrier_rx) = tokio::sync::watch::channel(Arc::new(BTreeMap::from([
-        ("bond0".to_string(), true),
-        ("bond1".to_string(), false),
+        ("bond0".to_string(), (true, 0)),
+        ("bond1".to_string(), (false, 0)),
     ])));
     let shutdown = tokio_util::sync::CancellationToken::new();
     let task = crate::evpn_es_link_drain::spawn(
@@ -13005,7 +13006,7 @@ async fn added_segment_with_its_link_up_is_undrained_after_the_commit() {
         let candidate = load_runtime_test_config(&two_segment_toml(100, true), "candidate");
         let rig = segment_add_drain_rig(&baseline, &baseline, false, fail_at_call);
         rig.carrier_tx.send_modify(|carrier| {
-            Arc::make_mut(carrier).insert("bond1".to_string(), true);
+            Arc::make_mut(carrier).insert("bond1".to_string(), (true, 0));
         });
         if fail_at_call.is_some() {
             rig.apply
@@ -13036,7 +13037,9 @@ async fn link_lost_during_the_converge_keeps_the_added_segment_drained() {
     let rig = segment_add_drain_rig(&baseline, &baseline, false, None);
     let set_bond1 = |up| {
         rig.carrier_tx.send_modify(|carrier| {
-            Arc::make_mut(carrier).insert("bond1".to_string(), up);
+            let (previous, losses) = Arc::make_mut(carrier).get_mut("bond1").unwrap();
+            *losses += u64::from(*previous && !up);
+            *previous = up;
         });
     };
     set_bond1(true);
@@ -13141,7 +13144,7 @@ async fn failed_replacement_does_not_leave_the_deleted_segment_link_drained() {
         load_runtime_test_config(&only_a.replace("interface = \"bond0\"\n", ""), "unbound");
     let rig = segment_add_drain_rig(&baseline, &baseline, false, Some(2));
     rig.carrier_tx.send_modify(|carrier| {
-        Arc::make_mut(carrier).insert("bond0".to_string(), false);
+        Arc::make_mut(carrier).insert("bond0".to_string(), (false, 1));
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
