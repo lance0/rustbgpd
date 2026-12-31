@@ -499,17 +499,25 @@ fn definite_lock_and_render_failures_have_bounded_release_semantics() {
 fn lifecycle_output_cannot_write_through_current() {
     let _lifecycle_guard = lifecycle_test_guard();
     let rig = Rig::new();
-    let server = Server::start(vec![
-        Response::json(200),
-        Response::config(FIXTURE),
-        Response::json(200),
-    ]);
-    let mut options = rig.options(&server.origin);
-    let nested = rig.state.join("current/next");
-    options.candidate_dir = &nested;
-    assert!(matches!(lifecycle::run(&options), Err(Error::Refused(_))));
-    assert_request(&server.finish()[2], "POST", "release-update-lock");
-    assert!(!nested.exists());
+    let live = rig.state.join("current/next");
+    for nested in [
+        live.clone(),
+        rig.runtime.join("missing/../activation/current/next"),
+        rig.runtime.join("../next"),
+    ] {
+        let server = Server::start(vec![
+            Response::json(200),
+            Response::config(FIXTURE),
+            Response::json(200),
+        ]);
+        let mut options = rig.options(&server.origin);
+        options.candidate_dir = &nested;
+        assert!(matches!(lifecycle::run(&options), Err(Error::Refused(_))));
+        assert_request(&server.finish()[2], "POST", "release-update-lock");
+        assert!(!live.exists());
+        assert!(!rig.runtime.join("missing").exists());
+        assert!(!rig.root.join("next").exists());
+    }
     assert_eq!(
         lifecycle::run(
             &rig.options(

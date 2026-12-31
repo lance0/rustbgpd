@@ -564,7 +564,8 @@ sudo -u rustbgpd /usr/bin/rs-config-render ixp-manager-lifecycle run \
 ```
 
 Rules that are enforced, not advisory: a new absent-or-empty mode-0700
-`--candidate-dir` per run; the API key in an absolute, regular, mode-0600
+`--candidate-dir` outside the activation state directory, with no `..`
+components, per run; the API key in an absolute, regular, mode-0600
 file (never argv or environment; it appears only in the
 `X-IXP-Manager-API-Key` header and is never journaled); HTTPS with platform
 roots, redirects and proxies disabled, bounded deadlines and body sizes.
