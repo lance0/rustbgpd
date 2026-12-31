@@ -22,7 +22,7 @@
 //! `AF_BRIDGE` (matches existing `fdb.rs` invariants):
 //!
 //! 1. If `header.ifindex` is the VXLAN port of a managed VNI:
-//!    `RTM_NEWNEIGH` emits `ObservedOnVxlanPort { vni, mac }` —
+//!    A bridge-master `RTM_NEWNEIGH` emits `ObservedOnVxlanPort { vni, mac }` —
 //!    the bridge FDB holds one row per `(bridge, MAC, VLAN)`, so a
 //!    row appearing on the VXLAN port means the kernel does NOT hold
 //!    the MAC on any local AC port. This is the only netlink
@@ -243,7 +243,11 @@ fn classify_bridge_fdb(
     let ifindex = msg.header.ifindex;
     let vlan = extract_vlan(msg);
     if let Some(vni_raw) = resolve_vxlan_observation_vni(cache, ifindex, vlan) {
-        if !matches!(kind, NeighEventKind::New) {
+        // The tunnel's SELF table can coexist with a live local bridge row.
+        let flags = msg.header.flags;
+        if !matches!(kind, NeighEventKind::New)
+            || (flags.contains(NeighbourFlags::Own) && !flags.contains(NeighbourFlags::Controller))
+        {
             return None;
         }
         let vni = EvpnInstanceId::new(vni_raw).ok()?;
@@ -1114,6 +1118,13 @@ pub(super) mod tests {
             }
             other => panic!("expected ObservedOnVxlanPort, got {other:?}"),
         }
+        let mut tunnel = msg;
+        tunnel.header.flags.remove(NeighbourFlags::Controller);
+        tunnel.header.state = NeighbourState::Permanent;
+        tunnel.attributes.push(NeighbourAttribute::Destination(
+            netlink_packet_route::neighbour::NeighbourAddress::Other(vec![127, 0, 0, 30]),
+        ));
+        assert!(classify_neigh(NeighEventKind::New, &tunnel, &cache).is_none());
     }
 
     #[test]
