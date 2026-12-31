@@ -175,19 +175,13 @@ async fn apply_actions(
         };
         let _guard = deps.apply_lock.lock().await;
         // Bindings are published under this lock. An action planned for a
-        // binding presence the runtime has since replaced is stale: a
-        // removal's undrain must not clear the reason seeded for the
-        // segment's return. The newer publish is planned next.
-        let expected = planner
-            .bindings
-            .get(&esi)
-            .map(|binding| binding.incarnation);
-        let published = bindings_rx
-            .borrow()
-            .get(&esi)
-            .map(|binding| binding.incarnation);
-        if expected != published {
+        // binding the runtime has since replaced is stale: a removal's
+        // undrain must not clear the reason seeded for the segment's return,
+        // and an edge on the old interface must not act on the new one.
+        if planner.bindings.get(&esi) != bindings_rx.borrow().get(&esi) {
             debug!(%esi, drained, "link drain skipped for a superseded binding");
+            // The watch can return to the original binding before our next read.
+            planner.forget(esi);
             continue;
         }
         match apply_ethernet_segment_drain_locked(
@@ -846,29 +840,33 @@ mod tests {
         }
     }
 
+    fn test_deps(probe: &crate::evpn_segment::EvpnSegmentControlProbe) -> EsLinkDrainDeps {
+        EsLinkDrainDeps {
+            apply_lock: Arc::new(tokio::sync::Mutex::new(())),
+            coordinator: Arc::new(Mutex::new(rustbgpd_evpn::EvpnRuntimeCoordinator::new(
+                Arc::new(rustbgpd_evpn::EvpnInstanceTable::new()),
+                Arc::new(rustbgpd_evpn::ip_vrf::IpVrfTable::new()),
+                vec![segment(esi(1))],
+            ))),
+            drain_state: EvpnEsDrainState::default(),
+            segment: Some(probe.control.clone()),
+            originator: None,
+            metrics: BgpMetrics::new(),
+        }
+    }
+
     fn rig(initial_bindings: EsLinkBindings, initial_carrier: CarrierMap) -> Rig {
         let (bindings_tx, bindings_rx) = watch::channel(initial_bindings);
         let (carrier_tx, carrier_rx) = watch::channel(initial_carrier);
-        let drain_state = EvpnEsDrainState::default();
         let probe = crate::evpn_segment::EvpnSegmentControlProbe::new();
-        let coordinator = Arc::new(Mutex::new(rustbgpd_evpn::EvpnRuntimeCoordinator::new(
-            Arc::new(rustbgpd_evpn::EvpnInstanceTable::new()),
-            Arc::new(rustbgpd_evpn::ip_vrf::IpVrfTable::new()),
-            vec![segment(esi(1))],
-        )));
+        let deps = test_deps(&probe);
+        let apply_lock = deps.apply_lock.clone();
+        let drain_state = deps.drain_state.clone();
         let shutdown = CancellationToken::new();
-        let apply_lock = Arc::new(tokio::sync::Mutex::new(()));
         let task = spawn(
             bindings_rx,
             CarrierFeed::Injected(carrier_rx),
-            EsLinkDrainDeps {
-                apply_lock: apply_lock.clone(),
-                coordinator,
-                drain_state: drain_state.clone(),
-                segment: Some(probe.control.clone()),
-                originator: None,
-                metrics: BgpMetrics::new(),
-            },
+            deps,
             shutdown.clone(),
         );
         Rig {
@@ -893,6 +891,58 @@ mod tests {
     async fn finish(rig: Rig) {
         rig.shutdown.cancel();
         let _ = rig.task.await;
+    }
+
+    #[tokio::test]
+    async fn skipped_link_loss_is_retried_when_the_original_binding_returns() {
+        check_skipped_action(false).await;
+    }
+
+    #[tokio::test]
+    async fn skipped_recovery_is_retried_when_the_original_binding_returns() {
+        check_skipped_action(true).await;
+    }
+
+    async fn check_skipped_action(recovering: bool) {
+        let probe = crate::evpn_segment::EvpnSegmentControlProbe::new();
+        let deps = test_deps(&probe);
+        let old = bindings(&[(1, "es0", 30)]);
+        let (tx, mut rx) = watch::channel(old.clone());
+        let mut planner = EsLinkDrainPlanner::new();
+        let now = Instant::now();
+        let down = planner.replace_bindings(old.clone(), &carrier(&[("es0", false)]), now);
+        let current = carrier(&[("es0", recovering)]);
+        let actions = if recovering {
+            apply_actions(down, &deps, &mut planner, &rx).await;
+            assert_eq!(planner.evaluate(&current, now), Vec::new());
+            planner.fire_due(now + Duration::from_secs(30))
+        } else {
+            down
+        };
+        let guard = deps.apply_lock.lock().await;
+        {
+            let pending = apply_actions(actions, &deps, &mut planner, &rx);
+            tokio::pin!(pending);
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            // publish_es_link_bindings preserves incarnation while the ESI
+            // stays present; only the interface changes.
+            tx.send_replace(bindings(&[(1, "es1", 30)]));
+            drop(guard);
+            pending.await;
+        }
+        let drained = || {
+            deps.drain_state
+                .reasons_for(esi(1))
+                .contains(&EsDrainReason::Link)
+        };
+        assert_eq!(drained(), recovering, "es0 must not change es1's drain");
+
+        // The watch coalesces both publishes. The skipped action never landed.
+        tx.send_replace(old);
+        let latest = rx.borrow_and_update().clone();
+        let actions = planner.replace_bindings(latest, &current, now + Duration::from_secs(31));
+        apply_actions(actions, &deps, &mut planner, &rx).await;
+        assert_eq!(drained(), !recovering, "es0 must reflect its carrier");
     }
 
     #[tokio::test(start_paused = true)]
