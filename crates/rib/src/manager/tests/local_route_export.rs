@@ -446,6 +446,76 @@ fn another_local_path_id_is_not_committed() {
     assert_eq!(export.reason, "not_selected");
 }
 
+#[test]
+fn explain_distinguishes_identical_local_replacements_add_path() {
+    check_pending_local_replacement(1);
+}
+
+#[test]
+fn explain_distinguishes_identical_local_replacements_per_client() {
+    check_pending_local_replacement(0);
+}
+
+fn check_pending_local_replacement(send_max: u32) {
+    let peer = PeerId::from_addr(v4(4));
+    let prefix = v4_prefix();
+    let (mut manager, _tx) = manager();
+    let mut rx = peer_up_with(
+        &mut manager,
+        peer,
+        ipv4_sendable(),
+        deferred_unicast_policy(true, false),
+        send_max,
+        64,
+        send_max == 0,
+    );
+    assert!(manager.grouped_member_of(peer).is_none());
+    inject(&mut manager, local_route(prefix, 1));
+    let _ = deferred_unicast_drain(&mut rx);
+    let writer = manager.outbound_peers[&peer].clone();
+    let occupied: Vec<_> = std::iter::from_fn(|| writer.clone().try_reserve_owned().ok()).collect();
+    withdraw(&mut manager, prefix, 1);
+    inject(&mut manager, local_route(prefix, 2));
+    assert_eq!(
+        manager.adj_ribs_out[&peer]
+            .local_export_source(&prefix, send_max)
+            .unwrap()
+            .path_id,
+        1
+    );
+
+    let explain = |manager: &mut RibManager| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+            peer,
+            prefix,
+            rd: None,
+            labeled: false,
+            source: (send_max != 0).then_some(crate::update::RouteSourceIdentity {
+                peer: LOCAL_PEER,
+                path_id: 2,
+            }),
+            reply,
+        });
+        let result = response.try_recv().unwrap().unwrap();
+        assert_eq!(result.route_path_id, Some(2));
+        assert_eq!(result.path_id, send_max);
+        result
+    };
+    let pending = explain(&mut manager);
+    assert!(!pending.already_advertised, "{pending:?}");
+    assert!(
+        pending
+            .gates
+            .iter()
+            .any(|step| step.code == "staged_announce")
+    );
+    drop(occupied);
+    manager.resync_dirty_peers_bounded();
+    let admitted = explain(&mut manager);
+    assert!(admitted.already_advertised, "{admitted:?}");
+}
+
 /// An Add-Path send peer is explained for this exact source and reports
 /// its outbound rank; export policy is a withheld reason of its own.
 #[test]
