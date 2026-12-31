@@ -184,7 +184,9 @@ class ExtractorFailsClosed(unittest.TestCase):
         log = cell / "reloadstall.log"
         lines = [line for line in log.read_text().splitlines() if not line.startswith("flap 3 first_reann_s:")]
         log.write_text("\n".join(lines) + "\n")
-        with self.assertRaisesRegex(summarize.ExtractionError, "flap metric rounds differ"):
+        with self.assertRaisesRegex(
+                summarize.ExtractionError,
+                r"expected flap_first_reannounce_p50 rounds 1\.\.3, got \[1, 2\]"):
             summarize.extract(self.tmp)
 
     def heap_leg(self, rounds, fields=None):
@@ -656,6 +658,21 @@ class ExtractorFailsClosed(unittest.TestCase):
         shutil.copytree(correct, legs / "matrix-s2-r2-openbgpd" / "openbgpd")
         self.competitor_leg(self.tmp / "matrix-bird-r1-s2")
         self.assertEqual(summarize.extract(self.tmp), expected)
+
+    def test_default_flap_rounds_are_three_when_unset(self):
+        cell = self.tmp / "matrix-bird-r1-s3"
+        shutil.copytree(V0740 / "matrix" / cell.name, cell)
+        path = cell / "provenance.json"
+        evidence = json.loads(path.read_text())
+        evidence["workload"]["inputs"].pop("FLAP_ROUNDS", None)
+        self.assertTrue(evidence["workload"]["inputs"]["FLAPSTORM"])
+        path.write_text(json.dumps(evidence))
+        log = cell / "reloadstall.log"
+        full = log.read_text()
+        self.assertEqual(self.run_main(), 0)
+        log.write_text(full.split("\nflap 2 ")[0])
+        with self.assertRaises(summarize.ExtractionError):
+            summarize.extract(self.tmp)
 
     def test_partial_rounds_do_not_make_a_finished_leg(self):
         for scenario, label, key, count in (("s2", "reload", "RELOADS", 4), ("s3", "flap", "FLAP_ROUNDS", 3)):

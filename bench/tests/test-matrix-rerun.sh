@@ -367,6 +367,7 @@ find "$tmp/interrupted/set-aside" -maxdepth 1 -type d -name 'matrix-s2-r1-bird.*
 refused manifest.txt "$tmp/run" RUNS=1
 refused manifest.txt "$tmp/run" RUSTBGPD_WORKER_THREADS=4
 refused manifest.txt "$tmp/run" DAEMONS=bird
+refused 'duplicate daemon: bird' "$tmp/dup" DAEMONS='bird bird'
 refused manifest.txt "$tmp/run" GEN_MRT=1
 refused manifest.txt "$tmp/run" RELOADSTALL_GTSM=1
 refused manifest.txt "$tmp/run" RSS_LIMIT_GIB=1000
