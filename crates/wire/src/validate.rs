@@ -45,7 +45,8 @@ impl ErrorDisposition {
 /// (RFC 6793 §6), as are `BFD_DISCRIMINATOR`, `NHC`, `PREFIX_SID`, and
 /// `BIER`. Optional/Transitive class conflicts are upgraded separately to
 /// treat-as-withdraw per RFC 7606 §3(c); Partial-only `ORIGINATOR_ID` /
-/// `CLUSTER_LIST` errors retain the neighbor-specific disposition above.
+/// `CLUSTER_LIST` errors retain the neighbor-specific disposition above, and a
+/// Partial-only `BGP_LS` conflict retains attribute-discard (RFC 9552 §8.2.2).
 /// Everything else — including `AS_PATH` (§7.2) — is treat-as-withdraw.
 #[must_use]
 pub fn malformed_attr_disposition(type_code: u8, is_ibgp: bool) -> ErrorDisposition {
