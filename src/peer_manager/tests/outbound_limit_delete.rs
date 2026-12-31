@@ -58,6 +58,17 @@ async fn started() -> (PeerManager, mpsc::Sender<RibUpdate>) {
     (mgr, rib_tx)
 }
 
+#[tokio::test]
+async fn first_learned_endpoint_is_capped_before_the_static_roster_starts() {
+    let config = load_test_config(CONFIG);
+    let (tx, rx) = mpsc::channel(64);
+    let (_queries, query_rx) = mpsc::channel(4);
+    let rib = RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
+    let task = crate::start_rib(rib, &tx, &config).await.unwrap();
+    assert_eq!(limits(&tx, LEARNED, Some("swp1"), None).await, [2]);
+    task.abort();
+}
+
 /// The outbound maxima that a new session at this endpoint gets.
 async fn limits(
     rib: &mpsc::Sender<RibUpdate>,

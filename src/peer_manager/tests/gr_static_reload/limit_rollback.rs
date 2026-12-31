@@ -29,6 +29,53 @@ export_policy_chain = ["pass"]
 max_prefixes_out_ipv4_unicast = 1
 "#;
 
+#[tokio::test]
+async fn first_receiver_is_capped_before_roster_completion() {
+    let initial = load_test_config(
+        &BASE
+            .replace("127.0.0.7", "127.0.0.8")
+            .replace("65002", "65003"),
+    );
+    let (tx, rx) = mpsc::channel(64);
+    let (_queries, query_rx) = mpsc::channel(4);
+    let rib = RibManager::new(rx, query_rx, None, None, BgpMetrics::new()).with_local_as(65001);
+    let task = crate::start_rib(rib, &tx, &initial).await.unwrap();
+    let mut mgr = test_peer_manager();
+    mgr.rib_tx = tx.clone();
+    mgr.add_peer(make_config(OBSERVER, OBSERVER_ASN))
+        .await
+        .unwrap();
+    mgr.add_peer(make_config(SOURCE, SOURCE_ASN)).await.unwrap();
+    let mut open = graceful_open(OBSERVER_ASN);
+    open.bgp_identifier = Ipv4Addr::new(10, 0, 0, 3);
+    let (mut client, _) = establish_peer_with(&mut mgr, OBSERVER, open).await;
+    let (mut source, _) = establish_source_with(&mut mgr, graceful_open(SOURCE_ASN)).await;
+    let receiver = mgr.rib_peer_of(&key(OBSERVER));
+    send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
+    read_prefix(&mut client, &mut BytesMut::new(), prefix()).await;
+    for (count, net) in [(2, [203, 0, 113, 0]), (3, [192, 0, 2, 0])] {
+        send_bgp_message(&mut source, &peer_update(net, None)).await;
+        await_loc_rib_count(&tx, count).await;
+        assert_eq!(advertised_count(&tx, receiver).await, 1);
+        let (reply, state) = oneshot::channel();
+        tx.send(RibUpdate::QueryPeerOutboundState {
+            peer: receiver,
+            reply,
+        })
+        .await
+        .unwrap();
+        let row = state
+            .await
+            .unwrap()
+            .outbound_prefix_limits
+            .into_iter()
+            .find(|r| r.family == "ipv4_unicast")
+            .unwrap();
+        assert_eq!((row.limit, row.usage, row.blocking), (Some(1), 1, true));
+    }
+    task.abort();
+}
+
 async fn read_prefix(socket: &mut TcpStream, buf: &mut BytesMut, expected: Prefix) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

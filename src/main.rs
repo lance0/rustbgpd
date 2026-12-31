@@ -829,6 +829,21 @@ struct BmpRuntime {
     client_handles: Vec<JoinHandle<()>>,
 }
 
+/// Discovery can register a peer before the configured roster starts.
+/// Install outbound limits before handing the RIB to either producer.
+async fn start_rib(
+    rib: RibManager,
+    tx: &mpsc::Sender<RibUpdate>,
+    config: &Config,
+) -> Result<JoinHandle<()>, String> {
+    let task = tokio::spawn(rib.run());
+    if let Err(error) = reload::apply_outbound_prefix_limits(tx, config).await {
+        task.abort();
+        return Err(error);
+    }
+    Ok(task)
+}
+
 async fn await_bmp_client_shutdown(mut client_handles: Vec<JoinHandle<()>>, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     for index in 0..client_handles.len() {
@@ -5924,7 +5939,13 @@ async fn run<T>(
     if let Some((tx, loss)) = bmp_loc_rib_tx {
         rib_manager = rib_manager.with_bmp_tx(tx).with_bmp_loc_rib_loss(loss);
     }
-    let mut rib_handle = tokio::spawn(rib_manager.run());
+    let mut rib_handle = match start_rib(rib_manager, &rib_tx, &config).await {
+        Ok(task) => task,
+        Err(error) => {
+            error!(%error, "failed to install configured outbound prefix maxima — exiting");
+            exit_after_logs(1);
+        }
+    };
     // ADR-0141 lease expiry. It holds a RIB sender, so teardown cancels and
     // joins it explicitly; an unexpected exit would leave owned injected
     // state permanent, so it is supervised like the RIB.
@@ -7371,16 +7392,6 @@ async fn run<T>(
             .await
             .expect("await roster release");
         initial_roster_hold = Some(stream);
-    }
-
-    // ADR-0113: install the configured outbound prefix maxima before the
-    // first session can register, so a limited peer admits its initial feed
-    // up to the cap instead of flooding and only then discovering it is over
-    // one. No peer is registered yet, so the preflight cannot fail.
-    if !initial_peer_boot_failed
-        && let Err(error) = reload::apply_outbound_prefix_limits(&rib_tx, &config).await
-    {
-        error!(error = %error, "failed to install configured outbound prefix maxima");
     }
 
     // Add initial peers from config via PeerManager

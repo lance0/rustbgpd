@@ -1316,7 +1316,7 @@ fn rib_manager_panic_drains_established_peer_and_exits_nonzero() {
 fn rib_supervision_is_fail_stop_and_uses_common_peer_teardown() {
     let source = include_str!("../src/main.rs");
     let retained = source
-        .find("let mut rib_handle = tokio::spawn(rib_manager.run());")
+        .find("let mut rib_handle = match start_rib(rib_manager, &rib_tx, &config).await {")
         .expect("RIB JoinHandle must be retained");
     let arm = source
         .find("result = &mut rib_handle => {")
