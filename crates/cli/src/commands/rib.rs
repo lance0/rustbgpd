@@ -3442,7 +3442,10 @@ pub async fn add_route(
     let response = mutation_rpc(
         "AddPath",
         MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp rib --prefix {prefix}`"),
+        &format!(
+            "`rbgp rib received 0.0.0.0 --prefix {prefix}` (check path ID {})",
+            opts.path_id.unwrap_or(0)
+        ),
         client.add_path(AddPathRequest {
             prefix: addr,
             prefix_length: len,
@@ -3488,7 +3491,10 @@ pub async fn delete_route(
     let response = mutation_rpc(
         "DeletePath",
         MUTATION_RPC_TIMEOUT,
-        &format!("`rbgp rib --prefix {prefix}`"),
+        &format!(
+            "`rbgp rib received 0.0.0.0 --prefix {prefix}` (check path ID {})",
+            path_id.unwrap_or(0)
+        ),
         client.delete_path(DeletePathRequest {
             prefix: addr,
             prefix_length: len,
