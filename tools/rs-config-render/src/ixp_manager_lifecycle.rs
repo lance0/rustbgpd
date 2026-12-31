@@ -108,7 +108,7 @@ mod unix {
     use std::io::{self, Read, Write};
     use std::net::IpAddr;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -676,6 +676,12 @@ mod unix {
     }
 
     fn outside_state(candidate: &Path, state: &Path) -> bool {
+        if candidate
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            return false;
+        }
         let Ok(state) = fs::canonicalize(state) else {
             return false;
         };

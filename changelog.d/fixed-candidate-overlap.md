@@ -1,4 +1,4 @@
 ### Fixed
 
-- An overlapping lifecycle candidate path no longer leaves extra files in the live
-  generation after a refusal.
+- IXP Manager lifecycle refuses candidate paths that overlap live state or contain `..`
+  before writing any files.
