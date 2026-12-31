@@ -624,8 +624,8 @@ fn stream_fixture(requests: &[crate::gnmi::SubscribeRequest]) -> Option<StreamFi
                     Duration::from_secs(1)
                 };
                 if subscription_renders_fixture(list, subscription) {
-                    fixture.note_deadline(deadline);
                     if !subscription.suppress_redundant {
+                        fixture.note_deadline(deadline);
                         fixture.expected_sample_deadline =
                             Some(match fixture.expected_sample_deadline {
                                 Some(existing) => existing.min(deadline),
@@ -1219,11 +1219,22 @@ mod tests {
         let mut subscription =
             subscription(neighbor_state_path("192.0.2.10"), SubscriptionMode::Sample);
         subscription.suppress_redundant = true;
-        subscription.heartbeat_interval = 1_000_000_000;
-        let fixture = stream_fixture(&[stream_request(vec![subscription])]).expect("fixture");
+        subscription.heartbeat_interval = 3_000_000_000;
+        let request = stream_request(vec![subscription]);
+        let fixture = stream_fixture(std::slice::from_ref(&request)).expect("fixture");
+        assert_eq!(
+            fixture.earliest_deadline,
+            Some(Duration::from_secs(3)),
+            "a suppressing sample is driven by its heartbeat"
+        );
         assert_eq!(
             fixture.expected_sample_deadline,
-            Some(Duration::from_secs(1))
+            Some(Duration::from_secs(3))
+        );
+        let result = gnmi_subscribe_sequence(&[request], false);
+        assert!(
+            result.is_ok(),
+            "suppressing sample missed its heartbeat: {result:?}"
         );
     }
 
