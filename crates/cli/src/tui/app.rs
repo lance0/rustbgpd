@@ -603,6 +603,12 @@ impl App {
             KeyCode::Tab if editor.mode == EditorMode::Filter => editor.longer = !editor.longer,
             KeyCode::Enter => match editor.parse(self.rib_family) {
                 Err(error) => editor.error = Some(error),
+                Ok(_)
+                    if editor.mode == EditorMode::Explain
+                        && matches!(self.rib_page, Some(RibPageState::Loading)) =>
+                {
+                    editor.error = None;
+                }
                 Ok(parsed) => {
                     let mode = editor.mode;
                     let longer = editor.longer;
@@ -2476,10 +2482,20 @@ mod tests {
     fn explorer_explain_uses_typed_prefix_and_enter_only_on_best() {
         let mut app = App::new();
         let first = open_rib(&mut app);
+        app.on_key(key(KeyCode::Char('e')));
+        type_text(&mut app, "198.51.100.0/22");
+        app.on_key(key(KeyCode::Enter));
+        let editor = app.rib_editor.as_ref().unwrap();
+        assert_eq!(editor.input, "198.51.100.0/22");
+        assert!(app.take_rib_intent().is_none());
         app.on_rib_result(RibQueryResult {
             identity: first,
             result: Ok(RibQueryResponse::Page(page("203.0.113.0", ""))),
         });
+        let editor = app.rib_editor.as_ref().unwrap();
+        assert_eq!(editor.input, "198.51.100.0/22");
+        assert!(editor.error.is_none());
+        app.on_key(key(KeyCode::Esc));
 
         app.on_key(key(KeyCode::Char('e')));
         let editor = app.rib_editor.as_ref().unwrap();

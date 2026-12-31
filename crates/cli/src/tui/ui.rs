@@ -1015,7 +1015,7 @@ fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) 
     f.render_widget(keys, keys_area);
 
     if let Some(editor) = app.rib_editor.as_ref() {
-        draw_prefix_editor(f, editor, app.rib_family, peer, theme);
+        draw_prefix_editor(f, editor, app, peer, theme);
     }
 }
 
@@ -1027,13 +1027,7 @@ fn rejected_cell(value: &str) -> String {
     }
 }
 
-fn draw_prefix_editor(
-    f: &mut Frame,
-    editor: &PrefixEditor,
-    family: RibFamily,
-    peer: &str,
-    theme: &Theme,
-) {
+fn draw_prefix_editor(f: &mut Frame, editor: &PrefixEditor, app: &App, peer: &str, theme: &Theme) {
     let dim = Style::default().fg(theme.text_dim);
     let text = Style::default().fg(theme.text);
     let (before, after) = editor.input.split_at(editor.cursor);
@@ -1056,6 +1050,7 @@ fn draw_prefix_editor(
             dim,
         ),
     };
+    let family = app.rib_family;
     let example = match family {
         RibFamily::Ipv4Unicast => "203.0.113.0/24",
         RibFamily::Ipv6Unicast => "2001:db8::/32",
@@ -1069,6 +1064,9 @@ fn draw_prefix_editor(
     };
     let hint = match editor.mode {
         EditorMode::Filter => "Enter apply (empty clears) | Esc cancel",
+        EditorMode::Explain if matches!(app.rib_page, Some(RibPageState::Loading)) => {
+            "Page loading; press Enter when ready | Esc cancel"
+        }
         EditorMode::Explain => "Enter explain | Esc cancel",
     };
     let content = wrapped(vec![
@@ -2475,6 +2473,10 @@ mod tests {
         assert!(rendered.contains("Explain prefix to 198.51.100.1"));
         assert!(rendered.contains("enter a prefix"));
         assert!(rendered.contains("Enter explain"));
+        app.rib_page = Some(RibPageState::Loading);
+        assert!(rendered_app(&mut app, 120, 12).contains("Page loading; press Enter"));
+        app.rib_page = Some(RibPageState::Error("failed".into()));
+        assert!(rendered_app(&mut app, 120, 12).contains("Enter explain"));
         let _ = rendered_app(&mut app, 1, 1);
     }
 
