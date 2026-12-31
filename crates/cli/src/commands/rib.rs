@@ -6708,6 +6708,34 @@ mod tests {
         assert_eq!(rejected.peer_address, "fe80::3%eth2");
     }
 
+    #[tokio::test]
+    async fn rejected_note_looks_up_the_scoped_peer() {
+        use rustbgpd_api::proto::{NeighborConfig, NeighborState};
+
+        let server = spawn_mock_server(None).await;
+        *server.state.neighbor_state_response.lock().await = Some(NeighborState {
+            config: Some(NeighborConfig {
+                address: "fe80::1".into(),
+                interface: "eth0".into(),
+                ..Default::default()
+            }),
+            rejected_routes_retained: Some(3),
+            ..Default::default()
+        });
+        let connection = connect(&server.addr, None).await.unwrap();
+        let note = rejected_note(connection, "fe80::1%eth0").await.unwrap();
+        assert!(note.contains("rbgp rib received fe80::1%eth0 --rejected"));
+        let lookup = server
+            .state
+            .last_get_neighbor_state
+            .lock()
+            .await
+            .take()
+            .unwrap();
+        assert_eq!(lookup.address, "fe80::1");
+        assert_eq!(lookup.interface, "eth0");
+    }
+
     /// `rbgp rib received` follows `next_page_token` until the listing
     /// completes — no silent truncation at the server's page size.
     #[tokio::test]
