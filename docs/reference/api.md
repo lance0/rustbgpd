@@ -614,7 +614,7 @@ bare address plus the request's structured interface field where it has one
 | `fe80::1%eth0`, or `fe80::1` with interface `eth0` | Selects the neighbor on `eth0` |
 | `fe80::1` with no interface | `INVALID_ARGUMENT`; the message names the scoped neighbors configured on that address |
 | `192.0.2.1%eth0`, `2001:db8::1%eth0`, or a numbered address with an interface | `INVALID_ARGUMENT`: a scope is valid only on a link-local address |
-| `fe80::1%`, a name that is not a Linux interface name, or `fe80::1%eth0` with interface `eth1` | `INVALID_ARGUMENT` |
+| `fe80::1%`, a name over 15 bytes, `.`/`..`, a name containing `/`, whitespace or control, or `fe80::1%eth0` with interface `eth1` | `INVALID_ARGUMENT` |
 | `fe80::1%eth1` when the configured neighbor on `fe80::1` uses `eth0` | `NOT_FOUND`, naming the configured scope |
 
 A bare link-local selector is refused however many neighbors use the address,
