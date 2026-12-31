@@ -356,6 +356,54 @@ async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn family_split_prefix_and_longer_reach_peer_views() {
+    let server = test_support::spawn_mock_server(None).await;
+    for (family, view) in [("vpn", "received"), ("labeled", "advertised")] {
+        let missing = run(
+            &server.addr,
+            &["rib", family, view, "192.0.2.1", "--longer"],
+        );
+        assert_eq!(missing.status.code(), Some(64), "{missing:?}");
+        let out = run(
+            &server.addr,
+            &[
+                "rib",
+                family,
+                "--prefix",
+                "10.0.0.0/8",
+                view,
+                "192.0.2.1",
+                "--longer",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+    }
+    let vpn = server
+        .state
+        .last_list_vpn_page
+        .lock()
+        .await
+        .clone()
+        .unwrap();
+    let labeled = server
+        .state
+        .last_list_labeled_page
+        .lock()
+        .await
+        .clone()
+        .unwrap();
+    assert!(vpn.longer_prefixes && labeled.longer_prefixes);
+    assert_eq!(
+        (vpn.prefix_filter.as_str(), vpn.prefix_filter_length),
+        ("10.0.0.0", 8)
+    );
+    assert_eq!(
+        (labeled.prefix_filter.as_str(), labeled.prefix_filter_length),
+        ("10.0.0.0", 8)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn family_best_pages_send_source_filters_and_typed_exact_or_longer_prefixes() {
     let server = test_support::spawn_mock_server(None).await;
     for (family, selector, afi_safi, prefix, address, length) in [

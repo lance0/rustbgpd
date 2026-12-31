@@ -2080,13 +2080,7 @@ enum RibAction {
         #[arg(id = "family_view_prefix", long = "prefix", global = true, value_parser = commands::evpn::parse_exact_prefix)]
         prefix: Option<String>,
         /// Include more specific prefixes matching --prefix.
-        #[arg(
-            id = "family_view_longer",
-            short = 'l',
-            long = "longer",
-            global = true,
-            requires = "family_view_prefix"
-        )]
+        #[arg(id = "family_view_longer", short = 'l', long = "longer", global = true)]
         longer: bool,
         /// Exact Route Distinguisher (text or 0x plus 16 raw hex digits).
         #[arg(long, global = true, value_parser = commands::evpn::parse_page_rd)]
@@ -2110,13 +2104,7 @@ enum RibAction {
         #[arg(id = "family_view_prefix", long = "prefix", global = true, value_parser = commands::evpn::parse_exact_prefix)]
         prefix: Option<String>,
         /// Include more specific prefixes matching --prefix.
-        #[arg(
-            id = "family_view_longer",
-            short = 'l',
-            long = "longer",
-            global = true,
-            requires = "family_view_prefix"
-        )]
+        #[arg(id = "family_view_longer", short = 'l', long = "longer", global = true)]
         longer: bool,
     },
     /// Show RT-Constrain routes (RFC 4684, single IPv4 family)
@@ -3936,6 +3924,28 @@ fn parse_cli(binary_name: &'static str) -> Cli {
                 return Err(command.error(
                     clap::error::ErrorKind::ArgumentConflict,
                     "--wide applies only to the neighbor list",
+                ));
+            }
+            if let Command::Rib {
+                action:
+                    Some(
+                        RibAction::Vpn {
+                            longer: true,
+                            prefix: None,
+                            ..
+                        }
+                        | RibAction::Labeled {
+                            longer: true,
+                            prefix: None,
+                            ..
+                        },
+                    ),
+                ..
+            } = &cli.command
+            {
+                return Err(command.error(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "--longer requires --prefix",
                 ));
             }
             // The address precedes the action, so clap cannot require it for
