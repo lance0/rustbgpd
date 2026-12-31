@@ -1046,6 +1046,108 @@ async fn compensated_generation_batches_the_remainder_pair_in_both_directions() 
     relay.await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transaction_projects_bound_interface_policy() {
+    Box::pin(project_live_export(
+        r#"[[neighbors]]
+interface = "swp1"
+remote_asn = 65030
+families = ["ipv6_unicast"]
+export_policy_chain = ["f"]"#,
+        Afi::Ipv6,
+        |h| h.add_bound_interface_only("swp1", "fe80::1", 7),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn transaction_projects_dynamic_member_policy() {
+    Box::pin(project_live_export(
+        r#"[peer_groups.edge]
+families = ["ipv4_unicast"]
+export_policy_chain = ["f"]
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "edge"
+remote_asn = 65030"#,
+        Afi::Ipv4,
+        |h| h.add_dynamic("10.9.0.7", "edge", true),
+    ))
+    .await;
+}
+
+async fn project_live_export(
+    member: &str,
+    family: Afi,
+    add: impl FnOnce(&mut GenerationHarness) -> PeerKey,
+) {
+    let current = load_test_config(&format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy.definitions.f]
+default_action = "permit"
+{member}
+"#
+    ));
+    let mut h = GenerationHarness::new(&current);
+    let key = add(&mut h);
+    let (tx, rx) = mpsc::channel(16);
+    h.rib.abort();
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, mpsc::channel(1).1, None, None, h.mgr.metrics.clone())
+            .run(),
+    );
+    h.mgr.rib_tx = tx;
+    let endpoint = rustbgpd_rib::PeerEndpoint::new(key.address, key.interface.as_deref());
+    let id = PeerId::allocate(endpoint.clone());
+    let p = &h.mgr.peers[&key];
+    let (mut up, _out) = generation_peer_up(id, p.session_id(), p.export_policy.clone());
+    if let RibUpdate::PeerUp {
+        peer_asn,
+        sendable_families,
+        ..
+    } = &mut up
+    {
+        *peer_asn = p.remote_asn;
+        *sendable_families = vec![(family, Safi::Unicast)];
+    }
+    h.mgr.rib_tx.send(up).await.unwrap();
+    let prior = toml::to_string_pretty(&current).unwrap();
+    let same = h
+        .mgr
+        .plan_config_transaction(&prior, None, true)
+        .await
+        .unwrap();
+    let plan = h
+        .mgr
+        .plan_config_transaction(&prior.replace("permit", "deny"), None, true)
+        .await
+        .unwrap();
+    rib.abort();
+    let _ = rib.await;
+    h.shutdown().await;
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+    );
+    let impact = plan.update_group_impact;
+    assert_eq!(impact.entries.len(), 1);
+    let row = &impact.entries[0];
+    assert_eq!(row.peer, endpoint);
+    assert_eq!((row.afi, row.safi), (family as u16, 1));
+    assert_eq!(row.transition, "regroup");
+    assert!(row.local_resync && !row.remote_route_refresh);
+    assert_eq!(impact.rollup.affected_peers, 1);
+    assert_eq!(impact.rollup.local_resyncs, 1);
+    assert_eq!(impact.rollup.projected_shared_groups, 1);
+    assert_eq!(same.update_group_impact.rollup.no_op, 1);
+}
+
 /// One `PeerUp` for `peer` as its session registers it: on `export_policy`,
 /// sending IPv4 unicast.
 fn generation_peer_up(

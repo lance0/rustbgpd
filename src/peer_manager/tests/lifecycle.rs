@@ -886,6 +886,7 @@ fn update_group_plan_keeps_same_address_neighbors_apart() {
             &pair("route_reflector_client = true"),
             snapshot,
             &std::collections::BTreeSet::new(),
+            &[],
         )
         .unwrap();
 
