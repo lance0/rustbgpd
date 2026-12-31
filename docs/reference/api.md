@@ -3134,9 +3134,9 @@ completes`. The conditions include:
 Otherwise both RPCs answer a grouped peer that retains a regroup baseline from
 that baseline. The refusal is transient and clears when the peer's next resync
 is admitted, so retry after its queue drains or a new session registers.
-`ListVpnRibRoutes` with `view = ADVERTISED` refuses in the same way while VPN
-withdrawals are owed. VPN and labeled-unicast explain do not apply the
-owed-withdrawals refusal.
+`ListVpnRibRoutes` with `view = ADVERTISED` and VPN explain refuse in the same
+way while VPN withdrawals are owed, and while a grouped peer retains a regroup
+baseline. Labeled-unicast explain does not apply the owed-withdrawals refusal.
 
 Best-path explain is also available via `ExplainBestPath` RPC — it returns all
 candidates for a prefix with the decisive comparison reason for each. Set

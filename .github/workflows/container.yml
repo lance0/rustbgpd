@@ -53,8 +53,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Tests read no tags or history; git use is ls-files or temp-repo fixtures.
-          fetch-depth: 1
+          # The M104 contract test checks that a historic commit is an ancestor.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (stable)
         with:
           toolchain: stable
