@@ -4943,10 +4943,18 @@ fn mixed_precedence_counts_the_full_left_subtree() {
         let products = " * 1".repeat(n);
         let clauses = " && route.med == 0".repeat(n);
         let nested = " + 1".repeat(n - 1);
+        let bangs = "!".repeat(n);
         for body in [
             format!("set med 1{products} + 1"),
             format!("if route.med == 0{clauses} || route.med == 1 {{ accept }}"),
             format!("set med (1{nested}) + 1 + 1"),
+            format!("if {bangs}route.med == 0 + 1 {{ accept }}"),
+            format!("if {bangs}route.med == (0 + 1) {{ accept }}"),
+            format!("if {bangs}route.med == min(1, 2) {{ accept }}"),
+            format!("if {bangs}route.med + 1 == 2 {{ accept }}"),
+            format!("if {bangs}min(1, 2) == 0 + 1 {{ accept }}"),
+            format!("let n = 1; if {bangs}n == 0 + 1 {{ accept }}"),
+            format!("let n = 1; if {bangs}n + 1 == 0 {{ accept }}"),
         ] {
             let source = format!("policy p {{ term t {{ {body} }} }}");
             let result = RpolFile::parse(&source);
