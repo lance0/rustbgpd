@@ -4257,7 +4257,9 @@ async fn invalid_body_next_hop_notification_carries_the_received_attribute() {
     let attrs = [
         0x40, 1, 1, 0, // ORIGIN
         0x40, 2, 6, 2, 1, 0, 0, 0xFD, 0xEA, // AS_PATH
-        0x40, 3, 4, 0, 0, 0, 0, // NEXT_HOP 0.0.0.0
+        // Extended-length NEXT_HOP 0.0.0.0: the received header differs from
+        // the canonical attribute a validator would synthesize.
+        0x50, 3, 0, 4, 0, 0, 0, 0,
     ];
     session
         .process_update(rfc7606_update(attrs.to_vec(), &[]))
