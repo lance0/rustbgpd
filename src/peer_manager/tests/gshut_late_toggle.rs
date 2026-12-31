@@ -416,6 +416,54 @@ async fn peer_handshake(stream: &mut TcpStream, buf: &mut BytesMut) {
     send_bgp_message(stream, &Message::Keepalive).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sequential_replacement_drains_the_first_announcement_before_replay() {
+    use rustbgpd_api::peer_types::PeerReconcileAuthority;
+    use std::num::NonZeroU8;
+    let (tx, rx) = mpsc::channel(64);
+    let rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, mpsc::channel(4).1, None, None, BgpMetrics::new()).run(),
+    );
+    let mut mgr = test_mgr(tx.clone());
+    let mut changed = vec![
+        make_config(PEER_ADDR, PEER_ASN),
+        make_config("127.0.0.2".parse().unwrap(), PEER_ASN),
+    ];
+    for cfg in &mut changed {
+        cfg.ttl_security_hops = Some(NonZeroU8::MIN);
+        mgr.add_peer(cfg.clone()).await.unwrap();
+        cfg.ttl_security_hops = NonZeroU8::new(2);
+    }
+    mgr.set_graceful_shutdown(Some(key(PEER_ADDR)), true)
+        .await
+        .unwrap();
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    inject_ipv4(&tx, prefix).await;
+    let listener = TcpListener::bind((PEER_ADDR, 0)).await.unwrap();
+    listener.set_ttl(255).unwrap();
+    let (resume, paused) = oneshot::channel();
+    mgr.replacement_probe = Some((listener.local_addr().unwrap(), paused));
+    let observe = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        peer_handshake(&mut stream, &mut buf).await;
+        let seen = read_updates_until(&mut stream, &mut buf, prefix).await;
+        assert_eq!(seen, vec![(prefix, true)]);
+        resume.send(()).unwrap();
+        stream
+    };
+    let (outcome, _stream) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(mgr.reconcile_peers(vec![], vec![], changed), observe)
+    })
+    .await
+    .expect("replacement connects and advertises before replay");
+    assert_eq!(outcome.failures.len(), 0, "{:?}", outcome.failures);
+    assert_eq!(outcome.authority, PeerReconcileAuthority::Known);
+    assert_eq!(outcome.effects.len(), 2);
+    rib.abort();
+}
+
 async fn run_reconnect_case(
     initial: bool,
     target: bool,

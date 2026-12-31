@@ -1201,11 +1201,15 @@ pub struct PeerManager {
     inject_reconfigure_failures: std::collections::BTreeMap<PeerKey, u32>,
     #[cfg(test)]
     dataset_generations_at_peer_construction: Option<Vec<(PeerKey, String, u64)>>,
+    #[cfg(test)]
+    replacement_probe: Option<(SocketAddr, tokio::sync::oneshot::Receiver<()>)>,
     /// Fail the next new session's start, as a session that exits before it
     /// accepts the command does. A session provisioned without a start
     /// leaves it armed.
     #[cfg(test)]
     fail_next_peer_start: bool,
+    #[cfg(test)]
+    drain_at_spawn: Option<bool>,
     /// The same deterministic fault injection for the in-place applier
     /// (`hot_update_peer_in_place`), so the peer-group hot path's
     /// mid-cohort failure and rollback contract can be exercised.
@@ -2535,7 +2539,11 @@ impl PeerManager {
             #[cfg(test)]
             dataset_generations_at_peer_construction: None,
             #[cfg(test)]
+            replacement_probe: None,
+            #[cfg(test)]
             fail_next_peer_start: false,
+            #[cfg(test)]
+            drain_at_spawn: None,
             #[cfg(test)]
             inject_hot_update_failures: std::collections::BTreeMap::new(),
             #[cfg(test)]

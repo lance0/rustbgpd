@@ -3478,7 +3478,7 @@ impl PeerManager {
                 "the previous binding's BFD removal is not yet confirmed".into(),
             ));
         }
-        let (neighbor, config) = self.bound_peer_config(name, endpoint)?;
+        let (neighbor, mut config) = self.bound_peer_config(name, endpoint)?;
         let key = PeerKey::new(IpAddr::V6(endpoint.address), Some(name.to_owned()));
         let bfd = crate::bfd_runtime::bound_session_params(
             &self.current_config,
@@ -3549,6 +3549,7 @@ impl PeerManager {
         // keeps the new peer down until its restart deadline or an enable.
         let held = self.port_mut(name).held.take();
         let graceful_shutdown = std::mem::take(&mut self.port_mut(name).graceful_shutdown);
+        config.restore_graceful_shutdown = graceful_shutdown;
         let enabled = enabled_at_next_bind(held.as_ref(), config.admin_down.is_some());
         let mut carried_latch = false;
         if let Some(latch) = held.as_ref().and_then(|held| held.latch.clone()) {
