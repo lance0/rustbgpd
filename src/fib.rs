@@ -356,6 +356,12 @@ pub(crate) struct FibRoute {
     pub path_id: u32,
 }
 
+impl FibRoute {
+    fn same_owned_row(&self, other: &Self) -> bool {
+        self == other && self.target.primary_next_hop() == other.target.primary_next_hop()
+    }
+}
+
 /// Kernel forwarding value for a route row.
 ///
 /// Holds one or more equal-cost next-hops. The set is always canonically
@@ -1690,7 +1696,7 @@ pub(crate) fn compute_fib_diff(
                 // changed. Refresh owned state with a no-kernel-op
                 // metadata refresh so `ListFibRoutes` does not
                 // report stale provenance.
-                if *owned_route != *desired {
+                if !owned_route.same_owned_row(desired) {
                     plan.ops.push(FibOp::Adopt(desired.clone()));
                 }
             }
@@ -1718,12 +1724,10 @@ fn push_owned_route_drifted(plan: &mut FibPlan, route: &FibRoute) {
 /// the whole `FibOwnedState`.
 pub(crate) fn record_fib_success(owned: &mut FibOwnedState, op: &FibOp) -> bool {
     match op {
-        FibOp::Add(route) | FibOp::Adopt(route) => {
-            owned.routes.insert(route.key, route.clone()).as_ref() != Some(route)
-        }
-        FibOp::Replace { desired, .. } => {
-            owned.routes.insert(desired.key, desired.clone()).as_ref() != Some(desired)
-        }
+        FibOp::Add(route) | FibOp::Adopt(route) | FibOp::Replace { desired: route, .. } => owned
+            .routes
+            .insert(route.key, route.clone())
+            .is_none_or(|previous| !previous.same_owned_row(route)),
         FibOp::Remove(route) => owned.routes.remove(&route.key).is_some(),
         FibOp::Forget(key) => owned.routes.remove(key).is_some(),
     }
@@ -3729,7 +3733,7 @@ mod tests {
             &["203.0.113.1"],
         );
 
-        let intent = project_fib_intent(&[table], &[candidate]);
+        let intent = project_fib_intent(std::slice::from_ref(&table), &[candidate]);
 
         let projected = intent.routes.values().next().unwrap();
         assert_eq!(
@@ -3737,6 +3741,30 @@ mod tests {
             vec![ip("203.0.113.1"), ip("203.0.113.5")]
         );
         assert_eq!(projected.target.primary(), ip("203.0.113.5"));
+
+        let key = projected.key;
+        let mut kernel = FibKernelSnapshot::default();
+        kernel.routes.insert(
+            key,
+            FibKernelRoute {
+                target: projected.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let mut owned = FibOwnedState {
+            routes: intent.routes,
+            ..Default::default()
+        };
+        let swapped = multipath_candidate(
+            route(key.prefix, ip("203.0.113.1"), RouteOrigin::Ebgp, 0),
+            &["203.0.113.5"],
+        );
+        let desired = project_fib_intent(&[table], &[swapped]);
+        let plan = compute_fib_diff(&desired, &owned, &kernel);
+        assert!(matches!(plan.ops.as_slice(), [FibOp::Adopt(_)]));
+        assert!(record_fib_success(&mut owned, &plan.ops[0]));
+        assert_eq!(owned.routes[&key].target.primary(), ip("203.0.113.1"));
+        assert_eq!(compute_fib_diff(&desired, &owned, &kernel).ops, []);
     }
 
     #[test]
