@@ -1065,11 +1065,11 @@ mod tests {
             attrs.extend(attr(attr_type::NEXT_HOP, &[192, 0, 2, 1]));
             let payload = rib_payload(8, &[10], &[(None, attrs)]);
             let dump = write_dump(&mrt_record(2, &payload));
-            let result = run(&opts(dump.path(), "adj-rib-out-capture"));
-            let err = result.as_ref().unwrap_err();
+            let opts = opts(dump.path(), "adj-rib-out-capture");
+            let err = run(&opts).unwrap_err();
             assert!(err.contains(reason), "{err}");
             let mut output = Vec::new();
-            assert_eq!(emit_mrt_snapshot(result, &mut output), EXIT_REFUSED);
+            assert_eq!(from_mrt_to(&opts, &mut output), EXIT_REFUSED);
             assert_eq!(output, b"");
         }
     }
