@@ -1574,6 +1574,64 @@ async fn runtime_model_esi_change_preserves_duplicate_mac_quarantine() {
 }
 
 #[tokio::test]
+async fn runtime_model_redefine_vlan_waits_for_new_local_hosts() {
+    let binding = |vid| {
+        instance_table_with(
+            local_instance(100)
+                .with_bridge_vlan(Some(rustbgpd_evpn::BridgeVlan::new(vid).unwrap())),
+        )
+    };
+    let instances = binding(10);
+    let (rib_tx, rib_rx) = mpsc::channel(16);
+    let (log, _responder) = rib_capture_responder(rib_rx);
+    let mut state = originator_state(&instances);
+    let mut runtime = originator_runtime_for_test(
+        instances,
+        rib_tx,
+        BgpMetrics::new(),
+        OriginatedLocalMacCounts::default(),
+        Arc::new(BTreeMap::new()),
+    );
+    for obs in [
+        LocalMacObservation::IpAdded {
+            vni: vni(100),
+            mac: mac(0xAA),
+            ip: ipa("192.0.2.10"),
+        },
+        LocalMacObservation::Learned {
+            vni: vni(100),
+            mac: mac(0xAA),
+            ifindex: 10,
+        },
+    ] {
+        observe_test(
+            obs,
+            &mut state,
+            &runtime.instances,
+            &runtime.rib_tx,
+            &runtime.metrics,
+            &runtime.originated_local_mac_counts,
+        )
+        .await;
+    }
+    apply_runtime_model(
+        Arc::new(OriginatorRuntimeModel {
+            instances: binding(30),
+            vni_to_esi: Arc::new(BTreeMap::new()),
+            drained_esis: Arc::new(BTreeSet::new()),
+        }),
+        &mut state,
+        &mut runtime,
+    )
+    .await;
+    let key = macip_key_with(100, 0xAA, Some("192.0.2.10"));
+    assert_eq!(
+        *log.lock().await,
+        vec![RibAction::Inject(key), RibAction::Withdraw(key)]
+    );
+}
+
+#[tokio::test]
 async fn runtime_model_redefine_clears_duplicate_mac_quarantine_and_replays() {
     // A redefine that disables suppression (delete-old + add-new) must drop
     // the duplicate-MAC quarantine/detector state and let the local MAC

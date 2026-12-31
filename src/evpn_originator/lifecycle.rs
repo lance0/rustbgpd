@@ -57,14 +57,17 @@ pub(super) async fn apply_runtime_model(
                     newly_undrained.push(old.id);
                 }
             }
+            // Hosts belong to the bridge selector, not just the VNI. Purge
+            // the old binding before building the replacement below.
+            Some(next) if old.bridge != next.bridge || old.bridge_vlan != next.bridge_vlan => {
+                removed.push(old.id);
+            }
             Some(next) => {
                 redefined.push(old.id);
                 if old.rd != next.rd
                     || old.ethernet_tag != next.ethernet_tag
                     || old.route_targets != next.route_targets
                     || old.local_vtep_ip != next.local_vtep_ip
-                    || old.bridge != next.bridge
-                    || old.bridge_vlan != next.bridge_vlan
                     || runtime.vni_to_esi.get(&old.id) != model.vni_to_esi.get(&old.id)
                 {
                     ownership_scope_changed.insert(old.id);
@@ -80,7 +83,7 @@ pub(super) async fn apply_runtime_model(
     // MACs under the new instance fields. ESI-only changes also keep the
     // duplicate-MAC detector/quarantine state (the instance is identical); a
     // redefine drops it below as part of the ADR-0063 delete-old + add-new
-    // contract. Only a true delete uses the full VNI state purge below.
+    // contract. Deletes and bridge selector changes use the full purge.
     //
     // ADR-0084: a VNI that is drained under the NEW model never replays —
     // even when its instance was redefined or its ESI mapping changed in
