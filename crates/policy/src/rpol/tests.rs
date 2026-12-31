@@ -7097,6 +7097,20 @@ fn fn_chain(levels: u32) -> String {
 }
 
 #[test]
+fn contextual_names_can_start_a_function_result() {
+    for name in ["let", "for"] {
+        let source = format!(
+            "fn {name}({name}: u32) -> u32 {{ {name} }}\n\
+             fn wrapper(x: u32) -> u32 {{ let y = x; {name}(y) }}\n\
+             policy p {{ term t {{ set med wrapper(42); accept }} }}\n\
+             test identity {{ route {{}} expect p == accept with med 42 }}"
+        );
+        let file = RpolFile::parse(&source).unwrap();
+        assert!(file.run_tests().all_passed(), "{name}");
+    }
+}
+
+#[test]
 fn fn_call_depth_8_ok_9_rejected() {
     let chain = compile_ok(&fn_chain(8));
     // med 0 (default): f1(0) = 8 < 1000 -> accept.
