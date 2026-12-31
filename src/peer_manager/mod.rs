@@ -4101,13 +4101,14 @@ impl PeerManager {
                 .map(|(at, _)| at);
             let unnumbered_retry_at = self.unnumbered_retry_at();
             let connection_report_at = self.connection_log.report_at;
-            // While the range can still come back, its members stay with what
-            // the operator set on them.
-            if self.retention.admission_dirty
-                && !self.config_snapshot_staged
-                && self.limit_trial.is_none()
-            {
-                self.release_unadmitted_idle_dynamic().await;
+            if self.retention.admission_dirty && !self.config_snapshot_staged {
+                if self.limit_trial.is_some() {
+                    // An undo needs disabled members' operator state, not
+                    // stale routes from a range that no longer admits them.
+                    self.release_unadmitted_retained_dynamic();
+                } else {
+                    self.release_unadmitted_idle_dynamic().await;
+                }
             }
             self.reconcile_retained_dynamic_candidates();
             if !self.retention.orphaned.is_empty() {

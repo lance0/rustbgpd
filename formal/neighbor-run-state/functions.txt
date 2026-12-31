@@ -1,9 +1,9 @@
-reviewed: 26815072745df38a
+reviewed: 2ed83b0a218be758
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_deletion b830dc5f36f8aab5
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::with_trial_deletion 7e5e0ba8a58f2947
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_graceful_shutdown 164e99217c600e67
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::undoing_trial 7d627b80e88967ac
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::finish_limit_trial 07ac3c211e237179
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::finish_limit_trial e9b22f910c4ce063
 src/peer_manager/dynamic.rs DeadLetteredPending::applies_to 8151efba7e4489a2
 src/peer_manager/dynamic.rs PeerManager::dead_letter_pending_for 0c1291fe09d45213
 src/peer_manager/dynamic.rs PeerManager::end_dead_lettered_pending 307bf5e6cb29e3ee

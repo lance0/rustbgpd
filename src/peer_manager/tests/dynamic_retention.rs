@@ -737,6 +737,74 @@ async fn idle_release_without_the_range_deletes_a_retained_member_at_once() {
     rib_task.abort();
 }
 
+/// A committed range deletion retires stale routes before confirmation,
+/// but a disabled member's operator state is still needed for an undo.
+#[tokio::test]
+async fn idle_release_without_the_range_during_confirmation() {
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
+    settle(&mut mgr).await;
+    assert!(mgr.next_retained_dynamic_check().unwrap() > tokio::time::Instant::now());
+    let sibling = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
+    let _client = accept_at(&mut mgr, sibling).await;
+    mgr.disable_peer(key(sibling), None).await.unwrap();
+
+    let trial = mgr
+        .configured_owner_publication(Publication::Begin)
+        .await
+        .unwrap();
+    let mut next = mgr.current_config.clone();
+    next.dynamic_neighbors.clear();
+    mgr.stage_transaction_config(next, TransactionConfigScope::Full)
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    mgr.rx = rx;
+    let (internal, rx) = mpsc::channel(1);
+    mgr.internal_rx = Some(rx);
+    let task = tokio::spawn(mgr.run());
+    let (reply, commit) = oneshot::channel();
+    tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+        .await
+        .unwrap();
+    commit.await.unwrap().unwrap();
+    let (reply, published) = oneshot::channel();
+    tx.send(PeerManagerCommand::ConfiguredOwnerPublication {
+        operation: Publication::Publish(trial),
+        reply,
+    })
+    .await
+    .unwrap();
+    published.await.unwrap().unwrap();
+    let members = || async {
+        let (reply, list) = oneshot::channel();
+        tx.send(PeerManagerCommand::ListPeers { reply })
+            .await
+            .unwrap();
+        list.await.unwrap()
+    };
+    let pending = members().await;
+    assert_eq!(pending.len(), 1);
+    assert!(!pending[0].enabled);
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+
+    let (reply, finished) = oneshot::channel();
+    internal
+        .send(InternalCommand::FinishTransactionLimits {
+            trial,
+            restore: false,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(finished.await.unwrap(), "");
+    assert!(members().await.is_empty());
+    task.abort();
+    rib_task.abort();
+}
+
 /// While a transaction snapshot is staged, its ranges do not delete a
 /// retained member: a rollback could not bring it back. Commit or rollback
 /// decides. Red proof: deleting under the staged ranges loses the member
