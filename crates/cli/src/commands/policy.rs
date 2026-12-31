@@ -1154,6 +1154,9 @@ fn line_diff(old: &str, new: &str) -> String {
             j += 1;
         }
     }
+    if out.is_empty() && old != new {
+        out.push_str("  Only line endings differ: use LF and end the file with a newline.\n");
+    }
     out
 }
 
@@ -5171,6 +5174,9 @@ mod tests {
         let diff = line_diff("a\nb\nc\n", "a\nB\nc\n");
         assert_eq!(diff, "  @ line 2\n- b\n+ B\n");
         assert_eq!(line_diff("same\n", "same\n"), "");
+        for old in ["same", "same\r\n"] {
+            assert!(line_diff(old, "same\n").contains("line endings"));
+        }
     }
 
     #[test]
