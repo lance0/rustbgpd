@@ -313,6 +313,8 @@
   or skipped entries. Review the report. New warnings can change exit 0
   to 2. Newly supported settings can change 2 to 0 or produce a file
   instead of exit 3.
+- Replace neighbor addresses `0.0.0.0` and `::` after import. The importer
+  writes the file, then warns and exits 2 instead of 0.
 - On FRR imports, review `remote-as external`. The resulting configuration
   accepts any AS except your own.
 - If FRR sets `route-reflector-client` only in inactive families, check the
