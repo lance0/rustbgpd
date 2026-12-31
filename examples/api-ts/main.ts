@@ -195,22 +195,36 @@ function openWatch(events: Client<typeof EventService>, signal: AbortSignal): Wa
   };
 }
 
+function restartWalk(err: unknown, token: string): boolean {
+  const code = ConnectError.from(err).code;
+  // A restart invalidates the previous daemon's tokens, not the filters.
+  return code === Code.Aborted || (token !== "" && code === Code.InvalidArgument);
+}
+
 async function snapshot(services: Services, args: Args, signal: AbortSignal): Promise<void> {
   // 1. List neighbors, one row per page.
   let token = "";
   let pages = 0;
   let rows = 0;
   for (;;) {
-    const resp = await unary("listNeighbors", signal, () =>
-      services.neighbors.listNeighbors(create(ListNeighborsRequestSchema, { pageSize: 1, pageToken: token }), { ...CALL, signal }),
-    );
-    pages++;
-    rows += resp.neighbors.length;
-    if (!resp.nextPageToken) {
-      process.stdout.write(`neighbors: ${rows} rows in ${pages} pages\n`);
-      break;
+    try {
+      const resp = await unary("listNeighbors", signal, () =>
+        services.neighbors.listNeighbors(create(ListNeighborsRequestSchema, { pageSize: 1, pageToken: token }), { ...CALL, signal }),
+      );
+      pages++;
+      rows += resp.neighbors.length;
+      if (!resp.nextPageToken) {
+        process.stdout.write(`neighbors: ${rows} rows in ${pages} pages\n`);
+        break;
+      }
+      token = resp.nextPageToken;
+    } catch (err) {
+      if (!restartWalk(err, token)) throw err;
+      process.stderr.write("neighbor listing changed; restarting walk\n");
+      token = "";
+      pages = 0;
+      rows = 0;
     }
-    token = resp.nextPageToken;
   }
 
   // 2. Read best routes within the filter, one route per page.
@@ -233,14 +247,11 @@ async function snapshot(services: Services, args: Args, signal: AbortSignal): Pr
       if (!resp.nextPageToken) break;
       token = resp.nextPageToken;
     } catch (err) {
-      if (ConnectError.from(err).code === Code.Aborted) {
-        process.stderr.write("route listing changed; restarting walk\n");
-        token = "";
-        rows = 0;
-        first = undefined;
-        continue;
-      }
-      throw err;
+      if (!restartWalk(err, token)) throw err;
+      process.stderr.write("route listing changed; restarting walk\n");
+      token = "";
+      rows = 0;
+      first = undefined;
     }
   }
   process.stdout.write(`best routes in ${args.filter}: ${rows}\n`);

@@ -102,7 +102,9 @@ candidates. For received FlowSpec, require
 `received_view` and read
 `received_routes`. Copy each `next_page_token` into `page_token` with
 the same method, scope and filters. Stop at an empty token. On `ABORTED`,
-discard the partial listing and start over.
+discard the partial listing and start over. Do the same on `INVALID_ARGUMENT`
+if you sent the previous page's nonempty token with unchanged filters: a
+daemon restart invalidates tokens. On page one, fix the request instead.
 
 ## Replace WatchEvent with a live subscription
 
@@ -221,7 +223,8 @@ The loop it uses applies to any language:
    attributes with what the daemon has. Add missing, changed or expired-
    generation keys, withdraw owned keys no longer desired, and leave identical
    keys alone. Repeating an add is safe (`CREATED`, `REPLACED`, `UNCHANGED`).
-   Restart an `ABORTED` paged walk from an empty token. A final per-route
+   Restart an `ABORTED` walk or one with a rejected continuation token
+   from page one. A final per-route
    refusal (`INVALID_ARGUMENT`, `ALREADY_EXISTS`, `RESOURCE_EXHAUSTED`, or
    `FAILED_PRECONDITION` other than lease-generation errors) should print the
    route, continue with the other routes, count it in the summary, and retry it
