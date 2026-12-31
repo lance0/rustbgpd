@@ -136,10 +136,41 @@ Preferred posture:
   - The `grpc_tls_client_certificate` log event carries the negotiated
     `key_exchange_group` of each accepted connection, so a log search shows
     which clients still use P-384.
-- The key-exchange groups do not restrict certificate key types. Server and
-  client certificates may use ECDSA P-256, ECDSA P-384, ECDSA P-521,
-  Ed25519, or RSA from 2048 to 8192 bits. For new certificates use ECDSA
-  P-384 or RSA with at least 3072 bits.
+- **Certificate key types.** Use ECDSA P-384 for broad client compatibility.
+  Choose ML-DSA-65 when every client and proxy supports it. Native gRPC
+  mTLS accepts ML-DSA-44, ML-DSA-65 and ML-DSA-87 for the CA, server and
+  client. ECDSA P-256, P-384 and P-521, Ed25519 and RSA (2048–8192 bits)
+  still work. Negotiating a hybrid key exchange does not imply support for
+  ML-DSA signatures.
+
+  With OpenSSL 3.5, generate a server key and send the signing request to
+  your CA. Replace `router.example` with the name clients verify.
+
+  ```sh
+  umask 077
+  openssl genpkey -algorithm ML-DSA-65 -out server.key
+  openssl req -new -key server.key -subj /CN=router.example \
+    -addext subjectAltName=DNS:router.example -out server.csr
+  ```
+
+  These checks used rustbgpd 0.90.4 and OpenSSL 3.5.9 certificates with
+  the same key type throughout each chain. All checks passed with P-384.
+
+  | Client or frontend | ML-DSA-65 result |
+  |---|---|
+  | `rbgp` 0.90.4 | `health` succeeded over native mTLS. |
+  | grpcurl 1.9.3 (Go 1.22.2) | Could not parse the client private key. |
+  | gNMIc 0.46.0 (Go 1.25.10) | Could not parse the client private key. |
+  | Python grpcio 1.86.0 | Rejected the client private key before the handshake. |
+  | [Envoy frontend](../../examples/envoy-mtls/) 1.36.3 | Could not load the server certificate chain at startup. |
+
+  [NIST deprecated P-256 and Ed25519 on December 30, 2026](https://csrc.nist.gov/News/2026/accelerating-cryptographic-algorithm-transition)
+  and recommends migrating now. Its [transition schedule](https://csrc.nist.gov/projects/crypto-transitions/timelines)
+  disallows new signatures with those curves after December 31, 2027.
+  Verification of earlier signatures remains a legacy use. NIST schedules
+  deprecation of P-384, larger curves and RSA after December 31, 2028
+  and plans to generally disallow quantum-vulnerable public-key algorithms
+  after December 31, 2032. These dates do not change what rustbgpd accepts.
 - Signatures, certificate verification, both key-exchange groups and the
   cipher suites come from rustls with its aws-lc-rs provider, the default
   rustls crypto stack: one BoringSSL-derived C and assembly codebase for the

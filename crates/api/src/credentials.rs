@@ -2311,9 +2311,7 @@ mod tests {
             let _ = second;
         }
 
-        /// Certificate signatures are independent of the key-exchange groups:
-        /// P-256, P-384, P-521 and Ed25519 chains still authenticate both
-        /// sides.
+        /// Certificate signatures are independent of the key-exchange groups.
         #[tokio::test]
         async fn every_supported_certificate_key_type_authenticates_both_sides() {
             for algorithm in [
@@ -2321,6 +2319,9 @@ mod tests {
                 &rcgen::PKCS_ECDSA_P384_SHA384,
                 &rcgen::PKCS_ECDSA_P521_SHA512,
                 &rcgen::PKCS_ED25519,
+                &rcgen::PKCS_ML_DSA_44,
+                &rcgen::PKCS_ML_DSA_65,
+                &rcgen::PKCS_ML_DSA_87,
             ] {
                 let fixture = fixture(algorithm);
                 let outcome = handshake(&fixture, client(POST_QUANTUM_FIRST), TLS13).await;
