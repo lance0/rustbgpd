@@ -431,6 +431,8 @@
 - On snapshot exit 2 check for incomplete BMP captures or peers without
   unicast. Give `rbgp diff snapshot from-mrt` a unicast-only `TABLE_DUMP_V2`:
   an unsupported RIB subtype now rejects the whole dump (exit 2).
+  An unknown AS path segment type or an empty segment also stops
+  `from-mrt` with exit 2 instead of producing a snapshot (exit 0).
   During [MRT checks](../docs/how-to/offline-import-check.md), a change in
   ASN width at a refresh marker starts a new session. `unmatched_peers` can
   include configured peers. For `rustbgpd --check-mrt`, handle exit 2 when
