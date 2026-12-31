@@ -13643,12 +13643,20 @@ metric = 200
     async fn frozen_table_rename_updates_status_without_changing_forwarding() {
         let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
         table.max_routes = Some(1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_with(vec![table]);
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
         let mut fib = FakeFib::default();
         let mut owned = FibOwnedState::default();
         let prefix = v4(24);
         let old = ip("192.0.2.1");
+        let route_key = FibRouteKey {
+            table_id: 1000,
+            metric: 200,
+            prefix,
+        };
         reconcile_config_for_test(
-            config_with(vec![table.clone()]),
+            cfg.clone(),
             rib_with_routes(vec![route(prefix, old)]),
             &mut fib,
             &mut owned,
@@ -13662,14 +13670,10 @@ metric = 200
             ),
         ]);
         for name in ["edge", "new", "new"] {
-            table.name = name.to_string();
-            let statuses = reconcile_config_for_test(
-                config_with(vec![table.clone()]),
-                overflow.clone(),
-                &mut fib,
-                &mut owned,
-            )
-            .await;
+            cfg.tables[0].name = name.to_string();
+            let statuses =
+                reconcile_config_for_test(cfg.clone(), overflow.clone(), &mut fib, &mut owned)
+                    .await;
             let installed = statuses
                 .iter()
                 .find(|s| s.state == FibRuntimeState::Installed)
@@ -13677,14 +13681,10 @@ metric = 200
             assert_eq!(installed.table_name, name);
             assert_eq!(installed.next_hop, Some(old));
             assert_eq!(fib.applied.len(), 1);
+            let restored = load_owned_state(&cfg);
+            assert_eq!(restored.routes[&route_key].table_name, name);
         }
-        reconcile_config_for_test(
-            config_with(vec![table]),
-            rib_with_routes(vec![]),
-            &mut fib,
-            &mut owned,
-        )
-        .await;
+        reconcile_config_for_test(cfg, rib_with_routes(vec![]), &mut fib, &mut owned).await;
         assert!(
             matches!(fib.applied.last(), Some(FibOp::Remove(row)) if row.table_name == "new" && row.target.primary() == old)
         );
