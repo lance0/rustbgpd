@@ -896,6 +896,7 @@ fn activation_receipt_write_failure_names_file_and_retry_succeeds() {
 fn prune_state_damage_refuses_and_repair_recovers() {
     let _guard = guard();
     let rows: Vec<PruneCase> = vec![
+        ("generations symlink", |r| { fs::rename(r.state.join("generations"), r.root.join("gen-backup")).unwrap(); symlink(r.root.join("gen-backup"), r.state.join("generations")).unwrap(); }, &["generations/ is unreadable"], |r| { fs::remove_file(r.state.join("generations")).unwrap(); fs::rename(r.root.join("gen-backup"), r.state.join("generations")).unwrap(); }),
         ("generations unreadable", |r| mode(&r.state.join("generations"), 0o000), &["generations/ is unreadable", "fix its permissions or restore it"], |r| mode(&r.state.join("generations"), 0o700)),
         ("generations file", |r| { fs::rename(r.state.join("generations"), r.root.join("gen-backup")).unwrap(); write(&r.state.join("generations"), b"not a directory"); }, &["generations/ is unreadable", "fix its permissions or restore it"], |r| { fs::remove_file(r.state.join("generations")).unwrap(); fs::rename(r.root.join("gen-backup"), r.state.join("generations")).unwrap(); }),
         ("current unreadable", |r| { fs::remove_file(r.state.join("current")).unwrap(); write(&r.state.join("current"), b"not a symlink"); }, &["current generation symlink is unreadable", "re-point current"], |r| { fs::remove_file(r.state.join("current")).unwrap(); symlink(format!("generations/{}", r.receipt_candidate()), r.state.join("current")).unwrap(); }),
