@@ -179,6 +179,36 @@ async fn after_a_restart_a_foreign_neighbor_stays() {
     h.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn lost_neighbor_reply_stops_adopted_route_cleanup() {
+    let kernel = start(&before()).await.crash();
+    let mut h = spawn(0);
+    copy_l3_kernel_state(&kernel, &h.handle);
+    take_neighbor(&h);
+    let mut want = after(false);
+    want.insert((0, 2), hop(2, NEW));
+    h.handle.inject_lost_reply(
+        DataplaneOp::AddL3Neighbor {
+            vrf_id: vrf_id(0),
+            l3vxlan_ifindex: IFINDEX,
+            next_hop: vtep(2),
+            router_mac: mac(NEW),
+        },
+        true,
+    );
+    change(&mut h, &want).await;
+    assert!(has_mac(&h, 2, NEW));
+    assert!(!has_route(&h, 2));
+    assert!(
+        has_route(&h, 0),
+        "cleanup wrote past an unanswered neighbor"
+    );
+    next_periodic_report(&mut h).await;
+    assert!(!has_route(&h, 0));
+    assert!(neighbor_stays(&h));
+    h.shutdown().await;
+}
+
 /// A new daemon that has adopted the neighbor before the other program took it.
 async fn taken_after_adoption() -> Harness {
     let mut h = restart(start(&before()).await);
