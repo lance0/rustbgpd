@@ -16,7 +16,7 @@ repository:
 checkout=$PWD
 work=$(mktemp -d)
 cd "$work"
-cp "$checkout/examples/api-ts/main.ts" .
+cp "$checkout/examples/api-ts/main.ts" "$checkout/examples/api-ts/paging.test.ts" .
 mkdir -p gen
 npm init -y
 npm pkg set type=module
@@ -25,7 +25,8 @@ npm install --save-dev @bufbuild/protoc-gen-es@2.17.0 @types/node@24.19.5 tsx@4.
 PATH="$PWD/node_modules/.bin:$PATH" protoc -I "$checkout/proto" -I /usr/include \
   --es_out=gen --es_opt=target=ts "$checkout/proto/rustbgpd.proto"
 npx tsc --strict --noEmit --target ES2022 --module NodeNext \
-  --moduleResolution NodeNext --skipLibCheck --types node main.ts
+  --moduleResolution NodeNext --skipLibCheck --types node main.ts paging.test.ts
+node --import tsx --test paging.test.ts
 ```
 
 The `-I /usr/include` entry supplies `google/protobuf/field_mask.proto` on
@@ -86,15 +87,18 @@ and error details.
   Do not parse the human-readable message.
 - The example retries `UNAVAILABLE`, `DEADLINE_EXCEEDED` and
   `RESOURCE_EXHAUSTED` on idempotent reads with backoff (four attempts).
-  `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `INTERNAL`, `PERMISSION_DENIED`,
+  Except for page tokens below, `INVALID_ARGUMENT` is final.
+  `FAILED_PRECONDITION`, `INTERNAL`, `PERMISSION_DENIED`,
   `UNAUTHENTICATED` and `UNIMPLEMENTED` are final and exit nonzero. Check the
   per-service error answers in the [API reference](../../docs/reference/api.md)
   when a method lists a transient condition for one of those codes; do not
   retry `INTERNAL` or `FAILED_PRECONDITION` blindly.
 - Paged listings return an opaque `next_page_token`. Pass it back verbatim;
   after `ABORTED` (`WALK_INVALIDATED`) discard the partial result and restart
-  from an empty token. Never synthesize or reuse a token across a different
-  scope or filter. `ExplainBestPath` can answer `NOT_FOUND` for a route
+  from an empty token. Do the same on `INVALID_ARGUMENT` if you sent the
+  previous page's nonempty token with unchanged filters. A daemon restart
+  invalidates old tokens. On page one, fix the request instead.
+  `ExplainBestPath` can answer `NOT_FOUND` for a route
   withdrawn after the listing; print it as no matching route rather than an
   error.
 - `WatchEvents` is a live stream with no backfill or durable cursor. Start the
