@@ -126,6 +126,7 @@ impl LinkSnapshot {
         if !self.valid {
             return None;
         }
+        let name = name.split_once(':').map_or(name, |(device, _)| device);
         self.links
             .iter()
             .find_map(|(ifindex, link)| (link.name == name).then_some(*ifindex))
@@ -514,6 +515,7 @@ mod tests {
             },
         );
         assert_eq!(links.ifindex_of("swp1"), Some(7));
+        assert_eq!(links.ifindex_of("swp1:1"), Some(7));
         links.valid = false;
         assert_eq!(links.ifindex_of("swp1"), None);
     }

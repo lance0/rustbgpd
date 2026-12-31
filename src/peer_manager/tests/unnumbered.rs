@@ -2348,6 +2348,11 @@ async fn same_address_inbound_cannot_hide_a_port_move() {
     h.links
         .send_replace(snapshot(true, &[("swp2", 7, true), ("swp1", 9, true)]));
     let _client = inbound(&mut h, 2, 9).await;
+    assert_eq!(
+        dropped(&h, "unconfigured"),
+        1.0,
+        "different-port refusal counted once"
+    );
     h.mgr.handle_links_changed();
     h.reconcile().await;
     assert_eq!(h.peers_at(ll(2)), [], "the session on 7 must retire");
@@ -8583,6 +8588,10 @@ async fn deleting_a_never_bound_neighbor_retires_its_startup_eor_grace() {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "bound, unbound and re-added BFD cleanup scenarios share one ordered sequence"
+)]
 async fn bfd_removal_timeout(initially_bound: bool, readd: bool) {
     let (mut h, mut bfd) = bfd_harness(&["swp1"], &[("swp1", 7, true)], true);
     if !initially_bound {
@@ -8663,13 +8672,26 @@ async fn bfd_removal_timeout(initially_bound: bool, readd: bool) {
         h.mgr.handle_discovery_event(queued);
         h.reconcile().await;
         assert!(h.mgr.peers.is_empty(), "a queued binding survived cleanup");
-        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let returning = IpAddr::V6(ll(3));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
         assert_eq!(
             BfdSide::sessions(&bfd.next_applied()),
-            [(peer, Some(7))],
+            [(returning, Some(7))],
             "new binding follows acknowledged cleanup"
         );
-        assert!(h.mgr.peers.contains_key(&swp1_key(2)));
+        assert!(h.mgr.peers.contains_key(&swp1_key(3)));
+        if initially_bound {
+            assert_eq!(
+                sample(
+                    &h,
+                    "bgp_unnumbered_address_changes_total",
+                    &[("peer", "interface:swp1")]
+                )
+                .unwrap_or(0.0),
+                0.0,
+                "a re-added neighbor's first address is not a change"
+            );
+        }
     } else {
         assert!(
             h.mgr.unnumbered.is_none(),
