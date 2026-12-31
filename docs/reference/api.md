@@ -617,6 +617,11 @@ bare address plus the request's structured interface field where it has one
 | `fe80::1%`, a name over 15 bytes, `.`/`..`, a name containing `/`, whitespace or control, or `fe80::1%eth0` with interface `eth1` | `INVALID_ARGUMENT` |
 | `fe80::1%eth1` when the configured neighbor on `fe80::1` uses `eth0` | `NOT_FOUND`, naming the configured scope |
 
+The structured interface field trims leading and trailing whitespace before
+validation, so `fe80::1` with interface `" eth0 "` selects `eth0`. An inline
+scope is not trimmed: `fe80::1%eth 0` or `"fe80::1% eth0"` is
+`INVALID_ARGUMENT`.
+
 A bare link-local selector is refused however many neighbors use the address,
 so adding a second neighbor never changes what an existing selector means.
 RFC 4007 §11.6 lets an implementation assume a default zone for an address
