@@ -180,7 +180,8 @@ class CandidateRunTests(unittest.TestCase):
             dirs.append(str(folder))
         status, text, err = self.cli("--verdict", *dirs, out=False)
         self.assertEqual(status, 0, text + err)
-        self.assertIn("82 of 82 checks passed", text)
+        # New models join by themselves, so only a full count matters.
+        self.assertRegex(text, r"\b(\d+) of \1 checks passed")
         bad = mock.Mock(return_value=("FAIL", "different commit"))
         status, _, err = self.cli("--verdict", *dirs, out=False, manual_result=bad)
         self.assertEqual(status, 2)
