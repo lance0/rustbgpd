@@ -1,4 +1,4 @@
 ### Fixed
 
-- A flapping Ethernet Segment now stays drained for the full recovery delay even when a
-  live EVPN change delays the carrier update.
+- An Ethernet Segment drains for the full recovery delay even when carrier loss and
+  recovery arrive in one update.

@@ -1089,6 +1089,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn coalesced_loss_drains_a_previously_up_segment() {
+        let rig = rig(
+            bindings(&[(1, "es0", 5)]),
+            Arc::new(carrier(&[("es0", true)])),
+        );
+        settle().await;
+        assert!(!rig.drain_state.snapshot().contains(&esi(1)));
+
+        // The watch delivered only the final state of a down/up pair.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for up in [false, true] {
+            rig.carrier_tx
+                .send_replace(Arc::new(BTreeMap::from([("es0".to_string(), (up, 1))])));
+        }
+        settle().await;
+        assert!(rig.drain_state.snapshot().contains(&esi(1)));
+        tokio::time::advance(Duration::from_secs(4)).await;
+        settle().await;
+        assert!(rig.drain_state.snapshot().contains(&esi(1)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert!(!rig.drain_state.snapshot().contains(&esi(1)));
+        finish(rig).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn flap_during_holdoff_keeps_the_segment_drained() {
         let rig = rig(
             bindings(&[(1, "es0", 5)]),
