@@ -1572,18 +1572,15 @@ mod tests {
 
     fn replacement_vrf(case: &str, vtep: IpAddr) -> (IpVrf, bool) {
         let mut new_100 = vrf(100, vtep);
-        let replacement = matches!(case, "failed_dump" | "same_name" | "renamed");
-        if replacement {
-            new_100 = redefined_vrf(100, 101, vtep);
-            new_100.vrf_device = "vrfred".into();
-            new_100.l3vxlan_device = "vxred".into();
-            if case == "renamed" {
-                new_100.name = "red".into();
-            } else if case == "failed_dump" {
-                new_100.table_id = 101;
-            }
+        match case {
+            "name" => new_100.name = "red".into(),
+            "table_id" => new_100.table_id = 101,
+            "vrf_device" => new_100.vrf_device = "vrfred".into(),
+            "l3vxlan_device" => new_100.l3vxlan_device = "vxred".into(),
+            "router_mac" | "local_vtep_ip" => return (new_100, false),
+            _ => unreachable!("unknown VRF change: {case}"),
         }
-        (new_100, replacement)
+        (new_100, true)
     }
 
     fn start_report_test(
@@ -1644,7 +1641,17 @@ mod tests {
             RibCall::Inject(key_200),
             "failed dump"
         );
-        reports.publish(redefined_table, ready, Some(obs_map));
+        // The sibling may have been injected first. Fence the failed dump
+        // before allowing a fresh dump to justify the replacement route.
+        reports
+            .status
+            .send_replace(vec![not_ready_status(100), not_ready_status(200)]);
+        assert_eq!(next_rib_call(rib_rx).await, RibCall::Withdraw(key_200));
+        reports.publish(
+            redefined_table,
+            vec![ready[0].clone(), not_ready_status(200)],
+            Some(obs_map),
+        );
         assert_eq!(
             next_rib_call(rib_rx).await,
             RibCall::Inject(new_key_100),
@@ -1653,7 +1660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_ip_vrf_redefine_of_router_mac_or_vtep_waits_for_matching_ready() {
+    async fn runtime_ip_vrf_redefine_waits_for_matching_ready_and_binding() {
         let base_vtep = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let new_vtep = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 11));
         let new_mac = MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x99]);
@@ -1661,9 +1668,10 @@ mod tests {
         for (case, vtep, rmac) in [
             ("router_mac", base_vtep, new_mac),
             ("local_vtep_ip", new_vtep, vrf(100, base_vtep).router_mac),
-            ("failed_dump", base_vtep, vrf(100, base_vtep).router_mac),
-            ("same_name", base_vtep, vrf(100, base_vtep).router_mac),
-            ("renamed", base_vtep, vrf(100, base_vtep).router_mac),
+            ("table_id", base_vtep, vrf(100, base_vtep).router_mac),
+            ("name", base_vtep, vrf(100, base_vtep).router_mac),
+            ("vrf_device", base_vtep, vrf(100, base_vtep).router_mac),
+            ("l3vxlan_device", base_vtep, vrf(100, base_vtep).router_mac),
         ] {
             let old_100 = vrf(100, base_vtep);
             let (mut new_100, replacement) = replacement_vrf(case, vtep);
