@@ -7376,18 +7376,18 @@ pub(crate) fn dynamic_ranges_changed_apart_from_bfd(old: &Config, new: &Config) 
 
 type StaticNeighborKey = (String, Option<String>);
 
+fn static_tcp_mss(neighbor: &Neighbor, groups: &HashMap<String, PeerGroupConfig>) -> Option<u16> {
+    neighbor
+        .tcp_mss
+        .or_else(|| groups.get(neighbor.peer_group.as_ref()?)?.tcp_mss)
+}
+
 fn effective_static_neighbor_tcp_mss(config: &Config) -> BTreeMap<StaticNeighborKey, u16> {
     config
         .neighbors
         .iter()
         .filter_map(|neighbor| {
-            let tcp_mss = neighbor.tcp_mss.or_else(|| {
-                neighbor
-                    .peer_group
-                    .as_ref()
-                    .and_then(|name| config.peer_groups.get(name))
-                    .and_then(|group| group.tcp_mss)
-            })?;
+            let tcp_mss = static_tcp_mss(neighbor, &config.peer_groups)?;
             Some((
                 (neighbor.address.clone(), neighbor.interface.clone()),
                 tcp_mss,
@@ -7452,9 +7452,15 @@ pub(crate) fn pin_tcp_mss_startup_only_runtime(new_config: &mut Config, current:
         })
         .collect();
     let mut pinned_peer_groups = BTreeSet::new();
+    let restored_groups = &new_config.peer_groups;
     new_config.neighbors.retain_mut(|neighbor| {
         let key = (neighbor.address.clone(), neighbor.interface.clone());
-        if live_effective.get(&key) == candidate_effective.get(&key) {
+        // Moving to another group with the same clamp can lose it when
+        // that group's restart-only setting is pinned above.
+        let running = live_effective.get(&key).copied();
+        if running == candidate_effective.get(&key).copied()
+            && running == static_tcp_mss(neighbor, restored_groups)
+        {
             return true;
         }
         if let Some(live) = current_by_key.get(&key) {

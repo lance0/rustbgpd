@@ -16283,6 +16283,43 @@ remote_asn = 65002
         candidate.validate().unwrap();
     }
 
+    #[test]
+    fn same_clamp_static_move_rechecks_the_restored_group() {
+        let make = |group: &str, extra: &str, desc: &str| {
+            baseline_toml().replace(
+                "hold_time = 90",
+                &format!("hold_time = 90\npeer_group = \"{group}\""),
+            ) + &format!(
+                "\n[peer_groups.a]\ntcp_mss = 1300\n{extra}\n[[neighbors]]\naddress = \"10.0.0.3\"\nremote_asn = 65003\ndescription = \"{desc}\"\n"
+            )
+        };
+        let current = load_config_from_toml("mss-a", &make("a", "", "old"));
+        let mut next = load_config_from_toml(
+            "mss-b",
+            &make("b", "[peer_groups.b]\ntcp_mss = 1300", "new"),
+        );
+        assert!(config::pin_reload_tcp_mss(&mut next, &current).0);
+        next.validate().unwrap();
+        assert_eq!(next.peer_groups["b"].tcp_mss, None);
+        let member = next
+            .neighbors
+            .iter()
+            .find(|n| n.address == "10.0.0.2")
+            .unwrap();
+        assert_eq!(member.peer_group.as_deref(), Some("a"));
+        assert_eq!(
+            next.resolve_neighbor(member)
+                .unwrap()
+                .transport_config
+                .tcp_mss,
+            Some(1300)
+        );
+        let actions = config::plan_reload_peer_actions(&current, &next).unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].key.address.to_string(), "10.0.0.3");
+        assert_eq!(actions[0].kind, config::ReloadPeerActionKind::HotUpdate);
+    }
+
     /// A move to a new group with the same clamp differs only after the
     /// static pin clears that group's clamp: the neighbor keeps its running
     /// record (and its clamp) until restart instead of rebinding unclamped.
