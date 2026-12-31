@@ -84,6 +84,13 @@ octet from 0 through 255 to appear exactly once with no blank cell.
 | 255 | Reserved for development | pending follow-up audit | pending follow-up audit | IANA CSV digest above |
 <!-- registry-census:end -->
 
+### FlowSpec next-hop field
+
+For global and VPN FlowSpec (SAFI 133/134), the receiver ignores the
+`MP_REACH_NLRI` next-hop field if it fits in the attribute (RFC 8955 §4,
+erratum 7654). Export writes NH-Len 0. The older "redirect to next hop" draft form carries its
+address in this field, so that address is not retained.
+
 ### D-PATH boundary
 
 The project treats D-PATH as an opaque optional-transitive attribute, with

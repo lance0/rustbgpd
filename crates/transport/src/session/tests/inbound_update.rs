@@ -1879,6 +1879,198 @@ fn flowspec_test_session() -> (PeerSession, mpsc::Receiver<RibUpdate>) {
     (session, rib_rx)
 }
 
+/// A peer's `MP_REACH_NLRI` next-hop length: 0 on every `FlowSpec` export.
+fn mp_reach_next_hop_len(attrs: &[u8]) -> u8 {
+    let mut cur = attrs;
+    while !cur.is_empty() {
+        let flags = cur[0];
+        let type_code = cur[1];
+        let (len, header) = if flags & rustbgpd_wire::constants::attr_flags::EXTENDED_LENGTH != 0 {
+            (usize::from(u16::from_be_bytes([cur[2], cur[3]])), 4)
+        } else {
+            (usize::from(cur[2]), 3)
+        };
+        let value = &cur[header..header + len];
+        if type_code == rustbgpd_wire::constants::attr_type::MP_REACH_NLRI {
+            return value[3];
+        }
+        cur = &cur[header + len..];
+    }
+    panic!("no MP_REACH_NLRI attribute");
+}
+
+/// RFC 8955 §4 and erratum 7654: a received `FlowSpec` `MP_REACH_NLRI` with a
+/// non-empty next-hop field keeps the session and stores its rule, and a
+/// second peer receives the rule with next-hop length 0.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end receive, store, and second-peer export scenario"
+)]
+async fn flowspec_nonzero_next_hop_keeps_session_and_is_readvertised_empty() {
+    let (mut ingress, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    ingress.peer_ip = Ipv4Addr::new(10, 0, 0, 2).into();
+    let (client, _server) = connected_stream_pair().await;
+    ingress.test_install_stream(client);
+    establish_test_session(&mut ingress, 65002).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::FlowSpec)];
+    install_test_negotiated_session(&mut ingress, negotiated);
+    rfc7606_drain(&mut rib_rx);
+
+    let rule = flowspec_dest_rule(3);
+    let mut nlri = Vec::new();
+    rustbgpd_wire::flowspec::try_encode_flowspec_nlri(
+        std::slice::from_ref(&rule),
+        &mut nlri,
+        Afi::Ipv4,
+    )
+    .unwrap();
+    let mut mp = vec![0x00, 0x01, 0x85, 0x04, 10, 0, 0, 1, 0x00];
+    mp.extend_from_slice(&nlri);
+    let mut attrs = vec![0x40, 1, 1, 0]; // ORIGIN = IGP
+    attrs.extend([0x40, 2, 6, 2, 1, 0, 0, 0xFD, 0xEA]); // AS_PATH seq [65002]
+    attrs.extend([0x80, 14, u8::try_from(mp.len()).unwrap()]);
+    attrs.extend_from_slice(&mp);
+    ingress
+        .process_update(UpdateMessage {
+            withdrawn_routes: Bytes::new(),
+            path_attributes: Bytes::from(attrs),
+            nlri: Bytes::new(),
+        })
+        .await;
+    assert_eq!(ingress.fsm.state(), SessionState::Established);
+    assert_single_malformed_disposition(&ingress, "none");
+    let ingest = rib_rx
+        .try_recv()
+        .expect("the FlowSpec rule reaches the RIB");
+    let RibUpdate::RoutesReceived {
+        peer: source,
+        session_id,
+        ref flowspec_announced,
+        ..
+    } = ingest
+    else {
+        panic!("expected RoutesReceived");
+    };
+    assert_eq!(flowspec_announced.len(), 1);
+    assert_eq!(flowspec_announced[0].afi, Afi::Ipv4);
+    assert_eq!(flowspec_announced[0].rule, rule);
+
+    let (rib_tx, rib_rx_chan) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(8);
+    let manager = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx_chan, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    register_test_source(&rib_tx, source, session_id).await;
+
+    let mut peer_config = PeerConfig::new(65001, 65003, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.families = vec![(Afi::Ipv4, Safi::FlowSpec)];
+    let mut egress = make_test_session_with_peer_config(peer_config);
+    egress.peer_ip = Ipv4Addr::new(10, 0, 0, 3).into();
+    egress.rib_tx = rib_tx.clone();
+    egress.session_identity = SessionIdentity::primary(1);
+    let (client, mut wire) = connected_stream_pair().await;
+    egress.test_install_stream(client);
+    let mut negotiated = negotiated_session(65003, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::FlowSpec)];
+    install_test_negotiated_session(&mut egress, negotiated);
+    enter_test_fsm_established(&mut egress);
+    egress.publish_export_profile();
+    let egress_peer = PeerId::from_addr(egress.peer_ip);
+    rib_tx
+        .send(RibUpdate::SetPeerExportEncoder {
+            peer: egress_peer,
+            session_id: 1,
+            encoder: egress.export_encoder.clone(),
+        })
+        .await
+        .unwrap();
+    rib_tx
+        .send(RibUpdate::PeerUp {
+            supersedes: None,
+            peer: egress_peer,
+            session_id: 1,
+            peer_asn: 65003,
+            peer_router_id: Ipv4Addr::new(10, 0, 0, 3),
+            outbound_tx: egress.outbound_tx.clone(),
+            export_policy: None,
+            sendable_families: vec![(Afi::Ipv4, Safi::FlowSpec)],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        })
+        .await
+        .unwrap();
+    rib_tx.send(ingest).await.unwrap();
+    let advertised = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let update = egress
+                .outbound_rx
+                .recv()
+                .await
+                .expect("egress outbound channel stays open");
+            if !update.flowspec_announce.is_empty() {
+                break update;
+            }
+        }
+    })
+    .await
+    .expect("the second peer receives the FlowSpec rule");
+    assert_eq!(advertised.flowspec_announce.len(), 1);
+    assert_eq!(advertised.flowspec_announce[0].rule, rule);
+    egress.test_drain_outbound(advertised).await;
+    let raw = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let raw = read_single_raw_bgp_message(&mut wire).await;
+            let mut buf = Bytes::from(raw.clone());
+            if let Message::Update(update) =
+                rustbgpd_wire::decode_message(&mut buf, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap()
+                && update
+                    .parse(true, false, &[])
+                    .is_ok_and(|parsed| {
+                        parsed.attributes.iter().any(|attr| {
+                            matches!(attr, PathAttribute::MpReachNlri(mp) if mp.safi == Safi::FlowSpec)
+                        })
+                    })
+            {
+                break (raw, update);
+            }
+        }
+    })
+    .await
+    .expect("the FlowSpec UPDATE reaches the second peer's wire");
+    let (raw, update) = raw;
+    let mut buf = Bytes::from(raw);
+    let Message::Update(decoded) =
+        rustbgpd_wire::decode_message(&mut buf, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap()
+    else {
+        unreachable!();
+    };
+    assert_eq!(
+        mp_reach_next_hop_len(&decoded.path_attributes),
+        0,
+        "FlowSpec export keeps next-hop length 0"
+    );
+    let parsed = update.parse(true, false, &[]).unwrap();
+    let mp = parsed
+        .attributes
+        .iter()
+        .find_map(|attr| match attr {
+            PathAttribute::MpReachNlri(mp) => Some(mp),
+            _ => None,
+        })
+        .expect("FlowSpec MP_REACH_NLRI");
+    assert_eq!(mp.next_hop, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(mp.flowspec_announced, [rule]);
+    manager.abort();
+}
+
 /// Encoded attribute bytes of each distinct allocation, so a per-rule copy
 /// counts once per copy.
 fn retained_attribute_bytes<'a>(sets: impl IntoIterator<Item = &'a Arc<AttrSet>>) -> usize {

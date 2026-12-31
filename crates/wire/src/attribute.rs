@@ -195,8 +195,8 @@ pub struct MpReachNlri {
     /// RFC 8950 allows IPv4 unicast NLRI to use an IPv6 next hop in
     /// `MP_REACH_NLRI`, so this field may be IPv6 even when `afi == Ipv4`.
     ///
-    /// For `FlowSpec` (SAFI 133 and 134), next-hop length is 0 and this
-    /// field is unused (defaults to `0.0.0.0`).
+    /// For `FlowSpec` (SAFI 133 and 134), export writes next-hop length 0.
+    /// The receiver ignores the field and stores `0.0.0.0` here.
     pub next_hop: IpAddr,
     /// Optional IPv6 link-local next-hop carried alongside the global
     /// address per RFC 4760 §3 / RFC 2545 §3. The decoder preserves the
@@ -2553,18 +2553,11 @@ fn decode_mp_reach_nlri(
         });
     }
     let nh_bytes = &value[4..4 + nh_len];
-    // FlowSpec (SAFI 133): NH length is 0 — no next-hop for filter rules
+    // RFC 8955 §4 and erratum 7654: a receiver ignores the MP_REACH next
+    // hop field for FlowSpec whatever its length; export writes length 0.
     let mut link_local_next_hop: Option<Ipv6Addr> = None;
     let next_hop = match family {
-        MpNlriFamily::FlowSpec | MpNlriFamily::VpnFlowSpec => {
-            if nh_len != 0 {
-                return Err(DecodeError::MalformedField {
-                    message_type: "UPDATE",
-                    detail: format!("MP_REACH_NLRI FlowSpec next-hop length {nh_len} (expected 0)"),
-                });
-            }
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        }
+        MpNlriFamily::FlowSpec | MpNlriFamily::VpnFlowSpec => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         MpNlriFamily::BgpLs => {
             let (nh, ll) = decode_bgpls_mp_next_hop(safi, nh_bytes, nh_len)?;
             link_local_next_hop = ll;
@@ -6640,32 +6633,132 @@ mod tests {
         assert_eq!(dec.next_hop, IpAddr::V6(global));
         assert_eq!(dec.link_local_next_hop, Some(link_local));
     }
-    /// Audit follow-up: a peer sending an `MP_REACH` for `FlowSpec`
-    /// (SAFI 133) with a non-zero `NH-Len` is malformed per RFC
-    /// 8955 §4 — the decoder must reject so the rest of the
-    /// pipeline never sees a misshapen `FlowSpec` advertisement.
-    /// Logic exists at `decode_mp_reach_nlri` but had no direct
-    /// regression test; adding one cheaply pins the wire-level
-    /// guarantee that complements the validate-time skip.
+    /// RFC 8955 §4 and erratum 7654: a receiver ignores the `MP_REACH` next
+    /// hop for global and VPN `FlowSpec` whatever its length. Every length
+    /// that fits the attribute decodes the rules after it; export always
+    /// writes length 0.
     #[test]
-    fn mp_reach_flowspec_rejects_nonzero_nh_len() {
-        // AFI=1 (IPv4), SAFI=133 (FlowSpec), NH-Len=4, NH=10.0.0.1,
-        // Reserved=0, then a single component-1 prefix (192.168.1.0/24).
-        let value: &[u8] = &[
-            0x00, 0x01, // AFI = IPv4
-            0x85, // SAFI = 133 (FlowSpec)
-            0x04, // NH-Len = 4 (illegal for FlowSpec — must be 0)
-            10, 0, 0, 1,    // NH bytes
-            0x00, // Reserved
-            // FlowSpec NLRI: length(1) + component type 1 + prefix
-            0x07, 0x01, 0x18, 192, 168, 1,
-        ];
-        // attribute header: flags(0x80 = optional) + type(14 =
-        // MP_REACH) + len(value.len() as u8) + value
-        let mut attr = vec![0x80, 14, u8::try_from(value.len()).unwrap()];
-        attr.extend_from_slice(value);
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one matrix pins every FlowSpec next-hop length, family, and VPN case"
+    )]
+    fn mp_reach_flowspec_ignores_nonzero_nh_len() {
+        use crate::flowspec::{
+            FlowSpecComponent, FlowSpecPrefix, FlowSpecRule, VpnFlowSpecRule,
+            try_encode_flowspec_nlri, try_encode_vpn_flowspec_nlri_for_afi,
+        };
+        use crate::{Ipv4Prefix, Ipv6Prefix, Ipv6PrefixOffset, RouteDistinguisher};
+
+        fn attr(type_code: u8, value: &[u8]) -> Vec<u8> {
+            if value.len() > usize::from(u8::MAX) {
+                let mut out = vec![
+                    attr_flags::OPTIONAL | attr_flags::EXTENDED_LENGTH,
+                    type_code,
+                ];
+                out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+                out.extend_from_slice(value);
+                out
+            } else {
+                let mut out = vec![
+                    attr_flags::OPTIONAL,
+                    type_code,
+                    u8::try_from(value.len()).unwrap(),
+                ];
+                out.extend_from_slice(value);
+                out
+            }
+        }
+        fn mp_reach_nh_len(encoded: &[u8]) -> u8 {
+            let mut cur = encoded;
+            while !cur.is_empty() {
+                let flags = cur[0];
+                let type_code = cur[1];
+                let (len, header) = if flags & attr_flags::EXTENDED_LENGTH != 0 {
+                    (usize::from(u16::from_be_bytes([cur[2], cur[3]])), 4)
+                } else {
+                    (usize::from(cur[2]), 3)
+                };
+                let value = &cur[header..header + len];
+                if type_code == attr_type::MP_REACH_NLRI {
+                    return value[3];
+                }
+                cur = &cur[header + len..];
+            }
+            panic!("encoded attributes contain no MP_REACH_NLRI");
+        }
+
+        let rule = |afi: Afi, tag: u8| FlowSpecRule {
+            components: vec![FlowSpecComponent::DestinationPrefix(match afi {
+                Afi::Ipv6 => FlowSpecPrefix::V6(Ipv6PrefixOffset {
+                    prefix: Ipv6Prefix::new(Ipv6Addr::from(u128::from(tag) << 96), 128),
+                    offset: 0,
+                }),
+                _ => FlowSpecPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, tag), 32)),
+            })],
+        };
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            for vpn in [false, true] {
+                let safi = if vpn {
+                    Safi::FlowSpecVpn
+                } else {
+                    Safi::FlowSpec
+                };
+                let rules = vec![rule(afi, 1), rule(afi, 2)];
+                let vpn_rules = rules
+                    .iter()
+                    .enumerate()
+                    .map(|(index, rule)| VpnFlowSpecRule {
+                        rd: RouteDistinguisher([
+                            0,
+                            0,
+                            0xfb,
+                            0xf4,
+                            0,
+                            0,
+                            0,
+                            u8::try_from(index + 1).unwrap(),
+                        ]),
+                        rule: rule.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let mut nlri = Vec::new();
+                if vpn {
+                    try_encode_vpn_flowspec_nlri_for_afi(&vpn_rules, &mut nlri, afi).unwrap();
+                } else {
+                    try_encode_flowspec_nlri(&rules, &mut nlri, afi).unwrap();
+                }
+                for nh_len in [0usize, 4, 12, 16, 24, 32, 255] {
+                    let mut value = Vec::new();
+                    value.extend_from_slice(&(afi as u16).to_be_bytes());
+                    value.push(safi as u8);
+                    value.push(u8::try_from(nh_len).unwrap());
+                    value.extend((0..nh_len).map(|i| u8::try_from(i % 251 + 1).unwrap()));
+                    value.push(0);
+                    value.extend_from_slice(&nlri);
+                    let attr = attr(attr_type::MP_REACH_NLRI, &value);
+                    let decoded = decode_path_attributes(&attr, true, &[]).unwrap();
+                    let [PathAttribute::MpReachNlri(mp)] = decoded.as_slice() else {
+                        panic!("expected one MpReachNlri, got {decoded:?}");
+                    };
+                    assert_eq!((mp.afi, mp.safi), (afi, safi));
+                    assert_eq!(mp.next_hop, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                    assert_eq!(mp.link_local_next_hop, None);
+                    if vpn {
+                        assert_eq!(mp.vpn_flowspec_announced, vpn_rules);
+                    } else {
+                        assert_eq!(mp.flowspec_announced, rules);
+                    }
+                    let mut encoded = Vec::new();
+                    encode_path_attributes(&decoded, &mut encoded, true, false).unwrap();
+                    assert_eq!(mp_reach_nh_len(&encoded), 0);
+                }
+            }
+        }
+        // A length that runs past the attribute still fails.
+        let truncated = [0x00, 0x01, 0x85, 0x04, 10, 0, 0, 1];
+        let attr = attr(attr_type::MP_REACH_NLRI, &truncated);
         let err = decode_path_attributes(&attr, true, &[]).unwrap_err();
-        assert_mp_optional_attribute_error(err, &attr, "FlowSpec next-hop length");
+        assert_mp_optional_attribute_error(err, &attr, "MP_REACH_NLRI truncated");
     }
     /// RFC 8955 §4.2 makes a `FlowSpec` NLRI carrying an unknown component
     /// type malformed, and §10 defers to RFC 7606. Because the offending

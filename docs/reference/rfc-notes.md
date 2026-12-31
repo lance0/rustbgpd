@@ -2778,7 +2778,10 @@ or finite.
   `INVALID_ARGUMENT` before mutation. Policy additions of negative or NaN
   byte or packet rates are also rejected. Received raw extended communities are
   still stored and reflected unchanged.
-- NH length = 0 in MP_REACH_NLRI for FlowSpec.
+- On FlowSpec export, rustbgpd writes next-hop length 0 in `MP_REACH_NLRI`.
+  On receipt, it checks that the field fits in the attribute but ignores
+  its contents (RFC 8955 §4, erratum 7654). This discards the address
+  carried there by the older "redirect to next hop" draft.
 - An IPv6 destination component with a non-zero offset (RFC 8956 §3.1)
   carries no destination prefix for policy, RPKI, or validation purposes:
   the pattern is the address shifted right by the offset, so it names no
