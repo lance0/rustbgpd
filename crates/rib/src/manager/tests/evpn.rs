@@ -716,6 +716,16 @@ async fn evpn_rr_reflects_ead_per_es_to_clients_and_suppresses_non_clients() {
         ethernet_tag: EthernetTagId::MAX_ET,
         label: MplsLabel::new(100),
     });
+    let label = rustbgpd_wire::ExtendedCommunity::esi_label(false, 0x12_3400);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(crate::srv6::tests::service_attribute(
+            6,
+            std::net::Ipv6Addr::UNSPECIFIED,
+            24,
+            Some([40, 24, 16, 16, 16, 80]),
+        ));
+        attrs.push(PathAttribute::ExtendedCommunities(vec![label]));
+    });
     let key = route.key();
     evpn_routes_received(&tx, source_addr, route.clone()).await;
 
@@ -737,6 +747,28 @@ async fn evpn_rr_reflects_ead_per_es_to_clients_and_suppresses_non_clients() {
             .await
             .is_err(),
         "EVPN route must not be reflected back to the source peer"
+    );
+
+    // Changing only the Partial flag leaves the ESI Label available for the argument.
+    let partial = PathAttribute::ExtendedCommunitiesPartial(vec![label]);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        *attrs.last_mut().unwrap() = partial.clone();
+    });
+    evpn_routes_received(&tx, source_addr, route).await;
+    let updated = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        updated.evpn_withdraw,
+        [] as [rustbgpd_wire::EvpnRouteKey; 0]
+    );
+    assert_eq!(updated.evpn_announce[0].key(), key);
+    assert!(
+        updated.evpn_announce[0]
+            .attributes
+            .iter()
+            .any(|attr| attr == &partial)
     );
 
     tx.send(evpn_update(source_addr, vec![], vec![key]))
