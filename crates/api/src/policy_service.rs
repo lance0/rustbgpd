@@ -18,7 +18,7 @@ use crate::actor_read::{
 use crate::audit::{GrpcAuditHandle, GrpcRequestSummary, set_request_target};
 use crate::health_probe::DaemonGate;
 use crate::import_roster::{
-    DatasetCaptureError, ImportCaptureProgress, ImportRosterReader, capture_datasets,
+    DatasetCaptureError, ImportCaptureProgress, ImportRoster, ImportRosterReader, capture_datasets,
     capture_import_allow_partial,
 };
 use rustbgpd_rib::export_roster::{ExportCaptureError, ExportRosterReader, capture_export};
@@ -244,6 +244,15 @@ pub(crate) fn statement_step_to_proto(
         term: step.term_name.clone().unwrap_or_default(),
         term_traces: step.term_traces.clone(),
         term_traces_omitted: u32::try_from(step.term_traces_omitted).unwrap_or(u32::MAX),
+    }
+}
+
+/// Missing-peer status, retryable while the startup roster is pending.
+fn missing_peer(pending: bool, peer: &PeerKey) -> Status {
+    if pending {
+        crate::actor_read::roster_pending()
+    } else {
+        Status::not_found(format!("neighbor {peer} not found"))
     }
 }
 
@@ -754,6 +763,45 @@ impl PolicyService {
     pub fn with_import_roster(mut self, roster: ImportRosterReader) -> Self {
         self.import_roster = Some(roster);
         self
+    }
+
+    /// Whether startup has yet to install the configured neighbors.
+    fn initial_roster_pending(&self) -> bool {
+        self.settlement
+            .as_ref()
+            .is_some_and(|(_, gate)| gate.initial_roster_pending())
+    }
+
+    /// Parse a required neighbor selector with the startup roster gate.
+    fn require_roster_neighbor(&self, field: &str, value: &str) -> Result<PeerKey, Status> {
+        let pending = self.initial_roster_pending();
+        let selector =
+            crate::peer_selector::require_neighbor(field, value, "", self.import_roster.as_ref());
+        crate::peer_selector::map_selector_not_found(pending, selector)
+    }
+
+    /// Parse an optional neighbor selector with the startup roster gate.
+    fn optional_roster_neighbor(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Result<Option<PeerKey>, Status> {
+        let pending = self.initial_roster_pending();
+        let selector =
+            crate::peer_selector::parse_neighbor(field, value, "", self.import_roster.as_ref());
+        crate::peer_selector::map_selector_not_found(pending, selector)
+    }
+
+    /// Parse an optional selector against a roster snapshot under the startup
+    /// gate snapshot captured before the load.
+    fn optional_roster_neighbor_in(
+        pending: bool,
+        field: &str,
+        value: &str,
+        roster: Option<&ImportRoster>,
+    ) -> Result<Option<PeerKey>, Status> {
+        let selector = crate::peer_selector::parse_neighbor_in(field, value, "", roster);
+        crate::peer_selector::map_selector_not_found(pending, selector)
     }
 
     /// Attach the RIB manager's published export roster.
@@ -1479,18 +1527,11 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         request: Request<proto::GetNeighborPolicyChainsRequest>,
     ) -> Result<Response<proto::NeighborPolicyChains>, Status> {
         let req = request.into_inner();
+        // Capture before the selector and peer-manager read; registration may
+        // finish while they run.
+        let initial_roster_pending = self.initial_roster_pending();
         // The peer manager matches the scope against its own configuration.
-        let peer = crate::peer_selector::require_neighbor(
-            "address",
-            &req.address,
-            "",
-            self.import_roster.as_ref(),
-        )?;
-        // Capture before the peer-manager read; registration may finish while it waits.
-        let initial_roster_pending = self
-            .settlement
-            .as_ref()
-            .is_some_and(|(_, gate)| gate.initial_roster_pending());
+        let peer = self.require_roster_neighbor("address", &req.address)?;
         let chains = peer_manager_read(&self.peer_mgr_tx, |reply| {
             PeerManagerCommand::GetNeighborPolicyChains { peer, reply }
         })
@@ -1696,12 +1737,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         request: Request<proto::ExplainImportPolicyRequest>,
     ) -> Result<Response<proto::ExplainImportPolicyResponse>, Status> {
         let req = request.into_inner();
-        let peer = crate::peer_selector::require_neighbor(
-            "peer_address",
-            &req.peer_address,
-            "",
-            self.import_roster.as_ref(),
-        )?;
+        let initial_roster_pending = self.initial_roster_pending();
+        let peer = self.require_roster_neighbor("peer_address", &req.peer_address)?;
         let address = peer.address;
         let echo = crate::peer_selector::address_echo(&req.peer_address, &peer);
         let (afi, safi) = explain_afi_safi(req.afi_safi)?;
@@ -1718,7 +1755,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             }
         })
         .await?
-        .ok_or_else(|| Status::not_found(format!("neighbor {peer} not found")))?;
+        .ok_or_else(|| missing_peer(initial_roster_pending, &peer))?;
         let reply = match reply {
             SessionQueryOutcome::Reply(Ok(reply)) => explain_session(reply),
             SessionQueryOutcome::Reply(Err(_)) => {
@@ -1805,12 +1842,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         request: Request<proto::ListRejectedRoutesRequest>,
     ) -> Result<Response<proto::ListRejectedRoutesResponse>, Status> {
         let req = request.into_inner();
-        let peer = crate::peer_selector::require_neighbor(
-            "peer_address",
-            &req.peer_address,
-            "",
-            self.import_roster.as_ref(),
-        )?;
+        let initial_roster_pending = self.initial_roster_pending();
+        let peer = self.require_roster_neighbor("peer_address", &req.peer_address)?;
         let scope = peer.to_string();
         let paging = crate::list_page::parse_list_page_params(
             req.page_size,
@@ -1835,7 +1868,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             }
         })
         .await?
-        .ok_or_else(|| Status::not_found(format!("neighbor {peer} not found")))?;
+        .ok_or_else(|| missing_peer(initial_roster_pending, &peer))?;
         let reply: Option<RejectedRoutesReply> = match reply {
             SessionQueryOutcome::Reply(reply) => Some(reply),
             SessionQueryOutcome::SessionGone => None,
@@ -1886,12 +1919,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         request: Request<proto::ListPrePolicyRoutesRequest>,
     ) -> Result<Response<proto::ListPrePolicyRoutesResponse>, Status> {
         let req = request.into_inner();
-        let peer = crate::peer_selector::require_neighbor(
-            "peer_address",
-            &req.peer_address,
-            "",
-            self.import_roster.as_ref(),
-        )?;
+        let peer = self.require_roster_neighbor("peer_address", &req.peer_address)?;
         crate::pre_policy::list(&self.peer_mgr_tx, &peer, &req)
             .await
             .map(Response::new)
@@ -1948,12 +1976,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 ));
             }
         };
-        let peer_key = crate::peer_selector::parse_neighbor(
-            "peer",
-            &req.peer,
-            "",
-            self.import_roster.as_ref(),
-        )?;
+        let peer_key = self.optional_roster_neighbor("peer", &req.peer)?;
 
         // Compile the candidate source server-side, off the async workers.
         // Diagnostics are a successful RPC with compiled=false — the dry
@@ -2134,12 +2157,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 ));
             }
         };
-        let target_key = crate::peer_selector::require_neighbor(
-            "peer",
-            &req.peer,
-            "",
-            self.import_roster.as_ref(),
-        )?;
+        let target_key = self.require_roster_neighbor("peer", &req.peer)?;
         let target = crate::peer_selector::rib_peer(
             self.import_roster.as_ref(),
             target_key.address,
@@ -2422,18 +2440,15 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             ));
         }
         // Snapshot before loading the roster: completion publishes it first.
-        let initial_roster_pending = self
-            .settlement
-            .as_ref()
-            .is_some_and(|(_, gate)| gate.initial_roster_pending());
+        let initial_roster_pending = self.initial_roster_pending();
         // One load per roster per request (ADR-0136): selector parsing, peer
         // selection, import and datasets read this roster, held across the
         // awaits below.
         let roster = self.import_roster.as_ref().map(ImportRosterReader::load);
-        let key = crate::peer_selector::parse_neighbor_in(
+        let key = Self::optional_roster_neighbor_in(
+            initial_roster_pending,
             "peer_address",
             &req.peer_address,
-            "",
             roster.as_deref(),
         )?;
         let rib_peer = key.as_ref().map(|key| {
@@ -2455,13 +2470,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             Some(key) => {
                 let selected =
                     policy_stats_request(deadline, "peer_validation", audit.as_ref(), async {
-                        policy_stats_peer(&roster, key).ok_or_else(|| {
-                            if initial_roster_pending {
-                                Status::unavailable("initial configured-peer roster not installed")
-                            } else {
-                                Status::not_found(format!("neighbor {key} not found"))
-                            }
-                        })
+                        policy_stats_peer(&roster, key)
+                            .ok_or_else(|| missing_peer(initial_roster_pending, key))
                     })
                     .await?;
                 std::slice::from_ref(selected)

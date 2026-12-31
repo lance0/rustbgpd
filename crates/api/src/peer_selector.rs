@@ -204,6 +204,21 @@ pub(crate) fn require_neighbor(
         .ok_or_else(|| Status::invalid_argument(format!("{field} is required")))
 }
 
+/// Map a selector `NOT_FOUND` to retryable `UNAVAILABLE` while startup has
+/// not finished installing the configured-peer roster.
+pub(crate) fn map_selector_not_found<T>(
+    roster_pending: bool,
+    result: Result<T, Status>,
+) -> Result<T, Status> {
+    result.map_err(|status| {
+        if roster_pending && status.code() == tonic::Code::NotFound {
+            crate::actor_read::roster_pending()
+        } else {
+            status
+        }
+    })
+}
+
 /// The address to echo for a selector: the request's own text for a
 /// numbered neighbor, as before, and the bare address of a scoped one, whose
 /// interface is echoed separately.
