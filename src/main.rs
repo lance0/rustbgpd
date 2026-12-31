@@ -15743,6 +15743,31 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
     }
 
     #[test]
+    fn warm_checkpoint_digest_tracks_inline_asn_set_content() {
+        use rustbgpd_policy::{NamedPolicy, PolicyChain, rpol::RpolFile, sets::SetStore};
+
+        let digest = |asn: u32| {
+            let source = format!(
+                "asn-set customers {{ {asn} }}
+                 policy p {{ term t {{ if route.origin-as in customers {{ accept }} }} }}"
+            );
+            let compiled = RpolFile::parse(&source)
+                .unwrap()
+                .compile_policy("p", &[], &mut SetStore::new())
+                .unwrap();
+            let member = NamedPolicy::from_rpol("p".into(), Arc::new(compiled));
+            let chain = PolicyChain::from_named(vec![member]);
+            let mut session = checkpoint_plan_session();
+            session.canonical_import_policy = chain.warm_checkpoint_identity_v1().unwrap();
+            let plan = build_warm_checkpoint_plan(&[session]).unwrap();
+            resolved_import_policy_digest_v1(&plan.policy_inputs)
+                .unwrap()
+                .sha256
+        };
+        assert_ne!(digest(64500), digest(64501));
+    }
+
+    #[test]
     fn effective_config_digest_rejects_runtime_config_mismatch() {
         let before = effective_config_sha256("asn = 65001\n");
         let after = effective_config_sha256("asn = 65001\nhonor_blackhole = true\n");

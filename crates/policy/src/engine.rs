@@ -1663,6 +1663,11 @@ impl fmt::Debug for PolicyChain {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FINGERPRINT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Chains compiled on this thread, so tests can bound that work.
@@ -1703,9 +1708,10 @@ impl PolicyChain {
     /// the whole fleet-observation window (LAN-886). Cached per instance
     /// like `compiled` (fresh on `Clone`, carried by [`share`](Self::share)).
     ///
-    /// Identity is process-local diagnostics (live-vs-candidate planning
-    /// comparisons inside one daemon): the 128-bit digest is not stable
-    /// across releases and must not be persisted.
+    /// The live snapshot also feeds the config transaction token. Dataset
+    /// slots render only their binding identity, never mutable records or
+    /// refresh status. The 128-bit digest is process-local, not stable
+    /// across releases, and must not be persisted.
     #[must_use]
     pub fn groupability_fingerprint(&self) -> Arc<str> {
         Arc::clone(self.fingerprint.get_or_init(|| {
@@ -1714,6 +1720,8 @@ impl PolicyChain {
             struct HashWriter(std::collections::hash_map::DefaultHasher);
             impl fmt::Write for HashWriter {
                 fn write_str(&mut self, fragment: &str) -> fmt::Result {
+                    #[cfg(test)]
+                    FINGERPRINT_BYTES.set(FINGERPRINT_BYTES.get() + fragment.len());
                     self.0.write(fragment.as_bytes());
                     Ok(())
                 }

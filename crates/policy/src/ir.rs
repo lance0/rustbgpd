@@ -149,7 +149,7 @@ pub enum DatasetProbe {
 /// source is fixed when it is created and differs only for a handle that
 /// follows other contents than the live one: a retirement copy, or a
 /// successor beside the handle it replaces.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DatasetSlot {
     /// The declared dataset name.
     pub name: Arc<str>,
@@ -159,6 +159,18 @@ pub struct DatasetSlot {
     /// registry so content swaps are visible to installed chains
     /// without reinstalling them.
     pub handle: Arc<DatasetHandle>,
+}
+
+// Update-group fingerprints stream Debug. Match PartialEq without reading
+// the mutable snapshot or refresh status. V1 checkpoints exclude datasets.
+impl fmt::Debug for DatasetSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatasetSlot")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("source", &self.handle.source)
+            .finish()
+    }
 }
 
 impl PartialEq for DatasetSlot {
@@ -1300,8 +1312,8 @@ pub struct CompiledChain {
     /// in the source file — only datasets some guard actually
     /// references get a slot, so this table *is* the chain's dataset
     /// dependency list (the `requires_*`-style scoping input for
-    /// swap-time refresh). Live slot equality is (name, kind), never
-    /// content: a content swap does not change chain identity.
+    /// swap-time refresh). Slot equality uses name, kind and handle source,
+    /// never content: a content swap does not change chain identity.
     pub datasets: Vec<DatasetSlot>,
     /// The local speaker's ASN, stamped at attach time by the config
     /// chain resolver — the value `.rpol` `prepend as self` resolves

@@ -972,15 +972,11 @@ route_server_client = true
     responder.await.unwrap();
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "keeps the external dataset, real peer snapshot, and both planner verdicts in one load-bearing scenario"
-)]
-async fn independent_external_reparse_noop_and_pure_fib_have_zero_update_group_impact() {
-    let dir = tempfile::tempdir().unwrap();
-    let rpol_path = dir.path().join("catalog.rpol");
-    let dataset_path = dir.path().join("customers.list");
+fn dataset_export_config(
+    dir: &std::path::Path,
+) -> (String, std::path::PathBuf, std::path::PathBuf) {
+    let rpol_path = dir.join("catalog.rpol");
+    let dataset_path = dir.join("customers.list");
     std::fs::write(
         &rpol_path,
         r"
@@ -994,7 +990,7 @@ policy dataset-export {
     )
     .unwrap();
     std::fs::write(&dataset_path, "64500\n").unwrap();
-    let mut current = load_test_config(&format!(
+    let config = format!(
         r#"
 [global]
 asn = 65001
@@ -1018,7 +1014,19 @@ export_policy_chain = ["dataset-export"]
 "#,
         rpol_path = rpol_path.display().to_string(),
         dataset_path = dataset_path.display().to_string()
-    ));
+    );
+    (config, rpol_path, dataset_path)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps the external dataset, real peer snapshot, and both planner verdicts in one load-bearing scenario"
+)]
+async fn independent_external_reparse_noop_and_pure_fib_have_zero_update_group_impact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, rpol_path, dataset_path) = dataset_export_config(dir.path());
+    let mut current = load_test_config(&config);
     current.fib_tables.push(crate::config::FibTableConfig {
         name: "edge".to_string(),
         table_id: 1000,
@@ -1036,35 +1044,7 @@ export_policy_chain = ["dataset-export"]
     fib_candidate.fib_tables[0].metric = 201;
     let fib_candidate = toml::to_string_pretty(&fib_candidate).unwrap();
     let resolved = current.resolved_neighbors().unwrap();
-    let neighbor = &resolved[0];
-    let policy = neighbor
-        .export_policy
-        .as_ref()
-        .expect("export chain resolved");
-    assert!(policy.references_dataset("customers"));
-    let live_input = rustbgpd_rib::UpdateGroupClassifierInput {
-        policy_fingerprint: Some(policy.groupability_fingerprint().to_string()),
-        policy_provenance: Some(policy.groupability_provenance().to_string()),
-        policy_requires_peer_context: policy.requires_peer_context(),
-        target_is_ebgp: true,
-        target_is_rr_client: neighbor.transport_config.route_reflector_client,
-        target_local_role: neighbor
-            .transport_config
-            .peer
-            .local_role
-            .map(rustbgpd_wire::BgpRole::to_u8),
-        sendable_families: vec![(1, 1)],
-        llgr_families: Vec::new(),
-        add_path_send: false,
-        per_client_best: neighbor.transport_config.per_client_best,
-        interpret_rfc1997: rustbgpd_rib::Rfc1997Export::new(
-            neighbor.transport_config.interpret_rfc1997,
-            neighbor.transport_config.route_server_client,
-        ),
-        orr_vantage: neighbor.transport_config.orr_vantage,
-        orf_installed: false,
-        conditional_advertisement: false,
-    };
+    let live_input = dataset_export_input(&resolved[0]);
     let live_classification = rustbgpd_rib::classify_update_group(live_input.clone());
     let (tx, rx) = mpsc::channel(4);
     let (internal_tx, internal_rx) = mpsc::channel(1);
@@ -1288,6 +1268,122 @@ export_policy_chain = ["dataset-export"]
     tx.send(PeerManagerCommand::Shutdown).await.unwrap();
     task.await.unwrap();
     responder.await.unwrap();
+}
+
+fn dataset_export_input(
+    neighbor: &crate::config::ResolvedNeighbor,
+) -> rustbgpd_rib::UpdateGroupClassifierInput {
+    let policy = neighbor
+        .export_policy
+        .as_ref()
+        .expect("export chain resolved");
+    assert!(policy.references_dataset("customers"));
+    rustbgpd_rib::UpdateGroupClassifierInput {
+        policy_fingerprint: Some(policy.groupability_fingerprint().to_string()),
+        policy_provenance: Some(policy.groupability_provenance().to_string()),
+        policy_requires_peer_context: policy.requires_peer_context(),
+        target_is_ebgp: true,
+        target_is_rr_client: neighbor.transport_config.route_reflector_client,
+        target_local_role: neighbor
+            .transport_config
+            .peer
+            .local_role
+            .map(rustbgpd_wire::BgpRole::to_u8),
+        sendable_families: vec![(1, 1)],
+        llgr_families: Vec::new(),
+        add_path_send: false,
+        per_client_best: neighbor.transport_config.per_client_best,
+        interpret_rfc1997: rustbgpd_rib::Rfc1997Export::new(
+            neighbor.transport_config.interpret_rfc1997,
+            neighbor.transport_config.route_server_client,
+        ),
+        orr_vantage: neighbor.transport_config.orr_vantage,
+        orf_installed: false,
+        conditional_advertisement: false,
+    }
+}
+
+#[tokio::test]
+async fn two_neighbors_planned_across_a_dataset_refresh_are_both_no_op() {
+    use rustbgpd_policy::{datasets::DatasetData, sets::AsnSet};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, _, _) = dataset_export_config(dir.path());
+    config.push_str(
+        r#"
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+export_policy_chain = ["dataset-export"]
+"#,
+    );
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        crate::test_support::tier_authorized_uds_test_config(&config),
+    )
+    .unwrap();
+    let (mut mgr, _accepted, mut rib_rx, _keepalive) = accepted_identity_manager(&path);
+    let neighbors = mgr.current_config.resolved_neighbors().unwrap();
+    let row = |address: &str, index: usize| {
+        let input = dataset_export_input(&neighbors[index]);
+        rustbgpd_rib::UpdateGroupPeerSnapshot {
+            peer: PeerId::from_addr(address.parse().unwrap()),
+            classification: rustbgpd_rib::classify_update_group(input.clone()),
+            input,
+            runtime_membership: "group:0".to_string(),
+        }
+    };
+    // The first peer's cached identity predates publication; the second
+    // joins the same group after the live handle changes.
+    let first = row("192.0.2.1", 0);
+    let handle = mgr
+        .current_config
+        .policy
+        .dataset_bindings
+        .get("customers")
+        .unwrap();
+    assert_eq!(
+        handle.refresh(DatasetData::Asn(AsnSet::new([64500, 64999]))),
+        Some(2)
+    );
+    let snapshot = rustbgpd_rib::UpdateGroupSnapshot {
+        peers: vec![first, row("192.0.2.2", 1)],
+    };
+    let responder = tokio::spawn(async move {
+        let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await else {
+            panic!("plan snapshot query missing");
+        };
+        reply.send(snapshot).unwrap();
+    });
+
+    let unchanged = toml::to_string_pretty(&mgr.current_config).unwrap();
+    let plan = mgr
+        .plan_config_transaction(&unchanged, None, true)
+        .await
+        .unwrap();
+    responder.await.unwrap();
+
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Noop,
+        "{}",
+        plan.human_text
+    );
+    assert_eq!(plan.update_group_impact.entries.len(), 2);
+    assert_eq!(plan.update_group_impact.rollup.projected_shared_groups, 1);
+    for entry in &plan.update_group_impact.entries {
+        assert_eq!(
+            entry.transition, "no_op",
+            "peer {} changed: {entry:?}",
+            entry.peer.addr
+        );
+        assert!(!entry.local_resync, "peer {} resynced", entry.peer.addr);
+    }
+    assert_eq!(plan.update_group_impact.rollup.no_op, 2);
+    assert_eq!(plan.update_group_impact.rollup.affected_peers, 0);
+    assert_eq!(plan.update_group_impact.rollup.affected_families, 0);
+    assert_eq!(plan.update_group_impact.rollup.local_resyncs, 0);
 }
 
 #[tokio::test]
