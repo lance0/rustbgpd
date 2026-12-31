@@ -11,7 +11,9 @@ use std::process::ExitCode;
 use sha2::{Digest as _, Sha256};
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
-use crate::config::{Config, ConfigEpoch};
+use crate::config::{
+    Config, ConfigEpoch, MAX_CONFIG_FILE_BYTES, persisted_config_document_bounded,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -153,9 +155,8 @@ fn migrate(request: &Request) -> Result<Outcome, MigrationFailure> {
             .into());
     }
     let mut bytes = Vec::new();
-    source
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read CONFIG_PATH".to_string())?;
+    rustbgpd_api::credential_file::read_bounded(&mut source, MAX_CONFIG_FILE_BYTES, &mut bytes)
+        .map_err(|error| format!("cannot read CONFIG_PATH: {error}"))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| "CONFIG_PATH is not valid UTF-8 TOML".to_string())?;
     load_captured_config(text, load_base.as_deref(), "migration source")
@@ -165,6 +166,7 @@ fn migrate(request: &Request) -> Result<Outcome, MigrationFailure> {
         .map_err(|_| "CONFIG_PATH is not valid TOML".to_string())?;
     apply(request.action, &mut document)?;
     let candidate = document.to_string();
+    check_config_size(candidate.len() as u64)?;
 
     if candidate.as_bytes() == bytes {
         verify_source(
@@ -300,7 +302,17 @@ fn load_captured_config(
     base_dir: Option<&Path>,
     label: &str,
 ) -> Result<Config, String> {
-    Config::load_toml_with_diagnostics_at(content, label, base_dir)
+    let mut config = Config::load_toml_with_diagnostics_at(content, label, base_dir)?;
+    persisted_config_document_bounded(&mut config)
+        .map_err(|_| format!("cannot normalize {label} within {MAX_CONFIG_FILE_BYTES} bytes"))?;
+    Ok(config)
+}
+
+fn check_config_size(len: u64) -> Result<(), String> {
+    if len > MAX_CONFIG_FILE_BYTES {
+        return Err(format!("config exceeds {MAX_CONFIG_FILE_BYTES} bytes"));
+    }
+    Ok(())
 }
 
 fn verify_transform(action: Action, staged: &Config) -> Result<(), MigrationFailure> {
@@ -335,6 +347,7 @@ fn fingerprint_path(path: &Path, follow: bool) -> Result<Fingerprint, String> {
     }
     .map_err(|_| "cannot fingerprint migration path".to_string())?;
     let digest = if metadata.is_file() {
+        check_config_size(metadata.len())?;
         digest_path(path, &metadata)?
     } else {
         [0; 32]
@@ -346,6 +359,7 @@ fn fingerprint_file(file: &File) -> Result<Fingerprint, String> {
     let metadata = file
         .metadata()
         .map_err(|_| "cannot fingerprint CONFIG_PATH".to_string())?;
+    check_config_size(metadata.len())?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 8 * 1024];
     let mut offset = 0_u64;
