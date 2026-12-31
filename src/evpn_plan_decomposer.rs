@@ -692,6 +692,14 @@ pub(crate) fn decompose_evpn_runtime_candidate(
                 .map(|segment| (segment.esi, segment))
                 .collect()
         };
+    let mut owners = BTreeMap::new();
+    if !redefined_esis.is_empty() {
+        for segment in working.segments.values() {
+            for &vni in &segment.member_vnis {
+                owners.insert(vni, segment.esi);
+            }
+        }
+    }
     for esi in &redefined_esis {
         let cand_row = candidate_segments.get(esi).copied().ok_or_else(|| {
             unsupported(format!(
@@ -720,6 +728,16 @@ pub(crate) fn decompose_evpn_runtime_candidate(
                  newly added, so the redefine step (ordered before adds) would leave the \
                  segment with no members; add the member VNIs first, then redefine the segment"
             )));
+        }
+        for vni in &working_seg.member_vnis {
+            owners.remove(vni);
+        }
+        for &vni in &target.member_vnis {
+            if let Some(owner) = owners.insert(vni, *esi) {
+                return Err(unsupported(format!(
+                    "cannot decompose: VNI {vni} still belongs to Ethernet Segment {owner} when redefining {esi}"
+                )));
+            }
         }
         let delta = StepDelta::RedefineEthernetSegment {
             description: format!("Ethernet Segment {esi} redefine"),
@@ -2069,6 +2087,15 @@ originator_ip = "10.0.0.1"
 "#
             ))
         };
+
+        let swapped = build(1)
+            .replace("member_vnis = [200]", "member_vnis = [300]")
+            .replace("member_vnis = [100]", "member_vnis = [200]")
+            .replace("member_vnis = [300]", "member_vnis = [100]");
+        let Err(EvpnDecomposeError::Unsupported(message)) = decompose(&build(1), &swapped) else {
+            panic!("a member swap must not commit two owners of VNI 200");
+        };
+        assert!(message.contains("VNI 200"), "{message}");
 
         let steps = decompose(&build(1), &build(2))
             .expect("unchanged Ethernet Segments in descending ESI order must not trigger a spurious no-op add step");
