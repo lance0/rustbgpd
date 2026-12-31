@@ -10759,6 +10759,23 @@ fn unreachable_branches_and_deciding_chains_are_flagged() {
     );
 }
 
+#[test]
+fn formatting_separates_apply_statements_but_not_predicates() {
+    for first in ["set med 1", "apply a"] {
+        let source = format!(
+            "policy a {{ term t {{ accept }} }} policy p {{ term t {{ {first} apply a }} \
+             term u {{ if apply(a) {{ accept }} }} }}"
+        );
+        let output = super::format_rpol(&source).unwrap();
+        assert!(
+            output.contains(&format!("{first}\n        apply a\n")),
+            "{output}"
+        );
+        assert!(output.contains("if apply(a)"), "{output}");
+        assert_eq!(super::format_rpol(&output).unwrap(), output);
+    }
+}
+
 /// The formatter keeps `else if` and `else` on the closing brace's line,
 /// expands a chain's bodies, indents nested ones, and its output
 /// compiles to the same IR.
