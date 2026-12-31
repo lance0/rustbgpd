@@ -416,6 +416,9 @@
   ASN width at a refresh marker starts a new session. `unmatched_peers` can
   include configured peers. For `rustbgpd --check-mrt`, handle exit 2 when
   no UPDATE matched a neighbor the checker could evaluate.
+- Keep the local config that `rbgp doctor` discovers in a regular file.
+  It skips named pipes. An explicit `--pre-upgrade CONFIG` still accepts
+  a pipe or process substitution.
 - For [doctor](../docs/reference/operations.md#support-bundles-with-rbgp-doctor),
   distinguish failed checks (2), warnings alone (0) and command errors (1).
   Collect bundles as the account that reads them. Regular output files
