@@ -642,9 +642,15 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
     };
     let journal = session.journal.as_ref();
     let lock_released = journal.is_some_and(|journal| journal.lock_released);
-    // Lifecycle journals without an activation outcome never staged a
-    // candidate: the lock request itself was the ambiguous step.
-    let activated = journal.is_none_or(|journal| journal.activation_outcome.is_some());
+    let current_is_candidate = |journal: &Journal, target: &str| -> Result<bool, Error> {
+        if journal.phase != Phase::ActivationStarted && journal.activation_outcome.is_none() {
+            return Ok(false);
+        }
+        let candidate = journal.candidate_sha256.as_deref()
+            .and_then(|hash| journal_generation(state, hash))
+            .ok_or(Error::Refused("candidate generation unknown; inspect status and use recover release-lock with an explicit outcome"))?;
+        Ok(candidate == target)
+    };
     let mut plan = Vec::new();
     match verb {
         Verb::KeepCurrent { rbgp, force } => {
@@ -682,8 +688,8 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
                 previous: receipt_previous,
                 runtime_equal: equal,
             });
-            if journal.is_some() {
-                plan.push(Step::Callback(if activated {
+            if let Some(journal) = journal {
+                plan.push(Step::Callback(if current_is_candidate(journal, current)? {
                     Callback::Updated
                 } else {
                     Callback::Release
@@ -696,7 +702,10 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
             if lock_released {
                 return Err(Error::Refused(LOCK_RELEASED).into());
             }
-            if !activated {
+            if let Some(journal) = journal
+                && journal.activation_outcome.is_none()
+                && !current_is_candidate(journal, current.as_deref().unwrap_or_default())?
+            {
                 return Err(Error::Refused(
                     "no candidate was activated (the lock request was ambiguous); run recover release-lock --rolled-back, then recover clear",
                 )
