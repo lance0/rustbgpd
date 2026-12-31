@@ -4298,7 +4298,7 @@ pub enum ConfigError {
     InvalidListenAddresses { reason: String },
     #[error("invalid neighbor address {value:?}: {reason}")]
     InvalidNeighborAddress { value: String, reason: String },
-    #[error("invalid neighbor config for {address}: {field}: {reason}")]
+    #[error("invalid neighbor config for {}: {field}: {reason}", .address.escape_debug())]
     InvalidNeighborConfig {
         address: String,
         field: String,
