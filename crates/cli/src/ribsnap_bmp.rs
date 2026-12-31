@@ -482,7 +482,7 @@ struct PeerState {
     validation: UpdateValidationOptions,
     /// Families where Add-Path is in effect incumbent→peer (path IDs
     /// present in the encapsulated UPDATEs).
-    addpath: BTreeSet<Fam>,
+    addpath: Vec<(Afi, Safi)>,
     /// Families that must reach End-of-RIB for the peer to be complete:
     /// the unicast families negotiated in the OPENs, plus any family
     /// with observed Route Monitoring activity.
@@ -616,19 +616,26 @@ impl Importer {
         // incumbent's UPDATEs toward this peer iff the incumbent's sent
         // OPEN advertised send AND the peer's received OPEN advertised
         // receive for the family.
-        let sent_modes = addpath_modes(&sent_open);
-        let received_modes = addpath_modes(&received_open);
-        let addpath: BTreeSet<Fam> = expected
+        // Only these skipped families have Add-Path decoders. Passing RTC or
+        // BGP-LS to the codec would reject even an empty End-of-RIB.
+        let skipped = [
+            (Afi::Ipv4, Safi::MplsVpn),
+            (Afi::Ipv6, Safi::MplsVpn),
+            (Afi::Ipv4, Safi::LabeledUnicast),
+            (Afi::Ipv6, Safi::LabeledUnicast),
+        ]
+        .into_iter()
+        .filter(|&(afi, safi)| {
+            let cap = Capability::MultiProtocol { afi, safi };
+            sent_open.capabilities.contains(&cap) && received_open.capabilities.contains(&cap)
+        });
+        let addpath = expected
             .iter()
-            .copied()
-            .filter(|fam| {
-                matches!(
-                    sent_modes.get(fam),
-                    Some(AddPathMode::Send | AddPathMode::Both)
-                ) && matches!(
-                    received_modes.get(fam),
-                    Some(AddPathMode::Receive | AddPathMode::Both)
-                )
+            .map(|f| f.wire())
+            .chain(skipped)
+            .filter(|&family| {
+                addpath_mode(&sent_open, family, AddPathMode::Send)
+                    && addpath_mode(&received_open, family, AddPathMode::Receive)
             })
             .collect();
 
@@ -1008,19 +1015,22 @@ fn unicast_families(open: &OpenMessage) -> BTreeSet<Fam> {
     families
 }
 
-/// Per-family Add-Path modes advertised in an OPEN (last entry wins).
-fn addpath_modes(open: &OpenMessage) -> BTreeMap<Fam, AddPathMode> {
-    let mut modes = BTreeMap::new();
-    for capability in &open.capabilities {
-        if let Capability::AddPath(families) = capability {
-            for family in families {
-                if let Some(fam) = Fam::from_afi_safi(family.afi, family.safi) {
-                    modes.insert(fam, family.send_receive);
-                }
-            }
-        }
-    }
-    modes
+/// As before, the last tuple for a family determines its mode.
+fn addpath_mode(open: &OpenMessage, family: (Afi, Safi), direction: AddPathMode) -> bool {
+    open.capabilities
+        .iter()
+        .rev()
+        .find_map(|cap| {
+            let Capability::AddPath(entries) = cap else {
+                return None;
+            };
+            entries
+                .iter()
+                .rev()
+                .find(|e| (e.afi, e.safi) == family)
+                .map(|e| e.send_receive)
+        })
+        .is_some_and(|mode| mode == direction || mode == AddPathMode::Both)
 }
 
 /// Decode and fold one encapsulated BGP UPDATE into the peer's state.
@@ -1066,10 +1076,9 @@ fn fold_update(
         return Ok(());
     }
 
-    let addpath_v4 = state.addpath.contains(&Fam::V4Unicast);
-    let addpath_families: Vec<(Afi, Safi)> = state.addpath.iter().map(|f| f.wire()).collect();
+    let addpath_v4 = state.addpath.contains(&Fam::V4Unicast.wire());
     let parsed = update
-        .parse(four_octet_as, addpath_v4, &addpath_families)
+        .parse(four_octet_as, addpath_v4, &state.addpath)
         .map_err(|e| e.to_string())?;
 
     // RFC 4724 §2: a non-IPv4 End-of-RIB is an UPDATE whose only
@@ -1153,7 +1162,7 @@ fn fold_update(
     if let Some(mp) = mp_reach {
         match Fam::from_afi_safi(mp.afi, mp.safi) {
             Some(fam) => {
-                let addpath = state.addpath.contains(&fam);
+                let addpath = state.addpath.contains(&fam.wire());
                 for entry in &mp.announced {
                     let (addr, len) = split_prefix(entry.prefix);
                     let route =
@@ -2089,6 +2098,61 @@ mod tests {
     }
 
     #[test]
+    fn mixed_peer_accepts_empty_rtc_eor_with_add_path() {
+        let info = rib_out_info("192.0.2.1", 65001);
+        let caps = |mode| {
+            vec![
+                mp(Afi::Ipv4, Safi::Unicast),
+                mp(Afi::Ipv4, Safi::RtConstrain),
+                add_path(Afi::Ipv4, Safi::RtConstrain, mode),
+            ]
+        };
+        let sent = open_pdu(65500, caps(Mode::Send));
+        let received = open_pdu(65001, caps(Mode::Receive));
+        let mut capture = initiation();
+        capture.extend(peer_up(&info, &sent, &received));
+        capture.extend(route_monitoring(&info, &eor_mp(1, 132)));
+        capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 8)));
+        capture.extend(route_monitoring(&info, &eor_v4()));
+        let (snapshot, _) = run_capture(&capture).unwrap();
+        assert!(snapshot.contains("10.0.0.0/8"));
+    }
+
+    #[test]
+    fn mixed_peer_skips_vpn_add_path() {
+        let info = rib_out_info("192.0.2.1", 65001);
+        let caps = |mode| {
+            vec![
+                mp(Afi::Ipv4, Safi::Unicast),
+                mp(Afi::Ipv4, Safi::MplsVpn),
+                add_path(Afi::Ipv4, Safi::MplsVpn, mode),
+            ]
+        };
+        let sent = open_pdu(65500, caps(Mode::Send));
+        let received = open_pdu(65001, caps(Mode::Receive));
+        let mut capture = initiation();
+        capture.extend(peer_up(&info, &sent, &received));
+        // Path 1, 88 bits: label 100 and RD 65001:1, default route.
+        let nlri = [0, 0, 0, 1, 88, 0, 6, 65, 0, 0, 0xfd, 0xe9, 0, 0, 0, 1];
+        let mut reach = vec![0, 1, 128, 12, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1, 0];
+        reach.extend(nlri);
+        let mut attrs = attr(attr_type::MP_REACH_NLRI, &reach);
+        attrs.extend(attr(attr_type::ORIGIN, &[0]));
+        attrs.extend(as_path_attr(&[65500]));
+        capture.extend(route_monitoring(&info, &update_pdu(&[], &attrs, &[])));
+        let mut unreach = vec![0, 1, 128];
+        unreach.extend(nlri);
+        let attrs = attr(attr_type::MP_UNREACH_NLRI, &unreach);
+        capture.extend(route_monitoring(&info, &update_pdu(&[], &attrs, &[])));
+        capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 8)));
+        capture.extend(route_monitoring(&info, &eor_v4()));
+        let (snapshot, _) = run_capture(&capture).unwrap();
+        assert!(snapshot.contains("unicast only for 192.0.2.1"));
+        assert!(snapshot.contains("10.0.0.0/8"));
+        assert_eq!(snapshot.lines().count(), 3);
+    }
+
+    #[test]
     fn optional_non_transitive_attributes_are_kept() {
         let info = rib_out_info("192.0.2.1", 65001);
         let open = open_pdu(65001, vec![mp(Afi::Ipv4, Safi::Unicast)]);
@@ -2537,6 +2601,7 @@ mod tests {
             65500,
             vec![
                 mp(Afi::Ipv4, Safi::Unicast),
+                add_path(Afi::Ipv4, Safi::Unicast, Mode::Send),
                 add_path(Afi::Ipv4, Safi::Unicast, Mode::Receive),
             ],
         );
