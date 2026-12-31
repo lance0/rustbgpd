@@ -888,8 +888,10 @@ absent-field behavior in the last row.
 
 `rbgp policy check` reports `optional-field-negation` for a negated test
 that is false on a route without the value, so the negation matches that
-route: `!(optional-field == literal)`, and for `route.origin-as` and
-`peer.asn` also a comparison against a binding or parameter with any
+route. This includes `!(optional-field == literal)` and comparisons such
+as `!(peer.address == addr)` or `!(route.next-hop == addr)` when `addr`
+is an `ip` parameter. For `route.origin-as` and `peer.asn`, the lint also
+covers a comparison against a binding or parameter with any
 operator, any computed comparison such as
 `!(route.origin-as >= 64512)`, and a `let` binding
 of such a value compared or probed (`let o = route.origin-as;` then

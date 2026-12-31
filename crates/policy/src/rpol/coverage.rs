@@ -956,7 +956,10 @@ fn negated_optional(
                             | Field::PeerAsn
                             | Field::PeerGroup,
                         Rhs::Int(..) | Rhs::Ip(..) | Rhs::Prefix(..) | Rhs::Str(_)
-                    ) | (Field::RouteType | Field::Family, Rhs::Ident(_))
+                    ) | (
+                        Field::RouteType | Field::Family | Field::NextHop | Field::PeerAddress,
+                        Rhs::Ident(_)
+                    )
                 );
             optional.then(|| ("equality", resolved, field.render()))
         }
