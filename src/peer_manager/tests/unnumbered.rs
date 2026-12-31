@@ -5057,6 +5057,7 @@ fn interface_only_create(
         remote_asn_mode: mode,
         description: None,
         peer_group: None,
+        local_address: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

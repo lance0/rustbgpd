@@ -937,6 +937,15 @@ pub(crate) fn parse_presence_aware_create(
         }
         _ => {}
     }
+    let local_address = config
+        .local_address
+        .as_deref()
+        .map(|raw| {
+            raw.parse::<IpAddr>().map_err(|error| {
+                Status::invalid_argument(format!("invalid local_address {raw:?}: {error}"))
+            })
+        })
+        .transpose()?;
     if config.hold_time > 0 && config.hold_time < 3 {
         return Err(Status::invalid_argument("hold_time must be 0 or >= 3"));
     }
@@ -1013,6 +1022,7 @@ pub(crate) fn parse_presence_aware_create(
         remote_asn_mode,
         description: (!config.description.trim().is_empty()).then_some(config.description),
         peer_group: (!config.peer_group.trim().is_empty()).then_some(config.peer_group),
+        local_address,
         hold_time,
         min_hold_time,
         send_hold_time: config.send_hold_time,
@@ -1120,6 +1130,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
             RemoteAsnMode::External | RemoteAsnMode::Internal => 0,
         },
         remote_asn_mode: remote_asn_mode_to_proto(info.remote_asn_mode).into(),
+        local_address: info.local_address.map(|addr| addr.to_string()),
         description: info.description.clone(),
         hold_time: info.hold_time.map_or(0, u32::from),
         min_hold_time: info.min_hold_time.map(u32::from),
@@ -3681,6 +3692,48 @@ mod tests {
             assert_eq!(config.remote_asn_mode, proto_mode as i32);
             assert_eq!(state.negotiated_session.unwrap().remote_asn, Some(65009));
         }
+    }
+
+    #[test]
+    fn neighbor_local_address_parses_on_create_and_round_trips_on_read() {
+        let mut cfg = proto::NeighborConfig {
+            address: "10.255.0.3".into(),
+            remote_asn: 65001,
+            local_address: Some("10.255.0.1".into()),
+            ..Default::default()
+        };
+        let intent = proto::NeighborCreateIntent {
+            config: Some(cfg.clone()),
+            override_mask: Some(prost_types::FieldMask::default()),
+        };
+        let parsed = parse_presence_aware_create(intent).unwrap();
+        assert_eq!(parsed.local_address, Some("10.255.0.1".parse().unwrap()));
+
+        // Invalid syntax is rejected before peer-manager mutation.
+        cfg.local_address = Some("not-an-ip".into());
+        let err = parse_presence_aware_create(proto::NeighborCreateIntent {
+            config: Some(cfg),
+            override_mask: Some(prost_types::FieldMask::default()),
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("local_address"));
+
+        // Read response preserves configured local_address and omits when absent.
+        let mut info = peer_info("10.255.0.3".parse().unwrap());
+        assert_eq!(
+            peer_info_to_proto(&info).config.unwrap().local_address,
+            None
+        );
+        info.local_address = Some("10.255.0.1".parse().unwrap());
+        assert_eq!(
+            peer_info_to_proto(&info)
+                .config
+                .unwrap()
+                .local_address
+                .as_deref(),
+            Some("10.255.0.1")
+        );
     }
 
     #[test]

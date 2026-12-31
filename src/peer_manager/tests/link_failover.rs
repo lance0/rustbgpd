@@ -747,6 +747,7 @@ async fn add_peer_and_reload_still_refuse_missing_link_local_interface() {
                 remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
                 description: Some("test-peer".to_string()),
                 peer_group: None,
+                local_address: None,
                 hold_time: None,
                 min_hold_time: None,
                 send_hold_time: None,

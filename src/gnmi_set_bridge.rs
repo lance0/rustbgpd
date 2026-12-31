@@ -489,6 +489,7 @@ fn empty_neighbor(address: IpAddr) -> Neighbor {
         gr_stale_routes_time: None,
         gr_eor_grace_time: None,
         llgr_stale_time: None,
+        local_address: None,
         local_ipv6_nexthop: None,
         route_reflector_client: None,
         orr_vantage: None,

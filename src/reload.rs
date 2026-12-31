@@ -263,6 +263,7 @@ pub(crate) fn build_peer_mgr_config(
         remote_asn_external: tc.peer.remote_asn_external,
         description: resolved.label.clone(),
         peer_group: resolved.peer_group.clone(),
+        local_address: resolved.local_address,
         admin_down: resolved.admin_down.clone(),
         restore_admin_enabled: None,
         restore_graceful_shutdown: false,
@@ -19513,6 +19514,7 @@ remote_asn = 65002
                     remote_asn_mode: RemoteAsnMode::Numeric,
                     description: Some("runtime peer".to_string()),
                     peer_group: None,
+                    local_address: None,
                     hold_time: Some(90),
                     min_hold_time: None,
                     send_hold_time: None,
@@ -19569,6 +19571,10 @@ remote_asn = 65002
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end config bridge ack-failure regression keeps setup and assertions together"
+    )]
     async fn config_bridge_does_not_advance_snapshot_on_acked_static_neighbor_persist_failure() {
         use rustbgpd_api::peer_types::{ConfigEvent, PresenceAwareNeighborCreate, RemoteAsnMode};
         use rustbgpd_wire::{Afi, Safi};
@@ -19594,6 +19600,7 @@ remote_asn = 65002
                     remote_asn_mode: RemoteAsnMode::Numeric,
                     description: Some("runtime peer".to_string()),
                     peer_group: None,
+                    local_address: None,
                     hold_time: Some(90),
                     min_hold_time: None,
                     send_hold_time: None,

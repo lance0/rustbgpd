@@ -183,7 +183,13 @@ async fn a_refused_save_restores_a_neighbor_whose_router_was_turned_away() {
         drop(socket);
         Client::connect(&peers).await.is_none()
     };
-    let undone = undone(&mut daemon, &range(), Undo::RefusedSave, turned_away).await;
+    let undone = Box::pin(undone(
+        &mut daemon,
+        &range(),
+        Undo::RefusedSave,
+        turned_away,
+    ))
+    .await;
     assert!(undone);
     let _router = Client::connect(&peers).await.expect("the neighbor is back");
     assert!(!daemon.info().await.is_dynamic);

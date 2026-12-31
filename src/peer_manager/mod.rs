@@ -697,6 +697,8 @@ struct ManagedPeerState {
     remote_asn: u32,
     description: String,
     peer_group: Option<String>,
+    /// Explicitly configured or peer-group-inherited per-neighbor `local_address`.
+    configured_local_address: Option<IpAddr>,
     enabled: bool,
     /// An explicit disable is in force, whatever latch the peer has as well.
     operator_disabled: bool,
@@ -2627,6 +2629,10 @@ impl PeerManager {
         None
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps every per-peer config field into TransportConfig in one audited place"
+    )]
     fn build_transport_config(&self, config: &PeerManagerNeighborConfig) -> TransportConfig {
         let families = if config.families.is_empty() {
             vec![(Afi::Ipv4, Safi::Unicast)]
@@ -2673,7 +2679,9 @@ impl PeerManager {
             Some(rustbgpd_transport::ForwardingStateSource::Configured(
                 crate::forwarding_state::configured_kernel_families(&self.current_config),
             ));
-        transport.local_address = self.current_config.active_source_for(config.address);
+        transport.local_address = config
+            .local_address
+            .or_else(|| self.current_config.active_source_for(config.address));
         transport.peer_interface.clone_from(&config.interface);
         transport.peer_scope_id = scope_id;
         transport.max_prefixes = config.max_prefixes;

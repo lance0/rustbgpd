@@ -1491,7 +1491,14 @@ where
                 "local and remote BGP transport addresses use different families",
             ));
         }
-        socket.bind(&socket2::SockAddr::from(SocketAddr::new(local_address, 0)))?;
+        socket
+            .bind(&socket2::SockAddr::from(SocketAddr::new(local_address, 0)))
+            .map_err(|err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!("failed to bind local_address {local_address}: {err}"),
+                )
+            })?;
     }
 
     crate::socket_opts::set_network_control(&socket, config.remote_addr);

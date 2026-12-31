@@ -59,6 +59,8 @@ struct JsonPeerGroupDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     llgr_stale_time: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    local_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     local_ipv6_nexthop: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route_reflector_client: Option<bool>,
@@ -105,6 +107,7 @@ fn json_peer_group_detail(
         gr_peer_restart_time_max: def.gr_peer_restart_time_max,
         gr_stale_routes_time: def.gr_stale_routes_time,
         llgr_stale_time: def.llgr_stale_time,
+        local_address: def.local_address.clone(),
         local_ipv6_nexthop: def.local_ipv6_nexthop.clone(),
         route_reflector_client: def.route_reflector_client,
         orr_vantage: def.orr_vantage.clone(),
@@ -247,6 +250,9 @@ pub async fn get(connection: Connection, name: &str, json: bool) -> Result<(), C
         }
         if let Some(t) = def.llgr_stale_time {
             outln!("LLGR Stale Time:       {t}")?;
+        }
+        if let Some(a) = &def.local_address {
+            outln!("Local Address:         {a}")?;
         }
         if let Some(n) = &def.local_ipv6_nexthop {
             outln!("Local IPv6 Nexthop:    {n}")?;
@@ -433,6 +439,7 @@ mod tests {
             gr_peer_restart_time_max: Some(127),
             gr_stale_routes_time: Some(u64::MAX),
             llgr_stale_time: Some(109),
+            local_address: Some("local_address-value".to_string()),
             local_ipv6_nexthop: Some("local_ipv6_nexthop-value".to_string()),
             route_reflector_client: Some(false),
             route_server_client: Some(true),

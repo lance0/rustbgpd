@@ -167,6 +167,136 @@ async fn active_open_uses_the_configured_local_source_address() {
     handle.shutdown().await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn active_open_unassigned_local_address_fails_with_readable_reason_and_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = transport_config(listener.local_addr().unwrap());
+    // RFC 5737 TEST-NET-2 address not assigned on the host; no IP_FREEBIND.
+    config.local_address = Some("198.51.100.254".parse().unwrap());
+    config.peer.connect_retry_secs = 1;
+    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let handle = PeerHandle::spawn(
+        config,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    handle.start().await.unwrap();
+
+    let state = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(state) = handle.query_state_timeout(Duration::from_millis(100)).await
+                && !state.last_error.is_empty()
+            {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session should record bind failure as last_error");
+
+    assert!(
+        state
+            .last_error
+            .contains("failed to bind local_address 198.51.100.254"),
+        "expected readable local_address bind error, got: {}",
+        state.last_error
+    );
+    // Session remains alive in Active/Connect retry state rather than crashing.
+    assert!(
+        matches!(
+            state.fsm_state,
+            SessionState::Active | SessionState::Connect
+        ),
+        "expected retrying state, got {:?}",
+        state.fsm_state
+    );
+    handle.shutdown().await.unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn active_open_with_local_address_and_gtsm_connects_from_local_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    // Both ends must send TTL 255 for RFC 5082 GTSM (hops=1).
+    let listener_sock = socket2::SockRef::from(&listener);
+    rustbgpd_transport::set_gtsm(&listener_sock, listener_addr, std::num::NonZeroU8::MIN).unwrap();
+    let mut config = transport_config(listener_addr);
+    config.local_address = Some("127.0.0.2".parse().unwrap());
+    config.ttl_security_hops = std::num::NonZeroU8::new(1);
+    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let handle = PeerHandle::spawn(
+        config,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    handle.start().await.unwrap();
+    let (_stream, peer) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("GTSM active open with local_address should connect")
+        .unwrap();
+    assert_eq!(peer.ip(), "127.0.0.2".parse::<std::net::IpAddr>().unwrap());
+    handle.shutdown().await.unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn active_open_with_local_address_and_md5_connects_from_local_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let local_source: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    let listener_sock = socket2::SockRef::from(&listener);
+    if let Err(err) = rustbgpd_transport::set_tcp_md5sig(
+        &listener_sock,
+        std::net::SocketAddr::new(local_source, 0),
+        "local-addr-md5-secret",
+    ) {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOPROTOOPT | libc::ENOENT | libc::EOPNOTSUPP)
+        ) {
+            return;
+        }
+        panic!("unexpected MD5 setsockopt error: {err}");
+    }
+
+    let mut config = transport_config(listener_addr);
+    config.local_address = Some(local_source);
+    config.md5_password = Some("local-addr-md5-secret".into());
+    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let handle = PeerHandle::spawn(
+        config,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    handle.start().await.unwrap();
+    let (_stream, peer) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("TCP MD5 active open with local_address should connect")
+        .unwrap();
+    assert_eq!(peer.ip(), local_source);
+    handle.shutdown().await.unwrap().unwrap();
+}
+
 async fn wait_for_fsm_state(handle: &PeerHandle, expected: SessionState) {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {

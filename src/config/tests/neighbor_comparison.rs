@@ -64,6 +64,7 @@ const SHARED: &[Row] = &[
     ("gr_stale_routes_time", EBGP, "", "360", "300"),
     ("gr_eor_grace_time", EBGP, "", "0", "5"),
     ("llgr_stale_time", EBGP, "", "0", "100"),
+    ("local_address", EBGP, "", "'10.255.0.1'", "'10.255.0.2'"),
     ("local_ipv6_nexthop", EBGP, DUAL, "'2001:db8::1'", "'2001:db8::2'"),
     ("route_reflector_client", IBGP, "", "false", "true"),
     ("orr_vantage", IBGP, "route_reflector_client = true", "'192.0.2.1'", "'192.0.2.2'"),

@@ -1933,7 +1933,12 @@ mask, even when no overrides are selected. It does not retry another payload.
 The daemon always dials TCP port 179; a neighbor has no port setting.
 
 On create, zero `hold_time` inherits the group setting (default 90 seconds);
-a nonzero value must be 3–65535. Omit `min_hold_time` and `send_hold_time`
+a nonzero value must be 3–65535. Omit `local_address` to inherit any
+peer-group `local_address` (when set, it must be a usable unicast IP matching
+the neighbor's address family and is refused for link-local or unnumbered
+neighbors; reads report the effective configured or inherited `local_address`,
+distinct from `NegotiatedSessionState.local_address` which reports the live
+socket address). Omit `min_hold_time` and `send_hold_time`
 to inherit. An explicit `min_hold_time` must be 3–65535 seconds and no
 greater than the effective hold time, which must be nonzero. It rules out
 a peer proposal of zero. `send_hold_time` defaults to the greater of

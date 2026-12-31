@@ -434,6 +434,7 @@ fn create(address: IpAddr) -> PresenceAwareNeighborCreate {
         remote_asn_mode: RemoteAsnMode::default(),
         description: None,
         peer_group: Some("edge".into()),
+        local_address: None,
         hold_time: None,
         min_hold_time: None,
         send_hold_time: None,

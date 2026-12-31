@@ -422,6 +422,7 @@ fn validate_interface_only_gtsm(
 fn bind_time_projection(resolved: ResolvedNeighbor) -> BindTimeProjection {
     let ResolvedNeighbor {
         mut transport_config,
+        local_address: _,
         admin_down,
         max_prefix_restart_seconds,
         label: _,
@@ -665,6 +666,15 @@ impl Config {
     /// its peer group.
     fn validate_interface_only_fields(&self, neighbor: &Neighbor) -> Result<(), ConfigError> {
         let group = self.peer_group_for_neighbor(neighbor)?;
+        if neighbor.local_address.is_some()
+            || group.is_some_and(|group| group.local_address.is_some())
+        {
+            return Err(invalid(
+                neighbor,
+                "local_address",
+                "local_address is not supported on unnumbered (interface-only) neighbors",
+            ));
+        }
         if neighbor.md5_password.is_some()
             || group.is_some_and(|group| group.md5_password.is_some())
         {

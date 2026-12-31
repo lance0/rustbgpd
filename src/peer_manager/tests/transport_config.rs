@@ -255,6 +255,7 @@ fn build_transport_config_reflects_every_transport_field() {
         remote_asn_external: true,
         description: "sentinel-description".to_string(),
         peer_group: Some("rr-clients".to_string()),
+        local_address: Some("10.255.0.1".parse().unwrap()),
         hold_time: Some(240),
         send_hold_time: Some(600),
         slow_peer_threshold_pct: 77,
@@ -342,6 +343,7 @@ fn build_transport_config_reflects_every_transport_field() {
         remote_asn_external,
         description: _description, // NON-TRANSPORT: operator label only.
         peer_group,
+        local_address,
         admin_down: _admin_down, // NON-TRANSPORT: manager-owned admin state.
         hold_time,
         send_hold_time,
@@ -469,6 +471,7 @@ fn build_transport_config_reflects_every_transport_field() {
     // here we just keep the field named/consumed and pin the disabled outcome.
     assert!(!*gr_restart_eligible);
     assert!(t.gr_restart_until.is_none(), "gr_restart_until");
+    assert_eq!(t.local_address, *local_address, "local_address");
     assert_eq!(
         t.local_ipv6_nexthop, *local_ipv6_nexthop,
         "local_ipv6_nexthop"

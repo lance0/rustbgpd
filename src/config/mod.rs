@@ -972,6 +972,18 @@ impl Config {
             if let Ok(address) = neighbor.address.parse::<IpAddr>() {
                 neighbor.address = address.to_string();
             }
+            if let Some(local) = neighbor.local_address.as_mut()
+                && let Ok(address) = local.parse::<IpAddr>()
+            {
+                *local = address.to_string();
+            }
+        }
+        for group in self.peer_groups.values_mut() {
+            if let Some(local) = group.local_address.as_mut()
+                && let Ok(address) = local.parse::<IpAddr>()
+            {
+                *local = address.to_string();
+            }
         }
     }
 
@@ -3072,7 +3084,8 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
             ConfigFieldImpact::SessionReset,
             "session reset: OPEN renegotiation",
         ),
-        "md5_password" | "ttl_security" | "ttl_security_hops" | "send_hold_time" => (
+        "local_address" | "md5_password" | "ttl_security" | "ttl_security_hops"
+        | "send_hold_time" => (
             ConfigFieldImpact::SessionReset,
             "session reset: TCP re-establish",
         ),
@@ -3276,6 +3289,7 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(gr_stale_routes_time);
     cmp_field!(gr_eor_grace_time);
     cmp_field!(llgr_stale_time);
+    cmp_field!(local_address);
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);
@@ -3458,6 +3472,7 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.gr_stale_routes_time == new.gr_stale_routes_time
         && old.gr_eor_grace_time == new.gr_eor_grace_time
         && old.llgr_stale_time == new.llgr_stale_time
+        && old.local_address == new.local_address
         && old.local_ipv6_nexthop == new.local_ipv6_nexthop
         && old.route_reflector_client == new.route_reflector_client
         && old.orr_vantage == new.orr_vantage
@@ -4815,6 +4830,10 @@ impl Config {
             neighbor.tcp_mss = neighbor
                 .tcp_mss
                 .or_else(|| group.and_then(|group| group.tcp_mss));
+            neighbor.local_address = neighbor
+                .local_address
+                .clone()
+                .or_else(|| group.and_then(|group| group.local_address.clone()));
             neighbor.route_reflector_client = Some(
                 neighbor
                     .route_reflector_client
@@ -8954,6 +8973,7 @@ pub fn describe_peer_group_changes(
     cmp_field!(gr_stale_routes_time);
     cmp_field!(gr_eor_grace_time);
     cmp_field!(llgr_stale_time);
+    cmp_field!(local_address);
     cmp_field!(local_ipv6_nexthop);
     cmp_field!(route_reflector_client);
     cmp_field!(orr_vantage);
@@ -9063,6 +9083,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         gr_peer_restart_time_max: _,
         gr_stale_routes_time: _,
         llgr_stale_time: _,
+        local_address: _,
         local_ipv6_nexthop: _,
         route_reflector_client: _,
         orr_vantage: _,

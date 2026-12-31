@@ -259,6 +259,7 @@ fn manager_peer_info(
         remote_asn: managed.remote_asn,
         description: managed.description.clone(),
         peer_group: managed.peer_group.clone(),
+        local_address: managed.configured_local_address,
         state: SessionState::Idle,
         enabled: managed.enabled,
         admin_down_reason: admin_down_reason(managed),
@@ -365,6 +366,7 @@ pub(super) fn unbound_interface_only_info(
         remote_asn: tc.peer.remote_asn,
         description: resolved.label.clone(),
         peer_group: resolved.peer_group.clone(),
+        local_address: resolved.local_address,
         state: SessionState::Idle,
         enabled,
         admin_down_reason: (!enabled).then_some(if resolved.admin_down.is_some() {

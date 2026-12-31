@@ -6876,6 +6876,10 @@ async fn run_with_deadlines(
                             support: JsonNeighbor {
                                 address: cfg.map(|c| c.address.clone()).unwrap_or_default(),
                                 interface: cfg.map(|c| c.interface.clone()).unwrap_or_default(),
+                                local_address: cfg
+                                    .and_then(|c| c.local_address.as_deref())
+                                    .filter(|addr| !addr.is_empty())
+                                    .map(ToOwned::to_owned),
                                 remote_asn: cfg.map(|c| c.remote_asn).unwrap_or(0),
                                 remote_asn_mode: output::remote_asn_mode_label(cfg),
                                 learned_peer_address: n.learned_peer_address.clone(),
@@ -7633,6 +7637,7 @@ mod tests {
             support: JsonNeighbor {
                 address: address.to_string(),
                 interface: interface.to_string(),
+                local_address: None,
                 remote_asn: 65001,
                 remote_asn_mode: "numeric",
                 learned_peer_address: String::new(),

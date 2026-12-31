@@ -1053,6 +1053,7 @@ async fn a_deleted_static_neighbor_ends_a_dead_lettered_graceful_shutdown() {
             remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
             description: Some("test-peer".to_string()),
             peer_group: None,
+            local_address: None,
             hold_time: None,
             min_hold_time: None,
             send_hold_time: None,

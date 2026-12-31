@@ -705,6 +705,7 @@ fn insert_dialing_source_with_retry(
                 remote_asn: SOURCE_ASN,
                 description: "dialing source".to_string(),
                 peer_group: None,
+                configured_local_address: None,
                 enabled: true,
                 operator_disabled: false,
                 hold_time,
