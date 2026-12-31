@@ -1097,6 +1097,17 @@ fn rollback_with_corrupt_receipt_uses_explicit_target() {
     unchanged(&rig, &before, "rollback without receipt");
     let mut with_to = base;
     with_to.extend(["--to", previous.as_str()]);
+    let wrong = format!("generations/{}", "0".repeat(64));
+    fs::rename(rig.state.join(&previous), rig.state.join(&wrong)).unwrap();
+    let mut renamed = with_to.clone();
+    *renamed.last_mut().unwrap() = &wrong;
+    let before = snapshot(&rig.root);
+    for apply in [false, true] {
+        let output = rig.recover_cli(renamed.clone(), apply, "https://ixp.example.net", false);
+        failed(&output, 2, &["not a published generation"], "misnamed rollback target");
+        unchanged(&rig, &before, "misnamed rollback target");
+    }
+    fs::rename(rig.state.join(&wrong), rig.state.join(&previous)).unwrap();
     let output = rig.recover_cli(with_to.clone(), false, "https://ixp.example.net", false);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let output = rig.recover_cli(with_to, true, "https://ixp.example.net", false);
