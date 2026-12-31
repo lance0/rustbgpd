@@ -677,18 +677,20 @@ async fn poll_once(
         }
     }
 
+    let now = Instant::now();
     if now >= state.next_metrics_poll {
-        state.next_metrics_poll = now + METRICS_POLL_INTERVAL;
-        let mut client = connection.control_listing_client();
-        match tokio::time::timeout_at(deadline, client.get_metrics(MetricsRequest {})).await {
-            Ok(Ok(response)) => {
+        if state.metrics_freshness == Freshness::Fresh {
+            state.metrics_freshness = Freshness::Stale;
+        }
+        // A range timeout leaves the scrape due for the next refresh.
+        if now < deadline {
+            state.next_metrics_poll = now + METRICS_POLL_INTERVAL;
+            let mut client = connection.control_listing_client();
+            if let Ok(Ok(response)) =
+                tokio::time::timeout_at(deadline, client.get_metrics(MetricsRequest {})).await
+            {
                 state.rpki_vrp_count = parse_vrp_count(&response.into_inner().prometheus_text);
                 state.metrics_freshness = Freshness::Fresh;
-            }
-            _ => {
-                if state.metrics_freshness != Freshness::Unavailable {
-                    state.metrics_freshness = Freshness::Stale;
-                }
             }
         }
     }
@@ -1675,18 +1677,23 @@ mod tests {
             .store(false, Ordering::SeqCst);
         tokio::time::advance(METRICS_POLL_INTERVAL).await;
         let ranges = server.state.list_dynamic_neighbors_response.lock().await;
-        let metrics = server.state.metrics_text.lock().await;
         let stalled = poll_once(&connection, &mut state, interval).await;
-        drop(metrics);
-        drop(ranges);
+        assert_eq!(server.state.metrics_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stalled.rpki_vrp_count, Some(12));
+        assert_eq!(stalled.metrics_freshness, Freshness::Stale);
+        *server.state.metrics_text.lock().await =
+            Some("bgp_rpki_vrps{afi=\"ipv4\"} 19\nbgp_rpki_vrps{afi=\"ipv6\"} 0\n".into());
+        tokio::time::advance(interval).await;
         let next = poll_once(&connection, &mut state, interval).await;
+        drop(ranges);
+        assert_eq!(next.rpki_vrp_count, Some(19));
+        assert_eq!(next.metrics_freshness, Freshness::Fresh);
+        assert_eq!(server.state.metrics_calls.load(Ordering::SeqCst), 2);
         for sample in [stalled, next] {
             assert!(sample.health_fresh && sample.error.is_none());
             assert_eq!(sample.neighbors_freshness, Freshness::Fresh);
             assert_eq!(sample.dynamic_range_count, Some(0));
             assert_eq!(sample.dynamic_ranges_freshness, Freshness::Stale);
-            assert_eq!(sample.rpki_vrp_count, Some(12));
-            assert_eq!(sample.metrics_freshness, Freshness::Stale);
         }
     }
 
