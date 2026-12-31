@@ -181,6 +181,12 @@ pub struct PeerRates {
     pub updates_per_sec_tx: f64,
 }
 
+impl PeerRates {
+    fn total(&self) -> f64 {
+        self.updates_per_sec_rx + self.updates_per_sec_tx
+    }
+}
+
 pub(crate) fn neighbor_key(neighbor: &NeighborState) -> Option<String> {
     neighbor.config.as_ref().map(|config| {
         if config.interface.is_empty() {
@@ -372,8 +378,18 @@ impl App {
                 self.should_quit = true
             }
             KeyCode::Char('e') => self.show_events = !self.show_events,
-            KeyCode::Char('s') => self.sort_column = self.sort_column.next(),
-            KeyCode::Char('S') => self.sort_ascending = !self.sort_ascending,
+            KeyCode::Char('s' | 'S') => {
+                if key.code == KeyCode::Char('s') {
+                    self.sort_column = self.sort_column.next();
+                } else {
+                    self.sort_ascending = !self.sort_ascending;
+                }
+                if !self.neighbors.is_empty() {
+                    let selected = self.selected_address();
+                    self.sort_neighbors();
+                    self.restore_selection(selected.as_deref());
+                }
+            }
             KeyCode::Char('j') | KeyCode::Down => self.select_next(),
             KeyCode::Char('k') | KeyCode::Up => self.select_prev(),
             KeyCode::Enter => {
@@ -951,11 +967,7 @@ impl App {
             return;
         }
 
-        let selected_addr = self
-            .peer_table_state
-            .selected()
-            .and_then(|i| self.neighbors.get(i))
-            .and_then(neighbor_key);
+        let selected_addr = self.selected_address();
 
         let elapsed = now.duration_since(self.last_rate_calc).as_secs_f64();
         if elapsed > 0.5 {
@@ -1024,8 +1036,18 @@ impl App {
             self.endpoint_changed(peer);
         }
 
+        self.restore_selection(selected_addr.as_deref());
+    }
+
+    fn selected_address(&self) -> Option<String> {
+        self.peer_table_state
+            .selected()
+            .and_then(|i| self.neighbors.get(i))
+            .and_then(neighbor_key)
+    }
+
+    fn restore_selection(&mut self, selected_addr: Option<&str>) {
         let selected_idx = selected_addr
-            .as_deref()
             .and_then(|address| {
                 self.neighbors
                     .iter()
@@ -1078,17 +1100,13 @@ impl App {
                     (a, b) => return a.is_none().cmp(&b.is_none()),
                 },
                 SortColumn::UpdateRate => {
-                    let rate_a = rates
-                        .get(neighbor_key(a).as_deref().unwrap_or(""))
-                        .map(|r| r.updates_per_sec_rx)
-                        .unwrap_or(0.0);
-                    let rate_b = rates
-                        .get(neighbor_key(b).as_deref().unwrap_or(""))
-                        .map(|r| r.updates_per_sec_rx)
-                        .unwrap_or(0.0);
-                    rate_a
-                        .partial_cmp(&rate_b)
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    let rate = |peer| {
+                        rates
+                            .get(neighbor_key(peer).as_deref().unwrap_or(""))
+                            .map(PeerRates::total)
+                            .unwrap_or(0.0)
+                    };
+                    rate(a).total_cmp(&rate(b))
                 }
                 SortColumn::Flaps => a.flap_count.cmp(&b.flap_count),
             };
@@ -1099,7 +1117,7 @@ impl App {
     pub fn peer_update_rate(&self, addr: &str) -> f64 {
         self.peer_rates
             .get(addr)
-            .map(|r| r.updates_per_sec_rx + r.updates_per_sec_tx)
+            .map(PeerRates::total)
             .unwrap_or(0.0)
     }
 
@@ -2555,6 +2573,39 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert!(app.take_rib_intent().is_none());
         assert_eq!(app.view, View::RouteExplorer("198.51.100.1".into()));
+    }
+
+    #[test]
+    fn update_rate_sort_tracks_display_and_selection_between_polls() {
+        let mut app = App::new();
+        let start = app.last_rate_calc;
+        let sample = |t| {
+            snapshot(vec![
+                counters(neighbor("192.0.2.1", t), t, 100 * t),
+                counters(neighbor("192.0.2.2", t), 2 * t, 0),
+            ])
+        };
+        for t in 1..=2 {
+            app.on_data_at(sample(t), start + std::time::Duration::from_secs(t));
+        }
+        app.sort_column = SortColumn::TxPfx;
+        app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(
+            neighbor_key(&app.neighbors[0]).as_deref(),
+            Some("192.0.2.2")
+        );
+        assert_eq!(app.peer_table_state.selected(), Some(1));
+        app.on_key(key(KeyCode::Char('S')));
+        assert_eq!(app.peer_table_state.selected(), Some(0));
+        assert_eq!(
+            neighbor_key(&app.neighbors[0]).as_deref(),
+            Some("192.0.2.1")
+        );
+        app.on_data_at(sample(3), start + std::time::Duration::from_secs(3));
+        assert_eq!(
+            neighbor_key(&app.neighbors[0]).as_deref(),
+            Some("192.0.2.1")
+        );
     }
 
     #[test]
