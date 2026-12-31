@@ -957,6 +957,28 @@ mod tests {
         }
     }
 
+    /// Removing the only per-peer debug level must lower the layer's maximum
+    /// level so callsites stop treating debug events as possibly enabled.
+    #[test]
+    fn removing_the_only_debug_override_lowers_the_max_level() {
+        let shared = SharedPeerLevels::default();
+        let handle = PeerLevelHandle(Arc::clone(&shared));
+        handle.replace(&pairs(&[("10.0.0.9", "debug")])).unwrap();
+        let filter = PeerLevelFilter(Arc::clone(&shared));
+        assert_eq!(filter.max(), Some(LevelFilter::DEBUG));
+        assert_eq!(
+            <PeerLevelFilter as Filter<Registry>>::max_level_hint(&filter),
+            Some(LevelFilter::DEBUG)
+        );
+        handle.remove_address("10.0.0.9".parse().unwrap());
+        let filter = PeerLevelFilter(Arc::clone(&shared));
+        assert_eq!(filter.max(), None);
+        assert_eq!(
+            <PeerLevelFilter as Filter<Registry>>::max_level_hint(&filter),
+            Some(LevelFilter::INFO)
+        );
+    }
+
     /// A malformed per-peer level is a clean error, not a panic, and the
     /// reload path then leaves the live levels untouched.
     #[test]
