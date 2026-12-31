@@ -400,6 +400,8 @@
   FlowSpec write actions. Pass it once on FlowSpec, VPN, labeled and BGP-LS
   listings. Remove `--route-type`, `--neighbor` and `--rd` before non-list
   EVPN actions.
+- Choose either `--json` (`-j`) or `--json-lines`. Passing both now exits
+  64 even on opposite sides of a subcommand.
 - Expect exit 64 for missing neighbor addresses, `neighbor --wide` with an
   action, invalid policy test directions, EVPN types outside 1–6 and
   BGP-LS NLRI types outside 1–65535. Impossible event filters exit 1.

@@ -890,6 +890,18 @@ async fn versioned_json_rejects_other_formats_before_dispatch() {
         (&["--json", "--json-version", "3", "health"][..], 64),
         (&["--json", "--json-version", "0", "neighbor"][..], 64),
         (
+            &["-j", "--json-version", "1", "rib", "--json-lines"][..],
+            64,
+        ),
+        (
+            &["--json-lines", "rib", "received", "192.0.2.1", "-j"][..],
+            64,
+        ),
+        (
+            &["rib", "-j", "advertised", "192.0.2.1", "--json-lines"][..],
+            64,
+        ),
+        (
             &["--json", "--json-version", "1", "--json-lines", "rib"][..],
             64,
         ),
