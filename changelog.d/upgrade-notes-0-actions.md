@@ -341,6 +341,9 @@
   For ARouteServer, clear host bits in prefixes and check length bounds,
   even in unused IRR bundles. On refusal (exit 2), fix the input and render again.
 
+- Check `--min-prefixes` against distinct rendered IRR entries. Duplicate
+  lines now count once in the receipt and can put the next render below
+  the minimum.
 - If you render IXP Manager data, check the v7.4 martian list even without
   registry filtering. It overrides registration and RPKI validity. Check IPv4
   prefixes shorter than /8, `200::/7`, `64:ff9b::/48` and 6to4 with private IPv4.
