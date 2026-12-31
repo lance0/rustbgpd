@@ -1465,11 +1465,11 @@ be made without rebuilding its sessions.
 IPv6 link-local neighbors (`fe80::/10`) must set `interface`, because a
 link-local address is not globally unique (RFC 4007). Numbered IPv4 / IPv6
 neighbors must not set `interface`. A name longer than 15 bytes, one that
-contains `/`, and `.` or `..` are configuration errors, because no interface
-can have them. Duplicate numbered peers are rejected by address, and
-link-local peers by `(address, interface)`. On SIGHUP, changing the address
-or its interface removes the old neighbor and adds a new one. Plan for a
-new session, not a daemon restart.
+contains `/` or an embedded NUL, and `.` or `..` are configuration errors,
+because no interface can have them. Duplicate numbered peers are rejected by
+address, and link-local peers by `(address, interface)`. On SIGHUP, changing
+the address or its interface removes the old neighbor and adds a new one. Plan
+for a new session, not a daemon restart.
 
 One link-local address may name a neighbor on each of several interfaces, for
 example parallel links to a router that uses the same MAC, and so the same
