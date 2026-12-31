@@ -301,10 +301,15 @@ def matrix_rows(source, exclusions, campaign, schedule=None):
                 values = [(int(round_), value) for round_, value in values]
                 rounds = [round_ for round_, _ in values]
                 key = "RELOADS" if scenario == "s2" else "FLAP_ROUNDS"
-                if scenario in required and key in inputs and (
-                    len(rounds) != int(inputs[key]) or any(n != i for i, n in enumerate(rounds, 1))
+                expected_rounds = inputs.get(key)
+                if key == "FLAP_ROUNDS" and not expected_rounds and inputs.get("FLAPSTORM"):
+                    expected_rounds = "3"
+                if scenario in required and expected_rounds is not None and (
+                    len(rounds) != int(expected_rounds)
+                    or any(n != i for i, n in enumerate(rounds, 1))
                 ):
-                    raise ExtractionError(f"{leg.name}: expected {metric} rounds 1..{inputs[key]}, got {rounds}")
+                    raise ExtractionError(
+                        f"{leg.name}: expected {metric} rounds 1..{expected_rounds}, got {rounds}")
             else:
                 values = list(enumerate(values, 1))
             if metric.startswith("flap_"):

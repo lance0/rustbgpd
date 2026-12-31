@@ -105,8 +105,13 @@ fi
 MIN_DISK_GIB=20
 BIRD_THREADS=${BIRD_THREADS:-8}
 read -r -a DAEMON_LIST <<<"${DAEMONS:-rustbgpd bird openbgpd gobgp}"
+seen_daemons=' '
 for daemon in "${DAEMON_LIST[@]}"; do
     case $daemon in rustbgpd | bird | openbgpd | gobgp) ;; *) echo "unknown daemon: $daemon" >&2; exit 2 ;; esac
+    case "$seen_daemons" in
+        *" $daemon "*) echo "duplicate daemon: $daemon" >&2; exit 2 ;;
+    esac
+    seen_daemons+="$daemon "
 done
 [[ $RUNS =~ ^[1-9][0-9]*$ && $HARNESS_TIMEOUT_SECS =~ ^[1-9][0-9]*$ ]] || {
     echo 'RUNS and HARNESS_TIMEOUT_SECS must be positive integers' >&2
