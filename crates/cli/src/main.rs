@@ -2530,7 +2530,7 @@ enum EvpnAction {
         #[arg(long)]
         mac: String,
         /// Host IP (optional — MAC-only route if omitted).
-        #[arg(long)]
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         ip: Option<String>,
         /// VNI for this EVI (required).
         #[arg(long)]
@@ -2611,7 +2611,7 @@ enum EvpnAction {
         #[arg(long)]
         mac: String,
         /// Host IP (omit for the MAC-only route).
-        #[arg(long)]
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         ip: Option<String>,
     },
     /// Withdraw a Type 3 IMET route by its key fields.
@@ -11259,6 +11259,27 @@ printf '%s\n' "${COMPREPLY[@]}"
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn empty_mac_ip_does_not_select_a_mac_only_route() {
+        for action in ["add-mac-ip", "delete-mac-ip"] {
+            let mut args = vec![
+                "rbgp",
+                "evpn",
+                action,
+                "--rd",
+                "65000:1",
+                "--mac",
+                "02:00:00:00:00:01",
+            ];
+            if action == "add-mac-ip" {
+                args.extend(["--label", "100", "--next-hop", "192.0.2.1"]);
+            }
+            assert!(Cli::try_parse_from(&args).is_ok());
+            args.extend(["--ip", ""]);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
     }
 
     #[test]
