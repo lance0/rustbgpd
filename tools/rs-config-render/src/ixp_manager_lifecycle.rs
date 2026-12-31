@@ -665,6 +665,25 @@ mod unix {
         )
     }
 
+    fn outside_state(candidate: &Path, state: &Path) -> bool {
+        let Ok(state) = fs::canonicalize(state) else {
+            return false;
+        };
+        let Ok(path) = std::path::absolute(candidate) else {
+            return false;
+        };
+        for ancestor in path.ancestors() {
+            match fs::canonicalize(ancestor) {
+                Ok(existing) => return !existing.starts_with(&state),
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && ancestor.file_name().is_some() => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
     fn callback_pending(
         state: &Path,
         client: &Client,
@@ -772,14 +791,15 @@ mod unix {
             journal.ixp_manager_version = version;
         }
         let render_binding = options.binding.render_binding();
-        if ixp_manager::write_checked_candidate_bytes(
-            &input,
-            options.candidate_dir,
-            options.max_prefix_restart_seconds,
-            options.checker,
-            &render_binding,
-        )
-        .is_err()
+        if !outside_state(options.candidate_dir, options.state_dir)
+            || ixp_manager::write_checked_candidate_bytes(
+                &input,
+                options.candidate_dir,
+                options.max_prefix_restart_seconds,
+                options.checker,
+                &render_binding,
+            )
+            .is_err()
         {
             journal.activation_outcome = Some("refused".to_owned());
             journal.error_class = Some("candidate_render".to_owned());
