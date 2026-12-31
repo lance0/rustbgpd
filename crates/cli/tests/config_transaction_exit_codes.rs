@@ -169,7 +169,7 @@ async fn history_preview_prints_redacted_plan_and_exits_zero_one_or_three() {
                     Some(proto::ConfigTransactionConfirmation {
                         status: state as i32,
                         confirm_id: "deploy-1".into(),
-                        deadline_unix_seconds: 1800,
+                        deadline_unix_seconds: 4_102_444_800,
                         ..Default::default()
                     });
                 let output = run(&server.addr, &["config", "diff", "--history", "2"]).await;
@@ -498,7 +498,8 @@ async fn unrecognized_receipt_status_fails_closed_after_printing() {
 #[tokio::test]
 async fn status_names_confirm_and_abort_once_the_window_is_open() {
     let server = test_support::spawn_mock_server(None).await;
-    for (deadline, json, hint) in [(1800, false, true), (1800, true, false)] {
+    for (json, hint) in [(false, true), (true, false)] {
+        let deadline = 4_102_444_800;
         *server.state.config_status_confirmation.lock().await =
             Some(proto::ConfigTransactionConfirmation {
                 status: proto::ConfigTransactionConfirmationStatus::Pending as i32,
@@ -515,7 +516,7 @@ async fn status_names_confirm_and_abort_once_the_window_is_open() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert_eq!(
             stderr.contains(&format!(
-                "keep before 1970-01-01T00:30:00Z: rbgp -s {} config confirm deploy-1",
+                "keep before 2100-01-01T00:00:00Z: rbgp -s {} config confirm deploy-1",
                 server.addr
             )) && stderr.contains(&format!(
                 "undo now: rbgp -s {} config abort deploy-1",
@@ -526,6 +527,25 @@ async fn status_names_confirm_and_abort_once_the_window_is_open() {
         );
         assert_eq!(stderr.is_empty(), !hint, "{stderr}");
     }
+
+    *server.state.config_status_confirmation.lock().await =
+        Some(proto::ConfigTransactionConfirmation {
+            status: proto::ConfigTransactionConfirmationStatus::Pending as i32,
+            confirm_id: "deploy-1".into(),
+            deadline_unix_seconds: 1800,
+            human_text: "Automatic rollback is waiting for the runtime-config coordinator.".into(),
+            ..Default::default()
+        });
+    let output = run(&server.addr, &["config", "status"]).await;
+    let hint = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        hint.contains(&format!("rbgp -s {} config status", server.addr)),
+        "{hint}"
+    );
+    assert!(
+        !hint.contains("config confirm") && !hint.contains("config abort"),
+        "{hint}"
+    );
 
     // Pending without a deadline is still applying: neither action is valid yet.
     *server.state.config_status_confirmation.lock().await =

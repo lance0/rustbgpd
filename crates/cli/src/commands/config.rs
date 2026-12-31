@@ -766,6 +766,15 @@ fn confirm_window_footer(
         ConfigTransactionConfirmationStatus::Pending if confirmation.deadline_unix_seconds == 0 => {
             Some(format!("still applying; check rbgp{options} config status"))
         }
+        ConfigTransactionConfirmationStatus::Pending
+            if std::time::UNIX_EPOCH
+                .elapsed()
+                .is_ok_and(|now| now.as_secs() >= confirmation.deadline_unix_seconds) =>
+        {
+            Some(format!(
+                "the deadline has passed by the local clock; check rollback status with rbgp{options} config status"
+            ))
+        }
         ConfigTransactionConfirmationStatus::Pending => Some(format!(
             "keep before {}: rbgp{options} config confirm {id}\nundo now: rbgp{options} config abort {id}\nWithout confirmation the daemon rolls back automatically.",
             format_unix_utc_or_seconds(confirmation.deadline_unix_seconds)
@@ -3594,14 +3603,14 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
             status: ConfigTransactionConfirmationStatus::Pending as i32,
             confirm_id: "deploy-1".to_string(),
             timeout_seconds: 120,
-            deadline_unix_seconds: 1800,
+            deadline_unix_seconds: 4_102_444_800,
             committed_sections: Vec::new(),
             runtime_snapshot_token: String::new(),
             human_text: String::new(),
         };
         let footer = confirm_window_footer(Some(&pending), "").unwrap();
         assert!(
-            footer.contains("keep before 1970-01-01T00:30:00Z: rbgp config confirm deploy-1"),
+            footer.contains("keep before 2100-01-01T00:00:00Z: rbgp config confirm deploy-1"),
             "{footer}"
         );
         assert!(
