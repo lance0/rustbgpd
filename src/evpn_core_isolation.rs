@@ -526,6 +526,11 @@ impl Controller {
             .retain(|interface, _| self.snapshot.bindings.contains_key(interface));
         for (interface, old) in &previous.bindings {
             let Some(new) = self.snapshot.bindings.get(interface) else {
+                if let Some(planner) = self.planner.as_mut() {
+                    planner.peers.remove(interface);
+                    planner.held.remove(interface);
+                    planner.suppressed.remove(interface);
+                }
                 continue;
             };
             let mut changed = identity_changed(old, new);
