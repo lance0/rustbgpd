@@ -496,6 +496,36 @@ fn definite_lock_and_render_failures_have_bounded_release_semantics() {
 }
 
 #[test]
+fn lifecycle_output_cannot_write_through_current() {
+    let _lifecycle_guard = lifecycle_test_guard();
+    let rig = Rig::new();
+    let server = Server::start(vec![
+        Response::json(200),
+        Response::config(FIXTURE),
+        Response::json(200),
+    ]);
+    let mut options = rig.options(&server.origin);
+    let nested = rig.state.join("current/next");
+    options.candidate_dir = &nested;
+    assert!(matches!(lifecycle::run(&options), Err(Error::Refused(_))));
+    assert_request(&server.finish()[2], "POST", "release-update-lock");
+    assert!(!nested.exists());
+    assert_eq!(
+        lifecycle::run(
+            &rig.options(
+                &Server::start(vec![
+                    Response::json(200),
+                    Response::config(FIXTURE),
+                    Response::json(200)
+                ])
+                .origin
+            )
+        ),
+        Ok(lifecycle::Status::Noop)
+    );
+}
+
+#[test]
 fn refused_candidate_journals_the_fetched_ixp_manager_version() {
     let _lifecycle_guard = lifecycle_test_guard();
     let rig = Rig::new();
@@ -1368,6 +1398,6 @@ fn every_lifecycle_test_acquires_the_process_guard_first() {
         .collect::<Vec<_>>();
     assert_eq!(
         tests.join(","),
-        "noop_lifecycle_uses_exact_authenticated_order_and_acknowledges,definite_lock_and_render_failures_have_bounded_release_semantics,refused_candidate_journals_the_fetched_ixp_manager_version,failed_callback_is_durable_and_resume_never_refetches_or_activates,started_activation_uncertainty_retains_remote_lock_for_manual_recovery,redirects_and_unsafe_origins_or_key_files_are_refused_without_key_forwarding,control_body_cannot_continue_past_the_global_deadline,control_and_configuration_body_caps_fail_closed,in_memory_renderer_is_byte_identical_to_private_file_entry_point,host_lock_is_exclusive_before_any_network_request,guard_clear_is_bound_to_the_claimed_host,per_handle_state_lock_refuses_before_publishing_host_fence,topology_mismatches_are_refused_before_network_effects,killed_run_retains_owner_fence_and_foreign_resume_cannot_bypass_it,journal_write_failure_after_lock_acquisition_fences_without_activation,callback_cleanup_failure_retains_fence_until_matching_resume,additive_cli_help_pins_run_and_callback_only_resume,poisoned_proxy_is_ignored_and_cli_reports_the_exact_terminal_status,only_the_pinned_definite_lock_statuses_clear_the_intent,corrupt_or_contradictory_durable_state_never_sends_a_callback,release_resume_retries_after_interruption_before_activation,release_resume_preserves_the_original_refusal_or_rollback_exit,https_lifecycle_uses_explicit_tls_provider_without_process_default,every_lifecycle_test_acquires_the_process_guard_first"
+        "noop_lifecycle_uses_exact_authenticated_order_and_acknowledges,definite_lock_and_render_failures_have_bounded_release_semantics,lifecycle_output_cannot_write_through_current,refused_candidate_journals_the_fetched_ixp_manager_version,failed_callback_is_durable_and_resume_never_refetches_or_activates,started_activation_uncertainty_retains_remote_lock_for_manual_recovery,redirects_and_unsafe_origins_or_key_files_are_refused_without_key_forwarding,control_body_cannot_continue_past_the_global_deadline,control_and_configuration_body_caps_fail_closed,in_memory_renderer_is_byte_identical_to_private_file_entry_point,host_lock_is_exclusive_before_any_network_request,guard_clear_is_bound_to_the_claimed_host,per_handle_state_lock_refuses_before_publishing_host_fence,topology_mismatches_are_refused_before_network_effects,killed_run_retains_owner_fence_and_foreign_resume_cannot_bypass_it,journal_write_failure_after_lock_acquisition_fences_without_activation,callback_cleanup_failure_retains_fence_until_matching_resume,additive_cli_help_pins_run_and_callback_only_resume,poisoned_proxy_is_ignored_and_cli_reports_the_exact_terminal_status,only_the_pinned_definite_lock_statuses_clear_the_intent,corrupt_or_contradictory_durable_state_never_sends_a_callback,release_resume_retries_after_interruption_before_activation,release_resume_preserves_the_original_refusal_or_rollback_exit,https_lifecycle_uses_explicit_tls_provider_without_process_default,every_lifecycle_test_acquires_the_process_guard_first"
     );
 }
