@@ -747,11 +747,11 @@ fn parse_as_path(mut value: &[u8]) -> Result<Vec<u32>, String> {
         if value.len() < 2 {
             return Err("truncated AS_PATH segment header".to_string());
         }
-        if !matches!(value[0], 1..=4) || value[1] == 0 {
-            return Err(format!(
-                "invalid AS_PATH segment type {} or count {}",
-                value[0], value[1]
-            ));
+        if value[1] == 0 {
+            return Err("zero-length AS_PATH segment".to_string());
+        }
+        if !matches!(value[0], 1..=4) {
+            return Err(format!("unknown AS_PATH segment type {}", value[0]));
         }
         let asn_count = value[1] as usize;
         let segment_len = 2 + asn_count * 4;
@@ -1053,19 +1053,41 @@ mod tests {
 
     #[test]
     fn malformed_as_path_segments_refuse_snapshot() {
-        for value in [&[99, 1, 0, 0, 0xfd, 0xe9][..], &[2, 0]] {
+        for (value, reason) in [
+            (
+                &[99, 1, 0, 0, 0xfd, 0xe9][..],
+                "unknown AS_PATH segment type 99",
+            ),
+            (&[2, 0], "zero-length AS_PATH segment"),
+        ] {
             let mut attrs = attr(attr_type::ORIGIN, &[0]);
             attrs.extend(attr(attr_type::AS_PATH, value));
             attrs.extend(attr(attr_type::NEXT_HOP, &[192, 0, 2, 1]));
             let payload = rib_payload(8, &[10], &[(None, attrs)]);
             let dump = write_dump(&mrt_record(2, &payload));
+            let result = run(&opts(dump.path(), "adj-rib-out-capture"));
+            let err = result.as_ref().unwrap_err();
+            assert!(err.contains(reason), "{err}");
             let mut output = Vec::new();
-            assert_eq!(
-                from_mrt_to(&opts(dump.path(), "adj-rib-out-capture"), &mut output),
-                EXIT_REFUSED
-            );
+            assert_eq!(emit_mrt_snapshot(result, &mut output), EXIT_REFUSED);
             assert_eq!(output, b"");
         }
+    }
+
+    #[test]
+    fn empty_as_path_has_no_segments() {
+        let mut attrs = attr(attr_type::ORIGIN, &[0]);
+        attrs.extend(attr(attr_type::AS_PATH, &[]));
+        attrs.extend(attr(attr_type::NEXT_HOP, &[192, 0, 2, 1]));
+        let dump = write_dump(&mrt_record(
+            RIB_IPV4_UNICAST,
+            &rib_payload(8, &[10], &[(None, attrs)]),
+        ));
+        let rendered = run(&opts(dump.path(), "adj-rib-out-capture")).unwrap();
+        let route: serde_json::Value =
+            serde_json::from_str(rendered.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(route["record"], "route");
+        assert!(route.get("as_path").is_none());
     }
 
     #[test]
