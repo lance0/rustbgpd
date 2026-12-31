@@ -1,4 +1,4 @@
 ### Fixed
 
-- `rbgp top` keeps showing current peer data when optional queries time out and marks
-  retained range and RPKI counts stale.
+- `rbgp top` marks cached counts stale on timeout and retries RPKI metrics on the next
+  refresh if a range query used up the time available.
