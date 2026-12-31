@@ -6591,6 +6591,8 @@ async fn run<T>(
     // Prometheus gauge updates. Stays empty on RR-only deployments and
     // when `[[evpn_ip_vrfs]]` is unset — `dump_ip_vrf_routes`
     // short-circuits in both cases.
+    let (definitions_tx, definitions_rx) =
+        tokio::sync::watch::channel(std::sync::Arc::<rustbgpd_evpn::IpVrfTable>::default());
     let (evpn_ip_vrf_routes_tx, evpn_ip_vrf_routes_rx) =
         tokio::sync::watch::channel(std::sync::Arc::new(std::collections::HashMap::<
             rustbgpd_evpn::IpVrfId,
@@ -6661,6 +6663,11 @@ async fn run<T>(
             let mut managed_netdev_metric_labels = BTreeSet::new();
             let mut previous_apply_failure_labels = BTreeSet::new();
             let mut evpn_ip_vrf_metric_labels = IpVrfMetricLabels::default();
+            let l3_reports = evpn_l3_originator::ReportPublisher {
+                status: evpn_ip_vrf_status_tx,
+                observations: evpn_ip_vrf_routes_tx,
+                definitions: definitions_tx,
+            };
             loop {
                 match reports.recv().await {
                     Ok(report) => {
@@ -6686,23 +6693,17 @@ async fn run<T>(
                         );
                         evpn_unscoped_failure_tx.send_replace(report.unscoped_apply_failures);
                         evpn_fdb_nexthops_tx.send_replace(report.fdb_nexthops);
-                        evpn_ip_vrf_status_tx.send_replace(report.ip_vrf_status);
+                        l3_reports.publish(
+                            &report.ip_vrf_definitions,
+                            report.ip_vrf_status,
+                            report.ip_vrf_routes.map(|dump| dump.observations),
+                        );
                         update_managed_netdev_metrics(
                             &metrics_for_routes,
                             &mut managed_netdev_metric_labels,
                             &report.managed_netdevs,
                         );
                         evpn_managed_netdev_status_tx.send_replace(report.managed_netdevs);
-                        // Keep the last good observation snapshot on a failed dump.
-                        if let Some(dump) = report.ip_vrf_routes {
-                            evpn_ip_vrf_routes_tx
-                                .send_replace(std::sync::Arc::new(dump.observations));
-                        } else {
-                            tracing::debug!(
-                                "ip-vrf route dump failed this reconcile pass; preserving \
-                                 last-good observation snapshot"
-                            );
-                        }
                         evpn_ip_vrf_installed_routes_tx
                             .send_replace(std::sync::Arc::new(report.ip_vrf_installed_routes));
                         evpn_ip_vrf_install_drops_tx
@@ -6732,15 +6733,18 @@ async fn run<T>(
     let evpn_l3_originator_shutdown = tokio_util::sync::CancellationToken::new();
     let evpn_originated_ip_vrf_route_counts =
         evpn_l3_originator::OriginatedIpVrfRouteCounts::default();
-    let evpn_l3_originator_handle = evpn_l3_originator::spawn(evpn_l3_originator::SpawnConfig {
-        ip_vrfs: evpn_ip_vrfs.clone(),
-        rib_tx: rib_tx.clone(),
-        route_observations_rx: evpn_ip_vrf_routes_rx.clone(),
-        ip_vrf_status_rx: evpn_ip_vrf_status_rx.clone(),
-        metrics: metrics.clone(),
-        originated_counts: evpn_originated_ip_vrf_route_counts.clone(),
-        shutdown: evpn_l3_originator_shutdown.clone(),
-    });
+    let evpn_l3_originator_handle = evpn_l3_originator::spawn_with_reports(
+        evpn_l3_originator::SpawnConfig {
+            ip_vrfs: evpn_ip_vrfs.clone(),
+            rib_tx: rib_tx.clone(),
+            route_observations_rx: evpn_ip_vrf_routes_rx.clone(),
+            ip_vrf_status_rx: evpn_ip_vrf_status_rx.clone(),
+            metrics: metrics.clone(),
+            originated_counts: evpn_originated_ip_vrf_route_counts.clone(),
+            shutdown: evpn_l3_originator_shutdown.clone(),
+        },
+        definitions_rx,
+    );
     let evpn_l3_originator_runtime_control = evpn_l3_originator_handle
         .as_ref()
         .map(evpn_l3_originator::EvpnL3OriginatorHandle::runtime_control);
