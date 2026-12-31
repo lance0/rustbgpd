@@ -495,6 +495,22 @@ pub fn map_status(status: &Status) -> ErrorData {
     // failed then, and the code depends on how far the answer had come. Some
     // local response failures (a stream cut before its message, frame or final
     // status, or an unreadable payload) carry no source.
+    if code == tonic::Code::NotFound
+        && let Some(reason) = rustbgpd_api::health_probe::error_info_reason(status)
+    {
+        let advice = if reason == "NO_PATHS" {
+            "the requested view has no candidate paths; check the global view or whether the \
+             route is in Adj-RIB-In"
+        } else {
+            "nothing matches the arguments now; check them, and the neighbor's state with \
+             `rbgp_list_peers`"
+        };
+        let mut error = tool_error(code, ("invalid_input", false, advice), status.message());
+        if let Some(data) = &mut error.data {
+            data["reason"] = reason.into();
+        }
+        return error;
+    }
     if std::error::Error::source(status).is_some() || grpc_size::response_body_failure(status) {
         let class = (
             "transient",
@@ -3513,6 +3529,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn not_found_keeps_its_daemon_reason() {
+        use prost::Message as _;
+        use tonic::Code;
+        #[derive(prost::Message)]
+        struct Any {
+            #[prost(string, tag = "1")]
+            type_url: String,
+            #[prost(bytes = "vec", tag = "2")]
+            value: Vec<u8>,
+        }
+        #[derive(prost::Message)]
+        struct ErrorInfo {
+            #[prost(string, tag = "1")]
+            reason: String,
+            #[prost(string, tag = "2")]
+            domain: String,
+        }
+        #[derive(prost::Message)]
+        struct RpcStatus {
+            #[prost(int32, tag = "1")]
+            code: i32,
+            #[prost(string, tag = "2")]
+            message: String,
+            #[prost(message, repeated, tag = "3")]
+            details: Vec<Any>,
+        }
+        let status = |reason: &str| {
+            let info = ErrorInfo {
+                reason: reason.into(),
+                domain: "rustbgpd".into(),
+            };
+            let rpc = RpcStatus {
+                code: Code::NotFound as i32,
+                message: "no paths".into(),
+                details: vec![Any {
+                    type_url: "type.googleapis.com/google.rpc.ErrorInfo".into(),
+                    value: info.encode_to_vec(),
+                }],
+            };
+            Status::with_details(Code::NotFound, "no paths", rpc.encode_to_vec().into())
+        };
+        let no_paths = map_status(&status("NO_PATHS"));
+        let data = no_paths.data.as_ref().unwrap();
+        assert_eq!(data["reason"], "NO_PATHS");
+        assert_eq!(data["category"], "invalid_input");
+        assert_eq!(data["retryable"], false);
+        assert!(
+            no_paths.message.contains("no candidate paths")
+                && no_paths.message.contains("Adj-RIB-In"),
+            "{}",
+            no_paths.message
+        );
+        let peer = map_status(&status("PEER_NOT_REGISTERED"));
+        let data = peer.data.as_ref().unwrap();
+        assert_eq!(data["reason"], "PEER_NOT_REGISTERED");
+        assert!(
+            peer.message.contains("neighbor's state"),
+            "{}",
+            peer.message
+        );
     }
 
     #[test]

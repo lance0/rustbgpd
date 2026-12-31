@@ -360,6 +360,9 @@
   strings such as `RT:65000:100` and `NO_EXPORT`. In peer lists expect
   `stale` instead of `idle` for unresponsive peers. Upgrade both server
   and daemon for `routes_advertised` to count all families.
+- In import and export explanations, allow extra lines after the TOML
+  decision. On `NOT_FOUND`, check `error.data.reason`
+  when present. `NO_PATHS` means the requested view has no candidates.
 - Check `truncated_by_limit` on rejected routes. Limit automatic retries
   to `error.data.retryable = true`. Fix TLS failures and wait for a
   shutting-down daemon to restart.
@@ -472,6 +475,8 @@
 - Update [retry rules](../docs/reference/api.md#error-taxonomy) for
   `UNAVAILABLE` on busy sessions, queues, registration, cache startup and
   shutdown. Check `CONFIG_RETRY_LATER` and `policy_preflight_busy`.
+  Retry scoped peer reads after the startup roster loads if they return
+  `UNAVAILABLE`. A missing peer can then return `NOT_FOUND`.
 - Retry `ReplayOutbound` if it could not start within five seconds.
   Repeat `SetGracefulShutdown` after a busy refusal: the daemon kept the setting.
   After failed `ResetNeighbor`, check for a closed pending connection.
@@ -554,6 +559,11 @@
   [wire to 0.31.0](../crates/wire/CHANGELOG.md), [fsm to 0.18.0](../crates/fsm/CHANGELOG.md)
   and [rpki to 0.13.0](../crates/rpki/CHANGELOG.md) together. Follow the linked
   API changes, use fallible encoders and enable the Tokio features you need.
+- With `UpdateMessage::try_build`, handle `EncodeError::ValueOutOfRange`
+  for a unicast prefix of the wrong family, an IPv4 next hop under an
+  IPv6 AFI or a second next hop the selected encoding cannot carry.
+  `Capability::Unknown` equality now includes the reserved octet of
+  an unrecognized multiprotocol capability.
 - If you use `VrpManager`, replace `with_aspa_tx` with one channel carrying
   `ValidationTableUpdate`. Apply both tables together. Keep the previous
   table for each field that is `None`.
