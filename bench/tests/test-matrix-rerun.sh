@@ -130,7 +130,14 @@ if [ -n "${STUB_ARCHIVE_PIN_EMPTY:-}" ]; then
 fi
 echo sum
 EOF
-printf 'raise SystemExit("no table in the stub")\n' >"$fake/bench/scale/headline/summarize.py"
+cat >"$fake/bench/scale/headline/summarize.py" <<'EOF'
+import os, pathlib, sys
+if os.getenv("STUB_BAD_LOG"):
+    sys.exit("missing measurement")
+out = pathlib.Path(sys.argv[-1])
+out.mkdir(exist_ok=True)
+(out / "report.md").write_text("stub table\n")
+EOF
 printf 'target/\n' >"$fake/.gitignore"
 # Each stub logs whether the host lock is free, shared or exclusively held.
 cat >"$tmp/stubs/log-lock" <<'EOF'
@@ -171,6 +178,10 @@ else
 fi
 acquire_rustbgpd_matrix_lock || exit $?
 acquire_rustbgpd_host_lock || exit $?
+if grep -qx pass "$ARTIFACTS_DIR/$1/status" 2>/dev/null; then
+    grep -Fxq "${STUB_IMAGE:-sha256:one} $FLAPSTORM $FLAP_ROUNDS" "$ARTIFACTS_DIR/$1/identity"
+    exit $?
+fi
 log-lock leg "$MATRIX_NAME_PREFIX"
 mkdir -p "$ARTIFACTS_DIR/$1"
 if [ -n "${STUB_MARKER:-}" ]; then
@@ -178,6 +189,7 @@ if [ -n "${STUB_MARKER:-}" ]; then
     while :; do sleep 1; done
 fi
 [ -z "${STUB_EDIT:-}" ] || echo edited >>bench/scale/headline/summarize.py
+echo "${STUB_IMAGE:-sha256:one} $FLAPSTORM $FLAP_ROUNDS" >"$ARTIFACTS_DIR/$1/identity"
 echo "${STUB_STATUS:-pass}" >"$ARTIFACTS_DIR/$1/status"
 EOF
 chmod +x "$tmp/stubs"/* "$fake/.github/scripts/archive-pin.sh" "$fake/bench/scale/matrix/rerun.sh"
@@ -291,6 +303,18 @@ grep -Fq 'another run is using' "$tmp/log"
 stub_kit "$tmp/run"
 if grep -Eq '^(build|leg) ' "$STUB_LOG"; then exit 1; fi
 [ "$(grep -c 'already has a result, kept' "$tmp/log")" = 8 ]
+# Root records alone cannot vouch for a restored leg.
+identity=$tmp/run/legs/matrix-s3-r1-bird/bird/identity
+mv "$identity" "$identity.saved"
+echo "sha256:foreign 5 1" >"$identity"
+refused provenance "$tmp/run"
+mv "$identity.saved" "$identity"
+mv "$tmp/run/builds.txt" "$tmp/run/builds.saved"
+refused builds.txt "$tmp/run" STUB_IMAGE=sha256:two
+if grep -q '^build ' "$STUB_LOG"; then exit 1; fi
+mv "$tmp/run/builds.saved" "$tmp/run/builds.txt"
+refused 'missing measurement' "$tmp/run" STUB_BAD_LOG=1
+if grep -q 'finished' "$tmp/log"; then exit 1; fi
 # INVALID and signal-interrupted legs are set aside and run again.
 for status in "fail rc=3 $when" "fail rc=130 $when" "fail rc=143 $when"; do
     leg=matrix-s2-r1-bird

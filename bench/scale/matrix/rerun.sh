@@ -333,6 +333,9 @@ cd "$REPO"
 # ID even from the same inputs.
 if [ -e "$OUT/builds.txt" ]; then
     same_campaign builds.txt builds
+elif [ -n "$(find "$OUT/legs" -mindepth 1 -print -quit)" ]; then
+    echo "missing builds.txt for existing legs; restore it or use a new OUT_DIR" >&2
+    exit 2
 else
     build_all
     builds >"$OUT/builds.tmp"
@@ -378,7 +381,18 @@ for ((run = 1; run <= RUNS; run++)); do
             leg=matrix-$scenario-r$run-$daemon
             LEGS+=("$leg")
             dir=$OUT/legs/$leg
+            flap='' rounds=''
+            [ "$scenario" = s2 ] || flap=$FLAP rounds=$ROUNDS
             if [ -s "$dir/$daemon/status" ] && ! grep -qE '^fail rc=(3|130|143) ' "$dir/$daemon/status"; then
+                # The runner rechecks a pass against the live build and inputs
+                # before skipping it. Do not trust a restored status alone.
+                if grep -qx pass "$dir/$daemon/status"; then
+                    FLAPSTORM=$flap FLAP_ROUNDS=$rounds ARTIFACTS_DIR=$dir \
+                        bash "$MATRIX/run-matrix.sh" "$daemon" {OUT_LOCK_FD}>&- || {
+                        echo "$leg: could not verify retained provenance" >&2
+                        exit 2
+                    }
+                fi
                 echo "$leg: already has a result, kept"
                 continue
             fi
@@ -389,8 +403,6 @@ for ((run = 1; run <= RUNS; run++)); do
             # A long run can outlive an edit or a rebuild of the checkout.
             same_campaign manifest.txt manifest
             same_campaign builds.txt builds
-            flap='' rounds=''
-            [ "$scenario" = s2 ] || flap=$FLAP rounds=$ROUNDS
             echo "$leg: running"
             rc=0
             FLAPSTORM=$flap FLAP_ROUNDS=$rounds ARTIFACTS_DIR=$dir \
@@ -400,11 +412,24 @@ for ((run = 1; run <= RUNS; run++)); do
                 tail -n 5 "$OUT/$leg.log" >&2
                 exit "$((rc ? rc : 1))"
             fi
-            echo "$leg: $(leg_outcome "$dir/$daemon" | cut -f1)"
+            echo "$leg: $(cat "$dir/$daemon/status")"
         done
     done
 done
 
+have_table=no
+if python3 "$REPO/bench/scale/headline/summarize.py" "$OUT" --out "$OUT/summary" >"$OUT/summarize.log" 2>&1; then
+    have_table=yes
+else
+    # No table is normal when no daemon finished. A reported pass with
+    # incomplete measurements must not be published as a finished leg.
+    for leg in "${LEGS[@]}"; do
+        if grep -qx pass "$OUT/legs/$leg/${leg##*-}/status"; then
+            tail -n 3 "$OUT/summarize.log" >&2
+            exit 2
+        fi
+    done
+fi
 {
     if [ -n "$SMOKE" ]; then
         echo '# SMOKE TEST: NOT A MEASUREMENT'
@@ -431,7 +456,7 @@ done
     echo 'The table below counts finished legs only.'
     echo
 } >"$OUT/RESULTS.md"
-if python3 "$REPO/bench/scale/headline/summarize.py" "$OUT" --out "$OUT/summary" >"$OUT/summarize.log" 2>&1; then
+if [ "$have_table" = yes ]; then
     # That line is about hand-picked exclusions, which the kit never makes.
     sed '/^Excluded legs: none\.$/d' "$OUT/summary/report.md" >>"$OUT/RESULTS.md"
 else

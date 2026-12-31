@@ -643,6 +643,37 @@ class ExtractorFailsClosed(unittest.TestCase):
         with self.assertRaisesRegex(summarize.ExtractionError, "provenance.json names cell 'frr'"):
             summarize.extract(self.tmp)
 
+    def test_rerun_uses_only_scheduled_cells(self):
+        (self.tmp / "manifest.txt").write_text(
+            "mode=full peers=700 prefixes=400400 reloads=4 control=30 flapped=50 flap_rounds=3\n"
+            "runs=1 daemons=openbgpd\n")
+        legs = self.tmp / "legs"
+        scheduled = legs / "matrix-s2-r1-openbgpd"
+        correct = self.competitor_leg(scheduled / "openbgpd", "openbgpd")
+        expected = summarize.extract(self.tmp)
+        self.assertTrue(expected[0])
+        self.competitor_leg(scheduled / "bird")
+        shutil.copytree(correct, legs / "matrix-s2-r2-openbgpd" / "openbgpd")
+        self.competitor_leg(self.tmp / "matrix-bird-r1-s2")
+        self.assertEqual(summarize.extract(self.tmp), expected)
+
+    def test_partial_rounds_do_not_make_a_finished_leg(self):
+        for scenario, label, key, count in (("s2", "reload", "RELOADS", 4), ("s3", "flap", "FLAP_ROUNDS", 3)):
+            cell = self.tmp / f"matrix-bird-r1-{scenario}"
+            shutil.copytree(V0740 / "matrix" / cell.name, cell)
+            path = cell / "provenance.json"
+            evidence = json.loads(path.read_text())
+            evidence["workload"]["inputs"][key] = str(count)
+            path.write_text(json.dumps(evidence))
+            log = cell / "reloadstall.log"
+            full = log.read_text()
+            self.assertEqual(self.run_main(), 0)
+            for broken in (full.split(f"\n{label} 2 ")[0], full.replace(f"{label} 2 ", f"{label} 1 ")):
+                log.write_text(broken)
+                with self.subTest(scenario=scenario), self.assertRaises(summarize.ExtractionError):
+                    summarize.extract(self.tmp)
+            log.write_text(full)
+
     def test_cross_daemon_queue_layout(self):
         legs = self.tmp / "legs"
         for daemon in ("bird", "openbgpd"):
