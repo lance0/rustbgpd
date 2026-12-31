@@ -3467,7 +3467,7 @@ async fn linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni_inner() 
         .expect("LinuxDataplane::connect");
     let reader = dp.take_local_host_reader().expect("local host reader");
     let id = EvpnInstanceId::new(100).unwrap();
-    let on_bridge = |bridge: &str| {
+    let on_bridge = |bridge: Option<&str>| {
         let route_target = RouteTarget::TwoOctetAs {
             asn: 65001,
             value: 100,
@@ -3477,7 +3477,7 @@ async fn linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni_inner() 
             rd_for(id),
             vec![route_target],
             local_ip.parse::<IpAddr>().unwrap(),
-            Some(bridge.to_string()),
+            bridge.map(str::to_owned),
             false,
         );
         let mut table = EvpnInstanceTable::new();
@@ -3485,8 +3485,18 @@ async fn linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni_inner() 
         Arc::new(table)
     };
     let mut held = HeldHosts::default();
-    // Nothing has bound the config yet, so the VNI alone counts.
-    held.compare(&reader, &on_bridge("br100")).await;
+    // Nothing has bound the config yet: a named bridge has to wait for the
+    // probe, and without one the VNI alone counts.
+    let early = reader
+        .request(on_bridge(Some("br100")), held.0.clone(), held.1.clone())
+        .expect("reader is idle")
+        .await
+        .expect("reader replies");
+    assert!(
+        early.is_err(),
+        "unbound inventory supplied hosts: {early:?}"
+    );
+    held.compare(&reader, &on_bridge(None)).await;
     let macs: Vec<_> = held.0[&id].keys().copied().collect();
     assert_eq!(macs, [ours, foreign, both]);
 
@@ -3495,7 +3505,7 @@ async fn linux_dataplane_ignores_foreign_bridge_hosts_with_the_same_vni_inner() 
         ("br100b", "veth3", foreign),
         ("br100", "veth0", ours),
     ] {
-        let table = on_bridge(bridge);
+        let table = on_bridge(Some(bridge));
         let probes = dp.probe(&table).await.expect("probe binds the config");
         assert!(probes.get(id).is_some(), "configured instance probes");
         held.compare(&reader, &table).await;
