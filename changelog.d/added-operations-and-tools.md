@@ -20,6 +20,11 @@
   policy. JSON adds `unmatched_statements`, `unmatched_statements_omitted` and
   `statements`. Exported `.rpol` traces count terms beyond 32 in
   `term_traces_omitted`.
+  MCP `rbgp_explain_import` and `rbgp_explain_export` also list the
+  unmatched TOML statements and the number omitted.
+- MCP returns the daemon's `NOT_FOUND` reason in `error.data.reason`
+  when available. For `NO_PATHS`, `rbgp_explain_best_path` suggests
+  checking the global view or Adj-RIB-In.
 - `rbgp rib --prefix PREFIX advertised PEER --explain` explains one path.
   Without `--source-peer`, it points to other possible Add-Path exports,
   even at a send limit of one. No hint appears if missing export policy or

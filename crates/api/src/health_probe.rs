@@ -249,23 +249,13 @@ impl DaemonNotReady {
     /// status, such as a missed probe deadline, which a caller may retry.
     #[must_use]
     pub fn from_status(status: &tonic::Status) -> Option<Self> {
-        use crate::injection_service::{ERROR_DOMAIN, ErrorInfo, RpcStatus};
-        use prost::Message as _;
         if status.code() != tonic::Code::Unavailable {
             return None;
         }
-        RpcStatus::decode(status.details())
-            .ok()?
-            .details
-            .iter()
-            .filter(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
-            .filter_map(|any| ErrorInfo::decode(any.value.as_slice()).ok())
-            .filter(|info| info.domain == ERROR_DOMAIN)
-            .find_map(|info| {
-                Self::ALL
-                    .into_iter()
-                    .find(|gate| gate.reason() == info.reason)
-            })
+        let reason = error_info_reason(status)?;
+        Self::ALL
+            .into_iter()
+            .find(|gate| gate.reason() == reason.as_str())
     }
 
     /// The operator-facing explanation.
@@ -276,6 +266,24 @@ impl DaemonNotReady {
             Self::RecoveryFence => "runtime config settlement requires supervised recovery",
         }
     }
+}
+
+/// The `rustbgpd` `google.rpc.ErrorInfo` reason carried by `status`, if any.
+///
+/// Only details in the `rustbgpd` domain count; other domains and malformed
+/// details are ignored.
+#[must_use]
+pub fn error_info_reason(status: &tonic::Status) -> Option<String> {
+    use crate::injection_service::{ERROR_DOMAIN, ErrorInfo, RpcStatus};
+    use prost::Message as _;
+    RpcStatus::decode(status.details())
+        .ok()?
+        .details
+        .iter()
+        .filter(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+        .filter_map(|any| ErrorInfo::decode(any.value.as_slice()).ok())
+        .find(|info| info.domain == ERROR_DOMAIN)
+        .map(|info| info.reason)
 }
 
 impl fmt::Display for DaemonNotReady {

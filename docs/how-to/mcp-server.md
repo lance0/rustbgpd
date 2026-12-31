@@ -153,14 +153,17 @@ and in `error.data` whether a retry can help:
 | `true` | `transient` | The daemon is starting, busy, unreachable or too slow, or its state changed during the read. Repeat the call; if it keeps failing, treat it as a fault. |
 | `false` | `daemon_gate` | The daemon stays unavailable until it restarts. `reason` is `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE`. |
 | `false` | `auth` | TLS, the credential, the listener tier or the role is wrong. |
-| `false` | `invalid_input` | The arguments are wrong, or the neighbor does not exist or has no session. |
+| `false` | `invalid_input` | The arguments are wrong, the neighbor does not exist or has no session, or the requested view has no candidate paths (`reason` `NO_PATHS`). |
 | `false` | `permanent` | The daemon reported a fault, or the call cannot succeed with its present configuration. |
 
 An `http://` address that names a TLS port is reported as `transient`, because
 the daemon only closes the connection.
 
-`error.data.grpc_code` gives the gRPC status code. The client can also
-supply it, for example `deadline_exceeded` when the response times out.
+`error.data.grpc_code` gives the gRPC status code. When the daemon's
+`NOT_FOUND` carries a `rustbgpd` `google.rpc.ErrorInfo` reason, `error.data.reason`
+repeats it (`PEER_NOT_REGISTERED` or `NO_PATHS` on `rbgp_explain_best_path`). The client
+can also supply `grpc_code`, for example `deadline_exceeded` when the response
+times out.
 
 ## What the agent can ask
 
