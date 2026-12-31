@@ -248,7 +248,8 @@ sudo -u rustbgpd /usr/bin/rs-config-render ixp-manager-lifecycle run \
   --activation-arg reload-or-restart --activation-arg rustbgpd@rs1-ipv4
 ```
 
-Supply a new absent or empty mode-0700 candidate directory for each run. The
+Supply a new absent or empty mode-0700 candidate directory outside the
+activation state directory (with no `..` components) for each run. The
 absolute runtime, activation, and shared host-state directories must already
 exist at mode 0700 and remain owned by
 the `rustbgpd` identity. Use an absolute path to a regular mode-0600 API-key
@@ -431,8 +432,8 @@ connection `resume` takes); a plain `activate` exit 5 needs neither.
 
 | Verb | Does | Refuses when |
 |---|---|---|
-| `keep-current --rbgp <PATH> [--force]` | probes health and, only when healthy, runs `config diff` against `current`; then writes the receipt as `kept`, delivers `updated` (or `release-update-lock` when the journal shows nothing was activated), and removes journal and fence | the comparison is `Different` or `Unknown` (unless `--force`); the lock was already released |
-| `rollback --rbgp <PATH> --activation-command … [--activation-arg …] [--settle-seconds N] [--to generations/<digest>]` | re-points `current` at the previous generation and runs the activation command through the same publish-activate-settle path as a first activation, writes the receipt as `rolled_back`, delivers `release-update-lock`, removes journal and fence | the previous generation is unknown (receipt absent or stale) and `--to` is not given; the target is `current` or not a published generation; the journal shows nothing was activated; the lock was already released; under `--apply`, the target was provably not applied (the activation command did not start, or the daemon rejected its reload without runtime effect), after which `current` is restored and nothing else changed |
+| `keep-current --rbgp <PATH> [--force]` | probes health and, only when healthy, runs `config diff` against `current`; then writes the receipt as `kept`, delivers `updated` only when `current` matches the journal's verified candidate (`current_is_candidate: yes`), otherwise `release-update-lock`, and removes journal and fence | the comparison is `Different` or `Unknown` (unless `--force`); the lock was already released; the journal names a candidate generation that is missing, altered, or mislabeled under the wrong digest |
+| `rollback --rbgp <PATH> --activation-command … [--activation-arg …] [--settle-seconds N] [--to generations/<digest>]` | re-points `current` at the previous generation and runs the activation command through the same publish-activate-settle path as a first activation, writes the receipt as `rolled_back`, delivers `release-update-lock`, removes journal and fence | the previous generation is unknown (receipt absent or stale) and `--to` is not given; the target is `current` or not a verified published generation whose content matches its `<digest>` directory name; the journal shows no candidate was activated (`current` is not its candidate), or an interrupted activation's candidate cannot be verified; the lock was already released; under `--apply`, the target was provably not applied (the activation command did not start, or the daemon rejected its reload without runtime effect), after which `current` is restored and nothing else changed |
 | `release-lock --kept\|--rolled-back` | delivers that one callback and marks the journal `lock_released`; retryable | there is no journal |
 | `clear` | removes journal and fence | a journal exists whose callback no verb delivered |
 
