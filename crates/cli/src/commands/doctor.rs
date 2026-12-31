@@ -161,6 +161,11 @@ impl Check {
             }
             CheckStatus::Fail => format!("{}", "FAIL".if_supports_color(Stdout, |s| s.red())),
         };
+        if self.name.starts_with("evpn.es.")
+            || (self.name.starts_with("rpki.cache.") && self.name.ends_with(".record_limit"))
+        {
+            return format!("{marker}  {}: {}", self.name, self.detail);
+        }
         format!("{marker}  {}", self.detail)
     }
 }
@@ -11091,6 +11096,7 @@ paths = ["x"]
         );
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[1].name, "evpn.es.old0.core_isolation");
+        assert!(checks[1].human_text().contains("old0"));
         assert_eq!(checks[1].status, CheckStatus::Fail);
         let unknown = evpn_core_isolation_checks(&document(true), Some(""));
         assert_eq!(unknown[0].status, CheckStatus::Warn);
@@ -11203,7 +11209,9 @@ paths = ["x"]
         ] {
             let metrics =
                 format!("evpn_es_auto_esi_state{{interface=\"bond0\",state=\"{reason}\"}} 1\n");
-            let detail = &summary(Some(&metrics))[0].2;
+            let checks = evpn_auto_esi_checks(&document, Some(&metrics));
+            assert!(checks[0].human_text().contains("bond0"));
+            let detail = &checks[0].detail;
             assert!(
                 detail.starts_with(&format!("not ready ({reason})")),
                 "{detail}"
@@ -11281,6 +11289,8 @@ paths = ["x"]
         let checks = rpki_cache_record_limit_checks(&caches, Some(metrics));
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].name, "rpki.cache.192.0.2.1:8282.record_limit");
+        assert!(checks[0].human_text().contains(&caches[0]));
+        assert!(checks[1].human_text().contains(&caches[1]));
         assert!(checks[0].detail.contains("since daemon start"));
         assert!(!checks[0].detail.contains("is retained"));
         assert_eq!(checks[0].status, CheckStatus::Warn);
