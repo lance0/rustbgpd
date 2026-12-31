@@ -40,9 +40,10 @@
   sudo -u rustbgpd "$candidate_root/usr/bin/rustbgpd" --check --strict --runtime-state-dir /var/lib/rustbgpd /etc/rustbgpd/config.toml
   sudo -u rustbgpd "$candidate_root/usr/bin/rbgp" doctor --pre-upgrade /etc/rustbgpd/config.toml
   ```
-- Remove embedded NULs from link-local neighbor interface names. If
-  offline migration reports a size error, reduce the configuration and
-  retry the dry run. Both the file and its normalized form must fit.
+- Remove embedded NULs from link-local neighbor interface names.
+- Stop or quiesce the daemon before offline migration, even for a dry run.
+  If migration reports a size error, reduce the configuration and retry
+  the dry run. Both the file and its normalized form must fit.
 - Allow DSCP CS6 for BGP and BFD over IPv4 and IPv6.
 - Before a brief restart, move traffic off kernel routes and verify the
   alternate path. Even if a peer keeps your advertisements, local routes

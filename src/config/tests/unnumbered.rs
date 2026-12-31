@@ -877,7 +877,15 @@ fn a_link_local_neighbor_on_an_impossible_interface_name_is_rejected() {
         )
     };
     for interface in ["sixteen-bytes-00", "a/b", ".", "..", r"swp\u00001"] {
-        let error = rejected(&block(interface));
+        let source = with(&block(interface));
+        let cause = parse(&source).unwrap_err();
+        let error = crate::config::diagnostic::render_diagnostic(&source, "config.toml", &cause)
+            .expect("the raw neighbor label must still locate the interface");
+        assert!(!error.contains('\0'), "{error:?}");
+        assert!(
+            error.contains(&format!("interface = \"{interface}\"")),
+            "{error}"
+        );
         assert!(
             error.contains("not a usable interface name"),
             "{interface}: {error}"
