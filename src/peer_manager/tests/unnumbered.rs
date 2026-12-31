@@ -3547,6 +3547,25 @@ async fn a_rebind_keeps_the_endpoint_without_a_discovery_binding() {
     assert!(!h.mgr.peers.contains_key(&swp1_key(2)));
 }
 
+#[tokio::test]
+async fn a_rebind_does_not_turn_an_inbound_address_into_a_live_ra() {
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    h.answer_retention();
+    let key = swp1_key(2);
+    let client = inbound(&mut h, 2, 7).await;
+    h.reload(config_with(&port_stanza("swp1", "hold_time = 60\n")))
+        .await;
+    drop(client);
+    assert!(h.mgr.peers.contains_key(&key));
+    h.mgr
+        .note_unnumbered_session_state(&key, SessionState::OpenConfirm, SessionState::Established);
+    h.mgr.note_unnumbered_session_idle(&key);
+    h.reconcile().await;
+    assert_eq!(h.peers_at(ll(2)), []);
+    let _moved = inbound(&mut h, 3, 7).await;
+    assert!(h.mgr.peers.contains_key(&swp1_key(3)));
+}
+
 /// The first discovery actor that fails to start is retried until it starts.
 #[tokio::test]
 async fn a_discovery_actor_that_fails_to_start_is_retried() {
