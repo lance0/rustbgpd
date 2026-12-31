@@ -365,8 +365,9 @@ fn resolve_vxlan_observation_vni(
         return vlan.and_then(|vid| cache.vxlan_port_vlan_to_vni.get(&(ifindex, vid)).copied());
     }
     let vni = *cache.vxlan_ifindex_to_vni.get(&ifindex)?;
-    if let Some((name, has_vlan)) = cache.configured_bridges.get(&vni)
-        && (*has_vlan || cache.bridges.get(name)?.vxlan.as_ref()?.ifindex != ifindex)
+    if let Some(binding) = cache.configured_bridges.get(&vni)
+        && (binding.vlan.is_some()
+            || cache.bridges.get(&binding.bridge)?.vxlan.as_ref()?.ifindex != ifindex)
     {
         return None;
     }
@@ -854,9 +855,13 @@ pub(super) mod tests {
         aware.ce_port_ifindexes = vec![44];
         cache.bridges.insert("brvlan".to_string(), aware);
         cache.bridge_port_to_vni.insert(44, 100);
-        cache
-            .configured_bridges
-            .insert(100, ("brvlan".to_string(), true));
+        cache.configured_bridges.insert(
+            100,
+            std::sync::Arc::new(crate::local_hosts::HostBinding {
+                bridge: "brvlan".into(),
+                vlan: Some(rustbgpd_evpn::BridgeVlan::new(10).unwrap()),
+            }),
+        );
         cache.rebuild_local_mac_vlan_attribution();
 
         assert_eq!(
@@ -889,9 +894,13 @@ pub(super) mod tests {
         );
         // Configured bridge appears later: the foreign port drops out, while
         // our port remains.
-        cache
-            .configured_bridges
-            .insert(100, ("br100".to_string(), false));
+        cache.configured_bridges.insert(
+            100,
+            std::sync::Arc::new(crate::local_hosts::HostBinding {
+                bridge: "br100".into(),
+                vlan: None,
+            }),
+        );
         cache.rebuild_local_mac_vlan_attribution();
         assert_eq!(resolve_bridge_port_observation_vni(&cache, 33, None), None);
         assert_eq!(
@@ -908,9 +917,13 @@ pub(super) mod tests {
         assert!(classify_neigh(NeighEventKind::New, &takeover, &cache).is_none());
 
         // A reload moves the configured bridge.
-        cache
-            .configured_bridges
-            .insert(100, ("br200".to_string(), false));
+        cache.configured_bridges.insert(
+            100,
+            std::sync::Arc::new(crate::local_hosts::HostBinding {
+                bridge: "br200".into(),
+                vlan: None,
+            }),
+        );
         cache.rebuild_local_mac_vlan_attribution();
         assert_eq!(
             resolve_bridge_port_observation_vni(&cache, 33, None),

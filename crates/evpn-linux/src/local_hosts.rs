@@ -16,10 +16,40 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress};
+use rustbgpd_evpn::{
+    BridgeVlan, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress,
+};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::error::DataplaneError;
+
+/// Bridge and VLAN used to classify a local host. A missing bridge means
+/// that the VNI alone identifies the instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostBinding {
+    /// Configured bridge, shared by every event from this inventory.
+    pub bridge: String,
+    /// Configured VLAN on that bridge, if any.
+    pub vlan: Option<BridgeVlan>,
+}
+
+impl HostBinding {
+    /// Does this inventory describe the requested bridge selector?
+    #[must_use]
+    pub fn matches(binding: Option<&Self>, instance: &EvpnInstance) -> bool {
+        binding.map(|b| b.bridge.as_str()) == instance.bridge.as_deref()
+            && binding.and_then(|b| b.vlan) == instance.bridge_vlan
+    }
+}
+
+/// Live event with the selector in effect when the kernel row was classified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalMacEvent {
+    /// Binding of the observed VNI in the classifying link inventory.
+    pub binding: Option<Arc<HostBinding>>,
+    /// Learn, withdrawal or address change.
+    pub observation: LocalMacObservation,
+}
 
 /// Local hosts by VNI and MAC, with the bridge port each one is on.
 pub type LocalHosts = BTreeMap<EvpnInstanceId, BTreeMap<MacAddress, u32>>;

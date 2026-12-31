@@ -46,6 +46,13 @@ fn originator_state(instances: &EvpnInstanceTable) -> OriginatorState {
     state
 }
 
+// Synthetic observations in actor tests have no Linux classification step.
+impl LiveObservation for LocalMacObservation {
+    fn for_instances(self, _: &EvpnInstanceTable) -> Option<Self> {
+        Some(self)
+    }
+}
+
 fn local_instance(v: u32) -> EvpnInstance {
     evpn_instance(65000, v, v, Some(format!("br{v}")), false)
 }
@@ -6647,7 +6654,7 @@ async fn ip_owner_sequence_full_deferred_batch_backpressures_until_snapshot_reco
         .unwrap();
     }
     let mut batch = Vec::with_capacity(rx.max_capacity());
-    collect_ready_observations(&mut rx, &mut batch);
+    collect_ready_observations(&mut rx, &mut batch, &runtime.instances);
     observation::process_observation_batch(&mut batch, &mut h.state, &runtime).await;
     tx.send(LocalMacObservation::Aged {
         vni: vni(100),
@@ -6655,7 +6662,7 @@ async fn ip_owner_sequence_full_deferred_batch_backpressures_until_snapshot_reco
     })
     .await
     .unwrap();
-    collect_ready_observations(&mut rx, &mut batch);
+    collect_ready_observations(&mut rx, &mut batch, &runtime.instances);
     assert_eq!(
         batch.len(),
         4,
@@ -6670,7 +6677,7 @@ async fn ip_owner_sequence_full_deferred_batch_backpressures_until_snapshot_reco
     observation::process_observation_batch(&mut batch, &mut h.state, &runtime).await;
     assert_eq!(batch.len(), 0);
     assert_ip_owner_sequence(&h, 0xAA, 10).await;
-    collect_ready_observations(&mut rx, &mut batch);
+    collect_ready_observations(&mut rx, &mut batch, &runtime.instances);
     observation::process_observation_batch(&mut batch, &mut h.state, &runtime).await;
     assert!(batch.is_empty() && rx.is_empty());
     assert!(h.advertised.lock().await.is_empty());

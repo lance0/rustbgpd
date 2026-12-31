@@ -1,4 +1,4 @@
 ### Fixed
 
-- Changing an EVPN bridge or VLAN no longer advertises hosts learned on the old network
-  in the new one.
+- After a bridge or VLAN change, EVPN no longer advertises hosts from the old network,
+  even if queued events or a kernel comparison still refer to it.

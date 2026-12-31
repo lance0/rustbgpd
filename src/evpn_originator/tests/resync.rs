@@ -29,7 +29,7 @@ struct Harness {
 impl Harness {
     fn spawn(
         instances: &Arc<EvpnInstanceTable>,
-        observations: mpsc::Receiver<LocalMacObservation>,
+        observations: mpsc::Receiver<impl LiveObservation>,
         reader: LocalHostReader,
         with_events: bool,
     ) -> Self {
@@ -340,6 +340,61 @@ async fn vni_redefined_during_the_read_discards_the_reply_and_reads_again() {
     settle().await;
     assert_eq!(r.h.advertised(), vec![macip_key_with(777, 3, None)]);
     r.h.originator.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_discards_deferred_and_queued_old_bridge_learns() {
+    let (reader, mut queries) = LocalHostReader::channel(Arc::default());
+    let (live, observations) = mpsc::channel(8);
+    let h = Harness::spawn(&instance_table(100), observations, reader, false);
+    let event = |name: &str, observation| LocalMacEvent {
+        binding: Some(Arc::new(HostBinding {
+            bridge: name.to_owned(),
+            vlan: None,
+        })),
+        observation,
+    };
+    queries
+        .recv()
+        .await
+        .unwrap()
+        .reply
+        .send(Ok(Vec::new()))
+        .unwrap();
+    settle().await;
+    // The first learn is waiting for a RIB snapshot; the second is still queued.
+    live.try_send(event("br100", learned(1, 22))).unwrap();
+    settle().await;
+    assert_eq!(live.capacity(), 8);
+    assert_eq!(h.writes(), 0);
+    live.try_send(event("br100", learned(2, 22))).unwrap();
+    let next = instance_table_with(evpn_instance(
+        65000,
+        100,
+        777,
+        Some("br-new".to_owned()),
+        false,
+    ));
+    assert!(h.originator.replace_runtime_model(
+        next,
+        Arc::new(BTreeMap::new()),
+        Arc::new(BTreeSet::new())
+    ));
+    let query = tokio::time::timeout(Duration::from_secs(10), queries.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(query.held.values().all(BTreeMap::is_empty));
+    // A late age from the previous bridge cannot hide a fresh comparison.
+    live.try_send(event("br100", aged(3))).unwrap();
+    query.reply.send(Ok(vec![learned(3, 33)])).unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(h.writes(), 1, "only the new bridge host may be advertised");
+    assert_eq!(h.advertised(), vec![macip_key_with(777, 3, None)]);
+    live.try_send(event("br-new", aged(3))).unwrap();
+    settle().await;
+    assert_eq!(h.advertised(), Vec::new());
+    h.originator.shutdown().await;
 }
 
 /// A loss during a read may be about a row the read had already passed.

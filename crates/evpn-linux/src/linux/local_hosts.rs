@@ -21,7 +21,7 @@ use super::links::LinkCache;
 use super::notify::{self, HostRow, IpRow};
 use super::request::{FdbRequest, LOOKUP_TIMEOUT};
 use crate::error::DataplaneError;
-use crate::local_hosts::{LocalHostChanges, LocalHostIps, LocalHostQuery, LocalHosts};
+use crate::local_hosts::{HostBinding, LocalHostChanges, LocalHostIps, LocalHostQuery, LocalHosts};
 use crate::snapshot::vlan_rows_contain;
 
 /// Longest one comparison may take, so a bridge with very many VLAN keys
@@ -193,6 +193,21 @@ async fn read(
     places: &SharedHostPlaces,
     warned_no_ip_lookup: &mut bool,
 ) -> LocalHostChanges {
+    // The model and the Linux probe advance independently. A stable cache
+    // can still describe the old selector for the entire comparison.
+    if query.instances.iter().any(|instance| {
+        !HostBinding::matches(
+            cache
+                .configured_bridges
+                .get(&instance.id.as_u32())
+                .map(AsRef::as_ref),
+            instance,
+        )
+    }) {
+        return Err(DataplaneError::Other(
+            "bridge or VLAN binding changed before the local host read".to_owned(),
+        ));
+    }
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut hosts = HostComparison::new(&query.held);
     source
@@ -1029,6 +1044,7 @@ mod tests {
     /// `br100` (VNI 100) with two host ports that carry VLAN 1.
     fn cache() -> LinkCache {
         let mut cache = cache_for(100, VXLAN, PORT);
+        cache.set_host_bindings(&instances());
         cache.bridge_port_to_vni.insert(OTHER_PORT, 100);
         let bridge = cache.bridges.get_mut("br100").unwrap();
         bridge.ce_port_ifindexes.push(OTHER_PORT);
@@ -1352,7 +1368,11 @@ mod tests {
             Arc::clone(&places),
         )
         .await;
-        let observation = observations.recv().await.expect("an observation");
+        let observation = observations
+            .recv()
+            .await
+            .expect("an observation")
+            .observation;
         (places, observation)
     }
 
@@ -1545,6 +1565,7 @@ mod tests {
             held.insert(instance.id, BTreeMap::from([(mac(1), PORT)]));
             table.insert(instance).unwrap();
         }
+        aware.set_host_bindings(&table);
         let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 20)]);
         kernel.omitted = vec![(mac(1), PORT)];
         let needed = Arc::new(Notify::new());
@@ -1675,6 +1696,7 @@ mod tests {
             .insert(instance(100).with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())))
             .unwrap();
 
+        aware.set_host_bindings(&table);
         let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), 10)]);
         kernel.ip_rows = vec![
             ip_live(VLAN_UPPER, v4(10), 1),
@@ -1980,6 +2002,7 @@ mod tests {
         table
             .insert(instance(100).with_bridge_vlan(Some(BridgeVlan::new(10).unwrap())))
             .unwrap();
+        aware.set_host_bindings(&table);
         (aware, Arc::new(table))
     }
 
@@ -2099,7 +2122,6 @@ mod tests {
             let (mut second, _) = vlan_aware_cache_and_table(true);
             second.bridge_port_vlan_to_vni = HashMap::from([((PORT, 10), 200), ((PORT, 20), 100)]);
             second.ip_neighbour_vlan_upper_to_vni = HashMap::from([(VLAN_UPPER, 200)]);
-            *shared.lock().await = Arc::new(second);
             let mut table = EvpnInstanceTable::new();
             for (vni, vlan) in [(100, 20), (200, 10)] {
                 let vlan = BridgeVlan::new(vlan).unwrap();
@@ -2108,6 +2130,8 @@ mod tests {
                     .unwrap();
             }
 
+            second.set_host_bindings(&table);
+            *shared.lock().await = Arc::new(second);
             let hosts = [1, 2].map(|last| with_vlan(row(PORT, last), 20));
             let mut kernel = FakeKernel::new(hosts.to_vec());
             kernel.ip_rows = vec![ip_live(VLAN_UPPER, v4(1), host)];
@@ -2212,13 +2236,14 @@ mod tests {
                     vlan,
                 },
             );
-            *shared.lock().await = Arc::new(second);
             let mut moved = instance(100)
                 .with_bridge_vlan(new_vlan.map(|vlan| BridgeVlan::new(vlan.into()).unwrap()));
             moved.bridge = Some(new_bridge.to_owned());
             let mut table = EvpnInstanceTable::new();
             table.insert(moved).unwrap();
 
+            second.set_host_bindings(&table);
+            *shared.lock().await = Arc::new(second);
             // The host uses the same MAC in both places.
             let mut kernel = FakeKernel::new(vec![with_vlan(row(PORT, 1), mac_vlan)]);
             kernel.ip_rows = vec![ip_live(device, v4(1), 1)];
@@ -2267,6 +2292,7 @@ mod tests {
             }
             let mut table = EvpnInstanceTable::new();
             table.insert(instance.clone()).unwrap();
+            two.configured_bridges.clear();
             let mut two_before = two.clone();
             two.bind_local_mac_vlan_attribution(&table);
             assert_eq!(two.attributes_hosts_like(&two_before), counts);
@@ -2411,6 +2437,17 @@ mod tests {
         table30
             .insert(instance(100).with_bridge_vlan(Some(BridgeVlan::new(30).unwrap())))
             .unwrap();
+        // A replacement can request a comparison before the new probe publishes.
+        let stale = reader
+            .request(
+                Arc::new(table30.clone()),
+                LocalHosts::new(),
+                LocalHostIps::new(),
+            )
+            .expect("reader idle")
+            .await
+            .expect("read");
+        assert!(stale.is_err(), "old VLAN supplied hosts: {stale:?}");
         let mut cache30 = unbound.clone();
         cache30.bind_local_mac_vlan_attribution(&table30);
         super::super::publish_link_cache(&mut *shared.lock().await, Arc::new(cache30), &needed);
@@ -2471,6 +2508,7 @@ mod tests {
     #[tokio::test]
     async fn hosts_follow_the_configured_bridge_across_reloads() {
         let mut unbound = cache();
+        unbound.configured_bridges.clear();
         let mut foreign = unbound.bridges["br100"].clone();
         foreign.ifindex = BRIDGE + 1;
         foreign.ce_port_ifindexes = vec![FOREIGN_PORT];
@@ -2490,9 +2528,14 @@ mod tests {
             Arc::default(),
         ));
 
-        // Before the first config, the VNI alone counts.
+        // Only a query without a bridge selector may use the unbound inventory.
         let mut held = LocalHosts::new();
-        let changes = request(&reader, instances(), &held).await.unwrap();
+        assert!(request(&reader, instances(), &held).await.is_err());
+        let mut any_bridge = instance(100);
+        any_bridge.bridge = None;
+        let mut any = EvpnInstanceTable::new();
+        any.insert(any_bridge).unwrap();
+        let changes = request(&reader, Arc::new(any), &held).await.unwrap();
         let both = [
             learned(1, PORT),
             learned(2, FOREIGN_PORT),
@@ -2529,6 +2572,11 @@ mod tests {
             named.bridge = Some(bridge.to_owned());
             let mut table = EvpnInstanceTable::new();
             table.insert(named).unwrap();
+            assert!(
+                request(&reader, Arc::new(table.clone()), &LocalHosts::new())
+                    .await
+                    .is_err()
+            );
             let mut bound = unbound.clone();
             bound.bind_local_mac_vlan_attribution(&table);
             super::super::publish_link_cache(&mut *shared.lock().await, Arc::new(bound), &needed);
@@ -2555,6 +2603,7 @@ mod tests {
         any_bridge.bridge = None;
         let mut table = EvpnInstanceTable::new();
         table.insert(any_bridge).unwrap();
+        two.set_host_bindings(&table);
 
         let mut kernel = FakeKernel::new([1, 2].map(|last| row(PORT, last)).to_vec());
         let (failed, none) = (NeighbourState::Failed, NeighbourFlags::empty());

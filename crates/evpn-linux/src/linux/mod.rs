@@ -58,6 +58,7 @@ use tracing::warn;
 use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence};
 use crate::error::{DataplaneError, ProbeError};
 use crate::local_hosts::LocalHostReader;
+use crate::local_hosts::LocalMacEvent;
 use crate::snapshot::{InstanceProbes, KernelSnapshot};
 
 mod ac_gate;
@@ -124,12 +125,12 @@ pub struct LinuxDataplane {
     /// take a reference-counted snapshot instead of deep-cloning every
     /// map; see [`link_cache_snapshot`].
     link_cache: SharedLinkCache,
-    /// Upward `LocalMacObservation` channel receiver, taken once via
+    /// Upward `LocalMacEvent` channel receiver, taken once via
     /// [`Dataplane::take_local_mac_rx`] and handed to the daemon's
     /// originator. `Some` while the dataplane owns it; `None` after
     /// the daemon takes ownership. The matching sender is held by the
     /// background notify task spawned in [`Self::connect`].
-    local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
+    local_mac_rx: Option<mpsc::Receiver<LocalMacEvent>>,
     /// Handle of the local-host reader task, taken once via
     /// [`Self::take_local_host_reader`].
     local_host_reader: Option<LocalHostReader>,
@@ -415,7 +416,7 @@ async fn notify_loop(
         netlink_sys::SocketAddr,
     )>,
     link_cache: SharedLinkCache,
-    local_mac_tx: mpsc::Sender<LocalMacObservation>,
+    local_mac_tx: mpsc::Sender<LocalMacEvent>,
     kernel_event_tx: mpsc::Sender<KernelEvent>,
     on_observation_drop: ObservationDropHook,
     resync_needed: Arc<Notify>,
@@ -452,7 +453,12 @@ async fn notify_loop(
                     {
                         local_hosts::remember_place(&host_places, vni, &neigh);
                     }
-                    forward_observation_or_record_drop(&local_mac_tx, obs, &on_observation_drop);
+                    forward_observation_or_record_drop(
+                        &local_mac_tx,
+                        &cache,
+                        obs,
+                        &on_observation_drop,
+                    );
                 }
             }
             RouteNetlinkMessage::DelNeighbour(neigh) => {
@@ -460,7 +466,12 @@ async fn notify_loop(
                 if let Some(obs) =
                     notify::classify_neigh(notify::NeighEventKind::Del, &neigh, &cache)
                 {
-                    forward_observation_or_record_drop(&local_mac_tx, obs, &on_observation_drop);
+                    forward_observation_or_record_drop(
+                        &local_mac_tx,
+                        &cache,
+                        obs,
+                        &on_observation_drop,
+                    );
                 }
                 // Independent of the observation pipeline: a delete
                 // on a managed VXLAN port is kernel-side drift of a
@@ -511,11 +522,16 @@ async fn notify_loop(
 }
 
 fn forward_observation_or_record_drop(
-    local_mac_tx: &mpsc::Sender<LocalMacObservation>,
+    local_mac_tx: &mpsc::Sender<LocalMacEvent>,
+    cache: &links::LinkCache,
     obs: LocalMacObservation,
     on_observation_drop: &ObservationDropHook,
 ) {
-    match local_mac_tx.try_send(obs) {
+    let binding = cache.configured_bridges.get(&obs.vni().as_u32()).cloned();
+    match local_mac_tx.try_send(LocalMacEvent {
+        observation: obs,
+        binding,
+    }) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
             on_observation_drop("channel_full");
@@ -555,8 +571,8 @@ fn snapshot_vlan_targets(cache: &links::LinkCache, snapshot: &mut KernelSnapshot
         vlans.configured.insert(*vid);
     }
     for (&(port, vid), &vni) in &cache.vxlan_port_vlan_to_vni {
-        if let Some((name, _)) = cache.configured_bridges.get(&vni)
-            && let Some(vlans) = snapshot.bum_vlans.get_mut(name)
+        if let Some(binding) = cache.configured_bridges.get(&vni)
+            && let Some(vlans) = snapshot.bum_vlans.get_mut(&binding.bridge)
         {
             vlans.targets.insert(vni, (vid, port));
         }
@@ -921,13 +937,13 @@ impl Dataplane for LinuxDataplane {
         // instead of waiting for the 60 s periodic dump.
         //
         // `RTNLGRP_NEIGH` *observation* events (local learns/ages,
-        // IP bindings) stay on the dedicated `LocalMacObservation`
+        // IP bindings) stay on the dedicated `LocalMacEvent`
         // channel surfaced by `take_local_mac_rx` (ADR-0054 §1's
         // "narrow upward interface" rationale).
         self.kernel_event_rx.recv()
     }
 
-    fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacObservation>> {
+    fn take_local_mac_rx(&mut self) -> Option<mpsc::Receiver<LocalMacEvent>> {
         self.local_mac_rx.take()
     }
 }
@@ -1252,7 +1268,7 @@ mod tests {
         run("bridge fdb add 02:00:00:00:00:09 dev ac100 master static");
         timeout(bound, async {
             loop {
-                if matches!(observations.recv().await.expect("original feed closed"),
+                if matches!(observations.recv().await.expect("original feed closed").observation,
                     LocalMacObservation::Learned { vni, mac, .. }
                     if vni.as_u32() == 100 && mac == rustbgpd_evpn::MacAddress::new([2, 0, 0, 0, 0, 9]))
                 {
@@ -1303,13 +1319,13 @@ mod tests {
             mac: rustbgpd_evpn::MacAddress::new([0xaa; 6]),
         };
 
-        forward_observation_or_record_drop(&tx, obs.clone(), &hook);
-        forward_observation_or_record_drop(&tx, obs.clone(), &hook);
+        forward_observation_or_record_drop(&tx, &links::LinkCache::default(), obs.clone(), &hook);
+        forward_observation_or_record_drop(&tx, &links::LinkCache::default(), obs.clone(), &hook);
         assert_eq!(full_drops.load(Ordering::Relaxed), 1);
         assert_eq!(closed_drops.load(Ordering::Relaxed), 0);
 
         drop(rx);
-        forward_observation_or_record_drop(&tx, obs, &hook);
+        forward_observation_or_record_drop(&tx, &links::LinkCache::default(), obs, &hook);
         assert_eq!(full_drops.load(Ordering::Relaxed), 1);
         assert_eq!(closed_drops.load(Ordering::Relaxed), 1);
     }
@@ -1383,7 +1399,7 @@ mod tests {
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
-            got.push(obs);
+            got.push(obs.observation);
         }
         let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
         let old = MacAddress::new(old);
@@ -1496,7 +1512,7 @@ mod tests {
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
-            got.push(obs);
+            got.push(obs.observation);
         }
         let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
         let mac = MacAddress::new(host_mac);
@@ -1531,6 +1547,13 @@ mod tests {
             c.bridge_port_to_vni.clear();
             c.bridge_ports_requiring_vlan_attribution.insert(22);
             c.bridge_port_vlan_to_vni.insert((22, vid), 100);
+            c.configured_bridges.insert(
+                100,
+                Arc::new(crate::local_hosts::HostBinding {
+                    bridge: "br100".into(),
+                    vlan: Some(rustbgpd_evpn::BridgeVlan::new(vid.into()).unwrap()),
+                }),
+            );
             c
         };
 
@@ -1557,63 +1580,45 @@ mod tests {
                 .unwrap();
         };
 
+        let row = |vid| {
+            notify::tests::with_vlan(
+                notify::tests::neigh_msg(
+                    AddressFamily::Bridge,
+                    22,
+                    NeighbourFlags::empty(),
+                    Some(host_mac.to_vec()),
+                ),
+                vid,
+            )
+        };
         // 1. Host learned on VLAN 10.
-        send(RouteNetlinkMessage::NewNeighbour(notify::tests::with_vlan(
-            notify::tests::neigh_msg(
-                AddressFamily::Bridge,
-                22,
-                NeighbourFlags::empty(),
-                Some(host_mac.to_vec()),
-            ),
-            10,
-        )));
+        send(RouteNetlinkMessage::NewNeighbour(row(10)));
+        let event = obs_rx.recv().await.unwrap();
+        assert_eq!(event.binding.unwrap().vlan.unwrap().as_u16(), 10);
         assert_eq!(
-            obs_rx.recv().await,
-            Some(LocalMacObservation::Learned {
+            event.observation,
+            LocalMacObservation::Learned {
                 vni,
                 mac,
                 ifindex: 22,
-            })
+            }
         );
 
         // 2. SIGHUP reloads bridge_vlan 10 -> 30, then VLAN 10 row disappears.
         *link_cache.lock().await = Arc::new(make_vlan_cache(30));
-        send(RouteNetlinkMessage::DelNeighbour(notify::tests::with_vlan(
-            notify::tests::neigh_msg(
-                AddressFamily::Bridge,
-                22,
-                NeighbourFlags::empty(),
-                Some(host_mac.to_vec()),
-            ),
-            10,
-        )));
+        send(RouteNetlinkMessage::DelNeighbour(row(10)));
 
         // 3. Host learned on VLAN 30, then ages on VLAN 30.
-        send(RouteNetlinkMessage::NewNeighbour(notify::tests::with_vlan(
-            notify::tests::neigh_msg(
-                AddressFamily::Bridge,
-                22,
-                NeighbourFlags::empty(),
-                Some(host_mac.to_vec()),
-            ),
-            30,
-        )));
-        send(RouteNetlinkMessage::DelNeighbour(notify::tests::with_vlan(
-            notify::tests::neigh_msg(
-                AddressFamily::Bridge,
-                22,
-                NeighbourFlags::empty(),
-                Some(host_mac.to_vec()),
-            ),
-            30,
-        )));
+        send(RouteNetlinkMessage::NewNeighbour(row(30)));
+        send(RouteNetlinkMessage::DelNeighbour(row(30)));
 
         drop(msg_tx);
         loop_task.await.unwrap();
 
         let mut tail = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
-            tail.push(obs);
+            assert_eq!(obs.binding.unwrap().vlan.unwrap().as_u16(), 30);
+            tail.push(obs.observation);
         }
         assert_eq!(
             tail,
@@ -1687,7 +1692,7 @@ mod tests {
 
         let mut got = Vec::new();
         while let Some(obs) = obs_rx.recv().await {
-            got.push(obs);
+            got.push(obs.observation);
         }
         let vni = rustbgpd_evpn::EvpnInstanceId::new(100).unwrap();
         let mac = MacAddress::new(host_mac);

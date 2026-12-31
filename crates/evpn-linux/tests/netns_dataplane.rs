@@ -40,6 +40,7 @@ use rustbgpd_evpn::{
     BridgeVlan, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress,
     RouteDistinguisher, RouteTarget,
 };
+use rustbgpd_evpn_linux::local_hosts::LocalMacEvent;
 use rustbgpd_evpn_linux::{
     Dataplane, DataplaneOp, InstanceProbe, KernelEvent, LinuxDataplane, LocalHostIps,
     LocalHostReader, LocalHosts, ReapOutcome,
@@ -229,7 +230,7 @@ fn setup_vlan_upper_devices(ns: &NetnsFixture) {
 }
 
 async fn expect_learned(
-    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacEvent>,
     want_vni: u32,
     want_mac: MacAddress,
 ) {
@@ -239,7 +240,7 @@ async fn expect_learned(
         .expect("local MAC channel closed");
     assert!(
         matches!(
-            obs,
+            obs.observation,
             LocalMacObservation::Learned { vni, mac, .. }
                 if vni.as_u32() == want_vni && mac == want_mac
         ),
@@ -249,7 +250,7 @@ async fn expect_learned(
     while let Ok(Some(extra)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
         assert!(
             matches!(
-                extra,
+                extra.observation,
                 LocalMacObservation::Learned { vni, mac, .. }
                     if vni.as_u32() == want_vni && mac == want_mac
             ),
@@ -259,7 +260,7 @@ async fn expect_learned(
 }
 
 async fn expect_ip_added(
-    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacEvent>,
     want_vni: u32,
     want_mac: MacAddress,
     want_ip: IpAddr,
@@ -270,7 +271,7 @@ async fn expect_ip_added(
         .expect("local MAC channel closed");
     assert!(
         matches!(
-            obs,
+            obs.observation,
             LocalMacObservation::IpAdded { vni, mac, ip }
                 if vni.as_u32() == want_vni && mac == want_mac && ip == want_ip
         ),
@@ -280,7 +281,7 @@ async fn expect_ip_added(
     while let Ok(Some(extra)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
         assert!(
             matches!(
-                extra,
+                extra.observation,
                 LocalMacObservation::IpAdded { vni, mac, ip }
                     if vni.as_u32() == want_vni && mac == want_mac && ip == want_ip
             ),
@@ -290,7 +291,7 @@ async fn expect_ip_added(
 }
 
 async fn expect_ip_rebound(
-    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacEvent>,
     want_vni: u32,
     _old_mac: MacAddress,
     new_mac: MacAddress,
@@ -302,7 +303,7 @@ async fn expect_ip_rebound(
     expect_ip_added(rx, want_vni, new_mac, want_ip).await;
 }
 
-async fn expect_no_observation(rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>) {
+async fn expect_no_observation(rx: &mut tokio::sync::mpsc::Receiver<LocalMacEvent>) {
     match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
         Err(_) => {}
         Ok(None) => panic!("local MAC channel closed"),
@@ -1609,20 +1610,20 @@ async fn peer_sync_partial_plan_preserves_takeover(
 }
 
 async fn drain_expect_no_learned(
-    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacEvent>,
     context: &str,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
     while let Ok(Some(obs)) = tokio::time::timeout_at(deadline, rx.recv()).await {
         assert!(
-            !matches!(obs, LocalMacObservation::Learned { .. }),
+            !matches!(obs.observation, LocalMacObservation::Learned { .. }),
             "{context}: unexpected Learned observation {obs:?}"
         );
     }
 }
 
 async fn expect_aged(
-    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacEvent>,
     expected_vni: u32,
     expected_mac: MacAddress,
 ) {
@@ -1635,7 +1636,7 @@ async fn expect_aged(
             })
             .expect("local MAC observation channel closed");
         if matches!(
-            obs,
+            obs.observation,
             LocalMacObservation::Aged { vni, mac }
                 if vni.as_u32() == expected_vni && mac == expected_mac
         ) {
@@ -1645,7 +1646,7 @@ async fn expect_aged(
 }
 
 async fn expect_no_aged_for(
-    rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>,
+    rx: &mut tokio::sync::mpsc::Receiver<LocalMacEvent>,
     vni_raw: u32,
     mac_addr: MacAddress,
     context: &str,
@@ -1654,7 +1655,7 @@ async fn expect_no_aged_for(
     while let Ok(Some(obs)) = tokio::time::timeout_at(deadline, rx.recv()).await {
         assert!(
             !matches!(
-                obs,
+                obs.observation,
                 LocalMacObservation::Aged { vni, mac }
                     if vni.as_u32() == vni_raw && mac == mac_addr
             ),
@@ -2275,11 +2276,11 @@ impl HeldHosts {
     }
 
     /// Apply live events until none has come for 500 ms.
-    async fn drain(&mut self, rx: &mut tokio::sync::mpsc::Receiver<LocalMacObservation>) {
+    async fn drain(&mut self, rx: &mut tokio::sync::mpsc::Receiver<LocalMacEvent>) {
         while let Ok(Some(observation)) =
             tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
         {
-            self.apply(&observation);
+            self.apply(&observation.observation);
         }
     }
 
@@ -3178,7 +3179,7 @@ async fn linux_dataplane_finds_prelearned_host_ips_before_startup_inner() {
     );
     let failed_obs = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let obs = rx.recv().await.expect("local mac rx closed");
+            let obs = rx.recv().await.expect("local mac rx closed").observation;
             if matches!(
                 obs,
                 LocalMacObservation::IpRemoved {

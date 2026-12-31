@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! crates/evpn-linux ──upward channel──►  this module
-//!         (mpsc<LocalMacObservation>)         │
+//!         (mpsc<LocalMacEvent>)         │
 //!                                              │ on_local_learned / on_local_aged
 //!                                              ▼
 //!                              rustbgpd_evpn::origination::LocalMacOriginator
@@ -92,6 +92,7 @@ use rustbgpd_evpn::{
     RemoteMacView, project_evpn_routes,
 };
 use rustbgpd_evpn_linux::LocalHostReader;
+use rustbgpd_evpn_linux::local_hosts::{HostBinding, LocalMacEvent};
 use rustbgpd_rib::AttrSet;
 use rustbgpd_rib::{EvpnRouteEvent, RibUpdate, route::EvpnRibRoute};
 use rustbgpd_telemetry::BgpMetrics;
@@ -483,7 +484,7 @@ pub fn spawn_with_quarantine(
     config: OriginatorConfig,
     evpn_instances: &Arc<EvpnInstanceTable>,
     rib_tx: mpsc::Sender<RibUpdate>,
-    local_mac_rx: Option<mpsc::Receiver<LocalMacObservation>>,
+    local_mac_rx: Option<mpsc::Receiver<impl LiveObservation>>,
     local_host_reader: Option<LocalHostReader>,
     metrics: BgpMetrics,
     originated_local_mac_counts: OriginatedLocalMacCounts,
@@ -856,7 +857,7 @@ impl OriginatorState {
 async fn originator_loop(
     config: OriginatorConfig,
     mut runtime: OriginatorRuntime,
-    mut local_mac_rx: mpsc::Receiver<LocalMacObservation>,
+    mut local_mac_rx: mpsc::Receiver<impl LiveObservation>,
     mut resync: LocalHostResync,
     mut command_rx: mpsc::Receiver<OriginatorCommand>,
     mut state: OriginatorState,
@@ -882,7 +883,7 @@ async fn originator_loop(
     // mode it is collected before the scheduled query and retained if that
     // query fails; no binding can advertise against an unknown ownership view.
     let batch_limit = local_mac_rx.max_capacity();
-    let mut observations = Vec::with_capacity(batch_limit);
+    let mut observations: Vec<LocalMacObservation> = Vec::with_capacity(batch_limit);
     let mut next_event_poll = tokio::time::Instant::now();
     let mut event_pending = false;
     loop {
@@ -926,6 +927,14 @@ async fn originator_loop(
                     continue;
                 }
                 let model = runtime.model_rx.borrow_and_update().clone();
+                // Deferred learns passed the old selector check before waiting
+                // for a RIB snapshot. Preserve them only on unchanged bindings.
+                observations.retain(|obs| {
+                    let vni = obs.vni();
+                    runtime.instances.get(vni).zip(model.instances.get(vni)).is_some_and(|(old, new)| {
+                        old.bridge == new.bridge && old.bridge_vlan == new.bridge_vlan
+                    })
+                });
                 apply_runtime_model(model, &mut state, &mut runtime).await;
                 resync.restart();
                 if state.remote_snapshot_ready {
@@ -960,25 +969,28 @@ async fn originator_loop(
                         continue;
                     }
                 }
-                collect_ready_observations(&mut local_mac_rx, &mut observations);
+                collect_ready_observations(&mut local_mac_rx, &mut observations, &runtime.instances);
             }
             // Ahead of the live channel so a steady event stream cannot
             // hold a read or its differences back.
             new_changes = resync.ready(state.remote_snapshot_ready) => {
-                collect_ready_observations(&mut local_mac_rx, &mut observations);
+                collect_ready_observations(&mut local_mac_rx, &mut observations, &runtime.instances);
                 if evpn_event_rx.is_none() && (new_changes || !observations.is_empty()) {
                     // Without events the owner view may be old, as below.
                     state.remote_snapshot_ready = false;
                 }
             }
-            count = local_mac_rx.recv_many(&mut observations, batch_remaining),
-                if local_mac_rx_open && batch_remaining > 0 => {
-                if count == 0 {
+            event = local_mac_rx.recv(), if local_mac_rx_open && batch_remaining > 0 => {
+                let Some(event) = event else {
                     debug!("local-mac channel closed; originator idle");
                     local_mac_rx_open = false;
                     continue;
+                };
+                if let Some(obs) = event.for_instances(&runtime.instances) {
+                    observations.push(obs);
                 }
-                if evpn_event_rx.is_none() {
+                collect_ready_observations(&mut local_mac_rx, &mut observations, &runtime.instances);
+                if evpn_event_rx.is_none() && !observations.is_empty() {
                     state.remote_snapshot_ready = false;
                 }
             }
@@ -987,7 +999,7 @@ async fn originator_loop(
             // The authoritative read also covers events queued behind a
             // timer tick. Never drain events that arrive during the read.
             let dirty = consume_evpn_events(None, &mut evpn_event_rx);
-            collect_ready_observations(&mut local_mac_rx, &mut observations);
+            collect_ready_observations(&mut local_mac_rx, &mut observations, &runtime.instances);
             if let Err(e) = repoll_rib(
                 &runtime.instances,
                 &runtime.rib_tx,
@@ -1032,16 +1044,32 @@ async fn originator_loop(
     }
 }
 
+/// Live Linux events can wait in the channel across a binding change.
+/// Filter before recording a live touch or applying a terminal event.
+pub(crate) trait LiveObservation: Send + 'static {
+    fn for_instances(self, instances: &EvpnInstanceTable) -> Option<LocalMacObservation>;
+}
+
+impl LiveObservation for LocalMacEvent {
+    fn for_instances(self, instances: &EvpnInstanceTable) -> Option<LocalMacObservation> {
+        let instance = instances.get(self.observation.vni())?;
+        HostBinding::matches(self.binding.as_deref(), instance).then_some(self.observation)
+    }
+}
+
 /// Collect at most one channel capacity, keeping an older failed batch ordered
 /// ahead of new observations. A full deferred batch backpressures the channel
 /// until a snapshot succeeds; snapshot failure cannot grow an unbounded queue.
 fn collect_ready_observations(
-    rx: &mut mpsc::Receiver<LocalMacObservation>,
+    rx: &mut mpsc::Receiver<impl LiveObservation>,
     observations: &mut Vec<LocalMacObservation>,
+    instances: &EvpnInstanceTable,
 ) {
     for _ in observations.len()..rx.max_capacity() {
-        let Ok(obs) = rx.try_recv() else { break };
-        observations.push(obs);
+        let Ok(event) = rx.try_recv() else { break };
+        if let Some(obs) = event.for_instances(instances) {
+            observations.push(obs);
+        }
     }
 }
 
