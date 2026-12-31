@@ -882,7 +882,11 @@ fn update_group_plan_keeps_same_address_neighbors_apart() {
     };
 
     let plan = mgr
-        .plan_update_group_impact(&pair("route_reflector_client = true"), snapshot)
+        .plan_update_group_impact(
+            &pair("route_reflector_client = true"),
+            snapshot,
+            &std::collections::BTreeSet::new(),
+        )
         .unwrap();
 
     let transitions = plan

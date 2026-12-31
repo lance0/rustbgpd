@@ -279,11 +279,12 @@ impl PeerManager {
         &self,
         candidate: &Config,
         snapshot: UpdateGroupSnapshot,
+        rebuild: &BTreeSet<PeerEndpoint>,
     ) -> Result<UpdateGroupImpactPlan, UpdateGroupImpactPlanError> {
         let current = self
             .current_comparison_transports()
             .map_err(UpdateGroupImpactPlanError::Internal)?;
-        self.plan_update_group_impact_with_current(candidate, snapshot, &current)
+        self.plan_update_group_impact_with_current(candidate, snapshot, &current, rebuild)
     }
 
     #[expect(
@@ -295,6 +296,7 @@ impl PeerManager {
         candidate: &Config,
         snapshot: UpdateGroupSnapshot,
         current: &BTreeMap<PeerEndpoint, Cow<'_, TransportConfig>>,
+        rebuild: &BTreeSet<PeerEndpoint>,
     ) -> Result<UpdateGroupImpactPlan, UpdateGroupImpactPlanError> {
         // ADR-0137: attached static neighbors take the per-peer path.
         let conditional_peers: BTreeSet<PeerEndpoint> = candidate
@@ -343,7 +345,8 @@ impl PeerManager {
             let candidate_state = match (live, current_cfg, candidate_cfg) {
                 (_, _, None) => PlannedGroupability::Absent,
                 (Some(live), Some(current), Some(candidate))
-                    if preserves_negotiation(current.as_ref(), &candidate.transport_config) =>
+                    if !rebuild.contains(&peer)
+                        && preserves_negotiation(current.as_ref(), &candidate.transport_config) =>
                 {
                     let input = candidate_input(
                         live,
@@ -498,7 +501,7 @@ mod tests {
         }
         let before = crate::config::POLICY_RESOLUTIONS.with(std::cell::Cell::get);
         let plan = mgr
-            .plan_update_group_impact(&candidate, UpdateGroupSnapshot::default())
+            .plan_update_group_impact(&candidate, UpdateGroupSnapshot::default(), &BTreeSet::new())
             .unwrap();
         let resolved_during_plan =
             crate::config::POLICY_RESOLUTIONS.with(std::cell::Cell::get) - before;
@@ -584,9 +587,16 @@ peer_group = "stable"
         }
         let old_current = PeerManager::resolved_current_transports(&mgr.current_config).unwrap();
         let old_plan = mgr
-            .plan_update_group_impact_with_current(&candidate, snapshot.clone(), &old_current)
+            .plan_update_group_impact_with_current(
+                &candidate,
+                snapshot.clone(),
+                &old_current,
+                &BTreeSet::new(),
+            )
             .unwrap();
-        let table_plan = mgr.plan_update_group_impact(&candidate, snapshot).unwrap();
+        let table_plan = mgr
+            .plan_update_group_impact(&candidate, snapshot, &BTreeSet::new())
+            .unwrap();
         assert_eq!(table_plan, old_plan);
         let transitions = table_plan
             .entries

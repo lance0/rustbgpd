@@ -865,7 +865,7 @@ async fn verified_plan_reattaches_live_external_state() {
 }
 
 #[tokio::test]
-async fn ingress_discard_reshape_keeps_update_group_identity_unchanged() {
+async fn ingress_discard_reshape_requires_new_negotiation() {
     let current = load_test_config(
         r#"
 [global]
@@ -964,12 +964,21 @@ route_server_client = true
         .find(|change| change["field"] == "discard_path_attributes")
         .expect("discard field is present in the config plan");
     assert_eq!(discard_change["impact"], "session_reset");
-    assert_eq!(plan.update_group_impact.entries.len(), 1);
-    assert_eq!(plan.update_group_impact.entries[0].transition, "no_op");
-    assert!(!plan.update_group_impact.entries[0].local_resync);
-    assert_eq!(plan.update_group_impact.rollup.no_op, 1);
-    assert_eq!(plan.update_group_impact.rollup.local_resyncs, 0);
+    assert_rebuilt_impact(&plan.update_group_impact);
     responder.await.unwrap();
+}
+
+fn assert_rebuilt_impact(impact: &rustbgpd_rib::UpdateGroupImpactPlan) {
+    assert_eq!(impact.entries.len(), 1);
+    assert_eq!(impact.entries[0].transition, "indeterminate");
+    assert_eq!(
+        impact.entries[0].reason,
+        "indeterminate_session_negotiation"
+    );
+    assert!(!impact.entries[0].local_resync);
+    assert_eq!(impact.rollup.indeterminate, 1);
+    assert_eq!(impact.rollup.local_resyncs, 0);
+    assert_eq!(impact.capacity_class, "unknown");
 }
 
 fn dataset_export_config(
