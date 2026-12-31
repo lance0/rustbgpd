@@ -444,7 +444,7 @@ fn scrub_lists(
 
 /// Skip export prepends, which may share a sequence with the source
 /// or occupy a separate segment. Never guess through an `AS_SET`.
-fn announcing_asn(as_path: Option<&AsPath>, mut skip: usize) -> Option<u32> {
+pub(in crate::manager) fn announcing_asn(as_path: Option<&AsPath>, mut skip: usize) -> Option<u32> {
     for segment in &as_path?.segments {
         let AsPathSegment::AsSequence(seq) = segment else {
             return None;

@@ -142,9 +142,22 @@ pub(super) fn set_loc_rib_prefixes(metrics: &BgpMetrics, families: [&str; 2], co
     }
 }
 
-/// Compare two routes for outbound equality (same attributes, next-hop, scope, peer).
-/// Used to avoid re-announcing unchanged routes to multi-path peers.
+/// A shared row still has to supply the announcing ASN for any member's
+/// control prepend. Moving the boundary within a run of that ASN is silent.
+fn same_prepend_source(a: &crate::route::Route, b: &crate::route::Route) -> bool {
+    use super::distribution::rs_control::announcing_asn;
+
+    a.attributes.export_prepend_len() == b.attributes.export_prepend_len()
+        || announcing_asn(a.as_path(), a.attributes.export_prepend_len())
+            == announcing_asn(b.as_path(), b.attributes.export_prepend_len())
+}
+
 pub(super) fn routes_equal(a: &crate::route::Route, b: &crate::route::Route) -> bool {
+    exports_equal(a, b) && same_prepend_source(a, b)
+}
+
+/// Compare the finished routes after any per-client control rewrite.
+fn exports_equal(a: &crate::route::Route, b: &crate::route::Route) -> bool {
     a.next_hop == b.next_hop
         // A change confined to the IPv6 link-local half of the next-hop
         // (RFC 2545 §3 two-address form) must still re-advertise.
@@ -153,7 +166,7 @@ pub(super) fn routes_equal(a: &crate::route::Route, b: &crate::route::Route) -> 
         && a.next_hop_scope == b.next_hop_scope
         && a.peer == b.peer
         && a.is_llgr_stale == b.is_llgr_stale
-        && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes == b.attributes)
+        && (Arc::ptr_eq(&a.attributes, &b.attributes) || a.attributes.same_export(&b.attributes))
 }
 
 /// With equal path attributes, only reflected iBGP paths can put the source
@@ -180,7 +193,15 @@ pub(super) fn routes_equal_for_target(
     new: &crate::route::Route,
     target_is_ebgp: bool,
 ) -> bool {
-    routes_equal(old, new)
+    exports_equal_for_target(old, new, target_is_ebgp) && same_prepend_source(old, new)
+}
+
+fn exports_equal_for_target(
+    old: &crate::route::Route,
+    new: &crate::route::Route,
+    target_is_ebgp: bool,
+) -> bool {
+    exports_equal(old, new)
         && same_reflection(
             target_is_ebgp,
             (old.origin_type, old.peer_router_id),
@@ -198,6 +219,15 @@ pub(super) fn unicast_routes_equal(
     routes_equal(a, b) && old_action == new_action
 }
 
+pub(super) fn unicast_exports_equal(
+    a: &crate::route::Route,
+    old_action: Option<&rustbgpd_policy::NextHopAction>,
+    b: &crate::route::Route,
+    new_action: Option<&rustbgpd_policy::NextHopAction>,
+) -> bool {
+    exports_equal(a, b) && old_action == new_action
+}
+
 pub(super) fn unicast_routes_equal_for_profile(
     old: &crate::route::Route,
     old_action: Option<&rustbgpd_policy::NextHopAction>,
@@ -206,7 +236,7 @@ pub(super) fn unicast_routes_equal_for_profile(
     target_is_ebgp: bool,
     snapshot: Option<&dyn crate::update::ExactExportSnapshot>,
 ) -> bool {
-    routes_equal_for_target(old, new, target_is_ebgp)
+    exports_equal_for_target(old, new, target_is_ebgp)
         && (old_action == new_action
             || snapshot.is_some_and(|profile| {
                 profile.unicast_next_hop_actions_equal(new, old_action, new_action)

@@ -3519,9 +3519,15 @@ impl RibManager {
             || rib_out.local_export_source(prefix, 0)
                 != crate::adj_rib_out::LocalExportSource::from_route(best)
             || prior.route.is_none_or(|existing| {
+                let old_action =
+                    rib_out.next_hop_override_with_handle(prefix, modified.path_id, prior.handle);
+                if matches!(target, super::ExportTarget::Group { .. }) {
+                    return old_action != nh_action.as_ref()
+                        || !super::routes_equal_for_target(existing, &modified, target_is_ebgp);
+                }
                 !unicast_routes_equal_for_profile(
                     existing,
-                    rib_out.next_hop_override_with_handle(prefix, modified.path_id, prior.handle),
+                    old_action,
                     &modified,
                     nh_action.as_ref(),
                     target_is_ebgp,
