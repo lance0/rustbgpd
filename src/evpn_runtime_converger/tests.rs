@@ -1287,7 +1287,11 @@ async fn first_auto_lacp_segment_apply_starts_the_probe_then_the_segment_actor()
     let derived =
         rustbgpd_wire::EthernetSegmentIdentifier::new([1, 2, 0x11, 0, 0, 0, 0, 1, 0xc1, 0]);
     let round = apply
-        .publish_auto_lacp_round(BTreeMap::from([("bond0".to_string(), derived)]), false)
+        .publish_auto_lacp_round(
+            BTreeMap::from([("bond0".to_string(), derived)]),
+            false,
+            apply.auto_lacp_read_start().0,
+        )
         .await;
     assert!(round.result.expect("round re-converges").is_some());
     assert!(started.load(std::sync::atomic::Ordering::SeqCst));
@@ -1336,6 +1340,7 @@ async fn auto_lacp_round_publishes_only_under_the_apply_lock() {
                         ("stale0".to_string(), derived),
                     ]),
                     false,
+                    apply.auto_lacp_read_start().0,
                 )
                 .await
         }
@@ -1403,7 +1408,8 @@ async fn auto_lacp_round_removes_a_bond_dropped_by_reload_during_the_read() {
     };
     assert!(series("stale0"));
 
-    let retry = crate::evpn_auto_esi::run_round(&mut probe, &apply, reads(), false).await;
+    let (cutoff, _) = apply.auto_lacp_read_start();
+    let retry = crate::evpn_auto_esi::run_round(&mut probe, &apply, reads(), false, cutoff).await;
 
     assert!(!retry);
     assert!(
@@ -1441,7 +1447,11 @@ async fn failed_auto_lacp_reconverge_keeps_the_old_esi_binding() {
 
     // CE replaced, but the runtime fails to move to the new ESI.
     let round = apply
-        .publish_auto_lacp_round(BTreeMap::from([("bond0".to_string(), new)]), false)
+        .publish_auto_lacp_round(
+            BTreeMap::from([("bond0".to_string(), new)]),
+            false,
+            apply.auto_lacp_read_start().0,
+        )
         .await;
     assert!(round.result.is_err());
     let bindings = bindings_rx.borrow().clone();
@@ -1665,7 +1675,11 @@ impl AutoLacpDrainRig {
     async fn round_with(&self, ready: &[(&str, rustbgpd_wire::EthernetSegmentIdentifier)]) {
         let round = self
             .apply
-            .publish_auto_lacp_round(Self::table(ready), false)
+            .publish_auto_lacp_round(
+                Self::table(ready),
+                false,
+                self.apply.auto_lacp_read_start().0,
+            )
             .await;
         assert!(
             round.result.expect("round re-converges").is_some(),
@@ -1843,6 +1857,81 @@ async fn auto_lacp_flap_still_drops_link_only_drain_and_stale_esis() {
     assert!(rig.es_drain.reasons_for(replaced).is_empty());
     assert!(rig.es_drain.snapshot().is_empty());
     rig.finish().await;
+}
+
+#[tokio::test]
+async fn auto_lacp_partner_changes_survive_unrelated_bond_churn() {
+    use crate::evpn_auto_esi::{AutoEsiProbe, run_round};
+
+    let rig = AutoLacpDrainRig::started(
+        two_auto_lacp_es_runtime_candidate_toml(),
+        &[("bond0", drain_rig_esi(0xaa))],
+        None,
+    )
+    .await;
+    let mut one = rig.baseline.clone();
+    one.ethernet_segments.pop();
+    let mut probe = AutoEsiProbe::new(BgpMetrics::new());
+    for partner in [drain_rig_esi(0xbb), drain_rig_esi(0xcc)] {
+        let read = rig.apply.auto_lacp_read_start().0;
+        let loss = BTreeMap::from([("bond0".to_string(), Err(("no_partner", String::new())))]);
+        rig.apply.apply_config(&one).await.unwrap();
+        assert!(!run_round(&mut probe, &rig.apply, loss, false, read).await);
+        assert!(
+            rig.runtime_esis().is_empty(),
+            "bond0 must withdraw immediately"
+        );
+
+        let read = rig.apply.auto_lacp_read_start().0;
+        let ready = BTreeMap::from([("bond0".to_string(), Ok(partner))]);
+        rig.apply.apply_config(&rig.baseline).await.unwrap();
+        assert!(!run_round(&mut probe, &rig.apply, ready, false, read).await);
+        assert_eq!(rig.runtime_esis(), BTreeSet::from([partner]));
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn auto_lacp_old_read_cannot_activate_a_readded_bond() {
+    use crate::evpn_auto_esi::{AutoEsiProbe, run_round};
+
+    let old = drain_rig_esi(0xaa);
+    let new = drain_rig_esi(0xbb);
+    let rig = AutoLacpDrainRig::started(
+        l2vni_auto_lacp_es_runtime_candidate_toml(),
+        &[("bond0", old)],
+        None,
+    )
+    .await;
+    let metrics = BgpMetrics::new();
+    let mut probe = AutoEsiProbe::new(metrics.clone());
+    let (cutoff, _) = rig.apply.auto_lacp_read_start();
+    let mut removed = rig.baseline.clone();
+    removed.ethernet_segments.clear();
+    rig.apply.apply_config(&removed).await.unwrap();
+    assert!(rig.apply.committed_auto_lacp_interfaces().is_empty());
+    rig.apply.apply_config(&rig.baseline).await.unwrap();
+    assert!(rig.apply.committed_auto_lacp_interfaces().contains("bond0"));
+    assert!(rig.runtime_esis().is_empty());
+
+    let delayed = BTreeMap::from([("bond0".to_string(), Ok(old))]);
+    let retry = run_round(&mut probe, &rig.apply, delayed, false, cutoff).await;
+    let before_fresh_read = rig.runtime_esis();
+    assert!(
+        !crate::test_support::gather_metrics_text(&metrics)
+            .contains("evpn_es_auto_esi_state{interface=\"bond0\",state=\"ready\"} 1"),
+        "a discarded stale read must not report bond0 ready"
+    );
+    let (fresh_cutoff, _) = rig.apply.auto_lacp_read_start();
+    let fresh = BTreeMap::from([("bond0".to_string(), Ok(new))]);
+    assert!(!run_round(&mut probe, &rig.apply, fresh, retry, fresh_cutoff).await);
+    let after_fresh_read = rig.runtime_esis();
+    rig.finish().await;
+    assert_eq!(after_fresh_read, BTreeSet::from([new]));
+    assert!(
+        before_fresh_read.is_empty(),
+        "a read from the removed segment activated {before_fresh_read:?} before a fresh probe"
+    );
 }
 
 #[tokio::test]
@@ -12978,7 +13067,7 @@ async fn failed_add_on_a_bond_keeps_the_departed_segments_holdoff() {
 
     for round in [ready(), BTreeMap::new()] {
         apply
-            .publish_auto_lacp_round(round, false)
+            .publish_auto_lacp_round(round, false, apply.auto_lacp_read_start().0)
             .await
             .result
             .unwrap();
@@ -12992,7 +13081,7 @@ async fn failed_add_on_a_bond_keeps_the_departed_segments_holdoff() {
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     apply
-        .publish_auto_lacp_round(ready(), false)
+        .publish_auto_lacp_round(ready(), false, apply.auto_lacp_read_start().0)
         .await
         .result
         .unwrap();
