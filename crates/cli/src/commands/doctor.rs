@@ -5790,6 +5790,15 @@ fn upgrade_transaction_check(
                  config abort {argument}`) before the coordinated stop; {never_mutates}"
             ),
         ),
+        Confirmation::Pending if confirmation.deadline_unix_seconds <= now_unix_seconds() => (
+            CheckStatus::Fail,
+            format!(
+                "confirmed transaction {id} is at or past its deadline (unix {}) by the CLI clock: \
+                 {human} Wait for rollback and check progress with `rbgp config status` before \
+                 the coordinated stop; {never_mutates}",
+                confirmation.deadline_unix_seconds
+            ),
+        ),
         Confirmation::Pending => (
             CheckStatus::Fail,
             format!(
@@ -16490,9 +16499,9 @@ paths = ["x"]
         // Red: every nonterminal state names the exact operator action.
         let cases: [(Result<_, tonic::Status>, &[&str]); 7] = [
             (
-                status_response(S::Pending, "deploy-1", 1800, "awaiting confirmation"),
+                status_response(S::Pending, "deploy-1", u64::MAX, "awaiting confirmation"),
                 &[
-                    "pending until unix 1800",
+                    "pending until unix 18446744073709551615",
                     "awaiting confirmation",
                     "rbgp config confirm deploy-1",
                     "rbgp config abort deploy-1",
@@ -16511,9 +16520,9 @@ paths = ["x"]
                      coordinator busy.",
                 ),
                 &[
-                    "pending until unix 1800",
+                    "at or past its deadline",
                     "waiting for the runtime-config coordinator",
-                    "rbgp config confirm deploy-1",
+                    "rbgp config status",
                     "never confirms, aborts, or rewrites",
                 ],
             ),
@@ -16580,6 +16589,9 @@ paths = ["x"]
             assert_eq!(check.status, CheckStatus::Fail, "{}", check.detail);
             assert_detail_mentions(&check, fragments);
         }
+        let overdue = upgrade_transaction_check(Some(&cases[1].0));
+        assert!(!overdue.detail.contains("rbgp config confirm"));
+        assert!(!overdue.detail.contains("rbgp config abort"));
         // Red: missing evidence is incomplete, never green.
         let unreachable = upgrade_transaction_check(None);
         assert_eq!(unreachable.status, CheckStatus::Fail);
