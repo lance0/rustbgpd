@@ -10945,14 +10945,7 @@ fn unconfigured_managed_netdev_statuses(
         if desired.bridges.contains(name) {
             continue;
         }
-        // Normal path: the bridge-class stamps. ADR-0091 Decision 6 fallback:
-        // if a bridge-kind link carries no bridge-class stamp but does carry a
-        // rustbgpd stamp of another class, surface it (as owned-unsafe via the
-        // kind's status fn) rather than silently dropping it.
-        let mut stamps = rustbgpd_stamps_for_class(&link.altnames, ManagedNetdevClass::Bridge);
-        if stamps.is_empty() {
-            stamps = rustbgpd_stamps(&link.altnames);
-        }
+        let stamps = rustbgpd_stamps(&link.altnames);
         if !stamps.is_empty() {
             rows.push(unconfigured_managed_bridge_status(
                 name,
@@ -10970,13 +10963,7 @@ fn unconfigured_managed_netdev_statuses(
         if desired.vrfs.contains(name) {
             continue;
         }
-        // Normal path: the vrf-class stamps. ADR-0091 Decision 6 fallback: a
-        // vrf-kind link carrying only a wrong-class rustbgpd stamp must still
-        // surface (owned-unsafe), never be silently dropped.
-        let mut stamps = rustbgpd_stamps_for_class(&link.altnames, ManagedNetdevClass::Vrf);
-        if stamps.is_empty() {
-            stamps = rustbgpd_stamps(&link.altnames);
-        }
+        let stamps = rustbgpd_stamps(&link.altnames);
         if !stamps.is_empty() {
             rows.push(unconfigured_managed_vrf_status(
                 name,
@@ -10990,10 +10977,7 @@ fn unconfigured_managed_netdev_statuses(
         if desired.vlan_uppers.contains(name) {
             continue;
         }
-        let mut stamps = rustbgpd_stamps_for_class(&link.altnames, ManagedNetdevClass::VlanUpper);
-        if stamps.is_empty() {
-            stamps = rustbgpd_stamps(&link.altnames);
-        }
+        let stamps = rustbgpd_stamps(&link.altnames);
         if !stamps.is_empty() {
             rows.push(unconfigured_managed_vlan_upper_status(
                 name,
@@ -12671,17 +12655,15 @@ fn rustbgpd_stamps(altnames: &[String]) -> Vec<String> {
 }
 
 fn rustbgpd_stamps_for_class(altnames: &[String], class: ManagedNetdevClass) -> Vec<String> {
-    let mut stamps: Vec<String> = altnames
+    // The class selects the status row, not which stamps it reports.
+    if altnames
         .iter()
-        .filter_map(|altname| {
-            parse_ownership_stamp(altname)
-                .filter(|stamp| stamp.class == class)
-                .map(|stamp| stamp.raw)
-        })
-        .collect();
-    stamps.sort();
-    stamps.dedup();
-    stamps
+        .any(|name| parse_ownership_stamp(name).is_some_and(|stamp| stamp.class == class))
+    {
+        rustbgpd_stamps(altnames)
+    } else {
+        Vec::new()
+    }
 }
 
 fn safe_orphan_bridge_stamp_for_owner(link: &KernelLinkInfo, owner_token: &str) -> Option<String> {
@@ -15706,6 +15688,26 @@ mod managed_netdev_tests {
         assert_eq!(rows[0].class, ManagedNetdevClass::Bridge);
         assert_eq!(rows[0].state, ManagedNetdevState::OwnedUnsafe);
         assert_eq!(rows[0].observed_stamps, vec!["rustbgpd:vxlan:leaf-1:br200"]);
+
+        snapshot.insert_link(link(
+            "br200",
+            20,
+            false,
+            vec![
+                "rustbgpd:vxlan:leaf-1:br200",
+                "rustbgpd:bridge:leaf-1:br200",
+            ],
+        ));
+        let rows = build_managed_netdev_status(&table, Some(&snapshot));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, ManagedNetdevState::OwnedUnsafe);
+        assert_eq!(
+            rows[0].observed_stamps,
+            vec![
+                "rustbgpd:bridge:leaf-1:br200",
+                "rustbgpd:vxlan:leaf-1:br200"
+            ]
+        );
     }
 
     #[test]
