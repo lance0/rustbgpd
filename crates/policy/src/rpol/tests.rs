@@ -1905,6 +1905,33 @@ fn inapplicable_same_term_next_hop_keeps_ipv6_rewrite() {
 }
 
 #[test]
+fn ipv6_next_hop_fallback_counts_the_guard_on_each_iteration() {
+    let source = |n| {
+        let branch = "if exists route.med { set next-hop 2001:db8::9; set next-hop 192.0.2.9 }\n";
+        format!(
+            "policy p {{ term t {{ for c in route.communities {{ {} }} accept }} }}",
+            branch.repeat(n)
+        )
+    };
+    // Each pair costs six steps: two writes, two MED tests, And and FamilyIs.
+    compile_ok(&source(40));
+    let (_, rendered) = diagnostics_of(&source(41));
+    assert!(rendered.contains("exceeds the worst-case evaluation budget"));
+}
+
+#[test]
+fn ipv6_next_hop_fallback_counts_in_branch_expansion() {
+    let source = |n| {
+        let branch = "if exists route.med { set next-hop self; set next-hop 192.0.2.9 }";
+        let branches = vec![branch; n].join(" else ");
+        format!("policy p {{ term t {{ {branches} accept }} }}")
+    };
+    compile_ok(&source(222));
+    let (_, rendered) = diagnostics_of(&source(223));
+    assert!(rendered.contains("expands past 100000 IR nodes"));
+}
+
+#[test]
 fn ipv6_next_hop_fallback_does_not_expand_family_reachability() {
     use crate::engine::RouteFamily::{BgpLs, Evpn, Ipv6Unicast, RtConstrain};
     for flat in [false, true] {
