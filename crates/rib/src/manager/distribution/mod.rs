@@ -14590,7 +14590,7 @@ impl RibManager {
         }
         self.adj_ribs_out.get(&peer).is_none_or(|rib| {
             rib.get(&route.prefix, route.path_id).is_none_or(|stored| {
-                !super::helpers::unicast_routes_equal(
+                !super::helpers::unicast_exports_equal(
                     stored,
                     rib.next_hop_override(&route.prefix, route.path_id),
                     route,

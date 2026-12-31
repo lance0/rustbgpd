@@ -1795,7 +1795,7 @@ fn emit_pcb_source_flip(
         Some((new, nh))
             if prior_local_source != next_local_source
                 || old.as_ref().is_none_or(|(old, old_nh)| {
-                    !crate::manager::helpers::unicast_routes_equal(
+                    !crate::manager::helpers::unicast_exports_equal(
                         old,
                         old_nh.as_ref(),
                         &new,
@@ -1898,7 +1898,7 @@ pub(in crate::manager) fn emit_pcb_rs_member_with_checkpoint(
         let nh = entry.nh.cloned();
         if old.as_ref().is_none_or(|(old, old_nh, old_local)| {
             *old_local != entry.local_source
-                || !crate::manager::helpers::unicast_routes_equal(
+                || !crate::manager::helpers::unicast_exports_equal(
                     old,
                     old_nh.as_ref(),
                     &route,
@@ -2054,7 +2054,7 @@ pub(in crate::manager) fn emit_lane_deltas_for_member_with_checkpoint<'a>(
                             && {
                                 let mut old = prior.route.clone();
                                 rs_control_route_rewrite(&mut old, prior_large, rs_control);
-                                crate::manager::helpers::unicast_routes_equal(
+                                crate::manager::helpers::unicast_exports_equal(
                                     &old,
                                     prior.nh.as_ref(),
                                     &route,

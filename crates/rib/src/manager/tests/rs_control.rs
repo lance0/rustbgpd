@@ -626,6 +626,79 @@ async fn a_prepend_tag_without_effect_sends_no_update() {
 }
 
 #[tokio::test]
+async fn moving_a_prepend_across_the_policy_boundary_sends_no_update() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let compiled = rustbgpd_policy::rpol::RpolFile::parse(
+        "policy p { term t { if route.as-path.len <= 2 { prepend as 65010 1 } accept } }",
+    )
+    .unwrap()
+    .compile_policy("p", &[], &mut rustbgpd_policy::sets::SetStore::new())
+    .unwrap();
+    let policy =
+        rustbgpd_policy::PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
+            "p".to_string(),
+            Arc::new(compiled),
+        )]);
+    let member = Ipv4Addr::new(198, 51, 100, 42);
+    let route = |network, path| {
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, network, 0), 24);
+        make_route_with_as_path(prefix, member, path)
+    };
+    let source = peer_v4(member);
+    tx.send(registering_peer_up(source, 0)).await.unwrap();
+    announce_unicast(&tx, source, vec![route(121, vec![65010, 64510])]).await;
+    let client = peer_v4(Ipv4Addr::new(192, 0, 2, 221));
+    let grouped = peer_v4(Ipv4Addr::new(192, 0, 2, 222));
+    let mut receivers = [
+        rs_client_up_full(&tx, client, 65001, None, false, Some(policy.clone()), true).await,
+        rs_client_up_full(&tx, grouped, 65002, RS_AS, false, Some(policy), false).await,
+    ];
+    for outbound in &mut receivers {
+        drain_until_eor(outbound, (Afi::Ipv4, Safi::Unicast)).await;
+    }
+    for (marker, path) in [(130, vec![65010, 65010, 64510]), (131, vec![65010, 64510])] {
+        announce_unicast(&tx, source, vec![route(121, path)]).await;
+        let marker = route(marker, vec![65010, 64510]);
+        let expected = marker.prefix;
+        announce_unicast(&tx, source, vec![marker]).await;
+        for outbound in &mut receivers {
+            let update = fixture_update(outbound.recv()).await;
+            assert_eq!(update.announce.len(), 1);
+            assert_eq!(update.announce[0].prefix, expected);
+        }
+    }
+
+    // The same post-policy path can still name a different announcing ASN.
+    // Only the member using a control prepend needs that change.
+    for (path, first) in [
+        (vec![65011, 64510], 65011),
+        (vec![65010, 65011, 64510], 65010),
+    ] {
+        let tagged = tagged(route(122, path), vec![], vec![large(101, 65002)]);
+        announce_unicast(&tx, source, vec![tagged]).await;
+        let update = fixture_update(receivers[1].recv()).await;
+        assert_eq!(
+            sequence_asns(&update.announce[0]),
+            [first, 65010, 65011, 64510]
+        );
+    }
+    announce_unicast(&tx, source, vec![route(132, vec![65010, 64510])]).await;
+    let mut plain = Vec::new();
+    while plain.len() < 2 {
+        let update = fixture_update(receivers[0].recv()).await;
+        plain.extend(update.announce.iter().map(|route| route.prefix));
+    }
+    assert_eq!(
+        plain,
+        [route(122, vec![]).prefix, route(132, vec![]).prefix]
+    );
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
 async fn control_prepend_repeats_member_not_export_policy_asn() {
     for (per_client_best, add_path) in [(false, false), (true, false), (false, true)] {
         for force_ungrouped in [false, true] {

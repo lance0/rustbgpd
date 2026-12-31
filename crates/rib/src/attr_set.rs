@@ -245,6 +245,15 @@ impl AttrSet {
         usize::from(self.export_prepend_len)
     }
 
+    /// The prepend boundary is an input to route-server rewriting, not part
+    /// of the resulting advertisement. Interning still needs the boundary.
+    pub(crate) fn same_export(&self, other: &Self) -> bool {
+        (self.hash == other.hash || self.export_prepend_len != other.export_prepend_len)
+            && self.export_policy_med == other.export_policy_med
+            && self.relays_no_advertise == other.relays_no_advertise
+            && self.attrs == other.attrs
+    }
+
     /// Whether the `NO_ADVERTISE` in this set is a route-server client's own
     /// and not one that import policy, `honor_blackhole` or export policy
     /// added. A policy that adds the community to a route that already
@@ -348,11 +357,7 @@ impl Deref for AttrSet {
 
 impl PartialEq for AttrSet {
     fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash
-            && self.export_policy_med == other.export_policy_med
-            && self.export_prepend_len == other.export_prepend_len
-            && self.relays_no_advertise == other.relays_no_advertise
-            && self.attrs == other.attrs
+        self.export_prepend_len == other.export_prepend_len && self.same_export(other)
     }
 }
 
