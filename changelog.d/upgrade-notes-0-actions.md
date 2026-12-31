@@ -186,6 +186,10 @@
   `REMOVE` clears the family's filter. A `DEFER` with no accepted filter
   type no longer triggers replay. Request routes with a plain ROUTE-REFRESH
   or a negotiated `IMMEDIATE` ORF.
+- Before restarting, check each `.rpol` entry file with the new `rbgp policy check`.
+  Shorten import paths longer than eight edges, including paths through a
+  shared file. Split expressions deeper than 128 levels, counting operators
+  across precedence levels. The old parser could accept both cases.
 - Review `.rpol` terms setting next hop to `self` or IPv6 then IPv4.
   The first setting now applies to IPv6 unicast. The extra family test
   counts toward policy size and evaluation limits. Simplify policies
