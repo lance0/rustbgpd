@@ -165,6 +165,12 @@ negotiated. Down and old-daemon rows do not fabricate the optional transport or
 session fields; a stale row fails the whole inventory with HTTP 502. Live
 `hold_timer_now` and `keepalive_now` countdowns remain unsupported.
 
+If two interfaces bind the same IPv6 link-local peer address, the adapter
+cannot distinguish them by address. The whole inventory returns HTTP 502,
+including protocol lists and details, symbols, tables and link-local lookups,
+even for unrelated peers. Status and direct numbered-peer lookups do not
+require this inventory. Removing the duplicate restores the next inventory read.
+
 ## IXP Manager / Bird's Eye slice
 
 IXP Manager protocol names can be mapped without changing daemon configuration:
