@@ -1205,6 +1205,17 @@ fn recover_keep_after_unsettled_rollback_releases_the_lock() {
     assert_eq!(code, 5, "{stderr}");
     assert_eq!(rig.runtime(), previous);
     assert_eq!(rig.current(), previous);
+    let candidate = rig
+        .state
+        .join("generations")
+        .join(rig.receipt_value()["candidate_sha256"].as_str().unwrap());
+    let misplaced = rig.state.join("generations").join("0".repeat(64));
+    fs::rename(&candidate, &misplaced).unwrap();
+    let before = rig.receipt_value();
+    let (code, _, stderr) = rig.recover_cli(&strs(&keep_args(&rig)), true, Some(&server.origin));
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(rig.receipt_value(), before);
+    fs::rename(&misplaced, &candidate).unwrap();
     let (code, _, stderr) = rig.recover_cli(&strs(&keep_args(&rig)), true, Some(&server.origin));
     assert_eq!(code, 0, "{stderr}");
     assert_request(&server.finish()[2], "POST", "release-update-lock");

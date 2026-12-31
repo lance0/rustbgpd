@@ -143,13 +143,15 @@ fn read_receipt(state: &Path) -> Receipt {
 }
 
 /// The generation whose render receipt a lifecycle journal names.
-fn journal_generation(state: &Path, receipt_sha256: &str) -> Option<String> {
+fn journal_generation(state: &Path, binding: &Binding, receipt_sha256: &str) -> Option<String> {
     let generations = state.join("generations");
     fs::read_dir(&generations).ok()?.find_map(|entry| {
         let name = entry.ok()?.file_name().into_string().ok()?;
         (activation::valid_digest(&name)
             && lifecycle::candidate_digest(&generations.join(&name)).as_deref()
-                == Some(receipt_sha256))
+                == Some(receipt_sha256)
+            && activation::verify_candidate(&generations.join(&name), binding)
+                .is_ok_and(|verified| verified.digest == name))
         .then(|| format!("generations/{name}"))
     })
 }
@@ -327,7 +329,7 @@ pub fn status(options: &StatusOptions<'_>) -> Result<Report, Error> {
     let candidate = match journal {
         Some(journal) => match &journal.candidate_sha256 {
             None => Some("none".to_owned()),
-            Some(sha256) => journal_generation(state, sha256),
+            Some(sha256) => journal_generation(state, binding, sha256),
         },
         None if receipt_matches => current.clone(),
         None => None,
@@ -647,7 +649,7 @@ pub fn recover(options: &Options<'_>, verb: &Verb<'_>) -> Result<Outcome, Failur
             return Ok(false);
         }
         let candidate = journal.candidate_sha256.as_deref()
-            .and_then(|hash| journal_generation(state, hash))
+            .and_then(|hash| journal_generation(state, binding, hash))
             .ok_or(Error::Refused("candidate generation unknown; inspect status and use recover release-lock with an explicit outcome"))?;
         Ok(candidate == target)
     };
