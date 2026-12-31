@@ -130,6 +130,7 @@ registry.register(Box::new(ready.clone())).unwrap();
             'sum without (instance) (bgp_rib_prefixes{instance=~"$instance"})',
             'max(bgp_rib_prefixes{instance=~"$instance"}) by (peer)',
             'sum(bgp_rib_prefixes) without (instance)',
+            'sum(bgp_rib_prefixes # ) by (instance)\n)',
             'max(sum(bgp_rib_prefixes)) by (instance)',
             'sum(bgp_rib_prefixes) + max(bgp_rib_prefixes) by (instance)',
             'max by (peer) (bgp_rib_prefixes{instance=~"$instance"})',
@@ -141,6 +142,7 @@ registry.register(Box::new(ready.clone())).unwrap();
         for expr in (
             'max(bgp_rib_prefixes{instance=~"$instance"}) by (instance)',
             'sum(abs(bgp_rib_prefixes)) without (job)',
+            'sum(bgp_rib_prefixes # (\n) # per daemon\n by (instance)',
             'max(sum(bgp_rib_prefixes{peer=~"[(]"}) by (instance)) without (job)',
             'topk by (peer) (3, bgp_rib_prefixes{instance=~"$instance"})',
             'bottomk without (instance) (3, bgp_rib_prefixes{instance=~"$instance"})',
