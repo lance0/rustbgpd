@@ -432,6 +432,14 @@ fn stale_tier_name(route: &Route) -> &'static str {
     }
 }
 
+fn origin_name(route: &Route) -> &'static str {
+    match route.origin_type {
+        RouteOrigin::Ebgp => "ebgp",
+        RouteOrigin::Ibgp => "ibgp",
+        RouteOrigin::Local => "local",
+    }
+}
+
 /// Render the compared values behind a decisive [`BestPathReason`] for
 /// the pair `(a, b)`, e.g. `"local_pref 100 < 200"` — `a`'s value on
 /// the left, `b`'s on the right.
@@ -480,8 +488,7 @@ pub fn best_path_reason_detail(reason: BestPathReason, a: &Route, b: &Route) -> 
             format!("med {x} {} {y}", cmp_symbol(&x, &y))
         }
         BestPathReason::EbgpOverIbgp => {
-            let kind = |ebgp: bool| if ebgp { "ebgp" } else { "ibgp" };
-            format!("{} vs {}", kind(a.is_ebgp()), kind(b.is_ebgp()))
+            format!("{} vs {}", origin_name(a), origin_name(b))
         }
         BestPathReason::ShorterClusterList => {
             let (x, y) = (a.cluster_list().len(), b.cluster_list().len());
@@ -2344,6 +2351,25 @@ mod tests {
 
     /// Step (f) detail renders the effective identifiers: the peer's BGP
     /// Identifier, or `ORIGINATOR_ID` where RFC 4456 §9 substitutes it.
+    #[test]
+    fn reason_detail_distinguishes_local_from_ibgp() {
+        let external = base_route(Ipv4Addr::new(192, 0, 2, 1));
+        let mut local = with_local(base_route(Ipv4Addr::new(192, 0, 2, 2)));
+        local.peer = PeerId::LOCAL;
+        local.peer_router_id = Ipv4Addr::UNSPECIFIED;
+        let (order, reason) = best_path_cmp_with_reason(&external, &local);
+        assert_eq!(order, Ordering::Less);
+        assert_eq!(reason, BestPathReason::EbgpOverIbgp);
+        assert_eq!(
+            best_path_reason_detail(reason, &external, &local),
+            "ebgp vs local"
+        );
+        assert_eq!(
+            best_path_reason_detail(reason, &local, &external),
+            "local vs ebgp"
+        );
+    }
+
     #[test]
     fn reason_detail_renders_effective_bgp_identifiers() {
         let p1 = Ipv4Addr::new(1, 0, 0, 1);
