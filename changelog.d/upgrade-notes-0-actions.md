@@ -171,9 +171,12 @@
 
 ##### Route reflectors and other BGP peers
 
-- For `orr_vantage = "peer_address"`, check each static client's address,
-  including clients that inherit the setting. Use a valid vantage other
-  than the reflector's router ID or a loopback address.
+- For `orr_vantage = "peer_address"` (alias `"peer-address"`), check each
+  static client's address, including clients that inherit the setting. The
+  derived vantage must not be unspecified (`0.0.0.0` or `::`), loopback
+  (`127.0.0.0/8` or `::1`), or the reflector's router ID. To keep such a
+  client's peering address, set `orr_vantage` on the neighbor or its peer
+  group to a literal topology IP address instead of the sentinel.
 - For IPv6 unicast next-hop self toward iBGP or route-server clients over
   IPv4, set `local_ipv6_nexthop` to prevent withdrawals. Check dynamic
   peers and `.rpol` too. Over IPv6, link-local sessions need negotiated
