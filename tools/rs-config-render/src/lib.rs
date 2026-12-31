@@ -1039,13 +1039,38 @@ fn gate_shape(
 // Ingestion — the two on-disk forms of `template-context` output
 // ---------------------------------------------------------------------------
 
+/// Keep the serde error kind and expectation while dropping any offending
+/// scalar value (such as an unquoted numeric `password` or a duplicate key).
+fn redact_yaml_error(error: &serde_yaml::Error) -> String {
+    let raw = error.to_string();
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if let Some(pos) = raw.find(kind) {
+            let prefix = &raw[..pos];
+            let tail = &raw[pos..];
+            return match tail.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{prefix}{kind}: expected {expected}"),
+                None => format!("{prefix}{kind}"),
+            };
+        }
+    }
+    if let Some(pos) = raw.find("duplicate entry") {
+        let prefix = &raw[..pos];
+        let location = error
+            .location()
+            .map(|location| format!(" at line {} column {}", location.line(), location.column()))
+            .unwrap_or_default();
+        return format!("{prefix}duplicate entry (key redacted){location}");
+    }
+    raw
+}
+
 fn ingest_single_document(
     context_yaml: &str,
     opts: &Options,
     warnings: &mut Vec<String>,
 ) -> Result<(serde_yaml::Value, String), RenderError> {
-    let value: serde_yaml::Value =
-        serde_yaml::from_str(context_yaml).map_err(|e| RenderError::Parse(e.to_string()))?;
+    let value: serde_yaml::Value = serde_yaml::from_str(context_yaml)
+        .map_err(|e| RenderError::Parse(redact_yaml_error(&e)))?;
     let mapping = value
         .as_mapping()
         .ok_or_else(|| RenderError::Parse("context is not a mapping".to_owned()))?;
@@ -1216,8 +1241,9 @@ fn ingest_sectioned(
 
     let mut root = serde_yaml::Mapping::new();
     for (name, body) in sections {
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&body)
-            .map_err(|e| RenderError::Parse(format!("section `{name}`: {e}")))?;
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&body).map_err(|e| {
+            RenderError::Parse(format!("section `{name}`: {}", redact_yaml_error(&e)))
+        })?;
         let parsed = unwrap_section(parsed, &name);
         // The sectioned report names the whois-record sections with a
         // `_db_` infix the internal model does not use.
@@ -1345,7 +1371,7 @@ fn render_inner(
     };
 
     let ctx: Context =
-        serde_yaml::from_value(value).map_err(|e| RenderError::Parse(e.to_string()))?;
+        serde_yaml::from_value(value).map_err(|e| RenderError::Parse(redact_yaml_error(&e)))?;
 
     check_refusals(&ctx, opts)?;
 
@@ -4924,6 +4950,37 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "context parse error: sectioned template-context: content outside any section at line 1"
+        );
+    }
+
+    #[test]
+    fn template_context_numeric_password_error_does_not_echo_secret() {
+        let mut value: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../tests/fixtures/context-small.yml"))
+                .expect("fixture parses");
+        value["clients"][0]["password"] = serde_yaml::Value::Number(987_654_321_u64.into());
+        let yaml = serde_yaml::to_string(&value).unwrap();
+        let err = render(&yaml, &Options::default()).unwrap_err();
+        assert_eq!(err.exit_code(), Exit::InvalidInput);
+        let text = err.to_string();
+        assert!(
+            !text.contains("987654321"),
+            "parse error echoed numeric password: {text}"
+        );
+    }
+
+    #[test]
+    fn template_context_duplicate_password_key_does_not_echo_key() {
+        let yaml = include_str!("../tests/fixtures/context-small.yml").replace(
+            "  - id: AS4242_1\n",
+            "  - id: AS4242_1\n    password: {secret-key: null, secret-key: null}\n",
+        );
+        let err = render(&yaml, &Options::default()).unwrap_err();
+        let text = err.to_string();
+        assert_eq!(err.exit_code(), Exit::InvalidInput, "{text}");
+        assert!(
+            !text.contains("secret-key"),
+            "parse error echoed duplicate key: {text}"
         );
     }
 
