@@ -580,6 +580,7 @@ fn snapshot(
             CoreIsolationBinding {
                 esi_text: "00:00:00:00:00:00:00:00:00:01".to_string(),
                 esi: id,
+                collision: false,
                 originator_ip: Some(ip("10.0.0.1")),
             },
         )]),
@@ -603,6 +604,51 @@ fn peers_count_only_other_originators_with_the_es_import_rt() {
     );
     // An `auto-lacp` binding with no ready ESI keeps its latch.
     assert!(peers_by_binding(&snapshot("bond0", None).bindings, &routes).is_empty());
+}
+
+#[test]
+fn colliding_bond_forgets_its_peers_and_ignores_the_winning_segment() {
+    let (config, esis, prior) = crate::config::auto_lacp_collision();
+    let snapshot = Arc::new(config.core_isolation_snapshot(&esis));
+    let explicit = snapshot.bindings["eth9"].esi.unwrap();
+    let names = snapshot.bindings.keys().cloned().collect();
+    // First latch a peer on a different, previously valid partner. A collision
+    // is not a temporary loss of carrier caused by our own hold.
+    let (rib_tx, _rx) = mpsc::channel(1);
+    let mut controller = Controller::new(CoreIsolationDeps {
+        rib_tx,
+        metrics: BgpMetrics::new(),
+        directory: None,
+        start: Instant::now(),
+    });
+    controller.startup = false;
+    controller.apply_config(Arc::new(prior));
+    let old_esi = controller.snapshot.bindings["bond0"].esi.unwrap();
+    let before = Observation {
+        peers: Some(peers_by_binding(
+            &controller.snapshot.bindings,
+            &[remote_type4(old_esi, "10.0.0.3")],
+        )),
+        ..core_up(true, &[])
+    };
+    let planner = controller.planner.as_mut().unwrap();
+    planner.observe(&names, &before, Instant::now());
+    assert!(!planner.peers["bond0"].is_empty());
+    controller.apply_config(Arc::clone(&snapshot));
+    let planner = controller.planner.as_mut().unwrap();
+    let routes = [remote_type4(explicit, "10.0.0.2")];
+    let up = Observation {
+        peers: Some(peers_by_binding(&snapshot.bindings, &routes)),
+        ..core_up(true, &[])
+    };
+    let now = Instant::now();
+    planner.observe(&names, &up, now);
+    planner.observe(&names, &core_lost(), now);
+    assert_eq!(
+        planner.decision("bond0"),
+        HoldDecision::Release("suppressed_no_peer")
+    );
+    assert!(matches!(planner.decision("eth9"), HoldDecision::Hold(_)));
 }
 
 fn link(ifindex: u32, name: &str, master: Option<u32>, admin_up: bool) -> AdminLinkState {

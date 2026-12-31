@@ -1480,14 +1480,16 @@ pub(crate) fn discover(
         .collect()
 }
 
-/// Whether a binding's configured identity changed: another configured
-/// `esi` or originator. A changed resolved ESI is compared against the
+/// A new configured identity or a ready bond losing ESI ownership
+/// invalidates the peer latch. Compare resolved ESIs against the
 /// last resolved value in `apply_config`, because an `auto-lacp` ESI that
 /// is merely unresolved, as it is while its own members are held down, is
 /// not a change, but a different ESI resolved afterwards (a replaced CE)
 /// is.
 fn identity_changed(old: &CoreIsolationBinding, new: &CoreIsolationBinding) -> bool {
-    old.esi_text != new.esi_text || old.originator_ip != new.originator_ip
+    old.esi_text != new.esi_text
+        || old.originator_ip != new.originator_ip
+        || (new.collision && !old.collision)
 }
 
 fn classify_entry(entry: &OwnedLink, host: &HostIdentity, links: &[AdminLinkState]) -> Guard {
