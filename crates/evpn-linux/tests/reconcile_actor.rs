@@ -12769,6 +12769,45 @@ async fn skipped_vxlan_self_row_on_fdb_nhg_mac_neither_relinquishes_nor_leaks() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn adopted_mac_skipped_as_grace_ends() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        coalesce_window: Duration::from_millis(10),
+        periodic_dump: Duration::from_secs(600),
+        fdb_adoption_reap_deferral: Duration::from_secs(10),
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle
+        .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(2), entry("10.0.0.3", None))
+        .unwrap();
+    let table = macs.build();
+    h.intent_tx
+        .send(intent(1, skipped_row_instances(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    tokio::time::advance(Duration::from_millis(9_900)).await;
+    for m in [mac(1), mac(2)] {
+        h.handle.omit_remote_self_in_next_dump(vni(100), None, m);
+    }
+    h.handle
+        .set_remote_fdb_lookup_delay(Some(Duration::from_millis(200)));
+    h.intent_tx
+        .send(intent(2, skipped_row_instances(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    h.handle.set_remote_fdb_lookup_delay(None);
+    h.intent_tx
+        .send(intent(3, skipped_row_instances(), table))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn skipped_vxlan_self_row_on_adopted_reap_still_reaps_leftover_row() {
     let cfg = ReconcileActorConfig {
         fdb_adoption_reap_deferral: Duration::from_secs(10),

@@ -2803,6 +2803,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // leg while returning the bridge-master leg). Confirmed live rows are
         // spliced back into `snapshot` once before any ownership, diff, or
         // reap decision.
+        // Grace can end during a lookup. Never reap from a pass that
+        // started confirmation before adopted rows were eligible.
+        let reap_eligible = self.state.pending_fdb_attempt.is_none()
+            && self
+                .state
+                .fdb_adoption_reap_after
+                .is_some_and(|deadline| Instant::now() >= deadline);
         let unconfirmed = self
             .confirm_skipped_remote_fdb(
                 &mut snapshot,
@@ -3440,7 +3447,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             intent.remote_macs.as_ref(),
             intent.instances.as_ref(),
             &probes,
-            !failed.is_empty(),
+            reap_eligible && failed.is_empty(),
             &unconfirmed,
         )
         .await;
@@ -7845,7 +7852,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
         probes: &InstanceProbes,
-        pass_had_failures: bool,
+        can_reap: bool,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) {
         let state = &mut self.state;
@@ -7862,9 +7869,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if unsettled {
             tracing::debug!("adopted FDB reaps withheld until the unconfirmed FDB write settles");
         }
-        let reap_after = self.state.fdb_adoption_reap_after;
-        let reap =
-            !unsettled && !pass_had_failures && reap_after.is_some_and(|at| Instant::now() >= at);
+        let reap = !unsettled && can_reap;
         let mut vnis: BTreeSet<_> = stale_rows.iter().map(|(key, _)| key.0).collect();
         if reap {
             vnis.extend(self.state.adopted_flood.iter().map(|key| key.0));
