@@ -45,10 +45,13 @@ impl Timers {
         }
     }
 
-    /// Stop a running timer.
+    /// Stop a running timer and forget the hold interval it was started with.
     pub fn stop(&mut self, timer_type: TimerType) {
         if let Some(slot) = self.slot_mut(timer_type) {
             *slot = None;
+            if timer_type == TimerType::Hold {
+                self.last_hold_secs = None;
+            }
         }
     }
 
@@ -59,11 +62,12 @@ impl Timers {
         Some(whole.saturating_sub(left))
     }
 
-    /// Stop all timers.
+    /// Stop all timers and forget the hold interval.
     pub fn stop_all(&mut self) {
         self.connect_retry = None;
         self.hold = None;
         self.keepalive = None;
+        self.last_hold_secs = None;
     }
 
     /// `None` for a timer kind this build does not run (`TimerType` is
@@ -173,6 +177,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_the_hold_timer_forgets_its_interval() {
+        let mut timers = Timers::default();
+        timers.start(TimerType::Hold, 240);
+        assert_eq!(timers.last_hold_secs, Some(240));
+
+        timers.stop(TimerType::Hold);
+        assert!(timers.hold.is_none());
+        assert_eq!(timers.last_hold_secs, None);
+    }
+
+    #[tokio::test]
     async fn stop_all_clears_everything() {
         let mut timers = Timers::default();
         timers.start(TimerType::ConnectRetry, 10);
@@ -183,6 +198,7 @@ mod tests {
         assert!(timers.connect_retry.is_none());
         assert!(timers.hold.is_none());
         assert!(timers.keepalive.is_none());
+        assert_eq!(timers.last_hold_secs, None);
     }
 
     /// Jitter stays in the RFC 4271 §10 range at both sample extremes, and

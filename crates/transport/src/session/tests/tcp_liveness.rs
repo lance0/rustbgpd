@@ -129,6 +129,152 @@ async fn nonzero_negotiation_leaves_tcp_liveness_to_the_bgp_timers() {
     );
 }
 
+fn encoded_open_and_keepalive(hold_time: u16) -> Vec<u8> {
+    let mut bytes = rustbgpd_wire::encode_message(&Message::Open(peer_open(hold_time))).unwrap();
+    bytes.extend_from_slice(&rustbgpd_wire::encode_message(&Message::Keepalive).unwrap());
+    bytes.to_vec()
+}
+
+/// Start the real session loop in `OpenSent` with the peer's OPEN and
+/// KEEPALIVE already waiting in the read buffer, so the pending frames are
+/// processed only when the 240 s initial hold timer fires.
+async fn session_with_open_waiting_for_hold_expiry(
+    local_hold_time: u16,
+    peer_hold_time: u16,
+) -> (
+    tokio::task::JoinHandle<Result<(), crate::TransportError>>,
+    mpsc::Sender<PeerCommand>,
+    mpsc::Receiver<SessionLifecycleNotification>,
+    TcpStream,
+) {
+    let mut peer_config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.connect_retry_secs = 30;
+    peer_config.hold_time = local_hold_time;
+    peer_config.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    let config = TransportConfig::new(peer_config, "10.0.0.2:179".parse().unwrap());
+    let (lifecycle_tx, lifecycle_rx) = mpsc::channel(32);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let (local, remote) = connected_stream_pair().await;
+    let mut session = PeerSession::new_with_identity_and_lifecycle(
+        config,
+        BgpMetrics::new(),
+        cmd_rx,
+        rib_tx,
+        None,
+        None,
+        None,
+        None,
+        Some(lifecycle_tx),
+        None,
+        None,
+        false,
+        SessionIdentity::primary(1),
+    );
+    session.test_install_stream(local);
+    session
+        .read_buf
+        .buf
+        .extend_from_slice(&encoded_open_and_keepalive(peer_hold_time));
+    assert_eq!(
+        session.handle_command(PeerCommand::Start).await,
+        ControlFlow::Continue(())
+    );
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    let task = tokio::spawn(async move { session.run().await });
+    (task, cmd_tx, lifecycle_rx, remote)
+}
+
+async fn wait_for_lifecycle_state(
+    lifecycle_rx: &mut mpsc::Receiver<SessionLifecycleNotification>,
+    want: SessionState,
+) -> Vec<(SessionState, Option<String>)> {
+    let mut seen = Vec::new();
+    loop {
+        let SessionLifecycleNotification::StateChanged {
+            new,
+            teardown_cause,
+            ..
+        } = lifecycle_rx
+            .recv()
+            .await
+            .expect("session lifecycle channel closed");
+        seen.push((new, teardown_cause));
+        if new == want {
+            return seen;
+        }
+    }
+}
+
+fn drain_lifecycle_states(
+    lifecycle_rx: &mut mpsc::Receiver<SessionLifecycleNotification>,
+) -> Vec<(SessionState, Option<String>)> {
+    std::iter::from_fn(|| lifecycle_rx.try_recv().ok())
+        .map(|notification| {
+            let SessionLifecycleNotification::StateChanged {
+                new,
+                teardown_cause,
+                ..
+            } = notification;
+            (new, teardown_cause)
+        })
+        .collect()
+}
+
+async fn assert_zero_hold_session_survives_initial_expiry(
+    local_hold_time: u16,
+    peer_hold_time: u16,
+) {
+    let (task, cmd_tx, mut lifecycle_rx, _remote) =
+        session_with_open_waiting_for_hold_expiry(local_hold_time, peer_hold_time).await;
+    tokio::time::advance(Duration::from_secs(240)).await;
+    wait_for_lifecycle_state(&mut lifecycle_rx, SessionState::Established).await;
+    // Silent peer: no KEEPALIVE or UPDATE after the handshake.
+    tokio::time::advance(Duration::from_secs(360)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let after = drain_lifecycle_states(&mut lifecycle_rx);
+    assert!(
+        !after.iter().any(|(state, _)| *state == SessionState::Idle),
+        "a hold_time = 0 session must stay Established for 600 s: {after:?}"
+    );
+    assert!(!task.is_finished(), "the session loop ended after 600 s");
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The peer proposes hold time 0; its OPEN waits at the 240 s `OpenSent` hold
+/// expiry. Processing it must stop the hold timer for good, not re-arm 240 s.
+#[tokio::test(start_paused = true)]
+async fn zero_peer_hold_time_survives_initial_hold_expiry_with_pending_open() {
+    assert_zero_hold_session_survives_initial_expiry(90, 0).await;
+}
+
+/// The local configuration proposes hold time 0; same expiry race.
+#[tokio::test(start_paused = true)]
+async fn zero_local_hold_time_survives_initial_hold_expiry_with_pending_open() {
+    assert_zero_hold_session_survives_initial_expiry(0, 90).await;
+}
+
+/// The same pending-OPEN expiry with a nonzero negotiated hold time still
+/// arms the 90 s timer and ends the session when the peer stays silent.
+#[tokio::test(start_paused = true)]
+async fn nonzero_hold_time_still_expires_without_peer_keepalives() {
+    let (task, cmd_tx, mut lifecycle_rx, _remote) =
+        session_with_open_waiting_for_hold_expiry(90, 90).await;
+    tokio::time::advance(Duration::from_secs(240)).await;
+    wait_for_lifecycle_state(&mut lifecycle_rx, SessionState::Established).await;
+    tokio::time::advance(Duration::from_secs(90)).await;
+    let seen = wait_for_lifecycle_state(&mut lifecycle_rx, SessionState::Idle).await;
+    let (_, cause) = seen.last().expect("the state change to Idle is reported");
+    let cause = cause.as_deref().expect("Established teardown has a cause");
+    assert!(
+        cause.contains("NOTIFICATION 4/0") && cause.contains("Hold Timer Expired"),
+        "the hold timer must end the silent session, got {cause:?}"
+    );
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// A refused liveness socket option must not skip the `OpenConfirm` observers:
 /// the state metric, lifecycle publication and collision notification run
 /// before the connection is failed, and `Established` is never published.
