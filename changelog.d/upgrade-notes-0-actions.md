@@ -413,6 +413,10 @@
   omitted path as a withdrawal, not an import policy denial.
 - Treat exit 2 from `rbgp diff advertised` for LLGR-stale iBGP routes as
   incomparable. Retry after recovery. Don't expect eBGP `LOCAL_PREF` differences.
+- Regenerate `from-bmp` snapshots if a global peer shares its address
+  with an instance peer. Later global updates and withdrawals now count.
+  A complete capture can now succeed instead of exiting 2. A newly visible
+  malformed update can instead cause exit 2.
 - On snapshot exit 2 check for incomplete BMP captures or peers without
   unicast. Give `rbgp diff snapshot from-mrt` a unicast-only `TABLE_DUMP_V2`:
   an unsupported RIB subtype now rejects the whole dump (exit 2).

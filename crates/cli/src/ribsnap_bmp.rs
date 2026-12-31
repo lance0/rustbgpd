@@ -686,10 +686,7 @@ impl Importer {
     fn handle_route_monitoring(&mut self, body: &[u8], limits: Limits) -> Result<(), String> {
         let mut cur = Cursor::new(body);
         let pph = parse_per_peer_header(&mut cur)?;
-        if pph.peer_type != 0
-            || pph.distinguisher != 0
-            || self.ignored_instance_peers.contains(&pph.addr)
-        {
+        if pph.peer_type != 0 || pph.distinguisher != 0 {
             // Instance-peer monitoring (VPN views) is skipped with the
             // peer itself.
             return Ok(());
@@ -2718,7 +2715,7 @@ mod tests {
         let (mut capture, info) = v4_peer_capture();
         capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 24)));
         capture.extend(route_monitoring(&info, &eor_v4()));
-        let mut rd_peer = rib_out_info("192.0.2.200", 65200);
+        let mut rd_peer = rib_out_info("192.0.2.1", 65200);
         rd_peer.peer_type = rustbgpd_bmp::types::BmpPeerType::RdInstance;
         let open = open_pdu(65500, vec![]);
         capture.extend(peer_up(&rd_peer, &open, &open));
@@ -2726,12 +2723,13 @@ mod tests {
             &rd_peer,
             &simple_announce([10, 200, 0, 0], 24),
         ));
+        let withdrawal = update_pdu(&v4_nlri([10, 0, 0, 0], 24, None), &[], &[]);
+        capture.extend(route_monitoring(&info, &withdrawal));
         let (snapshot, notes) = run_capture(&capture).unwrap();
         assert!(!snapshot.contains("10.200.0.0"));
+        assert!(!snapshot.contains("10.0.0.0"), "{snapshot}");
         assert!(
-            notes
-                .iter()
-                .any(|n| n.contains("instance peer 192.0.2.200")),
+            notes.iter().any(|n| n.contains("instance peer 192.0.2.1")),
             "{notes:?}"
         );
     }
