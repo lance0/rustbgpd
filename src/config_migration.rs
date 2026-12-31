@@ -483,3 +483,59 @@ fn verify_fence_io(
     )
     .map_err(io::Error::other)
 }
+
+#[test]
+fn migration_refuses_a_candidate_one_byte_over_the_normalized_limit() {
+    let mut source = crate::test_support::tier_authorized_uds_test_config(
+        r#"config_epoch = 1
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+ebgp_requires_policy = true
+[global.telemetry]
+log_format = "json"
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+description = ""
+"#,
+    );
+    let normalized_len = |text: &str| {
+        let mut config = Config::load_toml_with_diagnostics(text, "fixture").unwrap();
+        persisted_config_document_bounded(&mut config)
+            .unwrap()
+            .len()
+    };
+    // Pinning true to false adds one byte. Plain ASCII padding survives
+    // normalization, unlike comments, so only the staged document overflows.
+    let overhead = normalized_len(&source);
+    let mut document = source.parse::<DocumentMut>().unwrap();
+    apply(Action::PinLegacy, &mut document).unwrap();
+    let candidate = document.to_string();
+    assert_eq!(normalized_len(&candidate), overhead + 1);
+    let limit = usize::try_from(MAX_CONFIG_FILE_BYTES).unwrap();
+    let padding = limit - overhead;
+    assert!(source.len() + padding <= limit && candidate.len() + padding <= limit);
+    let start = source.find("\"\"").unwrap() + 1;
+    source.insert_str(start, &"x".repeat(padding));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, &source).unwrap();
+    let before = fs::metadata(&path).unwrap().ino();
+    for dry_run in [true, false] {
+        let result = migrate(&Request {
+            action: Action::PinLegacy,
+            config_path: path.clone(),
+            dry_run,
+        });
+        assert!(
+            matches!(&result, Err(MigrationFailure::Operational(message))
+                if message == "staged config failed current validation"),
+            "expected staged validation failure, dry_run={dry_run}"
+        );
+        assert_eq!(fs::metadata(&path).unwrap().ino(), before);
+        assert!(fs::read(&path).unwrap() == source.as_bytes());
+    }
+}
