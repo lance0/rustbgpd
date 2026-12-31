@@ -2057,11 +2057,10 @@ impl RibManager {
             snapshot,
             &mut explain.gates,
         ));
-        // An Add-Path rejection recorded under a prior wire key can be missed
-        // by key lookup once the wire empties and the candidate plans a fresh
-        // key; probe the post-policy wire form directly against the session
-        // encoder snapshot.
-        if source.is_some()
+        // An unsourced Add-Path explain has no outbound key. Even a scoped
+        // query can plan a different key once the wire empties. Probe the
+        // selected candidate itself, never a sibling's recorded rejection.
+        if (source.is_some() || add_path_send_max > 0)
             && explain.decision == ExplainDecision::Advertise
             && !exact_exportable(
                 snapshot,

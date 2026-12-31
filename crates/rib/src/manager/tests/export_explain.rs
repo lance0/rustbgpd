@@ -2756,6 +2756,41 @@ fn assert_empty_wire_exact_export_rejected(
     );
 }
 
+#[test]
+fn unsourced_add_path_explain_probes_the_selected_route() {
+    let ip = Ipv4Addr::new(10, 0, 1, 1);
+    let peer = peer_v4(ip);
+    let (mut manager, target, _rx) = setup_exact_export_empty_wire_manager(&[peer]);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let mut route = make_route_with_lp(prefix, ip, 200);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![1, 2, 3]));
+    });
+    manager.handle_update(super::lifecycle::test_routes_received(peer, vec![route]));
+    drain_route_chunks(&mut manager);
+    let prefix = Prefix::V4(prefix);
+    assert_eq!(
+        manager.adj_ribs_out[&target].iter_prefix(&prefix).count(),
+        0
+    );
+    let selected = crate::update::RouteSourceIdentity { peer, path_id: 0 };
+    for source in [Some(selected), None] {
+        let (reply, mut rx) = oneshot::channel();
+        manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+            peer: target,
+            prefix,
+            rd: None,
+            labeled: false,
+            source,
+            reply,
+        });
+        let adv = rx.try_recv().unwrap().unwrap();
+        assert_eq!(adv.decision, crate::update::ExplainDecision::Deny);
+        assert_eq!(adv.reasons[0].code, "exact_export_rejected");
+        assert_eq!(adv.path_id, u32::from(source.is_some()));
+    }
+}
+
 /// Both two-peer and single-source multi-path cases: when one update empties
 /// the wire (key 1 becomes `NO_ADVERTISE`, key 2 becomes exact-export rejected
 /// and recorded under key 2), both explain paths still report the rejection

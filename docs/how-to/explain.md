@@ -259,8 +259,9 @@ withheld. When `add_path_send_max` is nonzero and the selected candidate
 stops, the text output points to `--source-peer` and `--source-path-id`
 to explain the other candidates. A path denied by export policy uses no slot.
 The hint is absent if a missing required export policy or the outbound
-prefix limit blocks all paths for this prefix. It is also absent if OTC
-blocks the best path at a send cap of one: that path keeps the only slot.
+prefix limit blocks all paths for this prefix. At a send cap of one, the
+hint is also absent if OTC or the session's wire encoder rejects the best
+path: that path keeps the only slot.
 You can also list all ranked candidates and their outbound path IDs with
 `rbgp rib --prefix <cidr> --explain --explain-peer <peer>`.
 
