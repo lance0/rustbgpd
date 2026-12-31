@@ -875,7 +875,7 @@ fn a_link_local_neighbor_on_an_impossible_interface_name_is_rejected() {
             "[[neighbors]]\naddress = \"fe80::1\"\ninterface = \"{interface}\"\nremote_asn = 65002\n"
         )
     };
-    for interface in ["sixteen-bytes-00", "a/b", ".", ".."] {
+    for interface in ["sixteen-bytes-00", "a/b", ".", "..", r"swp\u00001"] {
         let error = rejected(&block(interface));
         assert!(
             error.contains("not a usable interface name"),

@@ -1400,7 +1400,7 @@ impl Config {
                     // `eth0`, and an alternative name may contain `%`.
                     (Some(interface), true)
                         if interface.len() > 15
-                            || interface.contains('/')
+                            || interface.contains(['/', '\0'])
                             || interface == "."
                             || interface == ".." =>
                     {
@@ -1409,7 +1409,7 @@ impl Config {
                             field: "interface".to_string(),
                             reason: format!(
                                 "{interface:?} is not a usable interface name (at most 15 \
-                                 bytes, no '/', not '.' or '..')"
+                                 bytes, no '/' or NUL, not '.' or '..')"
                             ),
                         });
                     }
