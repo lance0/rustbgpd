@@ -632,27 +632,7 @@ impl Importer {
             })
             .collect();
 
-        let has_link_local = |open: &OpenMessage| {
-            open.capabilities
-                .iter()
-                .any(|cap| matches!(cap, Capability::LinkLocalNextHop))
-        };
-        let has_ipv4_v6_extended_next_hop = |open: &OpenMessage| {
-            open.capabilities.iter().any(|cap| match cap {
-                Capability::ExtendedNextHop(families) => families.iter().any(|family| {
-                    family.nlri_afi == Afi::Ipv4
-                        && family.nlri_safi == Safi::Unicast
-                        && family.next_hop_afi == Afi::Ipv6
-                }),
-                _ => false,
-            })
-        };
-        let mut validation = UpdateValidationOptions::default();
-        validation.link_local_next_hop =
-            has_link_local(&sent_open) && has_link_local(&received_open);
-        validation.allow_ipv4_link_local_mp_reach_next_hop =
-            has_ipv4_v6_extended_next_hop(&sent_open)
-                && has_ipv4_v6_extended_next_hop(&received_open);
+        let validation = validation_options(&sent_open, &received_open);
 
         // A repeated Peer Up resets the peer: prior routes and
         // End-of-RIB state belong to the previous peer generation.
@@ -982,8 +962,22 @@ fn parse_open_pdu(cur: &mut Cursor<'_>) -> Result<OpenMessage, String> {
     Ok(open)
 }
 
-fn advertises(open: &OpenMessage, code: u8) -> bool {
-    open.capabilities.iter().any(|cap| cap.code() == code)
+fn validation_options(a: &OpenMessage, b: &OpenMessage) -> UpdateValidationOptions {
+    let mut options = UpdateValidationOptions::default();
+    options.link_local_next_hop = [a, b]
+        .iter()
+        .all(|open| open.capabilities.contains(&Capability::LinkLocalNextHop));
+    options.allow_ipv4_link_local_mp_reach_next_hop = [a, b].iter().all(|open| {
+        open.capabilities.iter().any(|cap| match cap {
+            Capability::ExtendedNextHop(families) => families.iter().any(|family| {
+                family.nlri_afi == Afi::Ipv4
+                    && family.nlri_safi == Safi::Unicast
+                    && family.next_hop_afi == Afi::Ipv6
+            }),
+            _ => false,
+        })
+    });
+    options
 }
 
 /// True for a negotiated `MultiProtocol` capability naming a family

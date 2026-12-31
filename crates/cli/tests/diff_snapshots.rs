@@ -717,6 +717,42 @@ fn a_partial_community_attribute_is_a_difference() {
 }
 
 #[test]
+fn mixed_capture_checks_link_local_next_hop_negotiation() {
+    let dir = tempfile::tempdir().unwrap();
+    // Both speakers also advertise IPv6 unicast and Link-Local Next Hop.
+    let mixed = SESSION
+        .replace("ff00370104", "ff003f0104")
+        .replace("1a0218", "220220")
+        .replace("41040000fde9", "41040000fde90104000200014d00")
+        .replace("\t56\t", "\t64\t");
+    let input = append(
+        &mixed,
+        "4001010040020602010000fde940050400000064800e1600020110fe8000000000000000000000000000010000",
+    );
+    let out = from_bgp(dir.path(), &input, "vpnv4");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, from_bgp(dir.path(), SESSION, "vpnv4").stdout);
+    let one_side = input.replacen("00014d00", "00010200", 1);
+    assert_eq!(
+        from_bgp(dir.path(), &one_side, "vpnv4").status.code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn a_malformed_as4_capability_does_not_enable_four_octet_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = SESSION
+        .replacen("ff00370104", "ff00360104", 1)
+        .replacen("1a0218", "190217", 1)
+        .replacen("41040000fde9", "41030000fd", 1)
+        .replacen("\t56\t", "\t55\t", 1);
+    let out = from_bgp(dir.path(), &input, "vpnv4");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn the_receiver_decides_the_message_size_limit() {
     let dir = tempfile::tempdir().unwrap();
     // An unknown optional transitive attribute of 4096 bytes.
@@ -747,6 +783,14 @@ fn the_receiver_decides_the_message_size_limit() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let out = from_bgp(dir.path(), &advertise(reflector), "vpnv4");
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let malformed = advertise(client)
+        .replacen("ff00390104", "ff003a0104", 1)
+        .replacen("1c021a", "1d021b", 1)
+        .replacen("fde90600", "fde90601ff", 1)
+        .replacen("\t58\t", "\t59\t", 1);
+    let out = from_bgp(dir.path(), &malformed, "vpnv4");
+    assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
 }
 
