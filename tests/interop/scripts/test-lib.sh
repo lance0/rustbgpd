@@ -691,7 +691,17 @@ stop_prober() {
     local tag=${1:?}
     local prefix
     prefix=$(prober_prefix)
-    docker exec "$HR" sh -c 'kill -TERM "$(cat "/tmp/$1-prober-$2.pid")" 2>/dev/null' _ "$prefix" "$tag" || return 1
+    docker exec "$HR" sh -c '
+        pid=$(cat "/tmp/$1-prober-$2.pid" 2>/dev/null) || exit 1
+        case $pid in "" | 0 | *[!0-9]*) exit 1 ;; esac
+        comm=$(cat "/proc/$pid/comm" 2>/dev/null) || exit 1
+        [ "$comm" = ping ] || exit 1
+        stat=$(cat "/proc/$pid/stat" 2>/dev/null) || exit 1
+        rest=${stat#*) }
+        state=${rest%% *}
+        case $state in Z | X | x) exit 1 ;; esac
+        kill -TERM "$pid" 2>/dev/null
+    ' _ "$prefix" "$tag" || return 1
     sleep 1
 }
 

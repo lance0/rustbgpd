@@ -316,7 +316,17 @@ start_prober() {
 
 stop_prober() {
     local tag=${1:?}
-    docker exec "$HR" sh -c 'kill -TERM "$(cat "/tmp/m67-soak-$1.pid")" 2>/dev/null' _ "$tag" || return 1
+    docker exec "$HR" sh -c '
+        pid=$(cat "/tmp/m67-soak-$1.pid" 2>/dev/null) || exit 1
+        case $pid in "" | 0 | *[!0-9]*) exit 1 ;; esac
+        comm=$(cat "/proc/$pid/comm" 2>/dev/null) || exit 1
+        [ "$comm" = ping ] || exit 1
+        stat=$(cat "/proc/$pid/stat" 2>/dev/null) || exit 1
+        rest=${stat#*) }
+        state=${rest%% *}
+        case $state in Z | X | x) exit 1 ;; esac
+        kill -TERM "$pid" 2>/dev/null
+    ' _ "$tag" || return 1
     sleep 1
     if [ "$active_prober_tag" = "$tag" ]; then
         active_prober_tag=""
