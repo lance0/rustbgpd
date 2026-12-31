@@ -141,7 +141,7 @@ Break(c) ==
 NewClient == [ph |-> "dial", ver |-> 2, ev |-> 0, es |-> 0, en |-> 0, full |-> FALSE, q |-> "reset",
               neg |-> FALSE, got |-> None, add |-> {}, del |-> {}, tries |-> 0,
               timer |-> 0, exp |-> Off, rep |-> Off, resync |-> FALSE,
-              dv |-> 0, excuse |-> FALSE, lost |-> "no", fatal |-> FALSE]
+              dv |-> 0, excuse |-> FALSE, lost |-> "no", fatal |-> FALSE, stalled |-> FALSE]
 NoEpoch(s) == [s EXCEPT !.ev = 0, !.es = 0, !.en = 0, !.full = FALSE]
 \* The next query is a Reset Query. The epoch still names the data in hand.
 Void(s) == IF Rule("keep-version-on-reset") THEN [s EXCEPT !.full = s.ev # 0] ELSE NoEpoch(s)
@@ -332,11 +332,12 @@ LoseUpdate ==
 
 (***************************************************************************)
 (* Time passes only when no client or cache has something to do now. The   *)
-(* refresh or retry timer starts once the message sent before it is in the *)
-(* manager's queue; expiry and the version 2 probe do not wait for that.   *)
-(* The manager may fall behind by any amount. Data may expire if the cache *)
-(* was of no use to the client for a whole tick since the last End of      *)
-(* Data.                                                                   *)
+(* refresh timer starts once the message sent before it is in the          *)
+(* manager's queue; the retry timer starts when the session ends, so the   *)
+(* retry wait goes on while its removal is delivered. Expiry and the       *)
+(* version 2 probe do not wait for a slow manager. The manager may fall    *)
+(* behind by any amount. Data may expire if the cache was of no use to     *)
+(* the client for a whole tick since the last End of Data.                 *)
 (***************************************************************************)
 Useless(c) ==
     LET k == cache[c]
@@ -349,10 +350,17 @@ Useless(c) ==
 Busy(c) == \/ out[c] = <<>> /\ ClientDue(c)
            \/ ask[c] # <<>> /\ cache[c].up /\ ~cache[c].hang
 Older(q) == [i \in 1..Len(q) |-> [q[i] EXCEPT !.exp = Down(@)]]
+NextTimer(c) ==
+    IF out[c] = <<>> \/ (client[c].ph = "sleep" /\ Rule("retry-runs-during-delivery"))
+    THEN Down(client[c].timer) ELSE client[c].timer
 Tick ==
     /\ \A c \in Caches : ~Busy(c) /\ (out[c] = <<>> \/ Len(queue) = QueueCap)
     /\ Lag \/ (queue = <<>> /\ \A c \in Caches : ~Overdue(c))
-    /\ client' = [c \in Caches |-> [client[c] EXCEPT !.timer = IF out[c] = <<>> THEN Down(@) ELSE @,
+    /\ client' = [c \in Caches |-> [client[c] EXCEPT
+                                    !.timer = NextTimer(c),
+                                    !.stalled = client[c].stalled
+                                        \/ (client[c].ph = "sleep" /\ out[c] # <<>>
+                                            /\ client[c].timer # 0 /\ NextTimer(c) = client[c].timer),
                                     !.exp = Down(@), !.rep = Down(@),
                                     !.excuse = @ \/ (client[c].exp # Off /\ Useless(c))]]
     /\ mgr' = [c \in Caches |-> [mgr[c] EXCEPT !.exp = Down(@)]]
@@ -402,6 +410,8 @@ InFlight(c) == out[c] # <<>> \/ \E i \in 1..Len(queue) : queue[i].c = c
 NothingExpired ==
     /\ ~late
     /\ \A c \in Caches : mgr[c].exp = 0 => InFlight(c) \/ ClientDue(c) \/ Overdue(c)
+\* The sleep retry timer runs while a removal waits for the manager queue.
+NoStalledRetry == \A c \in Caches : ~client[c].stalled
 \* No probe, and no refusal of version 2, makes data expire.
 AnsweringCacheKeepsData == \A c \in Caches : client[c].lost # "expired"
 \* Only expiry and fatal errors remove data without a replacement.

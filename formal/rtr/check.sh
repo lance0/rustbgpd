@@ -88,5 +88,6 @@ start reject commit-on-close WholeTables '"whole-response"'
 start reject keep-staged-on-reset WholeTables '"discard-on-reset"'
 start reject delta-on-lost-base WholeTables '"hold-deltas"'
 start reject remove-shared-record Union '"shared-records"' "$two;$one"
+start reject stalled-retry-timer NoStalledRetry '"retry-runs-during-delivery"'
 
 for pid in "${pids[@]}"; do wait "$pid"; done

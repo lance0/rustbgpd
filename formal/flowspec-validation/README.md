@@ -33,7 +33,9 @@ page and leaves the active job paused, and `ResumeCheck` runs the second.
 
 `MaxRule` bounds rule/neighbor inputs and `MaxU` bounds unicast changes; no
 revision bound is placed on work or on candidate revisions. Once inputs stop,
-work has no cap that can strand it.
+work has no cap that can strand it. While a recheck of a previously selected
+feasible rule is pending, `DependencyStep` retains that selection
+(`retain' = keep`), matching the `retain_selected` delay in the code.
 
 ## Checks
 
@@ -88,10 +90,9 @@ The model leaves out:
   for whether the covering route matches and whether a more-specific route
   conflicts; a more-specific route's "bad" class is independent of the rule
   class.
-- Repeated dependency changes coalescing (`Change.repeated`) and the
-  `retain_selected` delay for a previously selected feasible rule while a
-  check is pending. The model starts unselected and recomputes selection
-  directly.
+- Repeated dependency changes coalescing (`Change.repeated`). The model starts
+  unselected and recomputes selection directly, except for the
+  `retain_selected` delay modeled by `DependencyStep`.
 - More than one page pause per check; `StartCheck` and `ResumeCheck` are two
   pages over two slots. There is no per-peer cursor, no family alternation,
   and no `VALIDATION_VISITS_PER_TURN` accounting.

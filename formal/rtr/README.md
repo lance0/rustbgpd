@@ -22,6 +22,7 @@ Only our documentation specifies fallback on close or silence, the hourly probe 
 | Later updates change only the data of the cache that sent them. | §10 of both |
 | ASPA records exist only in version 2. | §5.12 of the draft |
 | `NoNeedlessGap` | §10 of both recommends keeping data after disconnect; see [RPKI cache unreachable](../../docs/reference/operations.md#rpki-cache-unreachable) |
+| `NoStalledRetry` | The sleep retry timer decreases on every tick while its removal waits to reach the manager queue. |
 | `AnsweringCacheKeepsData`, `KeepsVersion`, `Settles` | Internal checks under the delivery and fairness assumptions below |
 
 The daemon departs from the draft's flush rule in two documented ways, and the model follows it. It handles a received error 0 like a Cache Reset, because StayRTR sends that error after a restart. It keeps the last complete table after a fatal error that it finds itself, except for a corrupt Prefix PDU or a conflicting session ID in an unsolicited or duplicate response. If that error was in an incremental update, the next query is a Reset Query. The [RFC notes](../../docs/reference/rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) have the reasons.
@@ -46,7 +47,7 @@ A cache has a session, a serial and a table for each pair of them. It speaks ver
 
 TLC explores one cache through two events, and two caches with a common record through one event, or through two if the manager keeps up. `Settles` covers one cache through two events with a prompt manager. The recipe prints the distinct state counts and fails if any action is never taken. There is no trace-length cutoff.
 
-Time runs in ticks: refresh 2, retry 1, transaction deadline 1, version 2 probe 3, expire 9, or 4 with two caches. The order of the first four matches the defaults. The refresh and retry timers start once the last message to the manager is in its queue, as in the client; expiry and the probe do not wait for a slow manager. Nine ticks are enough for a refresh, an unanswered probe and the retries that two events can cost.
+Time runs in ticks: refresh 2, retry 1, transaction deadline 1, version 2 probe 3, expire 9, or 4 with two caches. The order of the first four matches the defaults. The refresh timer starts once the message sent before it is in its queue, as in the client; the retry timer starts when the session ends, so its wait goes on while a removal is delivered to the manager. Expiry and the probe do not wait for a slow manager. Nine ticks are enough for a refresh, an unanswered probe and the retries that two events can cost.
 
 The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first ten were shipped bugs:
 
@@ -72,6 +73,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | A Cache Reset discards the records received so far | `WholeTables` |
 | The manager drops deltas until the full table it asked for | `WholeTables` |
 | Removing a cache keeps the records that another cache has | `Union` |
+| The retry timer runs while a removal waits for room in the manager queue | `NoStalledRetry` |
 
 ## Action map
 
