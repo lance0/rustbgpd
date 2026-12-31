@@ -16,7 +16,8 @@
 //! term may lower to several IR terms — fallthrough encoding, `let`
 //! binds, `if`/`else` splits): a source term counts as *evaluated* in
 //! a walk when its first IR term was, and as *matched* when any of its
-//! conditional (non-constant-`True`) IR guards matched — an
+//! conditional guards matched, including a selected `else` whose
+//! earlier branches already decided on a hit. An
 //! unconditional term matches whenever it is reached.
 //!
 //! **`apply` boundary.** `apply(p)` inlines `p`'s *decision* as a
@@ -527,7 +528,7 @@ impl CoverageAccum {
             // say whether its source term matched; a called term's guard is
             // the called policy's condition.
             let own = calls.step(ir_name, &term.guard, was_reached, was_hit, row_branch);
-            let is_conditional = !own_guard_is_true(&term.guard);
+            let is_conditional = row_branch.is_some() || !own_guard_is_true(&term.guard);
             if own && is_conditional {
                 conditional[src] = true;
                 if was_hit {
@@ -816,7 +817,7 @@ impl<'a> CallWalk<'a> {
             term,
             invocation,
             reached: reached && live,
-            conditional: !own_guard_is_true(guard),
+            conditional: branch.is_some() || !own_guard_is_true(guard),
             hit,
             branch,
         });

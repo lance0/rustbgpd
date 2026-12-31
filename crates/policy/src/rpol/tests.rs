@@ -9290,6 +9290,19 @@ test med-200 {
     }
 
     #[test]
+    fn deciding_else_credits_the_source_term_and_call() {
+        let cov = coverage_of(
+            "policy p { term t { if route.med >= 100 { accept } else if route.med >= 50 { accept } else { reject } } }
+             policy caller { term c { apply p } }
+             test low { route { med 10 } expect p == reject expect caller == reject }",
+        );
+        let t = term(&cov, "p", "t");
+        assert_eq!(t.branches[2].matched, 2);
+        assert_eq!((t.evaluated, t.matched), (2, 2));
+        assert_eq!(cov.terms_matched(), cov.terms_total());
+    }
+
+    #[test]
     fn matched_coverage_counts_source_terms_not_branches() {
         let cov = coverage_of(
             "policy p {
