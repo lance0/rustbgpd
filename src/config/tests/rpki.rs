@@ -474,6 +474,27 @@ fn unused_validation_state_is_noticed() {
     };
     assert!(range(""));
     assert!(!range(import), "a range's group imports it");
+
+    let gate = |matcher: &str, advertise: &str, condition: &str, attachment: &str| {
+        unused(&format!(
+            "{}{}{}\n[policy.definitions.all]\ndefault_action = \"permit\"\n\
+             [policy.conditional_advertisements.backup]\nadvertise_policy = \"{advertise}\"\n\
+             advertise_if = \"present\"\ncondition_prefixes = [\"0.0.0.0/0\"]\n\
+             condition_policy = \"{condition}\"\n",
+            rpki_toml(""),
+            neighbor(attachment),
+            definitions(matcher),
+        ))
+    };
+    let attach = "conditional_advertisements = [\"backup\"]";
+    assert!(gate(invalid, "all", "check", ""));
+    assert!(!gate(invalid, "all", "check", attach));
+    assert!(!gate(
+        "match_aspa_validation = \"invalid\"",
+        "check",
+        "all",
+        &format!("peer_group = \"members\"\n[peer_groups.members]\n{attach}")
+    ));
 }
 
 /// The hosting-provider example has a cache and rejects Invalid routes by
