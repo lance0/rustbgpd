@@ -521,11 +521,20 @@ impl PeerManager {
         peer: &PeerKey,
         managed: &ManagedPeerState,
     ) -> Option<AcceptedDynamicRange> {
+        Self::readmitting_range_in(&self.current_config, &self.dynamic_ranges, peer, managed)
+    }
+
+    pub(super) fn readmitting_range_in(
+        config: &Config,
+        ranges: &[DynamicRange],
+        peer: &PeerKey,
+        managed: &ManagedPeerState,
+    ) -> Option<AcceptedDynamicRange> {
         let accepted = managed.accepted_dynamic_range.as_ref()?;
-        self.match_dynamic_range(peer.address)
+        select_dynamic_range(ranges, peer.address)
             .filter(|range| {
                 range.peer_group == accepted.peer_group
-                    && (self.current_config.dynamic_range_accepts_asn(
+                    && (config.dynamic_range_accepts_asn(
                         range.remote_asn,
                         &range.peer_group,
                         managed.remote_asn,

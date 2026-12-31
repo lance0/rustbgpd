@@ -333,7 +333,8 @@ impl PeerManager {
             }
         }
         // Policy applies by the group that admitted the member. Reconnects
-        // instead require a range that would admit the member today.
+        // instead require a range that would admit it after the change.
+        let candidate_ranges = (!resets.is_empty()).then(|| Self::parse_dynamic_ranges(candidate));
         let mut edits = BTreeMap::new();
         if !groups.is_empty() {
             for target in self
@@ -356,10 +357,16 @@ impl PeerManager {
             }
             if managed.is_dynamic {
                 if managed.enabled
-                    && !resets.is_empty()
-                    && self.readmitting_range(key, managed).is_some_and(|range| {
-                        resets.contains(&(range.addr, range.prefix_len, range.peer_group.as_str()))
-                    })
+                    && let Some(ranges) = &candidate_ranges
+                    && Self::readmitting_range_in(candidate, ranges, key, managed).is_some_and(
+                        |range| {
+                            resets.contains(&(
+                                range.addr,
+                                range.prefix_len,
+                                range.peer_group.as_str(),
+                            ))
+                        },
+                    )
                 {
                     edits.insert(endpoint, MemberEdit::Rebuild);
                 } else {
@@ -419,13 +426,19 @@ impl PeerManager {
         // ADR-0137: attached static neighbors take the per-peer path.
         let conditional_peers: BTreeSet<PeerEndpoint> = candidate
             .neighbors
-            .iter()
+            .all()
             .filter(|neighbor| {
                 !candidate
                     .effective_conditional_advertisements(neighbor)
                     .is_empty()
             })
             .filter_map(|neighbor| {
+                if neighbor.is_interface_only() {
+                    return Some(
+                        self.unnumbered_bound_peer(neighbor.interface.as_deref()?)?
+                            .rib_endpoint(),
+                    );
+                }
                 Some(PeerEndpoint::new(
                     neighbor.address.parse().ok()?,
                     neighbor.interface.as_deref(),
@@ -465,11 +478,20 @@ impl PeerManager {
             };
             let candidate_state = match (live, current_cfg, candidate_cfg, member) {
                 (_, _, None, None | Some(MemberEdit::Remove)) => PlannedGroupability::Absent,
-                (_, _, None, Some(MemberEdit::Keep)) => current_state.clone(),
-                (Some(live), _, None, Some(MemberEdit::Policy(export))) => {
-                    let mut input = live.input.clone();
-                    apply_export_policy(&mut input, export.as_ref());
-                    projected_state(input)
+                (Some(live), _, None, Some(edit @ (MemberEdit::Keep | MemberEdit::Policy(_)))) => {
+                    let attached = conditional_peers.contains(&peer);
+                    if matches!(edit, MemberEdit::Keep)
+                        && attached == live.input.conditional_advertisement
+                    {
+                        current_state.clone()
+                    } else {
+                        let mut input = live.input.clone();
+                        input.conditional_advertisement = attached;
+                        if let MemberEdit::Policy(export) = edit {
+                            apply_export_policy(&mut input, export.as_ref());
+                        }
+                        projected_state(input)
+                    }
                 }
                 (Some(live), Some(current), Some(candidate), _)
                     if !rebuild.contains(&peer)
