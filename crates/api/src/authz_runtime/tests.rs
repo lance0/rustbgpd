@@ -2056,3 +2056,43 @@ async fn non_ascii_bearer_header_is_rejected_as_ascii_error() {
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
     assert_eq!(status.message(), "authorization metadata must be ASCII");
 }
+
+#[tokio::test]
+async fn apply_evpn_runtime_requires_operator_role() {
+    let automation_ctx = tier_test_context(
+        "tcp://127.0.0.1:50051",
+        AuthTier::OperatorOnly,
+        GrpcAuthnKind::BearerToken,
+        "evpn-bot",
+        PrincipalRole::Automation,
+    );
+    let mut automation_svc =
+        GrpcAuthzLayer::new(automation_ctx, BgpMetrics::new()).layer(EchoService);
+    let req = Request::builder()
+        .uri("/rustbgpd.v1.EvpnService/ApplyEvpnRuntime")
+        .body(Body::empty())
+        .unwrap();
+    let resp = automation_svc.call(req).await.unwrap();
+    let status = Status::from_header_map(resp.headers())
+        .expect("automation role must be denied ApplyEvpnRuntime");
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert!(status.message().contains("operator_only"), "{status}");
+
+    let operator_ctx = tier_test_context(
+        "tcp://127.0.0.1:50051",
+        AuthTier::OperatorOnly,
+        GrpcAuthnKind::BearerToken,
+        "evpn-op",
+        PrincipalRole::Operator,
+    );
+    let mut operator_svc = GrpcAuthzLayer::new(operator_ctx, BgpMetrics::new()).layer(EchoService);
+    let req = Request::builder()
+        .uri("/rustbgpd.v1.EvpnService/ApplyEvpnRuntime")
+        .body(Body::empty())
+        .unwrap();
+    let resp = operator_svc.call(req).await.unwrap();
+    assert!(
+        Status::from_header_map(resp.headers()).is_none(),
+        "operator role must be admitted to ApplyEvpnRuntime"
+    );
+}
