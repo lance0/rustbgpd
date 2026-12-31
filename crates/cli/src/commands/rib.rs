@@ -1839,16 +1839,18 @@ pub(crate) fn advertised_path_id_line(
 /// sendable to the same peer. Only report it when a candidate was selected:
 /// family and no-candidate stops do not establish that any path is sent, a
 /// prefix admission stop (missing required export policy or a full outbound
-/// prefix limit) blocks every candidate for this prefix, and an OTC-blocked
-/// best at a send limit of one keeps the only slot.
+/// prefix limit) blocks every candidate for this prefix, and a refusal after
+/// rank assignment at a send limit of one keeps the only slot.
 fn other_paths_hint(
     explain: &crate::proto::ExplainAdvertisedRouteResponse,
 ) -> Option<&'static str> {
     let only_slot_blocked = explain.add_path_send_max == 1
-        && explain
-            .gates
-            .iter()
-            .any(|step| step.code == "otc_egress_blocked");
+        && explain.gates.iter().any(|step| {
+            matches!(
+                step.code.as_str(),
+                "otc_egress_blocked" | "exact_export_rejected"
+            )
+        });
     let prefix_blocked = explain.prefix_admission.as_ref().is_some_and(|step| {
         ExportGateVerdict::try_from(step.verdict).unwrap_or(ExportGateVerdict::Unspecified)
             == ExportGateVerdict::Stop
@@ -5150,18 +5152,23 @@ mod tests {
         }];
         assert!(other_paths_hint(&response).is_some());
 
-        // An OTC-blocked best keeps the only Add-Path slot at send limit one.
-        let mut response = stopped();
-        response.add_path_send_max = 1;
-        response.gates = vec![crate::proto::ExportGateStep {
-            gate: "otc".into(),
-            code: "otc_egress_blocked".into(),
-            verdict: ExportGateVerdict::Stop as i32,
-            ..Default::default()
-        }];
-        assert!(other_paths_hint(&response).is_none());
-        response.add_path_send_max = 2;
-        assert!(other_paths_hint(&response).is_some());
+        // A refusal after rank assignment keeps the only slot at send limit one.
+        for (gate, code) in [
+            ("otc", "otc_egress_blocked"),
+            ("exact_export", "exact_export_rejected"),
+        ] {
+            let mut response = stopped();
+            response.add_path_send_max = 1;
+            response.gates = vec![crate::proto::ExportGateStep {
+                gate: gate.into(),
+                code: code.into(),
+                verdict: ExportGateVerdict::Stop as i32,
+                ..Default::default()
+            }];
+            assert!(other_paths_hint(&response).is_none(), "{code}");
+            response.add_path_send_max = 2;
+            assert!(other_paths_hint(&response).is_some(), "{code}");
+        }
 
         // A denied best path at a full outbound prefix limit: the candidate
         // stops at policy, but prefix admission blocks every sibling too.
