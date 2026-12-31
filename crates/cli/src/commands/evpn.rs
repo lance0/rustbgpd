@@ -62,11 +62,28 @@ pub async fn list_best_page(
             "page_version": output::page_version_json(response.page_version.as_ref()),
         }))?;
     } else {
-        print_routes(&response.routes, false)?;
-        outln!("Total matching rows: {}", response.total_count)?;
-        if !response.next_page_token.is_empty() {
-            outln!("Next page token: {}", response.next_page_token)?;
-        }
+        print_page(
+            &response.routes,
+            response.total_count,
+            &response.next_page_token,
+        )?;
+    }
+    Ok(())
+}
+
+fn print_page(
+    routes: &[crate::proto::EvpnRouteEntry],
+    total: u64,
+    next: &str,
+) -> Result<(), CliError> {
+    if routes.is_empty() && total > 0 {
+        outln!("No further matching EVPN routes")?;
+    } else {
+        print_routes(routes, false)?;
+    }
+    outln!("Total matching rows: {total}")?;
+    if !next.is_empty() {
+        outln!("Next page token: {next}")?;
     }
     Ok(())
 }
@@ -312,11 +329,11 @@ pub async fn list_peer(
         } else {
             outln!("Committed EVPN routes advertised to {peer}")?;
         }
-        print_routes(&response.routes, false)?;
-        outln!("Total matching rows: {}", response.total_count)?;
-        if !response.next_page_token.is_empty() {
-            outln!("Next page token: {}", response.next_page_token)?;
-        }
+        print_page(
+            &response.routes,
+            response.total_count,
+            &response.next_page_token,
+        )?;
     }
     Ok(())
 }
