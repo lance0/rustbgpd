@@ -8380,6 +8380,25 @@ mod coverage {
     }
 
     #[test]
+    fn optional_field_negation_includes_ip_parameters() {
+        for field in ["route.next-hop", "peer.address"] {
+            for ip in ["192.0.2.1", "2001:db8::1"] {
+                let report = coverage_of(&format!(
+                    "policy p(addr: ip) {{ term t {{ if !({field} == addr) {{ accept }} reject }} }}\n\
+                     test absent {{ route {{}} expect p({ip}) == accept }}"
+                ));
+                assert!(
+                    report
+                        .lints
+                        .iter()
+                        .any(|lint| lint.kind == LintKind::OptionalFieldNegation),
+                    "{field} {ip}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn optional_field_negation_covers_optional_fields_and_nested_guards() {
         let conditions = [
             "route.prefix == 192.0.2.0/24",
