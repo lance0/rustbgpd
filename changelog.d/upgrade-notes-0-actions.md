@@ -354,6 +354,9 @@
   fence. Use [the resume command](../docs/cookbook/ixp-manager-route-server.md#4-let-ixp-manager-drive-it)
   to retry that notification without activating again.
 - Upgrade Birdwatcher with the renderer for reason 3 (`BOGON`) on new rejections.
+- Check for the same IPv6 link-local peer address on two interfaces.
+  Birdwatcher returns HTTP 502 for the whole neighbor inventory, including
+  requests for unrelated peers that use it. Use distinct addresses.
 - In Birdwatcher's `--grpc-addr`, replace HTTPS with a Unix socket or
   token-protected loopback HTTP. HTTPS now prevents startup.
 - Without Birdwatcher aliases, `master` now includes both unicast families.

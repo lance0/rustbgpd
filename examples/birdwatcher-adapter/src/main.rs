@@ -842,6 +842,18 @@ fn finish_neighbor_list(
     rib_status: &'static str,
 ) -> Result<NeighborInventory, HttpError> {
     let rows = birdwatcher_neighbors(neighbors);
+    // Protocol names and aliases identify a peer by address alone.
+    let mut scoped = HashSet::new();
+    for config in rows.iter().filter_map(|row| row.config.as_ref()) {
+        if !config.interface.is_empty()
+            && !scoped.insert(parse_upstream_peer_address(&config.address)?)
+        {
+            return Err(json_error(
+                StatusCode::BAD_GATEWAY,
+                "Multiple upstream neighbors share a scoped address",
+            ));
+        }
+    }
     if rows.is_empty() && rib_status != "available" {
         return Err(incomplete_inventory());
     }
@@ -1139,14 +1151,17 @@ fn symbol_names(
 //                            →  RibService.ListReceivedRoutes
 // ---------------------------------------------------------------------------
 
-/// Identity key of one route row across the paged route scopes:
-/// (prefix, prefix length, source peer, Add-Path id). Advertised rows
-/// keep their source identity, so the same key joins every scope.
+/// Prefix, scoped source peer and the path ID reported by this view.
 fn route_key(route: &proto::Route) -> (String, u32, String, u32) {
+    let peer = if route.peer_interface.is_empty() {
+        route.peer_address.clone()
+    } else {
+        format!("{}%{}", route.peer_address, route.peer_interface)
+    };
     (
         route.prefix.clone(),
         route.prefix_length,
-        route.peer_address.clone(),
+        peer,
         route.path_id,
     )
 }
@@ -5665,6 +5680,51 @@ mod tests {
         let (status, Json(body)) = resolver.resolve("missing-alias").unwrap_err();
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, serde_json::json!({"message":"Protocol not found"}));
+    }
+
+    #[test]
+    fn link_local_inventory_rejects_shared_addresses_after_binding() {
+        let configured = proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                address: "fe80::1".into(),
+                interface: "eth0".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let learned = proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                interface: "eth1".into(),
+                ..Default::default()
+            }),
+            learned_peer_address: "fe80::1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            finish_neighbor_list(vec![configured.clone(), learned], "available")
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_GATEWAY
+        );
+        let remaining = finish_neighbor_list(vec![configured], "available").unwrap();
+        assert_eq!(
+            scoped_selector(&remaining.rows, "fe80::1".parse().unwrap()).unwrap(),
+            "fe80::1%eth0"
+        );
+    }
+
+    #[test]
+    fn link_local_primary_key_distinguishes_source_interfaces() {
+        let mut route = proto::Route {
+            prefix: "2001:db8::".into(),
+            prefix_length: 32,
+            peer_address: "fe80::1".into(),
+            peer_interface: "eth0".into(),
+            ..Default::default()
+        };
+        let winner = route_key(&route);
+        route.peer_interface = "eth1".into();
+        assert_ne!(winner, route_key(&route));
     }
 
     /// A link-local neighbor is selected with its configured interface;
