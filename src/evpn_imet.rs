@@ -72,20 +72,22 @@ pub enum ImetOriginateOutcome {
         key: EvpnRouteKey,
     },
     /// The RIB command channel closed before the inject could be sent,
-    /// or the RIB failed to acknowledge it within the ADR-0102
-    /// [`crate::evpn_ack::RIB_ACK_TIMEOUT`]. A timed-out inject may still
-    /// be applied later, so the key is tracked as unacknowledged: rollback
-    /// and shutdown withdraw it, and a retry re-injects (the inject is
-    /// idempotent per key). A closed channel is tracked the same way;
-    /// with the RIB gone there is no route to install or withdraw.
-    /// Converge callers report a failure.
+    /// or the RIB failed to acknowledge it after admission within the
+    /// ADR-0102 [`crate::evpn_ack::RIB_ACK_TIMEOUT`]. A timed-out inject
+    /// may still be applied later, so the key is tracked as
+    /// unacknowledged: rollback and shutdown withdraw it, and a retry
+    /// re-injects (the inject is idempotent per key). A closed channel is
+    /// tracked the same way; with the RIB gone there is no route to
+    /// install or withdraw. Converge callers report a failure.
     RibUnavailable {
         /// Type 3 route key that may have been injected.
         key: EvpnRouteKey,
     },
-    /// The RIB rejected the inject request.
+    /// The RIB queue did not admit the inject before the acknowledgment
+    /// deadline, or the RIB rejected the request after admission.
+    /// In either case this attempt did not install the route.
     Rejected {
-        /// Type 3 route key rejected by the RIB.
+        /// Type 3 route key whose inject was not applied.
         key: EvpnRouteKey,
     },
     /// The RIB dropped the oneshot reply before confirming the inject.
@@ -109,16 +111,17 @@ pub enum ImetWithdrawOutcome {
         vni: EvpnInstanceId,
     },
     /// The RIB command channel closed before the withdraw could be sent,
-    /// or the RIB failed to acknowledge it within the ADR-0102
-    /// [`crate::evpn_ack::RIB_ACK_TIMEOUT`]. The key stays tracked so a
-    /// later converge retries the withdraw.
+    /// or the RIB failed to acknowledge it after admission within the
+    /// ADR-0102 [`crate::evpn_ack::RIB_ACK_TIMEOUT`]. The key stays
+    /// tracked so a later converge retries the withdraw.
     RibUnavailable {
         /// Type 3 route key that would have been withdrawn.
         key: EvpnRouteKey,
     },
-    /// The RIB rejected the withdraw request.
+    /// The RIB queue did not admit the withdraw before the acknowledgment
+    /// deadline, or the RIB rejected the withdraw request.
     Rejected {
-        /// Type 3 route key rejected by the RIB.
+        /// Type 3 route key whose withdraw was not applied.
         key: EvpnRouteKey,
     },
     /// The RIB dropped the oneshot reply before confirming the withdraw.
@@ -281,7 +284,7 @@ async fn inject_imet_route(
             ImetOriginateOutcome::Originated { key }
         }
         RibAckOutcome::Rejected(e) => {
-            warn!(?key, vni = vni.as_u32(), error = %e, "RIB rejected IMET inject");
+            warn!(?key, vni = vni.as_u32(), error = %e, "IMET inject was not applied");
             ImetOriginateOutcome::Rejected { key }
         }
         RibAckOutcome::NoAck(NOACK_REPLY_DROPPED) => {
@@ -331,7 +334,7 @@ async fn withdraw_imet_key(
             ImetWithdrawOutcome::Withdrawn { key }
         }
         RibAckOutcome::Rejected(e) => {
-            debug!(?key, error = %e, "RIB IMET withdraw declined");
+            debug!(?key, error = %e, "IMET withdraw was not applied");
             ImetWithdrawOutcome::Rejected { key }
         }
         RibAckOutcome::NoAck(NOACK_REPLY_DROPPED) => {
@@ -936,6 +939,27 @@ mod tests {
             "a timed-out originate stays tracked so a withdraw covers it"
         );
         drop(parked_reply);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_rib_queue_releases_imet_lock() {
+        let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(1);
+        let _slot = rib_tx.reserve().await.unwrap();
+        let controller = tokio::sync::Mutex::new(EvpnImetController::new());
+        let outcome = tokio::time::timeout(
+            crate::evpn_ack::RIB_ACK_TIMEOUT + std::time::Duration::from_secs(1),
+            async {
+                controller
+                    .lock()
+                    .await
+                    .originate_instance(local_instance(100), &rib_tx)
+                    .await
+            },
+        )
+        .await
+        .expect("queue admission must not hold the controller past the ack deadline");
+        assert!(matches!(outcome, ImetOriginateOutcome::Rejected { .. }));
+        assert_eq!(controller.try_lock().unwrap().len(), 0, "nothing was sent");
     }
 
     /// RIB stand-in that is backlogged past the ack timeout: it applies each

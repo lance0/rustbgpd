@@ -37,8 +37,8 @@ use rustbgpd_wire::EvpnRouteKey;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-/// How long an inject/withdraw waits for the RIB's reply before the
-/// attempt counts as unacknowledged. The RIB actor replies inline while
+/// Total budget for queue admission and the RIB's reply to an
+/// inject/withdraw. The RIB actor replies inline while
 /// processing the command, so this only trips when the RIB is wedged or
 /// severely backlogged.
 pub(crate) const RIB_ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,7 +63,7 @@ pub(crate) const NOACK_REPLY_DROPPED: &str = "reply dropped";
 pub(crate) enum RibAckOutcome {
     /// The RIB applied the operation.
     Acked,
-    /// The RIB actively rejected the operation.
+    /// The command was not admitted or the RIB actively rejected it.
     Rejected(RibCommandError),
     /// No acknowledgement: channel closed, reply dropped, or timeout.
     /// The operation may or may not have been applied.
@@ -86,10 +86,19 @@ pub(crate) async fn send_and_ack(
     update: impl FnOnce(oneshot::Sender<Result<(), RibCommandError>>) -> RibUpdate,
 ) -> RibAckOutcome {
     let (reply_tx, reply_rx) = oneshot::channel();
-    if rib_tx.send(update(reply_tx)).await.is_err() {
-        return RibAckOutcome::NoAck("RIB channel closed");
+    let deadline = Instant::now() + RIB_ACK_TIMEOUT;
+    match tokio::time::timeout_at(deadline, rib_tx.send(update(reply_tx))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return RibAckOutcome::NoAck("RIB channel closed"),
+        // Cancelling send leaves the command out of the queue. Unlike a
+        // lost reply, this cannot leave an IMET route to roll back.
+        Err(_) => {
+            return RibAckOutcome::Rejected(RibCommandError::Internal(
+                "RIB queue admission timed out".into(),
+            ));
+        }
     }
-    match tokio::time::timeout(RIB_ACK_TIMEOUT, reply_rx).await {
+    match tokio::time::timeout_at(deadline, reply_rx).await {
         Ok(Ok(Ok(()))) => RibAckOutcome::Acked,
         Ok(Ok(Err(e))) => RibAckOutcome::Rejected(e),
         Ok(Err(_)) => RibAckOutcome::NoAck(NOACK_REPLY_DROPPED),
