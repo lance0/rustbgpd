@@ -31,9 +31,7 @@ const NEIGHBOR: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
 const LEARNED: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
 const MEMBER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
 
-/// The peer manager and the RIB as the daemon starts them on [`CONFIG`].
-async fn started() -> (PeerManager, mpsc::Sender<RibUpdate>) {
-    let config = load_test_config(CONFIG);
+async fn manager(config: Config) -> (PeerManager, mpsc::Sender<RibUpdate>) {
     let (rib_tx, rib_rx) = mpsc::channel(64);
     let (_query_tx, query_rx) = mpsc::channel(4);
     let rib = RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new());
@@ -41,7 +39,7 @@ async fn started() -> (PeerManager, mpsc::Sender<RibUpdate>) {
     crate::reload::apply_outbound_prefix_limits(&rib_tx, &config)
         .await
         .unwrap();
-    let mut mgr = PeerManager::new_with_config(
+    let mgr = PeerManager::new_with_config(
         mpsc::channel(16).1,
         mpsc::channel(1).1,
         65001,
@@ -54,6 +52,83 @@ async fn started() -> (PeerManager, mpsc::Sender<RibUpdate>) {
         None,
         config,
     );
+    (mgr, rib_tx)
+}
+
+#[tokio::test]
+async fn a_deleted_static_level_does_not_follow_a_dynamic_member() {
+    use rustbgpd_transport::handle::peer_session_span;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::layer::SubscriberExt;
+    for (own, group, expected) in [("info", "debug", 1), ("debug", "info", 0)] {
+        let config = load_test_config(&format!(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[peer_groups.edge]
+log_level = "{group}"
+[[dynamic_neighbors]]
+prefix = "192.0.2.0/24"
+peer_group = "edge"
+remote_asn = 65002
+[[neighbors]]
+address = "192.0.2.10"
+remote_asn = 65002
+admin_down = true
+log_level = "{own}"
+[[neighbors]]
+address = "192.0.2.20"
+remote_asn = 65002
+admin_down = true
+peer_group = "edge"
+log_level = "{own}"
+"#
+        ));
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let (layer, levels) = rustbgpd_telemetry::peer_level_layer(
+            crate::test_support::EventCount(count.clone()),
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        levels.replace(&config.per_peer_log_levels()).unwrap();
+        let peers = config
+            .resolved_neighbors()
+            .unwrap()
+            .into_iter()
+            .map(|r| PeerManager::peer_manager_config_from_resolved(r, false))
+            .collect();
+        let (mut mgr, _rib) = manager(config).await;
+        mgr.peer_log_levels = Some(levels);
+        mgr.add_configured_peers_for_test(peers).await;
+        delete_neighbor(&mut mgr, OwnedNeighborMutation::Delete(key(NEIGHBOR))).await;
+        let range = mgr.match_dynamic_range(NEIGHBOR).unwrap();
+        let cfg = &mgr.current_config;
+        let dynamic = cfg
+            .dynamic_member_transport(NEIGHBOR, range.remote_asn, &range.peer_group)
+            .unwrap();
+        let survivor = cfg.resolve_neighbor(&cfg.neighbors[0]).unwrap();
+        let _guard = crate::test_support::capture_logs(tracing_subscriber::registry().with(layer));
+        for (transport, shown) in [
+            (&dynamic, expected),
+            (&survivor.transport_config, 1 - expected),
+        ] {
+            let before = count.load(Ordering::SeqCst);
+            peer_session_span(transport).in_scope(|| tracing::debug!("probe"));
+            assert_eq!(
+                count.load(Ordering::SeqCst) - before,
+                shown,
+                "{own} -> {group}"
+            );
+        }
+    }
+}
+
+/// The peer manager and the RIB as the daemon starts them on [`CONFIG`].
+async fn started() -> (PeerManager, mpsc::Sender<RibUpdate>) {
+    let (mut mgr, rib_tx) = manager(load_test_config(CONFIG)).await;
     mgr.add_peer(make_config(NEIGHBOR, 65002)).await.unwrap();
     (mgr, rib_tx)
 }

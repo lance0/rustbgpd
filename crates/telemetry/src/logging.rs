@@ -303,6 +303,30 @@ pub fn fuzz_parse_peer_levels(levels: &[(String, String)]) -> Result<usize, Stri
 pub struct PeerLevelHandle(SharedPeerLevels);
 
 impl PeerLevelHandle {
+    /// Handle to the subscriber installed by [`init_logging`], if any.
+    #[must_use]
+    pub fn installed() -> Option<Self> {
+        PEER_LEVELS.get().cloned().map(Self)
+    }
+
+    /// Retire one deleted neighbor without applying pending level changes.
+    pub fn remove_address(&self, address: std::net::IpAddr) {
+        let key = address.to_string();
+        let mut live = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(old) = live.levels.remove(&key) else {
+            return;
+        };
+        if live.max != Some(old) {
+            return;
+        }
+        let max = live.levels.values().copied().max();
+        if max != live.max {
+            live.max = max;
+            drop(live);
+            tracing::callsite::rebuild_interest_cache();
+        }
+    }
+
     /// Replace the levels; spans that already exist follow on their next
     /// event.
     ///
