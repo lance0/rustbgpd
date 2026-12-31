@@ -101,10 +101,11 @@ fn service_transposition(
         ((Afi::Ipv4 | Afi::Ipv6, Safi::MplsVpn), 5) => Some(Transposition::Function(20)),
         ((Afi::L2Vpn, Safi::Evpn), _) => match (evpn?, service) {
             (EvpnRoute::EadPerEs(_), 6) => {
-                let has_label = attributes.iter().any(|attribute| {
-                    matches!(attribute, PathAttribute::ExtendedCommunities(values)
-                        if values.iter().any(|value| value.as_esi_label().is_some()))
-                });
+                let has_label = attributes
+                    .iter()
+                    .filter_map(PathAttribute::extended_communities)
+                    .flatten()
+                    .any(|value| value.as_esi_label().is_some());
                 Some(Transposition::Argument(if has_label { 24 } else { 0 }))
             }
             (EvpnRoute::EadPerEvi(_) | EvpnRoute::MacIp(_), 6) | (EvpnRoute::IpPrefix(_), 5) => {
