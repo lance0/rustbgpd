@@ -1095,6 +1095,14 @@ fn fold_update(
     let mut mp_reach: Option<&MpReachNlri> = None;
     let mut mp_unreach: Option<&MpUnreachNlri> = None;
     for attribute in &parsed.attributes {
+        if attribute.pmsi_tunnel().is_some()
+            && parsed.announced.is_empty()
+            && !parsed.attributes.iter().any(
+                |attr| matches!(attr, PathAttribute::MpReachNlri(mp) if !mp.announced.is_empty()),
+            )
+        {
+            continue;
+        }
         convert_attribute(attribute, &mut base, &mut mp_reach, &mut mp_unreach)?;
     }
     base.unknown_attrs.extend(ignored_attributes(
@@ -2063,6 +2071,14 @@ mod tests {
         let open = open_pdu(65001, families);
         let mut capture = initiation();
         capture.extend(peer_up(&info, &open, &open));
+        let mut reach = vec![0, 25, 70, 4, 192, 0, 2, 1, 0];
+        reach.extend([3, 17, 0, 0, 0xfd, 0xe9, 0, 0, 0, 1]); // IMET, RD 65001:1
+        reach.extend([0, 0, 0, 0, 32, 192, 0, 2, 1]);
+        let mut attrs = attr(attr_type::MP_REACH_NLRI, &reach);
+        attrs.extend(attr(attr_type::ORIGIN, &[0]));
+        attrs.extend(as_path_attr(&[65001]));
+        attrs.extend([0xc0, 22, 9, 0, 6, 0, 6, 64, 192, 0, 2, 1]); // ingress replication
+        capture.extend(route_monitoring(&info, &update_pdu(&[], &attrs, &[])));
         capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 8)));
         capture.extend(route_monitoring(&info, &eor_v4()));
         let (snapshot, notes) = run_capture(&capture).unwrap();
