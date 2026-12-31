@@ -170,6 +170,10 @@ check-outbound-limits:
 check-private-reload:
     bash formal/private-reload/check.sh
 
+# Check FlowSpec validation against rule and route changes in TLC.
+check-flowspec-validation:
+    bash formal/flowspec-validation/check.sh
+
 # Name the formal models whose listed Rust functions changed since their last review.
 check-model-functions *args:
     python3 -m unittest scripts/test_check_model_functions.py
