@@ -1461,6 +1461,10 @@ impl TableRouteSet {
             let mut actual = route;
             actual.best = existing.best;
             actual.received_at_epoch_seconds = existing.received_at_epoch_seconds;
+            // The deadline counts down independently of the route generation.
+            if actual.lease_remaining_ms.is_some() && existing.lease_remaining_ms.is_some() {
+                actual.lease_remaining_ms = existing.lease_remaining_ms;
+            }
             if actual != *existing {
                 return Err(invalid_table_snapshot());
             }
@@ -5807,6 +5811,22 @@ mod tests {
         let insert =
             |set: &mut TableRouteSet, route, best, max| set.insert(route, best, family, max);
         let winner = response.best_route.clone().unwrap();
+        let mut leased = route("0.0.0.0", 10);
+        leased.injection_owner = "controller".into();
+        leased.lease_generation = Some(proto::LeaseGeneration {
+            incarnation: 1,
+            sequence: 2,
+        });
+        leased.lease_remaining_ms = Some(1000);
+        let mut local = TableRouteSet::default();
+        insert(&mut local, leased.clone(), false, 1).unwrap();
+        leased.lease_remaining_ms = Some(999);
+        insert(&mut local, leased, true, 1).unwrap();
+        assert_eq!(
+            local.body(&IdentityResolver::default(), 1)["routes"][0]["primary"],
+            true
+        );
+
         let mut inactive = response.candidates[0].route.clone().unwrap();
         inactive.peer_address = "198.51.100.0".to_string();
         let mut best_only = winner.clone();
