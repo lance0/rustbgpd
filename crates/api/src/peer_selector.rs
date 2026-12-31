@@ -36,15 +36,16 @@ pub(crate) fn is_scoped_address(address: IpAddr) -> bool {
     matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local())
 }
 
-/// Linux `dev_valid_name`: 1..=15 bytes, not `.` or `..`, and no `/`, `:`,
-/// whitespace or `%`.
+/// Configured scoped interface name: 1..=15 bytes, not `.` or `..`, and no
+/// `/`, whitespace or control. `:` aliases and `%` alternative names stay
+/// accepted, as configuration and transport resolution accept them.
 fn valid_interface_name(name: &str) -> bool {
     (1..=15).contains(&name.len())
         && name != "."
         && name != ".."
         && !name
             .chars()
-            .any(|c| c == '/' || c == ':' || c == '%' || c.is_whitespace() || c.is_control())
+            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
 }
 
 /// The scoped forms configured at `address`, for an error message.
@@ -381,10 +382,28 @@ mod tests {
     }
 
     #[test]
+    fn configured_alias_and_altname_interfaces_are_selectable() {
+        for (interface, scoped) in [
+            ("eth0:1", "fe80::1%eth0:1"),
+            ("uplink%1", "fe80::1%uplink%1"),
+        ] {
+            let (_publisher, reader) = roster(&[("fe80::1", Some(interface))]);
+            let expected = PeerKey::new("fe80::1".parse().unwrap(), Some(interface.to_string()));
+            for (value, scope) in [(scoped, ""), ("fe80::1", interface)] {
+                assert_eq!(
+                    parse_neighbor("neighbor_address", value, scope, Some(&reader)).unwrap(),
+                    Some(expected.clone()),
+                    "{value} {scope}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn malformed_scopes_are_invalid() {
         for (value, interface) in [
             ("fe80::1%", ""),
-            ("fe80::1%a%b", ""),
+            ("fe80::1%eth0/b", ""),
             ("fe80::1%eth 0", ""),
             ("fe80::1%0123456789abcdef", ""),
             ("fe80::1%..", ""),
