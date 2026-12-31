@@ -543,6 +543,27 @@ impl Stream for ShutdownSubscribeStream {
     }
 }
 
+/// A completed ONCE snapshot keeps its stream permit until the response
+/// iterator is drained, then releases it even if the handle is still held.
+struct OnceSubscribeStream {
+    responses: std::vec::IntoIter<Result<gnmi::SubscribeResponse, Status>>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Stream for OnceSubscribeStream {
+    type Item = Result<gnmi::SubscribeResponse, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(response) = this.responses.next() {
+            Poll::Ready(Some(response))
+        } else {
+            let _ = this.permit.take();
+            Poll::Ready(None)
+        }
+    }
+}
+
 pub(crate) fn subscribe_channel(depth: usize) -> (SubscribeSender, SubscribeReceiver) {
     let budget = Arc::new(StreamByteBudget::new(SUBSCRIBE_STREAM_MAX_QUEUED_BYTES));
     let (tx, rx) = mpsc::channel(depth);
@@ -782,13 +803,14 @@ impl GnmiService {
                     () = &mut stopped => return Err(shutdown_status()),
                     responses = self.render_subscription_snapshot(&plan, None, true) => responses?,
                 };
-                let stream = tokio_stream::iter(responses.into_iter().map(Ok::<_, Status>)).map(
-                    move |response| {
-                        let _ = &permit;
-                        response
-                    },
-                );
-                Ok(Box::pin(stream))
+                Ok(Box::pin(OnceSubscribeStream {
+                    responses: responses
+                        .into_iter()
+                        .map(Ok::<_, Status>)
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                    permit: Some(permit),
+                }))
             }
             gnmi::subscription_list::Mode::Poll => {
                 let service = self.clone();
@@ -8011,10 +8033,12 @@ mod tests {
             .unwrap();
     }
 
-    /// A completed ONCE snapshot keeps its stream slot until the returned
-    /// response stream is dropped, so held ONCE streams cannot bypass the cap.
+    /// A completed ONCE snapshot holds its stream slot until its responses are
+    /// drained, then releases the slot even while the response handle lives.
     #[tokio::test]
-    async fn once_subscribe_holds_its_stream_slot_until_the_response_stream_ends() {
+    async fn once_subscribe_releases_its_stream_slot_when_drained() {
+        use tokio_stream::StreamExt as _;
+
         let mut service = test_service(Vec::new());
         service.subscribe_slots = Arc::new(tokio::sync::Semaphore::new(1));
         let list = subscription_list(
@@ -8022,20 +8046,28 @@ mod tests {
             gnmi::SubscriptionMode::TargetDefined,
             mounted_path(&[pe("bgp"), pe("global"), pe("state")]),
         );
-        let first = service
+        let mut first = service
             .subscribe_from_stream(tokio_stream::iter(vec![Ok(subscribe_msg(list.clone()))]))
             .await
             .unwrap();
         assert_eq!(service.subscribe_slots.available_permits(), 0);
         let Err(error) = service
-            .subscribe_from_stream(tokio_stream::iter(vec![Ok(subscribe_msg(list))]))
+            .subscribe_from_stream(tokio_stream::iter(vec![Ok(subscribe_msg(list.clone()))]))
             .await
         else {
-            panic!("held ONCE stream must occupy the only slot")
+            panic!("undrained ONCE stream must occupy the only slot")
         };
         assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-        drop(first);
+        while first.next().await.is_some() {}
         assert_eq!(service.subscribe_slots.available_permits(), 1);
+        let second = service
+            .subscribe_from_stream(tokio_stream::iter(vec![Ok(subscribe_msg(list))]))
+            .await
+            .expect("drained ONCE handle must not occupy the slot");
+        assert_eq!(service.subscribe_slots.available_permits(), 0);
+        drop(second);
+        assert_eq!(service.subscribe_slots.available_permits(), 1);
+        drop(first);
     }
 
     /// A silent Subscribe left open past the first-frame idle deadline fails
