@@ -27,35 +27,45 @@ const HANDSHAKE_PREFIX: &str = concat!(
 
 const SENTINEL_PING: &str = r#"{"jsonrpc":"2.0","id":"__fuzz_ping","method":"ping"}"#;
 
-/// Collect decodable JSON-RPC request ids from `payload`, including batch
-/// arrays; a JSON escape decodes to the same id the server matches.
+/// Reserve every complete JSON string in each byte line of `payload`. A line
+/// with invalid UTF-8, an incomplete JSON value, or an oversized transport
+/// line can still produce an error reply carrying an id; reserving its complete
+/// string values keeps the sentinel ids distinct from that reply.
 fn decoded_request_ids(payload: &[u8]) -> HashSet<String> {
     let mut ids = HashSet::new();
-    let Ok(text) = std::str::from_utf8(payload) else {
-        return ids;
-    };
-    for line in text.lines() {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-            collect_request_ids(&value, &mut ids);
+    for line in payload.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let mut index = 0;
+        while index < line.len() {
+            if line[index] != b'"' {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            index += 1;
+            let mut escaped = false;
+            while index < line.len() {
+                match line[index] {
+                    b'\\' if !escaped => {
+                        escaped = true;
+                        index += 1;
+                    }
+                    b'"' if !escaped => {
+                        index += 1;
+                        if let Ok(value) = serde_json::from_slice::<String>(&line[start..index]) {
+                            ids.insert(value);
+                        }
+                        break;
+                    }
+                    _ => {
+                        escaped = false;
+                        index += 1;
+                    }
+                }
+            }
         }
     }
     ids
-}
-
-fn collect_request_ids(value: &serde_json::Value, ids: &mut HashSet<String>) {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(serde_json::Value::String(id)) = object.get("id") {
-                ids.insert(id.clone());
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_request_ids(item, ids);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Pick a request id absent from `used` with a bounded counter suffix, so the
@@ -224,13 +234,11 @@ fn verify_client_param_refusals(
     max_line_length: usize,
     responses: &[serde_json::Value],
 ) {
-    let Ok(text) = std::str::from_utf8(payload) else {
-        return;
-    };
-    let parsed_lines: Vec<(usize, serde_json::Value)> = text
-        .lines()
+    let parsed_lines: Vec<(usize, serde_json::Value)> = payload
+        .split(|byte| *byte == b'\n')
         .filter_map(|line| {
-            let val = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let val = serde_json::from_slice::<serde_json::Value>(line).ok()?;
             Some((line.len(), val))
         })
         .collect();
@@ -370,5 +378,40 @@ pub fn fuzz_mcp_jsonrpc(data: &[u8]) {
             );
         }
         verify_client_param_refusals(payload, max_line_length, &responses);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_utf8_line_does_not_hide_other_request_ids() {
+        let payload = b"{\"jsonrpc\":\"2.0\",\"id\":\"__fuzz_ping\",\"method\":\"ping\"}\n\
+                        \xff\xfe\n\
+                        {\"jsonrpc\":\"2.0\",\"id\":\"other\",\"method\":\"ping\"}\n";
+        let ids = decoded_request_ids(payload);
+        assert!(ids.contains("__fuzz_ping"));
+        assert!(ids.contains("other"));
+    }
+
+    #[test]
+    fn oversized_incomplete_line_reserves_its_early_id() {
+        let mut line =
+            br#"{"jsonrpc":"2.0","id":"__fuzz_ping","method":"ping","params":{"pad":""#.to_vec();
+        line.extend(std::iter::repeat_n(b'x', 6000));
+        line.push(b'\n');
+        assert!(decoded_request_ids(&line).contains("__fuzz_ping"));
+    }
+
+    #[test]
+    fn oversized_invalid_line_id_is_not_the_sentinel_ping() {
+        let mut line =
+            br#"{"jsonrpc":"2.0","id":"__fuzz_ping","method":"ping","params":{"pad":""#.to_vec();
+        line.extend(std::iter::repeat_n(b'x', 6000));
+        line.push(b'\n');
+        let mut data = vec![1];
+        data.extend(line);
+        fuzz_mcp_jsonrpc(&data);
     }
 }

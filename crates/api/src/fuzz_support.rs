@@ -4,6 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use prost::Message;
 use tonic::Status;
 
@@ -602,12 +605,14 @@ fn stream_fixture(requests: &[crate::gnmi::SubscribeRequest]) -> Option<StreamFi
         match mode {
             crate::gnmi::SubscriptionMode::OnChange => {
                 fixture.on_change = true;
+                let mut targets_present = false;
                 for (targeted, peer) in fixture.on_change_targets.iter_mut().zip(FIXTURE_PEERS) {
                     if subscription_targets_peer(list, subscription, peer) {
                         *targeted = true;
+                        targets_present = true;
                     }
                 }
-                if subscription.heartbeat_interval != 0 {
+                if targets_present && subscription.heartbeat_interval != 0 {
                     fixture.note_deadline(Duration::from_nanos(subscription.heartbeat_interval));
                 }
             }
@@ -618,18 +623,24 @@ fn stream_fixture(requests: &[crate::gnmi::SubscribeRequest]) -> Option<StreamFi
                 } else {
                     Duration::from_secs(1)
                 };
-                fixture.note_deadline(deadline);
-                if subscription.heartbeat_interval != 0 {
-                    fixture.note_deadline(Duration::from_nanos(subscription.heartbeat_interval));
-                }
-                if !subscription.suppress_redundant
-                    && subscription_renders_fixture(list, subscription)
-                {
-                    fixture.expected_sample_deadline =
-                        Some(match fixture.expected_sample_deadline {
-                            Some(existing) => existing.min(deadline),
-                            None => deadline,
-                        });
+                if subscription_renders_fixture(list, subscription) {
+                    fixture.note_deadline(deadline);
+                    if !subscription.suppress_redundant {
+                        fixture.expected_sample_deadline =
+                            Some(match fixture.expected_sample_deadline {
+                                Some(existing) => existing.min(deadline),
+                                None => deadline,
+                            });
+                    }
+                    if subscription.heartbeat_interval != 0 {
+                        let heartbeat = Duration::from_nanos(subscription.heartbeat_interval);
+                        fixture.note_deadline(heartbeat);
+                        fixture.expected_sample_deadline =
+                            Some(match fixture.expected_sample_deadline {
+                                Some(existing) => existing.min(heartbeat),
+                                None => heartbeat,
+                            });
+                    }
                 }
             }
             crate::gnmi::SubscriptionMode::TargetDefined => {}
@@ -638,10 +649,15 @@ fn stream_fixture(requests: &[crate::gnmi::SubscribeRequest]) -> Option<StreamFi
     Some(fixture)
 }
 
+#[cfg(test)]
+static SUBSCRIPTION_ELEMS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
 fn subscription_elems(
     list: &crate::gnmi::SubscriptionList,
     subscription: &crate::gnmi::Subscription,
 ) -> Vec<crate::gnmi::PathElem> {
+    #[cfg(test)]
+    SUBSCRIPTION_ELEMS_CALLS.fetch_add(1, Ordering::Relaxed);
     let mut elems = Vec::new();
     if let Some(prefix) = &list.prefix {
         elems.extend(prefix.elem.iter().cloned());
@@ -662,7 +678,7 @@ fn neighbor_targets_peer(elems: &[crate::gnmi::PathElem], peer: IpAddr) -> Optio
     Some(match neighbor.key.get("neighbor-address") {
         None => true,
         Some(address) if address == "*" => true,
-        Some(address) => *address == peer.to_string(),
+        Some(address) => address.parse::<IpAddr>() == Ok(peer),
     })
 }
 
@@ -779,6 +795,17 @@ fn record_drain_response(
     }
 }
 
+fn fixture_stream_error(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::InvalidArgument
+            | tonic::Code::NotFound
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::DataLoss
+            | tonic::Code::Unavailable
+    )
+}
+
 /// Poll the stream until it has no ready item, bounded by
 /// [`MAX_DRAIN_RESPONSES`]. With the clock paused, a zero-duration timeout polls
 /// without waiting on wall-clock time.
@@ -798,11 +825,16 @@ where
                 }
             }
             Ok(Some(Err(err))) => {
+                let code = err.code();
+                assert!(
+                    fixture_stream_error(code),
+                    "unexpected gNMI Subscribe stream error {code:?}: {}",
+                    err.message()
+                );
                 state.saw_err = true;
                 assert!(
                     !err.message().is_empty(),
-                    "stream error status had empty message: {:?}",
-                    err.code()
+                    "stream error status had empty message: {code:?}"
                 );
                 break;
             }
@@ -828,6 +860,15 @@ async fn advance_stream_clock<S>(
     }
 }
 
+/// Restore the fuzz runtime's clock if the subscribe check panics mid-drain.
+struct ResumeTimeOnDrop;
+
+impl Drop for ResumeTimeOnDrop {
+    fn drop(&mut self) {
+        tokio::time::resume();
+    }
+}
+
 /// Drive the real `GnmiService::subscribe_from_stream` handler over a sequence
 /// of decoded `SubscribeRequest` messages and verify refusal codes, determinism,
 /// slot-permit conservation, and post-refusal baseline health.
@@ -840,23 +881,28 @@ fn drain_subscribe_once(
     event_tx: Option<&tokio::sync::broadcast::Sender<Arc<SessionEvent>>>,
 ) -> Result<usize, Status> {
     let owned_requests: Vec<_> = requests.to_vec();
-    let fixture = stream_fixture(requests);
     fuzz_runtime().block_on(async move {
+        let _resume = ResumeTimeOnDrop;
         tokio::time::pause();
-        let outcome = drain_subscribe_inner(service, owned_requests, event_tx, fixture).await;
-        tokio::time::resume();
-        outcome
+        let inbound = tokio_stream::iter(owned_requests.into_iter().map(Ok));
+        drain_subscribe_inner(service, inbound, requests, event_tx).await
     })
 }
 
-async fn drain_subscribe_inner(
+async fn drain_subscribe_inner<S>(
     service: &crate::gnmi_service::GnmiService,
-    owned_requests: Vec<crate::gnmi::SubscribeRequest>,
+    inbound: S,
+    requests: &[crate::gnmi::SubscribeRequest],
     event_tx: Option<&tokio::sync::broadcast::Sender<Arc<SessionEvent>>>,
-    fixture: Option<StreamFixture>,
-) -> Result<usize, Status> {
-    let inbound = tokio_stream::iter(owned_requests.into_iter().map(Ok));
+) -> Result<usize, Status>
+where
+    S: tokio_stream::Stream<Item = Result<crate::gnmi::SubscribeRequest, Status>>
+        + Unpin
+        + Send
+        + 'static,
+{
     let mut stream = service.subscribe_from_stream(inbound).await?;
+    let fixture = stream_fixture(requests);
     let on_change = fixture.as_ref().is_some_and(|fixture| fixture.on_change);
     let mut state = DrainState::default();
     drain_ready(&mut stream, &mut state, on_change).await;
@@ -1096,4 +1142,168 @@ pub fn gnmi_subscribe_sequence(
 
     verify_control_once_probe(&service);
     first
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gnmi::{
+        Path, PathElem, SubscribeRequest, Subscription, SubscriptionList, SubscriptionMode,
+        subscribe_request,
+    };
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn path_elem(name: &str, key: &[(&str, &str)]) -> PathElem {
+        PathElem {
+            name: name.to_string(),
+            key: key
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+
+    fn neighbor_state_path(address: &str) -> Path {
+        Path {
+            #[allow(deprecated)]
+            element: Vec::new(),
+            origin: "openconfig".to_string(),
+            target: String::new(),
+            elem: vec![
+                path_elem("network-instances", &[]),
+                path_elem("network-instance", &[("name", "DEFAULT")]),
+                path_elem("protocols", &[]),
+                path_elem("protocol", &[("identifier", "BGP"), ("name", "BGP")]),
+                path_elem("bgp", &[]),
+                path_elem("neighbors", &[]),
+                path_elem("neighbor", &[("neighbor-address", address)]),
+                path_elem("state", &[]),
+                path_elem("session-state", &[]),
+            ],
+        }
+    }
+
+    fn subscription(path: Path, mode: SubscriptionMode) -> Subscription {
+        Subscription {
+            path: Some(path),
+            mode: mode as i32,
+            sample_interval: 1_000_000_000,
+            suppress_redundant: false,
+            heartbeat_interval: 0,
+        }
+    }
+
+    fn stream_request(subscriptions: Vec<Subscription>) -> SubscribeRequest {
+        SubscribeRequest {
+            request: Some(subscribe_request::Request::Subscribe(SubscriptionList {
+                prefix: None,
+                subscription: subscriptions,
+                qos: None,
+                mode: crate::gnmi::subscription_list::Mode::Stream as i32,
+                allow_aggregation: false,
+                use_models: Vec::new(),
+                encoding: crate::gnmi::Encoding::JsonIetf as i32,
+                updates_only: false,
+            })),
+            extension: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn suppressing_sample_with_heartbeat_requires_heartbeat_update() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut subscription =
+            subscription(neighbor_state_path("192.0.2.10"), SubscriptionMode::Sample);
+        subscription.suppress_redundant = true;
+        subscription.heartbeat_interval = 1_000_000_000;
+        let fixture = stream_fixture(&[stream_request(vec![subscription])]).expect("fixture");
+        assert_eq!(
+            fixture.expected_sample_deadline,
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn noncanonical_neighbor_address_selects_fixture_peer() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let subscription = subscription(
+            neighbor_state_path("2001:0db8::10"),
+            SubscriptionMode::OnChange,
+        );
+        let fixture = stream_fixture(&[stream_request(vec![subscription])]).expect("fixture");
+        assert!(
+            fixture.on_change_targets[1],
+            "the formatted address targets the IPv6 fixture neighbor"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected gNMI Subscribe stream error")]
+    fn internal_stream_error_is_not_a_good_end() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let service =
+            crate::gnmi_service::GnmiService::with_peer_snapshot(65001, "192.0.2.1", || async {
+                Err::<Vec<crate::peer_types::PeerInfo>, Status>(Status::internal(
+                    "planted internal failure",
+                ))
+            });
+        let request = stream_request(vec![subscription(
+            neighbor_state_path("192.0.2.10"),
+            SubscriptionMode::Sample,
+        )]);
+        let _ = drain_subscribe_once(&service, &[request], None);
+    }
+
+    #[test]
+    fn rejected_large_subscription_list_is_not_inspected() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        SUBSCRIPTION_ELEMS_CALLS.store(0, Ordering::Relaxed);
+        let subscriptions = (1..=17)
+            .map(|index| {
+                subscription(
+                    neighbor_state_path(&format!("192.0.2.{index}")),
+                    SubscriptionMode::Sample,
+                )
+            })
+            .collect();
+        let error = gnmi_subscribe_sequence(&[stream_request(subscriptions)], false)
+            .expect_err("more than 16 paths is refused");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            SUBSCRIPTION_ELEMS_CALLS.load(Ordering::Relaxed),
+            0,
+            "a refused request must not be inspected"
+        );
+    }
+
+    #[test]
+    fn absent_neighbor_heartbeat_does_not_require_an_update() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut absent = subscription(
+            neighbor_state_path("203.0.113.9"),
+            SubscriptionMode::OnChange,
+        );
+        absent.heartbeat_interval = 1_000_000_000;
+        let present = subscription(
+            neighbor_state_path("192.0.2.10"),
+            SubscriptionMode::OnChange,
+        );
+        let result = gnmi_subscribe_sequence(&[stream_request(vec![absent, present])], true);
+        assert!(
+            result.is_ok(),
+            "a present neighbor without a heartbeat owes no heartbeat update"
+        );
+    }
 }
