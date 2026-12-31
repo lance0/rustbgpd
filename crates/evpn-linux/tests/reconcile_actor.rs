@@ -2382,10 +2382,29 @@ async fn failed_snapshot_preserves_current_failure_until_a_complete_plan_can_cle
         Some(&1)
     );
 
+    // A skipped pass must not attach the old error to a different bridge.
+    // Returning to the old definition without a plan cannot renew it either.
+    let changed = one_instance_table(instance(100, Some("br200"), "10.0.0.1"));
+    for (generation, table) in [(3, changed.clone()), (4, changed), (5, inst.clone())] {
+        if generation == 4 {
+            h.handle.inject_probe_dump_failure();
+        } else {
+            h.handle.inject_snapshot_dump_failure();
+        }
+        h.intent_tx
+            .send(intent(generation, table, RemoteMacTable::new()))
+            .unwrap();
+        let skipped = wait_for_generation(&mut h, generation).await;
+        let row = &skipped.instance_status[0];
+        assert_eq!(row.current_apply_failure_count, 0);
+        assert_eq!(row.latest_permanent_apply_error, None);
+        assert!(skipped.current_apply_failures.is_empty());
+    }
+
     h.intent_tx
-        .send(intent(3, inst, RemoteMacTable::new()))
+        .send(intent(6, inst, RemoteMacTable::new()))
         .unwrap();
-    let complete = wait_for_generation(&mut h, 3).await;
+    let complete = wait_for_generation(&mut h, 6).await;
     assert!(complete.current_apply_failures.is_empty());
     assert_eq!(complete.instance_status[0].current_apply_failure_count, 0);
     h.shutdown().await;
