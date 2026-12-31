@@ -1,11 +1,14 @@
 //! Entry point of the `api_ingress` fuzz target into the request parsers.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::time::Duration;
 
 use prost::Message;
 use tonic::Status;
 
 use crate::event_service::filters;
+use crate::peer_types::SessionEvent;
 use crate::proto::flow_spec_action::Action;
 use crate::{
     authz_principal, credential_file, injection_service, list_page, neighbor_service,
@@ -546,6 +549,285 @@ pub fn gnmi_set_call(
         .map(tonic::Response::into_inner)
 }
 
+const FIXTURE_PEER_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+const FIXTURE_PEER_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x10));
+const FIXTURE_PEERS: [IpAddr; 2] = [FIXTURE_PEER_V4, FIXTURE_PEER_V6];
+
+/// Upper bound on responses drained from one subscription attempt.
+const MAX_DRAIN_RESPONSES: usize = 64;
+/// Virtual-time horizon for STREAM periodic deadlines and heartbeats.
+const MAX_VIRTUAL_STREAM_TIME: Duration = Duration::from_secs(4);
+/// Virtual-time step used while advancing the paused clock.
+const VIRTUAL_TIME_STEP: Duration = Duration::from_millis(250);
+const FIXTURE_EVENT_TIMESTAMP_UNIX_MS: i64 = 1_000;
+
+#[derive(Default)]
+struct StreamFixture {
+    on_change: bool,
+    sample: bool,
+    /// Earliest requested STREAM periodic deadline (sample or heartbeat).
+    earliest_deadline: Option<Duration>,
+    /// Earliest plain `SAMPLE` tick that renders fixture data within the bound.
+    expected_sample_deadline: Option<Duration>,
+    /// Fixture peers targeted by an `ON_CHANGE` subscription.
+    on_change_targets: [bool; 2],
+}
+
+impl StreamFixture {
+    fn note_deadline(&mut self, deadline: Duration) {
+        self.earliest_deadline = Some(match self.earliest_deadline {
+            Some(existing) => existing.min(deadline),
+            None => deadline,
+        });
+    }
+}
+
+/// Inspect an accepted STREAM request to learn which fixture updates it must
+/// exercise. Returns `None` for non-STREAM or non-Subscribe requests.
+fn stream_fixture(requests: &[crate::gnmi::SubscribeRequest]) -> Option<StreamFixture> {
+    let first = requests.first()?;
+    let Some(crate::gnmi::subscribe_request::Request::Subscribe(list)) = &first.request else {
+        return None;
+    };
+    if crate::gnmi::subscription_list::Mode::try_from(list.mode).ok()?
+        != crate::gnmi::subscription_list::Mode::Stream
+    {
+        return None;
+    }
+    let mut fixture = StreamFixture::default();
+    for subscription in &list.subscription {
+        let Ok(mode) = crate::gnmi::SubscriptionMode::try_from(subscription.mode) else {
+            continue;
+        };
+        match mode {
+            crate::gnmi::SubscriptionMode::OnChange => {
+                fixture.on_change = true;
+                for (targeted, peer) in fixture.on_change_targets.iter_mut().zip(FIXTURE_PEERS) {
+                    if subscription_targets_peer(list, subscription, peer) {
+                        *targeted = true;
+                    }
+                }
+                if subscription.heartbeat_interval != 0 {
+                    fixture.note_deadline(Duration::from_nanos(subscription.heartbeat_interval));
+                }
+            }
+            crate::gnmi::SubscriptionMode::Sample => {
+                fixture.sample = true;
+                let deadline = if subscription.sample_interval != 0 {
+                    Duration::from_nanos(subscription.sample_interval)
+                } else {
+                    Duration::from_secs(1)
+                };
+                fixture.note_deadline(deadline);
+                if subscription.heartbeat_interval != 0 {
+                    fixture.note_deadline(Duration::from_nanos(subscription.heartbeat_interval));
+                }
+                if !subscription.suppress_redundant
+                    && subscription_renders_fixture(list, subscription)
+                {
+                    fixture.expected_sample_deadline =
+                        Some(match fixture.expected_sample_deadline {
+                            Some(existing) => existing.min(deadline),
+                            None => deadline,
+                        });
+                }
+            }
+            crate::gnmi::SubscriptionMode::TargetDefined => {}
+        }
+    }
+    Some(fixture)
+}
+
+fn subscription_elems(
+    list: &crate::gnmi::SubscriptionList,
+    subscription: &crate::gnmi::Subscription,
+) -> Vec<crate::gnmi::PathElem> {
+    let mut elems = Vec::new();
+    if let Some(prefix) = &list.prefix {
+        elems.extend(prefix.elem.iter().cloned());
+    }
+    if let Some(path) = &subscription.path {
+        elems.extend(path.elem.iter().cloned());
+    }
+    elems
+}
+
+fn neighbor_targets_peer(elems: &[crate::gnmi::PathElem], peer: IpAddr) -> Option<bool> {
+    let neighbors_pos = elems.iter().position(|elem| elem.name == "neighbors")?;
+    let tail = &elems[neighbors_pos + 1..];
+    let Some(neighbor) = tail.iter().find(|elem| elem.name == "neighbor") else {
+        // Bare `.../bgp/neighbors` selects every fixture neighbor.
+        return Some(true);
+    };
+    Some(match neighbor.key.get("neighbor-address") {
+        None => true,
+        Some(address) if address == "*" => true,
+        Some(address) => *address == peer.to_string(),
+    })
+}
+
+fn subscription_targets_peer(
+    list: &crate::gnmi::SubscriptionList,
+    subscription: &crate::gnmi::Subscription,
+    peer: IpAddr,
+) -> bool {
+    let elems = subscription_elems(list, subscription);
+    neighbor_targets_peer(&elems, peer).unwrap_or(false)
+}
+
+fn subscription_renders_fixture(
+    list: &crate::gnmi::SubscriptionList,
+    subscription: &crate::gnmi::Subscription,
+) -> bool {
+    let elems = subscription_elems(list, subscription);
+    if elems.iter().any(|elem| elem.name == "global") {
+        return true;
+    }
+    neighbor_targets_peer(&elems, FIXTURE_PEER_V4).unwrap_or(false)
+        || neighbor_targets_peer(&elems, FIXTURE_PEER_V6).unwrap_or(false)
+        || elems
+            .iter()
+            .position(|elem| elem.name == "neighbors")
+            .is_some_and(|pos| pos + 1 == elems.len())
+}
+
+#[derive(Default)]
+struct DrainState {
+    responses: usize,
+    syncs: usize,
+    post_sync_updates: usize,
+    on_change_peers_seen: [bool; 2],
+    saw_err: bool,
+}
+
+fn fixture_session_event(peer: IpAddr, new_state: rustbgpd_fsm::SessionState) -> Arc<SessionEvent> {
+    Arc::new(SessionEvent::Lifecycle(
+        crate::peer_types::SessionLifecycleEvent {
+            event_type: crate::peer_types::SessionLifecycleEventType::StateChanged,
+            peer,
+            peer_label: None,
+            timestamp_unix_ms: FIXTURE_EVENT_TIMESTAMP_UNIX_MS,
+            old_state: Some(rustbgpd_fsm::SessionState::Established),
+            new_state: Some(new_state),
+            session_role: Some("primary".to_string()),
+            reason: "gNMI fixture event".to_string(),
+        },
+    ))
+}
+
+fn fixture_peer_of_update(update: &crate::gnmi::Update) -> Option<usize> {
+    let path = update.path.as_ref()?;
+    if path
+        .elem
+        .last()
+        .is_none_or(|elem| elem.name != "session-state")
+    {
+        return None;
+    }
+    let neighbor = path.elem.iter().find(|elem| elem.name == "neighbor")?;
+    let address = neighbor.key.get("neighbor-address")?;
+    FIXTURE_PEERS
+        .iter()
+        .position(|peer| *address == peer.to_string())
+}
+
+fn record_drain_response(
+    response: crate::gnmi::SubscribeResponse,
+    state: &mut DrainState,
+    on_change: bool,
+) {
+    state.responses += 1;
+    match response.response {
+        Some(crate::gnmi::subscribe_response::Response::SyncResponse(true)) => {
+            state.syncs += 1;
+        }
+        Some(crate::gnmi::subscribe_response::Response::SyncResponse(false)) => {}
+        #[allow(deprecated)]
+        Some(crate::gnmi::subscribe_response::Response::Error(error)) => {
+            panic!("SubscribeResponse carried the deprecated error variant: {error:?}");
+        }
+        Some(crate::gnmi::subscribe_response::Response::Update(notification)) => {
+            assert!(
+                !notification.update.is_empty() || !notification.delete.is_empty(),
+                "Subscribe Update notification carried neither updates nor deletes"
+            );
+            for update in &notification.update {
+                assert!(
+                    update.path.is_some(),
+                    "Subscribe Update was missing its path"
+                );
+                assert!(
+                    update.val.is_some(),
+                    "Subscribe Update was missing its value"
+                );
+                if on_change {
+                    let peer = fixture_peer_of_update(update).unwrap_or_else(|| {
+                        panic!("ON_CHANGE update did not target a fixture session-state leaf: {update:?}")
+                    });
+                    state.on_change_peers_seen[peer] = true;
+                }
+            }
+            for path in &notification.delete {
+                assert!(
+                    !path.elem.is_empty(),
+                    "Subscribe Delete was missing its path"
+                );
+            }
+            state.post_sync_updates += 1;
+        }
+        None => panic!("SubscribeResponse was missing its payload"),
+    }
+}
+
+/// Poll the stream until it has no ready item, bounded by
+/// [`MAX_DRAIN_RESPONSES`]. With the clock paused, a zero-duration timeout polls
+/// without waiting on wall-clock time.
+async fn drain_ready<S>(stream: &mut S, state: &mut DrainState, on_change: bool)
+where
+    S: tokio_stream::Stream<Item = Result<crate::gnmi::SubscribeResponse, tonic::Status>> + Unpin,
+{
+    use tokio_stream::StreamExt as _;
+
+    for _ in 0..MAX_DRAIN_RESPONSES {
+        tokio::task::yield_now().await;
+        match tokio::time::timeout(Duration::ZERO, stream.next()).await {
+            Ok(Some(Ok(response))) => {
+                record_drain_response(response, state, on_change);
+                if state.responses >= MAX_DRAIN_RESPONSES {
+                    break;
+                }
+            }
+            Ok(Some(Err(err))) => {
+                state.saw_err = true;
+                assert!(
+                    !err.message().is_empty(),
+                    "stream error status had empty message: {:?}",
+                    err.code()
+                );
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
+async fn advance_stream_clock<S>(
+    stream: &mut S,
+    state: &mut DrainState,
+    on_change: bool,
+    horizon: Duration,
+) where
+    S: tokio_stream::Stream<Item = Result<crate::gnmi::SubscribeResponse, tonic::Status>> + Unpin,
+{
+    let mut elapsed = Duration::ZERO;
+    while elapsed < horizon && !state.saw_err {
+        let step = VIRTUAL_TIME_STEP.min(horizon.saturating_sub(elapsed));
+        tokio::time::sleep(step).await;
+        elapsed += step;
+        drain_ready(stream, state, on_change).await;
+    }
+}
+
 /// Drive the real `GnmiService::subscribe_from_stream` handler over a sequence
 /// of decoded `SubscribeRequest` messages and verify refusal codes, determinism,
 /// slot-permit conservation, and post-refusal baseline health.
@@ -555,54 +837,97 @@ pub fn gnmi_set_call(
 fn drain_subscribe_once(
     service: &crate::gnmi_service::GnmiService,
     requests: &[crate::gnmi::SubscribeRequest],
-    is_once: bool,
+    event_tx: Option<&tokio::sync::broadcast::Sender<Arc<SessionEvent>>>,
 ) -> Result<usize, Status> {
-    use tokio_stream::StreamExt as _;
-
     let owned_requests: Vec<_> = requests.to_vec();
+    let fixture = stream_fixture(requests);
     fuzz_runtime().block_on(async move {
-        let inbound = tokio_stream::iter(owned_requests.into_iter().map(Ok));
-        let mut stream = service.subscribe_from_stream(inbound).await?;
-        let mut count = 0usize;
-        let mut saw_sync = false;
-        let mut saw_err = false;
-        for _ in 0..32 {
-            match tokio::time::timeout(std::time::Duration::from_millis(5), stream.next()).await {
-                Ok(Some(Ok(resp))) => {
-                    count += 1;
-                    if matches!(
-                        resp.response,
-                        Some(crate::gnmi::subscribe_response::Response::SyncResponse(
-                            true
-                        ))
-                    ) {
-                        saw_sync = true;
+        tokio::time::pause();
+        let outcome = drain_subscribe_inner(service, owned_requests, event_tx, fixture).await;
+        tokio::time::resume();
+        outcome
+    })
+}
+
+async fn drain_subscribe_inner(
+    service: &crate::gnmi_service::GnmiService,
+    owned_requests: Vec<crate::gnmi::SubscribeRequest>,
+    event_tx: Option<&tokio::sync::broadcast::Sender<Arc<SessionEvent>>>,
+    fixture: Option<StreamFixture>,
+) -> Result<usize, Status> {
+    let inbound = tokio_stream::iter(owned_requests.into_iter().map(Ok));
+    let mut stream = service.subscribe_from_stream(inbound).await?;
+    let on_change = fixture.as_ref().is_some_and(|fixture| fixture.on_change);
+    let mut state = DrainState::default();
+    drain_ready(&mut stream, &mut state, on_change).await;
+
+    if let Some(fixture) = &fixture
+        && !state.saw_err
+        && state.syncs > 0
+    {
+        state.post_sync_updates = 0;
+        state.on_change_peers_seen = [false; 2];
+        if fixture.on_change {
+            if let Some(tx) = event_tx {
+                for peer in FIXTURE_PEERS {
+                    let _ = tx.send(fixture_session_event(
+                        peer,
+                        rustbgpd_fsm::SessionState::Idle,
+                    ));
+                }
+                drain_ready(&mut stream, &mut state, true).await;
+                for (index, targeted) in fixture.on_change_targets.iter().enumerate() {
+                    if *targeted {
+                        assert!(
+                            state.on_change_peers_seen[index],
+                            "accepted ON_CHANGE stream missed the fixture session event for {}",
+                            FIXTURE_PEERS[index]
+                        );
                     }
                 }
-                Ok(Some(Err(err))) => {
-                    saw_err = true;
+            }
+            if let Some(earliest) = fixture.earliest_deadline
+                && earliest <= MAX_VIRTUAL_STREAM_TIME
+            {
+                let before = state.post_sync_updates;
+                let horizon = earliest.saturating_mul(2).min(MAX_VIRTUAL_STREAM_TIME);
+                advance_stream_clock(&mut stream, &mut state, true, horizon).await;
+                if fixture.on_change_targets.iter().any(|targeted| *targeted) && !state.saw_err {
                     assert!(
-                        !err.message().is_empty(),
-                        "stream error status had empty message: {:?}",
-                        err.code()
+                        state.post_sync_updates > before,
+                        "accepted ON_CHANGE stream produced no heartbeat update within {horizon:?}"
                     );
-                    break;
                 }
-                Ok(None) | Err(_) => break,
+            }
+        } else if fixture.sample
+            && let Some(earliest) = fixture.earliest_deadline
+            && earliest <= MAX_VIRTUAL_STREAM_TIME
+        {
+            let horizon = earliest.saturating_mul(2).min(MAX_VIRTUAL_STREAM_TIME);
+            advance_stream_clock(&mut stream, &mut state, false, horizon).await;
+            if let Some(guaranteed) = fixture.expected_sample_deadline
+                && guaranteed <= horizon
+                && !state.saw_err
+            {
+                assert!(
+                    state.post_sync_updates > 0,
+                    "accepted SAMPLE stream produced no update within {horizon:?}"
+                );
             }
         }
-        drop(stream);
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        if is_once && !saw_err {
-            assert!(
-                saw_sync,
-                "accepted ONCE subscribe ended without sync_response"
-            );
-        }
-        Ok(count)
-    })
+    }
+
+    drop(stream);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    if !state.saw_err {
+        assert!(
+            state.syncs > 0,
+            "accepted Subscribe ended without sync_response"
+        );
+    }
+    Ok(state.responses)
 }
 
 fn verify_control_once_probe(service: &crate::gnmi_service::GnmiService) {
@@ -714,15 +1039,11 @@ pub fn gnmi_subscribe_sequence(
 ) -> Result<usize, Status> {
     let peers = vec![
         fuzz_peer_info(
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            FIXTURE_PEER_V4,
             65002,
             rustbgpd_fsm::SessionState::Established,
         ),
-        fuzz_peer_info(
-            IpAddr::V6("2001:db8::10".parse().expect("valid IPv6")),
-            65003,
-            rustbgpd_fsm::SessionState::Active,
-        ),
+        fuzz_peer_info(FIXTURE_PEER_V6, 65003, rustbgpd_fsm::SessionState::Active),
     ];
     let (event_tx, _event_rx) = tokio::sync::broadcast::channel(8);
     let mut service =
@@ -738,15 +1059,8 @@ pub fn gnmi_subscribe_sequence(
         });
     }
 
-    let is_once = requests.first().is_some_and(|req| {
-        matches!(
-            &req.request,
-            Some(crate::gnmi::subscribe_request::Request::Subscribe(list))
-                if list.mode == crate::gnmi::subscription_list::Mode::Once as i32
-        )
-    });
-
-    let first = drain_subscribe_once(&service, requests, is_once);
+    let fixture_events = with_on_change.then_some(&event_tx);
+    let first = drain_subscribe_once(&service, requests, fixture_events);
 
     // Wait briefly if a spawned task is still unwinding its permit drop.
     fuzz_runtime().block_on(async {
@@ -771,7 +1085,7 @@ pub fn gnmi_subscribe_sequence(
     );
 
     if let Err(err) = &first {
-        let second = drain_subscribe_once(&service, requests, is_once)
+        let second = drain_subscribe_once(&service, requests, fixture_events)
             .expect_err("refused Subscribe succeeded on replay");
         assert_eq!(
             (err.code(), err.message()),

@@ -1,4 +1,4 @@
 {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "rbgp_list_session_events", "arguments": {"limit": 0}}}
 {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "rbgp_list_route_events", "arguments": {"limit": 10, "prefix": "192.0.2.0"}}}
-{"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "rbgp_test_policy", "arguments": {"policy_name": "p", "limit": 0}}}
+{"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "rbgp_test_policy", "arguments": {"rpol_source": "policy empty", "policy": "empty", "direction": "import", "limit": 0}}}
 {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "rbgp_explain_evpn_route", "arguments": {"rd": "65001:1", "key": {"route_type": "ead_per_es", "esi": "00:01:02:03:04:05:06:07:08:09"}}}}

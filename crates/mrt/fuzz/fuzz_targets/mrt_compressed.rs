@@ -28,6 +28,9 @@ use rustbgpd_mrt::{MessageReader, ReadError, RecordedEvent, SnapshotReader};
 
 const MAX_INPUT_BYTES: usize = 65_536;
 const MAX_RAW_MESSAGE_RECORDS: usize = 4_096;
+/// Cap decoded (post-gunzip) bytes so a small gzip input cannot make one
+/// `next_message` call walk millions of irrelevant records.
+const MAX_DECODED_MESSAGE_BYTES: u64 = 256 * 1024;
 
 fn check_raw_decompression(payload: &[u8], cap: u64) {
     let is_gzip = payload.len() >= 2 && payload[..2] == [0x1f, 0x8b];
@@ -133,7 +136,9 @@ fn drain_messages(
     bytes: Vec<u8>,
     max_records: usize,
 ) -> (Vec<RecordedRow>, u64, u64, Option<String>) {
-    let Ok(mut reader) = MessageReader::from_buf_read(Cursor::new(bytes)) else {
+    let Ok(mut reader) =
+        MessageReader::from_buf_read(Cursor::new(bytes), MAX_DECODED_MESSAGE_BYTES)
+    else {
         return (Vec::new(), 0, 0, Some("open failed".to_string()));
     };
     let mut rows = Vec::new();

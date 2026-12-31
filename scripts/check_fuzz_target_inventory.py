@@ -482,7 +482,7 @@ EXPECTED_SEED_SHA256 = {
     "crates/cli/fuzz/seeds/mcp_jsonrpc/batch_and_malformed": "d81f1452ad94711e2761eaea955f42e209beeed5314bbacd11b19306d9126aa6",
     "crates/cli/fuzz/seeds/mcp_jsonrpc/oversized_line_recovery": "16dbc37954b2b051dfcfd818ca993e3dc0e2b947dec56d92d0eff3d39e228955",
     "crates/cli/fuzz/seeds/mcp_jsonrpc/raw_handshake_and_list": "1f0489fb09ee94b9ec053e0e50fe05056aeaa462d2f923b5057e346b25301d93",
-    "crates/cli/fuzz/seeds/mcp_jsonrpc/tool_calls_invalid_limits": "2dd4a45a5597cea7fb86aaccae1c29cc5c9a42811c117db1c04abce408f1bafd",
+    "crates/cli/fuzz/seeds/mcp_jsonrpc/tool_calls_invalid_limits": "b9c3ae25b1c0bd88021146933ed618c457b5b4b42bb715a6e3d3b8c2747c0a15",
     "crates/cli/fuzz/seeds/mcp_jsonrpc/tools_list_post_init": "d325529feab69ce5be1a4c33454d94a1b1575ae3ca904c39447d4a96d10267d9",
     "crates/cli/fuzz/seeds/commit_confirm_and_receipts/activation_receipt_valid": "bb063edfedbca64a2a0774a1ab7574620adeae764fcb80c0302918cc1c21dd3d",
     "crates/cli/fuzz/seeds/commit_confirm_and_receipts/lifecycle_fence_receipt": "fa922eaf2988702cf936c789f205c7f846881975c6196208fad65d331a806a84",
@@ -508,6 +508,17 @@ EXPECTED_SEED_SHA256 = {
     "crates/evpn/fuzz/seeds/parse_rt/extended_community": "364bb83ab93658b43846949c2fb9d7ccc8405741a1c54e3949426f7f2939fd22",
     "crates/evpn/fuzz/seeds/parse_rt/mac": "c1582e87c802221899199e286ead9a7ed13eb3b5e3827be6cc149fb82a9e04f7",
     "crates/evpn/fuzz/seeds/parse_rt/route_target_text": "32d1dcb763d1b36497a4993e088047e25be3dedb9068ec718a531f397bd2372d",
+    "crates/mrt/fuzz/seeds/mrt_compressed/gzip_bomb_over_cap": "e22784e346035ea0b6a606620b3328b67defc58bccfcff9d4aa3123f222ce12c",
+    "crates/mrt/fuzz/seeds/mrt_compressed/messages_multimember": "5ba22ad742bcaf8979185ae26c979bf08dd667e2ee3922eae11418451fa36f28",
+    "crates/mrt/fuzz/seeds/mrt_compressed/messages_raw_multigz": "530746885383e3fbaebb7279abb1211402d037f7024a55c4a9a40cffe11117c1",
+    "crates/mrt/fuzz/seeds/mrt_compressed/snapshot_bzip2": "394afde74f71ac0dbb580a88e9ea05b6bdb583ae890cfb64b608af40e2e140aa",
+    "crates/mrt/fuzz/seeds/mrt_compressed/snapshot_gzip": "0aba807f1d626f9c358a4fd105aa8ca2b0595d920a97489e7e4b6cda7d37b48c",
+    "crates/mrt/fuzz/seeds/mrt_compressed/snapshot_roundtrip": "995cd38353c65b1f5b619e1bddc3185430c39303a51728d2b7488da787c65428",
+    "crates/mrt/fuzz/seeds/snapshot_reader_drain/bgp4mp-bird-2.19.mrt": "af8f48a3402b39a969feb53ea3219b3728f07e5bd21bff62aadc583272ee3731",
+    "crates/mrt/fuzz/seeds/snapshot_reader_drain/bgp4mp-refresh-markers.mrt": "b6d7db80fb810157449831045043beb80b8f16b43daca5ae315782ea9a82fa47",
+    "crates/mrt/fuzz/seeds/snapshot_reader_drain/ordinary-peer-snapshot.mrt": "30c22540ebcfbb09dcfb22a1646057067947a4bc584d9c6fbf9c3c9415b10b17",
+    "crates/mrt/fuzz/seeds/warm_bundle_manifest/canonical-identity-pit.mrt": "39fa01a977d96691f92bd5f9e61aa1978aa2d38c4c3c605475e9402839940b3e",
+    "crates/mrt/fuzz/seeds/warm_bundle_manifest/canonical-v2.json": "c6c0d2aeccfbdaba0116876c40630e5f9b5367cbb1a2cb2d49111e4e946a9534",
 }
 
 
@@ -1025,6 +1036,7 @@ def repository_seed_contents() -> dict[str, bytes]:
         },
         "crates/evpn/fuzz/seeds": {"parse_rt"},
         "crates/fsm/fuzz/seeds": {"open_negotiation"},
+        "crates/mrt/fuzz/seeds": set(EXPECTED_TARGETS["crates/mrt"]),
         "crates/rpki/fuzz/seeds": {"decode_rtr_pdu", "rtr_transaction"},
         "crates/wire/fuzz/seeds": set(EXPECTED_TARGETS["crates/wire"]),
     }

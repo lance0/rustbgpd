@@ -48,7 +48,7 @@ zeroize.workspace = true
 rustix.workspace = true
 
 [features]
-fuzz-support = []
+fuzz-support = ["tokio/test-util"]
 
 [build-dependencies]
 tonic-prost-build.workspace = true

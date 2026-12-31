@@ -548,6 +548,44 @@ class FuzzTargetInventoryTests(unittest.TestCase):
                 ):
                     inventory.validate_seed_corpus(mutated)
 
+    def test_mrt_seed_corpus_is_enrolled_and_rejects_omission_or_corruption(
+        self,
+    ) -> None:
+        contents = inventory.repository_seed_contents()
+        mrt_paths = sorted(
+            path for path in contents if path.startswith("crates/mrt/fuzz/seeds/")
+        )
+        self.assertTrue(mrt_paths)
+        self.assertEqual(
+            {Path(path).parts[-2] for path in mrt_paths},
+            set(inventory.EXPECTED_TARGETS["crates/mrt"]),
+        )
+        for path in mrt_paths:
+            dropped = dict(contents)
+            del dropped[path]
+            with self.subTest(path=path, mutation="omitted"):
+                with self.assertRaisesRegex(
+                    inventory.InventoryError, "tracked seed paths differ"
+                ):
+                    inventory.validate_seed_corpus(dropped)
+            corrupted = dict(contents)
+            corrupted[path] = contents[path] + b"changed"
+            with self.subTest(path=path, mutation="corrupted"):
+                with self.assertRaisesRegex(
+                    inventory.InventoryError, "bytes differ|digest differs"
+                ):
+                    inventory.validate_seed_corpus(corrupted)
+        all_compressed_dropped = {
+            path: data
+            for path, data in contents.items()
+            if not path.startswith("crates/mrt/fuzz/seeds/mrt_compressed/")
+        }
+        with self.subTest(mutation="mrt_compressed removed"):
+            with self.assertRaisesRegex(
+                inventory.InventoryError, "tracked seed paths differ"
+            ):
+                inventory.validate_seed_corpus(all_compressed_dropped)
+
     def test_unexpected_tracked_seed_is_rejected(self) -> None:
         mutated = inventory.repository_seed_contents()
         mutated["crates/wire/fuzz/seeds/decode_message/unreviewed"] = b"extra"
