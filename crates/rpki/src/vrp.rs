@@ -20,6 +20,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use rustbgpd_wire::{Prefix, RpkiValidation};
 use smallvec::SmallVec;
 
+mod vrp_list;
+pub use vrp_list::{VRP_LIST_SCAN_BUDGET, VrpListMatch, VrpListPage};
+
 /// One authorization within a `(prefix_len, network)` group: an origin ASN and
 /// the maximum prefix length it may announce.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,8 +244,8 @@ fn mask_v6(addr: Ipv6Addr, len: u8) -> u128 {
 /// (the source for the `rpki_vrp_count` metric), taken before host-bit masking
 /// and duplicate-origin compression; they are tracked separately from the
 /// index, which compresses duplicate authorizations.
-#[derive(PartialEq, Eq)]
 pub struct VrpTable {
+    version: u64,
     v4_count: usize,
     v6_count: usize,
     v4: Vec<Vec<VrpGroup<u32>>>,
@@ -369,6 +372,7 @@ impl VrpTable {
         entries.sort();
         entries.dedup();
 
+        let version = vrp_list::next_table_version();
         let mut v4_items: Vec<(u8, u32, u32, u8)> = Vec::new();
         let mut v6_items: Vec<(u8, u128, u32, u8)> = Vec::new();
         for e in entries {
@@ -402,6 +406,7 @@ impl VrpTable {
         let v4_lengths = build_lengths(&v4);
         let v6_lengths = build_lengths(&v6);
         Self {
+            version,
             v4_count,
             v6_count,
             v4,
@@ -648,6 +653,7 @@ impl std::fmt::Debug for VrpTable {
         f.debug_struct("VrpTable")
             .field("v4_count", &self.v4_count)
             .field("v6_count", &self.v6_count)
+            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
@@ -1649,6 +1655,7 @@ mod tests {
 
     fn unindexed_reference(table: &VrpTable) -> VrpTable {
         VrpTable {
+            version: table.version,
             v4_count: table.v4_count,
             v6_count: table.v6_count,
             v4: table.v4.clone(),

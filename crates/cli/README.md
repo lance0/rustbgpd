@@ -315,6 +315,8 @@ rbgp neighbor-set set <name> --from-file set.json
 rbgp bfd
 rbgp bfd show <addr>
 rbgp rpki validate 192.0.2.0/24 64496       # complete verdict + bounded covering VRPs
+rbgp rpki list                               # paged effective VRP table
+rbgp rpki list 192.0.2.0/24 --below --origin-asn 64496
 rbgp rpki aspa 64496                     # merged providers, presence and truncation
 rbgp rpki verify-path --role peer --neighbor-asn 64496 "64496 64497"
 rbgp rpki caches                             # configured caches + accepted RTR epochs
@@ -401,6 +403,18 @@ cache is configured; an authoritative empty snapshot returns `not_found`. JSON
 reports the canonical prefix, origin ASN, typed validation, `complete`, exact
 `omitted`, and up to 256 effective covering VRPs. AS0 VRPs remain visible but
 never authorize the queried route.
+
+`rpki list [PREFIX] [--below] [--origin-asn N]` walks every page of the current
+effective VRP table and prints rows ordered IPv4 before IPv6, then prefix
+address, prefix length, origin ASN, and max length. Without a filter it lists
+the whole table; `PREFIX` selects VRPs covering it, and `--below` selects
+equals or more specifics. `--origin-asn` accepts AS0 as a real filter value.
+Text prints a `Prefix` / `MaxLength` / `Origin ASN` table (or `VRPs: none`);
+`--json` prints `{"vrps":[{"prefix":"CIDR","max_length":N,"origin_asn":N}]}`.
+It needs the daemon's authoritative VRP table and reports the missing snapshot
+instead of an empty list. If the table changes during the walk the daemon
+returns `ABORTED`, and the CLI reports that the table changed and says to start
+again.
 
 `dynamic-neighbor add` requires its peer group to exist first. The
 [Quickstart operating example](../../docs/tutorials/quickstart.md#5-operate) creates the
@@ -1143,7 +1157,7 @@ inventory is:
 
 | Views | Projection checks |
 | --- | --- |
-| Global, health, BFD, RPKI validation and caches | Curated status fields, unknown enum values, presence and bounded-result metadata |
+| Global, health, BFD, RPKI validation, listing and caches | Curated status fields, unknown enum values, presence and bounded-result metadata |
 | Neighbor list, detail and update-group comparison | Configured and effective state, negotiated session, authentication, capacity, dynamic provenance and comparison reasons |
 | Peer groups, neighbor sets, dynamic ranges and FIB tables | Definitions and list summaries, explicit false/zero, absent optional values and runtime availability |
 | Policy list, detail, chains, test, statistics and import explain | Nested statements/modifications, counters, decisions, scoped peer identity and conditional omissions |

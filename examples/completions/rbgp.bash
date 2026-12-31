@@ -1018,6 +1018,9 @@ _rbgp() {
             rbgp__subcmd__help__subcmd__rpki,caches)
                 cmd="rbgp__subcmd__help__subcmd__rpki__subcmd__caches"
                 ;;
+            rbgp__subcmd__help__subcmd__rpki,list)
+                cmd="rbgp__subcmd__help__subcmd__rpki__subcmd__list"
+                ;;
             rbgp__subcmd__help__subcmd__rpki,validate)
                 cmd="rbgp__subcmd__help__subcmd__rpki__subcmd__validate"
                 ;;
@@ -1459,6 +1462,9 @@ _rbgp() {
             rbgp__subcmd__rpki,help)
                 cmd="rbgp__subcmd__rpki__subcmd__help"
                 ;;
+            rbgp__subcmd__rpki,list)
+                cmd="rbgp__subcmd__rpki__subcmd__list"
+                ;;
             rbgp__subcmd__rpki,validate)
                 cmd="rbgp__subcmd__rpki__subcmd__validate"
                 ;;
@@ -1473,6 +1479,9 @@ _rbgp() {
                 ;;
             rbgp__subcmd__rpki__subcmd__help,help)
                 cmd="rbgp__subcmd__rpki__subcmd__help__subcmd__help"
+                ;;
+            rbgp__subcmd__rpki__subcmd__help,list)
+                cmd="rbgp__subcmd__rpki__subcmd__help__subcmd__list"
                 ;;
             rbgp__subcmd__rpki__subcmd__help,validate)
                 cmd="rbgp__subcmd__rpki__subcmd__help__subcmd__validate"
@@ -9242,7 +9251,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__help__subcmd__rpki)
-            opts="aspa verify-path caches validate"
+            opts="aspa verify-path caches list validate"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9270,6 +9279,20 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__help__subcmd__rpki__subcmd__caches)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__help__subcmd__rpki__subcmd__list)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -14307,7 +14330,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rpki)
-            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help aspa verify-path caches validate help"
+            opts="-s -j -h --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help aspa verify-path caches list validate help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14445,7 +14468,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rpki__subcmd__help)
-            opts="aspa verify-path caches validate help"
+            opts="aspa verify-path caches list validate help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14500,6 +14523,20 @@ _rbgp() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        rbgp__subcmd__rpki__subcmd__help__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         rbgp__subcmd__rpki__subcmd__help__subcmd__validate)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -14521,6 +14558,56 @@ _rbgp() {
                 return 0
             fi
             case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__rpki__subcmd__list)
+            opts="-s -j -h --below --origin-asn --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --origin-asn)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --addr)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -s)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --token-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-ca)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-cert)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-key)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-server-name)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --json-version)
+                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

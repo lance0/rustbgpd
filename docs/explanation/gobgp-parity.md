@@ -137,7 +137,7 @@ releases rather than carried forward from older measurements.
 | VRF management | Yes | No | |
 | Policy CRUD via API | Yes | Yes | Named policy definition CRUD plus global/per-neighbor chain assignment |
 | Import-policy explain | No | Yes (opt-in) | `ExplainImportPolicy` RPC + `rbgp policy explain --direction import` — per-prefix PERMIT/DENY/WITHDRAWN/EVICTED/STALE/NOT_SEEN decision trace at the transport eval site, IPv4/IPv6 unicast (ADR-0073). Off unless `[policy.explain] enabled = true`; the decision cache is per session |
-| RPKI management | Yes | Partial | `RpkiService` `ListCaches` (cache status and accepted epoch), `ValidateRouteOrigin`, `LookupAspa`, and `VerifyAsPath`, plus metrics; caches are config-file only, no gRPC RPKI CRUD |
+| RPKI management | Yes | Partial | `RpkiService` `ListCaches` (cache status and accepted epoch), `ListVrps`, `ValidateRouteOrigin`, `LookupAspa`, and `VerifyAsPath`, plus metrics; caches are config-file only, no gRPC RPKI CRUD |
 | BMP management | Yes | Partial | Collectors are config-file only, no runtime gRPC add/remove; experimental `ReplayOutbound` (`rbgp neighbor PEER replay-out`) re-announces one peer's unicast routes and re-baselines eligible `rib_out_post` collectors for that peer |
 | MRT control | Yes | Yes | `TriggerMrtDump` RPC |
 | Zebra/FRR integration | Yes | No | |

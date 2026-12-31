@@ -136,7 +136,7 @@ code 1. Set the channel's default authority to a host name:
 | `PeerGroupService` | `ListPeerGroups`, `GetPeerGroup`, `SetPeerGroup`, `DeletePeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | Peer-group CRUD and neighbor membership assignment |
 | `RibService` | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `SetFibTable`, `DeleteFibTable`, `ListRouteEvents` | Query-only RIB route surfaces (incl. EVPN, BGP-LS, VPNv4/v6, RT-Constrain, and labeled-unicast), the RFC 9107 ORR / BGP-LS topology read surface (`ListOrrTopologyNodes` / `ListOrrTopologyLinks` / `ListOrrStatus`), BLACKHOLE discard status, paginated FIB status, runtime FIB-table CRUD, exact explain plus outside-v1 global LPM, and recent route-event history; live route streaming is owned by `EventService.WatchEvents` |
 | `BfdService` | `GetBfdSessions` | BFD session inspection (single-hop and multihop) for configured static neighbors, interface-only bindings and dynamic-range sessions |
-| `RpkiService` | `ValidateRouteOrigin`, `ListCaches`, `LookupAspa`, `VerifyAsPath` | Bounded point validation and configured RTR-cache accepted-epoch inventory, plus the outside-v1 ASPA diagnostics: a bounded merged-provider lookup for one customer ASN and a literal AS_PATH verification with an explicit local role and neighbor ASN |
+| `RpkiService` | `ValidateRouteOrigin`, `ListCaches`, `ListVrps`, `LookupAspa`, `VerifyAsPath` | Bounded point validation, configured RTR-cache accepted-epoch inventory, and paged effective VRP table listing, plus the outside-v1 ASPA diagnostics: a bounded merged-provider lookup for one customer ASN and a literal AS_PATH verification with an explicit local role and neighbor ASN |
 | `EventService` | `WatchEvents`, `ListEvpnEvents`, `ListSessionEvents`, `ListPolicyEvents` | Unified live stream for route, session lifecycle, BGP NOTIFICATION metadata, policy mutation, EVPN route events, BFD session events, and FIB / BLACKHOLE dataplane status-row summary events, with `stream_lagged` warnings for bounded-source backpressure; plus bounded after-the-fact EVPN, session-lifecycle, and policy-mutation history. Per-MAC EVPN dataplane categories remain follow-up work |
 | `InjectionService` | `AddPath`, `DeletePath`, `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `ListInjectionLeases`, `ListLeasedKeys`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` | Programmatic route, FlowSpec, and EVPN injection, with optional owner leases, guarded FlowSpec mutations and a controller replay-complete signal |
 | `ControlService` | `CheckLiveness`, `GetHealth`, `GetMetrics`, `Shutdown`, `PrepareRestart`, `TriggerMrtDump` | Health, metrics, lifecycle, MRT dumps |
@@ -164,7 +164,7 @@ tier.
 | `PeerGroupService` | — | `ListPeerGroups`, `GetPeerGroup` | `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | `SetPeerGroup`, `DeletePeerGroup` |
 | `RibService` | — | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `ListRouteEvents`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus` | `SetFibTable`, `DeleteFibTable` | — |
 | `BfdService` | — | `GetBfdSessions` | — | — |
-| `RpkiService` | — | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath`, `ListCaches` | — | — |
+| `RpkiService` | — | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath`, `ListCaches`, `ListVrps` | — | — |
 | `EventService` | — | `WatchEvents`, `ListEvpnEvents`, `ListSessionEvents`, `ListPolicyEvents` | — | — |
 | `InjectionService` | — | `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions`, `ListInjectionLeases`, `ListLeasedKeys` | — | `AddPath`, `DeletePath`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` |
 | `ControlService` | `CheckLiveness` | `GetHealth`, `GetMetrics` | — | `Shutdown`, `PrepareRestart`, `TriggerMrtDump` |
@@ -357,7 +357,7 @@ for `grpc_authz` logs and the related Prometheus metrics live in
 | `EventService` | All RPCs | None |
 | `EvpnService` | `GetEvpnRuntime`, `ListEvpnInstances`, `ListEvpnNexthops`, `ListEthernetSegments`, `ListIpVrfs`, `ListManagedNetdevs`, `GetIpVrf`, `ListDuplicateMacQuarantines` | `ClearDuplicateMacQuarantine`, `SetEthernetSegmentDrain`, `ApplyEvpnRuntime` |
 | `BfdService` | `GetBfdSessions` | None |
-| `RpkiService` | `ValidateRouteOrigin`, `ListCaches`, `LookupAspa`, `VerifyAsPath` | None |
+| `RpkiService` | `ValidateRouteOrigin`, `ListCaches`, `ListVrps`, `LookupAspa`, `VerifyAsPath` | None |
 | `gnmi.gNMI` | `Capabilities`, `Get`, `Subscribe` | `Set` (operator-only; transaction-backed OpenConfig subset — static numbered-neighbor `neighbor-address`/`peer-as`/`description`/`peer-group` create/update/delete, peer-group catalog entries, dynamic-neighbor prefixes, and the commit-confirmed extension via ADR-0076; unsupported paths return `UNIMPLEMENTED`) |
 | `InjectionService` | `ListInjectionLeases`, `ListLeasedKeys`, `ListPathExportDispositions`, `BatchListPathExportDispositions`, `ListFlowSpecExportDispositions`, `BatchListFlowSpecExportDispositions` | `AddPath`, `DeletePath`, `AddFlowSpec`, `DeleteFlowSpec`, `AddLeasedPath`, `AddLeasedFlowSpec`, `RenewLease`, `IssueMutationWindow`, `AddGuardedFlowSpec`, `DeleteGuardedFlowSpec`, `RenewGuardedLease`, `MarkReplayComplete`, `AddEvpnRoute`, `DeleteEvpnRoute` |
 | `ControlService` | `CheckLiveness`, `GetHealth`, `GetMetrics` | `Shutdown`, `PrepareRestart`, `TriggerMrtDump` |
@@ -7083,8 +7083,8 @@ RPC.
 
 | Answer | Methods | When, and what to do |
 |--------|---------|----------------------|
-| `UNAVAILABLE` | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath` | No cache has delivered the needed table yet. Retry with backoff. |
-| `FAILED_PRECONDITION` | `ValidateRouteOrigin`, `LookupAspa`, `VerifyAsPath` | No cache is configured. |
+| `UNAVAILABLE` | `ValidateRouteOrigin`, `ListVrps`, `LookupAspa`, `VerifyAsPath` | No cache has delivered the needed table yet. Retry with backoff. |
+| `FAILED_PRECONDITION` | `ValidateRouteOrigin`, `ListVrps`, `LookupAspa`, `VerifyAsPath` | No cache is configured. |
 
 `ValidateRouteOrigin` is a `sensitive_read`, outside-v1 diagnostic over the
 latest authoritative `VrpTable`. It accepts a bare IP address, an explicitly
@@ -7132,6 +7132,36 @@ rbgp rpki caches
 
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{}' localhost:50051 rustbgpd.v1.RpkiService/ListCaches
+```
+
+`ListVrps` is a `sensitive_read`, outside-v1 listing over the latest
+authoritative `VrpTable`. Each row is an effective duplicate-collapsed VRP:
+canonical network `prefix`, `prefix_length`, `max_length`, and `origin_asn`
+(AS0 is preserved). Rows are ordered IPv4 before IPv6, then prefix address,
+prefix length, origin ASN, and max length. Without a filter it pages the whole
+table; a `prefix` filter selects VRPs covering that prefix, or, with `below`
+true, entries equal to or more specific than it. `origin_asn` may be combined
+with either and uses presence so AS0 is a real filter value.
+
+`page_size` zero defaults to 100 rows and values above 1000 clamp. Follow
+`next_page_token` until it is empty; the token is signed, process-local, and
+bound to the request filters and the table version. A table change between
+pages returns `ABORTED` and the client starts again with an empty token; a
+malformed, tampered, or foreign token returns `INVALID_ARGUMENT`. No copy of
+the table is kept for a client: each page reads one immutable snapshot, builds
+the page off the async threads without an actor or lock, and examines at most
+4096 effective rows per call. An AS-only filter that matches nothing can return
+an empty page with a continuation token rather than scan the whole table.
+
+```bash
+rbgp rpki list
+rbgp rpki list 192.0.2.0/24
+rbgp rpki list 2001:db8::/32 --below --origin-asn 64496
+rbgp rpki list --json
+
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+  -d '{"prefix":"2001:db8::","prefix_length":32,"below":true,"origin_asn":64496,"page_size":100}' \
+  localhost:50051 rustbgpd.v1.RpkiService/ListVrps
 ```
 
 ### ASPA provider and path diagnostics

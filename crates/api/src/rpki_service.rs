@@ -3,7 +3,9 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use rustbgpd_rpki::{CacheQueryHandle, MAX_COVERING_VRPS, ValidationSnapshot};
+use rustbgpd_rpki::{
+    CacheQueryHandle, MAX_COVERING_VRPS, ValidationSnapshot, VrpEntry, VrpListMatch,
+};
 use rustbgpd_wire::{
     AsPath, AsPathSegment, AspaValidation, BgpRole, Ipv4Prefix, Ipv6Prefix, Prefix, RpkiValidation,
 };
@@ -12,9 +14,10 @@ use tonic::{Request, Response, Status};
 use crate::proto::rpki_service_server::RpkiService as RpkiServiceTrait;
 use crate::proto::{
     AcceptedRpkiCacheState, AspaInvalidHop, AspaLocalRole, AspaSegmentKind, CoveringVrp,
-    ListRpkiCachesRequest, ListRpkiCachesResponse, LookupAspaRequest, LookupAspaResponse,
-    RouteAspaValidation, RouteOriginValidation, RpkiCacheState, ValidateRouteOriginRequest,
-    ValidateRouteOriginResponse, VerifyAsPathRequest, VerifyAsPathResponse,
+    ListRpkiCachesRequest, ListRpkiCachesResponse, ListVrpsRequest, ListVrpsResponse, ListedVrp,
+    LookupAspaRequest, LookupAspaResponse, RouteAspaValidation, RouteOriginValidation,
+    RpkiCacheState, ValidateRouteOriginRequest, ValidateRouteOriginResponse, VerifyAsPathRequest,
+    VerifyAsPathResponse,
 };
 
 /// Synchronous daemon-owned reader for the latest authoritative validation snapshot.
@@ -157,8 +160,204 @@ fn parse_aspa_path(request: &VerifyAsPathRequest) -> Result<AsPath, Status> {
     Ok(AsPath { segments })
 }
 
+const VRP_LIST_KIND: &str = "vrps";
+const DEFAULT_VRP_PAGE_SIZE: u32 = 100;
+const MAX_VRP_PAGE_SIZE: u32 = 1000;
+
+struct VrpPageToken {
+    version: u64,
+    after: VrpEntry,
+}
+
+fn parse_list_vrps_filter(
+    request: &ListVrpsRequest,
+) -> Result<Option<(Prefix, VrpListMatch)>, Status> {
+    if request.prefix.is_empty() {
+        if request.prefix_length.is_some() {
+            return Err(Status::invalid_argument("prefix_length requires prefix"));
+        }
+        if request.below {
+            return Err(Status::invalid_argument("below requires prefix"));
+        }
+        return Ok(None);
+    }
+    if request.prefix.contains('/') {
+        return Err(Status::invalid_argument(
+            "prefix must be a bare IP address; provide prefix_length separately",
+        ));
+    }
+    let address = request
+        .prefix
+        .parse::<IpAddr>()
+        .map_err(|_| Status::invalid_argument("prefix must be a valid IPv4 or IPv6 address"))?;
+    let length = request
+        .prefix_length
+        .ok_or_else(|| Status::invalid_argument("prefix_length is required"))?;
+    let prefix = match address {
+        IpAddr::V4(address) if length <= 32 => Prefix::V4(Ipv4Prefix::new(
+            address,
+            u8::try_from(length).expect("validated IPv4 prefix length fits u8"),
+        )),
+        IpAddr::V6(address) if length <= 128 => Prefix::V6(Ipv6Prefix::new(
+            address,
+            u8::try_from(length).expect("validated IPv6 prefix length fits u8"),
+        )),
+        IpAddr::V4(_) => {
+            return Err(Status::invalid_argument(
+                "prefix_length must be between 0 and 32 for IPv4",
+            ));
+        }
+        IpAddr::V6(_) => {
+            return Err(Status::invalid_argument(
+                "prefix_length must be between 0 and 128 for IPv6",
+            ));
+        }
+    };
+    let mode = if request.below {
+        VrpListMatch::Below
+    } else {
+        VrpListMatch::Covering
+    };
+    Ok(Some((prefix, mode)))
+}
+
+fn vrp_list_scope(filter: Option<&(Prefix, VrpListMatch)>, origin_asn: Option<u32>) -> String {
+    let filter = match filter {
+        None => "all".to_string(),
+        Some((prefix, VrpListMatch::Covering)) => format!("cover:{prefix}"),
+        Some((prefix, VrpListMatch::Below)) => format!("below:{prefix}"),
+    };
+    match origin_asn {
+        Some(asn) => format!("{filter}|origin:{asn}"),
+        None => format!("{filter}|origin:any"),
+    }
+}
+
+fn encode_vrp_cursor(entry: &VrpEntry) -> String {
+    format!(
+        "{}/{}/{}/{}",
+        entry.prefix, entry.prefix_len, entry.origin_asn, entry.max_len
+    )
+}
+
+fn decode_vrp_cursor(cursor: &str) -> Result<VrpEntry, Status> {
+    let invalid = || Status::invalid_argument("invalid page_token");
+    let mut parts = cursor.split('/');
+    let (Some(addr), Some(prefix_len), Some(origin_asn), Some(max_len), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(invalid());
+    };
+    let prefix = addr.parse::<IpAddr>().map_err(|_| invalid())?;
+    let prefix_len = prefix_len.parse::<u8>().map_err(|_| invalid())?;
+    let origin_asn = origin_asn.parse::<u32>().map_err(|_| invalid())?;
+    let max_len = max_len.parse::<u8>().map_err(|_| invalid())?;
+    let valid_len = match prefix {
+        IpAddr::V4(_) => prefix_len <= 32,
+        IpAddr::V6(_) => prefix_len <= 128,
+    };
+    if !valid_len {
+        return Err(invalid());
+    }
+    Ok(VrpEntry {
+        prefix,
+        prefix_len,
+        max_len,
+        origin_asn,
+    })
+}
+
+fn encode_vrp_page_token(version: u64, scope: &str, after: &VrpEntry) -> String {
+    let key = format!("{version:x}:{}", encode_vrp_cursor(after));
+    crate::list_page::encode_list_page_token(VRP_LIST_KIND, scope, &key)
+}
+
+fn decode_vrp_page_token(token: &str, scope: &str) -> Result<VrpPageToken, Status> {
+    let invalid = || Status::invalid_argument("invalid page_token");
+    if token.len() > crate::list_page::LIST_PAGE_TOKEN_MAX_LEN {
+        return Err(invalid());
+    }
+    let payload = crate::rib_service::verified_page_token_payload(token).ok_or_else(invalid)?;
+    let mut parts = payload.splitn(4, '|');
+    let (Some("lp1"), Some(kind), Some(scope_hex), Some(key)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    if kind != VRP_LIST_KIND || scope_hex != crate::list_page::hex_encode(scope.as_bytes()) {
+        return Err(Status::invalid_argument(
+            "page_token belongs to a different VRP filter",
+        ));
+    }
+    let (version_hex, cursor) = key.split_once(':').ok_or_else(invalid)?;
+    let version = u64::from_str_radix(version_hex, 16).map_err(|_| invalid())?;
+    let after = decode_vrp_cursor(cursor)?;
+    Ok(VrpPageToken { version, after })
+}
+
 #[tonic::async_trait]
 impl RpkiServiceTrait for RpkiService {
+    async fn list_vrps(
+        &self,
+        request: Request<ListVrpsRequest>,
+    ) -> Result<Response<ListVrpsResponse>, Status> {
+        let request = request.into_inner();
+        let filter = parse_list_vrps_filter(&request)?;
+        // One snapshot read: the immutable table is shared off the async
+        // threads without any actor or lock held during the page build.
+        let table = (self.snapshot)()
+            .vrp_table
+            .ok_or_else(|| self.no_snapshot("VRP"))?;
+        let scope = vrp_list_scope(filter.as_ref(), request.origin_asn);
+        let after = if request.page_token.is_empty() {
+            None
+        } else {
+            let token = decode_vrp_page_token(&request.page_token, &scope)?;
+            if token.version != table.version() {
+                return Err(Status::aborted(
+                    "VRP table changed during pagination; restart with an empty page_token",
+                ));
+            }
+            Some(token.after)
+        };
+        let page_size = if request.page_size == 0 {
+            DEFAULT_VRP_PAGE_SIZE
+        } else {
+            request.page_size.min(MAX_VRP_PAGE_SIZE)
+        } as usize;
+        let origin_asn = request.origin_asn;
+        let page_table = Arc::clone(&table);
+        let page = tokio::task::spawn_blocking(move || {
+            page_table.list_page(filter, origin_asn, after.as_ref(), page_size)
+        })
+        .await
+        .map_err(|_| Status::internal("VRP listing task failed"))?;
+        let version = table.version();
+        let next_page_token = page
+            .next
+            .as_ref()
+            .map(|next| encode_vrp_page_token(version, &scope, next))
+            .unwrap_or_default();
+        let vrps = page
+            .rows
+            .into_iter()
+            .map(|row| ListedVrp {
+                prefix: row.prefix.to_string(),
+                prefix_length: u32::from(row.prefix_len),
+                max_length: u32::from(row.max_len),
+                origin_asn: row.origin_asn,
+            })
+            .collect();
+        Ok(Response::new(ListVrpsResponse {
+            vrps,
+            next_page_token,
+        }))
+    }
+
     async fn lookup_aspa(
         &self,
         request: Request<LookupAspaRequest>,
@@ -891,5 +1090,319 @@ mod tests {
         assert_eq!(response.validation, RouteOriginValidation::Valid as i32);
         assert_eq!(response.covering_vrps.len(), 1);
         assert!(response.covering_vrps[0].authorizes);
+    }
+
+    fn vrp_service(entries: Vec<VrpEntry>) -> RpkiService {
+        let table = table(entries);
+        RpkiService::new(Arc::new(move || {
+            ValidationSnapshot::new(Some(Arc::clone(&table)), None)
+        }))
+    }
+
+    fn list_request(
+        prefix: &str,
+        prefix_length: Option<u32>,
+        below: bool,
+        origin_asn: Option<u32>,
+        page_size: u32,
+        page_token: &str,
+    ) -> ListVrpsRequest {
+        ListVrpsRequest {
+            prefix: prefix.to_string(),
+            prefix_length,
+            below,
+            origin_asn,
+            page_size,
+            page_token: page_token.to_string(),
+        }
+    }
+
+    async fn collect_vrps(
+        service: &RpkiService,
+        mut request: ListVrpsRequest,
+    ) -> Result<Vec<(String, u32, u32, u32)>, Status> {
+        let mut rows = Vec::new();
+        loop {
+            let page = service
+                .list_vrps(Request::new(request.clone()))
+                .await?
+                .into_inner();
+            rows.extend(page.vrps.into_iter().map(|row| {
+                (
+                    row.prefix,
+                    row.prefix_length,
+                    row.max_length,
+                    row.origin_asn,
+                )
+            }));
+            if page.next_page_token.is_empty() {
+                return Ok(rows);
+            }
+            request.page_token = page.next_page_token;
+        }
+    }
+
+    fn listing_service() -> RpkiService {
+        vrp_service(vec![
+            v4(Ipv4Addr::new(10, 0, 0, 0), 8, 16, 1),
+            v4(Ipv4Addr::new(10, 0, 0, 0), 8, 24, 1),
+            v4(Ipv4Addr::new(10, 0, 0, 0), 8, 24, 0),
+            v4(Ipv4Addr::new(192, 0, 2, 0), 24, 24, 64_500),
+            v4(Ipv4Addr::new(192, 0, 2, 0), 24, 32, 64_500),
+            VrpEntry {
+                prefix: IpAddr::V6("2001:db8::".parse().unwrap()),
+                prefix_len: 32,
+                max_len: 48,
+                origin_asn: 64_500,
+            },
+            VrpEntry {
+                prefix: IpAddr::V6("::".parse().unwrap()),
+                prefix_len: 0,
+                max_len: 128,
+                origin_asn: 0,
+            },
+        ])
+    }
+
+    #[tokio::test]
+    async fn list_vrps_orders_and_filters_effective_rows() {
+        let service = listing_service();
+        let all = collect_vrps(&service, list_request("", None, false, None, 1, ""))
+            .await
+            .unwrap();
+        assert_eq!(
+            all,
+            vec![
+                ("10.0.0.0".to_string(), 8, 24, 0),
+                ("10.0.0.0".to_string(), 8, 24, 1),
+                ("192.0.2.0".to_string(), 24, 32, 64_500),
+                ("::".to_string(), 0, 128, 0),
+                ("2001:db8::".to_string(), 32, 48, 64_500),
+            ]
+        );
+        let default_page = service
+            .list_vrps(Request::new(list_request("", None, false, None, 0, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(default_page.vrps.len(), 5);
+        assert_eq!(default_page.next_page_token, "");
+
+        let covering = collect_vrps(
+            &service,
+            list_request("10.1.2.3", Some(24), false, None, 1, ""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            covering,
+            vec![
+                ("10.0.0.0".to_string(), 8, 24, 0),
+                ("10.0.0.0".to_string(), 8, 24, 1),
+            ]
+        );
+        let as0 = collect_vrps(
+            &service,
+            list_request("10.1.2.3", Some(24), false, Some(0), 1, ""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(as0, vec![("10.0.0.0".to_string(), 8, 24, 0)]);
+    }
+
+    #[tokio::test]
+    async fn list_vrps_below_and_covering_edges() {
+        let service = listing_service();
+        let below_edges = collect_vrps(
+            &service,
+            list_request("0.0.0.0", Some(0), true, None, 1, ""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            below_edges,
+            vec![
+                ("10.0.0.0".to_string(), 8, 24, 0),
+                ("10.0.0.0".to_string(), 8, 24, 1),
+                ("192.0.2.0".to_string(), 24, 32, 64_500),
+            ]
+        );
+        let below_slash32 = collect_vrps(
+            &service,
+            list_request("192.0.2.5", Some(32), true, None, 1, ""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(below_slash32.len(), 0);
+        assert_eq!(
+            collect_vrps(
+                &service,
+                list_request("2001:db8::", Some(0), true, Some(64_500), 1, ""),
+            )
+            .await
+            .unwrap(),
+            vec![("2001:db8::".to_string(), 32, 48, 64_500)]
+        );
+        assert_eq!(
+            collect_vrps(
+                &service,
+                list_request("2001:db8::1", Some(128), false, None, 1, ""),
+            )
+            .await
+            .unwrap(),
+            vec![
+                ("::".to_string(), 0, 128, 0),
+                ("2001:db8::".to_string(), 32, 48, 64_500),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_vrps_page_size_changes_between_pages_and_clamps() {
+        let entries: Vec<VrpEntry> = (1..=1005u32)
+            .map(|asn| v4(Ipv4Addr::new(10, 0, 0, 0), 8, 24, asn))
+            .collect();
+        let service = vrp_service(entries);
+        let first = service
+            .list_vrps(Request::new(list_request("", None, false, None, 5000, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.vrps.len(), 1000);
+        assert_ne!(first.next_page_token, "");
+        let second = service
+            .list_vrps(Request::new(list_request(
+                "",
+                None,
+                false,
+                None,
+                10,
+                &first.next_page_token,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(second.vrps.len(), 5);
+        assert_eq!(second.next_page_token, "");
+        assert_eq!(second.vrps[0].origin_asn, 1001);
+        assert_eq!(second.vrps[4].origin_asn, 1005);
+    }
+
+    #[tokio::test]
+    async fn list_vrps_requires_a_snapshot_and_distinguishes_an_empty_table() {
+        let absent = RpkiService::new(Arc::new(ValidationSnapshot::default));
+        let error = absent
+            .list_vrps(Request::new(list_request("", None, false, None, 10, "")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains("no authoritative VRP snapshot"));
+
+        let (_attachment, _updates, queries) =
+            rustbgpd_rpki::CacheInventoryAttachment::new(["192.0.2.1:3323".parse().unwrap()]);
+        let waiting = RpkiService::new(Arc::new(ValidationSnapshot::default))
+            .with_cache_queries(Some(queries));
+        let error = waiting
+            .list_vrps(Request::new(list_request("", None, false, None, 10, "")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert!(error.message().contains("no authoritative VRP snapshot"));
+
+        let empty = vrp_service(Vec::new());
+        let page = empty
+            .list_vrps(Request::new(list_request("", None, false, None, 10, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(page.vrps.len(), 0);
+        assert_eq!(page.next_page_token, "");
+    }
+
+    #[tokio::test]
+    async fn list_vrps_rejects_invalid_filters_and_tokens() {
+        let service = vrp_service(vec![
+            v4(Ipv4Addr::new(10, 0, 0, 0), 8, 24, 1),
+            v4(Ipv4Addr::new(10, 0, 0, 0), 8, 24, 2),
+        ]);
+        for request in [
+            list_request("10.0.0.0/8", Some(8), false, None, 10, ""),
+            list_request("10.0.0.1", None, false, None, 10, ""),
+            list_request("10.0.0.1", Some(33), false, None, 10, ""),
+            list_request("2001:db8::1", Some(129), false, None, 10, ""),
+            list_request("not-an-ip", Some(8), false, None, 10, ""),
+            list_request("", Some(0), false, None, 10, ""),
+            list_request("", None, true, None, 10, ""),
+            list_request("", None, false, None, 10, "garbage"),
+        ] {
+            let error = service
+                .list_vrps(Request::new(request.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), Code::InvalidArgument, "{request:?}");
+        }
+        let page = service
+            .list_vrps(Request::new(list_request("", None, false, None, 1, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        let token = page.next_page_token;
+        assert_ne!(token, "");
+        let tampered = format!("{token}x");
+        for (request, message) in [
+            (
+                list_request("", None, false, None, 1, &tampered),
+                "invalid page_token",
+            ),
+            (
+                list_request("", None, false, Some(1), 1, &token),
+                "different VRP filter",
+            ),
+        ] {
+            let error = service.list_vrps(Request::new(request)).await.unwrap_err();
+            assert_eq!(error.code(), Code::InvalidArgument);
+            assert!(error.message().contains(message), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_vrps_token_names_the_table_version() {
+        let (tx, rx) = tokio::sync::watch::channel(ValidationSnapshot::new(
+            Some(table(vec![
+                v4(Ipv4Addr::new(10, 0, 0, 0), 8, 24, 1),
+                v4(Ipv4Addr::new(10, 0, 0, 0), 8, 24, 2),
+            ])),
+            None,
+        ));
+        let service = RpkiService::new(Arc::new(move || rx.borrow().clone()));
+        let first = service
+            .list_vrps(Request::new(list_request("", None, false, None, 1, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.vrps.len(), 1);
+        let token = first.next_page_token;
+        assert_ne!(token, "");
+
+        tx.send_modify(|snapshot| {
+            snapshot.vrp_table = Some(table(vec![v4(Ipv4Addr::new(10, 0, 0, 0), 8, 24, 3)]));
+        });
+        let error = service
+            .list_vrps(Request::new(list_request("", None, false, None, 1, &token)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Aborted);
+        assert!(
+            error
+                .message()
+                .contains("VRP table changed during pagination; restart with an empty page_token")
+        );
+        let fresh = service
+            .list_vrps(Request::new(list_request("", None, false, None, 1, "")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(fresh.vrps.len(), 1);
+        assert_eq!(fresh.vrps[0].origin_asn, 3);
     }
 }

@@ -48,7 +48,7 @@ def commands():
         f"neighbor {n2}", f"neighbor {n1} --compare {n2}", "neighbor prefix-limits", f"neighbor {n1} prefix-limits",
         "neighbor prefix-limits --clients-yml", "bfd", f"bfd show {n1}", "rpki caches",
         "rpki aspa 65000", 'rpki verify-path "65001 65000" --neighbor-asn 65001 --role none',
-        "rpki validate 10.0.0.0/32 65001",
+        "rpki validate 10.0.0.0/32 65001", "rpki list", "rpki list 10.0.0.0/32 --below --origin-asn 65001",
     )
     yield from (
         "rib", "rib --limit 100", f"rib --prefix {p}", f"rib --prefix {p} --longer",
