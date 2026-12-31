@@ -1687,6 +1687,20 @@ resolved.
   the routes in the kernel. See
   [table retirement](configuration.md#fib_tables).
 
+- **After a crash, the next start removes the installed FIB routes before
+  the neighbors have sent theirs.** The routes in `[[fib_tables]]` stay in the
+  kernel while the daemon is down. The first pass after the start compares
+  them with a route table that is still empty and removes the recorded ones.
+  They return as the neighbors send their tables again. In a test with 350
+  routes and a neighbor that was ready at once, they were missing for about
+  0.2 seconds. With a full table, the gap includes loading and installing it.
+  - A default route or a less specific route from another source can carry
+    the traffic in between.
+
+- **`systemd-networkd` can delete the installed FIB routes.** Set
+  `ManageForeignRoutes=no` on hosts that run it. See
+  [`[[fib_tables]]`](configuration.md#fib_tables).
+
 - **An interrupted FIB batch can make a foreign route look owned after a
   restart.** The general FIB and the blackhole worker each save their owned
   routes before every batch. If the daemon stops during a batch, or the last
