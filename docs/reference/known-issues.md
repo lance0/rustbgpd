@@ -607,6 +607,18 @@ resolved.
 
 ## Resolved
 
+- **EVPN could skip L3 neighbors without the ownership stamp after a restart
+  (affected: v0.38.0 to v0.90.4).** During an L3 neighbor install, a temporary
+  IPv6 error such as an MTU drop below 1280 can return `EINVAL` for the
+  stamped write. When the unstamped retry succeeded, rustbgpd disabled
+  stamping for the rest of the run, so that neighbor and later ones had no
+  `proto bgp` mark, and the restart adoption sweep skipped them. rustbgpd now
+  restores the stamp after the unstamped retry and disables stamping only if
+  a second stamped write also fails. On an affected version, check
+  `ip -d neigh show dev <l3vxlan>` for rows without `proto bgp`, verify
+  ownership independently, and remove only rows that are not another
+  controller's; upgrading does not adopt unstamped rows left by an earlier run.
+
 - **`rbgp config last-reload` could report `converged` too early.** From
   v0.82.0 through v0.90.4, a dataset change could leave a VPNv4 or VPNv6
   update or withdrawal waiting for a client outside the update groups

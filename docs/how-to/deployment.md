@@ -2425,6 +2425,16 @@ once on VPN, labeled and BGP-LS route listings.
    the [stable inventory](../reference/v1-stable-surface.json) stay compatible
    except for documented security fixes that require a break. Do not assume
    that guarantee for other keys or for 0.x upgrades.
+
+   If the general FIB installer has a v1–v4 `fib-owned.json`, first start
+   v0.87.0, the last release that reads those versions, with the existing FIB
+   configuration and runtime state directory. Otherwise the new daemon
+   quarantines the receipt and treats the installed routes as foreign.
+   The v5 writer shipped in v0.29.0, but later releases could leave older
+   receipts untouched when routes stayed the same. After startup, check the
+   version in the configured `runtime_state_dir` with `jq -e '.version == 5' fib-owned.json`.
+   This works with both indented and compact JSON.
+   Resolve any write or verification error in the daemon log before continuing.
 2. Extract the package where the service user can run the **new** binary.
    If `/tmp` is mounted `noexec`, first set `TMPDIR` to a suitable directory
    and export it. `chmod` alone cannot override `noexec`. Use the config
@@ -2479,10 +2489,13 @@ once on VPN, labeled and BGP-LS route listings.
    sudo -u rustbgpd "$candidate_root/usr/bin/rbgp" doctor --pre-upgrade /etc/rustbgpd/config.toml
    ```
 
-   A pending transaction turns the check red. Run `rbgp config confirm <id>`
-   or `rbgp config abort <id>`; if the apply is still running, wait first.
+   A pending transaction turns the check red. Wait while it applies or an
+   automatic rollback is due. With a live confirmation deadline, verify
+   the change and run `rbgp config confirm <id>` or `rbgp config abort <id>`.
    If rollback failed, retry abort, confirm, or restart for a boot revert.
    For an ambiguous outcome, restart for a boot revert.
+   [Check the outcome](../reference/operations.md#config-diff-dry-run-reload)
+   before proceeding.
 
    The check is also red while a runtime-config change is settling, if the
    file and live daemon differ on RFC 8212 epoch or posture, or if evidence
@@ -2538,7 +2551,8 @@ once on VPN, labeled and BGP-LS route listings.
    they are missing. Even after preparation, a second failure during replay
    can cost routes. Check the neighbor's table before the next stop.
    Leave out `rbgp prepare-restart` when the host is staying
-   down rather than restarting within the printed deadline. See
+   down rather than beginning its stop within the printed five-minute window;
+   that window is time to signal the stop, not time to be back online. See
    [Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
    and [Graceful shutdown](../reference/operations.md#graceful-shutdown-daemon-exit).
    Check the shutdown log for restart-marker errors. If the daemon cannot
@@ -2662,8 +2676,9 @@ older version-controlled config also discards API-driven changes made since
 that saved copy, so reconcile those changes explicitly before the rollback.
 
 Before downgrading, run `rbgp doctor --pre-upgrade <rollback.toml>` with
-the intended rollback config (or `rbgp config status`) and finish a pending confirmed
-transaction with `rbgp config confirm <id>` or `rbgp config abort <id>`. Do not
+the intended rollback config (or `rbgp --json config status`). Wait while
+an apply or automatic undo is in progress. With a live confirmation deadline,
+use `rbgp config confirm <id>` or `rbgp config abort <id>` and recheck. Do not
 delete a live locator to force the downgrade. Once the transaction is terminal,
 verify that the config-adjacent `*.commit-confirm-locator.json` and the retired
 locator-free `commit-confirm-journal.json` are absent. Check again after the
@@ -2838,7 +2853,9 @@ and get `UNIMPLEMENTED`. Contrary to the v0.86.0 upgrade note, those clients
 already use bounded reads for `rbgp rib bgpls` and `rbgp topology nodes|links`.
 
 Follow `next_page_token` until it is empty. A continuation walks the live
-table, not a snapshot: a table change between pages does not abort it.
+table, not a snapshot: a table change between pages does not cause `ABORTED`.
+Advertised VPN and EVPN pages can still return `FAILED_PRECONDITION` during
+outbound admission or recovery.
 Page size 0 defaults to 100; values above 1000 clamp to 1000. A daemon older
 than the bounded methods returns `UNIMPLEMENTED` for them, so check server
 support before switching automation. See the

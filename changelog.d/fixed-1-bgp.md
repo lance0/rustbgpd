@@ -9,11 +9,12 @@
 - In a range that accepts any AS, another AS at the same address no longer
   inherits routes or counters. Disabling a member holds.
 - `rbgp neighbor ADDRESS refresh-out` sends Enhanced Route Refresh markers
-  to peers that advertised capability 70, so they discard obsolete routes.
+  after initial End-of-RIB to peers that advertised capability 70. It skips
+  families waiting for the peer's first ORF or plain ROUTE-REFRESH.
   Even tables of 10,000 or more routes go out in one step for those peers.
-- After a planned restart, `refresh-out`, a graceful-shutdown toggle, an
-  ORF request or a dataset change no longer waits for the end of the
-  [restart window](../docs/reference/configuration.md#planned-restart-window).
+- A resend requested during unicast selection release no longer misses
+  that release. Selection holds and initial End-of-RIB can still delay
+  `refresh-out` until the [restart window](../docs/reference/configuration.md#planned-restart-window) ends.
 - `rbgp prepare-restart` uses the shortest negotiated stale time. Allow
   dynamic peers time to dial back. Kernel routes can disappear during
   restart. JSON and gRPC add `is_dynamic` and `kernel_routes`. Older daemons

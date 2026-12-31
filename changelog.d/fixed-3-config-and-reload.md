@@ -1,14 +1,13 @@
 ### Fixed
 
-- Config write errors name the directory to fix. For an existing tarball
-  or source install, run `sudo chown rustbgpd:rustbgpd /etc/rustbgpd`.
-  Keep an annotated copy. The first rewrite drops comments and sets mode
+- Config write errors name the directory to fix. Keep an annotated copy.
+  The first rewrite drops comments and sets mode
   `0600`. Local text commands warn if they can read the original. A plan
   for the daemon's own file suggests reload. Plans that change only
   policy definitions name them. History marks the newest row ineligible
   for rollback.
-- `rbgp config history` adds `principal=` for peer, range, group, policy,
-  chain, neighbor set and FIB edits. Older rows stay `unknown`.
+- `rbgp config history` now records the caller for peer, range, group,
+  policy, chain, neighbor set and FIB edits. Existing rows do not change.
 - `rbgp reload` and `config last-reload` show load errors. Diagnostics name
   the setting and position but hide sensitive source lines. `--check`
   explains whose permissions it checks. Stream errors give size limits.
