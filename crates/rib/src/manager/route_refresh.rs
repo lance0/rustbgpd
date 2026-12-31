@@ -1931,7 +1931,7 @@ impl RibManager {
                 .map(crate::route::BgpLsRibRoute::key)
                 .collect();
             if !bgpls_keys.is_empty() {
-                Self::stage_bgpls_routes_with_checkpoint(
+                stale_refusals = Self::stage_bgpls_routes_with_checkpoint(
                     loc_rib,
                     rib_out,
                     &self.peer_is_rr_client,
@@ -1953,6 +1953,7 @@ impl RibManager {
                     &mut bgpls_withdraw,
                     true, // a refresh re-emits unchanged rows
                     &mut self.export_intern,
+                    self.peer_unexportable.get(&peer),
                     &mut || {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
                     },
@@ -2155,7 +2156,7 @@ impl RibManager {
                 .map(crate::route::RtcRibRoute::key)
                 .collect();
             if !rtc_keys.is_empty() {
-                Self::stage_rtc_routes_with_checkpoint(
+                stale_refusals = Self::stage_rtc_routes_with_checkpoint(
                     loc_rib,
                     rib_out,
                     &self.peer_is_rr_client,
@@ -2177,6 +2178,7 @@ impl RibManager {
                     &mut rtc_withdraw,
                     true, // a refresh re-emits unchanged rows
                     &mut self.export_intern,
+                    self.peer_unexportable.get(&peer),
                     &mut || {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
                     },

@@ -4193,10 +4193,9 @@ fn assert_targeted_unindexed_rejection_retirement_flat(family: UnindexedRejectio
         }
         while target_rx.try_recv().is_ok() {}
         assert_eq!(manager.peer_unexportable[&target], rejected_keys);
-        // Staging ends the refusals of FlowSpec rules for a client that it
-        // reaches. With a full writer they are left to this retirement.
-        let full = matches!(family, UnindexedRejectionFamily::FlowSpec)
-            .then(|| super::outbound_prefix_limits::fill_writer(&manager, target));
+        // All three families retire unoffered keys during staging. Keep the
+        // writer full so the lifecycle sweep still has real work to do.
+        let full = super::outbound_prefix_limits::fill_writer(&manager, target);
         let before = manager.test_exact_export_liveness_reads;
         let visits_before = manager
             .test_exact_export_liveness_row_visits
@@ -4570,6 +4569,105 @@ pub(super) fn message_too_long_rejections(manager: &RibManager, peer: PeerId, fa
             ("reason", ExactExportErrorCode::MessageTooLong.as_str()),
         ],
     )
+}
+
+#[tokio::test]
+async fn refused_bgpls_and_rtc_count_again_after_policy_denial() {
+    use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
+
+    let source = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let peer = peer_v4(peer_ip);
+    let bgpls = make_bgpls_route(source, 1, 100);
+    let rtc = make_rtc_rib_route(source, 43, 100);
+    for (afi, safi, label, key, update) in [
+        (
+            Afi::BgpLs,
+            Safi::BgpLs,
+            "linkstate",
+            ExactExportKey::BgpLs(bgpls.key()),
+            RibUpdate::BgpLsRoutesReceived {
+                peer: peer_v4(source),
+                session_id: 0,
+                announced: vec![bgpls],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            Afi::Ipv4,
+            Safi::RtConstrain,
+            "rtc",
+            ExactExportKey::Rtc(rtc.key()),
+            RibUpdate::RtcRoutesReceived {
+                peer: peer_v4(source),
+                session_id: 0,
+                announced: vec![rtc],
+                withdrawn: vec![],
+            },
+        ),
+    ] {
+        let (mut manager, _dummy, mut out_rx) = setup_refusal_manager(
+            source,
+            peer_ip,
+            vec![(afi, safi)],
+            [key.clone()],
+            true,
+            16,
+            vec![],
+        );
+        let marked = |m: &RibManager| {
+            m.peer_unexportable
+                .get(&peer)
+                .is_some_and(|keys| keys.contains(&key))
+        };
+        manager.handle_update(update);
+        assert!(marked(&manager), "{label}");
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            peer,
+            session_id: 1,
+            afi,
+            safi,
+            queued: Arc::default(),
+        });
+        while out_rx.try_recv().is_ok() {}
+        assert_eq!(
+            (
+                marked(&manager),
+                message_too_long_rejections(&manager, peer, label)
+            ),
+            (true, 1.0),
+            "{label} retry"
+        );
+        let mut replace = |m: &mut RibManager, export_policy| {
+            let (reply, _done) = oneshot::channel();
+            m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                peer,
+                expected_registration: None,
+                export_policy,
+                reply,
+            });
+            while out_rx.try_recv().is_ok() {}
+            super::drain_resync_ticks(m);
+        };
+        replace(
+            &mut manager,
+            Some(PolicyChain::new(vec![Policy {
+                entries: vec![],
+                default_action: PolicyAction::Deny,
+            }])),
+        );
+        let denied = marked(&manager);
+        replace(&mut manager, None);
+        assert_eq!(
+            (
+                denied,
+                marked(&manager),
+                message_too_long_rejections(&manager, peer, label)
+            ),
+            (false, true, 2.0),
+            "{label}"
+        );
+    }
 }
 
 /// Refused private VPN and labeled unicast routes must not remain in

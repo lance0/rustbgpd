@@ -1495,6 +1495,7 @@ fn rtc_stage_withdraws_only_previously_advertised_keys_for_unsendable_peer() {
         &mut withdraw,
         false,
         &mut partition,
+        None,
         &mut || {},
     );
     assert!(announce.is_empty());
@@ -1526,6 +1527,7 @@ fn rtc_stage_withdraws_only_previously_advertised_keys_for_unsendable_peer() {
         &mut withdraw,
         false,
         &mut partition,
+        None,
         &mut || {},
     );
     assert!(announce.is_empty());

@@ -5,7 +5,7 @@ use super::{
     bgpls_routes_equal, record_export_policy_eval, route_type, should_suppress_ibgp_inner, warn,
 };
 use crate::PeerId;
-use crate::update::Rfc1997Export;
+use crate::update::{ExactExportKey, Rfc1997Export};
 
 impl RibManager {
     /// Stage BGP-LS announces and withdrawals for a set of affected opaque keys.
@@ -42,8 +42,10 @@ impl RibManager {
         bgpls_withdraw: &mut Vec<crate::route::BgpLsRouteKey>,
         force: bool,
         partition: &mut super::ExportIntern,
+        refused: Option<&HashSet<ExactExportKey>>,
         checkpoint: &mut impl FnMut(),
-    ) {
+    ) -> Vec<ExactExportKey> {
+        let offered_before = bgpls_announce.len();
         let mut export = None;
         let mut partition = Some(partition);
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
@@ -204,6 +206,19 @@ impl RibManager {
         if let Some(export) = export {
             export.retire(checkpoint);
         }
+        super::stale_refusals(
+            refused.map(|refused| (refused, 0)),
+            None,
+            keys.iter().map(|key| {
+                let key_at = move |_| ExactExportKey::BgpLs(key.clone());
+                (key.family.to_afi_safi(), key_at)
+            }),
+            |key| matches!(key, ExactExportKey::BgpLs(key) if keys.contains(key)),
+            bgpls_announce[offered_before..]
+                .iter()
+                .map(|route| ExactExportKey::BgpLs(route.key())),
+            checkpoint,
+        )
     }
 
     /// Recompute Loc-RIB best path and distribute changes for BGP-LS routes.
@@ -368,7 +383,7 @@ impl RibManager {
 
             let mut bgpls_announce = Vec::new();
             let mut bgpls_withdraw = Vec::new();
-            Self::stage_bgpls_routes_with_checkpoint(
+            let stale = Self::stage_bgpls_routes_with_checkpoint(
                 &self.loc_rib,
                 rib_out,
                 &self.peer_is_rr_client,
@@ -390,6 +405,7 @@ impl RibManager {
                 &mut bgpls_withdraw,
                 false,
                 &mut self.export_intern,
+                self.peer_unexportable.get(&peer),
                 &mut checkpoint,
             );
             crate::manager::add_export_tally(&mut self.export_policy_counters, peer, export_tally);
@@ -403,13 +419,16 @@ impl RibManager {
                         ..OutboundCommitBatch::default()
                     },
                 )
-                && self.owing_send_failed(
+            {
+                if self.owing_send_failed(
                     peer,
                     whole_pass == crate::manager::outbound_owing::WholePass::Stage,
                     failure,
-                )
-            {
-                warn!(%peer, "outbound channel full — BGP-LS update deferred");
+                ) {
+                    warn!(%peer, "outbound channel full — BGP-LS update deferred");
+                }
+            } else {
+                self.clear_exact_export_rejections(peer, stale);
             }
         }
         self.log_owed_bgpls_rows(if release { &affected } else { &changed_keys });
