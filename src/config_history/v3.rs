@@ -36,7 +36,7 @@ pub(super) fn from_snapshot(
     let summary = format!(
         "asn {}, router-id {router_id}, {} neighbor(s), {} dynamic range(s), {} fib table(s), {} policy definition(s)",
         config.global.asn,
-        config.neighbors.len(),
+        config.neighbors.all().count(),
         config.dynamic_neighbors.len(),
         config.fib_tables.len(),
         config.policy.definitions.len(),
