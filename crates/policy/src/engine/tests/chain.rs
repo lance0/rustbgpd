@@ -1,4 +1,80 @@
 use super::*;
+use crate::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
+use crate::sets::AsnSet;
+
+fn dataset_chain(handle: &Arc<DatasetHandle>, decision: &str) -> PolicyChain {
+    let name = handle.name();
+    let source = format!(
+        "dataset asn-set {name}
+         policy p {{ term t {{ if route.origin-as in {name} {{ {decision} }} }} }}"
+    );
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(handle));
+    let compiled = crate::rpol::RpolFile::parse(&source)
+        .unwrap()
+        .compile_policy_bound("p", &[], &mut crate::sets::SetStore::new(), &bindings)
+        .unwrap()
+        .unwrap();
+    PolicyChain::from_named(vec![NamedPolicy::from_rpol("p".into(), Arc::new(compiled))])
+}
+
+#[test]
+fn groupability_fingerprint_tracks_dataset_identity_not_refresh_state() {
+    let data = |asn| DatasetData::Asn(AsnSet::new([asn]));
+    let handle = Arc::new(DatasetHandle::new("asns", DatasetKind::Asn, data(64512)));
+    let original = dataset_chain(&handle, "reject");
+    let before = original.groupability_fingerprint();
+    let unchanged = |chain: PolicyChain| {
+        assert_eq!(original, chain);
+        assert_eq!(before, chain.groupability_fingerprint());
+    };
+    assert_eq!(handle.refresh(data(64513)), Some(2));
+    unchanged(original.clone());
+    unchanged(dataset_chain(
+        &Arc::new(handle.staged(data(64514))),
+        "reject",
+    ));
+    handle.record_error("bad record");
+    unchanged(original.clone());
+    handle.clear_error();
+    unchanged(original.clone());
+
+    let renamed = Arc::new(DatasetHandle::new("more", DatasetKind::Asn, data(64513)));
+    for changed in [
+        dataset_chain(&Arc::new(handle.retirement_copy()), "reject"),
+        dataset_chain(&renamed, "reject"),
+        dataset_chain(&handle, "accept"),
+    ] {
+        assert_ne!(original, changed);
+        assert_ne!(before, changed.groupability_fingerprint());
+    }
+}
+
+#[test]
+fn groupability_fingerprint_work_is_independent_of_dataset_size() {
+    let bytes = |size| {
+        let data = DatasetData::Asn(AsnSet::new(1..=size));
+        let handle = Arc::new(DatasetHandle::new("asns", DatasetKind::Asn, data));
+        let chain = dataset_chain(&handle, "reject");
+        FINGERPRINT_BYTES.set(0);
+        let _ = chain.groupability_fingerprint();
+        FINGERPRINT_BYTES.get()
+    };
+    let small = bytes(1);
+    assert!(small > 0);
+    assert_eq!(small, bytes(4096));
+}
+
+#[test]
+fn warm_checkpoint_excludes_external_datasets_across_refresh() {
+    let data = |asn| DatasetData::Asn(AsnSet::new([asn]));
+    let handle = Arc::new(DatasetHandle::new("asns", DatasetKind::Asn, data(64512)));
+    let chain = dataset_chain(&handle, "reject");
+    let excluded = Err("import policy depends on an external dataset");
+    assert_eq!(chain.warm_checkpoint_identity_v1(), excluded);
+    assert_eq!(handle.refresh(data(64513)), Some(2));
+    assert_eq!(chain.warm_checkpoint_identity_v1(), excluded);
+}
 
 // -----------------------------------------------------------------------
 // RouteModifications::merge_from
