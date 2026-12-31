@@ -1096,6 +1096,7 @@ impl Parser<'_> {
         while let Some(token) = self.peek()
             && token.kind == Tok::Ident
             && self.text(token) == "let"
+            && self.peek_nth(1).is_some_and(|next| next.kind == Tok::Ident)
         {
             self.bump();
             let let_name = self.expect_ident("a binding name")?;
@@ -1119,7 +1120,9 @@ impl Parser<'_> {
                     | Tok::RemoveKw
                     | Tok::PrependKw
                     | Tok::IfKw
-            ) || (token.kind == Tok::Ident && self.text(token) == "for"))
+            ) || (token.kind == Tok::Ident
+                && self.text(token) == "for"
+                && self.peek_nth(1).is_some_and(|next| next.kind == Tok::Ident)))
         {
             self.push_diag(
                 Diagnostic::coded(
