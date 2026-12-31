@@ -933,8 +933,9 @@ GROUPING = re.compile(r"\s*(by|without)\s*\(([^)]*)\)")
 
 def reducer_groups(expression: str):
     """Read each reducer's own grouping, before or after its arguments."""
-    # Ignore parentheses and apparent calls inside PromQL string literals.
-    syntax = re.sub(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`''', '""', expression)
+    # Ignore parentheses and apparent calls inside PromQL strings and comments.
+    syntax = re.sub(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|#[^\n]*''',
+                    lambda m: " " if m[0][0] == "#" else '""', expression)
     for reducer in REDUCER.finditer(syntax):
         start = reducer.end()
         grouping = GROUPING.match(syntax, start)
