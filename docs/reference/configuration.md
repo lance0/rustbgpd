@@ -8366,10 +8366,10 @@ refused until the edit is loaded (`rbgp reload`) or undone. Commands that do
 not change the config, such as a route refresh, still work. `rbgp config
 rollback` is refused in the same way, and `rbgp config effective` prints `<redacted>` in
 place of the secrets, so neither restores the file. Put your own copy of the
-file back, or take the last accepted config from the config history. The newest
-entry holds it in the daemon's canonical form, without your comments but with
-its secrets, so it is readable only for root and the daemon's user. These
-commands need `jq`:
+file back, or check whether the newest history entry contains the last
+accepted config. A stored copy uses the daemon's canonical form, without
+your comments but with its secrets. Only root and the daemon's user can
+read it. These commands need `jq`:
 
 ```bash
 sudo sh -c 'umask 077

@@ -536,9 +536,9 @@ impl ConfigPersister {
             || "the daemon keeps no copy, so an undo needs your own".to_string(),
             |dir| {
                 format!(
-                    "to undo it, the newest file in {} holds the last accepted config with its \
-                     secrets (see \"Undo an edit of the config file\" in \
-                     docs/reference/configuration.md)",
+                    "to undo it, verify that the newest file in {} contains a config matching \
+                     the running config, or use your own copy (see \"Undo an edit of the config \
+                     file\" in docs/reference/configuration.md)",
                     dir.display()
                 )
             },
@@ -1837,13 +1837,8 @@ log_format = "json"
         handle.await.unwrap();
     }
 
-    /// An operator edit that lands between stage and commit, the window a
-    /// runtime mutation spends applying, is not overwritten: the commit is
-    /// refused before publication and the edit stays on disk. Ordering comes
-    /// from the stage acknowledgement, not a sleep. Once SIGHUP adopts the
-    /// edit, the next write lands again.
     #[tokio::test]
-    async fn a_refusal_over_an_edit_names_the_copy_that_undoes_it() {
+    async fn a_refusal_over_an_edit_does_not_promise_a_history_copy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -1860,9 +1855,17 @@ log_format = "json"
             .create(&state)
             .unwrap();
         let (_tx, rx) = mpsc::channel(1);
-        let persister = ConfigPersister::new_accepted(rx, path, booted, Some(state.clone()));
-        let error = persister.config_changed_on_disk().to_string();
         let history = state.join("config-history");
+        std::fs::write(&history, "not a directory").unwrap();
+        let mut persister =
+            ConfigPersister::new_accepted(rx, path.clone(), booted.clone(), Some(state));
+        persister.record_current_history(None, None);
+        std::fs::write(&path, "# unadopted edit").unwrap();
+        let error = persister.stage(booted).unwrap_err().to_string();
+        assert!(
+            error.contains("verify") && error.contains("your own copy"),
+            "{error}"
+        );
         assert!(error.contains(CONFIG_CHANGED_ON_DISK), "{error}");
         assert!(error.contains("`rbgp reload`"), "{error}");
         assert!(
