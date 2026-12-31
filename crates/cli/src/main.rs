@@ -1196,7 +1196,7 @@ enum PolicyAction {
         policies: Vec<String>,
         /// Installed chain member that the single --policy replaces; every
         /// other installed member stays in place
-        #[arg(long, value_name = "MEMBER")]
+        #[arg(long, value_name = "MEMBER", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         replace: Option<String>,
         /// Neighbor whose installed chain is the baseline
         #[arg(long = "neighbor")]
@@ -12317,6 +12317,24 @@ printf '%s\n' "${COMPREPLY[@]}"
             text.contains("`rbgp config plan CANDIDATE` prints"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn empty_compare_member_is_not_a_whole_chain_comparison() {
+        let args = [
+            "rbgp",
+            "policy",
+            "compare",
+            "candidate.rpol",
+            "--neighbor",
+            "192.0.2.1",
+            "--policy",
+            "new",
+        ];
+        assert!(Cli::try_parse_from(args).is_ok());
+        let replace = args.into_iter().chain(["--replace"]);
+        assert!(Cli::try_parse_from(replace.clone().chain(["old"])).is_ok());
+        assert!(Cli::try_parse_from(replace.chain([""])).is_err());
     }
 
     #[test]
