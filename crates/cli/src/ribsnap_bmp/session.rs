@@ -425,3 +425,75 @@ fn spool(
     file.into_inner()
         .map_err(std::io::IntoInnerError::into_error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION: &str = include_str!("../../tests/fixtures/ribsnap/reflector.tsv");
+    const VPNV4_WITHDRAWAL: &str =
+        "ffffffffffffffffffffffffffffffff002c0200000015800f12000180708000000000fde8000000010a0100";
+    const VPNV4_ADD_PATH_WITHDRAWAL: &str = "ffffffffffffffffffffffffffffffff00300200000019800f1600018000000007708000000000fde8000000010a0100";
+
+    fn convert(session: &str) -> Result<String, String> {
+        convert_session(
+            session.as_bytes(),
+            "192.0.2.30".parse().unwrap(),
+            CaptureFamily::Vpnv4,
+            1,
+        )
+    }
+
+    fn with_add_path(
+        session: &str,
+        reflector_mode: u8,
+        client_mode: u8,
+        route_add_path: bool,
+    ) -> String {
+        let lines = session.lines().map(|line| {
+            let client_open = line.starts_with("0\t192.0.2.30\t192.0.2.1\t1\t");
+            let reflector_open = line.starts_with("0\t192.0.2.1\t192.0.2.30\t1\t");
+            if client_open || reflector_open {
+                let mode = if client_open {
+                    client_mode
+                } else {
+                    reflector_mode
+                };
+                line.replace("00370104", "003d0104")
+                    .replace("1a0218", "20021e")
+                    .replace("41040000fde9", &format!("41040000fde94504000180{mode:02x}"))
+            } else {
+                line.replace("\t56\t", "\t62\t")
+            }
+        });
+        let mut session = lines.collect::<Vec<_>>().join("\n") + "\n";
+        if route_add_path {
+            session = session
+                .replacen("0084020000006d", "00880200000071", 1)
+                .replacen("800e200001800c", "800e240001800c", 1)
+                .replacen("00700006410000fde8", "0000000007700006410000fde8", 1);
+        }
+        session
+    }
+
+    fn client_withdrawal(session: &str, withdrawal: &str) -> String {
+        let client = session.lines().nth(2).unwrap();
+        session.replace(client, &format!("{client}{withdrawal}"))
+    }
+
+    #[test]
+    fn client_withdrawals_follow_the_direction_add_path_was_negotiated() {
+        for (reflector_mode, client_mode, route_add_path, withdrawal) in [
+            // Reflector sends Add-Path; the client's withdrawal has no path ID.
+            (2, 1, true, VPNV4_WITHDRAWAL),
+            // Client sends Add-Path; its withdrawal carries a path ID.
+            (1, 2, false, VPNV4_ADD_PATH_WITHDRAWAL),
+        ] {
+            let session = with_add_path(SESSION, reflector_mode, client_mode, route_add_path);
+            let baseline = convert(&session).expect("baseline converts");
+            let withdrawn = convert(&client_withdrawal(&session, withdrawal))
+                .expect("client withdrawal converts");
+            assert_eq!(withdrawn, baseline);
+        }
+    }
+}
