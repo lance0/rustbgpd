@@ -299,10 +299,16 @@ no automatic action for exit 5; inspect retained activation/lifecycle state and
 the live daemon before explicitly resolving the upstream router lock, following
 the [activation manual-recovery runbook](../../docs/cookbook/activation-manual-recovery.md).
 
-In the v1 lifecycle journal, `ixp_manager_version` identifies the export only
-once `candidate_sha256` names a render receipt. Before that, including after
-an ambiguous lock request or a failed fetch, the journal uses `7.4.0` for
-compatibility. That value does not identify the server.
+In the v1 lifecycle journal, `candidate_generation_sha256` identifies the
+verified files. A generation reused after a change in input formatting keeps
+its original render receipt. Only older journals rely on `candidate_sha256`,
+the render receipt hash, to find the generation. Finish recovery before
+switching to an older renderer that cannot read the new field.
+
+`ixp_manager_version` records the supported version from the fetched export,
+even if rendering fails. Before that, including after an ambiguous lock
+request or a failed fetch, the journal uses `7.4.0` for compatibility. That
+value does not identify the server.
 
 ### Pruning retained generations
 
@@ -327,8 +333,7 @@ The retention rule, evaluated under the activation state lock:
 - the last `activation-receipt.json`'s candidate (`receipt`) and
   `previous_generation` (`predecessor`) are kept, so the generation a
   rollback restored from and the one it rolled back are both retained;
-- a generation whose `render-receipt.json` a pending lifecycle journal names
-  is kept (`journal`);
+- a generation named by a pending lifecycle journal is kept (`journal`);
 - the `--keep N` most recently published generations are kept (`keep-N`);
   `--keep 0` keeps only the referenced ones;
 - everything else is removed — by `--apply` only.
@@ -399,7 +404,7 @@ sudo -u rustbgpd /usr/bin/rs-config-render status \
 | `phase`, `callback`, `callback_attempts`, `activation_outcome`, `error_class` | the journal's own values; `none`/`0` without a journal |
 | `lock` | the upstream update lock as the journal proves it: `none` (no journal), `released` (a delivered callback cleared the owed lock), `retained`, `unknown` (the lock request itself was ambiguous) |
 | `current` | the `current` target, `none`, or `invalid (<reason>)` |
-| `candidate` | the generation the journal's render receipt names; without a journal, `current` when the receipt describes it; `none` when the journal proves no candidate was rendered; else `unknown` |
+| `candidate` | the verified generation the journal names; without a journal, `current` when the receipt describes it; `none` when the journal proves no candidate was rendered; else `unknown` |
 | `current_is_candidate` | `yes`, `no`, `unknown` |
 | `advisory_receipt` | `matches-current` (its `candidate_sha256` is the `current` target), `stale`, `absent`, `unreadable`; the receipt is advisory and may be absent or stale after an exit 5 |
 | `advisory_receipt_status`, `advisory_receipt_previous_generation` | the receipt's values or `none` |

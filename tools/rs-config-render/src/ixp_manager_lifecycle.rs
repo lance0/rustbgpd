@@ -196,7 +196,11 @@ mod unix {
         pub(crate) phase: Phase,
         pub(crate) callback: Option<Callback>,
         pub(crate) callback_attempts: u32,
+        /// Hash of the render receipt, the only identifier in older journals.
         pub(crate) candidate_sha256: Option<String>,
+        /// Generation identity excludes input metadata that can vary on reuse.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) candidate_generation_sha256: Option<String>,
         pub(crate) activation_outcome: Option<String>,
         pub(crate) error_class: Option<String>,
         /// Set by a `recover` verb once its terminal callback was delivered:
@@ -239,6 +243,7 @@ mod unix {
                 if journal.callback == Some(Callback::Release)
                     && journal.activation_outcome.is_none()
                     && journal.candidate_sha256.is_none()
+                    && journal.candidate_generation_sha256.is_none()
                     && journal.error_class.is_none()
                     && !journal.lock_released =>
             {
@@ -621,6 +626,10 @@ mod unix {
         let journal: Journal = serde_json::from_slice(&bytes)
             .map_err(|_| Error::ManualRecoveryState(JOURNAL_INVALID))?;
         if journal.schema != JOURNAL_SCHEMA
+            || journal
+                .candidate_generation_sha256
+                .as_deref()
+                .is_some_and(|hash| !activation::valid_digest(hash))
             || !crate::ixp_manager::is_supported_ixp_version(&journal.ixp_manager_version)
         {
             return Err(Error::ManualRecoveryState(JOURNAL_BAD_SCHEMA));
@@ -646,6 +655,7 @@ mod unix {
             callback: None,
             callback_attempts: 0,
             candidate_sha256: None,
+            candidate_generation_sha256: None,
             activation_outcome: None,
             error_class: None,
             lock_released: false,
@@ -806,9 +816,6 @@ mod unix {
             finish(&mut journal, Callback::Release)?;
             return Err(Error::Refused("IXP Manager candidate was refused"));
         }
-        journal.candidate_sha256 = candidate_digest(options.candidate_dir);
-        journal.phase = Phase::ActivationStarted;
-        write_journal(options.state_dir, &journal)?;
         let activation_args = activation::Options {
             candidate: options.candidate_dir,
             state_dir: options.state_dir,
@@ -821,7 +828,17 @@ mod unix {
             activation_args: options.activation_args,
             binding: options.binding,
         };
-        match activation::activate_guarded(&activation_args, &guard) {
+        let result = match activation::verify_activation(&activation_args) {
+            Ok(candidate) => {
+                journal.candidate_sha256 = candidate_digest(options.candidate_dir);
+                journal.candidate_generation_sha256 = Some(candidate.digest.clone());
+                journal.phase = Phase::ActivationStarted;
+                write_journal(options.state_dir, &journal)?;
+                activation::activate_guarded(&activation_args, &guard, &candidate)
+            }
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(status) => {
                 journal.activation_outcome = Some(
                     match status {

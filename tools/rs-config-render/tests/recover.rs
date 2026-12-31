@@ -903,6 +903,19 @@ fn status_marks_an_absent_or_stale_receipt_and_still_names_the_candidate() {
             ("current_is_candidate", "yes"),
         ],
     );
+    // A missing generation must not fall back to a matching receipt.
+    let mut journal = rig.journal_value();
+    journal["candidate_generation_sha256"] = "0".repeat(64).into();
+    fs::write(rig.journal(), serde_json::to_vec(&journal).unwrap()).unwrap();
+    let (_, fields, _) = rig.status_cli(false);
+    assert_fields(&fields, &[("candidate", "unknown")]);
+
+    // Older journals name the candidate by its matching render receipt alone.
+    journal
+        .as_object_mut()
+        .unwrap()
+        .remove("candidate_generation_sha256");
+    fs::write(rig.journal(), serde_json::to_vec(&journal).unwrap()).unwrap();
     // The previous run's receipt survived an unlanded final write.
     fs::write(rig.receipt(), &bootstrap_receipt).unwrap();
     mode(&rig.receipt(), 0o600);
@@ -1177,13 +1190,44 @@ fn recover_interrupted_activation_uses_the_published_candidate() {
     let _guard = test_guard();
     let rig = Rig::new();
     let previous = rig.current();
+    // Publish the same files from different input bytes, then return to bootstrap.
+    let earlier = rig.root.join("earlier");
+    private_dir(&earlier);
+    ixp_manager::write_checked_candidate_bytes(
+        &[FIXTURE, b"\n"].concat(),
+        &earlier,
+        301,
+        &rig.checker,
+        &rig.binding.render_binding(),
+    )
+    .unwrap();
+    assert!(rig.activate_cli(&earlier, false).status.success());
+    let reused = rig.current();
+    assert!(
+        rig.activate_cli(&rig.root.join("bootstrap"), false)
+            .status
+            .success()
+    );
+    assert_eq!(rig.current(), previous);
     let server = rig.induce_exit_5("load-then-fail", vec![Response::json(200)]);
+    assert_eq!(rig.current(), reused);
+    let input_hash = |dir: &Path| {
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("render-receipt.json")).unwrap()).unwrap();
+        receipt["input"]["sha256"].clone()
+    };
+    assert_ne!(
+        input_hash(&rig.state.join(reused)),
+        input_hash(&rig.candidate)
+    );
     let mut journal = rig.journal_value();
     journal["phase"] = "activation_started".into();
     journal["activation_outcome"] = serde_json::Value::Null;
     journal["error_class"] = serde_json::Value::Null;
     fs::write(rig.journal(), serde_json::to_vec(&journal).unwrap()).unwrap();
     fs::remove_file(rig.receipt()).unwrap();
+    let (_, fields, _) = rig.status_cli(false);
+    assert_fields(&fields, &[("current_is_candidate", "yes")]);
     let mut rollback = rollback_args(&rig);
     rollback.extend(["--to".to_owned(), previous]);
     let (code, _, stderr) = rig.recover_cli(&strs(&rollback), false, Some(&server.origin));

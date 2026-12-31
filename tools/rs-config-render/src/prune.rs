@@ -15,13 +15,11 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::ixp_manager_host::{self, Binding};
 use crate::{Exit, activation, ixp_manager_lifecycle};
 
 const GENERATIONS: &str = "generations";
-const RECEIPT: &str = "render-receipt.json";
 const ACTIVATION_RECEIPT: &str = "activation-receipt.json";
 const GENERATIONS_UNREADABLE: &str =
     "generations/ is unreadable; fix its permissions or restore it from backup";
@@ -96,19 +94,6 @@ fn generation_digest(target: &str) -> Option<&str> {
     target
         .strip_prefix("generations/")
         .filter(|digest| activation::valid_digest(digest))
-}
-
-fn receipt_sha256(generation: &Path) -> Option<String> {
-    let bytes = crate::activation::read_state_file(&generation.join(RECEIPT)).ok()?;
-    Some(
-        Sha256::digest(bytes)
-            .iter()
-            .fold(String::with_capacity(64), |mut output, byte| {
-                use std::fmt::Write as _;
-                write!(output, "{byte:02x}").expect("String writes cannot fail");
-                output
-            }),
-    )
 }
 
 /// Plan and, with `apply`, remove generations that no retention rule keeps.
@@ -252,17 +237,17 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
     {
         return Err(Error::Refused(ixp_manager_lifecycle::JOURNAL_FOREIGN));
     }
-    if let Some(journal_candidate) = journal.and_then(|journal| journal.candidate_sha256) {
-        let referenced: Vec<String> = generations
-            .keys()
-            .filter(|digest| {
-                receipt_sha256(&generations_dir.join(digest)).as_deref()
-                    == Some(journal_candidate.as_str())
-            })
-            .cloned()
-            .collect();
-        for digest in &referenced {
+    if let Some(journal) = &journal {
+        if let Some(digest) = &journal.candidate_generation_sha256 {
             retain(digest, "journal");
+        } else if let Some(receipt) = &journal.candidate_sha256 {
+            for digest in generations.keys() {
+                if ixp_manager_lifecycle::candidate_digest(&generations_dir.join(digest)).as_ref()
+                    == Some(receipt)
+                {
+                    retain(digest, "journal");
+                }
+            }
         }
     }
     let mut by_recency: Vec<(&String, &SystemTime)> = generations.iter().collect();
