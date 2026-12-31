@@ -63,7 +63,7 @@ jobs:
         run: |
           if [[ -n "$MODEL" ]]; then
             # Only the code runner has all tools. Other groups would be empty.
-            python3 scripts/run-formal-models.py "$MODEL"
+            python3 scripts/run-formal-models.py -- "$MODEL"
           else
             python3 scripts/run-formal-models.py --group "$GROUP"
           fi
