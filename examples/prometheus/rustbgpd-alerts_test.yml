@@ -2812,8 +2812,9 @@ tests:
                 bgp_event_stream_lagged_total for watch_events consuming route
                 events on edge1:9179 increased by 1 in the last 10 minutes.
                 A live consumer missed events and its incremental view is
-                desynchronized; take a fresh authoritative snapshot for this
-                service and source, then restart the live watch. For
+                desynchronized; reopen the watch, wait for response headers
+                and buffer events while taking a fresh snapshot. Reconcile
+                the buffered events with that snapshot. For
                 dataplane_route and bfd, the daemon's own event bridge can lag
                 too; then every live watch missed the events.
           - exp_labels:
@@ -2827,8 +2828,9 @@ tests:
                 bgp_event_stream_lagged_total for watch_events consuming policy
                 events on edge2:9179 increased by 1 in the last 10 minutes.
                 A live consumer missed events and its incremental view is
-                desynchronized; take a fresh authoritative snapshot for this
-                service and source, then restart the live watch. For
+                desynchronized; reopen the watch, wait for response headers
+                and buffer events while taking a fresh snapshot. Reconcile
+                the buffered events with that snapshot. For
                 dataplane_route and bfd, the daemon's own event bridge can lag
                 too; then every live watch missed the events.
           - exp_labels:
@@ -2842,8 +2844,9 @@ tests:
                 bgp_event_stream_lagged_total for watch_events consuming evpn
                 events on edge3:9179 increased by 1 in the last 10 minutes.
                 A live consumer missed events and its incremental view is
-                desynchronized; take a fresh authoritative snapshot for this
-                service and source, then restart the live watch. For
+                desynchronized; reopen the watch, wait for response headers
+                and buffer events while taking a fresh snapshot. Reconcile
+                the buffered events with that snapshot. For
                 dataplane_route and bfd, the daemon's own event bridge can lag
                 too; then every live watch missed the events.
       - eval_time: 21m

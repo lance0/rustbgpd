@@ -13,6 +13,8 @@
   `flowspec_full_export="true"` on targets that require them. Set
   `send_only="true"` to skip the empty inbound table alert, which now
   matches on `job` too.
+  On `BgpEventStreamLagged`, reopen the watch before taking a fresh
+  snapshot so you can reconcile changes during the read.
 - `rbgp policy explain` and `rbgp rib --prefix PREFIX advertised PEER --explain`
   list the TOML statements that did not match and why, at most 32 for each
   policy. JSON adds `unmatched_statements`, `unmatched_statements_omitted` and

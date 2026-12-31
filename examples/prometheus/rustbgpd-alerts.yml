@@ -1090,8 +1090,9 @@ groups:
             {{ $labels.source }} events on {{ $labels.instance }} increased by
             {{ $value | printf "%.0f" }} in the last 10 minutes. A live
             consumer missed events and its incremental view is desynchronized;
-            take a fresh authoritative snapshot for this service and source,
-            then restart the live watch. For dataplane_route and bfd, the
+            reopen the watch, wait for response headers and buffer events
+            while taking a fresh snapshot. Reconcile the buffered events
+            with that snapshot. For dataplane_route and bfd, the
             daemon's own event bridge can lag too; then every live watch missed
             the events.
 
