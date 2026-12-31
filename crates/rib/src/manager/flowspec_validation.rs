@@ -1341,15 +1341,67 @@ mod tests {
 
     #[tokio::test]
     async fn flowspec_validation_cover_peer_teardown_retains_flow_and_update_recovers() {
-        check_cover_departure(false);
+        check_cover_departure(CoverLoss::CoverOnly);
     }
 
     #[tokio::test]
     async fn flowspec_validation_does_not_promote_a_backup_after_cover_loss() {
-        check_cover_departure(true);
+        check_cover_departure(CoverLoss::WithWinner);
     }
 
-    fn check_cover_departure(preferred: bool) {
+    #[tokio::test]
+    async fn flowspec_validation_does_not_promote_a_backup_during_discovery() {
+        check_cover_departure(CoverLoss::BeforeWinner);
+    }
+
+    #[derive(Clone, Copy)]
+    enum CoverLoss {
+        CoverOnly,
+        WithWinner,
+        BeforeWinner,
+    }
+
+    fn earlier_rules(primary: &FlowSpecRoute) -> impl Iterator<Item = FlowSpecRoute> {
+        use rustbgpd_wire::{FlowSpecComponent, FlowSpecPrefix};
+
+        // Fill one discovery turn with destinations under the same /16 that
+        // sort before the competing rule's 192.0.2.0/24.
+        (0..DEPENDENCY_RULES_PER_TURN).map(|offset| {
+            let mut earlier = primary.clone();
+            let addr = Ipv4Addr::from(0xc000_0000 + u32::try_from(offset).unwrap());
+            earlier.rule.components = vec![FlowSpecComponent::DestinationPrefix(
+                FlowSpecPrefix::V4(Ipv4Prefix::new(addr, 32)),
+            )];
+            earlier
+        })
+    }
+
+    fn pause_before_winner(manager: &mut RibManager, cover: &Route) {
+        assert_eq!(
+            manager.loc_rib.flowspec_len(),
+            DEPENDENCY_RULES_PER_TURN + 1
+        );
+
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: cover.peer,
+            session_id: 0,
+            announced: vec![],
+            withdrawn: vec![(cover.prefix, cover.path_id)],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        while manager.process_next_route_chunk() {}
+        manager.process_flowspec_validation_chunk();
+        assert!(manager.flowspec_validation.dependency.is_some());
+        assert!(!manager.flowspec_validation.has_changes());
+        assert_eq!(manager.loc_rib.flowspec_len(), 1);
+    }
+
+    fn check_cover_departure(loss: CoverLoss) {
+        let preferred = !matches!(loss, CoverLoss::CoverOnly);
         let (_tx, rx) = mpsc::channel(8);
         let mut manager = RibManager::new(rx, mpsc::channel(1).1, None, None, BgpMetrics::new())
             .with_flowspec_validation(65000);
@@ -1370,13 +1422,14 @@ mod tests {
             PathAttribute::OriginatorId(originator),
             PathAttribute::LocalPref(200),
         ]);
+        let mut rules = Vec::new();
+        if matches!(loss, CoverLoss::BeforeWinner) {
+            rules.extend(earlier_rules(&primary));
+        }
+        rules.extend(preferred.then_some(primary));
         // Only one reflector supplies the cover. The other retains the rule.
         for (peer, announced, flowspec_announced) in [
-            (
-                cover.peer,
-                vec![cover.clone()],
-                preferred.then_some(primary).into_iter().collect(),
-            ),
+            (cover.peer, vec![cover.clone()], rules),
             (flow.peer, vec![], vec![flow.clone()]),
         ] {
             crate::manager::tests::register_test_peer(&mut manager, peer, 0);
@@ -1394,6 +1447,9 @@ mod tests {
             while manager.process_next_route_chunk() {}
         }
         drain(&mut manager);
+        if matches!(loss, CoverLoss::BeforeWinner) {
+            pause_before_winner(&mut manager, &cover);
+        }
         let winner = manager.loc_rib.get_flowspec(&flow.selection_key()).unwrap();
         assert_eq!(winner.peer, if preferred { cover.peer } else { flow.peer });
         let mut receiver = downstream(&mut manager);
