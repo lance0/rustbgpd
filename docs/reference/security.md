@@ -351,10 +351,10 @@ stateful-policy baseline rather than pasting them in isolation.
 ## Metrics and probe endpoint
 
 The telemetry HTTP endpoint is read-only and unauthenticated. `/metrics`
-exposes operational detail, `/readyz` exposes only core actor readiness, and
-`/livez` exposes only process liveness. Apply the same
-loopback-vs-management-network discipline to `prometheus_addr` that you apply
-to gRPC.
+exposes operational detail, `/readyz` exposes only core actor readiness,
+`/dp-readyz` (when enabled) exposes dataplane readiness, and `/livez` exposes
+only process liveness. Apply the same loopback-vs-management-network
+discipline to `prometheus_addr` that you apply to gRPC.
 
 ## Looking glass adapter
 
@@ -625,7 +625,10 @@ History does not archive sources; rollback must reproduce their identity.
 Keep owner-controlled local storage as secret-bearing configuration, not telemetry.
 
 `ListConfigHistory` exposes explicit provenance status without inferring trust
-from a readable file or filename digest. Its additive config-source digest is
+from a readable file or filename digest. The normalized-TOML hash and byte
+count cover the unredacted config, including `md5_password` and `tcp_ao.key`, so
+a `sensitive_read` principal could test guesses for a short password; use long
+random secrets. Its additive config-source digest is
 defined over the normalized-TOML digest plus the canonical accepted rpol/dataset
 source roster. Readers with `sensitive_read` access also see the recorded
 principal, which may identify a person. Payload rows are `RECORDED`; oversized

@@ -106,7 +106,7 @@ shape itself does not raise the tier.
 | `ConfirmConfigTransaction` | `operator_only` | Confirm a pending confirmed config transaction before its timeout expires. Confirms deployment reachability rather than reading config contents. |
 | `AbortConfigTransaction` | `operator_only` | Abort a pending confirmed config transaction and roll back immediately through the transaction executor. |
 | `GetConfigTransactionStatus` | `sensitive_read` | Returns redacted confirmed-transaction lifecycle status: pending/last state, confirm id, deadline, committed sections, and snapshot token, but never candidate TOML. |
-| `GetLastSighupReload` | `sensitive_read` | Outside-v1 process-local latest SIGHUP receipt: outcome, closed failure reason, sanitized target, bounded applied/unapplied operation identities, and the names of fields found pending a daemon restart (`record.pending_restart_required_fields`); a `complete` outcome also carries RIB-side outbound `convergence` (`applied`, `converging`, or `converged`), not confirmation that peers received the view. Never includes candidate TOML, credential values, or raw error text. |
+| `GetLastSighupReload` | `sensitive_read` | Outside-v1 process-local latest SIGHUP receipt: outcome, closed failure reason, sanitized target, sanitized `record.failure_detail` (`path:line:column: message` without quoted values on parse preflight failures), bounded applied/unapplied operation identities, and the names of fields found pending a daemon restart (`record.pending_restart_required_fields`); a `complete` outcome also carries RIB-side outbound `convergence` (`applied`, `converging`, or `converged`), not confirmation that peers received the view. Never includes candidate TOML, credential values, or raw error text. |
 | `GetEffectiveConfig` | `sensitive_read` | Returns the full effective running config as normalized TOML with defaults resolved and selected default-empty policy lists omitted (`rbgp config effective`). Whole-config disclosure: peer lists, policy structure, topology. Secret material (`md5_password`, `tcp_ao.key`) is replaced with `<redacted>` before the document leaves the daemon. |
 | `PreviewConfigRollback` | `sensitive_read` | Outside-v1 read-only plan for a retained payload at index 1 or higher. Returns the existing redacted transaction plan, including reload and update-group impact, after the same source-provenance checks as rollback. Missing, metadata-only, unreadable, or mismatched rows fail closed. Never exports retained TOML or changes runtime, persistence, history, or confirmed-commit state. Audit output contains only the index. |
 | `ListConfigHistory` | `sensitive_read` | Lists bounded config history, newest row first: per-entry index, timestamp, principal when recorded, normalized-TOML SHA-256, config-source SHA-256 over that TOML digest plus the canonical accepted rpol/dataset source roster, explicit provenance status, and a one-line identity/count summary. Retired TOML files are ignored and retained; unreadable rows withhold both digests and use a constant summary. Metadata-only rows expose accepted byte count and reason, omit payloads/source rosters, and are permanently rollback-ineligible. Index 0 is not a claim about running or persisted state. Never returns config documents, but discloses change cadence and identity facts — full-config-adjacent read. |
@@ -117,7 +117,7 @@ shape itself does not raise the tier.
 | RPC | Tier | Notes |
 |-----|------|-------|
 | `AddNeighbor` | `mutating` | Reversible per-peer. Runtime neighbor creation does not currently accept TCP MD5 or TCP-AO key material over gRPC. |
-| `DeleteNeighbor` | `mutating` | Single-peer scope. Deleting a neighbor that resolves `md5_password` or a `ttl_security` policy (including `ttl_security_hops`) is rejected `FAILED_PRECONDITION`, matching TCP-AO: the inbound listener key/TTL inventory is updated only by startup or SIGHUP reload. |
+| `DeleteNeighbor` | `mutating` | Single-peer scope; dynamic-range peers are refused (delete the range). Static peers with `md5_password` or `ttl_security` need SIGHUP to remove, and `tcp_mss` or `tcp_ao` need a restart; the RPC returns `FAILED_PRECONDITION`. Interface-only peers with `ttl_security` or `tcp_mss` can be deleted by interface, but `AddNeighbor` cannot re-add those settings. |
 | `ListNeighbors` | `sensitive_read` | Returns full topology: addresses, ASNs, families, peer-group memberships, route-server flags, counters. No credentials in response. |
 | `GetNeighborState` | `sensitive_read` | Single-peer detail; same shape as `ListNeighbors` element. |
 | `EnableNeighbor` | `mutating` | Single-peer. |
@@ -127,7 +127,7 @@ shape itself does not raise the tier.
 | `ReplayOutbound` | `mutating` | Schedules one Established peer's negotiated IPv4/IPv6 unicast replay with terminal UPDATE EoRs. The reply confirms scheduling only; terminal BMP EoRs mark completion. Outside the v1 contract. |
 | `ResetNeighbor` | `mutating` | Single-peer; causes one session flap (Cease/Administrative Reset) without changing enable/disable state. Static active-open sessions retry on their normal schedule; accepted dynamic peers are removed on Idle and must reconnect inbound. Same tier as `DisableNeighbor`. |
 | `ListDynamicNeighbors` | `sensitive_read` | Topology and configuration disclosure for the configured dynamic-prefix ranges. |
-| `AddDynamicNeighbor` | `mutating` | Adds an accept-prefix range. Wider than `AddNeighbor` (multi-peer effective), but still per-prefix scope. A range that would inherit MD5, TTL security, TCP MSS, BFD or startup-pinned TCP-AO from its peer group is refused `FAILED_PRECONDITION`. |
+| `AddDynamicNeighbor` | `mutating` | Adds an accept-prefix range (including wildcard `/0` prefixes and `remote_asn = 0`). Wider than `AddNeighbor` (multi-peer effective), but still per-prefix scope. A range that would inherit MD5, TTL security, TCP MSS, or BFD from its peer group, overlap a startup-pinned TCP-AO or MD5 range, contain a startup-pinned static TCP-AO neighbor, or enable derived RR mode is refused `FAILED_PRECONDITION`. |
 | `DeleteDynamicNeighbor` | `mutating` | Removes a prefix range; stops future accepts — established dynamic peers keep running and drain when they next return to Idle, and admin-disabled members are released at once. Deleting a range whose peer group carries `md5_password`, `ttl_security` (including `ttl_security_hops`), `tcp_mss` or TCP-AO, or whose range runs BFD, is rejected `FAILED_PRECONDITION`: the inbound listener or BFD inventory is updated only by startup or SIGHUP reload. |
 | `SetGracefulShutdown` | `operator_only` | Applies to all peers only when both `address` and `interface` are empty. |
 
@@ -345,8 +345,11 @@ specific method if the model warrants it.
      the inbound listener key inventory is startup/SIGHUP-pinned). The
      audit summary records only whether a password was present.
    - gNMI `Set` on a peer group's `config/auth-password`, mapped to
-     native `md5_password` under the same change rule. The audit summary
-     records operation counts and masks all values.
+     native `md5_password`. Unlike `SetPeerGroup`, it can change the password
+     on an existing group when no static neighbor or dynamic range resolves
+     that password into an effective key; a change that would alter a member's
+     effective key is refused. The audit summary records operation counts and
+     masks all values.
    - Candidate TOML that may contain `md5_password` or `tcp_ao.key`:
      `DiffRuntimeConfig`, `PlanConfigTransaction`,
      `ApplyConfigTransaction`, and `ApplyEvpnRuntime` log only the
