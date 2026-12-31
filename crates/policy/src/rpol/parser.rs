@@ -1101,7 +1101,7 @@ impl Parser<'_> {
             self.bump();
             let let_name = self.expect_ident("a binding name")?;
             self.expect(Tok::Eq, "`=` (`let <name> = <value expression>`)")?;
-            let init = self.value_expr(0)?;
+            let init = self.value_expr(0, &mut 0)?;
             self.eat(Tok::Semi);
             lets.push(FnLet {
                 name: let_name,
@@ -1139,7 +1139,7 @@ impl Parser<'_> {
             );
             return Err(Fail);
         }
-        let result = self.value_expr(0)?;
+        let result = self.value_expr(0, &mut 0)?;
         self.eat(Tok::Semi);
         self.expect(
             Tok::RBrace,
@@ -1447,7 +1447,7 @@ impl Parser<'_> {
     /// One `if <cond> { body }` link of a chain.
     fn if_branch(&mut self, depth: u32) -> PResult<IfBranch> {
         let start = self.expect(Tok::IfKw, "`if`")?.span;
-        let cond = self.expr(0)?;
+        let cond = self.expr(0, &mut 0)?;
         let span = start.to(cond.span());
         self.expect(Tok::LBrace, "`{`")?;
         let body = self.if_body(depth)?;
@@ -1514,12 +1514,12 @@ impl Parser<'_> {
                 let target = self.expect_ident("`local-pref`, `med`, or `next-hop`")?;
                 match target.node.as_str() {
                     "local-pref" => {
-                        let arg = self.value_expr(0)?;
+                        let arg = self.value_expr(0, &mut 0)?;
                         let span = token.span.to(arg.span());
                         Ok(ActionStmt::SetLocalPref(arg, span))
                     }
                     "med" => {
-                        let arg = self.value_expr(0)?;
+                        let arg = self.value_expr(0, &mut 0)?;
                         let span = token.span.to(arg.span());
                         Ok(ActionStmt::SetMed(arg, span))
                     }
@@ -1705,7 +1705,7 @@ impl Parser<'_> {
         let start = self.bump().expect("caller peeked `let`").span;
         let name = self.expect_ident("a binding name")?;
         self.expect(Tok::Eq, "`=` (`let <name> = <value expression>`)")?;
-        let init = self.value_expr(0)?;
+        let init = self.value_expr(0, &mut 0)?;
         let span = start.to(init.span());
         Ok(ActionStmt::Let { name, init, span })
     }
@@ -1730,35 +1730,48 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn expr(&mut self, mut depth: u32) -> PResult<Expr> {
-        let mut lhs = self.and_expr(depth)?;
+    // Parser recursion bounds groups and right operands, but a left fold
+    // can also wrap a tall subtree from a tighter precedence level.
+    fn fold_height(&mut self, height: &mut u32, right: u32) -> PResult<()> {
+        *height = (*height).max(right) + 1;
+        self.check_expr_depth(*height)
+    }
+
+    fn expr(&mut self, mut depth: u32, height: &mut u32) -> PResult<Expr> {
+        let mut lhs = self.and_expr(depth, height)?;
         while self.eat(Tok::OrOr).is_some() {
             depth += 1;
-            let rhs = self.and_expr(depth)?;
+            let mut right = 0;
+            let rhs = self.and_expr(depth, &mut right)?;
+            self.fold_height(height, right)?;
             lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn and_expr(&mut self, mut depth: u32) -> PResult<Expr> {
-        let mut lhs = self.unary_expr(depth)?;
+    fn and_expr(&mut self, mut depth: u32, height: &mut u32) -> PResult<Expr> {
+        let mut lhs = self.unary_expr(depth, height)?;
         while self.eat(Tok::AndAnd).is_some() {
             depth += 1;
-            let rhs = self.unary_expr(depth)?;
+            let mut right = 0;
+            let rhs = self.unary_expr(depth, &mut right)?;
+            self.fold_height(height, right)?;
             lhs = Expr::And(Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn unary_expr(&mut self, depth: u32) -> PResult<Expr> {
+    fn unary_expr(&mut self, depth: u32, height: &mut u32) -> PResult<Expr> {
         self.check_expr_depth(depth)?;
+        *height = 0;
         if let Some(bang) = self.eat(Tok::Bang) {
-            let inner = self.unary_expr(depth + 1)?;
+            let inner = self.unary_expr(depth + 1, height)?;
+            self.fold_height(height, 0)?;
             let span = bang.span.to(inner.span());
             return Ok(Expr::Not(Box::new(inner), span));
         }
         if self.eat(Tok::LParen).is_some() {
-            let inner = self.expr(depth + 1)?;
+            let inner = self.expr(depth + 1, height)?;
             self.expect(Tok::RParen, "`)`")?;
             return Ok(inner);
         }
@@ -1801,12 +1814,13 @@ impl Parser<'_> {
             let set = self.expect_ident("a set name")?;
             return Ok(Expr::IdentIn { ident: name, set });
         }
+        let mut height = 0;
         let atom = if self.at(Tok::LParen) {
-            self.value_call(name, depth)?
+            self.value_call(name, depth, &mut height)?
         } else {
             ValueExprAst::Ident(name)
         };
-        let lhs = self.value_expr_from_atom(atom)?;
+        let lhs = self.value_expr_from_atom(atom, &mut height)?;
         self.value_cmp_tail(lhs)
     }
 
@@ -1850,13 +1864,15 @@ impl Parser<'_> {
     /// u32 arithmetic (LAN-299, LAN-2791). `*`/`/`/`%` bind tighter than `+`/`-`;
     /// both bind tighter than comparisons. Chained operators count
     /// toward [`MAX_EXPR_DEPTH`] like `&&`/`||` chains do.
-    fn value_expr(&mut self, mut depth: u32) -> PResult<ValueExprAst> {
-        let mut lhs = self.value_mul(depth)?;
+    fn value_expr(&mut self, mut depth: u32, height: &mut u32) -> PResult<ValueExprAst> {
+        let mut lhs = self.value_mul(depth, height)?;
         while let Some(op @ (ArithOp::Add | ArithOp::Sub)) = self.peek_arith() {
             self.bump();
             depth += 1;
             self.check_expr_depth(depth)?;
-            let rhs = self.value_mul(depth)?;
+            let mut right = 0;
+            let rhs = self.value_mul(depth, &mut right)?;
+            self.fold_height(height, right)?;
             let span = lhs.span().to(rhs.span());
             lhs = ValueExprAst::Binary {
                 op,
@@ -1869,13 +1885,15 @@ impl Parser<'_> {
     }
 
     /// `value_mul := value_atom (("*"|"/"|"%") value_atom)*`.
-    fn value_mul(&mut self, mut depth: u32) -> PResult<ValueExprAst> {
-        let mut lhs = self.value_atom(depth)?;
+    fn value_mul(&mut self, mut depth: u32, height: &mut u32) -> PResult<ValueExprAst> {
+        let mut lhs = self.value_atom(depth, height)?;
         while let Some(op @ (ArithOp::Mul | ArithOp::Div | ArithOp::Rem)) = self.peek_arith() {
             self.bump();
             depth += 1;
             self.check_expr_depth(depth)?;
-            let rhs = self.value_atom(depth)?;
+            let mut right = 0;
+            let rhs = self.value_atom(depth, &mut right)?;
+            self.fold_height(height, right)?;
             let span = lhs.span().to(rhs.span());
             lhs = ValueExprAst::Binary {
                 op,
@@ -1891,8 +1909,9 @@ impl Parser<'_> {
     /// (`min`/`max`/`clamp` — contextual: only an identifier followed
     /// by `(` is a call), `route.`/`peer.` field, or a parenthesized
     /// value expression.
-    fn value_atom(&mut self, depth: u32) -> PResult<ValueExprAst> {
+    fn value_atom(&mut self, depth: u32, height: &mut u32) -> PResult<ValueExprAst> {
         self.check_expr_depth(depth)?;
+        *height = 0;
         match self.peek().map(|t| t.kind) {
             Some(Tok::Int) => {
                 let (value, span) = self.expect_u32("a u32 value")?;
@@ -1913,7 +1932,7 @@ impl Parser<'_> {
             Some(Tok::Ident) => {
                 let name = self.expect_ident("a parameter or builtin")?;
                 if self.at(Tok::LParen) {
-                    self.value_call(name, depth)
+                    self.value_call(name, depth, height)
                 } else {
                     Ok(ValueExprAst::Ident(name))
                 }
@@ -1921,7 +1940,7 @@ impl Parser<'_> {
             Some(Tok::RouteKw | Tok::PeerKw) => Ok(ValueExprAst::Field(self.field_path()?)),
             Some(Tok::LParen) => {
                 self.bump();
-                let inner = self.value_expr(depth + 1)?;
+                let inner = self.value_expr(depth + 1, height)?;
                 self.expect(Tok::RParen, "`)`")?;
                 Ok(inner)
             }
@@ -1933,11 +1952,19 @@ impl Parser<'_> {
 
     /// The argument list of a builtin call; the typechecker validates
     /// the name and arity.
-    fn value_call(&mut self, name: Spanned<String>, depth: u32) -> PResult<ValueExprAst> {
+    fn value_call(
+        &mut self,
+        name: Spanned<String>,
+        depth: u32,
+        height: &mut u32,
+    ) -> PResult<ValueExprAst> {
         self.expect(Tok::LParen, "`(`")?;
         let mut args = Vec::new();
         while !self.at(Tok::RParen) {
-            args.push(self.value_expr(depth + 1)?);
+            let mut arg_height = 0;
+            args.push(self.value_expr(depth + 1, &mut arg_height)?);
+            *height = (*height).max(arg_height + 1);
+            self.check_expr_depth(*height)?;
             if self.eat(Tok::Comma).is_none() {
                 break;
             }
@@ -1953,14 +1980,20 @@ impl Parser<'_> {
     /// (the comparison-RHS path: `rhs()` consumed an atom, then an
     /// arithmetic operator appeared). Finishes the `*`-level run the
     /// atom opens, then the `+`-level.
-    fn value_expr_from_atom(&mut self, atom: ValueExprAst) -> PResult<ValueExprAst> {
+    fn value_expr_from_atom(
+        &mut self,
+        atom: ValueExprAst,
+        height: &mut u32,
+    ) -> PResult<ValueExprAst> {
         let mut lhs = atom;
         let mut depth = 0u32;
         while let Some(op @ (ArithOp::Mul | ArithOp::Div | ArithOp::Rem)) = self.peek_arith() {
             self.bump();
             depth += 1;
             self.check_expr_depth(depth)?;
-            let rhs = self.value_atom(depth)?;
+            let mut right = 0;
+            let rhs = self.value_atom(depth, &mut right)?;
+            self.fold_height(height, right)?;
             let span = lhs.span().to(rhs.span());
             lhs = ValueExprAst::Binary {
                 op,
@@ -1973,7 +2006,9 @@ impl Parser<'_> {
             self.bump();
             depth += 1;
             self.check_expr_depth(depth)?;
-            let rhs = self.value_mul(depth)?;
+            let mut right = 0;
+            let rhs = self.value_mul(depth, &mut right)?;
+            self.fold_height(height, right)?;
             let span = lhs.span().to(rhs.span());
             lhs = ValueExprAst::Binary {
                 op,
@@ -1988,12 +2023,12 @@ impl Parser<'_> {
     /// Reinterpret an already-parsed comparison RHS as a value-expr
     /// atom (the arithmetic-continuation path). Non-u32-shaped
     /// operands get a spanned diagnostic.
-    fn rhs_into_value_atom(&mut self, rhs: Rhs) -> PResult<ValueExprAst> {
+    fn rhs_into_value_atom(&mut self, rhs: Rhs, height: &mut u32) -> PResult<ValueExprAst> {
         match rhs {
             Rhs::Int(value, span) => Ok(ValueExprAst::Lit(value, span)),
             Rhs::Ident(name) => {
                 if self.at(Tok::LParen) {
-                    self.value_call(name, 0)
+                    self.value_call(name, 0, height)
                 } else {
                     Ok(ValueExprAst::Ident(name))
                 }
@@ -2061,7 +2096,7 @@ impl Parser<'_> {
         // LAN-299: arithmetic after the field makes the whole
         // comparison a value comparison (`route.med + 50 >= p`).
         if self.peek_arith().is_some() {
-            let lhs = self.value_expr_from_atom(ValueExprAst::Field(field))?;
+            let lhs = self.value_expr_from_atom(ValueExprAst::Field(field), &mut 0)?;
             return self.value_cmp_tail(lhs);
         }
         let Some(op_token) = self.peek() else {
@@ -2082,7 +2117,7 @@ impl Parser<'_> {
                 // open a value expression (it was a parse error before
                 // arithmetic landed), e.g. `route.med == (x + 2) * 3`.
                 if self.at(Tok::LParen) {
-                    let rhs = self.value_expr(0)?;
+                    let rhs = self.value_expr(0, &mut 0)?;
                     let span = field.span.to(rhs.span());
                     return Ok(Expr::ValueCmp {
                         lhs: ValueExprAst::Field(field),
@@ -2099,8 +2134,9 @@ impl Parser<'_> {
                 if self.peek_arith().is_some()
                     || (matches!(rhs, Rhs::Ident(_)) && self.at(Tok::LParen))
                 {
-                    let atom = self.rhs_into_value_atom(rhs)?;
-                    let rhs = self.value_expr_from_atom(atom)?;
+                    let mut height = 0;
+                    let atom = self.rhs_into_value_atom(rhs, &mut height)?;
+                    let rhs = self.value_expr_from_atom(atom, &mut height)?;
                     let span = field.span.to(rhs.span());
                     return Ok(Expr::ValueCmp {
                         lhs: ValueExprAst::Field(field),
@@ -2167,7 +2203,7 @@ impl Parser<'_> {
             }
         };
         self.bump();
-        let rhs = self.value_expr(0)?;
+        let rhs = self.value_expr(0, &mut 0)?;
         let span = lhs.span().to(rhs.span());
         Ok(Expr::ValueCmp { lhs, op, rhs, span })
     }

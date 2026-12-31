@@ -4937,6 +4937,31 @@ fn value_expression_type_diagnostics() {
     );
 }
 
+#[test]
+fn mixed_precedence_counts_the_full_left_subtree() {
+    for (n, accepted) in [(127, true), (128, false)] {
+        let products = " * 1".repeat(n);
+        let clauses = " && route.med == 0".repeat(n);
+        let nested = " + 1".repeat(n - 1);
+        for body in [
+            format!("set med 1{products} + 1"),
+            format!("if route.med == 0{clauses} || route.med == 1 {{ accept }}"),
+            format!("set med (1{nested}) + 1 + 1"),
+        ] {
+            let source = format!("policy p {{ term t {{ {body} }} }}");
+            let result = RpolFile::parse(&source);
+            if accepted {
+                result.expect("depth 128");
+            } else {
+                let Err(report) = result else {
+                    panic!("accepted depth 129: {body}")
+                };
+                assert!(format!("{report:?}").contains("expression nesting exceeds"));
+            }
+        }
+    }
+}
+
 /// Arithmetic chains count toward the expression-depth budget like
 /// `&&`/`||` chains: a pathological operator run is a diagnostic, not
 /// a lowering/evaluation hazard.
