@@ -122,6 +122,20 @@ pub(super) async fn serve(
             continue;
         }
         let cache = link_cache_snapshot(&link_cache).await;
+        // The model and the Linux probe advance independently. A stable cache
+        // can still describe the old selector for the entire comparison.
+        if query.instances.iter().any(|instance| {
+            !HostBinding::matches(
+                cache
+                    .configured_bridges
+                    .get(&instance.id.as_u32())
+                    .map(AsRef::as_ref),
+                instance,
+            )
+        }) {
+            let _ = query.reply.send(Err(DataplaneError::HostBindingPending));
+            continue;
+        }
         let mut result = read(
             &mut source,
             &cache,
@@ -193,21 +207,6 @@ async fn read(
     places: &SharedHostPlaces,
     warned_no_ip_lookup: &mut bool,
 ) -> LocalHostChanges {
-    // The model and the Linux probe advance independently. A stable cache
-    // can still describe the old selector for the entire comparison.
-    if query.instances.iter().any(|instance| {
-        !HostBinding::matches(
-            cache
-                .configured_bridges
-                .get(&instance.id.as_u32())
-                .map(AsRef::as_ref),
-            instance,
-        )
-    }) {
-        return Err(DataplaneError::Other(
-            "bridge or VLAN binding changed before the local host read".to_owned(),
-        ));
-    }
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut hosts = HostComparison::new(&query.held);
     source
@@ -2447,7 +2446,10 @@ mod tests {
             .expect("reader idle")
             .await
             .expect("read");
-        assert!(stale.is_err(), "old VLAN supplied hosts: {stale:?}");
+        assert!(
+            matches!(stale, Err(DataplaneError::HostBindingPending)),
+            "unexpected VLAN comparison: {stale:?}"
+        );
         let mut cache30 = unbound.clone();
         cache30.bind_local_mac_vlan_attribution(&table30);
         super::super::publish_link_cache(&mut *shared.lock().await, Arc::new(cache30), &needed);

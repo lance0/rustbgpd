@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, LocalMacObservation, MacAddress};
-use rustbgpd_evpn_linux::{LocalHostChanges, LocalHostIps, LocalHostReader, LocalHosts};
+use rustbgpd_evpn_linux::{
+    DataplaneError, LocalHostChanges, LocalHostIps, LocalHostReader, LocalHosts,
+};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -84,6 +86,12 @@ impl LocalHostResync {
                 self.reply = None;
                 match result {
                     Ok(Ok(changes)) => self.changes = VecDeque::from(changes),
+                    Ok(Err(DataplaneError::HostBindingPending)) => {
+                        debug!("EVPN originator: waiting for the bridge or VLAN inventory");
+                        // Publication can precede this reply. Keep its earlier
+                        // deadline and let a later notification shorten the fallback.
+                        self.due = self.due.min(Instant::now() + RETRY_DELAY);
+                    }
                     Ok(Err(error)) => {
                         warn!(%error, "EVPN originator: local host read failed; nothing changed");
                         self.retry();
@@ -198,6 +206,7 @@ impl LocalHostResync {
         self.touched_mac_gone.clear();
         self.touched_ips.clear();
         self.due = Instant::now();
+        self.retry_at = self.due;
     }
 }
 
@@ -277,7 +286,7 @@ mod tests {
                 resync.ready(true).await;
             }
             tokio::time::advance(Duration::from_secs(read_time)).await;
-            let error = rustbgpd_evpn_linux::DataplaneError::Other("refused".to_owned());
+            let error = DataplaneError::Other("refused".to_owned());
             query.reply.send(Err(error)).unwrap();
             resync.ready(true).await;
             assert_eq!(next_read(&mut resync).await, RETRY_DELAY, "loss {loss}");
