@@ -429,7 +429,6 @@ fn list_or_none(items: impl IntoIterator<Item = String>) -> String {
 
 fn fmt_configured_community(criteria: &[CommunityMatch]) -> String {
     match criteria {
-        [] => "community (none)".to_string(),
         [only] => format!("community {}", bounded_value(&fmt_community_match(only))),
         many => format!(
             "community [{}]",
@@ -450,9 +449,6 @@ fn fmt_route_communities(criteria: &[CommunityMatch], ctx: &RouteContext<'_>) ->
             | CommunityMatch::RouteOrigin { .. }
             | CommunityMatch::ExactExt(_) => extended = true,
         }
-    }
-    if !standard && !large && !extended {
-        standard = true;
     }
     let mut parts = Vec::new();
     if standard {
