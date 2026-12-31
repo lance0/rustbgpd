@@ -927,6 +927,32 @@ def check_evpn_promql_safety(
         raise ValueError(f"{context}: multi-value $vrf must use the =~ matcher")
 
 
+REDUCER = re.compile(r"\b(?:sum|min|max|avg|group|stddev|stdvar|count_values|count|quantile)\b\s*")
+GROUPING = re.compile(r"\s*(by|without)\s*\(([^)]*)\)")
+
+
+def reducer_groups(expression: str):
+    """Read each reducer's own grouping, before or after its arguments."""
+    # Ignore parentheses and apparent calls inside PromQL string literals.
+    syntax = re.sub(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`''', '""', expression)
+    for reducer in REDUCER.finditer(syntax):
+        start = reducer.end()
+        grouping = GROUPING.match(syntax, start)
+        if grouping:
+            yield grouping.groups()
+        elif syntax.startswith("(", start):
+            depth = 1
+            for pos in range(start + 1, len(syntax)):
+                if syntax[pos] == "(":
+                    depth += 1
+                elif syntax[pos] == ")":
+                    depth -= 1
+                    if not depth:
+                        grouping = GROUPING.match(syntax, pos + 1)
+                        break
+            yield grouping.groups() if grouping else ("", "")
+
+
 def check_panel_series(panel: dict[str, Any]) -> None:
     """Keep selected daemons distinct and event rates separate from counts."""
     config = panel["fieldConfig"]
@@ -937,11 +963,7 @@ def check_panel_series(panel: dict[str, Any]) -> None:
         # Only aggregations that reduce samples to one row per group drop
         # unlisted labels. topk and bottomk select input samples and keep
         # their original labels; by/without only buckets the selection.
-        for modifier, grouping in re.findall(
-            r"\b(?:sum|min|max|avg|group|stddev|stdvar|count_values|count|quantile)\s*"
-            r"(?:(by|without)\s*\(([^)]*)\)\s*)?\(",
-            expr,
-        ):
+        for modifier, grouping in reducer_groups(expr):
             listed = "instance" in {label.strip() for label in grouping.split(",")}
             if listed == (modifier == "without"):
                 raise ValueError(f"{name} aggregates away instance")

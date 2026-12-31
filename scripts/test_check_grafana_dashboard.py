@@ -128,6 +128,10 @@ registry.register(Box::new(ready.clone())).unwrap();
         for expr in (
             'sum by (peer) (bgp_rib_prefixes{instance=~"$instance"})',
             'sum without (instance) (bgp_rib_prefixes{instance=~"$instance"})',
+            'max(bgp_rib_prefixes{instance=~"$instance"}) by (peer)',
+            'sum(bgp_rib_prefixes) without (instance)',
+            'max(sum(bgp_rib_prefixes)) by (instance)',
+            'sum(bgp_rib_prefixes) + max(bgp_rib_prefixes) by (instance)',
             'max by (peer) (bgp_rib_prefixes{instance=~"$instance"})',
         ):
             with self.subTest(expr=expr), self.assertRaisesRegex(
@@ -135,6 +139,9 @@ registry.register(Box::new(ready.clone())).unwrap();
                 target["expr"] = expr
                 CHECK.check_panel_series(panel)
         for expr in (
+            'max(bgp_rib_prefixes{instance=~"$instance"}) by (instance)',
+            'sum(abs(bgp_rib_prefixes)) without (job)',
+            'max(sum(bgp_rib_prefixes{peer=~"[(]"}) by (instance)) without (job)',
             'topk by (peer) (3, bgp_rib_prefixes{instance=~"$instance"})',
             'bottomk without (instance) (3, bgp_rib_prefixes{instance=~"$instance"})',
             'topk(3, bgp_rib_prefixes{instance=~"$instance"})',
