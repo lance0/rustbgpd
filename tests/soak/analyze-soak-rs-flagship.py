@@ -884,6 +884,8 @@ def parse_cycles(lines: list[str]) -> dict:
         if e:
             # Prefer the engine's own time: the runner can copy a line late.
             trip[e.group(1)] = int(e.group(2)) / 1_000_000 if e.group(2) else ts
+            if e.group(1) in ("announce_over", "reestablished"):
+                trip[e.group(1) + "_logged"] = ts
             if not e.group(2):
                 trip["copied"] = True
         else:
@@ -895,6 +897,7 @@ def parse_cycles(lines: list[str]) -> dict:
             if e:
                 trip["countdown_ms"] = int(e.group(1))
                 trip["countdown_action"] = e.group(2)
+                trip["countdown_logged"] = ts
                 continue
             e = re.match(r"^complete usage=(\d+) limit=(\d+) headroom=(\d+)$", rest)
             if e:
@@ -931,6 +934,11 @@ def check_trip(n: int, trip: dict, meta: dict, start: float, end: float) -> list
         )
     if trip.get("countdown_action") != "restart":
         defects.append(f"countdown action={trip.get('countdown_action')}")
+    # The CLI observation and both copied markers use the runner's clock,
+    # unlike the engine timestamps used below for the hold duration.
+    if ("countdown_logged" in trip and "announce_over_logged" in trip and "reestablished_logged" in trip
+            and not trip["announce_over_logged"] <= trip["countdown_logged"] <= trip["reestablished_logged"]):
+        defects.append("countdown outside the observed trip")
     countdown = trip.get("countdown_ms")
     restart_ms = meta["trip_restart_seconds"] * 1000
     if countdown is None or not 0 < countdown <= restart_ms:
@@ -1249,6 +1257,7 @@ def main() -> int:
     if not rows:
         print("error: samples.csv is empty", file=sys.stderr)
         return 2
+    previous_stamp = None
     for line, row in enumerate(rows, 2):
         for column in REQUIRED - {"timestamp"}:
             value = safe_float(row.get(column))
@@ -1265,7 +1274,10 @@ def main() -> int:
                       file=sys.stderr)
                 return 2
         try:
-            parse_ts(row["timestamp"])
+            stamp = parse_ts(row["timestamp"])
+            if previous_stamp is not None and stamp < previous_stamp:
+                raise ValueError("timestamp went backwards")
+            previous_stamp = stamp
         except ValueError:
             print(f"error: row {line}: invalid timestamp", file=sys.stderr)
             return 2

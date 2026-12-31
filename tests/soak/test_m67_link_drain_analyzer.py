@@ -26,19 +26,18 @@ def make_rows(pe1_states, pe2_states, rss_values=None):
         rows.append({
             "elapsed_sec": str(index * 60),
             "cycle": "0" if index == 0 else "1",
-            "phase": "drained" if index == 0 else (
-                "recovered" if index == 1 else "idle"),
+            "phase": ("bootstrap", "drained", "recovered")[index] if index < 3 else "idle",
             "pe1_rss_mb": rss, "pe2_rss_mb": rss, "vtep_rss_mb": rss,
             "pe1_session_established": pe1,
             "pe2_session_established": pe2,
             "pe1_restart_count": "0", "pe2_restart_count": "0",
             "vtep_restart_count": "0",
-            "pe1_link_drain": "1" if index == 0 else "0",
+            "pe1_link_drain": "1" if index == 1 else "0",
             "pe1_operator_drain": "0",
-            "pe2_df": "1" if index == 0 else "0",
-            "pe2_nondf": "0" if index == 0 else "1",
-            "blackout_ms": "100" if index == 0 else "",
-            "release_ms": "100" if index == 1 else "",
+            "pe2_df": "1" if index == 1 else "0",
+            "pe2_nondf": "0" if index == 1 else "1",
+            "blackout_ms": "100" if index in (1, 2) else "",
+            "release_ms": "100" if index == 2 else "",
             "failures": "0",
         })
     return rows
@@ -54,7 +53,10 @@ def analyze_csv(samples):
 
 
 def run_analyzer(pe1_states, pe2_states, rss_values=None):
-    rows = make_rows(pe1_states, pe2_states, rss_values)
+    return analyze_rows(make_rows(pe1_states, pe2_states, rss_values))
+
+
+def analyze_rows(rows):
     with tempfile.TemporaryDirectory() as tmp:
         samples = Path(tmp) / "samples.csv"
         with samples.open("w", newline="") as stream:
@@ -123,6 +125,26 @@ class M67AnalyzerContracts(unittest.TestCase):
         self.assertEqual(stats["pe2"]["samples"], 169)
         self.assertEqual(stats["pe1"]["max_consecutive_samples"], 2)
         self.assertEqual(stats["pe2"]["max_consecutive_samples"], 2)
+
+    def test_previous_cycle_cannot_cover_an_unfinished_drain(self):
+        rows = make_rows(["1"] * 31, ["1"] * 31)
+        rows.append(dict(rows[1], cycle="2", elapsed_sec="1860", blackout_ms="0"))
+        recovery = dict(rows[2], cycle="2", elapsed_sec="1920", blackout_ms="0", release_ms="0")
+        self.assertEqual(analyze_rows(rows + [recovery])[0].returncode, 0)
+        self.assertEqual(analyze_rows(rows)[0].returncode, 1)
+        for field, value in (("release_ms", "-1"), ("release_ms", "NaN"), ("cycle", "3"),
+                             ("blackout_ms", ""), ("blackout_ms", "1")):
+            with self.subTest(field=field, value=value):
+                result, _ = analyze_rows(rows + [dict(recovery, **{field: value})])
+                self.assertEqual(result.returncode, 1)
+
+    def test_counter_gaps_cannot_borrow_an_earlier_sample(self):
+        for field, value in (("failures", ""), ("failures", "0.5"), ("pe1_restart_count", ""),
+                             ("pe2_restart_count", "0.9"), ("vtep_restart_count", "NaN")):
+            with self.subTest(field=field, value=value):
+                rows = make_rows(["1"] * 31, ["1"] * 31)
+                rows[-1][field] = value
+                self.assertEqual(analyze_rows(rows)[0].returncode, 1)
 
     def test_three_unanswered_probes_in_a_row_fail(self):
         count = 31

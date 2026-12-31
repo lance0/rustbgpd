@@ -25,6 +25,11 @@ bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_input"} 40
 bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_private"} 90
 bgp_rib_paced_fallback_total{cause="ineligible_shape",job="authoritative_cohort"} 900
 bgp_rib_paced_fallback_total{cause="lag",job="initial_replay"} 2
+bgp_rib_paced_fallback_total{cause="lag",job="first_group_build"} 0
+bgp_rib_paced_fallback_total{cause="lag",job="per_client_best_build"} 0
+bgp_rib_paced_fallback_total{cause="lag",job="reload_build"} 0
+bgp_rib_paced_fallback_total{cause="lag",job="source_departure"} 0
+bgp_rib_paced_fallback_total{cause="lag",job="source_retirement"} 0
 bgp_log_lines_dropped_total 0
 """
 
@@ -256,6 +261,21 @@ class HotReloadAnalyzer(unittest.TestCase):
         self.fails(run, "paged_work")
         run = Run()
         run.metrics = run.metrics.replace('initial_replay"} 2', 'initial_replay"} 200')
+        self.fails(run, "paged_fallbacks")
+
+    def test_fallback_header_is_not_a_zero_count(self):
+        name = "bgp_rib_paced_fallback_total"
+        run = Run()
+        run.metrics = METRICS.replace('initial_replay"} 2', 'initial_replay"} 0')
+        self.assertEqual(run.verdict()[0], 0)
+        run.metrics = "\n".join(line for line in METRICS.splitlines() if not line.startswith(name))
+        run.metrics += f"\n# TYPE {name} counter\n"
+        self.fails(run, "paged_fallbacks")
+        run.metrics += f'{name}{{cause="lag",job="other"}} 0\n'
+        self.fails(run, "paged_fallbacks")
+        run.metrics += f'{name}{{cause="lag",job="first_group_build"}} 0\n'
+        self.fails(run, "paged_fallbacks")
+        run.metrics = METRICS + f'{name}{{cause="overflow",job="initial_replay"}} 0\n'
         self.fails(run, "paged_fallbacks")
 
     def test_restarts_without_retained_routes(self):

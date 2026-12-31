@@ -260,13 +260,13 @@ sample_row() {
     fi
     SCRAPE_FAILS=0
     pid_running "$H_PID" || return 0
-    grep -q '^rr_terminal_receipt,' "$RELOADSTALL_LOG" 2>/dev/null && return 0
     # Keep each command substitution in its own command. Bash 5.2 can fail
     # to parse a signal trap while expanding several substitutions in one
     # printf; a stop request must still run the ordered cleanup below.
     local timestamp rss_mb intern_size established flaps messages_sent max_prefix
     local registration_wait
     timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ) || :
+    grep -q '^rr_terminal_receipt,' "$RELOADSTALL_LOG" 2>/dev/null && return 0
     rss_mb=$(tree_rss_mb) || :
     intern_size=$(prom_get bgp_rib_attr_intern_global_size) || :
     established=$(prom_sum bgp_peer_session_established) || :
@@ -354,10 +354,8 @@ main() {
     if [[ -z ${SOAK_BIN_DIR:-} ]]; then
         log "building daemon + rbgp (--release) and reloadstall (--profile scale), locked"
         SOURCE_COMMIT="$(soak_source_commit)"
-        (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl) \
-            >"$RUN_DIR/build-root.log" 2>&1
-        (cd "$REPO_ROOT" && cargo build --profile scale --locked --target-dir target -p reloadstall) \
-            >"$RUN_DIR/build-reloadstall.log" 2>&1
+        soak_build release rustbgpd:rustbgpd rustbgpctl:rbgp >"$RUN_DIR/build-root.log" 2>&1
+        soak_build scale reloadstall:reloadstall >"$RUN_DIR/build-reloadstall.log" 2>&1
     fi
     DAEMON="${SOAK_BIN_DIR:-$REPO_ROOT/target/release}/rustbgpd"
     RBGP="${SOAK_BIN_DIR:-$REPO_ROOT/target/release}/rbgp"

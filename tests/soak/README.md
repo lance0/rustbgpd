@@ -460,8 +460,8 @@ Publish the 24h postmortem only after checking:
 - Every cycle observes pe1 link drain, pe2 DF promotion, AC-gate handover,
   bounded ping blackout, held recovery, pe1 DF restoration, and the CE MAC Type
   2 returning. The blackout is recorded as a `-1` sentinel (and the cycle fails
-  as unmeasured) if the prober produced fewer than two replies, so a missing
-  prober log can never read as a vacuous `0 ms` "perfect" failover.
+  as unmeasured) if the prober stopped early or produced fewer than two replies.
+  Two replies before the failure do not show that the probe ran through recovery.
 - `pe1_operator_drain` remains zero; the link stimulus must not leak into the
   operator reason.
 - Steady-state RSS slope after warmup is flat enough to rule out retained
@@ -557,8 +557,10 @@ python3 tests/soak/analyze-gate8b-soak.py \
 
 Gates: per-PE memory slope < 1.5 MB/h, peak RSS < 512 MB, DF
 transition counters monotone (no daemon restart inside the
-window), at least one full flip cycle observed, and the terminal row reports
-`pe2_running = 1` with both current-session gauges equal to 1.
+window), and the terminal row reports `pe2_running = 1` with both
+current-session gauges equal to 1. Keep `run.json` beside `samples.csv`.
+The analyzer requires at least one PE2 stop/start cycle and at least 90%
+of the planned cycles. Each cycle takes two flip intervals.
 
 ## When to run Gate 8b soak
 

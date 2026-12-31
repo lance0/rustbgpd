@@ -9,8 +9,9 @@ produces a JSON verdict against Gate 8b-specific gates:
     steady-state working set we accept)
   - Peak resident memory per PE < 512 MB
   - DF role-change counters: pe1 + pe2 counters monotonically
-    advance (no reset → no daemon restart), and the run must include
-    at least one PE2-running sample and one PE2-stopped sample.
+    advance (no reset → no daemon restart).
+  - PE2 stop/start cycles: at least one and 90% of the planned cycles
+    in the adjacent run.json.
 
 The BUM flag state is reported for diagnostics, but not currently
 gated: with the default modulo election in this topology PE1 remains
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from itertools import pairwise
 import json
 import math
 from pathlib import Path
@@ -252,6 +254,17 @@ def main():
             except ValueError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 sys.exit(2)
+    try:
+        plan = strict_json_loads(Path(args.samples_csv).with_name("run.json").read_text())
+        hours = check_nonnegative(plan["soak_hours"], "soak_hours")
+        interval = plan["flip_interval_sec"]
+        if not hours or type(interval) is not int or interval <= 0:
+            raise ValueError("expected positive soak_hours and integer flip_interval_sec")
+        # Each flip toggles PE2 once. A full cycle takes two intervals.
+        minimum_cycles = max(1, math.ceil(0.9 * hours * 3600 / (2 * interval)))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        print(f"ERROR: invalid run.json: {exc}", file=sys.stderr)
+        sys.exit(2)
     runtime_sec = elapsed[-1] - elapsed[0]
     warmup_cutoff = elapsed[0] + int(runtime_sec * args.warmup_frac)
     steady = [(i, r) for i, r in enumerate(rows) if elapsed[i] >= warmup_cutoff]
@@ -341,9 +354,11 @@ def main():
          f"{pe2_peak:.1f} MB vs cap {args.mem_peak_fail}")
     gate("pe1_df_changes_monotone", pe1_mono, pe1_mono_detail)
     gate("pe2_df_changes_monotone", pe2_mono, pe2_mono_detail)
+    cycles = sum(a["pe2_running"] == "0" and b["pe2_running"] == "1"
+                 for a, b in pairwise(rows))
     gate("ran_through_at_least_one_full_flip_cycle",
-         pe2_running_samples > 0 and pe2_stopped_samples > 0,
-         f"pe2 running={pe2_running_samples} stopped={pe2_stopped_samples}")
+         cycles >= minimum_cycles,
+         f"PE2 stop/start cycles={cycles}, required={minimum_cycles}")
     gate(
         "terminal_sessions_recovered",
         terminal["pe2_running"] == "1"

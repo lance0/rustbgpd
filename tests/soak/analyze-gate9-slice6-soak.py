@@ -188,6 +188,11 @@ def main() -> None:
                     f"first sample at {first_elapsed:.0f}s does not start "
                     f"within warmup+interval "
                     f"({args.warmup_sec + args.sample_interval_sec}s)")
+            # Allow one interval of scheduling slack, as at the window edges.
+            for start, stop in zip(elapsed_values, elapsed_values[1:]):
+                if stop - start > 2 * args.sample_interval_sec:
+                    errors.append(f"missing samples between {start:g}s and {stop:g}s")
+                    break
             if (last_elapsed + args.sample_interval_sec
                     < args.duration_sec):
                 errors.append(

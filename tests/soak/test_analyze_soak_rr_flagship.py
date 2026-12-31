@@ -371,6 +371,13 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertFalse(gate["pass"])
         self.assertEqual(gate["value"]["hold_bad_samples"], 1)
 
+    def test_reversed_timestamp_cannot_move_a_miss_into_terminal_refresh(self):
+        rows = smoke_rows()
+        rows[4].update(timestamp=ts(246), readyz_code="503")
+        result, _ = run_analyzer(rows, smoke_cycles(), smoke_meta())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("timestamp", result.stderr)
+
     def test_hold_window_slow_200_fails(self):
         rows = smoke_rows()
         rows[4]["readyz_ms"] = "300.0"
@@ -443,6 +450,13 @@ class RrFlagshipAnalyzerContracts(unittest.TestCase):
         gate = payload["gates"]["readyz"]
         self.assertFalse(gate["pass"])
         self.assertGreaterEqual(gate["value"]["observation_gap_count"], 1)
+
+    def test_old_receipt_cannot_cover_the_terminal_tail(self):
+        receipt = receipt_line(340, wall_us=int((T0.timestamp() - 86400) * 1_000_000))
+        cycles = [receipt if "rr_terminal_receipt" in line else line for line in smoke_cycles()]
+        result, payload = run_analyzer(smoke_rows(), cycles, smoke_meta())
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(payload["gates"]["readyz"]["pass"])
 
     def test_slow_scrape_receipt_uses_its_own_time_for_tail_gap(self):
         wall_us = int((T0.timestamp() + 250) * 1_000_000)

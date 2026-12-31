@@ -316,7 +316,7 @@ start_prober() {
 
 stop_prober() {
     local tag=${1:?}
-    docker exec "$HR" sh -c 'kill -TERM "$(cat "/tmp/m67-soak-$1.pid")" 2>/dev/null' _ "$tag" || true
+    docker exec "$HR" sh -c 'kill -TERM "$(cat "/tmp/m67-soak-$1.pid")" 2>/dev/null' _ "$tag" || return 1
     sleep 1
     if [ "$active_prober_tag" = "$tag" ]; then
         active_prober_tag=""
@@ -475,10 +475,13 @@ run_cycle() {
         || mark_failure "cycle $cycle: pe2 did not originate CE MAC"
     wait_ping 90 || mark_failure "cycle $cycle: ping did not recover through pe2"
     sleep 2
-    stop_prober "$tag"
-    blackout_ms=$(prober_max_gap_ms "$tag")
+    if stop_prober "$tag"; then
+        blackout_ms=$(prober_max_gap_ms "$tag")
+    else
+        blackout_ms=-1
+    fi
     if [ "$blackout_ms" -lt 0 ]; then
-        mark_failure "cycle $cycle: blackout unmeasured (prober produced <2 replies)"
+        mark_failure "cycle $cycle: blackout unmeasured (prober stopped early or produced <2 replies)"
     elif [ "$blackout_ms" -ge "$BLACKOUT_BOUND_MS" ]; then
         mark_failure "cycle $cycle: blackout ${blackout_ms}ms >= ${BLACKOUT_BOUND_MS}ms"
     fi

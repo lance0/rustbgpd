@@ -462,7 +462,8 @@ LEASE_ROWS = [
     {**BASE, "elapsed_sec": str(elapsed), "live_target": "8", "frr_route_count": "8",
      "churn_cycles": str(cycles), "add_total": "8", "del_total": "0",
      "flap_count": "0", "uptime_seconds": str(10 + elapsed)}
-    for elapsed, cycles in ((0, 0), (120, 1))
+    # Initial and terminal CSV rows bracket the three paired live samples.
+    for elapsed, cycles in ((0, 0), (0, 0), (60, 1), (120, 1), (121, 1))
 ]
 # The banner a daemon with both gRPC listeners prints (TCP, then UDS).
 DUAL_LISTENER_LOG = (
@@ -537,6 +538,11 @@ class LeaseModeContracts(unittest.TestCase):
                          {"expired": {"attempts": 1, "refused": 1},
                           "superseded": {"attempts": 1, "refused": 1}})
 
+    def test_one_millisecond_is_live_even_without_the_flapping_owner(self):
+        samples = LEASE_SAMPLES.replace(lease_sample(60), lease_sample(60, owners=("soak-lease-1",)))
+        result = run_lease_analyzer(samples=samples.replace("9000", '"1"'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_lease_cycle_floor_rounds_up(self):
         # 281 active seconds over 140 s per cycle is 2.007, so two cycles do
         # not meet the precommitted floor; rounding down would accept them.
@@ -576,10 +582,11 @@ class LeaseModeContracts(unittest.TestCase):
                 "events": events.replace("114.1 soak-lease-2 stale_renew refused phase=superseded\n", "")}),
             # A healthy owner's prefixes went missing at FRR.
             "healthy_prefixes_missing": ("lease_healthy_presence", {
-                "samples": LEASE_SAMPLES + lease_sample(120, counts=(3, 4)) + "\n"}),
+                "samples": LEASE_SAMPLES.replace(lease_sample(120), lease_sample(120, counts=(3, 4)))}),
             "healthy_lease_missing": ("lease_healthy_presence", {
-                "samples": lease_sample(60, owners=("soak-lease-2",)) + "\n"}),
-            "no_presence_samples": ("lease_healthy_presence", {"samples": ""}),
+                "samples": LEASE_SAMPLES.replace(lease_sample(60), lease_sample(60, owners=("soak-lease-2",)))}),
+            "expired_healthy": ("lease_healthy_presence", {
+                "samples": LEASE_SAMPLES.replace("9000", "0", 1)}),
             "expiry_late": ("lease_flap_expiry", {
                 "events": events.replace("at=113.6", "at=118.2")}),
             "expiry_never": ("lease_flap_expiry", {
@@ -620,6 +627,12 @@ class LeaseModeContracts(unittest.TestCase):
     def test_missing_or_malformed_lease_evidence_is_input_error(self):
         cases = {
             "no_events": {"events": None},
+            "missing_middle": {"samples": LEASE_SAMPLES.replace(lease_sample(60) + "\n", "")},
+            "duplicate_instead_of_middle": {"samples": LEASE_SAMPLES.replace(lease_sample(60), lease_sample(0))},
+            "one_sample": {"samples": lease_sample(0)},
+            "no_presence_samples": {"samples": ""},
+            **{f"remaining_{value}": {"samples": LEASE_SAMPLES.replace("9000", value, 1)}
+               for value in ("-1", "0.5", "4294967296", "true")},
             "no_samples": {"samples": None},
             "no_readyz": {"readyz": None},
             "unknown_owner": {"events": LEASE_EVENTS + "1.0 someone renew renewed\n"},

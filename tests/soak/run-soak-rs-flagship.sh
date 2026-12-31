@@ -677,10 +677,8 @@ main() {
     if [[ -z ${SOAK_BIN_DIR:-} ]]; then
         log "building daemon + rbgp (--release) and reloadstall (--profile scale), locked"
         SOURCE_COMMIT="$(soak_source_commit)"
-        (cd "$REPO_ROOT" && cargo build --release --locked --target-dir target -p rustbgpd -p rustbgpctl) \
-            >"$RUN_DIR/build-root.log" 2>&1
-        (cd "$REPO_ROOT" && cargo build --profile scale --locked --target-dir target -p reloadstall) \
-            >"$RUN_DIR/build-reloadstall.log" 2>&1
+        soak_build release rustbgpd:rustbgpd rustbgpctl:rbgp >"$RUN_DIR/build-root.log" 2>&1
+        soak_build scale reloadstall:reloadstall >"$RUN_DIR/build-reloadstall.log" 2>&1
     fi
     DAEMON="${SOAK_BIN_DIR:-$REPO_ROOT/target/release}/rustbgpd"
     RBGP="${SOAK_BIN_DIR:-$REPO_ROOT/target/release}/rbgp"

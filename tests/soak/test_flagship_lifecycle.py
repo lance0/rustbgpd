@@ -235,7 +235,20 @@ class FlagshipLifecycleContracts(unittest.TestCase):
                              "config-gen-a.toml", "config-gen-b.toml"):
                     (directory / name).write_text("stub\\n")
                 """),
-            fake_bin / "cargo": "#!/usr/bin/env bash\nexit 0\n",
+            fake_bin / "cargo": textwrap.dedent("""\
+                #!/usr/bin/env python3
+                import json, os, sys
+                from pathlib import Path
+                for flag, name in zip(sys.argv, sys.argv[1:]):
+                    if flag != "--bin":
+                        continue
+                    root = Path.cwd() / "target"
+                    if name == os.getenv("MOVED_BIN"):
+                        root /= "host-triple"
+                    profile = "scale" if name == "reloadstall" else "release"
+                    print(json.dumps(dict(reason="compiler-artifact", fresh=True,
+                                          executable=str(root / profile / name))))
+                """),
             fake_bin / "curl": textwrap.dedent("""\
                 #!/usr/bin/env bash
                 for argument in "$@"; do
@@ -387,6 +400,22 @@ class FlagshipLifecycleContracts(unittest.TestCase):
             start_new_session=True,
         )
         return process, port, environment, process.pid
+
+    def test_stale_conventional_binaries_do_not_get_a_receipt(self):
+        for runner, moved in zip(RUNNERS, ("rustbgpd", "reloadstall", "evpn-rr-soak"), strict=True):
+            with self.subTest(runner=runner), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                script, run_dir, _, env = self.write_actual_main_stub(directory, runner)
+                # Stop at the first attempted hash even if stale executables were selected.
+                stop = directory / "bin/sha256sum"
+                stop.write_text("#!/bin/sh\nexit 1\n")
+                stop.chmod(0o755)
+                result = subprocess.run(
+                    ["bash", str(script), str(HERE / runner), str(directory / "repo"), str(run_dir)],
+                    env=env | {"MOVED_BIN": moved}, capture_output=True, timeout=10, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((run_dir / "binaries.sha256").exists())
+                self.assertIn(moved, "".join(p.read_text() for p in run_dir.glob("build*.log")))
 
     def test_stop_targets_the_actual_runner_and_waits_for_cleanup(self):
         for runner in RUNNERS:

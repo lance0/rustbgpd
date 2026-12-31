@@ -48,7 +48,8 @@ MIN_SLOPE_SECONDS = 3600.0
 OPERATIONS = {"sighup", "apply", "confirm", "abort", "timeout", "rollback", "dataset", "refused"}
 FLIPPING = OPERATIONS - {"dataset", "refused"}
 # Jobs whose fallback is a whole table in one turn. The other jobs try a shortcut first, and their fallback is normal.
-PAGED_JOBS = r'job="(first_group_build|initial_replay|per_client_best_build|reload_build|source_departure|source_retirement)"'
+PAGED_JOBS = ("first_group_build", "initial_replay", "per_client_best_build",
+              "reload_build", "source_departure", "source_retirement")
 KINDS = {"shared", "own", "addpath", "dataset", "vpn", "ownvpn", "flowspec", "evpn"}
 # The kinds whose first table goes out in pages, and the family of that table.
 PAGED = {"shared": "u", "own": "u", "addpath": "u", "dataset": "u", "flowspec": "u", "ownvpn": "v", "evpn": "e"}
@@ -263,10 +264,21 @@ def analyze(run: Path, meta: dict, events: list[dict], probe: list[dict], rows: 
         all(paged[k] >= max(1, len(rounds) / 4) for k in PAGED) and all(departures.values()) and prefixes >= 10000,
         limit="each paged kind of client in every fourth round, both kinds of departure pages, 10,000 prefixes at quiet points",
     )
-    fallbacks = {k: v for k, v in counters(metrics, "bgp_rib_paced_fallback_total").items() if v}
-    late = sum(v for k, v in fallbacks.items() if 'cause="ineligible_shape"' not in k and re.search(PAGED_JOBS, k))
-    share = late / max(1, len(ops) + sum(returned.values()))
-    gates["paged_fallbacks"] = gate(round(share, 4), "bgp_rib_paced_fallback_total" in metrics and share <= FALLBACK_SHARE_LIMIT,
+    samples = counters(metrics, "bgp_rib_paced_fallback_total")
+    # The daemon registers every cause for every job, even at zero.
+    causes = {job: set() for job in PAGED_JOBS}
+    counted = 0
+    for labels, value in samples.items():
+        fields = dict(re.findall(r'(\w+)="([^"]+)"', labels))
+        job, cause = fields.get("job"), fields.get("cause")
+        if job in causes and cause and cause != "ineligible_shape":
+            causes[job].add(cause)
+            counted += value
+    expected = causes[PAGED_JOBS[0]]
+    complete = bool(expected) and all(seen == expected for seen in causes.values())
+    fallbacks = {k: v for k, v in samples.items() if v}
+    share = counted / max(1, len(ops) + sum(returned.values()))
+    gates["paged_fallbacks"] = gate(round(share, 4), complete and share <= FALLBACK_SHARE_LIMIT,
                                     limit=FALLBACK_SHARE_LIMIT, by_cause=fallbacks)
 
     rss = [(float(r["elapsed_sec"]) / 3600, float(r["rss_mb"])) for r in rows]

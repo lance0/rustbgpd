@@ -33,9 +33,11 @@ def healthy_rows():
     return rows
 
 
-def run_analyzer(fields, rows):
+def run_analyzer(fields, rows, hours=5):
     with tempfile.TemporaryDirectory() as tmp:
         samples = Path(tmp) / "samples.csv"
+        if hours is not None:
+            (samples.parent / "run.json").write_text(json.dumps({"soak_hours": hours, "flip_interval_sec": 9000}))
         with samples.open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
@@ -55,6 +57,21 @@ class Gate8bRecoveryContract(unittest.TestCase):
         terminal = next(g for g in report["gates"]
                         if g["name"] == "terminal_sessions_recovered")
         self.assertTrue(terminal["pass"])
+
+    def test_half_window_cannot_pass_on_a_healthy_terminal_sample(self):
+        result, report = run_analyzer(FIELDS, healthy_rows(), hours=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual([g["name"] for g in report["gates"] if not g["pass"]],
+                         ["ran_through_at_least_one_full_flip_cycle"])
+        # Exactly 90%: nine observed cycles against ten planned.
+        rows = healthy_rows()
+        for i in range(16):
+            rows.append(dict(rows[-1], elapsed_sec=str(18000 + i + 1), pe2_running=str(i % 2)))
+        self.assertEqual(run_analyzer(FIELDS, rows, hours=50)[0].returncode, 0)
+        self.assertEqual(run_analyzer(FIELDS, rows, hours=50.1)[0].returncode, 1)
+        for hours in (None, True, 0, -1, "5"):
+            with self.subTest(hours=hours):
+                self.assertEqual(run_analyzer(FIELDS, healthy_rows(), hours)[0].returncode, 2)
 
     def test_terminal_clauses_fail_independently(self):
         cases = (
