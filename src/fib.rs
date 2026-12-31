@@ -16,7 +16,7 @@ use rustbgpd_rib::{FibInstallCandidate, FibInstallNextHop, PeerId, Route, RouteO
 use rustbgpd_wire::AspaValidationContext;
 use rustbgpd_wire::Prefix;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
@@ -124,10 +124,9 @@ pub(crate) struct FibIntent {
     /// Exact page-walk rejection counts per `(table, reason)` for the four
     /// bounded filter rejection reasons.
     pub filter_drop_totals: BTreeMap<(FibTableKey, FibFilterDropKind), u64>,
-    /// Tables whose candidate count exceeded `max_routes`. New growth and
-    /// replacement are suppressed, while eligible already-owned rows may still
-    /// be repaired or withdrawn.
-    pub frozen_tables: BTreeSet<FibTableKey>,
+    /// Tables frozen at their `max_routes` limit. Keep the limit even when
+    /// every eligible row is owned and there are no rejection examples.
+    pub frozen_tables: BTreeMap<FibTableKey, u32>,
     /// Route keys still eligible while their table is frozen. Kept separate
     /// from `drops` so operator status payloads can stay bounded.
     pub frozen_eligible_keys: BTreeSet<FibRouteKey>,
@@ -153,6 +152,7 @@ impl FibIntent {
         &mut self,
         exact: Self,
         exact_present: &BTreeSet<Prefix>,
+        owned: &FibOwnedState,
     ) -> BTreeSet<FibRouteKey> {
         #[cfg(test)]
         {
@@ -165,26 +165,6 @@ impl FibIntent {
             self.frozen_eligible_keys
                 .retain(|key| !exact_present.contains(&key.prefix));
         }
-        let already_frozen = self.frozen_tables.clone();
-        let mut newly_frozen: BTreeMap<FibTableKey, Vec<FibRoute>> = BTreeMap::new();
-        for table_key in exact.frozen_tables {
-            if self.frozen_tables.insert(table_key) {
-                let mut moved = Vec::new();
-                self.routes.retain(|key, route| {
-                    if key.table_key() == table_key {
-                        moved.push(route.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                for route in &moved {
-                    self.frozen_eligible_keys.insert(route.key);
-                }
-                newly_frozen.insert(table_key, moved);
-            }
-        }
-
         let mut exact_confirmed = BTreeSet::new();
         for key in exact.frozen_eligible_keys {
             exact_confirmed.insert(key);
@@ -192,7 +172,7 @@ impl FibIntent {
         }
         for (key, route) in exact.routes {
             exact_confirmed.insert(key);
-            if self.frozen_tables.contains(&key.table_key()) {
+            if self.frozen_tables.contains_key(&key.table_key()) {
                 self.frozen_eligible_keys.insert(key);
             } else {
                 self.routes.insert(key, route);
@@ -229,7 +209,7 @@ impl FibIntent {
         }
         for drop in exact.drops {
             if let FibDrop::RouteLimitExceeded { key, .. } = &drop
-                && already_frozen.contains(&key.table_key())
+                && self.frozen_tables.contains_key(&key.table_key())
             {
                 continue;
             }
@@ -238,55 +218,60 @@ impl FibIntent {
             }
         }
 
-        for (table_key, moved_routes) in newly_frozen {
-            self.finalize_newly_frozen_table(table_key, moved_routes);
+        for (table_key, limit) in exact.frozen_tables {
+            if self.frozen_tables.insert(table_key, limit).is_none() {
+                self.finalize_newly_frozen_table(table_key, limit, owned);
+            }
         }
 
         exact_confirmed
     }
 
-    fn finalize_newly_frozen_table(&mut self, table_key: FibTableKey, moved_routes: Vec<FibRoute>) {
-        let mut limit = None;
-        let mut present_limit_keys = HashSet::new();
-        for drop in &self.drops {
-            if let FibDrop::RouteLimitExceeded {
-                key,
-                limit: drop_limit,
-                ..
-            } = drop
-                && key.table_key() == table_key
-            {
-                limit = Some(*drop_limit);
-                present_limit_keys.insert(*key);
-            }
-        }
+    fn finalize_newly_frozen_table(
+        &mut self,
+        table_key: FibTableKey,
+        limit: u32,
+        owned: &FibOwnedState,
+    ) {
+        // Exact matches already replaced overlapping page entries. Keep their
+        // samples first, then fill remaining slots in page-key order.
         let mut counters = RouteLimitDropCounters {
-            sampled: present_limit_keys.len(),
-            total: 0,
+            sampled: self
+                .drops
+                .iter()
+                .filter(|drop| {
+                    matches!(drop,
+                        FibDrop::RouteLimitExceeded { key, .. } if key.table_key() == table_key
+                    )
+                })
+                .count(),
+            total: self
+                .frozen_eligible_keys
+                .iter()
+                .filter(|key| key.table_key() == table_key && !owned.routes.contains_key(key))
+                .count(),
         };
-        if let Some(limit) = limit {
-            for projected in moved_routes {
-                if present_limit_keys.insert(projected.key) {
-                    push_route_limit_drop(
-                        self,
-                        &projected.table_name.clone(),
-                        &projected,
-                        limit,
-                        &mut counters,
-                    );
-                }
+        self.routes.retain(|key, route| {
+            if key.table_key() != table_key {
+                return true;
             }
-        }
-        let total_count = self
-            .frozen_eligible_keys
-            .iter()
-            .filter(|key| key.table_key() == table_key)
-            .count();
+            self.frozen_eligible_keys.insert(*key);
+            if !owned.routes.contains_key(key) {
+                push_route_limit_drop(
+                    &mut self.drops,
+                    &route.table_name,
+                    route,
+                    limit,
+                    &mut counters,
+                );
+            }
+            false
+        });
         annotate_route_limit_drops(
             &mut self.drops,
             Some(table_key),
             counters.sampled,
-            total_count,
+            counters.total,
         );
     }
 }
@@ -1166,9 +1151,9 @@ impl FibIntentBuilder {
         &mut self,
         candidates: &[FibInstallCandidate],
         deadline: tokio::time::Instant,
-        owned: Option<&FibOwnedState>,
+        owned: &FibOwnedState,
     ) -> bool {
-        self.push_inner(candidates, Some(deadline), owned)
+        self.push_inner(candidates, Some(deadline), Some(owned))
     }
 
     fn push_inner(
@@ -1451,11 +1436,11 @@ fn record_if_over_route_limit(
         if projected_len <= limit as usize {
             return false;
         }
-        intent.frozen_tables.insert(key.table_key());
+        intent.frozen_tables.insert(key.table_key(), limit);
         for projected in std::mem::take(&mut intent.routes).into_values() {
             intent.frozen_eligible_keys.insert(projected.key);
             if !is_owned(&projected.key) {
-                push_route_limit_drop(intent, table_name, &projected, limit, counters);
+                push_route_limit_drop(&mut intent.drops, table_name, &projected, limit, counters);
             }
         }
     }
@@ -1464,7 +1449,7 @@ fn record_if_over_route_limit(
         return true;
     }
     push_route_limit_drop_for_route(
-        intent,
+        &mut intent.drops,
         table_name,
         key,
         route.next_hop,
@@ -1477,14 +1462,14 @@ fn record_if_over_route_limit(
 }
 
 fn push_route_limit_drop(
-    intent: &mut FibIntent,
+    drops: &mut Vec<FibDrop>,
     table_name: &str,
     route: &FibRoute,
     limit: u32,
     counters: &mut RouteLimitDropCounters,
 ) {
     push_route_limit_drop_for_route(
-        intent,
+        drops,
         table_name,
         route.key,
         route.target.primary(),
@@ -1531,7 +1516,7 @@ struct RouteLimitDropCounters {
     reason = "the sampled drop row records each field of the rejected route"
 )]
 fn push_route_limit_drop_for_route(
-    intent: &mut FibIntent,
+    drops: &mut Vec<FibDrop>,
     table_name: &str,
     key: FibRouteKey,
     next_hop: IpAddr,
@@ -1544,7 +1529,7 @@ fn push_route_limit_drop_for_route(
     if counters.sampled >= MAX_SAMPLED_DROPS_PER_TABLE_REASON {
         return;
     }
-    intent.drops.push(FibDrop::RouteLimitExceeded {
+    drops.push(FibDrop::RouteLimitExceeded {
         table_name: table_name.to_string(),
         key,
         next_hop,
@@ -1630,7 +1615,7 @@ pub(crate) fn compute_fib_diff(
 
     let mut desired = ordered_lookup(&intent.routes);
     for (key, owned_route) in &owned.routes {
-        if intent.frozen_tables.contains(&key.table_key())
+        if intent.frozen_tables.contains_key(&key.table_key())
             && (intent.frozen_eligible_keys.contains(key) || desired(key).is_some())
         {
             match kernel.routes.get(key) {
@@ -1659,7 +1644,7 @@ pub(crate) fn compute_fib_diff(
     let mut prior = ordered_lookup(&owned.routes);
     let mut observed = ordered_lookup(&kernel.routes);
     for (key, desired) in &intent.routes {
-        if intent.frozen_tables.contains(&key.table_key()) {
+        if intent.frozen_tables.contains_key(&key.table_key()) {
             continue;
         }
         match (prior(key), observed(key)) {
@@ -2358,7 +2343,7 @@ mod tests {
         let intent = project_fib_intent(&[table], &candidates(routes));
 
         assert!(intent.routes.is_empty());
-        assert!(intent.frozen_tables.contains(&FibTableKey {
+        assert!(intent.frozen_tables.contains_key(&FibTableKey {
             table_id: 1000,
             metric: 200,
         }));
@@ -2674,7 +2659,7 @@ mod tests {
         let intent = FibIntent {
             routes: BTreeMap::from([(desired.key, desired)]),
             drops: vec![],
-            frozen_tables: BTreeSet::from([previous.key.table_key()]),
+            frozen_tables: BTreeMap::from([(previous.key.table_key(), 1)]),
             frozen_eligible_keys: BTreeSet::from([previous.key]),
             ..FibIntent::default()
         };
@@ -2732,7 +2717,7 @@ mod tests {
                 (table_b_key, FibFilterDropKind::PeerNotAllowed),
                 1,
             )]),
-            frozen_tables: BTreeSet::from([key_a_p1.table_key()]),
+            frozen_tables: BTreeMap::from([(key_a_p1.table_key(), 1)]),
             frozen_eligible_keys: BTreeSet::from([key_a_p1]),
         };
         let exact_intent = FibIntent {
@@ -2744,7 +2729,8 @@ mod tests {
         };
         let exact_present = BTreeSet::from([p1, p2, p3]);
 
-        let restored = page_intent.merge_exact(exact_intent, &exact_present);
+        let restored =
+            page_intent.merge_exact(exact_intent, &exact_present, &FibOwnedState::default());
 
         assert!(
             page_intent.routes.is_empty(),
@@ -2788,12 +2774,12 @@ mod tests {
                 route(q, ip("203.0.113.3"), RouteOrigin::Ebgp, 0),
             ]),
         );
-        assert!(exact_intent.frozen_tables.contains(&FibTableKey {
+        assert!(exact_intent.frozen_tables.contains_key(&FibTableKey {
             table_id: 1000,
             metric: 200,
         }));
 
-        let _ = page_intent.merge_exact(exact_intent, &exact_present);
+        let _ = page_intent.merge_exact(exact_intent, &exact_present, &FibOwnedState::default());
 
         assert!(
             page_intent.routes.is_empty(),
@@ -2868,12 +2854,12 @@ mod tests {
             .collect();
         let (exact_intent, exact_present) =
             project_fib_exact_intent(&[table_a], &candidates(exact_routes));
-        assert!(exact_intent.frozen_tables.contains(&FibTableKey {
+        assert!(exact_intent.frozen_tables.contains_key(&FibTableKey {
             table_id: 1000,
             metric: 200,
         }));
 
-        let _ = page_intent.merge_exact(exact_intent, &exact_present);
+        let _ = page_intent.merge_exact(exact_intent, &exact_present, &FibOwnedState::default());
 
         assert_eq!(page_intent.routes.len(), 0);
         assert_eq!(
@@ -2934,12 +2920,12 @@ mod tests {
                 route_from_peer(q, ip("203.0.113.3"), RouteOrigin::Ebgp, 0, allowed_peer),
             ]),
         );
-        assert!(exact_intent.frozen_tables.contains(&FibTableKey {
+        assert!(exact_intent.frozen_tables.contains_key(&FibTableKey {
             table_id: 1000,
             metric: 200,
         }));
 
-        let _ = page_intent.merge_exact(exact_intent, &exact_present);
+        let _ = page_intent.merge_exact(exact_intent, &exact_present, &FibOwnedState::default());
 
         assert_eq!(page_intent.routes.len(), 0);
         assert_eq!(
@@ -3012,7 +2998,7 @@ mod tests {
         );
         assert_eq!(exact_intent.drops.len(), 0);
 
-        let _ = page_intent.merge_exact(exact_intent, &exact_present);
+        let _ = page_intent.merge_exact(exact_intent, &exact_present, &FibOwnedState::default());
 
         assert!(page_intent.routes.contains_key(&key(q)));
         assert!(!page_intent.routes.contains_key(&key(p)));
@@ -3064,7 +3050,7 @@ mod tests {
                 disallowed_peer,
             )]),
         );
-        let _ = open_page.merge_exact(open_exact, &open_present);
+        let _ = open_page.merge_exact(open_exact, &open_present, &FibOwnedState::default());
         assert!(!open_page.routes.contains_key(&key(p)));
         assert!(open_page.routes.contains_key(&key(s)));
 
@@ -3091,7 +3077,7 @@ mod tests {
                 route_from_peer(q, ip("203.0.113.3"), RouteOrigin::Ebgp, 0, allowed_peer),
             ]),
         );
-        let _ = freeze_page.merge_exact(freeze_exact, &freeze_present);
+        let _ = freeze_page.merge_exact(freeze_exact, &freeze_present, &FibOwnedState::default());
         assert_eq!(
             freeze_page.frozen_eligible_keys,
             BTreeSet::from([key(p), key(q)])
@@ -3128,7 +3114,11 @@ mod tests {
                 disallowed_peer,
             )]),
         );
-        let _ = already_frozen_page.merge_exact(already_frozen_exact, &already_frozen_present);
+        let _ = already_frozen_page.merge_exact(
+            already_frozen_exact,
+            &already_frozen_present,
+            &FibOwnedState::default(),
+        );
         assert_eq!(
             already_frozen_page.frozen_eligible_keys,
             BTreeSet::from([key(q)])
@@ -3171,12 +3161,12 @@ mod tests {
                 route_from_peer(s, ip("203.0.113.5"), RouteOrigin::Ebgp, 0, allowed_peer),
             ]),
         );
-        assert!(exact_intent.frozen_tables.contains(&FibTableKey {
+        assert!(exact_intent.frozen_tables.contains_key(&FibTableKey {
             table_id: 1000,
             metric: 200,
         }));
 
-        let _ = page_intent.merge_exact(exact_intent, &exact_present);
+        let _ = page_intent.merge_exact(exact_intent, &exact_present, &FibOwnedState::default());
 
         assert!(
             !page_intent
@@ -4057,7 +4047,7 @@ mod tests {
                 route_from_peer(p_replace, ip("203.0.113.9"), RouteOrigin::Ebgp, 0, allowed),
             ]),
         );
-        let _ = page.merge_exact(exact, &present);
+        let _ = page.merge_exact(exact, &present, &FibOwnedState::default());
         let owned_keep = one_route(key(p_keep), "203.0.113.1");
         let owned_reject = one_route(key(p_reject), "203.0.113.2");
         let owned_replace = one_route(key(p_replace), "203.0.113.3");
@@ -4161,7 +4151,7 @@ mod tests {
                 route_from_peer(p_replace, ip("203.0.113.9"), RouteOrigin::Ebgp, 0, allowed),
             ]),
         );
-        let _ = f_page.merge_exact(f_exact, &f_present);
+        let _ = f_page.merge_exact(f_exact, &f_present, &FibOwnedState::default());
         let f_owned = FibOwnedState {
             routes: BTreeMap::from([
                 (owned_reject.key, owned_reject.clone()),
@@ -4202,7 +4192,7 @@ mod tests {
                 ),
             ]),
         );
-        let _ = ef_page.merge_exact(ef_exact, &ef_present);
+        let _ = ef_page.merge_exact(ef_exact, &ef_present, &FibOwnedState::default());
         let ef_plan = compute_fib_diff(&ef_page, &owned, &kernel_snap);
         assert_eq!(ef_plan.ops, vec![FibOp::Remove(owned_reject)]);
     }

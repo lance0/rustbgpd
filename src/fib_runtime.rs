@@ -1089,7 +1089,7 @@ async fn query_fib_install_candidate_pages(
         } else {
             first_version = Some(page.observed_version);
         }
-        if !builder.push_until(&page.candidates, planning_deadline, Some(owned)) {
+        if !builder.push_until(&page.candidates, planning_deadline, owned) {
             return Err("timeout");
         }
         match page.next_cursor {
@@ -1112,6 +1112,7 @@ async fn query_fib_exact(
     planning_deadline: tokio::time::Instant,
     builder: &mut FibIntentBuilder,
     present: &mut BTreeSet<Prefix>,
+    owned: &FibOwnedState,
 ) -> Result<(rustbgpd_rib::RoutePageVersion, bool), &'static str> {
     let mut first_version = None;
     let mut churned = false;
@@ -1152,7 +1153,7 @@ async fn query_fib_exact(
                 present.insert(candidate.best.prefix);
             })
             .collect();
-        if !builder.push_until(&candidates, planning_deadline, None) {
+        if !builder.push_until(&candidates, planning_deadline, owned) {
             return Err("timeout");
         }
     }
@@ -1354,6 +1355,7 @@ where
                     planning_deadline,
                     &mut exact_builder,
                     &mut exact_present,
+                    owned,
                 ) => result,
             };
             let (exact_version, exact_churn) = match result {
@@ -1370,7 +1372,11 @@ where
                 }
             };
             route_churn |= exact_churn || exact_version != first_route_version;
-            exact_restored_keys.extend(intent.merge_exact(exact_builder.finish(), &exact_present));
+            exact_restored_keys.extend(intent.merge_exact(
+                exact_builder.finish(),
+                &exact_present,
+                owned,
+            ));
         }
         let seal = match tokio::select! {
             biased;
@@ -1416,7 +1422,7 @@ where
                     && exact_present.contains(&key.prefix)
                     && !intent.routes.contains_key(key)
                 {
-                    if intent.frozen_tables.contains(&key.table_key()) {
+                    if intent.frozen_tables.contains_key(&key.table_key()) {
                         intent.frozen_eligible_keys.insert(*key);
                     } else {
                         intent.routes.insert(*key, route.clone());
@@ -1465,7 +1471,7 @@ where
     if !intent.frozen_tables.is_empty() {
         for (key, route) in &mut owned.routes {
             let table = key.table_key();
-            if intent.frozen_tables.contains(&table)
+            if intent.frozen_tables.contains_key(&table)
                 && let Some(&name) = tables_by_key.get(&table)
                 && route.table_name != name
             {
@@ -3259,7 +3265,7 @@ fn build_statuses(
     }
     let mut desired = ordered_lookup(&intent.routes);
     for (key, route) in &owned.routes {
-        if (desired(key).is_some() || intent.frozen_tables.contains(&key.table_key()))
+        if (desired(key).is_some() || intent.frozen_tables.contains_key(&key.table_key()))
             && !failed_keys.contains(&route.key)
             && !unresolved.routes.contains_key(&route.key)
             && !dropped_keys.contains(&route.key)
@@ -7404,7 +7410,7 @@ metric = 200
                     );
                 }
                 let mut frozen = intent.clone();
-                frozen.frozen_tables.insert(previous.key.table_key());
+                frozen.frozen_tables.insert(previous.key.table_key(), 1);
                 let plan = compute_fib_diff(&frozen, &owned, &fib.kernel);
                 assert!(plan.ops.is_empty() && plan.drops.is_empty(), "{plan:?}");
                 drain_owned(
@@ -13820,6 +13826,73 @@ metric = 200
         assert!(statuses.iter().any(|status| {
             status.state == FibRuntimeState::Rejected && status.reason == "route_limit_exceeded"
         }));
+    }
+
+    #[tokio::test]
+    async fn exact_limit_owned_fallback_cannot_fill_the_rejection_sample() {
+        // All 128 owned rows are absent from the page and reappear by exact lookup.
+        check_exact_limit_sample(127, 128, 0).await;
+    }
+
+    #[tokio::test]
+    async fn exact_limit_newly_frozen_table_excludes_owned_page_rows() {
+        // The walk fits the cap. Exact lookup freezes the table, moving both
+        // an owned and an unowned page row into its eligible set.
+        check_exact_limit_sample(2, 4, 1).await;
+    }
+
+    async fn check_exact_limit_sample(limit: u32, installed: u8, on_page: u8) {
+        let mut edge = table("edge", 1000, 200, &["ipv4_unicast"]);
+        let candidate = |i| {
+            route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, i, 0), 24)),
+                ip("192.0.2.1"),
+            )
+        };
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        reconcile_config_for_test(
+            config_with(vec![edge.clone()]),
+            rib_with_routes((0..installed).map(candidate).collect()),
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        assert_eq!(owned.routes.len(), usize::from(installed));
+
+        edge.max_routes = Some(limit);
+        let overflow = candidate(installed);
+        let mut page: Vec<_> = (0..on_page).map(candidate).collect();
+        page.push(overflow.clone());
+        let rib = rib_with_page_and_exact_routes(
+            page,
+            (on_page..installed).map(candidate).collect(),
+            rustbgpd_rib::RoutePageVersion::default(),
+            rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 1,
+            },
+        );
+        let statuses =
+            reconcile_config_for_test(config_with(vec![edge]), rib, &mut fib, &mut owned).await;
+        let mut rejected = statuses
+            .iter()
+            .filter(|s| s.reason == "route_limit_exceeded");
+        let row = rejected.next().expect("unowned page row must be reported");
+        assert_eq!(row.prefix, overflow.prefix);
+        let sample = row.sampling.as_ref().unwrap();
+        assert_eq!(sample.max_routes, limit);
+        assert_eq!(
+            (
+                sample.sampled_rows,
+                sample.total_rows,
+                sample.suppressed_rows
+            ),
+            (1, 1, 0)
+        );
+        assert!(rejected.next().is_none());
+        assert_eq!(fib.applied.len(), usize::from(installed));
+        assert_eq!(owned.routes.len(), usize::from(installed));
     }
 
     #[tokio::test]
