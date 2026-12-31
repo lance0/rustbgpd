@@ -926,7 +926,9 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
     let mut nh_id: Option<u32> = None;
     let mut protocol: Option<u8> = None;
     let mut vlan: Option<u16> = None;
-    let mut explicit_vni: Option<u32> = None;
+    let set_vni = |slot: &mut Option<u32>, v| (*slot.get_or_insert(v) == v).then_some(());
+    let mut source_vni = None;
+    let mut destination_vni = None;
     let mut master = false;
     for attr in &msg.attributes {
         match attr {
@@ -957,17 +959,8 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
             NeighbourAttribute::Protocol(p) => protocol = Some(u8::from(*p)),
             NeighbourAttribute::Vlan(v) => vlan = Some(*v),
             NeighbourAttribute::Controller(_) => master = true,
-            // SVD / collect-metadata VXLAN rows need an explicit
-            // VNI because the VXLAN ifindex no longer identifies one
-            // VNI. `src_vni` is the bridge FDB spelling for "the VNI
-            // this entry belongs to"; accept `vni` too for kernels /
-            // iproute2 paths that echo the destination-VNI attribute
-            // on dump.
-            NeighbourAttribute::SourceVni(v) | NeighbourAttribute::Vni(v) => match explicit_vni {
-                Some(existing) if existing != *v => return None,
-                Some(_) => {}
-                None => explicit_vni = Some(*v),
-            },
+            NeighbourAttribute::SourceVni(v) => set_vni(&mut source_vni, *v)?,
+            NeighbourAttribute::Vni(v) => set_vni(&mut destination_vni, *v)?,
             _ => {}
         }
     }
@@ -990,9 +983,10 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
         && !flags.permanent
         && protocol.is_none_or(|stamp| stamp == RTPROT_BGP);
 
+    let explicit_vni = source_vni.or(destination_vni);
     let from_svd;
     let vni_raw = if let Some(vni) = cache.vxlan_ifindex_to_vni.get(&port_ifindex) {
-        if let Some(explicit) = explicit_vni
+        if let Some(explicit) = source_vni
             && explicit != *vni
         {
             return None;
@@ -1027,6 +1021,12 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
     } else {
         return None;
     };
+    // NDA_VNI changes encapsulation, not the local key. We never write
+    // translated destinations, so even a marked one belongs to someone else.
+    if destination_vni.is_some_and(|dst_vni| dst_vni != vni_raw) {
+        flags.extern_learn = false;
+        flags.self_repair = false;
+    }
     if from_svd && vlan.is_none() {
         vlan = infer_svd_bridge_vlan(cache, port_ifindex, vni_raw);
     }
@@ -2798,23 +2798,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_fdb_entry_drops_conflicting_explicit_vni_attrs() {
-        let mut cache = LinkCache::default();
-        cache.svd_vxlan_ifindexes.insert(11);
-        let mac = rustbgpd_evpn::MacAddress::new([1, 2, 3, 4, 5, 6]);
-        let mut msg = build_remote_fdb_message(
-            11,
-            mac,
-            ipa("10.0.0.2"),
-            Some(10),
-            Some(EvpnInstanceId::new(200).unwrap()),
-        );
-        msg.attributes.push(NeighbourAttribute::Vni(201));
-
-        assert!(
-            parse_fdb_entry(&msg, &cache).is_none(),
-            "conflicting NDA_SRC_VNI/NDA_VNI values must fail closed"
-        );
+    fn destination_vni_override_blocks_remote_write_on_local_key() {
+        let vni = EvpnInstanceId::new(200).unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let mut fixed = LinkCache::default();
+        fixed.vxlan_ifindex_to_vni.insert(11, 200);
+        let svd = svd_cache_with_binding(200, 10);
+        for (cache, source, vlan) in [(&fixed, None, None), (&svd, Some(vni), Some(10))] {
+            let mut msg = build_remote_fdb_message(11, mac, ipa("10.0.0.2"), None, source);
+            msg.header.flags = NeighbourFlags::Own;
+            msg.attributes
+                .retain(|a| !matches!(a, NeighbourAttribute::Protocol(_)));
+            msg.attributes.push(NeighbourAttribute::Vni(201));
+            for marked in [false, true] {
+                msg.header.flags.set(NeighbourFlags::ExtLearned, marked);
+                for mut rows in [DumpRows::new(cache), DumpRows::for_guard(cache, 11)] {
+                    rows.absorb(&msg);
+                    assert!(matches!(
+                        check_foreign(&rows.finish(), vni, mac, vlan),
+                        Err(DataplaneError::LocalMacConflict { .. })
+                    ));
+                }
+            }
+        }
     }
 
     #[test]
