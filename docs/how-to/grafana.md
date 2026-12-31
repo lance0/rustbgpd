@@ -288,9 +288,10 @@ the last increment ages out:
   a persistent problem with the receiver or path. Inspect the writer and peer.
 - `BgpEventStreamLagged` is warning severity because the daemon and routing
   sessions remain live, but the named `service`/`source` lost incremental
-  events. Treat that consumer's local view as desynchronized: take a fresh
-  authoritative snapshot for the named service and source, then restart the
-  live watch. For `dataplane_route` and `bfd`, the daemon's own event bridge
+  events. Reopen the watch first. For [WatchEvents](../reference/api.md#watch-unified-events),
+  wait for response headers, buffer events while taking a fresh snapshot,
+  then reconcile. Repeat on another gap or disconnect.
+  For `dataplane_route` and `bfd`, the daemon's own event bridge
   can lag too; then every live watch missed the events. The daemon log says
   `bridge lagged` or `subscriber lagged`.
 - `BgpSessionEventSourceDrops` is warning severity because a session event was
@@ -381,8 +382,8 @@ increment inside the bounded window does.
   `$peer` selector, like every other per-peer panel.
   Outbound route-drop and RFC 9687 send-hold alerts preserve that same `peer`
   identity. The live event-stream lag alert instead preserves the metric's
-  native `service` and `source` labels so operators can resnapshot and restart
-  the affected watch.
+  native `service` and `source` labels so operators can restart the affected
+  watch before taking a fresh snapshot.
   The selection-deferral state panel renders
   the raw `active` and `waiters` gauges as steps because their discrete changes
   are normal convergence activity. Only timeout and bounded-ledger-overflow
