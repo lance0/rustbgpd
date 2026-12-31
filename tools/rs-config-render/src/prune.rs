@@ -170,7 +170,15 @@ pub fn prune(options: &Options<'_>) -> Result<Plan, Error> {
                     // generation was staged, immediately before its rename into
                     // place); the receipt carries no timestamp to prefer.
                     generations.insert(name, metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH));
-                } else if name.starts_with('.') {
+                } else if let Some(rest) = name.strip_prefix('.')
+                    && let Some((digest, suffix)) = rest.split_once('.')
+                    && activation::valid_digest(digest)
+                    && let Some((pid, nanos)) = suffix.split_once('.')
+                    && pid.bytes().all(|byte| byte.is_ascii_digit())
+                    && pid.parse::<u32>().is_ok_and(|id| id != 0)
+                    && nanos.bytes().all(|byte| byte.is_ascii_digit())
+                    && nanos.parse::<u128>().is_ok()
+                {
                     leftovers.push(name);
                 }
             }
