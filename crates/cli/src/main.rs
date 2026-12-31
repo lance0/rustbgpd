@@ -3915,6 +3915,12 @@ fn parse_cli(binary_name: &'static str) -> Cli {
         .map_err(with_command_tip)
         .and_then(|matches| Cli::from_arg_matches(&matches))
         .and_then(|cli| {
+            if cli.tls.tls_cert.is_some() != cli.tls.tls_key.is_some() {
+                return Err(command.error(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "--tls-cert and --tls-key must be supplied together",
+                ));
+            }
             if let Command::Neighbor {
                 wide: true,
                 action: Some(_),
@@ -11720,7 +11726,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     }
 
     #[test]
-    fn tls_global_flags_parse_and_require_a_complete_client_identity() {
+    fn tls_global_flags_parse_a_complete_client_identity() {
         let cli = Cli::try_parse_from([
             "rbgp",
             "health",
@@ -11747,15 +11753,17 @@ printf '%s\n' "${COMPREPLY[@]}"
             Some(std::path::Path::new("client.key"))
         );
         assert_eq!(cli.tls.tls_server_name.as_deref(), Some("router.example"));
-        for flag in ["--tls-cert", "--tls-key"] {
-            let error = Cli::try_parse_from(["rbgp", flag, "missing.pem", "health"])
-                .err()
-                .unwrap();
-            assert_eq!(
-                error.kind(),
-                clap::error::ErrorKind::MissingRequiredArgument
-            );
-        }
+        let split = Cli::try_parse_from([
+            "rbgp",
+            "--tls-cert",
+            "client.pem",
+            "health",
+            "--tls-key",
+            "client.key",
+        ])
+        .unwrap();
+        assert_eq!(split.tls.tls_cert, cli.tls.tls_cert);
+        assert_eq!(split.tls.tls_key, cli.tls.tls_key);
     }
 
     #[test]

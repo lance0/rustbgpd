@@ -16,6 +16,26 @@ fn run(args: &[&str]) -> Output {
 const USAGE: i32 = 64;
 
 #[test]
+fn tls_global_flags_require_a_complete_identity() {
+    for (first, second) in [("--tls-cert", "--tls-key"), ("--tls-key", "--tls-cert")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command
+            .env_remove("RUSTBGPD_TLS_CERT")
+            .env_remove("RUSTBGPD_TLS_KEY")
+            .env_remove("RUSTBGPD_TLS_CA")
+            .env_remove("RUSTBGPD_TOKEN_FILE")
+            .args(["--addr", "https://router:50051", first, "one.pem", "health"]);
+        let missing = command.output().unwrap();
+        assert_eq!(missing.status.code(), Some(USAGE), "{missing:?}");
+        let paired = command.args([second, "two.pem"]).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&paired.stderr).contains("HTTPS requires --tls-ca"),
+            "{paired:?}"
+        );
+    }
+}
+
+#[test]
 fn parser_and_neighbor_usage_errors_exit_usage_before_transport() {
     for args in [
         vec!["--unknown-flag"],

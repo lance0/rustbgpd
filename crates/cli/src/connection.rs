@@ -266,23 +266,11 @@ pub(crate) struct TlsOptions {
     pub(crate) tls_ca: Option<PathBuf>,
 
     /// PEM client certificate chain for mTLS (requires --tls-key)
-    #[arg(
-        long,
-        env = "RUSTBGPD_TLS_CERT",
-        global = true,
-        value_name = "FILE",
-        requires = "tls_key"
-    )]
+    #[arg(long, env = "RUSTBGPD_TLS_CERT", global = true, value_name = "FILE")]
     pub(crate) tls_cert: Option<PathBuf>,
 
     /// PEM client private key for mTLS (requires --tls-cert)
-    #[arg(
-        long,
-        env = "RUSTBGPD_TLS_KEY",
-        global = true,
-        value_name = "FILE",
-        requires = "tls_cert"
-    )]
+    #[arg(long, env = "RUSTBGPD_TLS_KEY", global = true, value_name = "FILE")]
     pub(crate) tls_key: Option<PathBuf>,
 
     /// Server certificate name to verify instead of the HTTPS address host
