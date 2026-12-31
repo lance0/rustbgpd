@@ -728,8 +728,8 @@ fn neighbor_and_group_records(doc: &Document<String>) -> Vec<(String, &dyn Table
 }
 
 /// Find `field_name` with the value `value_hint` (any value if empty) in the
-/// neighbors and peer groups. The label names the record only if no other one
-/// holds the value: the error does not say which of several is at fault.
+/// neighbors and peer groups. Without an owner, a repeated value cannot
+/// identify which record to underline.
 fn find_value_anywhere(
     source: &str,
     field_name: &str,
@@ -752,8 +752,10 @@ fn find_value_anywhere(
             Some((owner, match_field_value(record, field_name, value_hint)?))
         });
     let (owner, span) = found.next()?;
-    let named = group || found.next().is_some();
-    let label = if named {
+    if !group && found.next().is_some() {
+        return None;
+    }
+    let label = if group {
         label.to_string()
     } else {
         format!("{label} (set in {owner})")
@@ -2078,6 +2080,20 @@ log_format = \"json\"
             super::super::Config::load_toml_with_diagnostics(&source, "config.toml").unwrap_err();
         assert!(error.contains("gr_eor_grace_time = 4096"), "{error}");
         assert!(!error.contains("gr_eor_grace_time = 10"), "{error}");
+    }
+
+    #[test]
+    fn ambiguous_reflector_error_does_not_blame_the_valid_ibgp_peer() {
+        let source = crate::test_support::tier_authorized_uds_test_config(
+            "[global]\nasn = 65000\nrouter_id = \"192.0.2.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [[neighbors]]\naddress = \"10.0.0.1\"\nremote_asn = 65000\nroute_reflector_client = true\n\
+             [[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\nroute_reflector_client = true\n",
+        );
+        let error =
+            super::super::Config::load_toml_with_diagnostics(&source, "config.toml").unwrap_err();
+        assert!(error.contains("requires iBGP"), "{error}");
+        assert!(!error.contains("route_reflector_client = true"), "{error}");
     }
 
     #[test]
