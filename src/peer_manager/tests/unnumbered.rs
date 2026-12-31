@@ -6136,7 +6136,17 @@ async fn unbound_peer_metrics_exist_before_first_discovery() {
 #[tokio::test]
 async fn an_interface_only_neighbors_series_follow_the_interface_across_endpoints() {
     let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    let description = |h: &Harness, value: &str| {
+        sample(
+            h,
+            "bgp_peer_info",
+            &[("peer", "interface:swp1"), ("description", value)],
+        )
+    };
+    assert_eq!(description(&h, "interface:swp1"), Some(1.0));
     h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(description(&h, "interface:swp1"), None);
+    assert_eq!(description(&h, "fe80::2"), Some(1.0));
     // Mutation-red: labelling from the key emits `fe80::2%swp1`.
     assert_eq!(
         peer_values(&h, "bgp_peer_admin_enabled"),
