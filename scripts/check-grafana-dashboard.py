@@ -934,7 +934,14 @@ def check_panel_series(panel: dict[str, Any]) -> None:
         ref = target["refId"]
         name = f"{panel['title']}/{ref}"
         expr = target["expr"]
-        for modifier, grouping in re.findall(r"\b(?:sum|topk)\s*(?:(by|without)\s*\(([^)]*)\)\s*)?\(", expr):
+        # Only aggregations that reduce samples to one row per group drop
+        # unlisted labels. topk and bottomk select input samples and keep
+        # their original labels; by/without only buckets the selection.
+        for modifier, grouping in re.findall(
+            r"\b(?:sum|min|max|avg|group|stddev|stdvar|count_values|count|quantile)\s*"
+            r"(?:(by|without)\s*\(([^)]*)\)\s*)?\(",
+            expr,
+        ):
             listed = "instance" in {label.strip() for label in grouping.split(",")}
             if listed == (modifier == "without"):
                 raise ValueError(f"{name} aggregates away instance")
