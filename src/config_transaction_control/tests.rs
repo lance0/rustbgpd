@@ -17036,6 +17036,27 @@ fn controller_after_prior_read(
 /// The timed rollback restores the old limit. If the trial had raised it, the
 /// rollback could find more routes advertised than the old limit allows.
 #[tokio::test]
+async fn confirmed_limits_follow_the_peer_across_ipv6_spellings() {
+    let prior = base_toml("max_prefixes_out_ipv6_unicast = 1").replace("10.0.0.2", "2001:db8::1");
+    for setting in ["max_prefixes_out_ipv6_unicast = 2", ""] {
+        let dir = tempfile::tempdir().unwrap();
+        let (controller, _accepted) = controller_after_prior_read(dir.path(), &prior);
+        let candidate = base_toml(setting).replace("10.0.0.2", "2001:DB8:0:0:0:0:0:1");
+        let err = controller
+            .clone()
+            .apply(confirmed_dynamic_request(candidate, "loosen-v6", 60))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ConfigTransactionApplyError::Refused(ConfigErrorReason::InvalidRequest, message)
+                if message.contains("may only tighten")),
+            "{err:?}"
+        );
+        assert!(controller.state.lock().await.pending.is_none());
+    }
+}
+
+#[tokio::test]
 async fn a_confirmed_apply_that_loosens_an_outbound_limit_is_refused() {
     let limited = |limit: u32| {
         base_toml("").replace(
