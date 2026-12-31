@@ -1071,6 +1071,26 @@ peer-as = 64496
 // ---------------------------------------------------------------------------
 
 #[test]
+fn unspecified_neighbor_address_warns() {
+    for address in ["0.0.0.0", "::"] {
+        let source = format!(
+            "[global.config]\nas = 64500\nrouter-id = \"192.0.2.10\"\n[[neighbors]]\n\
+             [neighbors.config]\nneighbor-address = \"{address}\"\npeer-as = 64496\n"
+        );
+        let imported =
+            import_source(SourceFormat::Gobgp, "peer.toml", &source).expect("translates");
+        assert_eq!(imported.report.exit_code, 2, "{address}");
+        assert!(
+            imported
+                .report
+                .warnings
+                .iter()
+                .any(|warning| { warning.contains(address) && warning.contains("--check") })
+        );
+    }
+}
+
+#[test]
 fn unparseable_router_id_warns_in_every_frontend() {
     for (format, path, source, bad) in [
         (

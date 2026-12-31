@@ -683,6 +683,13 @@ fn finish(
             });
             continue;
         }
+        if address.is_unspecified() {
+            model.warnings.push(format!(
+                "neighbor {} has an unspecified address; `rustbgpd --check` rejects this \
+                 config until you supply the peer's actual address",
+                neighbor.address
+            ));
+        }
         if matches!(address, std::net::IpAddr::V6(ip) if ip.is_unicast_link_local()) {
             model.warnings.push(format!(
                 "neighbor {} is IPv6 link-local, but the importer cannot preserve its \
