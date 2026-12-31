@@ -747,6 +747,12 @@ fn parse_as_path(mut value: &[u8]) -> Result<Vec<u32>, String> {
         if value.len() < 2 {
             return Err("truncated AS_PATH segment header".to_string());
         }
+        if !matches!(value[0], 1..=4) || value[1] == 0 {
+            return Err(format!(
+                "invalid AS_PATH segment type {} or count {}",
+                value[0], value[1]
+            ));
+        }
         let asn_count = value[1] as usize;
         let segment_len = 2 + asn_count * 4;
         if value.len() < segment_len {
@@ -1041,6 +1047,23 @@ mod tests {
             );
             let mut output = Vec::new();
             assert_eq!(emit_mrt_snapshot(result, &mut output), EXIT_REFUSED);
+            assert_eq!(output, b"");
+        }
+    }
+
+    #[test]
+    fn malformed_as_path_segments_refuse_snapshot() {
+        for value in [&[99, 1, 0, 0, 0xfd, 0xe9][..], &[2, 0]] {
+            let mut attrs = attr(attr_type::ORIGIN, &[0]);
+            attrs.extend(attr(attr_type::AS_PATH, value));
+            attrs.extend(attr(attr_type::NEXT_HOP, &[192, 0, 2, 1]));
+            let payload = rib_payload(8, &[10], &[(None, attrs)]);
+            let dump = write_dump(&mrt_record(2, &payload));
+            let mut output = Vec::new();
+            assert_eq!(
+                from_mrt_to(&opts(dump.path(), "adj-rib-out-capture"), &mut output),
+                EXIT_REFUSED
+            );
             assert_eq!(output, b"");
         }
     }
