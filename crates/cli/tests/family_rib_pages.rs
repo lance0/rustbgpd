@@ -55,6 +55,32 @@ async fn empty_family_continuation_does_not_deny_earlier_matches() {
         .await
         .total_count = 1;
     server.state.list_rtc_page_response.lock().await.total_count = 1;
+    server
+        .state
+        .list_evpn_page_response
+        .lock()
+        .await
+        .total_count = 1;
+    server
+        .state
+        .list_peer_evpn_response
+        .lock()
+        .await
+        .total_count = 1;
+    for view in ["best", "received", "advertised"] {
+        let mut args = vec!["evpn", view];
+        if view != "best" {
+            args.push("192.0.2.1");
+        }
+        args.extend(["--limit", "1", "--page-token", "cursor"]);
+        let out = run(&server.addr, &args);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("No further") && text.contains("Total matching rows: 1"),
+            "{text}"
+        );
+    }
     for view in ["vpn", "labeled", "rtc"] {
         let out = run(
             &server.addr,
