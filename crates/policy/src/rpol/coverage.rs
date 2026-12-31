@@ -42,7 +42,7 @@ use super::ast::{
     ActionStmt, CallArg, CmpOp, CommunityArg, Expr, ForSource, IfStmt, Rhs, SourceFile, Stmt,
     TermDef, ValueExprAst,
 };
-use super::lower::Lowerer;
+use super::lower::{LoweredBranch, Lowerer};
 use super::typeck::{Field, fold_const, optional_field, resolve_field, value_field_of};
 use super::{Span, Spanned};
 
@@ -428,7 +428,7 @@ impl CoverageAccum {
         &mut self,
         slot: usize,
         compiled: &CompiledPolicy,
-        row_branches: &[Option<Span>],
+        row_branches: &[Option<LoweredBranch>],
     ) {
         let src_count = self.policies[slot].terms.len();
         let mut branches: Vec<Vec<(Span, String)>> = (0..src_count).map(|_| Vec::new()).collect();
@@ -444,7 +444,11 @@ impl CoverageAccum {
             if src >= src_count {
                 break;
             }
-            let row_branch = row_branches.get(i).copied().flatten();
+            let row_branch = row_branches
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(LoweredBranch::span);
             let own = walk.step(ir_name, &term.guard, false, false, row_branch);
             if own && let Some(span) = row_branch {
                 let name = ir_name.split('/').next().unwrap_or(ir_name);
@@ -471,7 +475,7 @@ impl CoverageAccum {
         policy: &CompiledPolicy,
         evaluated: &[u64],
         matched: &[u64],
-        row_branches: &[Option<Span>],
+        row_branches: &[Option<LoweredBranch>],
     ) {
         let Some(&slot) = policy.name.as_deref().and_then(|name| self.index.get(name)) else {
             return;
@@ -512,7 +516,13 @@ impl CoverageAccum {
             if was_reached {
                 reached[src] = true;
             }
-            let row_branch = row_branches.get(i).copied().flatten();
+            // The IPv6 fallback cannot give a source term a condition, even
+            // when that term is inlined under a call.
+            let branch = row_branches.get(i).copied().flatten();
+            if branch == Some(LoweredBranch::Synthetic) {
+                continue;
+            }
+            let row_branch = branch.and_then(LoweredBranch::span);
             // Only the caller's own terms, and the entry of a call it makes,
             // say whether its source term matched; a called term's guard is
             // the called policy's condition.

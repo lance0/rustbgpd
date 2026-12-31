@@ -626,7 +626,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Like the test-only `instantiate_member`, also returning each lowered IR row's
-    /// source-branch identity (`Span`), parallel to `chain.policies[0].terms`,
+    /// branch or synthetic guard, parallel to `chain.policies[0].terms`,
     /// so coverage attribution never merges row indices across differently
     /// shaped instantiations of the same policy.
     pub(super) fn instantiate_member_with_branches(
@@ -635,7 +635,7 @@ impl<'a> Lowerer<'a> {
         args: &[PolicyArg],
         store: &mut SetStore,
         bindings: &DatasetBindings,
-    ) -> (CompiledChain, Vec<Option<Span>>) {
+    ) -> (CompiledChain, Vec<Option<LoweredBranch>>) {
         let (policy, row_branches) = self.lower_named_with_branches(name, args, store, bindings);
         // Lend the tables to a donor chain rather than cloning them, keep
         // only the referenced entries, then take the tables back.
@@ -685,7 +685,7 @@ impl<'a> Lowerer<'a> {
         args: &[PolicyArg],
         store: &mut SetStore,
         bindings: &DatasetBindings,
-    ) -> (CompiledPolicy, Vec<Option<Span>>) {
+    ) -> (CompiledPolicy, Vec<Option<LoweredBranch>>) {
         self.begin_chain(bindings);
         let def = self.file.policy(name).expect("typechecked: policy exists");
         self.lower_policy_with_branches(def, args, store)
@@ -705,7 +705,7 @@ impl<'a> Lowerer<'a> {
         def: &PolicyDef,
         args: &[PolicyArg],
         store: &mut SetStore,
-    ) -> (CompiledPolicy, Vec<Option<Span>>) {
+    ) -> (CompiledPolicy, Vec<Option<LoweredBranch>>) {
         debug_assert_eq!(def.params.len(), args.len(), "typechecked arity");
         // `env` holds the `u32` parameters only; every other argument is
         // resolved through the typed frame, at the positions the
@@ -734,7 +734,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         def: &PolicyDef,
         store: &mut SetStore,
-    ) -> (CompiledPolicy, Vec<Option<Span>>) {
+    ) -> (CompiledPolicy, Vec<Option<LoweredBranch>>) {
         self.begin_chain(&DatasetBindings::new());
         self.lower_policy_with_branches(def, &[], store)
     }
@@ -744,14 +744,14 @@ impl<'a> Lowerer<'a> {
         def: &PolicyDef,
         env: &HashMap<&str, u32>,
         store: &mut SetStore,
-    ) -> (CompiledPolicy, Vec<Option<Span>>) {
+    ) -> (CompiledPolicy, Vec<Option<LoweredBranch>>) {
         let mut terms = Vec::new();
         let mut row_branches = Vec::new();
         for term_def in &def.terms {
             let lowered = self.lower_term(term_def, env, store);
             let names = term_names(&term_def.name.node, term_def.stmts.len(), &lowered.terms);
             for (row, name) in lowered.terms.into_iter().zip(names) {
-                row_branches.push(row.branch.map(LoweredBranch::span));
+                row_branches.push(row.branch);
                 terms.push(Term {
                     name: Some(name),
                     guard: row.guard,
@@ -974,10 +974,13 @@ impl<'a> Lowerer<'a> {
                 }
                 Stmt::Action(action) => {
                     if let Some(fallback) = self.ipv6_fallback(action, &pending) {
-                        out.push((
-                            MatchExpr::FamilyIs(crate::engine::RouteFamily::Ipv6Unicast),
-                            fallback,
-                        ));
+                        out.terms.push(LoweredTerm {
+                            guard: MatchExpr::FamilyIs(crate::engine::RouteFamily::Ipv6Unicast),
+                            action: fallback,
+                            suffix: None,
+                            anchor: out.stmt,
+                            branch: Some(LoweredBranch::Synthetic),
+                        });
                     }
                     let mut call_binds = Vec::new();
                     self.apply_action(&mut pending, action, env, lets, &mut call_binds);
@@ -1096,7 +1099,11 @@ impl<'a> Lowerer<'a> {
                     action,
                     suffix: None,
                     anchor: out.stmt,
-                    branch: if ipv6_only { None } else { branch.take() },
+                    branch: if ipv6_only {
+                        Some(LoweredBranch::Synthetic)
+                    } else {
+                        branch.take()
+                    },
                 });
             }
         };
@@ -1246,11 +1253,12 @@ impl<'a> Lowerer<'a> {
             None
         } else {
             let is_own = |row: &LoweredTerm| {
-                row.suffix.is_none()
-                    || row
-                        .suffix
-                        .as_deref()
-                        .is_some_and(|s| s.ends_with(":#enter"))
+                row.branch != Some(LoweredBranch::Synthetic)
+                    && (row.suffix.is_none()
+                        || row
+                            .suffix
+                            .as_deref()
+                            .is_some_and(|s| s.ends_with(":#enter")))
             };
             let is_call_enter = |row: &LoweredTerm| {
                 row.suffix
@@ -1942,15 +1950,18 @@ fn lower_cmp(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoweredBranch {
+pub(super) enum LoweredBranch {
     Own(Span),
     Callee(Span),
+    /// An implementation guard, not a condition in the source policy.
+    Synthetic,
 }
 
 impl LoweredBranch {
-    fn span(self) -> Span {
+    pub(super) fn span(self) -> Option<Span> {
         match self {
-            Self::Own(span) | Self::Callee(span) => span,
+            Self::Own(span) | Self::Callee(span) => Some(span),
+            Self::Synthetic => None,
         }
     }
 }
@@ -2101,10 +2112,13 @@ fn emit_returning(
     guard: MatchExpr,
     action: TermAction,
     suffix: &str,
-    branch: Option<Span>,
+    branch: Option<LoweredBranch>,
     out: &mut Lowered,
 ) {
-    let callee_branch = branch.map(LoweredBranch::Callee);
+    let callee_branch = match branch {
+        Some(LoweredBranch::Own(span)) => Some(LoweredBranch::Callee(span)),
+        other => other,
+    };
     match action {
         TermAction::Permit(mods) => {
             out.push_named_branch(
