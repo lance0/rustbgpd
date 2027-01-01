@@ -656,12 +656,33 @@ struct Vrf {
     // Announced prefixes that the RIB must get again: their attributes
     // changed, or an earlier command for them got no answer.
     resend: BTreeSet<Prefix>,
+    // At most one: nothing else is sent before its answer.
+    unanswered: Option<Unanswered>,
     local_changes: Vec<VpnPrefix>,
     importing: bool,
     receipt_binding: ReceiptBinding,
     // The last conclusive check found the device and every SID. Unlike
     // `status.ready`, it survives a check that could not be completed.
     verified: bool,
+}
+
+/// The command that the RIB has and did not answer yet. The next turn waits for
+/// this answer: a RIB that is always late would otherwise get the same command
+/// again and again, and never the one behind it.
+struct Unanswered {
+    rd: RouteDistinguisher,
+    prefix: Prefix,
+    action: Action,
+    answer: oneshot::Receiver<Result<(), RibCommandError>>,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    /// `fresh` if the prefix was not announced before.
+    Inject {
+        fresh: bool,
+    },
+    Withdraw,
 }
 
 /// Why a VRF is not usable now. Only `Lost` may withdraw and clean up.
@@ -759,15 +780,7 @@ impl Vrf {
         deadline: Instant,
     ) -> Result<(), String> {
         while let Some(&prefix) = self.retiring.get(&rd).and_then(|keys| keys.first()) {
-            match Self::withdraw_key(rib, Self::vpn_key(rd, prefix), deadline).await {
-                WithdrawOutcome::Done => {}
-                WithdrawOutcome::Failed(error) | WithdrawOutcome::Uncertain(error) => {
-                    return Err(error);
-                }
-            }
-            if let Some(keys) = self.retiring.get_mut(&rd) {
-                keys.remove(&prefix);
-            }
+            self.withdraw(rib, rd, prefix, deadline).await?;
         }
         self.retiring.remove(&rd);
         Ok(())
@@ -786,12 +799,13 @@ impl Vrf {
         claimed_by_other: impl Fn(RouteDistinguisher) -> bool,
     ) -> Result<(), String> {
         let deadline = Instant::now() + RIB_ACK_TIMEOUT;
+        self.settle_earlier(deadline).await?;
         if claimed_by_other(self.rd) {
             // Another table now owns the current RD. A rolled-back plan that
             // returns it must publish the surviving snapshot again.
             self.republish = true;
             while let Some(&prefix) = self.announced.first() {
-                self.withdraw(rib, prefix, deadline).await?;
+                self.withdraw(rib, self.rd, prefix, deadline).await?;
             }
         }
         let conflicts: Vec<_> = self
@@ -864,6 +878,7 @@ impl Vrf {
                     retiring: std::collections::BTreeMap::new(),
                     republish: false,
                     resend: BTreeSet::new(),
+                    unanswered: None,
                     local_changes: Vec::new(),
                     importing: !vrf.import_route_targets.is_empty(),
                     receipt_binding: ReceiptBinding::Unchecked,
@@ -1070,21 +1085,13 @@ impl Vrf {
         have: &BTreeSet<Prefix>,
         deadline: Instant,
     ) -> Result<(), String> {
-        let obsolete: Vec<_> = self.announced.difference(have).copied().collect();
-        for prefix in obsolete {
-            self.withdraw(rib, prefix, deadline).await?;
-        }
-        for (&rd, keys) in &mut self.retiring {
-            let obsolete: Vec<_> = keys.difference(have).copied().collect();
-            for prefix in obsolete {
-                match Self::withdraw_key(rib, Self::vpn_key(rd, prefix), deadline).await {
-                    WithdrawOutcome::Done => {}
-                    WithdrawOutcome::Failed(error) | WithdrawOutcome::Uncertain(error) => {
-                        return Err(error);
-                    }
-                }
-                keys.remove(&prefix);
-            }
+        self.settle_earlier(deadline).await?;
+        let obsolete: Vec<_> = std::iter::once((&self.rd, &self.announced))
+            .chain(&self.retiring)
+            .flat_map(|(&rd, keys)| keys.difference(have).map(move |&prefix| (rd, prefix)))
+            .collect();
+        for (rd, prefix) in obsolete {
+            self.withdraw(rib, rd, prefix, deadline).await?;
         }
         Ok(())
     }
@@ -1147,6 +1154,10 @@ impl Vrf {
     ) -> Result<(), String> {
         self.check_sids(kernel, underlay, rib).await?;
         let fresh = self.subscribe(kernel).await?;
+        // Kernel reads above do not use up the time of the RIB. What a timeout
+        // leaves over is sent by the next turn, which does not start again.
+        let deadline = Instant::now() + RIB_ACK_TIMEOUT;
+        self.settle_earlier(deadline).await?;
         let observer = self.observer.as_mut().expect("subscribed");
         if !fresh
             && !self.republish
@@ -1162,9 +1173,6 @@ impl Vrf {
         let VrfPrefixes::Known(want) = observer.borrow_and_update().clone() else {
             return Err("VRF prefix snapshot unknown".into());
         };
-        // Kernel reads above do not use up the time of the RIB. What a timeout
-        // leaves over is sent by the next turn, which does not start again.
-        let deadline = Instant::now() + RIB_ACK_TIMEOUT;
         if std::mem::take(&mut self.republish) {
             self.resend.clone_from(&self.announced);
         }
@@ -1188,74 +1196,102 @@ impl Vrf {
             // The RIB has the command. Keep the prefix tracked until its
             // answer arrives so cleanup withdraws a possibly applied route.
             let fresh = self.announced.insert(prefix);
-            let (possibly_applied, failure) = match timeout_at(deadline, answer).await {
-                Ok(Ok(Ok(()))) => {
-                    self.resend.remove(&prefix);
-                    (true, None)
-                }
-                Ok(Ok(Err(e))) => {
-                    if fresh {
-                        self.announced.remove(&prefix);
-                    }
-                    (false, Some(e.to_string()))
-                }
-                Ok(Err(_)) => {
-                    self.resend.insert(prefix);
-                    (true, Some("RIB dropped injection reply".into()))
-                }
-                Err(_) => {
-                    self.resend.insert(prefix);
-                    (true, Some("RIB injection reply timed out".into()))
-                }
-            };
-            if fresh && possibly_applied && self.importing {
+            if fresh && self.importing {
                 self.local_changes.push(self.key(prefix).prefix);
             }
-            if let Some(failure) = failure {
-                return Err(failure);
-            }
+            self.unanswered = Some(Unanswered {
+                rd: self.rd,
+                prefix,
+                action: Action::Inject { fresh },
+                answer,
+            });
+            self.settle(deadline).await?;
         }
         self.withdraw_absent(rib, &want, deadline).await?;
         self.retire_keys(rib, deadline).await
     }
 
+    /// Withdraw a key under the current RD or one that retires. The caller has
+    /// settled the command before.
     async fn withdraw(
         &mut self,
         rib: &Rib,
+        rd: RouteDistinguisher,
         prefix: Prefix,
         deadline: Instant,
     ) -> Result<(), String> {
-        match Self::withdraw_key(rib, self.key(prefix), deadline).await {
-            WithdrawOutcome::Done => {}
-            WithdrawOutcome::Failed(error) => return Err(error),
-            WithdrawOutcome::Uncertain(error) => {
-                self.resend.insert(prefix);
-                return Err(error);
-            }
+        let (reply, answer) = oneshot::channel();
+        let key = Self::vpn_key(rd, prefix);
+        match timeout_at(deadline, rib.send(RibUpdate::WithdrawVpn { key, reply })).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err("RIB closed".into()),
+            Err(_) => return Err("RIB withdrawal admission timed out".into()),
         }
-        self.announced.remove(&prefix);
-        self.resend.remove(&prefix);
-        if self.importing {
-            self.local_changes.push(self.key(prefix).prefix);
+        self.unanswered = Some(Unanswered {
+            rd,
+            prefix,
+            action: Action::Withdraw,
+            answer,
+        });
+        self.settle(deadline).await
+    }
+
+    /// Wait for the answer that an earlier turn left open. If the RIB refused
+    /// or dropped that command, this turn repeats it where it is still wanted.
+    async fn settle_earlier(&mut self, deadline: Instant) -> Result<(), String> {
+        let result = self.settle(deadline).await;
+        if self.unanswered.is_some() {
+            return result;
         }
         Ok(())
     }
 
-    async fn withdraw_key(rib: &Rib, key: VpnRouteKey, deadline: Instant) -> WithdrawOutcome {
-        let (reply, answer) = oneshot::channel();
-        match timeout_at(deadline, rib.send(RibUpdate::WithdrawVpn { key, reply })).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return WithdrawOutcome::Failed("RIB closed".into()),
-            Err(_) => {
-                return WithdrawOutcome::Failed("RIB withdrawal admission timed out".into());
+    /// Wait for the answer to the last command. The RD can have changed since
+    /// then, which moved its keys to `retiring`.
+    async fn settle(&mut self, deadline: Instant) -> Result<(), String> {
+        let Some(sent) = &mut self.unanswered else {
+            return Ok(());
+        };
+        let answer = timeout_at(deadline, &mut sent.answer).await;
+        let (rd, prefix, action) = (sent.rd, sent.prefix, sent.action);
+        let what = match action {
+            Action::Inject { .. } => "injection",
+            Action::Withdraw => "withdrawal",
+        };
+        let current = rd == self.rd;
+        let Ok(answer) = answer else {
+            if current {
+                self.resend.insert(prefix);
+            }
+            return Err(format!("RIB {what} reply timed out"));
+        };
+        self.unanswered = None;
+        let Ok(answer) = answer else {
+            if current {
+                self.resend.insert(prefix);
+            }
+            return Err(format!("RIB dropped {what} reply"));
+        };
+        let (gone, result) = match (action, answer) {
+            (Action::Inject { .. }, Ok(())) => (false, Ok(())),
+            (Action::Withdraw, Ok(()) | Err(RibCommandError::NotFound(_))) => (true, Ok(())),
+            (Action::Inject { fresh: true }, Err(error)) => (true, Err(error.to_string())),
+            (_, Err(error)) => return Err(error.to_string()),
+        };
+        if current {
+            self.resend.remove(&prefix);
+        }
+        if gone {
+            if current {
+                self.announced.remove(&prefix);
+            } else if let Some(keys) = self.retiring.get_mut(&rd) {
+                keys.remove(&prefix);
+            }
+            if self.importing {
+                self.local_changes.push(Self::vpn_key(rd, prefix).prefix);
             }
         }
-        match timeout_at(deadline, answer).await {
-            Ok(Ok(Ok(()) | Err(RibCommandError::NotFound(_)))) => WithdrawOutcome::Done,
-            Ok(Ok(Err(e))) => WithdrawOutcome::Failed(e.to_string()),
-            Ok(Err(_)) => WithdrawOutcome::Uncertain("RIB dropped withdrawal reply".into()),
-            Err(_) => WithdrawOutcome::Uncertain("RIB withdrawal reply timed out".into()),
-        }
+        result
     }
 
     async fn withdraw_all(&mut self, rib: &Rib) -> Result<(), String> {
@@ -1265,9 +1301,10 @@ impl Vrf {
 
     async fn withdraw_all_until(&mut self, rib: &Rib, deadline: Instant) -> Result<(), String> {
         self.observer = None;
+        self.settle_earlier(deadline).await?;
         self.retire_keys(rib, deadline).await?;
         while let Some(&prefix) = self.announced.first() {
-            self.withdraw(rib, prefix, deadline).await?;
+            self.withdraw(rib, self.rd, prefix, deadline).await?;
         }
         Ok(())
     }
@@ -1321,10 +1358,4 @@ impl Vrf {
         }
         Ok(())
     }
-}
-
-enum WithdrawOutcome {
-    Done,
-    Failed(String),
-    Uncertain(String),
 }

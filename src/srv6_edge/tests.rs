@@ -1980,6 +1980,124 @@ async fn a_slow_rib_gets_every_prefix_over_several_turns() {
     assert_eq!(vrf.announced, want);
 }
 
+/// Every answer arrives after the turn that asked for it has ended. The next
+/// turns use it, so the RIB gets each command once.
+#[tokio::test(start_paused = true)]
+async fn answers_that_are_always_late_still_reach_every_prefix() {
+    use tokio::time::{Duration, sleep};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(&dir);
+    let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+    let subnet = |n: u8| Prefix::V4(Ipv4Prefix::new([10, 0, n, 0].into(), 24));
+    let all: BTreeSet<_> = (0..3).map(subnet).collect();
+    lab.source.send_replace(VrfPrefixes::Known(all.clone()));
+    let (tx, mut rx) = mpsc::channel(8);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let log = sent.clone();
+    tokio::spawn(async move {
+        while let Some(op) = rx.recv().await {
+            let (what, key, reply) = match op {
+                RibUpdate::InjectVpn { route, reply } => ("inject", route.key, reply),
+                RibUpdate::WithdrawVpn { key, reply } => ("withdraw", key, reply),
+                _ => panic!("unexpected RIB command"),
+            };
+            log.lock().unwrap().push((what, key));
+            sleep(crate::evpn_ack::RIB_ACK_TIMEOUT + Duration::from_secs(1)).await;
+            let _ = reply.send(Ok(()));
+        }
+    });
+    for _ in 0..4 {
+        step(&mut vrf, &mut lab, &tx).await;
+    }
+    assert!(vrf.status.ready, "{}", vrf.status.reason);
+    assert_eq!(vrf.announced, all);
+    let rd = vrf.rd;
+    let expected = |what, prefixes: &[Prefix]| -> Vec<_> {
+        let keys = prefixes.iter().map(|&p| Vrf::vpn_key(rd, p));
+        keys.map(|key| (what, key)).collect()
+    };
+    let mut log = expected("inject", &[subnet(0), subnet(1), subnet(2)]);
+    assert_eq!(*sent.lock().unwrap(), log);
+
+    // Two prefixes go away.
+    log.extend(expected("withdraw", &[subnet(0), subnet(1)]));
+    let want = BTreeSet::from([subnet(2)]);
+    lab.source.send_replace(VrfPrefixes::Known(want.clone()));
+    for _ in 0..3 {
+        step(&mut vrf, &mut lab, &tx).await;
+    }
+    assert!(vrf.status.ready, "{}", vrf.status.reason);
+    assert_eq!(vrf.announced, want);
+    assert_eq!(*sent.lock().unwrap(), log);
+}
+
+/// What changes while an answer is late counts after that answer.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_does_not_hide_a_newer_change() {
+    for (change, answer) in [
+        ("targets", Ok(())),
+        ("rd", Ok(())),
+        ("gone", Ok(())),
+        ("refused", Err(RibCommandError::Internal("full".into()))),
+        ("sid", Ok(())),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(&dir);
+        let mut vrf = Vrf::resolve(plan(EDGE)).remove(0);
+        let (tx, mut rx) = mpsc::channel(8);
+        step(&mut vrf, &mut lab, &tx).await;
+        let Ok(RibUpdate::InjectVpn { reply, .. }) = rx.try_recv() else {
+            panic!("missing injection");
+        };
+        let old = vrf.key(prefix());
+        assert!(vrf.announced.contains(&prefix()));
+        let mut next = Vrf::resolve(plan(EDGE)).remove(0);
+        match change {
+            "targets" => next.targets = vec![],
+            "rd" => next.rd = "65000:999".parse().unwrap(),
+            "sid" => lab.present = false,
+            _ => drop(lab.source.send_replace(VrfPrefixes::Known(BTreeSet::new()))),
+        }
+        vrf.retarget(next);
+        reply.send(answer).unwrap();
+        let rib = lab.rib();
+        let mut seen = Vec::new();
+        let (relay, mut relayed) = mpsc::channel(8);
+        let forward = async {
+            while let Some(op) = relayed.recv().await {
+                seen.push(match &op {
+                    RibUpdate::InjectVpn { route, .. } => {
+                        ("inject", route.key, route.route_targets.len())
+                    }
+                    RibUpdate::WithdrawVpn { key, .. } => ("withdraw", *key, 0),
+                    _ => panic!("unexpected RIB command"),
+                });
+                rib.send(op).await.unwrap();
+            }
+        };
+        let turn = async {
+            step(&mut vrf, &mut lab, &relay).await;
+            drop(relay);
+        };
+        tokio::join!(turn, forward);
+        let new = vrf.key(prefix());
+        let expected = match change {
+            "targets" => vec![("inject", old, 0)],
+            "rd" => vec![("inject", new, 1), ("withdraw", old, 0)],
+            "refused" => vec![],
+            _ => vec![("withdraw", old, 0)],
+        };
+        assert_eq!(seen, expected, "{change}");
+        assert_eq!(
+            vrf.announced.contains(&prefix()),
+            matches!(change, "targets" | "rd"),
+            "{change}"
+        );
+        assert!(vrf.retiring.is_empty() && vrf.resend.is_empty(), "{change}");
+    }
+}
+
 #[test]
 fn retained_evidence_is_not_retried_every_second() {
     use crate::kernel_route_notify::absence::{BACKOFF, UNCLEAR};

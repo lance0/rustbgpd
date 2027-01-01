@@ -562,8 +562,13 @@ struct Entry {
 
 #[derive(Default)]
 struct Endpoint {
+    // Selected imports with this SID.
     users: usize,
-    // Unknown until the first lookup succeeds. A failed one never clears it.
+    // Kernel rows with this SID, also those of a write without an answer. One
+    // can be there before its import is selected and stay after it has gone.
+    rows: usize,
+    // Unknown until the first lookup with the current binding succeeds. A
+    // failed one never clears it.
     path: Option<SidPath>,
     // The first lookup failed. Leave the next try to the periodic probe.
     failed: bool,
@@ -608,6 +613,8 @@ struct Table {
     // New rows whose write got no answer. They keep their slots, next to the
     // slots of the rows they replace, until a read shows which row exists.
     unanswered: BTreeMap<VpnPrefix, Installed>,
+    // SIDs whose last row has gone since the last page.
+    freed: BTreeSet<Ipv6Addr>,
     scan: Option<Scan>,
     probe: Option<Bound<Ipv6Addr>>,
     counts: VrfState,
@@ -704,6 +711,7 @@ impl Table {
             pending: BTreeSet::new(),
             retry: BTreeSet::new(),
             unanswered: BTreeMap::new(),
+            freed: BTreeSet::new(),
             scan: None,
             probe: None,
             counts: VrfState::default(),
@@ -746,6 +754,7 @@ impl Table {
         });
         entry.survivor = entry.sid.is_none();
         self.counts.installed_routes += 1;
+        self.row_added(&row);
     }
     fn select(&mut self, p: VpnPrefix, sid: Option<Ipv6Addr>, rejected: Vec<&'static str>) {
         let mut changed = Vec::new();
@@ -756,7 +765,7 @@ impl Table {
                 self.counts.imported_routes -= 1;
                 let endpoint = self.endpoints.get_mut(&old).expect("referenced endpoint");
                 endpoint.users -= 1;
-                if endpoint.users == 0 {
+                if endpoint.users == 0 && endpoint.rows == 0 {
                     self.endpoints.remove(&old);
                     changed.push(old);
                 }
@@ -795,6 +804,25 @@ impl Table {
             return;
         }
         self.pending.insert(p);
+    }
+    fn row_added(&mut self, row: &Route) {
+        if let Route::Encap { sid, .. } = row {
+            self.endpoints.entry(*sid).or_default().rows += 1;
+        }
+    }
+    // Only after a read or an answer of the kernel has shown it.
+    fn row_gone(&mut self, row: &Route) {
+        let Route::Encap { sid, .. } = row else {
+            return;
+        };
+        let endpoint = self.endpoints.get_mut(sid).expect("counted row");
+        endpoint.rows -= 1;
+        if endpoint.rows == 0 {
+            if endpoint.users == 0 {
+                self.endpoints.remove(sid);
+            }
+            self.freed.insert(*sid);
+        }
     }
     // A new or unused SID can change whether these imports would hide one.
     fn requeue_covering(&mut self, sid: Ipv6Addr) {
@@ -845,6 +873,14 @@ impl Table {
         notice
     }
     fn set_binding(&mut self, binding: Option<(u32, u32)>, source_ok: Option<bool>) {
+        if self.binding != binding {
+            // The path of a SID depends on the interface that asks for it.
+            for endpoint in self.endpoints.values_mut() {
+                endpoint.path = None;
+                endpoint.failed = false;
+            }
+            self.probe = self.probe.map(|_| Unbounded);
+        }
         if self.binding != binding || self.source_ok != source_ok {
             self.binding = binding;
             self.source_ok = source_ok;

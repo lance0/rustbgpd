@@ -850,7 +850,8 @@ pub fn v6_range(prefix: Ipv6Addr, len: u8) -> RangeInclusive<Ipv6Addr> {
 pub enum SidPath {
     /// A unicast, nondefault route in the main table.
     Underlay,
-    /// The main table has no such route.
+    /// The main table has no such route, or a rule sends the SID to another
+    /// table.
     Missing,
     /// The main table has one, but a route in the VRF table or a rule wins.
     Vrf,

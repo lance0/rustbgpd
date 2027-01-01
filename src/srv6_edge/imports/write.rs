@@ -48,6 +48,7 @@ impl Table {
     // VRF, its own included. Decide this before the add: a lookup shows it
     // only afterwards, and the import would come and go. A SID without an
     // underlay route is not in use, or a bad route could push out a good one.
+    // One that a kernel row still has is in use, whatever is selected now.
     fn hides_a_sid(&self, p: VpnPrefix, own: Ipv6Addr) -> Option<bool> {
         let VpnPrefix::V6 { addr, len } = p else {
             return Some(false);
@@ -64,7 +65,9 @@ impl Table {
                 break;
             }
             match (endpoint.path, exposed(sid)) {
-                (Some(SidPath::Missing), _) | (_, Some(false)) => (),
+                (_, Some(false)) => (),
+                (_, Some(true)) if endpoint.rows != 0 => hides = Some(true),
+                (Some(SidPath::Missing), _) if endpoint.rows == 0 => (),
                 (None, _) | (_, None) => hides = None,
                 (Some(_), Some(true)) => hides = Some(true),
             }
@@ -279,6 +282,10 @@ impl Table {
         }
         self.write_page(kernel, changes, snapshot, stop).await;
         // Not earlier: this page may hold an unwritten change for one of them.
+        let freed = std::mem::take(&mut self.freed);
+        if vrf.is_some() {
+            looked_up.extend(freed);
+        }
         for sid in looked_up {
             self.requeue_covering(sid);
         }
@@ -317,6 +324,7 @@ impl Table {
                         stale = old;
                     }
                     if let Some(stale) = stale {
+                        self.row_gone(&stale.row);
                         self.release(stale.slot);
                         *released = true;
                     }
@@ -349,6 +357,7 @@ impl Table {
                 Ok(false) => {
                     entry.installed = None;
                     self.counts.installed_routes -= 1;
+                    self.row_gone(&old.row);
                     self.release(old.slot);
                     *released = true;
                 }
@@ -463,7 +472,11 @@ impl Table {
             };
             match result {
                 Ok(()) => {
+                    if let Some(after) = new {
+                        self.row_added(&after.row);
+                    }
                     if let Some(before) = old {
+                        self.row_gone(&before.row);
                         self.release(before.slot);
                         cleared = true;
                     }
@@ -485,7 +498,10 @@ impl Table {
                         // The write may have landed. Keep both reservations
                         // until a read shows which row exists, and leave the
                         // rest of this page to a kernel that answers.
-                        self.unanswered.extend(new.map(|new| (prefix, new)));
+                        if let Some(after) = new {
+                            self.row_added(&after.row);
+                            self.unanswered.insert(prefix, after);
+                        }
                         silent = true;
                     } else if let Some(after) = new {
                         self.release(after.slot);
