@@ -4530,7 +4530,7 @@ pub(crate) fn policy_definition_plan_note(
 
 /// Terraform-style rollup line for the human diff: neighbor
 /// add/change/remove counts, the session-reset count from
-/// [`ConfigDiff::session_reset_entries`], and whether a daemon restart is
+/// `ConfigDiff::reset_counts`, and whether a daemon restart is
 /// required for part of the change.
 pub(crate) fn plan_summary_line(diff: &ConfigDiff) -> String {
     use std::fmt::Write as _;
