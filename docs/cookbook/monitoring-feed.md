@@ -62,18 +62,18 @@ max_files = 24  # keep the newest 24 dumps, including on-demand dumps
 sys_name = "rustbgpd-feed"
 sys_descr = "fabric RR monitoring feed"
 
-# Production collector: BMP v3 (the default), all three RIB views.
+# Production collector: BMP v3 (the default), all RIB views.
 # On (re)connect the collector receives Initiation and the cached Peer Up
-# state; the loc_rib view also gets a chunked Loc-RIB dump closed by
-# End-of-RIB. rib_in_pre and rib_out_post have no reconnect dump and start
-# at the next UPDATE. A configured collector can (re)connect at any time
+# state; the loc_rib and rib_in_post views also get a chunked table dump
+# closed by End-of-RIB. rib_in_pre and rib_out_post have no reconnect dump
+# and start at the next UPDATE. A configured collector can (re)connect at any time
 # without a daemon restart; adding or changing a [[bmp.collectors]] entry is
 # restart-required (see the reload matrix). After a SIGHUP,
 # `rbgp config last-reload` lists such an edit as pending a restart.
 [[bmp.collectors]]
 address = "10.20.0.10:1790"
 reconnect_interval = 5
-monitor = ["rib_in_pre", "rib_out_post", "loc_rib"]
+monitor = ["rib_in_pre", "rib_in_post", "rib_out_post", "loc_rib"]
 
 # Optional second collector with BMPv4 TLV framing. Code points follow
 # draft-ietf-grow-bmp-tlv-21 and remain pre-IANA. Path Marking is temporarily
@@ -84,7 +84,7 @@ monitor = ["rib_in_pre", "rib_out_post", "loc_rib"]
 #address = "10.20.0.11:1790"
 #reconnect_interval = 5
 #version = 4
-#monitor = ["rib_in_pre", "rib_out_post", "loc_rib"]
+#monitor = ["rib_in_pre", "rib_in_post", "rib_out_post", "loc_rib"]
 
 [[neighbors]]
 address = "10.0.0.11"
@@ -162,8 +162,10 @@ At the collector, clear that peer's route state on PeerDown, as specified by
 [RFC 7854 §4.9](https://www.rfc-editor.org/rfc/rfc7854.html#section-4.9).
 Count that state teardown separately from explicit RouteMonitoring withdrawals.
 Connect the collector before feeding routes. After a BMP reconnect, cached
-PeerUp messages do not rebuild the received table: Adj-RIB-In has no automatic
-reconnect dump. See the [BMP reconnect caveat](#failure-modes).
+PeerUp messages do not rebuild the pre-policy received table. The post-policy
+`rib_in_post` view does rebuild accepted routes with a chunked table closed by
+End-of-RIB; the pre-policy `rib_in_pre` view has no automatic reconnect dump.
+See the [BMP reconnect caveat](#failure-modes).
 
 The dated [withdrawal parity receipt](../artifacts/interop/bmp-passive-withdraw-parity-20260930T232148Z/README.md)
 and its [runnable lab](../../tests/interop/bmp-passive-withdraw-parity.clab.yml)
@@ -181,8 +183,9 @@ $ rbgp neighbor
 ```
 
 **BMP:** on the collector you should see Initiation, the Peer Ups, the
-chunked Loc-RIB dump and its End-of-RIB (`loc_rib` only), then live
-RouteMonitoring deltas for every selected view. From the daemon side the
+chunked Loc-RIB dump and its End-of-RIB (`loc_rib` only), the per-neighbor
+post-policy Adj-RIB-In table and its End-of-RIB markers (`rib_in_post` only),
+then live RouteMonitoring deltas for every selected view. From the daemon side the
 collector connection state is visible in the logs (`log_format = "json"`) and
 the BMP metrics below. Periodic peer Stats Reports also carry RFC 9972
 post-policy accepted-route gauges, exact type-22 IPv4/IPv6-unicast policy
@@ -298,7 +301,7 @@ Check the collector for Peer Up and route messages. Key series:
 |--------|---------|
 | `bgp_event_stream_lagged_total{service,source}` | events missed by a subscriber or shared FIB or BFD bridge; each warned consumer reopens its watch, then re-reads state |
 | `bmp_collector_drops_total` | per-collector queue/dump failures; live fan-out Full/Closed automatically resets only that collector generation, replays cached Peer Up state, and rebuilds configured Loc-RIB state after the one-second reconnect |
-| `bmp_source_drops_total` | per-peer BMP events dropped at the source tap, including a periodic stats report omitted on session-state timeout or when no statistics are available for that tick |
+| `bmp_source_drops_total` | per-peer BMP events dropped at the source tap: `channel_full` and `channel_closed` for the session and peer-manager channel, `state_query_timeout` and `no_stats_available` for an omitted periodic stats report, and `batch_over_limit` or `rib_in_post_channel_full` for lost post-policy changes (collectors reconnect for a fresh table). `rib_in_post_channel_closed` means the BMP manager stopped. Check the daemon logs and restart rustbgpd to restore collection |
 | `bmp_loc_rib_source_drops_total` | Loc-RIB events lost before fan-out. An `encode_error` replaces an announcement with a withdrawal, even on a fresh dump. Check the selected route and the daemon log |
 | `bmp_replay_attempts_total` | Peer Up cache replay attempts on first connect and reconnect, even with an empty cache |
 | `bgp_rib_outbound_registered_peers` | peers registered for outbound updates, even with no routes or BMP tap |
@@ -320,9 +323,10 @@ signal to reopen the watch and then re-read state (or resubscribe without
 **A BMP collector shows nothing after a network blip.** The daemon
 waits one second after a failed dial, then doubles the delay up to
 `reconnect_interval`. On connection it replays cached Peer Up
-state. It performs a fresh EoR-closed table dump only for the `loc_rib` view
-(any collector whose `monitor` list includes `"loc_rib"`). Adj-RIB-In and
-Adj-RIB-Out have no automatic reconnect dump. For a late outbound collector, follow the
+state. It performs a fresh EoR-closed table dump for `loc_rib` (the
+Loc-RIB instance) and for `rib_in_post` (each live neighbor's accepted
+IPv4/IPv6 unicast and VPNv4/VPNv6 routes). Pre-policy `rib_in_pre` and
+post-policy `rib_out_post` have no automatic reconnect dump. For a late outbound collector, follow the
 [outbound capture procedure](paired-route-servers.md#inter-rs-consistency-rbgp-diff-advertised).
 Its experimental `replay-out` operation reannounces the selected peer's routes
 on the live BGP session; successful scheduling alone does not prove a complete

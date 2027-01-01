@@ -1338,6 +1338,28 @@ mod tests {
         UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
     }
 
+    #[test]
+    fn rib_in_post_route_monitoring_sets_l_flag_not_o() {
+        let info = BmpPeerInfo {
+            peer_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            neighbor: 1,
+            peer_asn: 65002,
+            peer_bgp_id: Ipv4Addr::new(10, 0, 0, 2),
+            peer_type: BmpPeerType::Global,
+            is_ipv6: false,
+            is_post_policy: true,
+            is_rib_out: false,
+            is_as4: true,
+            timestamp: ts(),
+        };
+        for version in [BmpVersion::V3, BmpVersion::V4] {
+            let msg = encode_route_monitoring(&info, &[0u8; 23], None, version);
+            assert_eq!(msg[0], version.header_byte());
+            assert_eq!(msg[5], BMP_MSG_ROUTE_MONITORING);
+            assert_eq!(msg[BMP_COMMON_HEADER_LEN + 1], PEER_FLAG_L, "L=1, O=0");
+        }
+    }
+
     /// RFC 9069 golden bytes for the Loc-RIB per-peer header: peer type
     /// 3, flags 0 (its own registry — only F defined, never set by us),
     /// zero-filled peer address, distinguisher 0 (global instance),

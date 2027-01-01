@@ -6436,7 +6436,7 @@ reconnect_interval = 30        # maximum retry delay in seconds, default 30
 
 [[bmp.collectors]]
 address = "10.0.0.101:11019"
-monitor = ["rib_in_pre", "rib_out_post"]   # + RFC 8671 Adj-RIB-Out
+monitor = ["rib_in_pre", "rib_in_post", "rib_out_post"]   # + RFC 7854 post-policy Adj-RIB-In and RFC 8671 Adj-RIB-Out
 ```
 
 ### BMP section fields
@@ -6453,7 +6453,7 @@ monitor = ["rib_in_pre", "rib_out_post"]   # + RFC 8671 Adj-RIB-Out
 |----------------------|--------|----------|---------|--------------------------------------|
 | `address`            | string | yes      | --      | Numeric `IP:port` (port 1–65535; bracket IPv6); DNS names are refused. Each collector needs a distinct address and port pair |
 | `reconnect_interval` | u64   | no       | 30      | Maximum retry delay in seconds (at least 1). After a failed connection attempt, rustbgpd waits 1 second, then doubles the delay on each failure up to this limit |
-| `monitor`            | array  | no       | `["rib_in_pre"]` | Route-monitoring streams, at least one: `rib_in_pre` (RFC 7854 pre-policy Adj-RIB-In), `rib_out_post` (RFC 8671 post-policy Adj-RIB-Out), and/or `loc_rib` (RFC 9069 Loc-RIB instance with collector-connect table sync) |
+| `monitor`            | array  | no       | `["rib_in_pre"]` | Route-monitoring streams, at least one: `rib_in_pre` (RFC 7854 pre-policy Adj-RIB-In), `rib_in_post` (RFC 7854 post-policy Adj-RIB-In of accepted IPv4/IPv6 unicast and VPNv4/VPNv6 routes), `rib_out_post` (RFC 8671 post-policy Adj-RIB-Out), and/or `loc_rib` (RFC 9069 Loc-RIB instance with collector-connect table sync) |
 | `version`            | u8     | no       | 3       | BMP wire version framed for this collector: `3` (RFC 7854) or `4` (BMPv4 TLV framing, see below) |
 | `on_identity_conflict` | string | no     | `"refuse"` | What a neighbor does whose link-local address another monitored neighbor already holds (see below): `"refuse"` or `"exclude"` |
 
@@ -6517,12 +6517,13 @@ BMP messages sent to collectors:
 | **Initiation** (Type 4) | On TCP connect to collector |
 | **Peer Up** (Type 3) | BGP session reaches Established (includes raw OPEN PDUs) |
 | **Peer Down** (Type 2) | BGP session leaves Established |
-| **Route Monitoring** (Type 0) | Inbound UPDATE received (pre-policy, raw PDU); with `rib_out_post`, also UPDATEs admitted to the outbound writer (post-policy Adj-RIB-Out, RFC 8671); with `loc_rib`, every Loc-RIB best-path change plus the connect-time table dump (RFC 9069) |
+| **Route Monitoring** (Type 0) | Inbound UPDATE received (pre-policy, raw PDU); with `rib_in_post`, synthesized accepted routes after import policy (L=1, O=0) on live changes and connect/Peer Up tables; with `rib_out_post`, also UPDATEs admitted to the outbound writer (post-policy Adj-RIB-Out, RFC 8671); with `loc_rib`, every Loc-RIB best-path change plus the connect-time table dump (RFC 9069) |
 | **Stats Report** (Type 1) | Periodic per-peer export every 60s (exact pre-policy Adj-RIB-In counts: RFC 9972 type 19 per negotiated IPv4/IPv6-unicast family, plus the RFC 7854 type 7 and RFC 9972 type 18 total when no other family is negotiated, all omitted unless rejected-route retention is enabled with no eviction or max-prefix `Block` withholding since the session reset and unicast Add-Path receive is off; RFC 9972 post-policy Adj-RIB-In gauges: negotiated IPv4/IPv6-unicast types 21/23, omitted under effective unicast Add-Path receive, plus type 20 only when every negotiated family is IPv4/IPv6 unicast and effective unicast Add-Path receive is inactive (otherwise type 20 is omitted); exact retained policy-rejection type 22 per negotiated IPv4/IPv6-unicast family, omitted when retention is disabled or has evicted an entry; exact per-path RPKI Invalid/Valid/NotFound types 35/36/37 per negotiated IPv4/IPv6-unicast family, omitted until a VRP table is authoritative and emitted as zero rows for authoritative empty families; post-policy Adj-RIB-Out gauges type 15 + per-AFI/SAFI type 17; with `loc_rib`, Loc-RIB gauges type 8 + per-AFI/SAFI type 10) |
 | **Termination** (Type 5) | On coordinated daemon shutdown, not on an ordinary channel close and reconnect |
 
-The Adj-RIB views carry the original BGP UPDATE bytes, including the
-19-byte header. The Loc-RIB view builds UPDATEs from selected routes.
+The pre-policy and Adj-RIB-Out views carry the original BGP UPDATE bytes,
+including the 19-byte header. The `rib_in_post` and Loc-RIB views build
+UPDATEs from stored routes.
 
 ### RFC 8671 Adj-RIB-Out monitoring
 
@@ -6539,11 +6540,61 @@ The per-peer header has O set (Adj-RIB-Out) and L set (post-policy). The
 address, AS and BGP ID identify the intended peer. The timestamp records
 queue admission. Pre-policy Adj-RIB-Out (O=1, L=0) is not implemented.
 
-Note: the rib-out stream is live-only. A collector that connects (or
+Note: the `rib_out_post` stream is live-only. A collector that connects (or
 reconnects) mid-session receives Peer Up state replay but no synthesized
-table dump of already-advertised routes — the same limitation the rib-in
-stream has today. The `loc_rib` view below does not share this gap. See
+table dump of already-advertised routes. The pre-policy `rib_in_pre` stream has
+the same limitation. The `rib_in_post` and `loc_rib` views below do send a
+table. See
 [docs/reference/known-issues.md](known-issues.md).
+
+### RFC 7854 post-policy Adj-RIB-In monitoring
+
+With `monitor = ["rib_in_post"]`, the daemon streams each accepted route
+after import policy as Route Monitoring with the per-peer L flag set
+(post-policy) and O clear (Adj-RIB-In). Peer Up, Peer Down and Stats Report
+remain one message per neighbor with L=0 and O=0. Only IPv4/IPv6 unicast and
+VPNv4/VPNv6 routes are streamed; routes of other stored families are not
+emitted.
+
+The stream reads the stored post-policy Adj-RIB-In. While the session is up,
+announcements, replaces, withdrawals, policy/replay denials, max-prefix Block
+withdrawals, enhanced Route Refresh sweeps, GR/LLGR promotion and expiry, and
+End-of-RIB stale resolution all produce the matching announcement or
+withdrawal. Peer Down ends that neighbor's view even while its routes remain
+stored for graceful restart; removals after Peer Down are not sent. A later
+Peer Up sends the neighbor's table through the same mechanism used on
+collector connect. That table has the routes still retained. Routes that the
+restart ended are absent from it and get no withdrawal.
+
+Each UPDATE is synthesized with the neighbor's negotiated 4-octet-ASN and
+Add-Path receive framing, stored next hop (including IPv6 link-local halves),
+and post-policy attributes. A route cannot be represented when its attributes
+exceed the BGP UPDATE limit: the collector gets a withdrawal instead. Without
+Add-Path, a prefix has one row. If a neighbor restarts and stops sending
+Add-Path, the daemon can hold several retained paths for a prefix: the row then
+shows the newly received route, or else the retained path with the lowest ID.
+
+The per-peer timestamp of a route is the time when the daemon received it, also
+in a later table. For unicast routes it is exact to about one second. A
+withdrawal or End-of-RIB has the time when the daemon made the message.
+
+**Collector-connect and Peer Up table sync.** On collector bootstrap
+completion, cached Peer Up messages are followed by a chunked table covering
+every live cached neighbor and its IPv4/IPv6 unicast and VPNv4/VPNv6 families,
+closed per neighbor and family with L=1 End-of-RIB markers; then live deltas
+continue. A Peer Up while connected requests the same table for that
+neighbor only. Without a collector monitoring `rib_in_pre`, the daemon does not
+mirror raw pre-policy UPDATEs. Live messages wait only while a part
+of a table (about 256 rows) is read and sent, then go out before the next part.
+Held changes go out before the End-of-RIB markers in that part of the table.
+The table is not a snapshot: a route inserted behind the cursor can arrive
+as a live change after its End-of-RIB marker.
+At most 8,192 can wait; overflow or a dump failure closes that collector's
+generation. A Peer Down during a table ends only that neighbor's rows; the
+tables of the other neighbors go on. After the RIB first reports an unregistered
+session, retries share a 30-second budget, excluding time spent sending held
+changes. A reply already available when the wait expires is accepted. The table
+and live stream both use `bmp_collector_drops_total` for collector drops.
 
 ### RFC 9069 Loc-RIB monitoring
 
@@ -6566,8 +6617,8 @@ families (EVPN, BGP-LS, labeled-unicast, FlowSpec, RT-Constrain) are not yet
 synthesized and are deliberately absent from the fabricated OPEN; they land
 additively in a later slice.
 
-**Collector-connect table sync.** Unlike the rib-in/rib-out views, every
-collector (re)connect on a `loc_rib` collector triggers a full Loc-RIB dump:
+**Collector-connect table sync.** Every collector (re)connect on a `loc_rib`
+collector triggers a full Loc-RIB dump:
 Peer Up for the emulated peer, then the current table as Route Monitoring
 messages (each stamped with its install time), closed by one End-of-RIB per
 streamed family, after which live updates continue seamlessly. Live changes
@@ -6595,9 +6646,9 @@ so its counts can exceed what the collector can decode.
 All Loc-RIB messages — including the emulated peer's Peer Up/Down and stats
 — go only to collectors that monitor `loc_rib`.
 
-When BMP is not configured, overhead remains minimal: raw frame capture uses
-`Bytes` refcount clones (no message-data copy). Loc-RIB PDU synthesis runs
-only when at least one collector monitors `loc_rib`.
+The daemon builds Loc-RIB and post-policy UPDATEs only when at least one
+configured collector monitors that view, connected or not. When no collector
+selects `rib_in_post`, a route change costs one check for that view.
 
 ---
 

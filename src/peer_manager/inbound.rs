@@ -53,6 +53,8 @@ impl ManagedPeerState {
         fresh.peer_group.clone_from(&running.peer_group);
         fresh.cluster_id = running.cluster_id;
         fresh.bmp_rib_out = running.bmp_rib_out;
+        fresh.bmp_rib_in_pre = running.bmp_rib_in_pre;
+        fresh.bmp_rib_in_post = running.bmp_rib_in_post;
         crate::config::transport_session_change(fresh, running, applies_hot_knobs)
     }
 

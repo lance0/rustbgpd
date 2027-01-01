@@ -520,7 +520,8 @@ impl RibManager {
 
         let peer_label = peer.label();
         let mut rtc_swept = false;
-        let mut unicast_changed: Vec<Prefix> = Vec::new();
+        let bmp_in_post_wanted = self.bmp_in_post_wanted();
+        let mut unicast_changed: Vec<(Prefix, u32)> = Vec::new();
         if let Some(rib) = self.ribs.get_mut(&peer) {
             // RFC 4724 §4.1 End-of-RIB removal for every family: a route
             // still marked stale here was not re-advertised during the
@@ -536,14 +537,14 @@ impl RibManager {
             if gr {
                 if keep_llgr_stale {
                     unicast_changed =
-                        rib.sweep_stale_family_with_checkpoint(family, false, &mut sweep);
+                        rib.sweep_stale_family_keys_with_checkpoint(family, false, &mut sweep);
                     let mut swept =
                         rib.sweep_stale_flowspec_family_with_checkpoint(family, false, &mut sweep);
                     super::retire_vec(&mut swept, &mut sweep);
                 } else {
                     #[cfg(feature = "bench-internals")]
                     let stale_resolution_started = Instant::now();
-                    unicast_changed = rib.finish_gr_family_with_checkpoint(family, &mut sweep);
+                    unicast_changed = rib.finish_gr_family_keys_with_checkpoint(family, &mut sweep);
                     #[cfg(feature = "bench-internals")]
                     {
                         self.adj_rib_out_commit_stats.eor_stale_resolution_ns =
@@ -558,8 +559,10 @@ impl RibManager {
                     rib.clear_stale_flowspec_with_checkpoint(family, &mut sweep);
                 }
             } else {
-                unicast_changed = rib.sweep_stale_family_with_checkpoint(family, true, &mut sweep);
-                unicast_changed.extend(rib.clear_stale_with_checkpoint(family, true, &mut sweep));
+                unicast_changed =
+                    rib.sweep_stale_family_keys_with_checkpoint(family, true, &mut sweep);
+                unicast_changed
+                    .extend(rib.clear_stale_keys_with_checkpoint(family, true, &mut sweep));
                 let mut swept =
                     rib.sweep_stale_flowspec_family_with_checkpoint(family, true, &mut sweep);
                 super::retire_vec(&mut swept, &mut sweep);
@@ -599,7 +602,8 @@ impl RibManager {
             if !keep_llgr_stale {
                 let llgr_only = !gr;
                 rib.clear_stale_evpn_with_checkpoint(family, llgr_only, &mut sweep);
-                rib.clear_stale_vpn_with_checkpoint(family, llgr_only, &mut sweep);
+                vpn_affected
+                    .extend(rib.clear_stale_vpn_with_checkpoint(family, llgr_only, &mut sweep));
                 rib.clear_stale_labeled_with_checkpoint(family, llgr_only, &mut sweep);
                 rib.clear_stale_bgpls_with_checkpoint(family, llgr_only, &mut sweep);
                 rib.clear_stale_rtc_with_checkpoint(family, llgr_only, &mut sweep);
@@ -621,6 +625,10 @@ impl RibManager {
                 );
             }
         }
+        if bmp_in_post_wanted {
+            let vpn_keys: Vec<_> = vpn_affected.iter().cloned().collect();
+            self.emit_bmp_in_post_changes(peer, &unicast_changed, &vpn_keys);
+        }
         // FlowSpec/EVPN affected keys were collected BEFORE the sweep, so
         // removed keys are already in their sets. The unicast selection
         // inputs this EoR changes are exactly the routes the family-scoped
@@ -634,7 +642,7 @@ impl RibManager {
         }
         let mut affected: HashSet<Prefix> = HashSet::with_capacity(unicast_changed.len());
         inventory();
-        for prefix in unicast_changed {
+        for (prefix, _) in unicast_changed {
             inventory();
             affected.insert(prefix);
         }
@@ -3338,6 +3346,16 @@ impl RibManager {
         } else {
             Vec::new()
         };
+        let bmp_in_post_unicast_keys = if self.bmp_in_post_wanted() {
+            stale_route_keys.clone()
+        } else {
+            Vec::new()
+        };
+        let bmp_in_post_vpn_keys = if self.bmp_in_post_wanted() {
+            stale_l3vpn_keys.clone()
+        } else {
+            Vec::new()
+        };
         let mut stale_labeled_keys = if safi == Safi::LabeledUnicast {
             take_refresh_stale(
                 &mut self.refresh_stale_labeled,
@@ -3439,6 +3457,7 @@ impl RibManager {
             self.metrics
                 .set_rib_prefixes(&peer.label(), "l2vpn_evpn", gauge_val(rib.evpn_len()));
         }
+        self.emit_bmp_in_post_changes(peer, &bmp_in_post_unicast_keys, &bmp_in_post_vpn_keys);
         // A missing Adj-RIB-In leaves the keys undrained; release them, and
         // the drained buffers, between checkpoints.
         super::retire_vec(&mut stale_route_keys, &mut inventory);

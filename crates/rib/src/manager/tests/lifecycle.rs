@@ -3205,6 +3205,50 @@ fn source_context_seeds_rib_counters_before_the_first_drop_or_gr_expiry() {
     assert_eq!(counter(expiries), Some(0.0));
 }
 
+#[test]
+fn bmp_in_post_framing_survives_collision_failback() {
+    use crate::update::PeerBmpRibInPostContext;
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = PeerId::from_addr("192.0.2.1".parse().unwrap());
+    let first = PeerBmpRibInPostContext {
+        connection_id: 11,
+        four_octet_as: false,
+        add_path_receive_families: vec![(Afi::Ipv6, Safi::Unicast)],
+    };
+    let second = PeerBmpRibInPostContext {
+        connection_id: 12,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    };
+    for (session_id, context) in [(1, &first), (2, &second)] {
+        manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+            peer,
+            session_id,
+            connection_id: context.connection_id,
+            four_octet_as: context.four_octet_as,
+            add_path_receive_families: context.add_path_receive_families.clone(),
+        });
+    }
+    let (first_tx, _first_rx) = mpsc::channel(64);
+    let (second_tx, _second_rx) = mpsc::channel(64);
+    manager.handle_update(session_peer_up(peer, 1, first_tx, ipv4_sendable()));
+    assert_eq!(manager.bmp_in_post_peers.get(&peer), Some(&first));
+    manager.handle_update(session_peer_up(peer, 2, second_tx, ipv4_sendable()));
+    assert_eq!(manager.bmp_in_post_peers.get(&peer), Some(&second));
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 2,
+    });
+
+    assert_eq!(
+        manager.bmp_in_post_peers.get(&peer),
+        Some(&first),
+        "collision failback must restore the survivor's BMP framing"
+    );
+}
+
 #[tokio::test]
 async fn accepted_source_context_survives_collision_failback_and_stamps_pending_input() {
     use crate::update::{AcceptedDynamicRange, PeerSourceContext};

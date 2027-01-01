@@ -691,6 +691,9 @@ pub enum BmpIdentityConflict {
 pub enum BmpMonitorView {
     /// Pre-policy Adj-RIB-In route monitoring (RFC 7854).
     RibInPre,
+    /// Post-policy Adj-RIB-In route monitoring (RFC 7854, L=1, O=0):
+    /// accepted routes with their attributes after import policy.
+    RibInPost,
     /// Post-policy Adj-RIB-Out route monitoring (RFC 8671).
     RibOutPost,
     /// Loc-RIB instance monitoring with collector-connect table sync

@@ -2124,7 +2124,7 @@ impl Config {
                     return Err(ConfigError::InvalidBmpCollector {
                         reason: format!(
                             "collectors[{i}]: monitor must not be empty \
-                             (use \"rib_in_pre\", \"rib_out_post\" or \"loc_rib\")"
+                             (use \"rib_in_pre\", \"rib_in_post\", \"rib_out_post\" or \"loc_rib\")"
                         ),
                     });
                 }

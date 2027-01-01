@@ -162,17 +162,28 @@ fn build_update(
     attributes: &[PathAttribute],
     what: &str,
 ) -> Option<Bytes> {
+    build_update_opts(announced, withdrawn, attributes, true, false, what)
+}
+
+fn build_update_opts(
+    announced: &[Ipv4NlriEntry],
+    withdrawn: &[Ipv4NlriEntry],
+    attributes: &[PathAttribute],
+    four_octet_as: bool,
+    add_path: bool,
+    what: &str,
+) -> Option<Bytes> {
     match UpdateMessage::try_build(
         announced,
         withdrawn,
         attributes,
-        true, // 4-octet ASN encoding (RFC 9069 §5.4)
-        false,
+        four_octet_as,
+        add_path,
         Ipv4UnicastMode::Body,
     ) {
         Ok(update) => encode_update(&update, what),
         Err(e) => {
-            warn!(error = %e, what, "failed to synthesize Loc-RIB BMP UPDATE");
+            warn!(error = %e, what, "failed to synthesize BMP UPDATE");
             None
         }
     }
@@ -194,20 +205,30 @@ fn build_announce_with_extra<'a>(
     extra: &'a PathAttribute,
     what: &str,
 ) -> Option<Bytes> {
+    build_announce_with_extra_opts(announced, attrs, insert_pos, extra, true, false, what)
+}
+
+fn build_announce_with_extra_opts<'a>(
+    announced: &[Ipv4NlriEntry],
+    attrs: impl Iterator<Item = &'a PathAttribute> + Clone,
+    insert_pos: usize,
+    extra: &'a PathAttribute,
+    four_octet_as: bool,
+    add_path: bool,
+    what: &str,
+) -> Option<Bytes> {
     let insert_pos = insert_pos.min(attrs.clone().count());
     let spliced = attrs
         .clone()
         .take(insert_pos)
         .chain(std::iter::once(extra))
         .chain(attrs.skip(insert_pos));
-    // 4-octet ASN encoding, no Add-Path (RFC 9069 §5.4) — must match
-    // `build_update`'s flags.
     match UpdateMessage::try_build_from_attribute_iter(
         announced,
         &[],
         spliced,
-        true,
-        false,
+        four_octet_as,
+        add_path,
         Ipv4UnicastMode::Body,
     ) {
         Ok(update) => encode_update(&update, what),
@@ -337,6 +358,145 @@ pub fn synthesize_vpn_withdraw(nlri: &VpnNlri) -> Option<Bytes> {
         &[],
         &[PathAttribute::MpUnreachNlri(Box::new(mp_unreach))],
         "vpn withdraw",
+    )
+}
+
+/// Synthesize a post-policy Adj-RIB-In unicast announcement using the
+/// peer's negotiated 4-octet-ASN and Add-Path framing.
+#[must_use]
+pub fn synthesize_post_unicast_announce(
+    route: &Route,
+    four_octet_as: bool,
+    add_path: bool,
+) -> Option<Bytes> {
+    let attrs = route.attributes_except_next_hop();
+    match (route.prefix, route.next_hop) {
+        (Prefix::V4(v4_prefix), IpAddr::V4(nh)) => {
+            let insert_pos = attrs
+                .clone()
+                .position(|a| !matches!(a, PathAttribute::Origin(_) | PathAttribute::AsPath(_)))
+                .unwrap_or(usize::MAX);
+            build_announce_with_extra_opts(
+                &[Ipv4NlriEntry {
+                    path_id: route.path_id,
+                    prefix: v4_prefix,
+                }],
+                attrs,
+                insert_pos,
+                &PathAttribute::NextHop(nh),
+                four_octet_as,
+                add_path,
+                "post unicast v4 announce",
+            )
+        }
+        (prefix, next_hop) => {
+            let afi = match prefix {
+                Prefix::V4(_) => Afi::Ipv4,
+                Prefix::V6(_) => Afi::Ipv6,
+            };
+            let mut mp_reach = empty_mp_reach(afi, Safi::Unicast, next_hop);
+            mp_reach.link_local_next_hop = route.link_local_next_hop;
+            mp_reach.announced = vec![NlriEntry {
+                path_id: route.path_id,
+                prefix,
+            }];
+            let mp_reach = PathAttribute::MpReachNlri(Box::new(mp_reach));
+            build_announce_with_extra_opts(
+                &[],
+                attrs,
+                usize::MAX,
+                &mp_reach,
+                four_octet_as,
+                add_path,
+                "post unicast mp announce",
+            )
+        }
+    }
+}
+
+/// Synthesize a post-policy Adj-RIB-In unicast withdrawal for one
+/// (prefix, path-id) key.
+#[must_use]
+pub fn synthesize_post_unicast_withdraw(
+    prefix: Prefix,
+    path_id: u32,
+    four_octet_as: bool,
+    add_path: bool,
+) -> Option<Bytes> {
+    match prefix {
+        Prefix::V4(v4_prefix) => build_update_opts(
+            &[],
+            &[Ipv4NlriEntry {
+                path_id,
+                prefix: v4_prefix,
+            }],
+            &[],
+            four_octet_as,
+            add_path,
+            "post unicast v4 withdraw",
+        ),
+        Prefix::V6(_) => {
+            let mut mp_unreach = empty_mp_unreach(Afi::Ipv6, Safi::Unicast);
+            mp_unreach.withdrawn = vec![NlriEntry { path_id, prefix }];
+            build_update_opts(
+                &[],
+                &[],
+                &[PathAttribute::MpUnreachNlri(Box::new(mp_unreach))],
+                four_octet_as,
+                add_path,
+                "post unicast v6 withdraw",
+            )
+        }
+    }
+}
+
+/// Synthesize a post-policy Adj-RIB-In VPNv4/VPNv6 announcement using
+/// the peer's negotiated 4-octet-ASN and Add-Path framing.
+#[must_use]
+pub fn synthesize_post_vpn_announce(
+    route: &VpnRibRoute,
+    four_octet_as: bool,
+    add_path: bool,
+) -> Option<Bytes> {
+    let mut mp_reach = empty_mp_reach(vpn_afi(&route.nlri), Safi::MplsVpn, route.next_hop);
+    mp_reach.link_local_next_hop = route.link_local_next_hop;
+    mp_reach.vpn_announced = vec![VpnNlriEntry {
+        path_id: route.path_id,
+        nlri: route.nlri.clone(),
+    }];
+    let mp_reach = PathAttribute::MpReachNlri(Box::new(mp_reach));
+    build_announce_with_extra_opts(
+        &[],
+        route.attributes.except_next_hop(),
+        usize::MAX,
+        &mp_reach,
+        four_octet_as,
+        add_path,
+        "post vpn announce",
+    )
+}
+
+/// Synthesize a post-policy Adj-RIB-In VPNv4/VPNv6 withdrawal for one
+/// (RD+prefix, path-id) key.
+#[must_use]
+pub fn synthesize_post_vpn_withdraw(
+    nlri: &VpnNlri,
+    path_id: u32,
+    four_octet_as: bool,
+    add_path: bool,
+) -> Option<Bytes> {
+    let mut mp_unreach = empty_mp_unreach(vpn_afi(nlri), Safi::MplsVpn);
+    mp_unreach.vpn_withdrawn = vec![VpnNlriEntry {
+        path_id,
+        nlri: nlri.clone(),
+    }];
+    build_update_opts(
+        &[],
+        &[],
+        &[PathAttribute::MpUnreachNlri(Box::new(mp_unreach))],
+        four_octet_as,
+        add_path,
+        "post vpn withdraw",
     )
 }
 
@@ -966,5 +1126,110 @@ mod tests {
                 "missing MP capability for {afi:?}/{safi:?}"
             );
         }
+    }
+
+    fn decode_pdu_flags(
+        pdu: &Bytes,
+        four_octet_as: bool,
+        add_path: bool,
+        add_path_families: &[(Afi, Safi)],
+    ) -> rustbgpd_wire::ParsedUpdate {
+        let mut buf = pdu.clone();
+        let header = BgpHeader::decode(&mut buf, EXTENDED_MAX_MESSAGE_LEN).unwrap();
+        let body_len = usize::from(header.length) - 19;
+        let update = UpdateMessage::decode(&mut buf, body_len).unwrap();
+        update
+            .parse(four_octet_as, add_path, add_path_families)
+            .unwrap()
+    }
+
+    #[test]
+    fn post_unicast_announce_and_withdraw_carry_path_id_and_next_hop() {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 24));
+        let mut route = unicast_route(prefix, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        route.path_id = 7;
+        let pdu = synthesize_post_unicast_announce(&route, false, true).unwrap();
+        let parsed = decode_pdu_flags(&pdu, false, true, &[]);
+        assert_eq!(parsed.announced.len(), 1);
+        assert_eq!(parsed.announced[0].path_id, 7);
+        assert!(parsed.attributes.iter().any(
+            |a| matches!(a, PathAttribute::NextHop(nh) if *nh == Ipv4Addr::new(192, 0, 2, 1))
+        ));
+        let withdraw = synthesize_post_unicast_withdraw(prefix, 7, false, true).unwrap();
+        let parsed = decode_pdu_flags(&withdraw, false, true, &[]);
+        assert_eq!(parsed.withdrawn.len(), 1);
+        assert_eq!(parsed.withdrawn[0].path_id, 7);
+        assert_eq!(Prefix::V4(parsed.withdrawn[0].prefix), prefix);
+    }
+
+    #[test]
+    fn post_unicast_v6_announce_carries_link_local_and_add_path() {
+        let prefix = Prefix::V6(Ipv6Prefix::new(
+            "2001:db8:1::".parse::<Ipv6Addr>().unwrap(),
+            48,
+        ));
+        let mut route = unicast_route(prefix, IpAddr::V6("2001:db8::1".parse().unwrap()));
+        route.link_local_next_hop = Some("fe80::1".parse().unwrap());
+        route.path_id = 9;
+        let pdu = synthesize_post_unicast_announce(&route, true, true).unwrap();
+        let parsed = decode_pdu_flags(&pdu, true, true, &[(Afi::Ipv6, Safi::Unicast)]);
+        let reach = parsed
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                PathAttribute::MpReachNlri(reach) => Some(reach),
+                _ => None,
+            })
+            .expect("MP_REACH");
+        assert_eq!(reach.announced[0].path_id, 9);
+        assert_eq!(reach.next_hop, IpAddr::V6("2001:db8::1".parse().unwrap()));
+        assert_eq!(reach.link_local_next_hop, Some("fe80::1".parse().unwrap()));
+        let withdraw = synthesize_post_unicast_withdraw(prefix, 9, true, true).unwrap();
+        let parsed = decode_pdu_flags(&withdraw, true, true, &[(Afi::Ipv6, Safi::Unicast)]);
+        let gone = parsed
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                PathAttribute::MpUnreachNlri(gone) => Some(gone),
+                _ => None,
+            })
+            .expect("MP_UNREACH");
+        assert_eq!(gone.withdrawn[0].path_id, 9);
+        assert_eq!(gone.withdrawn[0].prefix, prefix);
+    }
+
+    #[test]
+    fn post_vpn_announce_and_withdraw_carry_path_id() {
+        let mut route = vpn_route();
+        route.path_id = 11;
+        let pdu = synthesize_post_vpn_announce(&route, false, true).unwrap();
+        let parsed = decode_pdu_flags(&pdu, false, true, &[(Afi::Ipv4, Safi::MplsVpn)]);
+        let reach = parsed
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                PathAttribute::MpReachNlri(reach) => Some(reach),
+                _ => None,
+            })
+            .expect("MP_REACH");
+        assert_eq!(reach.vpn_announced[0].path_id, 11);
+        assert_eq!(reach.vpn_announced[0].nlri.key(), route.nlri.key());
+        let key_nlri = VpnNlri {
+            labels: Vec::new(),
+            route_distinguisher: route.nlri.route_distinguisher,
+            prefix: route.nlri.prefix,
+        };
+        let withdraw = synthesize_post_vpn_withdraw(&key_nlri, 11, true, true).unwrap();
+        let parsed = decode_pdu_flags(&withdraw, false, true, &[(Afi::Ipv4, Safi::MplsVpn)]);
+        let gone = parsed
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                PathAttribute::MpUnreachNlri(gone) => Some(gone),
+                _ => None,
+            })
+            .expect("MP_UNREACH");
+        assert_eq!(gone.vpn_withdrawn[0].path_id, 11);
+        assert_eq!(gone.vpn_withdrawn[0].nlri.key(), route.nlri.key());
     }
 }

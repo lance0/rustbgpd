@@ -179,6 +179,9 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
         | RibUpdate::SetPeerSourceContext {
             peer, session_id, ..
         }
+        | RibUpdate::SetPeerBmpRibInPostContext {
+            peer, session_id, ..
+        }
         | RibUpdate::SetPeerPolicyContext {
             peer, session_id, ..
         }

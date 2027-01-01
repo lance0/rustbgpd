@@ -112,10 +112,11 @@ or absent: [backup-route cookbook](../cookbook/conditional-advertisement-backup.
 ## Full BMP monitoring trio
 
 RFC 7854/8671/9069 (ADR-0097): per-collector selectable Adj-RIB-In
-(pre-policy), Adj-RIB-Out (post-policy, byte-exact wire PDUs), and
-Loc-RIB views on one exporter. Loc-RIB collectors get a chunked table
-dump + End-of-RIB when they connect; Adj-RIB-In/Out are live streams by
-design. Optional per-collector BMPv4 framing follows
+(pre-policy and post-policy accepted routes), Adj-RIB-Out (post-policy,
+byte-exact wire PDUs), and Loc-RIB views on one exporter. Loc-RIB and
+post-policy Adj-RIB-In collectors get a chunked table dump + End-of-RIB
+when they connect (post-policy Adj-RIB-In also on Peer Up); pre-policy
+Adj-RIB-In and Adj-RIB-Out are live streams by design. Optional per-collector BMPv4 framing follows
 draft-ietf-grow-bmp-tlv-21 (pre-IANA; default stays BMP v3). Path Marking is
 temporarily unavailable because its draft type 5 collides with the base
 draft's Sequence Number assignment. Validated with pmacct and gobmp for the
@@ -131,7 +132,7 @@ that peer's outbound view without a session reset; see the
 Prometheus metrics, gNMI / OpenConfig BGP telemetry (`Capabilities` /
 `Get` / `Subscribe`, RFC 7951 JSON over mTLS) plus a transaction-backed
 `Set` subset for static numbered-neighbor config, BMP export to
-collectors (all three RIB views), MRT TABLE_DUMP_V2 snapshots, a
+collectors (pre- and post-policy Adj-RIB-In, Adj-RIB-Out and Loc-RIB), MRT TABLE_DUMP_V2 snapshots, a
 Birdwatcher-shaped status/peer/accepted/filtered/noexport REST subset
 via the external `examples/birdwatcher-adapter`, structured JSON logging (or
 human-readable text via `[global.telemetry] log_format = "text"`, the `lab`

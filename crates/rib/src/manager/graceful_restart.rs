@@ -15,7 +15,7 @@ use crate::update::{GrRetentionFamilyState, GrRetentionPhase};
 
 fn extend_llgr_affected<K: Eq + Hash>(
     affected: &mut HashSet<K>,
-    keys: Vec<K>,
+    keys: impl IntoIterator<Item = K>,
     checkpoint: &mut impl FnMut(),
 ) {
     #[cfg(test)]
@@ -697,15 +697,26 @@ impl RibManager {
             rtc_affected.capacity(),
         ];
 
+        let bmp_in_post_wanted = self.bmp_in_post_wanted();
+        let mut bmp_in_post_unicast_keys: Vec<(Prefix, u32)> = Vec::new();
         if let Some(rib) = self.ribs.get_mut(&peer) {
             // Outside `keep_gr_stale`, withdraw keys already GR-stale at the
             // preceding restart (RFC 4724 §4.2). LLGR-stale ones keep their
             // own deadline in either case.
             for &family in retained {
                 let retain_gr_stale = keep_gr_stale.contains(&family);
+                let keys = rib.mark_stale_keys_with_checkpoint(
+                    family,
+                    retain_gr_stale,
+                    inherit,
+                    &mut mark,
+                );
+                if bmp_in_post_wanted {
+                    bmp_in_post_unicast_keys.extend(keys.iter().copied());
+                }
                 extend_llgr_affected(
                     &mut affected,
-                    rib.mark_stale_with_checkpoint(family, retain_gr_stale, inherit, &mut mark),
+                    keys.into_iter().map(|(prefix, _)| prefix),
                     &mut inventory,
                 );
                 extend_llgr_affected(
@@ -745,11 +756,18 @@ impl RibManager {
                     &mut inventory,
                 );
             }
-            let withdrawn = rib.withdraw_families_except_with_checkpoint(retained, &mut mark);
+            let withdrawn = rib.withdraw_families_except_keys_with_checkpoint(retained, &mut mark);
             if !withdrawn.is_empty() {
                 info!(%peer, count = withdrawn.len(), "withdrew non-GR family routes");
             }
-            extend_llgr_affected(&mut affected, withdrawn, &mut inventory);
+            if bmp_in_post_wanted {
+                bmp_in_post_unicast_keys.extend(withdrawn.iter().copied());
+            }
+            extend_llgr_affected(
+                &mut affected,
+                withdrawn.into_iter().map(|(prefix, _)| prefix),
+                &mut inventory,
+            );
             // RFC 4724-critical negative: only families IN the peer's
             // advertised GR capability are retained. A negotiated typed
             // family whose tuple is absent from `retained` is withdrawn
@@ -992,6 +1010,10 @@ impl RibManager {
                 false
             });
         }
+        if bmp_in_post_wanted {
+            let vpn_keys: Vec<_> = vpn_affected.iter().cloned().collect();
+            self.emit_bmp_in_post_changes(peer, &bmp_in_post_unicast_keys, &vpn_keys);
+        }
         self.publish_unicast_write(peer, skipped, !affected.is_empty());
         let mut changed = self.recompute_best(&affected);
         self.distribute_changes(&changed, &affected);
@@ -1230,6 +1252,10 @@ impl RibManager {
     /// Take one page of whole prefixes, mark them stale and promote those that
     /// enter the LLGR phase, or end those that End-of-RIB left stale, and
     /// return the ones to re-select.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one page keeps candidate selection, stale marking, and BMP emission together"
+    )]
     pub(super) fn retention_page(
         &mut self,
         peer: PeerId,
@@ -1257,6 +1283,8 @@ impl RibManager {
             work.done = true;
             return affected;
         };
+        let bmp_in_post_wanted = self.bmp_in_post_wanted();
+        let mut bmp_in_post_unicast_keys = Vec::new();
         let mut page = Vec::new();
         work.done = true;
         for (prefix, paths, _) in rib.iter_prefix_groups_after(work.after) {
@@ -1293,16 +1321,28 @@ impl RibManager {
         let mut skipped = false;
         for prefix in page {
             visit();
+            let mut note = |key| {
+                if bmp_in_post_wanted {
+                    bmp_in_post_unicast_keys.push(key);
+                }
+            };
             let deleted = match (work.end_of_rib, &work.mark) {
-                (Some(sweep), _) => rib.finish_prefix_stale(&prefix, sweep.gr, sweep.llgr, visit),
+                (Some(sweep), _) => {
+                    rib.finish_prefix_stale(&prefix, sweep.gr, sweep.llgr, &mut note, visit)
+                }
                 (None, Some(mark)) => {
                     let keep = mark.keep_gr_stale.contains(&prefix_family(&prefix));
-                    rib.mark_prefix_stale(&prefix, keep, mark.inherit, visit)
+                    rib.mark_prefix_stale(&prefix, keep, mark.inherit, &mut note, visit)
                 }
                 (None, None) => false,
             };
             let promoted = work.promote.contains(&prefix_family(&prefix))
-                && rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit);
+                && rib.promote_prefix_to_llgr_stale(
+                    &prefix,
+                    &mut self.attr_intern,
+                    &mut note,
+                    visit,
+                );
             if deleted || promoted {
                 if !rib.has_departing_prefix(&prefix) {
                     if work.left.is_empty() {
@@ -1336,6 +1376,7 @@ impl RibManager {
         if skipped {
             self.wake_fib_candidates();
         }
+        self.emit_bmp_in_post_changes(peer, &bmp_in_post_unicast_keys, &[]);
         affected
     }
 
@@ -1553,12 +1594,18 @@ impl RibManager {
         inventory();
         let mut rib_len = [0; 2];
         let mut evpn_len = 0;
+        let bmp_in_post_wanted = self.bmp_in_post_wanted();
+        let mut bmp_in_post_unicast_keys: Vec<(Prefix, u32)> = Vec::new();
         if let Some(rib) = self.ribs.get_mut(&peer) {
             // Each helper is a family-scoped no-op for non-matching tuples.
             for &family in &tuples {
+                let keys = rib.sweep_stale_family_keys_with_checkpoint(family, false, &mut purge);
+                if bmp_in_post_wanted {
+                    bmp_in_post_unicast_keys.extend(keys.iter().copied());
+                }
                 extend_llgr_affected(
                     &mut affected,
-                    rib.sweep_stale_family_with_checkpoint(family, false, &mut purge),
+                    keys.into_iter().map(|(prefix, _)| prefix),
                     &mut inventory,
                 );
                 extend_llgr_affected(
@@ -1607,6 +1654,10 @@ impl RibManager {
             }
             rib_len = rib.unicast_lens();
             evpn_len = rib.evpn_len();
+        }
+        if bmp_in_post_wanted {
+            let vpn_keys: Vec<_> = vpn_affected.iter().cloned().collect();
+            self.emit_bmp_in_post_changes(peer, &bmp_in_post_unicast_keys, &vpn_keys);
         }
         let had_rtc_swept = !rtc_affected.is_empty();
         let had_any = !affected.is_empty()
@@ -1778,15 +1829,21 @@ impl RibManager {
         checkpoint();
         let mut rib_len = [0; 2];
         let mut evpn_len = 0;
+        let bmp_in_post_wanted = self.bmp_in_post_wanted();
+        let mut bmp_in_post_unicast_keys: Vec<(Prefix, u32)> = Vec::new();
         if let Some(rib) = self.ribs.get_mut(&peer) {
             for &family in &llgr_families {
+                let keys = rib.promote_to_llgr_stale_keys_with_checkpoint(
+                    family,
+                    &mut self.attr_intern,
+                    &mut promote,
+                );
+                if bmp_in_post_wanted {
+                    bmp_in_post_unicast_keys.extend(keys.iter().copied());
+                }
                 extend_llgr_affected(
                     &mut affected,
-                    rib.promote_to_llgr_stale_with_checkpoint(
-                        family,
-                        &mut self.attr_intern,
-                        &mut promote,
-                    ),
+                    keys.into_iter().map(|(prefix, _)| prefix),
                     &mut checkpoint,
                 );
                 extend_llgr_affected(
@@ -1845,9 +1902,13 @@ impl RibManager {
                 );
             }
             for &family in &non_llgr_families {
+                let keys = rib.sweep_stale_family_keys_with_checkpoint(family, false, &mut purge);
+                if bmp_in_post_wanted {
+                    bmp_in_post_unicast_keys.extend(keys.iter().copied());
+                }
                 extend_llgr_affected(
                     &mut affected,
-                    rib.sweep_stale_family_with_checkpoint(family, false, &mut purge),
+                    keys.into_iter().map(|(prefix, _)| prefix),
                     &mut checkpoint,
                 );
                 extend_llgr_affected(
@@ -1899,6 +1960,10 @@ impl RibManager {
             self.attr_intern.gc_with_checkpoint(&mut cleanup);
             self.metrics
                 .set_rib_attr_intern_global_size(gauge_val(self.attr_intern.len()));
+        }
+        if bmp_in_post_wanted {
+            let vpn_keys: Vec<_> = vpn_affected.iter().cloned().collect();
+            self.emit_bmp_in_post_changes(peer, &bmp_in_post_unicast_keys, &vpn_keys);
         }
         if !non_llgr_families.is_empty() {
             info!(%peer, families = ?non_llgr_families, "swept stale routes for non-LLGR families");
@@ -2312,15 +2377,21 @@ impl RibManager {
         inventory();
         let mut rib_len = [0; 2];
         let mut evpn_len = 0;
+        let bmp_in_post_wanted = self.bmp_in_post_wanted();
+        let mut bmp_in_post_unicast_keys: Vec<(Prefix, u32)> = Vec::new();
         if let Some(rib) = self.ribs.get_mut(&peer) {
             // Each helper is a family-scoped no-op for non-matching tuples.
             for (family, llgr) in sweeps {
                 if rib.retained_family_len(family, llgr) == 0 {
                     continue;
                 }
+                let keys = rib.sweep_stale_family_keys_with_checkpoint(family, llgr, &mut purge);
+                if bmp_in_post_wanted {
+                    bmp_in_post_unicast_keys.extend(keys.iter().copied());
+                }
                 extend_llgr_affected(
                     &mut affected,
-                    rib.sweep_stale_family_with_checkpoint(family, llgr, &mut purge),
+                    keys.into_iter().map(|(prefix, _)| prefix),
                     &mut inventory,
                 );
                 extend_llgr_affected(
@@ -2369,6 +2440,10 @@ impl RibManager {
             }
             rib_len = rib.unicast_lens();
             evpn_len = rib.evpn_len();
+        }
+        if bmp_in_post_wanted {
+            let vpn_keys: Vec<_> = vpn_affected.iter().cloned().collect();
+            self.emit_bmp_in_post_changes(peer, &bmp_in_post_unicast_keys, &vpn_keys);
         }
         let had_rtc_swept = !rtc_affected.is_empty();
         let had_any = !affected.is_empty()

@@ -152,7 +152,7 @@ releases rather than carried forward from older measurements.
 |---------|:-----:|:--------:|-------|
 | Prometheus metrics | Yes | Yes | rustbgpd has more granular RIB metrics |
 | Structured logging | Yes | Yes | GoBGP v4.12.0 `gobgpd` logs JSON by default and `--log-plain` opts out ([`cmd/gobgpd/main.go`](https://github.com/osrg/gobgp/blob/v4.12.0/cmd/gobgpd/main.go#L64), [handler](https://github.com/osrg/gobgp/blob/v4.12.0/cmd/gobgpd/main.go#L172-L176)); rustbgpd emits JSON via tracing-subscriber |
-| BMP exporter (RFC 7854) | Yes | Yes | Per-collector TCP client, Initiation/PeerUp/PeerDown/RouteMonitoring/StatsReport/Termination; per-collector view selection (`rib_in_pre` / `rib_out_post` / `loc_rib`) |
+| BMP exporter (RFC 7854) | Yes | Yes | Per-collector TCP client, Initiation/PeerUp/PeerDown/RouteMonitoring/StatsReport/Termination; per-collector view selection (`rib_in_pre` / `rib_in_post` / `rib_out_post` / `loc_rib`) |
 | BMP Adj-RIB-Out (RFC 8671) | No | **Yes** | rustbgpd exports post-policy, byte-exact wire PDUs ([ADR-0097](../adr/0097-bmp-monitoring.md)). GoBGP v4.12.0 already exports Loc-RIB; RFC 8671 Adj-RIB-Out is the differentiator in this comparison[^bmp-views] |
 | BMPv4 framing (draft, pre-IANA) | No | **Yes** | Per-collector `version = 4` opt-in follows draft-ietf-grow-bmp-tlv-21; Path Marking is temporarily unavailable because its draft type 5 collides with Sequence Number (ADR-0097) |
 | MRT dump (RFC 6396) | Yes | Yes | `TABLE_DUMP_V2` periodic + on-demand; gzip optional (ADR-0044) |

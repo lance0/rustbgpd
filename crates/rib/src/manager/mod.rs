@@ -1157,6 +1157,8 @@ pub struct RibManager {
     /// Session-stamped peer GR capability context staged immediately before
     /// `PeerUp`, used only by the process-start RFC 4724 selection gate.
     pending_peer_gr_context: PendingSessionMap<PeerSelectionDeferralContext>,
+    /// Framing staged by `SetPeerBmpRibInPostContext` for the next `PeerUp`.
+    pending_peer_bmp_in_post_context: PendingSessionMap<crate::update::PeerBmpRibInPostContext>,
     /// Accepted provenance awaiting its matching session registration.
     pending_peer_source_context: PendingSessionMap<Arc<crate::update::PeerSourceContext>>,
     /// Committed owner authority; history allocation remains absent in production.
@@ -1558,6 +1560,16 @@ pub struct RibManager {
     /// Throttles the line about dropped Loc-RIB events: while the channel is
     /// full, every best-path change drops one.
     bmp_loc_rib_drop_log: rustbgpd_telemetry::LogThrottles,
+    /// Post-policy Adj-RIB-In BMP tap. When set, live accepted-route
+    /// changes on unicast and VPN families are synthesized and sent as
+    /// `RibInPostRouteMonitoring` events; `None` costs one `is_some()` check
+    /// at each writer seam.
+    bmp_in_post_tx: Option<mpsc::Sender<rustbgpd_bmp::BmpEvent>>,
+    bmp_in_post_loss: Option<Arc<tokio::sync::Notify>>,
+    bmp_in_post_drop_log: rustbgpd_telemetry::LogThrottles,
+    /// Negotiated framing for the post-policy BMP stream of each registered
+    /// session. Changes of any other neighbor are not reported.
+    bmp_in_post_peers: HashMap<PeerId, crate::update::PeerBmpRibInPostContext>,
     metrics: BgpMetrics,
     rx: mpsc::Receiver<RibUpdate>,
     /// Priority channel for read-only queries (gRPC).
@@ -2749,6 +2761,9 @@ pub(super) struct LiveSessionRecord {
     /// Repair-log overflows that retired this session's cold group build.
     registration_overflows: u8,
     source_context: Option<Arc<crate::update::PeerSourceContext>>,
+    /// BMP post-policy Adj-RIB-In framing staged before `PeerUp` for this
+    /// session, replayed when a collision failback re-registers it.
+    bmp_in_post_context: Option<crate::update::PeerBmpRibInPostContext>,
     /// Interned scope of `source_context`'s interface, resolved at
     /// registration; `DEFAULT` for a numbered neighbor.
     peer_scope: crate::route::AspaContextId,
@@ -2848,6 +2863,7 @@ impl LiveSessionRecord {
             registration_policy_fallback: false,
             registration_overflows: 0,
             source_context: None,
+            bmp_in_post_context: None,
             peer_scope: crate::route::AspaContextId::DEFAULT,
             peer_group: None,
             outbound_tx,
@@ -4009,6 +4025,7 @@ impl RibManager {
             pending_peer_export_encoders: PendingSessionMap::default(),
             pending_peer_export_counters: PendingSessionMap::default(),
             pending_peer_gr_context: PendingSessionMap::default(),
+            pending_peer_bmp_in_post_context: PendingSessionMap::default(),
             pending_peer_source_context: PendingSessionMap::default(),
             dampening_history: dampening_history::DampeningHistoryState::default(),
             pending_peer_policy_context: PendingSessionMap::default(),
@@ -4194,6 +4211,10 @@ impl RibManager {
             bmp_tx: None,
             bmp_loc_rib_loss: None,
             bmp_loc_rib_drop_log: rustbgpd_telemetry::LogThrottles::default(),
+            bmp_in_post_tx: None,
+            bmp_in_post_loss: None,
+            bmp_in_post_drop_log: rustbgpd_telemetry::LogThrottles::default(),
+            bmp_in_post_peers: HashMap::new(),
             metrics,
             rx,
             query_rx,
@@ -4692,6 +4713,21 @@ impl RibManager {
         self
     }
 
+    /// Install the post-policy Adj-RIB-In BMP tap. Called at startup when
+    /// at least one collector monitors `rib_in_post`; left `None` otherwise.
+    #[must_use]
+    pub fn with_bmp_in_post_tx(mut self, bmp_tx: mpsc::Sender<rustbgpd_bmp::BmpEvent>) -> Self {
+        self.bmp_in_post_tx = Some(bmp_tx);
+        self
+    }
+
+    /// Pair the post-policy Adj-RIB-In tap with its resync signal.
+    #[must_use]
+    pub fn with_bmp_in_post_loss(mut self, loss: Arc<tokio::sync::Notify>) -> Self {
+        self.bmp_in_post_loss = Some(loss);
+        self
+    }
+
     /// Install the startup-frozen RFC 4724 restarting-speaker waiter roster.
     /// Called before the actor starts; cold starts leave the gate absent.
     #[must_use]
@@ -4987,6 +5023,166 @@ impl RibManager {
             }
             if let Some(suppressed) = self.bmp_loc_rib_drop_log.should_log(reason) {
                 warn!(error = %e, suppressed, "BMP event channel full or closed, dropping Loc-RIB route monitoring");
+            }
+        }
+    }
+
+    /// Whether any BMP collector selected the post-policy Adj-RIB-In
+    /// stream. Writer seams branch on this only when the tap is absent.
+    #[must_use]
+    pub(super) fn bmp_in_post_wanted(&self) -> bool {
+        self.bmp_in_post_tx.is_some()
+    }
+
+    /// Per-batch emission limit: a batch larger than the BMP event channel's
+    /// capacity cannot all arrive. Signal one source loss (the collector
+    /// reconnects and requests a fresh table) and synthesize nothing.
+    fn bmp_in_post_batch_limit(&self) -> usize {
+        self.bmp_in_post_tx
+            .as_ref()
+            .map_or(0, mpsc::Sender::max_capacity)
+    }
+
+    /// Emit one post-policy Adj-RIB-In Route Monitoring event after the
+    /// stored Adj-RIB-In has changed. The first line returns when no collector
+    /// wants the stream, so callers pay one `Option::is_some()` check and
+    /// allocate/iterate nothing. Call once per page or batch.
+    fn emit_bmp_in_post_changes(
+        &self,
+        peer: PeerId,
+        unicast: &[(Prefix, u32)],
+        vpn: &[crate::route::VpnRibRouteKey],
+    ) {
+        if !self.bmp_in_post_wanted() || (unicast.is_empty() && vpn.is_empty()) {
+            return;
+        }
+        // The table of a session starts after its registration
+        // (`handle_query_bmp_in_post_dump`) and covers every earlier change.
+        let Some(context) = self.bmp_in_post_peers.get(&peer) else {
+            return;
+        };
+        let connection_id = context.connection_id;
+        let batch_limit = self.bmp_in_post_batch_limit();
+        if unicast.len().saturating_add(vpn.len()) > batch_limit {
+            self.metrics
+                .record_bmp_source_drop(&peer.label(), "batch_over_limit");
+            if let Some(loss) = &self.bmp_in_post_loss {
+                loss.notify_one();
+            }
+            if let Some(suppressed) = self.bmp_in_post_drop_log.should_log("batch_over_limit") {
+                warn!(
+                    %peer,
+                    changes = unicast.len().saturating_add(vpn.len()),
+                    limit = batch_limit,
+                    suppressed,
+                    "post-policy BMP batch exceeds channel capacity; signaling loss for table resync"
+                );
+            }
+            return;
+        }
+        let now = std::time::SystemTime::now();
+        let rib = self.ribs.get(&peer);
+        for &(prefix, path_id) in unicast {
+            let (afi, safi) = prefix_family(&prefix);
+            let add_path = context.add_path_for(afi, safi);
+            // Without Add-Path, all stored paths of a prefix share one row.
+            let path_id = if add_path {
+                path_id
+            } else {
+                rib.and_then(|rib| rib.first_path_id(&prefix))
+                    .unwrap_or(path_id)
+            };
+            let route = rib.and_then(|rib| rib.get(&prefix, path_id));
+            // A row that cannot be encoded becomes a withdrawal carrying the
+            // send time, not the route receive time.
+            let row = route
+                .and_then(|route| {
+                    crate::bmp_sync::synthesize_post_unicast_announce(
+                        route,
+                        context.four_octet_as,
+                        add_path,
+                    )
+                    .map(|pdu| (pdu, route.receive_time(now)))
+                })
+                .or_else(|| {
+                    crate::bmp_sync::synthesize_post_unicast_withdraw(
+                        prefix,
+                        path_id,
+                        context.four_octet_as,
+                        add_path,
+                    )
+                    .map(|pdu| (pdu, now))
+                });
+            if let Some((pdu, timestamp)) = row {
+                self.emit_bmp_in_post_pdu(peer, connection_id, pdu, timestamp);
+            }
+        }
+        for key in vpn {
+            let (afi, safi) = key.afi_safi();
+            let add_path = context.add_path_for(afi, safi);
+            let first = (!add_path)
+                .then(|| rib.and_then(|rib| rib.first_vpn_path_id(&key.nlri_key)))
+                .flatten();
+            let key = &crate::route::VpnRibRouteKey {
+                nlri_key: key.nlri_key,
+                path_id: first.unwrap_or(key.path_id),
+            };
+            let route = rib.and_then(|rib| rib.get_vpn(key));
+            let row = route
+                .and_then(|route| {
+                    crate::bmp_sync::synthesize_post_vpn_announce(
+                        route,
+                        context.four_octet_as,
+                        add_path,
+                    )
+                    .map(|pdu| (pdu, route.receive_time(now)))
+                })
+                .or_else(|| {
+                    let nlri = rustbgpd_wire::VpnNlri {
+                        labels: Vec::new(),
+                        route_distinguisher: key.nlri_key.route_distinguisher,
+                        prefix: key.nlri_key.prefix,
+                    };
+                    crate::bmp_sync::synthesize_post_vpn_withdraw(
+                        &nlri,
+                        key.path_id,
+                        context.four_octet_as,
+                        add_path,
+                    )
+                    .map(|pdu| (pdu, now))
+                });
+            if let Some((pdu, timestamp)) = row {
+                self.emit_bmp_in_post_pdu(peer, connection_id, pdu, timestamp);
+            }
+        }
+    }
+
+    fn emit_bmp_in_post_pdu(
+        &self,
+        peer: PeerId,
+        connection_id: u64,
+        update_pdu: bytes::Bytes,
+        timestamp: std::time::SystemTime,
+    ) {
+        let Some(tx) = self.bmp_in_post_tx.as_ref() else {
+            return;
+        };
+        if let Err(e) = tx.try_send(rustbgpd_bmp::BmpEvent::RibInPostRouteMonitoring {
+            neighbor: peer.to_raw(),
+            connection_id,
+            update_pdu,
+            timestamp,
+        }) {
+            let reason = match e {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => "rib_in_post_channel_full",
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => "rib_in_post_channel_closed",
+            };
+            self.metrics.record_bmp_source_drop(&peer.label(), reason);
+            if let Some(loss) = &self.bmp_in_post_loss {
+                loss.notify_one();
+            }
+            if let Some(suppressed) = self.bmp_in_post_drop_log.should_log(reason) {
+                warn!(error = %e, suppressed, "BMP event channel full or closed, dropping post-policy Adj-RIB-In route monitoring");
             }
         }
     }
@@ -7347,6 +7543,22 @@ impl RibManager {
                 self.pending_peer_source_context
                     .insert((peer, session_id), context);
             }
+            RibUpdate::SetPeerBmpRibInPostContext {
+                peer,
+                session_id,
+                connection_id,
+                four_octet_as,
+                add_path_receive_families,
+            } => {
+                self.pending_peer_bmp_in_post_context.insert(
+                    (peer, session_id),
+                    crate::update::PeerBmpRibInPostContext {
+                        connection_id,
+                        four_octet_as,
+                        add_path_receive_families,
+                    },
+                );
+            }
             RibUpdate::SetPeerWithheldFamilies {
                 peer,
                 session_id,
@@ -8440,6 +8652,14 @@ impl RibManager {
             } => {
                 self.handle_query_bmp_loc_rib_dump(cursor, started_at, reply);
             }
+            RibUpdate::QueryBmpInPostDump {
+                neighbors,
+                connections,
+                cursor,
+                reply,
+            } => {
+                self.handle_query_bmp_in_post_dump(&neighbors, &connections, cursor, reply);
+            }
             RibUpdate::QueryBmpLocRibStats { reply } => {
                 self.handle_query_bmp_loc_rib_stats(reply);
             }
@@ -9211,6 +9431,13 @@ impl RibManager {
             peer,
             withdraw_only: announced.is_empty(),
         });
+        let bmp_in_post_keys: Vec<crate::route::VpnRibRouteKey> = if self.bmp_in_post_wanted() {
+            let mut keys = withdrawn.clone();
+            keys.extend(announced.iter().map(crate::route::VpnRibRoute::key));
+            keys
+        } else {
+            Vec::new()
+        };
 
         {
             let rib = self.ribs.entry(peer).or_insert_with(|| AdjRibIn::new(peer));
@@ -9263,6 +9490,7 @@ impl RibManager {
         if refreshed && affected.is_empty() {
             self.advance_table_pages_except_flowspec();
         }
+        self.emit_bmp_in_post_changes(peer, &[], &bmp_in_post_keys);
         self.recompute_and_distribute_vpn(&affected, source, None);
         if displaced != 0 || !affected.is_empty() {
             self.defer_attr_gc(displaced);

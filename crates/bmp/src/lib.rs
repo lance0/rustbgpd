@@ -2,9 +2,9 @@
 //!
 //! Unidirectional BGP Monitoring Protocol exporter. Streams BGP
 //! session state and raw UPDATE PDUs to configured collectors,
-//! including post-policy Adj-RIB-Out monitoring (RFC 8671) and
-//! Loc-RIB instance monitoring with collector-connect table sync
-//! (RFC 9069). Collectors are framed per configured [`BmpVersion`]:
+//! including post-policy Adj-RIB-In and Adj-RIB-Out monitoring
+//! (RFC 7854 / RFC 8671) and Loc-RIB instance monitoring with
+//! collector-connect table sync (RFC 9069). Collectors are framed per configured [`BmpVersion`]:
 //! v3 (default) or v4 TLV framing per draft-ietf-grow-bmp-tlv-21
 //! (pre-IANA; see [`tlv`]).
 
@@ -23,6 +23,7 @@ pub use manager::BmpManager;
 pub use types::{
     BmpClientConfig, BmpCollectorBootstrap, BmpControlEvent, BmpDumpChunk, BmpDumpCursor,
     BmpDumpRequest, BmpEvent, BmpLocRibConfig, BmpMonitorFilter, BmpPathStatus, BmpPeerInfo,
-    BmpPeerType, BmpReplay, BmpRpkiValidationCounts, BmpVersion, LOC_RIB_TABLE_NAME,
-    PeerDownReason,
+    BmpPeerType, BmpPostDumpChunk, BmpPostDumpCursor, BmpPostDumpKey, BmpPostDumpMessage,
+    BmpPostDumpRequest, BmpReplay, BmpRpkiValidationCounts, BmpVersion, BmpVpnKeyPage,
+    LOC_RIB_TABLE_NAME, PeerDownReason,
 };

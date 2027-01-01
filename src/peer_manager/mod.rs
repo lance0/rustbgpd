@@ -2680,6 +2680,14 @@ impl PeerManager {
         None
     }
 
+    fn bmp_monitor_enabled(&self, view: crate::config::BmpMonitorView) -> bool {
+        self.current_config.bmp.as_ref().is_some_and(|bmp| {
+            bmp.collectors
+                .iter()
+                .any(|collector| collector.monitor.contains(&view))
+        })
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "maps every per-peer config field into TransportConfig in one audited place"
@@ -2806,12 +2814,11 @@ impl PeerManager {
         // actually monitors the post-policy Adj-RIB-Out stream ([bmp]
         // changes require a restart, so read-at-construction is
         // authoritative for the session's lifetime).
-        transport.bmp_rib_out = self.current_config.bmp.as_ref().is_some_and(|bmp| {
-            bmp.collectors.iter().any(|c| {
-                c.monitor
-                    .contains(&crate::config::BmpMonitorView::RibOutPost)
-            })
-        });
+        transport.bmp_rib_in_pre =
+            self.bmp_monitor_enabled(crate::config::BmpMonitorView::RibInPre);
+        transport.bmp_rib_in_post =
+            self.bmp_monitor_enabled(crate::config::BmpMonitorView::RibInPost);
+        transport.bmp_rib_out = self.bmp_monitor_enabled(crate::config::BmpMonitorView::RibOutPost);
         transport
     }
 

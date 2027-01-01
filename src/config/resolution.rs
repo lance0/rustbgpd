@@ -20,8 +20,8 @@ use super::parse::{
     resolve_chain, resolve_chain_with_store,
 };
 use super::schema::{
-    DEFAULT_CONNECT_RETRY_SECS, DEFAULT_DYNAMIC_NEIGHBOR_LIMIT, DEFAULT_HOLD_TIME, DIAL_PORT,
-    OrrVantage, parse_orr_vantage, validate_orr_vantage_address,
+    BmpMonitorView, DEFAULT_CONNECT_RETRY_SECS, DEFAULT_DYNAMIC_NEIGHBOR_LIMIT, DEFAULT_HOLD_TIME,
+    DIAL_PORT, OrrVantage, parse_orr_vantage, validate_orr_vantage_address,
 };
 use super::{
     AddPathConfig, BgpRoleConfig, Config, ConfigError, Neighbor, NextHopOwnershipConfig,
@@ -1396,6 +1396,16 @@ impl Config {
             (SocketAddr::new(peer_addr, DIAL_PORT), None, None)
         };
         let mut transport = TransportConfig::new(peer, remote_addr);
+        let bmp_monitor = |view: BmpMonitorView| {
+            self.bmp.as_ref().is_some_and(|bmp| {
+                bmp.collectors
+                    .iter()
+                    .any(|collector| collector.monitor.contains(&view))
+            })
+        };
+        transport.bmp_rib_in_pre = bmp_monitor(BmpMonitorView::RibInPre);
+        transport.bmp_rib_in_post = bmp_monitor(BmpMonitorView::RibInPost);
+        transport.bmp_rib_out = bmp_monitor(BmpMonitorView::RibOutPost);
         transport.local_forwarding_state =
             Some(rustbgpd_transport::ForwardingStateSource::Configured(
                 crate::forwarding_state::configured_kernel_families(self),

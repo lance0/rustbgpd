@@ -678,6 +678,9 @@ pub(crate) struct PeerSession {
     /// The queued Peer Up until its Peer Down is queued or its hand-off
     /// settles. On abort this also invalidates the manager's cached copy.
     bmp_epoch: Option<Arc<rustbgpd_bmp::types::BmpPeerEpoch>>,
+    /// The current BGP connection in BMP. A redial keeps the session identity,
+    /// and the RIB can still work through the changes of the old connection.
+    bmp_connection: u64,
     /// RPKI/ASPA validation snapshot for import policy evaluation.
     /// `None` when RPKI not configured or in tests.
     validation_rx: Option<watch::Receiver<rustbgpd_rpki::ValidationSnapshot>>,
@@ -3375,6 +3378,7 @@ impl PeerSession {
             bmp_repair_timer: None,
             bmp_peer_down_handoff: None,
             bmp_epoch: None,
+            bmp_connection: 0,
             validation_rx,
             local_open_pdu: None,
             remote_open_pdu: None,
@@ -3565,6 +3569,7 @@ impl PeerSession {
                 });
         BmpEvent::PeerUp {
             epoch: Arc::default(),
+            connection_id: self.bmp_connection,
             peer_info: self.build_bmp_peer_info(),
             local_open: self.local_open_pdu.clone().unwrap_or_default(),
             remote_open: self.remote_open_pdu.clone().unwrap_or_default(),

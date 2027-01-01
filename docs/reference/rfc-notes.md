@@ -2842,8 +2842,10 @@ or finite.
 - On reconnect, the collector receives Peer Up messages for established
   sessions, then live Adj-RIB-In updates. Unlike RFC 7854 §§3.3 and 5,
   rustbgpd does not replay the existing Adj-RIB-In or send an End-of-RIB
-  to mark a completed snapshot. The [Loc-RIB view](#rfc-9069--bmp-local-rib-monitoring)
-  does provide a snapshot.
+  to mark a completed snapshot for the pre-policy view. The post-policy
+  `rib_in_post` view sends a table with per-family End-of-RIB markers. Live
+  changes can arrive during the table, so it is not a snapshot. The
+  [Loc-RIB view](#rfc-9069--bmp-local-rib-monitoring) also sends a table.
 - Periodic Stats Report every 60s. Type 7 counts the BMP pre-policy
   Adj-RIB-In view (§2), not the routes accepted into rustbgpd's `AdjRibIn`.
   It is sent only when the pre-policy count is exact;
@@ -2862,7 +2864,7 @@ or finite.
   `encode_loc_rib_peer_up` in `crates/bmp/src/codec.rs`).
 - Raw UPDATE PDU capture via `Bytes` refcount clone (zero overhead when
   unconfigured).
-- Per-collector view selection: `monitor = ["rib_in_pre",
+- Per-collector view selection: `monitor = ["rib_in_pre", "rib_in_post",
   "rib_out_post", "loc_rib"]` (default `["rib_in_pre"]`). The full
   monitoring trio (7854 + 8671 + 9069) ships on one exporter; M81
   receipt.

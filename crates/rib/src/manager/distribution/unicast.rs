@@ -2113,6 +2113,11 @@ impl RibManager {
         let mut affected = HashSet::new();
         let mut removed = 0;
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
+        let bmp_in_post_keys = if self.bmp_in_post_wanted() {
+            withdrawn.clone()
+        } else {
+            Vec::new()
+        };
 
         let (rib_len, flowspec_len) = {
             let rib = self
@@ -2148,6 +2153,7 @@ impl RibManager {
             debug!(%peer, routes = rib.len(), "rib updated");
             (rib.unicast_lens(), rib.flowspec_lens())
         };
+        self.emit_bmp_in_post_changes(peer, &bmp_in_post_keys, &[]);
 
         let series = self.peer_series(peer);
         crate::manager::helpers::set_bound_rib_prefixes(
@@ -2207,6 +2213,10 @@ impl RibManager {
             .is_some_and(|(next, shape)| !super::DistributionWindow::admits(next, Some(shape)))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "chunk processing keeps attribute interning, stored update, and BMP batch emission together"
+    )]
     pub(in crate::manager) fn process_announce_chunk(
         &mut self,
         peer: PeerId,
@@ -2234,6 +2244,14 @@ impl RibManager {
         let aspa_contexts =
             matches!(aspa, Revalidation::With(Some(_))).then(crate::route::AspaContextId::snapshot);
         let replay = self.may_refresh_gr(peer) && self.validation_walk.is_none();
+        let bmp_in_post_keys: Vec<(Prefix, u32)> = if self.bmp_in_post_wanted() {
+            announced
+                .iter()
+                .map(|route| (route.prefix, route.path_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut refreshed = false;
         let mut affected = HashSet::new();
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
@@ -2307,6 +2325,7 @@ impl RibManager {
         }
         self.update_peer_refresh_metrics(peer);
         self.publish_unicast_write(peer, refreshed, !affected.is_empty());
+        self.emit_bmp_in_post_changes(peer, &bmp_in_post_keys, &[]);
         if !affected.is_empty() {
             // Every inserted prefix registers in the announcing-peers
             // reverse index BEFORE recompute — the index must never

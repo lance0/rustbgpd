@@ -2538,14 +2538,14 @@ Each BMP client reconnects independently with backoff (default
 `reconnect_interval` = 30s). During disconnection, BMP events for that
 collector are dropped. No routing state is affected — BMP is purely
 observational. On reconnect, the client sends a fresh Initiation message and
-the manager replays cached Peer Up state. A configured Loc-RIB view then gets
-a fresh table dump closed by End-of-RIB. Adj-RIB-In and Adj-RIB-Out resume
-live updates without an automatic reconnect dump. If the shared BMP queue
-drops a live Loc-RIB change, the daemon closes the connection of every
-`loc_rib` collector, at most about once per second while losses continue. A
-collector that also monitors `rib_in_pre` or `rib_out_post` then starts those
-views empty. For established IPv4/IPv6
-unicast sessions, the experimental
+the manager replays cached Peer Up state. The `loc_rib` and `rib_in_post` views
+then get a fresh table dump closed by End-of-RIB. The `rib_in_pre` and
+`rib_out_post` views resume live updates without an automatic reconnect dump.
+If the shared BMP queue drops a live change of the `loc_rib` or `rib_in_post`
+view, the daemon closes the connection of every collector of that view, at most
+about once per second while losses continue. A collector that also monitors
+`rib_in_pre` or `rib_out_post` then starts those views empty. For established
+IPv4/IPv6 unicast sessions, the experimental
 [`replay-out` operation](api.md#replay-one-peers-unicast-routes-with-terminal-eors)
 can rebuild an eligible collector's outbound inventory by reannouncing routes
 on the live BGP session. The CLI confirms scheduling; terminal BMP EoRs are
@@ -4343,7 +4343,7 @@ and the daemon logs are the durable record.
 |--------|-------------------|
 | `bmp_stream_diverged{peer}` | 1 while Peer Up is pending or a dropped Route Monitoring event requires a Peer Down/Peer Up reset. Clears when Peer Up is queued or the session ends. Removed when the peer is deleted |
 | `bmp_loc_rib_source_drops_total{event,reason}` | Loc-RIB source losses across all collectors. `route_monitoring` with `encode_error` counts each live or dump announcement that could not be encoded. A withdrawal replaces it, but the selected route still counts in statistics. A failed live handoff (`channel_full` or `channel_closed`) invalidates Loc-RIB collector connections so they can restart with a fresh dump. A `stats` loss skips one periodic report only. |
-| `bmp_collector_drops_total{collector,phase,reason}` | A bounded collector queue or Loc-RIB dump failure. `phase="fan_out"` with `channel_full` or `channel_closed` automatically fences only that collector generation: TCP closes without BMP Termination, the client retries after one second, cached Peer Up state is replayed, and configured Loc-RIB state is rebuilt through a fresh dump and EoR before live deltas. Healthy collectors are unaffected. Repeated increases identify a collector that cannot drain at the live event rate |
+| `bmp_collector_drops_total{collector,phase,reason}` | A bounded collector queue or table dump failure. `phase="loc_rib_dump"` ends that view until the next reconnect; `phase="rib_in_post_dump"` closes the connection, and the client gets a fresh table when it reconnects. `phase="fan_out"` with `channel_full` or `channel_closed` automatically fences only that collector generation: TCP closes without BMP Termination, the client retries after one second, cached Peer Up state is replayed, and configured Loc-RIB state is rebuilt through a fresh dump and EoR before live deltas. Healthy collectors are unaffected. Repeated increases identify a collector that cannot drain at the live event rate |
 | `bmp_control_event_drops_total{collector,kind,reason}` | Collector lifecycle transitions that failed to reach the BMP manager. `kind` is `collector_connected`, `collector_bootstrap_complete`, or `collector_disconnected`; `reason` is `channel_full`, `channel_closed`, or (for the connected and bootstrap kinds only) `channel_timeout`. Any increase means manager state may not match the collector connection lifecycle |
 | `bmp_replay_attempts_total{collector}` | Peer Up cache replay attempts on a collector's initial connection and each reconnect, including attempts with an empty cache |
 
@@ -4356,8 +4356,14 @@ within its bounded deadline; `no_stats_available` means zero statistics were
 available for that peer on that tick (for example, the RIB stats query missed
 its deadline for an EVPN-only peer or an Add-Path-receive peer without
 rejected-route retention), so the zero-count report was omitted per RFC 7854
-§4.8. Neither `state_query_timeout` nor `no_stats_available` is a Peer Down
-signal, and the report is retried on the next tick.
+§4.8. `batch_over_limit` means that one change of a neighbor's routes for
+`rib_in_post` had more rows than the BMP queue holds;
+`rib_in_post_channel_full` means that queue was full. In either case, affected
+collectors reconnect for a fresh table. `rib_in_post_channel_closed` means
+the BMP manager has stopped. Check the daemon logs and restart rustbgpd to
+restore collection; collectors cannot reconnect on their own. Neither
+`state_query_timeout` nor `no_stats_available` is a Peer Down signal.
+The report is retried on the next tick.
 
 The periodic sampler gathers session, peer-RIB, and Loc-RIB values concurrently
 under their existing 100 ms input budgets, including RIB channel admission.
@@ -6315,8 +6321,8 @@ are refused. These prerequisites are checked before monitoring reset or replay
 traffic, because the reset clears the entire cached peer inventory.
 
 Eligible collectors have a `monitor` list that includes `rib_out_post` and
-omits `rib_in_pre` (for example `monitor = ["rib_out_post"]`; the default
-`["rib_in_pre"]` is not eligible).
+omits `rib_in_pre` and `rib_in_post` (for example `monitor = ["rib_out_post"]`;
+the default `["rib_in_pre"]` is not eligible).
 Before replay, each receives a monitoring-only Peer Down (reason 5) followed
 by the current Peer Up, clearing its previous peer inventory. The BGP session
 stays established. Mixed inbound/outbound collectors are excluded because

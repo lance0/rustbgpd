@@ -101,6 +101,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::PeerSlowState { .. }
         | RibUpdate::SetPeerSessionExportPolicy { .. }
         | RibUpdate::SetPeerSourceContext { .. }
+        | RibUpdate::SetPeerBmpRibInPostContext { .. }
         | RibUpdate::SetPeerPolicyContext { .. }
         | RibUpdate::SetPeerExportPolicyCounters { .. }
         | RibUpdate::SetPeerExportContext { .. }
@@ -217,6 +218,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::QueryMrtSnapshotChunk { .. }
         | RibUpdate::QueryWarmMrtSnapshot { .. }
         | RibUpdate::QueryBmpLocRibDump { .. }
+        | RibUpdate::QueryBmpInPostDump { .. }
         | RibUpdate::QueryBmpLocRibStats { .. } => false,
         #[cfg(test)]
         RibUpdate::TestQueryVpnAdvertised { .. }

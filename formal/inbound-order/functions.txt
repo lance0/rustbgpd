@@ -1,8 +1,8 @@
-reviewed: 2632d63a1a40fa2c
+reviewed: 2b2beee11e31dbc6
 crates/rib/src/manager/parked_primaries.rs priority_peer c28e8a32a4cf2d6d
 crates/rib/src/ingest_budget.rs IngestPermit::holds_fleet_rows e0f1ff2c3b6836f3
 crates/rib/src/ingest_budget.rs IngestPermit::epoch_unfinished 3c649b11c51582e1
-crates/rib/src/manager/parked_primaries.rs classify e0b34696c27077a5
+crates/rib/src/manager/parked_primaries.rs classify 95c4cc2f0b3557f8
 crates/rib/src/manager/parked_primaries.rs Ahead::could_pass 621cd5f785768265
 crates/rib/src/manager/parked_primaries.rs Ahead::passes 82bbdbd1261a7ca3
 crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::admitted d75e3df67205d623

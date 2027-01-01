@@ -468,6 +468,41 @@ fn smallest_destinations_after(
     kept.into_iter().collect()
 }
 
+const BMP_VPN_KEY_PAGE: usize = crate::loc_rib::PAGE_CANDIDATE_BUDGET;
+
+/// Take up to `max` VPN keys from the cursor page, refilling it with one
+/// bounded pass over the table only when the previous page is used up.
+fn next_vpn_dump_keys<K: Ord + Copy>(
+    page: &mut Option<rustbgpd_bmp::BmpVpnKeyPage<K>>,
+    max: usize,
+    belongs: impl Fn(&K) -> bool,
+    collect: impl FnOnce(Option<&K>) -> Vec<K>,
+) -> Vec<K> {
+    let need = match page {
+        None => true,
+        Some(page) => page.keys.is_empty() && page.more,
+    };
+    if need {
+        let after = page.as_ref().and_then(|page| page.after);
+        let keys = collect(after.as_ref());
+        let more = keys.len() == BMP_VPN_KEY_PAGE;
+        let after = keys.last().copied().or(after);
+        #[cfg(test)]
+        crate::manager::grouped_move_work::count("vpn key page passes", 1);
+        *page = Some(rustbgpd_bmp::BmpVpnKeyPage { keys, after, more });
+    }
+    let Some(page) = page.as_mut() else {
+        return Vec::new();
+    };
+    let take = page
+        .keys
+        .iter()
+        .take_while(|&key| belongs(key))
+        .take(max)
+        .count();
+    page.keys.drain(..take).collect()
+}
+
 fn smallest_keys_after<K: Ord>(
     keys: impl Iterator<Item = K>,
     after: Option<&K>,
@@ -901,9 +936,9 @@ impl RibManager {
     /// full table is never materialized at once and every other RIB
     /// command interleaves between chunk requests.
     ///
-    /// Cursor semantics: each chunk is "the `N` smallest keys strictly
-    /// greater than the cursor" in the key's total order, selected in
-    /// one pass over the unordered Loc-RIB map. That makes the cursor
+    /// Cursor semantics: unicast chunks select the `N` smallest prefixes
+    /// strictly greater than the cursor; VPN chunks consume a sorted key
+    /// page collected once per 16,384 keys over the unordered Loc-RIB map. That makes the cursor
     /// robust to mutations between chunks — a route that survives the
     /// dump is emitted exactly once, a removed route simply stops
     /// matching, and any route installed after `started_at` (behind
@@ -914,10 +949,8 @@ impl RibManager {
     /// keys is exhausted:
     /// unicast hands over to VPN, VPN closes the dump with one
     /// End-of-RIB per streamed family (dump→EoR→live ordering).
-    // Each chunk re-scans the family's key set (O(table) per
-    // chunk, O(table²/N) per dump) — swap the scan for a sorted index
-    // or key snapshot if dump CPU at DFZ scale ever bites; allocation
-    // is already bounded per chunk.
+    // Unicast re-scans its key set per chunk; VPN amortizes the scan over
+    // 64 chunks through the cursor page, so per-chunk allocation stays bounded.
     pub(super) fn handle_query_bmp_loc_rib_dump(
         &self,
         cursor: Option<rustbgpd_bmp::BmpDumpCursor>,
@@ -980,11 +1013,18 @@ impl RibManager {
                     _ => Some(Cursor::Vpn(None)),
                 }
             }
-            Some(Cursor::Vpn(after)) => {
-                let keys = smallest_keys_after(
-                    self.loc_rib.iter_vpn().map(|r| r.nlri.key()),
-                    after.as_ref(),
+            Some(Cursor::Vpn(mut page)) => {
+                let keys = next_vpn_dump_keys(
+                    &mut page,
                     BMP_DUMP_CHUNK_SIZE,
+                    |_| true,
+                    |after| {
+                        smallest_keys_after(
+                            self.loc_rib.iter_vpn().map(|r| r.nlri.key()),
+                            after,
+                            BMP_VPN_KEY_PAGE,
+                        )
+                    },
                 );
                 for key in &keys {
                     let Some((route, installed_at)) = self.loc_rib.get_vpn_with_install_time(key)
@@ -1001,22 +1041,23 @@ impl RibManager {
                     };
                     messages.push((pdu, installed_at, status));
                 }
-                match keys.last() {
-                    Some(&last) if keys.len() == BMP_DUMP_CHUNK_SIZE => {
-                        Some(Cursor::Vpn(Some(last)))
-                    }
-                    _ => {
-                        // End-of-RIB per family closes the dump; live
-                        // emission continues seamlessly after (dump→EoR→
-                        // live). EoR markers announce no path — nothing
-                        // to mark.
-                        for (afi, safi) in bmp_sync::LOC_RIB_FAMILIES {
-                            if let Some(pdu) = bmp_sync::synthesize_end_of_rib(afi, safi) {
-                                messages.push((pdu, now, None));
-                            }
+                if keys.len() == BMP_DUMP_CHUNK_SIZE
+                    || page
+                        .as_ref()
+                        .is_some_and(|page| !page.keys.is_empty() || page.more)
+                {
+                    Some(Cursor::Vpn(page))
+                } else {
+                    // End-of-RIB per family closes the dump; live
+                    // emission continues seamlessly after (dump→EoR→
+                    // live). EoR markers announce no path — nothing
+                    // to mark.
+                    for (afi, safi) in bmp_sync::LOC_RIB_FAMILIES {
+                        if let Some(pdu) = bmp_sync::synthesize_end_of_rib(afi, safi) {
+                            messages.push((pdu, now, None));
                         }
-                        None
                     }
+                    None
                 }
             }
         };
@@ -1027,6 +1068,287 @@ impl RibManager {
             debug!("BMP Loc-RIB dump consumer dropped, aborting dump");
         }
     }
+    /// One bounded chunk of a per-neighbor post-policy Adj-RIB-In table
+    /// dump. Every chunk emits at most [`BMP_DUMP_CHUNK_SIZE`] route
+    /// monitoring or End-of-RIB PDUs for the frozen neighbor list, with
+    /// the peer's negotiated AS4 and Add-Path framing.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one chunk walks four scoped families with per-family cursors and EoR markers"
+    )]
+    pub(super) fn handle_query_bmp_in_post_dump(
+        &self,
+        neighbors: &[u64],
+        connections: &[u64],
+        cursor: Option<rustbgpd_bmp::BmpPostDumpCursor>,
+        reply: tokio::sync::oneshot::Sender<rustbgpd_bmp::BmpPostDumpChunk>,
+    ) {
+        use rustbgpd_bmp::{
+            BmpPostDumpChunk, BmpPostDumpCursor, BmpPostDumpKey, BmpPostDumpMessage,
+        };
+        const FAMILIES: [(Afi, Safi); 4] = [
+            (Afi::Ipv4, Safi::Unicast),
+            (Afi::Ipv6, Safi::Unicast),
+            (Afi::Ipv4, Safi::MplsVpn),
+            (Afi::Ipv6, Safi::MplsVpn),
+        ];
+        let mut messages = Vec::with_capacity(BMP_DUMP_CHUNK_SIZE);
+        let now = std::time::SystemTime::now();
+        let mut state = match cursor {
+            None => {
+                let Some(&first) = neighbors.first() else {
+                    let _ = reply.send(BmpPostDumpChunk {
+                        messages,
+                        next: None,
+                        retry: false,
+                    });
+                    return;
+                };
+                BmpPostDumpCursor {
+                    neighbor: first,
+                    family: 0,
+                    after: None,
+                    emit_eor: false,
+                    vpn_page: None,
+                }
+            }
+            Some(cursor) => cursor,
+        };
+        loop {
+            let Some(index) = neighbors.iter().position(|&n| n == state.neighbor) else {
+                let _ = reply.send(BmpPostDumpChunk {
+                    messages,
+                    next: None,
+                    retry: false,
+                });
+                return;
+            };
+            let Some(&(afi, safi)) = FAMILIES.get(usize::from(state.family)) else {
+                if index + 1 >= neighbors.len() {
+                    let _ = reply.send(BmpPostDumpChunk {
+                        messages,
+                        next: None,
+                        retry: false,
+                    });
+                    return;
+                }
+                state = BmpPostDumpCursor {
+                    neighbor: neighbors[index + 1],
+                    family: 0,
+                    after: None,
+                    emit_eor: false,
+                    vpn_page: None,
+                };
+                continue;
+            };
+            let peer = PeerId::from_raw(state.neighbor);
+            let Some(context) = peer
+                .and_then(|peer| self.bmp_in_post_peers.get(&peer))
+                .filter(|context| connections.get(index) == Some(&context.connection_id))
+            else {
+                let _ = reply.send(BmpPostDumpChunk {
+                    messages,
+                    next: Some(state),
+                    retry: true,
+                });
+                return;
+            };
+            if state.emit_eor {
+                let Some(pdu) = crate::bmp_sync::synthesize_end_of_rib(afi, safi) else {
+                    return;
+                };
+                messages.push(BmpPostDumpMessage {
+                    end_of_rib: true,
+                    neighbor: state.neighbor,
+                    update_pdu: pdu,
+                    timestamp: now,
+                });
+                state.family += 1;
+                state.after = None;
+                state.emit_eor = false;
+                if messages.len() >= BMP_DUMP_CHUNK_SIZE {
+                    let _ = reply.send(BmpPostDumpChunk {
+                        messages,
+                        next: Some(state),
+                        retry: false,
+                    });
+                    return;
+                }
+                continue;
+            }
+            let rib = peer.and_then(|peer| self.ribs.get(&peer));
+            let add_path = context.add_path_for(afi, safi);
+            let remaining = BMP_DUMP_CHUNK_SIZE - messages.len();
+            if safi == Safi::Unicast {
+                let (start, after_key) = match state.after {
+                    Some(BmpPostDumpKey::Unicast(prefix, path_id)) => {
+                        (Some(prefix), Some((prefix, path_id)))
+                    }
+                    _ => (None, None),
+                };
+                let family_start = (afi == Afi::Ipv6).then(|| {
+                    Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                        std::net::Ipv6Addr::UNSPECIFIED,
+                        0,
+                    ))
+                });
+                let start = start.max(family_start);
+                let Some(rib) = rib else {
+                    state.emit_eor = true;
+                    state.after = None;
+                    continue;
+                };
+                let mut last_key = None;
+                let mut full = false;
+                'walk: for (prefix, _, paths) in rib.iter_prefix_groups_from(start) {
+                    if prefix_family(&prefix) != (afi, safi) {
+                        break;
+                    }
+                    let mut group: Vec<(u32, &crate::route::Route)> =
+                        paths.map(|route| (route.path_id, route)).collect();
+                    group.sort_unstable_by_key(|(path_id, _)| *path_id);
+                    if !add_path {
+                        // The paths share one row at the collector.
+                        group.truncate(1);
+                    }
+                    for (path_id, route) in group {
+                        if let Some((after_prefix, after_id)) = after_key
+                            && prefix == after_prefix
+                            && path_id <= after_id
+                        {
+                            continue;
+                        }
+                        let (pdu, timestamp) =
+                            match crate::bmp_sync::synthesize_post_unicast_announce(
+                                route,
+                                context.four_octet_as,
+                                add_path,
+                            ) {
+                                Some(pdu) => (Some(pdu), route.receive_time(now)),
+                                None => (
+                                    crate::bmp_sync::synthesize_post_unicast_withdraw(
+                                        prefix,
+                                        path_id,
+                                        context.four_octet_as,
+                                        add_path,
+                                    ),
+                                    now,
+                                ),
+                            };
+                        let Some(pdu) = pdu else {
+                            continue;
+                        };
+                        messages.push(BmpPostDumpMessage {
+                            end_of_rib: false,
+                            neighbor: state.neighbor,
+                            update_pdu: pdu,
+                            timestamp,
+                        });
+                        last_key = Some((prefix, path_id));
+                        if messages.len() >= BMP_DUMP_CHUNK_SIZE {
+                            full = true;
+                            break 'walk;
+                        }
+                    }
+                }
+                if full {
+                    let Some((prefix, path_id)) = last_key else {
+                        return;
+                    };
+                    state.after = Some(BmpPostDumpKey::Unicast(prefix, path_id));
+                    let _ = reply.send(BmpPostDumpChunk {
+                        messages,
+                        next: Some(state),
+                        retry: false,
+                    });
+                    return;
+                }
+            } else {
+                let family_slot = state.family;
+                let keys = next_vpn_dump_keys(
+                    &mut state.vpn_page,
+                    remaining,
+                    |key| matches!(key, BmpPostDumpKey::Vpn(slot, ..) if *slot == family_slot),
+                    |after| {
+                        rib.map_or_else(Vec::new, |rib| {
+                            smallest_keys_after(
+                                rib.iter_vpn().filter_map(|route| {
+                                    let slot = match route.afi_safi() {
+                                        (Afi::Ipv4, Safi::MplsVpn) => 2,
+                                        (Afi::Ipv6, Safi::MplsVpn) => 3,
+                                        _ => return None,
+                                    };
+                                    Some(BmpPostDumpKey::Vpn(slot, route.nlri.key(), route.path_id))
+                                }),
+                                after,
+                                BMP_VPN_KEY_PAGE,
+                            )
+                        })
+                    },
+                );
+                for key in &keys {
+                    let BmpPostDumpKey::Vpn(_, nlri_key, path_id) = *key else {
+                        continue;
+                    };
+                    let key = crate::route::VpnRibRouteKey { nlri_key, path_id };
+                    let Some(route) = rib.and_then(|rib| rib.get_vpn(&key)) else {
+                        continue;
+                    };
+                    if !add_path
+                        && rib.and_then(|rib| rib.first_vpn_path_id(&nlri_key)) != Some(path_id)
+                    {
+                        continue;
+                    }
+                    let nlri = rustbgpd_wire::VpnNlri {
+                        labels: Vec::new(),
+                        route_distinguisher: nlri_key.route_distinguisher,
+                        prefix: nlri_key.prefix,
+                    };
+                    let (pdu, timestamp) = match crate::bmp_sync::synthesize_post_vpn_announce(
+                        route,
+                        context.four_octet_as,
+                        add_path,
+                    ) {
+                        Some(pdu) => (Some(pdu), route.receive_time(now)),
+                        None => (
+                            crate::bmp_sync::synthesize_post_vpn_withdraw(
+                                &nlri,
+                                path_id,
+                                context.four_octet_as,
+                                add_path,
+                            ),
+                            now,
+                        ),
+                    };
+                    let Some(pdu) = pdu else {
+                        continue;
+                    };
+                    messages.push(BmpPostDumpMessage {
+                        end_of_rib: false,
+                        neighbor: state.neighbor,
+                        update_pdu: pdu,
+                        timestamp,
+                    });
+                }
+                let has_matching_more = state.vpn_page.as_ref().is_some_and(|page| {
+                    page.keys.first().is_some_and(
+                        |key| matches!(key, BmpPostDumpKey::Vpn(slot, ..) if *slot == family_slot),
+                    ) || (page.keys.is_empty() && page.more)
+                });
+                if (keys.len() == remaining && !keys.is_empty()) || has_matching_more {
+                    let _ = reply.send(BmpPostDumpChunk {
+                        messages,
+                        next: Some(state),
+                        retry: false,
+                    });
+                    return;
+                }
+            }
+            state.emit_eor = true;
+            state.after = None;
+        }
+    }
+
     /// Per-AFI/SAFI Loc-RIB route counts for the RFC 9069 BMP stats
     /// report (stat type 10; type 8 is the sum). Scoped to the streamed
     /// Loc-RIB families — counting families absent from the fabricated

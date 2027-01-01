@@ -468,6 +468,11 @@
           "const": "rib_in_pre"
         },
         {
+          "description": "Post-policy Adj-RIB-In route monitoring (RFC 7854, L=1, O=0):\naccepted routes with their attributes after import policy.",
+          "type": "string",
+          "const": "rib_in_post"
+        },
+        {
           "description": "Post-policy Adj-RIB-Out route monitoring (RFC 8671).",
           "type": "string",
           "const": "rib_out_post"

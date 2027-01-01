@@ -536,6 +536,7 @@ async fn lost_loc_rib_withdrawal_fences_only_collectors_using_that_view() {
     let (dump, _requests) = mpsc::channel(1);
     let addr = "127.0.0.1:11019".parse().unwrap();
     let loc = BmpMonitorFilter {
+        rib_in_post: false,
         loc_rib: true,
         ..Default::default()
     };
@@ -1577,4 +1578,1772 @@ fn gr_sweep_tuples_equal_the_configured_family_list() {
         derived, expected,
         "the GR sweep's derived family list changed against the pinned tuples"
     );
+}
+fn decode_post_pdu(
+    pdu: &bytes::Bytes,
+    four_octet_as: bool,
+    add_path: bool,
+) -> rustbgpd_wire::ParsedUpdate {
+    let mut buf = pdu.clone();
+    let header =
+        rustbgpd_wire::BgpHeader::decode(&mut buf, rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN)
+            .unwrap();
+    let body_len = usize::from(header.length) - 19;
+    let families: &[(Afi, Safi)] = if add_path {
+        &[
+            (Afi::Ipv4, Safi::Unicast),
+            (Afi::Ipv6, Safi::Unicast),
+            (Afi::Ipv4, Safi::MplsVpn),
+            (Afi::Ipv6, Safi::MplsVpn),
+        ]
+    } else {
+        &[]
+    };
+    UpdateMessage::decode(&mut buf, body_len)
+        .unwrap()
+        .parse(four_octet_as, add_path, families)
+        .unwrap()
+}
+
+fn post_dump_manager() -> (RibManager, mpsc::Receiver<BmpEvent>, PeerId) {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, bmp_rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+        peer,
+        session_id: 1,
+        connection_id: 1,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)],
+    });
+    manager.handle_update(registering_peer_up(peer, 1));
+    manager.ribs.insert(peer, AdjRibIn::new(peer));
+    (manager, bmp_rx, peer)
+}
+
+/// Expected connections for a test dump, taken from the manager.
+fn post_dump_connections(manager: &RibManager, neighbors: &[u64]) -> Vec<u64> {
+    neighbors
+        .iter()
+        .map(|&neighbor| {
+            PeerId::from_raw(neighbor)
+                .and_then(|peer| manager.bmp_in_post_peers.get(&peer))
+                .map_or(0, |context| context.connection_id)
+        })
+        .collect()
+}
+
+fn drive_post_dump(
+    manager: &RibManager,
+    neighbors: &[u64],
+) -> (Vec<rustbgpd_bmp::BmpPostDumpMessage>, usize) {
+    let mut messages = Vec::new();
+    let mut cursor = None;
+    let mut requests = 0usize;
+    loop {
+        let (reply, mut reply_rx) = oneshot::channel();
+        let connections = post_dump_connections(manager, neighbors);
+        manager.handle_query_bmp_in_post_dump(neighbors, &connections, cursor, reply);
+        let chunk = reply_rx.try_recv().expect("post dump chunk");
+        requests += 1;
+        let bound = if chunk.next.is_some() {
+            BMP_DUMP_CHUNK_SIZE
+        } else {
+            BMP_DUMP_CHUNK_SIZE + 4
+        };
+        assert!(
+            chunk.messages.len() <= bound,
+            "post dump chunk {} exceeds bound {bound}",
+            chunk.messages.len()
+        );
+        messages.extend(chunk.messages);
+        match chunk.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    (messages, requests)
+}
+
+#[test]
+fn post_dump_streams_scoped_families_with_path_ids_and_eor() {
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 10, 0, 0), 24));
+    let mut route = crate::test_support::make_route_with_path_id(prefix, 7);
+    route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    rib.insert(route);
+    let mut vpn = make_vpn_rib_route(Ipv4Addr::new(192, 0, 2, 1), 9, 1042, 100);
+    vpn.path_id = 11;
+    let vpn_key = vpn.key();
+    rib.insert_vpn(vpn);
+
+    let (messages, requests) = drive_post_dump(&manager, &[peer.to_raw()]);
+    assert!(requests >= 1);
+    assert!(messages.iter().all(|m| m.neighbor == peer.to_raw()));
+    let mut unicast_paths = Vec::new();
+    let mut vpn_paths = Vec::new();
+    let mut eor_families = Vec::new();
+    for message in &messages {
+        let markers_before = eor_families.len();
+        let parsed = decode_post_pdu(&message.update_pdu, true, true);
+        for entry in &parsed.announced {
+            unicast_paths.push((Prefix::V4(entry.prefix), entry.path_id));
+        }
+        for attr in &parsed.attributes {
+            if let PathAttribute::MpReachNlri(reach) = attr {
+                for entry in &reach.vpn_announced {
+                    vpn_paths.push((entry.nlri.key(), entry.path_id));
+                }
+            }
+            if let PathAttribute::MpUnreachNlri(gone) = attr {
+                if !gone.withdrawn.is_empty() || !gone.vpn_withdrawn.is_empty() {
+                    continue;
+                }
+                eor_families.push((gone.afi, gone.safi));
+            }
+        }
+        if parsed.announced.is_empty()
+            && parsed.withdrawn.is_empty()
+            && parsed.attributes.is_empty()
+        {
+            eor_families.push((Afi::Ipv4, Safi::Unicast));
+        }
+        assert_eq!(
+            message.end_of_rib,
+            eor_families.len() != markers_before,
+            "{parsed:?}"
+        );
+    }
+    assert_eq!(unicast_paths, vec![(prefix, 7)]);
+    assert_eq!(vpn_paths, vec![(vpn_key.nlri_key, 11)]);
+    eor_families.sort_by_key(|&(afi, safi)| (format!("{afi:?}"), format!("{safi:?}")));
+    let mut expected = vec![
+        (Afi::Ipv4, Safi::Unicast),
+        (Afi::Ipv6, Safi::Unicast),
+        (Afi::Ipv4, Safi::MplsVpn),
+        (Afi::Ipv6, Safi::MplsVpn),
+    ];
+    expected.sort_by_key(|&(afi, safi)| (format!("{afi:?}"), format!("{safi:?}")));
+    assert_eq!(eor_families, expected);
+}
+
+#[test]
+fn post_dump_chunks_over_256_routes_and_closes_with_all_family_eors() {
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    for i in 0..300u16 {
+        let octet = (i / 256) as u8;
+        let host = u8::try_from(i % 256).unwrap();
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, octet, host, 0), 30));
+        let mut route = crate::test_support::make_route_with_path_id(prefix, u32::from(i) + 1);
+        route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        rib.insert(route);
+    }
+    let (messages, requests) = drive_post_dump(&manager, &[peer.to_raw()]);
+    assert!(requests >= 2, "300 routes plus EoRs must span chunks");
+    let announced = messages
+        .iter()
+        .filter_map(|m| {
+            let parsed = decode_post_pdu(&m.update_pdu, true, true);
+            if parsed.announced.len() == 1 {
+                Some((parsed.announced[0].prefix, parsed.announced[0].path_id))
+            } else {
+                None
+            }
+        })
+        .count();
+    assert_eq!(announced, 300);
+}
+
+#[test]
+fn post_dump_withdraws_unencodable_unicast_and_vpn_rows() {
+    let (mut manager, mut bmp_rx, peer) = post_dump_manager();
+    let peer_addr = Ipv4Addr::new(192, 0, 2, 1);
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    let prefix_v4 = Ipv4Prefix::new(Ipv4Addr::new(10, 80, 0, 0), 24);
+    let prefix = Prefix::V4(prefix_v4);
+    let mut route = crate::test_support::make_route_with_path_id(prefix, 7);
+    route.next_hop = IpAddr::V4(peer_addr);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::Origin(Origin::Igp));
+        attrs.push(PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65001])],
+        }));
+        attrs.push(PathAttribute::Communities((1..=16_370).collect()));
+        attrs.push(PathAttribute::LocalPref(200));
+    });
+    assert!(
+        crate::bmp_sync::synthesize_post_unicast_announce(&route, true, true).is_none(),
+        "fixture must be too large to announce"
+    );
+    let mut vpn = make_vpn_rib_route(peer_addr, 9, 1042, 100);
+    vpn.path_id = 11;
+    let vpn_key = vpn.nlri.key();
+    vpn.attributes.clone_from(&route.attributes);
+    assert!(
+        crate::bmp_sync::synthesize_post_vpn_announce(&vpn, true, true).is_none(),
+        "VPN fixture must be too large to announce"
+    );
+    vpn.received_at = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(3600))
+        .unwrap();
+    let key = vpn.key();
+    rib.insert(route);
+    rib.insert_vpn(vpn);
+    let before = SystemTime::now();
+    manager.emit_bmp_in_post_changes(peer, &[(prefix, 7)], &[key]);
+
+    let (messages, requests) = drive_post_dump(&manager, &[peer.to_raw()]);
+    assert!(requests >= 1);
+    // Live and replay must both withdraw, with the send time rather than
+    // the receipt time of the route that failed to encode.
+    let sent = before..=SystemTime::now();
+    let mut withdrawals = messages.iter().filter(|row| {
+        let parsed = decode_post_pdu(&row.update_pdu, true, true);
+        !parsed.withdrawn.is_empty() || parsed.attributes.iter().any(|attr| {
+            matches!(attr, PathAttribute::MpUnreachNlri(gone) if !gone.vpn_withdrawn.is_empty())
+        })
+    });
+    for _ in 0..2 {
+        let row = withdrawals.next().expect("table withdrawal");
+        let Ok(BmpEvent::RibInPostRouteMonitoring {
+            update_pdu,
+            timestamp,
+            ..
+        }) = bmp_rx.try_recv()
+        else {
+            panic!("no live withdrawal");
+        };
+        assert_eq!(update_pdu, row.update_pdu);
+        assert!(sent.contains(&timestamp) && sent.contains(&row.timestamp));
+    }
+    let mut unicast_withdrawn = Vec::new();
+    let mut vpn_withdrawn = Vec::new();
+    let mut eor_families = Vec::new();
+    for message in &messages {
+        let parsed = decode_post_pdu(&message.update_pdu, true, true);
+        assert!(
+            parsed.announced.is_empty(),
+            "unencodable row must not announce"
+        );
+        for entry in &parsed.withdrawn {
+            unicast_withdrawn.push((entry.prefix, entry.path_id));
+        }
+        for attr in &parsed.attributes {
+            if let PathAttribute::MpUnreachNlri(gone) = attr {
+                for entry in &gone.vpn_withdrawn {
+                    vpn_withdrawn.push((entry.nlri.key(), entry.path_id));
+                }
+                if gone.vpn_withdrawn.is_empty() {
+                    eor_families.push((gone.afi, gone.safi));
+                }
+            }
+        }
+        if parsed.withdrawn.is_empty() && parsed.attributes.is_empty() {
+            eor_families.push((Afi::Ipv4, Safi::Unicast));
+        }
+    }
+    assert_eq!(unicast_withdrawn, vec![(prefix_v4, 7)]);
+    assert_eq!(vpn_withdrawn, vec![(vpn_key, 11)]);
+    assert_eq!(eor_families.len(), 4, "all four families close with EoR");
+}
+
+#[test]
+fn post_dump_ipv6_chunk_visits_only_its_family() {
+    use crate::adj_rib_in::prefix_group_visits;
+
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    for i in 0..100_000u32 {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0A00_0000 + i), 32));
+        rib.insert(crate::test_support::make_route_with_path_id(prefix, 0));
+    }
+    let prefix_v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 64));
+    let mut route_v6 = crate::test_support::make_route_with_path_id(prefix_v6, 0);
+    route_v6.next_hop = "2001:db8::1".parse().unwrap();
+    rib.insert(route_v6);
+    let cursor = Some(rustbgpd_bmp::BmpPostDumpCursor {
+        neighbor: peer.to_raw(),
+        family: 1,
+        after: None,
+        emit_eor: false,
+        vpn_page: None,
+    });
+    let (reply, mut reply_rx) = oneshot::channel();
+    let _ = prefix_group_visits::take();
+    manager.handle_query_bmp_in_post_dump(&[peer.to_raw()], &[1], cursor, reply);
+    let chunk = reply_rx.try_recv().expect("post dump chunk");
+    assert_eq!(
+        prefix_group_visits::take(),
+        1,
+        "IPv6 page must visit only its IPv6 prefix"
+    );
+    assert!(
+        chunk.messages.iter().any(|message| {
+            let parsed = decode_post_pdu(&message.update_pdu, true, false);
+            parsed.attributes.iter().any(|attr| {
+                matches!(attr, PathAttribute::MpReachNlri(reach)
+                    if reach.announced.iter().any(|entry| entry.prefix == prefix_v6))
+            })
+        }),
+        "IPv6 route is included"
+    );
+}
+
+#[test]
+fn post_dump_waits_for_rib_session_registration_before_starting() {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, _bmp_rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let rib = manager
+        .ribs
+        .entry(peer)
+        .or_insert_with(|| AdjRibIn::new(peer));
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 90, 0, 0), 24));
+    let mut route = crate::test_support::make_route_with_path_id(prefix, 5);
+    route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    rib.insert(route);
+    manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+        peer,
+        session_id: 2,
+        connection_id: 2,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    let (reply, mut reply_rx) = oneshot::channel();
+    manager.handle_query_bmp_in_post_dump(&[peer.to_raw()], &[2], None, reply);
+    let refused = reply_rx.try_recv().expect("dump refusal");
+    assert!(
+        refused.retry,
+        "dump must wait until the RIB registers this session"
+    );
+    assert!(refused.messages.is_empty());
+    let cursor = refused.next;
+    manager.handle_update(registering_peer_up(peer, 2));
+    let (reply, mut reply_rx) = oneshot::channel();
+    manager.handle_query_bmp_in_post_dump(&[peer.to_raw()], &[2], cursor, reply);
+    let chunk = reply_rx
+        .try_recv()
+        .expect("dump starts once the RIB registers the session");
+    let row = chunk.messages.first().expect("route row");
+    let parsed = decode_post_pdu(&row.update_pdu, true, true);
+    assert_eq!(parsed.announced.len(), 1);
+    assert_eq!(parsed.announced[0].path_id, 5);
+}
+
+#[test]
+fn post_dump_vpn_keys_are_collected_once_per_dump() {
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let peer_addr = Ipv4Addr::new(192, 0, 2, 1);
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    for i in 0..1_000u32 {
+        let mut route = make_vpn_rib_route(peer_addr, 1, 1042, 100);
+        route.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x0A00_0000 + i), 32).unwrap();
+        rib.insert_vpn(route);
+    }
+    let (_dump, work) =
+        crate::manager::grouped_move_work::measured(|| drive_post_dump(&manager, &[peer.to_raw()]));
+    assert_eq!(work.total("vpn route iter visits"), 1_000);
+    assert_eq!(work.total("vpn key page passes"), 1);
+}
+
+#[test]
+fn loc_rib_vpn_dump_keys_are_collected_once_per_dump() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    for i in 0..1_000u32 {
+        let mut route = make_vpn_rib_route(Ipv4Addr::new(192, 0, 2, 1), 1, 1042, 100);
+        route.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x0A00_0000 + i), 32).unwrap();
+        manager.loc_rib.insert_vpn(route);
+    }
+    let started_at = SystemTime::now() + Duration::from_secs(1);
+    let ((), work) = crate::manager::grouped_move_work::measured(|| {
+        let mut cursor = None;
+        loop {
+            let (reply, mut reply_rx) = oneshot::channel();
+            manager.handle_query_bmp_loc_rib_dump(cursor, started_at, reply);
+            let chunk = reply_rx.try_recv().expect("Loc-RIB dump chunk");
+            cursor = chunk.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+    });
+    assert_eq!(work.total("vpn route iter visits"), 1_000);
+    assert_eq!(work.total("vpn key page passes"), 1);
+}
+
+#[test]
+fn vpn_dump_key_pages_bound_passes_on_40k_routes() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    for i in 0..40_000u32 {
+        let mut route = make_vpn_rib_route(Ipv4Addr::new(192, 0, 2, 1), 1, 1042, 100);
+        route.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x0A00_0000 + i), 32).unwrap();
+        manager.loc_rib.insert_vpn(route);
+    }
+    let started_at = SystemTime::now() + Duration::from_secs(1);
+    let ((), work) = crate::manager::grouped_move_work::measured(|| {
+        let mut cursor = None;
+        loop {
+            let (reply, mut reply_rx) = oneshot::channel();
+            manager.handle_query_bmp_loc_rib_dump(cursor, started_at, reply);
+            let chunk = reply_rx.try_recv().expect("Loc-RIB dump chunk");
+            cursor = chunk.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+    });
+    assert_eq!(work.total("vpn key page passes"), 3);
+    assert_eq!(work.total("vpn route iter visits"), 120_000);
+
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let peer_addr = Ipv4Addr::new(192, 0, 2, 1);
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    for i in 0..40_000u32 {
+        let mut route = make_vpn_rib_route(peer_addr, 1, 1042, 100);
+        route.nlri.prefix = VpnPrefix::v4(Ipv4Addr::from(0x0A00_0000 + i), 32).unwrap();
+        rib.insert_vpn(route);
+    }
+    let (_dump, work) =
+        crate::manager::grouped_move_work::measured(|| drive_post_dump(&manager, &[peer.to_raw()]));
+    assert_eq!(work.total("vpn key page passes"), 3);
+    assert_eq!(work.total("vpn route iter visits"), 120_000);
+}
+
+#[tokio::test]
+async fn post_live_unicast_and_policy_withdrawal_emit_post_policy_attributes() {
+    let (tx, rx) = mpsc::channel(64);
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx);
+    let handle = tokio::spawn(manager.run());
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    tx.send(RibUpdate::SetPeerBmpRibInPostContext {
+        peer,
+        session_id: 1,
+        connection_id: 1,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    })
+    .await
+    .unwrap();
+    tx.send(registering_peer_up(peer, 1)).await.unwrap();
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 20, 0, 0), 24));
+    let mut route = crate::test_support::make_route_with_path_id(prefix, 5);
+    route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    tx.send(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced: vec![route],
+        withdrawn: Vec::new(),
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: Vec::new(),
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let announced = tokio::time::timeout(Duration::from_secs(2), bmp_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let BmpEvent::RibInPostRouteMonitoring {
+        neighbor,
+        update_pdu,
+        ..
+    } = announced
+    else {
+        panic!("expected post RM");
+    };
+    assert_eq!(neighbor, peer.to_raw());
+    let parsed = decode_post_pdu(&update_pdu, true, true);
+    assert_eq!(parsed.announced[0].path_id, 5);
+
+    // Import policy now denies the same path id: the transport batch carries
+    // that identity in `withdrawn`; the stored row disappears and BMP gets a
+    // withdrawal for the exact path id, not a fresh announcement.
+    tx.send(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced: Vec::new(),
+        withdrawn: vec![(prefix, 5)],
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: Vec::new(),
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let withdrawn = tokio::time::timeout(Duration::from_secs(2), bmp_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let BmpEvent::RibInPostRouteMonitoring { update_pdu, .. } = withdrawn else {
+        panic!("expected post RM");
+    };
+    let parsed = decode_post_pdu(&update_pdu, true, true);
+    assert_eq!(parsed.announced, [] as [rustbgpd_wire::Ipv4NlriEntry; 0]);
+    assert_eq!(parsed.withdrawn.len(), 1);
+    assert_eq!(parsed.withdrawn[0].path_id, 5);
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// Every scoped writer seam in one model-collector check: apply live
+/// `RibInPostRouteMonitoring` events (and `PeerUp` table dumps) to a
+/// model collector, then compare its keys and stored-policy state
+/// against the RIB's stored rows after each step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ModelKey {
+    Unicast {
+        neighbor: u64,
+        prefix: Prefix,
+        path_id: u32,
+    },
+    Vpn {
+        neighbor: u64,
+        nlri: rustbgpd_wire::VpnRouteKey,
+        path_id: u32,
+    },
+}
+
+impl ModelKey {
+    const fn neighbor(self) -> u64 {
+        match self {
+            Self::Unicast { neighbor, .. } | Self::Vpn { neighbor, .. } => neighbor,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelState {
+    local_pref: u32,
+    next_hop: IpAddr,
+    link_local: Option<IpAddr>,
+    communities: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum ModelFamily {
+    UnicastV4,
+    UnicastV6,
+    VpnV4,
+    VpnV6,
+}
+
+const MODEL_FAMILIES: [ModelFamily; 4] = [
+    ModelFamily::UnicastV4,
+    ModelFamily::UnicastV6,
+    ModelFamily::VpnV4,
+    ModelFamily::VpnV6,
+];
+
+const MODEL_SCOPED: [(Afi, Safi); 4] = [
+    (Afi::Ipv4, Safi::Unicast),
+    (Afi::Ipv6, Safi::Unicast),
+    (Afi::Ipv4, Safi::MplsVpn),
+    (Afi::Ipv6, Safi::MplsVpn),
+];
+
+fn model_unicast_route(
+    prefix: Prefix,
+    peer_addr: Ipv4Addr,
+    path_id: u32,
+    local_pref: u32,
+    community: u32,
+) -> Route {
+    let mut route = crate::test_support::make_route_with_path_id(prefix, path_id);
+    route.peer = peer_v4(peer_addr);
+    route.next_hop = match prefix {
+        Prefix::V4(_) => IpAddr::V4(peer_addr),
+        Prefix::V6(_) => IpAddr::V6("2001:db8::1".parse().unwrap()),
+    };
+    route.link_local_next_hop = match prefix {
+        Prefix::V4(_) => None,
+        Prefix::V6(_) => Some("fe80::1".parse().unwrap()),
+    };
+    route.attributes = crate::attr_set::AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65001])],
+        }),
+        PathAttribute::LocalPref(local_pref),
+        PathAttribute::Communities(vec![community]),
+    ]);
+    route
+}
+
+fn model_vpn_route(
+    family: ModelFamily,
+    peer_addr: Ipv4Addr,
+    prefix_octet: u8,
+    path_id: u32,
+    local_pref: u32,
+    community: u32,
+) -> VpnRibRoute {
+    let (prefix, next_hop, link_local) = match family {
+        ModelFamily::VpnV4 => (
+            VpnPrefix::v4(Ipv4Addr::new(10, 40, prefix_octet, 0), 24).unwrap(),
+            IpAddr::V4(peer_addr),
+            None,
+        ),
+        ModelFamily::VpnV6 => (
+            VpnPrefix::v6(format!("2001:db8:{prefix_octet}::").parse().unwrap(), 48).unwrap(),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            Some("fe80::1".parse().unwrap()),
+        ),
+        _ => unreachable!(),
+    };
+    VpnRibRoute {
+        nlri: VpnNlri {
+            labels: vec![MplsLabelEntry::try_new(1042, 0, true).unwrap()],
+            route_distinguisher: RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 1]),
+            prefix,
+        },
+        next_hop,
+        link_local_next_hop: link_local,
+        next_hop_scope: None,
+        peer: peer_v4(peer_addr),
+        attributes: crate::attr_set::AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::LocalPref(local_pref),
+            PathAttribute::Communities(vec![community]),
+        ]),
+        received_at: Instant::now(),
+        origin_type: crate::route::RouteOrigin::Ibgp,
+        peer_router_id: peer_addr,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id,
+    }
+}
+
+fn model_communities(attrs: &[PathAttribute]) -> Vec<u32> {
+    let mut communities = attrs
+        .iter()
+        .find_map(|attr| match attr {
+            PathAttribute::Communities(values) => Some(values.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    communities.sort_unstable();
+    communities
+}
+
+fn model_local_pref(attrs: &[PathAttribute]) -> u32 {
+    attrs
+        .iter()
+        .find_map(|attr| match attr {
+            PathAttribute::LocalPref(value) => Some(*value),
+            _ => None,
+        })
+        .unwrap_or(100)
+}
+
+fn apply_post_pdu(model: &mut BTreeMap<ModelKey, ModelState>, neighbor: u64, pdu: &bytes::Bytes) {
+    let parsed = decode_post_pdu(pdu, true, true);
+    let attrs = parsed.attributes;
+    for entry in &parsed.withdrawn {
+        model.remove(&ModelKey::Unicast {
+            neighbor,
+            prefix: Prefix::V4(entry.prefix),
+            path_id: entry.path_id,
+        });
+    }
+    for attr in &attrs {
+        if let PathAttribute::MpUnreachNlri(gone) = attr {
+            for entry in &gone.withdrawn {
+                model.remove(&ModelKey::Unicast {
+                    neighbor,
+                    prefix: entry.prefix,
+                    path_id: entry.path_id,
+                });
+            }
+            for entry in &gone.vpn_withdrawn {
+                model.remove(&ModelKey::Vpn {
+                    neighbor,
+                    nlri: entry.nlri.key(),
+                    path_id: entry.path_id,
+                });
+            }
+        }
+    }
+    let v4_state = attrs.iter().find_map(|attr| match attr {
+        PathAttribute::NextHop(next_hop) => Some(ModelState {
+            local_pref: model_local_pref(&attrs),
+            next_hop: IpAddr::V4(*next_hop),
+            link_local: None,
+            communities: model_communities(&attrs),
+        }),
+        _ => None,
+    });
+    for entry in &parsed.announced {
+        if let Some(state) = &v4_state {
+            model.insert(
+                ModelKey::Unicast {
+                    neighbor,
+                    prefix: Prefix::V4(entry.prefix),
+                    path_id: entry.path_id,
+                },
+                state.clone(),
+            );
+        }
+    }
+    for attr in &attrs {
+        if let PathAttribute::MpReachNlri(reach) = attr {
+            let state = ModelState {
+                local_pref: model_local_pref(&attrs),
+                next_hop: reach.next_hop,
+                link_local: reach.link_local_next_hop.map(IpAddr::V6),
+                communities: model_communities(&attrs),
+            };
+            for entry in &reach.announced {
+                model.insert(
+                    ModelKey::Unicast {
+                        neighbor,
+                        prefix: entry.prefix,
+                        path_id: entry.path_id,
+                    },
+                    state.clone(),
+                );
+            }
+            for entry in &reach.vpn_announced {
+                model.insert(
+                    ModelKey::Vpn {
+                        neighbor,
+                        nlri: entry.nlri.key(),
+                        path_id: entry.path_id,
+                    },
+                    state.clone(),
+                );
+            }
+        }
+    }
+}
+
+fn drain_model_events(
+    bmp_rx: &mut mpsc::Receiver<BmpEvent>,
+    model: &mut BTreeMap<ModelKey, ModelState>,
+) {
+    while let Ok(event) = bmp_rx.try_recv() {
+        let BmpEvent::RibInPostRouteMonitoring {
+            neighbor,
+            update_pdu,
+            ..
+        } = event
+        else {
+            panic!("unexpected BMP event {event:?}");
+        };
+        apply_post_pdu(model, neighbor, &update_pdu);
+    }
+}
+
+fn sync_model_table_then_drain(
+    manager: &RibManager,
+    bmp_rx: &mut mpsc::Receiver<BmpEvent>,
+    model: &mut BTreeMap<ModelKey, ModelState>,
+    neighbor: u64,
+) {
+    model.retain(|key, _| key.neighbor() != neighbor);
+    let neighbors: std::sync::Arc<[u64]> = std::sync::Arc::from([neighbor]);
+    let connections = post_dump_connections(manager, &neighbors);
+    let mut cursor = None;
+    loop {
+        let (reply, mut reply_rx) = oneshot::channel();
+        manager.handle_query_bmp_in_post_dump(&neighbors, &connections, cursor, reply);
+        let chunk = reply_rx.try_recv().expect("post dump chunk");
+        for message in chunk.messages {
+            apply_post_pdu(model, message.neighbor, &message.update_pdu);
+        }
+        match chunk.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    drain_model_events(bmp_rx, model);
+}
+
+fn model_expected(
+    manager: &RibManager,
+    active: &std::collections::BTreeSet<u64>,
+) -> BTreeMap<ModelKey, ModelState> {
+    let mut expected = BTreeMap::new();
+    for (&peer, rib) in &manager.ribs {
+        let neighbor = peer.to_raw();
+        if !active.contains(&neighbor) {
+            continue;
+        }
+        for route in rib.iter() {
+            if !matches!(route.prefix, Prefix::V4(_) | Prefix::V6(_)) {
+                continue;
+            }
+            let mut communities = route.communities().to_vec();
+            communities.sort_unstable();
+            expected.insert(
+                ModelKey::Unicast {
+                    neighbor,
+                    prefix: route.prefix,
+                    path_id: route.path_id,
+                },
+                ModelState {
+                    local_pref: route.local_pref_attr().unwrap_or(100),
+                    next_hop: route.next_hop,
+                    link_local: route.link_local_next_hop.map(IpAddr::V6),
+                    communities,
+                },
+            );
+        }
+        for route in rib.iter_vpn() {
+            if !matches!(route.afi_safi(), (Afi::Ipv4 | Afi::Ipv6, Safi::MplsVpn)) {
+                continue;
+            }
+            let mut communities = route.communities().to_vec();
+            communities.sort_unstable();
+            expected.insert(
+                ModelKey::Vpn {
+                    neighbor,
+                    nlri: route.nlri.key(),
+                    path_id: route.path_id,
+                },
+                ModelState {
+                    local_pref: route.local_pref_attr().unwrap_or(100),
+                    next_hop: route.next_hop,
+                    link_local: route.link_local_next_hop.map(IpAddr::V6),
+                    communities,
+                },
+            );
+        }
+    }
+    expected
+}
+
+fn model_rand(state: &mut u64, bound: u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*state >> 33) % bound
+}
+
+fn model_prefix(family: ModelFamily, index: u8) -> Prefix {
+    match family {
+        ModelFamily::UnicastV4 => Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 10, index, 0), 30)),
+        ModelFamily::UnicastV6 => Prefix::V6(Ipv6Prefix::new(
+            format!("2001:db8:{index}::").parse().unwrap(),
+            64,
+        )),
+        _ => unreachable!(),
+    }
+}
+
+fn model_stage_and_up(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    active: &mut std::collections::BTreeSet<u64>,
+) {
+    manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+        peer,
+        session_id,
+        connection_id: session_id,
+        four_octet_as: true,
+        add_path_receive_families: MODEL_SCOPED.to_vec(),
+    });
+    manager.handle_update(registering_peer_up(peer, session_id));
+    active.insert(peer.to_raw());
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one model-collector test drives all scoped writer histories"
+)]
+fn post_policy_model_collector_matches_stored_routes_across_writer_histories() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    for seed in [7_u64, 41, 99] {
+        let (_tx, rx) = mpsc::channel(1);
+        let (bmp_tx, mut bmp_rx) = mpsc::channel(4096);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_bmp_in_post_tx(bmp_tx);
+        let peers = [
+            peer_v4(Ipv4Addr::new(192, 0, 2, 1)),
+            peer_v4(Ipv4Addr::new(192, 0, 2, 2)),
+        ];
+        let addrs = [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)];
+        let mut sessions = [1_u64, 1];
+        let mut active = BTreeSet::new();
+        let mut model = BTreeMap::new();
+        let mut max_expected = 0usize;
+        for idx in 0..2 {
+            model_stage_and_up(&mut manager, peers[idx], sessions[idx], &mut active);
+        }
+        let mut rng = seed;
+        for step in 0..100 {
+            let idx = usize::try_from(model_rand(&mut rng, 2)).unwrap();
+            let peer = peers[idx];
+            let addr = addrs[idx];
+            let mut op = model_rand(&mut rng, 14);
+            if !active.contains(&peer.to_raw()) && op != 7 {
+                op = 7;
+            }
+            match op {
+                0..=1 => {
+                    let family = if op == 0 {
+                        ModelFamily::UnicastV4
+                    } else {
+                        ModelFamily::UnicastV6
+                    };
+                    let prefix =
+                        model_prefix(family, u8::try_from(model_rand(&mut rng, 4)).unwrap());
+                    let path_id = u32::try_from(model_rand(&mut rng, 3) + 1).unwrap();
+                    let lp = 100 + u32::try_from(model_rand(&mut rng, 20)).unwrap();
+                    let community = 0x0001_0000 + u32::try_from(model_rand(&mut rng, 4)).unwrap();
+                    let route = model_unicast_route(prefix, addr, path_id, lp, community);
+                    manager.handle_update(RibUpdate::RoutesReceived {
+                        peer,
+                        session_id: sessions[idx],
+                        announced: vec![route],
+                        withdrawn: Vec::new(),
+                        flowspec_announced: Vec::new(),
+                        flowspec_withdrawn: Vec::new(),
+                        evpn_announced: Vec::new(),
+                        evpn_withdrawn: Vec::new(),
+                        validated_with: None,
+                    });
+                }
+                2 => {
+                    let family = if model_rand(&mut rng, 2) == 0 {
+                        ModelFamily::UnicastV4
+                    } else {
+                        ModelFamily::UnicastV6
+                    };
+                    let prefix =
+                        model_prefix(family, u8::try_from(model_rand(&mut rng, 4)).unwrap());
+                    let path_id = u32::try_from(model_rand(&mut rng, 3) + 1).unwrap();
+                    manager.handle_update(RibUpdate::RoutesReceived {
+                        peer,
+                        session_id: sessions[idx],
+                        announced: Vec::new(),
+                        withdrawn: vec![(prefix, path_id)],
+                        flowspec_announced: Vec::new(),
+                        flowspec_withdrawn: Vec::new(),
+                        evpn_announced: Vec::new(),
+                        evpn_withdrawn: Vec::new(),
+                        validated_with: None,
+                    });
+                }
+                3..=4 => {
+                    let family = if op == 3 {
+                        ModelFamily::VpnV4
+                    } else {
+                        ModelFamily::VpnV6
+                    };
+                    let octet = u8::try_from(model_rand(&mut rng, 4)).unwrap();
+                    let path_id = u32::try_from(model_rand(&mut rng, 3) + 1).unwrap();
+                    let lp = 100 + u32::try_from(model_rand(&mut rng, 20)).unwrap();
+                    let community = 0x0002_0000 + u32::try_from(model_rand(&mut rng, 4)).unwrap();
+                    let route = model_vpn_route(family, addr, octet, path_id, lp, community);
+                    manager.handle_update(RibUpdate::VpnRoutesReceived {
+                        peer,
+                        session_id: sessions[idx],
+                        announced: vec![route],
+                        withdrawn: Vec::new(),
+                    });
+                }
+                5 => {
+                    let family = if model_rand(&mut rng, 2) == 0 {
+                        ModelFamily::VpnV4
+                    } else {
+                        ModelFamily::VpnV6
+                    };
+                    let octet = u8::try_from(model_rand(&mut rng, 4)).unwrap();
+                    let path_id = u32::try_from(model_rand(&mut rng, 3) + 1).unwrap();
+                    let route = model_vpn_route(family, addr, octet, path_id, 100, 0x0002_0000);
+                    manager.handle_update(RibUpdate::VpnRoutesReceived {
+                        peer,
+                        session_id: sessions[idx],
+                        announced: Vec::new(),
+                        withdrawn: vec![route.key()],
+                    });
+                }
+                6 => {
+                    // Policy / max-prefix denial arrives as a withdrawn key.
+                    let prefix = model_prefix(
+                        if model_rand(&mut rng, 2) == 0 {
+                            ModelFamily::UnicastV4
+                        } else {
+                            ModelFamily::UnicastV6
+                        },
+                        u8::try_from(model_rand(&mut rng, 4)).unwrap(),
+                    );
+                    let path_id = u32::try_from(model_rand(&mut rng, 3) + 1).unwrap();
+                    manager.handle_update(RibUpdate::RoutesReceived {
+                        peer,
+                        session_id: sessions[idx],
+                        announced: Vec::new(),
+                        withdrawn: vec![(prefix, path_id)],
+                        flowspec_announced: Vec::new(),
+                        flowspec_withdrawn: Vec::new(),
+                        evpn_announced: Vec::new(),
+                        evpn_withdrawn: Vec::new(),
+                        validated_with: None,
+                    });
+                }
+                7 => {
+                    sessions[idx] += 1;
+                    model_stage_and_up(&mut manager, peer, sessions[idx], &mut active);
+                    drain_route_chunks(&mut manager);
+                    sync_model_table_then_drain(&manager, &mut bmp_rx, &mut model, peer.to_raw());
+                }
+                8 => {
+                    let family = MODEL_FAMILIES[usize::try_from(model_rand(&mut rng, 4)).unwrap()];
+                    let (afi, safi) = match family {
+                        ModelFamily::UnicastV4 => (Afi::Ipv4, Safi::Unicast),
+                        ModelFamily::UnicastV6 => (Afi::Ipv6, Safi::Unicast),
+                        ModelFamily::VpnV4 => (Afi::Ipv4, Safi::MplsVpn),
+                        ModelFamily::VpnV6 => (Afi::Ipv6, Safi::MplsVpn),
+                    };
+                    manager.handle_update(RibUpdate::BeginRouteRefresh {
+                        peer,
+                        session_id: sessions[idx],
+                        afi,
+                        safi,
+                    });
+                    if let Some(route) = manager
+                        .ribs
+                        .get(&peer)
+                        .and_then(|rib| {
+                            rib.iter().find(|r| prefix_family(&r.prefix) == (afi, safi))
+                        })
+                        .cloned()
+                    {
+                        manager.handle_update(RibUpdate::RoutesReceived {
+                            peer,
+                            session_id: sessions[idx],
+                            announced: vec![route],
+                            withdrawn: Vec::new(),
+                            flowspec_announced: Vec::new(),
+                            flowspec_withdrawn: Vec::new(),
+                            evpn_announced: Vec::new(),
+                            evpn_withdrawn: Vec::new(),
+                            validated_with: None,
+                        });
+                        drain_route_chunks(&mut manager);
+                    }
+                    manager.handle_update(RibUpdate::EndRouteRefresh {
+                        peer,
+                        session_id: sessions[idx],
+                        afi,
+                        safi,
+                    });
+                }
+                9 => {
+                    manager.handle_update(RibUpdate::PeerGracefulRestart {
+                        peer,
+                        session_id: sessions[idx],
+                        restart_time: 120,
+                        stale_routes_time: 360,
+                        gr_families: MODEL_SCOPED.to_vec(),
+                        peer_notification_gr: false,
+                        peer_llgr_capable: true,
+                        peer_llgr_families: MODEL_SCOPED
+                            .iter()
+                            .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
+                                afi,
+                                safi,
+                                forwarding_preserved: true,
+                                stale_time: 120,
+                            })
+                            .collect(),
+                        llgr_stale_time: 60,
+                    });
+                    active.remove(&peer.to_raw());
+                    model.retain(|key, _| key.neighbor() != peer.to_raw());
+                }
+                10 => {
+                    if active.contains(&peer.to_raw()) {
+                        manager.sweep_gr_stale(peer);
+                    }
+                }
+                11 => {
+                    if active.contains(&peer.to_raw()) {
+                        manager.sweep_llgr_stale(peer, &MODEL_SCOPED);
+                    }
+                }
+                12 => {
+                    let (afi, safi) =
+                        MODEL_SCOPED[usize::try_from(model_rand(&mut rng, 4)).unwrap()];
+                    manager.handle_update(RibUpdate::EndOfRib {
+                        peer,
+                        session_id: sessions[idx],
+                        afi,
+                        safi,
+                    });
+                }
+                13 => {
+                    manager.handle_update(RibUpdate::PeerDown {
+                        peer,
+                        session_id: sessions[idx],
+                    });
+                    active.remove(&peer.to_raw());
+                    model.retain(|key, _| key.neighbor() != peer.to_raw());
+                }
+                _ => unreachable!(),
+            }
+            drain_route_chunks(&mut manager);
+            drain_model_events(&mut bmp_rx, &mut model);
+            let expected = model_expected(&manager, &active);
+            max_expected = max_expected.max(expected.len());
+            assert_eq!(
+                model, expected,
+                "seed {seed} after step {step} diverged from stored post-policy RIB"
+            );
+        }
+        assert!(
+            max_expected > 0,
+            "model history must store and compare routes"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one seam test covers LLGR promotion, EoR resolution, and EoRR sweep"
+)]
+fn post_live_llgr_eor_and_eorr_seams_emit_exact_keys() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let addr = Ipv4Addr::new(192, 0, 2, 1);
+    let mut active = BTreeSet::new();
+    let mut model = BTreeMap::new();
+    model_stage_and_up(&mut manager, peer, 1, &mut active);
+
+    let prefix_a = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 50, 0, 0), 24));
+    let prefix_b = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 50, 1, 0), 24));
+    let route_a = model_unicast_route(prefix_a, addr, 4, 150, 0x0001_0000);
+    let mut route_b = model_unicast_route(prefix_b, addr, 5, 150, 0x0001_0000);
+    route_b.attributes = crate::attr_set::AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65001])],
+        }),
+        PathAttribute::LocalPref(150),
+        PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_NO_LLGR]),
+    ]);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced: vec![route_a, route_b],
+        withdrawn: Vec::new(),
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: Vec::new(),
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    drain_model_events(&mut bmp_rx, &mut model);
+    assert_eq!(model, model_expected(&manager, &active));
+
+    for prefix in [prefix_a, prefix_b] {
+        manager.ribs.get_mut(&peer).unwrap().mark_prefix_stale(
+            &prefix,
+            true,
+            None,
+            &mut |_| {},
+            &mut || {},
+        );
+    }
+    let config = super::super::helpers::LlgrPeerConfig {
+        peer_llgr_capable: true,
+        peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: true,
+            stale_time: 120,
+        }],
+        local_llgr_stale_time: 60,
+        stale_routes_time: 360,
+    };
+    manager.enter_llgr_phase(peer, &[(Afi::Ipv4, Safi::Unicast)], &config, None);
+    drain_route_chunks(&mut manager);
+    drain_model_events(&mut bmp_rx, &mut model);
+    assert_eq!(model, model_expected(&manager, &active));
+    let promoted = model
+        .get(&ModelKey::Unicast {
+            neighbor: peer.to_raw(),
+            prefix: prefix_a,
+            path_id: 4,
+        })
+        .expect("promoted route announced");
+    assert!(
+        promoted
+            .communities
+            .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE),
+        "LLGR promotion announcement carries LLGR_STALE"
+    );
+    assert!(
+        !model.contains_key(&ModelKey::Unicast {
+            neighbor: peer.to_raw(),
+            prefix: prefix_b,
+            path_id: 5,
+        }),
+        "NO_LLGR route withdrawn during promotion"
+    );
+
+    manager.sweep_llgr_stale(peer, &[(Afi::Ipv4, Safi::Unicast)]);
+    drain_model_events(&mut bmp_rx, &mut model);
+    assert_eq!(model, model_expected(&manager, &active));
+    assert!(model.is_empty());
+
+    // End-of-RIB stale resolution removes a path-id-bearing route exactly.
+    let prefix_c = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 50, 2, 0), 24));
+    let route_c = model_unicast_route(prefix_c, addr, 6, 100, 0x0001_0000);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced: vec![route_c],
+        withdrawn: Vec::new(),
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: Vec::new(),
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    drain_model_events(&mut bmp_rx, &mut model);
+    assert_eq!(model, model_expected(&manager, &active));
+    manager.ribs.get_mut(&peer).unwrap().mark_prefix_stale(
+        &prefix_c,
+        true,
+        None,
+        &mut |_| {},
+        &mut || {},
+    );
+    manager
+        .gr_peers
+        .entry(peer)
+        .or_default()
+        .insert((Afi::Ipv4, Safi::Unicast));
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer,
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    drain_route_chunks(&mut manager);
+    drain_model_events(&mut bmp_rx, &mut model);
+    assert_eq!(model, model_expected(&manager, &active));
+    assert!(model.is_empty());
+
+    // Enhanced route refresh sweeps un-re-advertised path-id keys.
+    let prefix_d = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 50, 3, 0), 24));
+    let route_d = model_unicast_route(prefix_d, addr, 7, 100, 0x0001_0000);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced: vec![route_d],
+        withdrawn: Vec::new(),
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: Vec::new(),
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    drain_model_events(&mut bmp_rx, &mut model);
+    assert_eq!(model, model_expected(&manager, &active));
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        peer,
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    manager.handle_update(RibUpdate::EndRouteRefresh {
+        peer,
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    drain_route_chunks(&mut manager);
+    drain_model_events(&mut bmp_rx, &mut model);
+    assert_eq!(model, model_expected(&manager, &active));
+    assert!(model.is_empty());
+}
+
+#[test]
+fn post_retention_page_work_stays_page_bounded_as_table_grows() {
+    use crate::adj_rib_in::prefix_group_visits;
+    use crate::manager::graceful_restart::{EndOfRibSweep, RetentionPages};
+
+    fn max_page_visits(count: u16, with_bmp: bool) -> (usize, usize) {
+        let (_tx, rx) = mpsc::channel(1);
+        let (bmp_tx, _bmp_rx) = mpsc::channel(16);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut manager = if with_bmp {
+            manager.with_bmp_in_post_tx(bmp_tx)
+        } else {
+            manager
+        };
+        let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+        let rib = manager
+            .ribs
+            .entry(peer)
+            .or_insert_with(|| AdjRibIn::new(peer));
+        for i in 0..count {
+            let prefix = Ipv4Prefix::new(
+                Ipv4Addr::new(
+                    10,
+                    u8::try_from(i >> 8).unwrap(),
+                    u8::try_from(i & 0xff).unwrap(),
+                    0,
+                ),
+                24,
+            );
+            rib.insert(crate::test_support::make_route(
+                prefix,
+                Ipv4Addr::new(192, 0, 2, 1),
+            ));
+        }
+        rib.mark_stale((Afi::Ipv4, Safi::Unicast));
+        manager.retention_page_rows = 4;
+        let sweep = EndOfRibSweep {
+            family: (Afi::Ipv4, Safi::Unicast),
+            gr: true,
+            llgr: false,
+            expiry: false,
+        };
+        let mut work = RetentionPages::for_end_of_rib(sweep, true);
+        let mut max_visits = 0usize;
+        let mut pages = 0usize;
+        loop {
+            let _ = prefix_group_visits::take();
+            let _ = manager.retention_page(peer, &mut work, &mut || {});
+            max_visits = max_visits.max(prefix_group_visits::take());
+            pages += 1;
+            if work.done {
+                break;
+            }
+        }
+        (max_visits, pages)
+    }
+
+    let (small_max, small_pages) = max_page_visits(8, true);
+    let (large_max, large_pages) = max_page_visits(64, true);
+    let (plain_small, _) = max_page_visits(8, false);
+    let (plain_large, _) = max_page_visits(64, false);
+    assert!(
+        small_max > 0,
+        "the page walk must be counted (old whole-table walks add {small_pages} pages)"
+    );
+    assert_eq!(small_max, 5, "one page reads its rows plus the next prefix");
+    assert_eq!(large_max, small_max, "8x table does not grow per-page work");
+    assert_eq!(
+        plain_small, small_max,
+        "no collector: the same per-page walk without BMP keys"
+    );
+    assert_eq!(plain_large, large_max, "no collector: 8x table stays flat");
+    assert!(
+        large_pages > small_pages,
+        "the larger table takes more pages"
+    );
+}
+
+#[test]
+fn post_dump_unicast_chunk_work_is_cursor_bounded() {
+    use crate::adj_rib_in::prefix_group_visits;
+
+    fn first_chunk(count: u16) -> (usize, usize) {
+        let (mut manager, _bmp_rx, peer) = post_dump_manager();
+        let rib = manager.ribs.get_mut(&peer).unwrap();
+        for i in 0..count {
+            let prefix = Prefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::new(
+                    10,
+                    u8::try_from(i >> 8).unwrap(),
+                    u8::try_from(i & 0xff).unwrap(),
+                    0,
+                ),
+                24,
+            ));
+            let mut route = crate::test_support::make_route_with_path_id(prefix, 1);
+            route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+            rib.insert(route);
+        }
+        let (reply, mut reply_rx) = oneshot::channel();
+        let _ = prefix_group_visits::take();
+        manager.handle_query_bmp_in_post_dump(&[peer.to_raw()], &[1], None, reply);
+        let chunk = reply_rx.try_recv().expect("post dump chunk");
+        (chunk.messages.len(), prefix_group_visits::take())
+    }
+
+    let (small_messages, small_visits) = first_chunk(1_000);
+    let (large_messages, large_visits) = first_chunk(8_000);
+    assert_eq!(small_messages, BMP_DUMP_CHUNK_SIZE);
+    assert_eq!(large_messages, BMP_DUMP_CHUNK_SIZE);
+    assert_eq!(small_visits, BMP_DUMP_CHUNK_SIZE);
+    assert_eq!(
+        small_visits, large_visits,
+        "8x table must not grow per-chunk dump work"
+    );
+}
+
+#[test]
+fn post_dump_cursor_spans_many_paths_within_one_prefix() {
+    let (mut manager, _bmp_rx, peer) = post_dump_manager();
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 70, 0, 0), 24));
+    let rib = manager.ribs.get_mut(&peer).unwrap();
+    for path_id in 1..=300u32 {
+        let mut route = crate::test_support::make_route_with_path_id(prefix, path_id);
+        route.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        rib.insert(route);
+    }
+    let (messages, requests) = drive_post_dump(&manager, &[peer.to_raw()]);
+    assert!(requests >= 2, "300 paths cross a 256-row chunk boundary");
+    let mut path_ids = Vec::new();
+    for message in &messages {
+        let parsed = decode_post_pdu(&message.update_pdu, true, true);
+        path_ids.extend(parsed.announced.iter().map(|entry| entry.path_id));
+    }
+    path_ids.sort_unstable();
+    assert_eq!(path_ids, (1..=300u32).collect::<Vec<_>>());
+}
+
+#[test]
+fn post_llgr_sweep_over_channel_capacity_signals_one_loss_and_builds_no_pdu() {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(4);
+    let loss = Arc::new(tokio::sync::Notify::new());
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx)
+        .with_bmp_in_post_loss(Arc::clone(&loss));
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+        peer,
+        session_id: 1,
+        connection_id: 1,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    manager.handle_update(registering_peer_up(peer, 1));
+    let rib = manager
+        .ribs
+        .entry(peer)
+        .or_insert_with(|| AdjRibIn::new(peer));
+    for i in 0..5u8 {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 99, i, 0), 24));
+        rib.insert(crate::test_support::make_route_with_path_id(prefix, 1));
+        rib.mark_prefix_stale(&prefix, true, None, &mut |_| {}, &mut || {});
+    }
+    let config = super::super::helpers::LlgrPeerConfig {
+        peer_llgr_capable: true,
+        peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: true,
+            stale_time: 120,
+        }],
+        local_llgr_stale_time: 60,
+        stale_routes_time: 360,
+    };
+    let mut notified = std::pin::pin!(loss.notified());
+    assert!(!notified.as_mut().enable(), "no loss before the sweep");
+    manager.enter_llgr_phase(peer, &[(Afi::Ipv4, Safi::Unicast)], &config, None);
+    assert!(
+        notified.as_mut().enable(),
+        "over-limit batch must signal one collector loss"
+    );
+    assert!(
+        bmp_rx.try_recv().is_err(),
+        "over-limit batch must not synthesize any PDU"
+    );
+}
+
+/// A neighbor restarts without having kept its routes. Its retained table
+/// leaves in pages before the RIB registers the new session, and the new
+/// session's table starts only then, so nothing of it may be reported.
+#[test]
+fn post_routes_a_restart_ends_before_registration_stay_out_of_the_new_view() {
+    for kept in [None, Some((Afi::Ipv6, Safi::Unicast))] {
+        let (_tx, rx) = mpsc::channel(1);
+        let (bmp_tx, mut bmp_rx) = mpsc::channel(4096);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_bmp_in_post_tx(bmp_tx);
+        manager.retention_page_rows = 4;
+        let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+        let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        let up = |manager: &mut RibManager, session_id, kept: Vec<(Afi, Safi)>| {
+            manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                peer,
+                session_id,
+                peer_restart_state: false,
+                peer_gr_helper: true,
+                peer_restart_time: 120,
+                peer_gr_families: preserved(kept),
+                peer_enhanced_refresh: false,
+                peer_llgr_families: vec![],
+                local_llgr_stale_time: 0,
+            });
+            manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+                peer,
+                session_id,
+                connection_id: session_id,
+                four_octet_as: true,
+                add_path_receive_families: families.clone(),
+            });
+            manager.handle_update(registering_peer_up(peer, session_id));
+        };
+        up(&mut manager, 1, families.clone());
+        let mut announced: Vec<_> = (0..20u8)
+            .map(|i| {
+                let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 60, i, 0), 24));
+                crate::test_support::make_route_with_path_id(prefix, 7)
+            })
+            .collect();
+        if kept.is_some() {
+            let prefix = Prefix::V6(Ipv6Prefix::new("2001:db8:60::".parse().unwrap(), 48));
+            announced.push(crate::test_support::make_route_with_path_id(prefix, 7));
+        }
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer,
+            session_id: 1,
+            announced,
+            withdrawn: Vec::new(),
+            flowspec_announced: Vec::new(),
+            flowspec_withdrawn: Vec::new(),
+            evpn_announced: Vec::new(),
+            evpn_withdrawn: Vec::new(),
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        manager.handle_update(RibUpdate::PeerGracefulRestart {
+            peer,
+            session_id: 1,
+            restart_time: 120,
+            stale_routes_time: 360,
+            gr_families: families.clone(),
+            peer_notification_gr: false,
+            peer_llgr_capable: false,
+            peer_llgr_families: vec![],
+            llgr_stale_time: 0,
+        });
+        while manager.source_departure.is_some() {
+            manager.poll_source_departure_turn();
+        }
+        while bmp_rx.try_recv().is_ok() {}
+
+        up(&mut manager, 2, kept.into_iter().collect());
+        assert!(manager.source_departure.is_some(), "the table is paged");
+        while manager.source_departure.is_some() {
+            manager.poll_source_departure_turn();
+        }
+        let mut before_table = 0;
+        while bmp_rx.try_recv().is_ok() {
+            before_table += 1;
+        }
+        assert_eq!(before_table, 0, "kept {kept:?}");
+        let (messages, _) = drive_post_dump(&manager, &[peer.to_raw()]);
+        assert_eq!(messages.len(), 4 + usize::from(kept.is_some()));
+    }
+}
+
+/// A neighbor keeps its routes over a restart but no longer sends Add-Path.
+/// Its stored paths then share one row at the collector, and the end of the
+/// old path must not take the fresh route out of that row.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one restart, with the table and the live rows of both families"
+)]
+fn post_restart_without_add_path_keeps_the_fresh_route() {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(4096);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_bmp_in_post_tx(bmp_tx);
+    let address = Ipv4Addr::new(192, 0, 2, 1);
+    let peer = peer_v4(address);
+    let families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)];
+    let up = |manager: &mut RibManager, session_id, add_path: Vec<(Afi, Safi)>| {
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: preserved(families.clone()),
+            peer_enhanced_refresh: false,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+            peer,
+            session_id,
+            connection_id: session_id,
+            four_octet_as: true,
+            add_path_receive_families: add_path,
+        });
+        manager.handle_update(registering_peer_up(peer, session_id));
+    };
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 80, 0, 0), 24));
+    let store = |manager: &mut RibManager, path_id| {
+        let rib = manager
+            .ribs
+            .entry(peer)
+            .or_insert_with(|| AdjRibIn::new(peer));
+        rib.insert(model_unicast_route(prefix, address, path_id, 100, path_id));
+        rib.insert_vpn(model_vpn_route(
+            ModelFamily::VpnV4,
+            address,
+            80,
+            path_id,
+            100,
+            path_id,
+        ));
+    };
+    // What the collector has for the unicast and the VPN row.
+    let rows = |pdus: Vec<bytes::Bytes>| {
+        let mut rows = [None, None];
+        for pdu in pdus {
+            let parsed = decode_post_pdu(&pdu, true, false);
+            let mark = model_communities(&parsed.attributes).first().copied();
+            if !parsed.withdrawn.is_empty() {
+                rows[0] = None;
+            }
+            if !parsed.announced.is_empty() {
+                rows[0] = mark;
+            }
+            for attribute in &parsed.attributes {
+                match attribute {
+                    PathAttribute::MpUnreachNlri(gone) if !gone.vpn_withdrawn.is_empty() => {
+                        rows[1] = None;
+                    }
+                    PathAttribute::MpReachNlri(reach) if !reach.vpn_announced.is_empty() => {
+                        rows[1] = mark;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        rows
+    };
+    let dump = |manager: &RibManager| {
+        let (messages, _) = drive_post_dump(manager, &[peer.to_raw()]);
+        messages
+            .into_iter()
+            .map(|message| message.update_pdu)
+            .collect::<Vec<_>>()
+    };
+
+    up(&mut manager, 1, families.clone());
+    store(&mut manager, 7);
+    store(&mut manager, 8);
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer,
+        session_id: 1,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: families.clone(),
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    up(&mut manager, 2, Vec::new());
+    let table = dump(&manager);
+    assert_eq!(
+        table.len(),
+        2 + 4,
+        "one row for each prefix and four End-of-RIB"
+    );
+    assert_eq!(rows(table), [Some(7), Some(7)]);
+
+    store(&mut manager, 0);
+    assert_eq!(rows(dump(&manager)), [Some(0), Some(0)]);
+    while bmp_rx.try_recv().is_ok() {}
+    for (afi, safi) in families {
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer,
+            session_id: 2,
+            afi,
+            safi,
+        });
+    }
+    let rib = &manager.ribs[&peer];
+    assert_eq!(rib.iter_prefix(&prefix).count(), 1, "the old paths ended");
+    assert_eq!(rib.iter_vpn().count(), 1, "the old VPN paths ended");
+    let mut live = Vec::new();
+    while let Ok(event) = bmp_rx.try_recv() {
+        if let BmpEvent::RibInPostRouteMonitoring { update_pdu, .. } = event {
+            live.push(update_pdu);
+        }
+    }
+    assert!(!live.is_empty(), "the end of the old paths is reported");
+    assert_eq!(rows(live), [Some(0), Some(0)]);
+}
+
+/// The per-peer header has the time a route was received (RFC 7854 section
+/// 4.2), so a new table must not make an old route look new.
+#[test]
+fn post_rows_have_the_receive_time_of_their_route() {
+    let (mut manager, mut bmp_rx, peer) = post_dump_manager();
+    let address = Ipv4Addr::new(192, 0, 2, 1);
+    let age = std::time::Duration::from_secs(3600);
+    let received = Instant::now().checked_sub(age).expect("an hour of uptime");
+    let mut route = model_vpn_route(ModelFamily::VpnV4, address, 90, 1, 100, 1);
+    route.received_at = received;
+    let key = route.key();
+    manager.ribs.get_mut(&peer).unwrap().insert_vpn(route);
+    manager.emit_bmp_in_post_changes(peer, &[], &[key]);
+    let Ok(BmpEvent::RibInPostRouteMonitoring { timestamp, .. }) = bmp_rx.try_recv() else {
+        panic!("no live row");
+    };
+    let (messages, _) = drive_post_dump(&manager, &[peer.to_raw()]);
+    let row = messages
+        .iter()
+        .find(|message| message.update_pdu.len() > 40)
+        .expect("a table row");
+    for timestamp in [timestamp, row.timestamp] {
+        let shown = timestamp.elapsed().unwrap();
+        assert!(shown >= age && shown < age * 2, "shows an age of {shown:?}");
+    }
+}
+
+/// A live and a replayed unicast announcement both predate the send. The
+/// receive stamp is rounded down to the process's whole-second tick.
+#[test]
+fn post_unicast_rows_have_the_receive_time_of_their_route() {
+    let (mut manager, mut bmp_rx, peer) = post_dump_manager();
+    let address = Ipv4Addr::new(192, 0, 2, 1);
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 90, 0, 0), 24));
+    let route = model_unicast_route(prefix, address, 1, 100, 1);
+    let received = route.received_at;
+    manager.ribs.get_mut(&peer).unwrap().insert(route);
+    let before = SystemTime::now();
+    manager.emit_bmp_in_post_changes(peer, &[(prefix, 1)], &[]);
+    let Ok(BmpEvent::RibInPostRouteMonitoring { timestamp, .. }) = bmp_rx.try_recv() else {
+        panic!("no live row");
+    };
+    let (messages, _) = drive_post_dump(&manager, &[peer.to_raw()]);
+    let earliest = before - received.elapsed();
+    for stamp in [timestamp, messages[0].timestamp] {
+        assert!(
+            (earliest..before).contains(&stamp),
+            "receive time {stamp:?} outside {earliest:?}..{before:?}"
+        );
+    }
 }

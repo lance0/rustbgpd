@@ -14,6 +14,23 @@ use prometheus::{
     proto::MetricFamily,
 };
 
+/// BMP source-drop reasons written by the session and peer manager, reaped by
+/// `BgpMetrics::reap_non_rib_peer_series`.
+const BMP_SESSION_SOURCE_DROP_REASONS: [&str; 4] = [
+    "channel_full",
+    "channel_closed",
+    "state_query_timeout",
+    "no_stats_available",
+];
+
+/// BMP source-drop reasons written by the RIB post-policy Adj-RIB-In tap,
+/// reaped by `BgpMetrics::reap_rib_peer_series`.
+const BMP_RIB_SOURCE_DROP_REASONS: [&str; 3] = [
+    "batch_over_limit",
+    "rib_in_post_channel_full",
+    "rib_in_post_channel_closed",
+];
+
 /// Log lines dropped by the log writer. Process-wide like the log output
 /// itself: logging starts before any [`BgpMetrics`], and each registers it.
 pub(crate) static LOG_LINES_DROPPED: LazyLock<IntCounter> = LazyLock::new(|| {
@@ -336,6 +353,18 @@ where
     pub(crate) fn reap_peer_where(&self, peer: &str, label: &str, value: &str) -> usize {
         let matching = self.take_where(peer, label, value);
         self.reap_entries(&matching)
+    }
+
+    /// Reap one writer's reasons in a single pass over this peer's children.
+    fn reap_reasons(&self, peer: &str, reasons: &[&str]) {
+        let matching = self.take_by(peer, |child| {
+            child
+                .metric()
+                .get_label()
+                .iter()
+                .any(|label| label.name() == "reason" && reasons.contains(&label.value()))
+        });
+        self.reap_entries(&matching);
     }
 
     /// Remove `peer`'s series whose label tuples are in `identities`.
@@ -3996,7 +4025,9 @@ impl BgpMetrics {
         let bmp_source_drops = PeerCounterVec::new(
             Opts::new(
                 "bmp_source_drops_total",
-                "Per-peer BMP events or periodic reports dropped before BmpManager by reason (channel_full, channel_closed, state_query_timeout, no_stats_available)",
+                "Per-peer BMP events or periodic reports dropped before BmpManager by reason \
+                 (channel_full, channel_closed, state_query_timeout, no_stats_available, \
+                 batch_over_limit, rib_in_post_channel_full, rib_in_post_channel_closed)",
             ),
             &["peer", "reason"],
         )
@@ -4024,7 +4055,7 @@ impl BgpMetrics {
         let bmp_collector_drops = IntCounterVec::new(
             Opts::new(
                 "bmp_collector_drops_total",
-                "BMP per-collector failures by phase (fan_out, loc_rib_dump) and bounded channel/buffer/request/reply reason; fan_out channel failures automatically reset that collector generation",
+                "BMP per-collector failures by phase (fan_out, loc_rib_dump, rib_in_post_dump) and bounded channel/buffer/request/reply reason; fan_out channel failures automatically reset that collector generation",
             ),
             &["collector", "phase", "reason"],
         )
@@ -5497,7 +5528,9 @@ impl BgpMetrics {
             self.0
                 .policy_routes
                 .reap_peer_where(peer, "direction", "import");
-        self.0.bmp_source_drops.reap_peer(peer);
+        self.0
+            .bmp_source_drops
+            .reap_reasons(peer, &BMP_SESSION_SOURCE_DROP_REASONS);
         // Invalidate memoized policy-routes handles AFTER the removal:
         // every memo taken before this point (including one resolved
         // mid-reap, whose series the loop above may just have removed)
@@ -5524,7 +5557,7 @@ impl BgpMetrics {
     /// after the deletion in the RIB's order, so reaping these families
     /// cannot remove them.
     ///
-    /// Two families have a second writer. The session counts
+    /// BMP source drops have separate reasons per writer. The session counts
     /// `direction="import"` policy routes and the RIB `direction="export"`,
     /// so only the export series go here. The session seeds zero
     /// `bgp_exact_export_rejections_total` series and the RIB increments
@@ -5574,6 +5607,9 @@ impl BgpMetrics {
         inner.rib_stale_peer_down_ignored.reap_peer(peer);
         inner.rib_stale_session_message_ignored.reap_peer(peer);
         inner.exact_export_rejections.reap_peer(peer);
+        inner
+            .bmp_source_drops
+            .reap_reasons(peer, &BMP_RIB_SOURCE_DROP_REASONS);
     }
 
     /// Make every [`RibPeerSeries`] binding of this registry resolve its
@@ -5842,15 +5878,21 @@ impl BgpMetrics {
         let _ = self.0.session_established.with_label_values(&[peer]);
     }
 
-    /// Seed the per-peer BMP source-drop counters at 0 when a neighbor starts
-    /// on a daemon with BMP configured, so `BmpSourceDrops` sees the first drop.
+    /// Seed the session and peer-manager BMP source-drop counters at 0 when a
+    /// neighbor starts on a daemon with BMP configured, so `BmpSourceDrops`
+    /// sees the first drop. The RIB seeds its own reasons when its post-policy
+    /// context registers.
     pub fn seed_bmp_peer_source_drops(&self, peer: &str) {
-        for reason in [
-            "channel_full",
-            "channel_closed",
-            "state_query_timeout",
-            "no_stats_available",
-        ] {
+        for reason in BMP_SESSION_SOURCE_DROP_REASONS {
+            let _ = self.0.bmp_source_drops.with_label_values(&[peer, reason]);
+        }
+    }
+
+    /// Seed the RIB-owned BMP source-drop counters at 0 when a session's
+    /// post-policy Adj-RIB-In context registers, after any earlier deletion
+    /// of the label, so `BmpSourceDrops` sees the first drop.
+    pub fn seed_bmp_rib_source_drops(&self, peer: &str) {
+        for reason in BMP_RIB_SOURCE_DROP_REASONS {
             let _ = self.0.bmp_source_drops.with_label_values(&[peer, reason]);
         }
     }
@@ -9185,6 +9227,15 @@ impl BgpMetrics {
             ("loc_rib_dump", "channel_closed"),
             ("loc_rib_dump", "flush_timeout"),
             ("loc_rib_dump", "flush_closed"),
+            ("rib_in_post_dump", "live_buffer_full"),
+            ("rib_in_post_dump", "request_timeout"),
+            ("rib_in_post_dump", "request_closed"),
+            ("rib_in_post_dump", "reply_timeout"),
+            ("rib_in_post_dump", "reply_closed"),
+            ("rib_in_post_dump", "channel_timeout"),
+            ("rib_in_post_dump", "channel_closed"),
+            ("rib_in_post_dump", "flush_timeout"),
+            ("rib_in_post_dump", "flush_closed"),
         ] {
             let _ = self
                 .0
@@ -10283,6 +10334,38 @@ mod tests {
                 .count(),
             6
         );
+    }
+
+    #[test]
+    fn bmp_source_drops_survive_a_late_deletion_by_the_other_owner() {
+        let m = BgpMetrics::new();
+        let peer = "198.51.100.1";
+        let series =
+            |reason: &str| format!(r#"bmp_source_drops_total{{peer="{peer}",reason="{reason}"}}"#);
+        m.seed_bmp_peer_source_drops(peer);
+        m.seed_bmp_rib_source_drops(peer);
+        let initial = gather_text(&m);
+        for reason in [
+            "batch_over_limit",
+            "rib_in_post_channel_full",
+            "rib_in_post_channel_closed",
+        ] {
+            assert!(
+                initial.contains(&format!("{} 0", series(reason))),
+                "missing baseline for {reason}"
+            );
+        }
+        m.record_bmp_source_drop(peer, "channel_full");
+        m.reap_rib_peer_series(peer);
+        let session = gather_text(&m);
+        assert!(session.contains(&format!("{} 1", series("channel_full"))));
+        assert!(!session.contains(&series("batch_over_limit")));
+
+        m.record_bmp_source_drop(peer, "rib_in_post_channel_closed");
+        m.reap_non_rib_peer_series(peer);
+        let rib = gather_text(&m);
+        assert!(!rib.contains(&series("channel_full")));
+        assert!(rib.contains(&format!("{} 1", series("rib_in_post_channel_closed"))));
     }
 
     #[test]
@@ -13062,7 +13145,7 @@ mod tests {
         m.record_bmp_collector_drop("127.0.0.1:5000", "fan_out", "channel_full", 1);
         // A batched drop counts every message that was skipped, not just
         // one; `phase` is one of the documented values (fan_out,
-        // loc_rib_dump).
+        // loc_rib_dump, rib_in_post_dump).
         m.record_bmp_collector_drop("127.0.0.1:5000", "fan_out", "channel_full", 7);
 
         let fan_out =

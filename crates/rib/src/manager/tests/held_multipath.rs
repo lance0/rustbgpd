@@ -96,7 +96,7 @@ async fn the_fib_hears_that_a_hold_leaves_only_the_best_path() {
         (Some(SECOND), vec![first.clone()]),
         (Some(FIRST), vec![second.clone()]),
     ] {
-        let seen = hold_over_two_paths(lost).await;
+        let seen = Box::pin(hold_over_two_paths(lost)).await;
         let mut installed = Vec::new();
         for (step, (hops, woken)) in seen.iter().enumerate() {
             if *woken {

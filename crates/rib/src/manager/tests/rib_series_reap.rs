@@ -125,6 +125,8 @@ fn seed_session_and_peer_manager_series(metrics: &BgpMetrics, peer: &str) {
     metrics.initialize_update_malformed_series(peer);
     metrics.set_rfc8212_missing_policy(peer, false, false);
     metrics.record_policy_routes(peer, "inline", "import", "permit");
+    metrics.seed_bmp_peer_source_drops(peer);
+    metrics.record_bmp_source_drop(peer, "channel_full");
 }
 
 /// The census. A neighbor's RIB life writes its `peer`-labelled families:
@@ -183,6 +185,13 @@ fn the_rib_reap_covers_exactly_what_the_rib_writes() {
         peer_llgr_families: vec![],
         llgr_stale_time: 0,
     });
+    for reason in [
+        "batch_over_limit",
+        "rib_in_post_channel_full",
+        "rib_in_post_channel_closed",
+    ] {
+        metrics.record_bmp_source_drop(&label, reason);
+    }
     let written = series(&metrics, &label);
     manager.sweep_gr_stale(target);
     let written: BTreeSet<_> = written.union(&series(&metrics, &label)).cloned().collect();
@@ -205,6 +214,7 @@ fn the_rib_reap_covers_exactly_what_the_rib_writes() {
         "bgp_gr_active_peers",
         "bgp_gr_stale_routes",
         "bgp_gr_timer_expired_total",
+        "bmp_source_drops_total",
     ]);
     let written_families = families(&written);
     let missing: Vec<_> = driven.difference(&written_families).collect();
@@ -224,6 +234,52 @@ fn the_rib_reap_covers_exactly_what_the_rib_writes() {
         series(&metrics, &label),
         foreign,
         "the RIB reap removes what the RIB wrote and nothing else"
+    );
+}
+
+/// A replacement session's BMP post-policy context registration reseeds
+/// the RIB-owned source-drop baselines after an earlier deletion reaped them,
+/// without touching the session-owned baseline under the same label.
+#[test]
+fn bmp_registration_seeds_after_a_reap_between_staging_and_peer_up() {
+    let (_tx, rx) = mpsc::channel(1);
+    let (bmp_tx, _bmp_rx) = mpsc::channel(1);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone())
+        .with_bmp_in_post_tx(bmp_tx);
+    let target = peer_v4(TARGET);
+    let label = TARGET.to_string();
+    let reason = |value| format!("bmp_source_drops_total[peer={label},reason={value}]");
+    metrics.record_bmp_source_drop(&label, "batch_over_limit");
+    metrics.record_bmp_source_drop(&label, "channel_full");
+    manager.handle_update(RibUpdate::SetPeerBmpRibInPostContext {
+        peer: target,
+        session_id: 2,
+        connection_id: 2,
+        four_octet_as: true,
+        add_path_receive_families: vec![(Afi::Ipv4, Safi::Unicast)],
+    });
+    metrics.reap_rib_peer_series(&label);
+    assert!(!series(&metrics, &label).contains(&reason("batch_over_limit")));
+    let _outbound = peer_up(&mut manager, 2);
+    let registered = series(&metrics, &label);
+    for name in [
+        "batch_over_limit",
+        "rib_in_post_channel_full",
+        "rib_in_post_channel_closed",
+    ] {
+        assert!(
+            registered.contains(&reason(name)),
+            "missing reseeded {name}"
+        );
+    }
+    assert_eq!(
+        counter_metric_value(
+            &metrics,
+            "bmp_source_drops_total",
+            &[("peer", &label), ("reason", "channel_full")]
+        ),
+        1.0
     );
 }
 
@@ -365,7 +421,7 @@ fn the_rib_reap_list_is_the_families_the_rib_writes() {
         .flat_map(|(_, body)| fields_of(body))
         .filter(|field| peer_labelled.contains(field))
         .collect();
-    assert_eq!(written.len(), 24, "{written:?}");
+    assert_eq!(written.len(), 25, "{written:?}");
     assert_eq!(
         listed.difference(&written).collect::<Vec<_>>(),
         Vec::<&String>::new(),
