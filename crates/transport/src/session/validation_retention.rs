@@ -509,7 +509,7 @@ impl ValidationRetention {
     fn set_rule(
         &mut self,
         rule: RetentionRule,
-        established: bool,
+        may_have_input: bool,
     ) -> Result<(), RetentionOverflow> {
         if self.rule == rule {
             return Ok(());
@@ -522,7 +522,7 @@ impl ValidationRetention {
                 Coverage::Complete
                 | Coverage::Refilling
                 | Coverage::Partial(PrePolicyGap::LimitWithheld)
-                    if established && rule == RetentionRule::All =>
+                    if may_have_input && rule == RetentionRule::All =>
                 {
                     Coverage::Partial(PrePolicyGap::StartedLate)
                 }
@@ -2274,6 +2274,16 @@ impl PeerSession {
         }
     }
 
+    /// Only negotiated IPv4 or IPv6 unicast can have input that predates
+    /// retention. With neither, no refresh window can ever rebuild the store.
+    fn may_have_unicast_input(&self) -> bool {
+        self.fsm.state() == SessionState::Established
+            && self
+                .negotiated_families()
+                .iter()
+                .any(|family| matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)))
+    }
+
     /// Start, stop or switch retention. Starting mid-session cannot see routes
     /// already received: the store stays incomplete (Route Refresh fallback)
     /// until an RFC 7313 window has rebuilt every unicast family, or the
@@ -2290,16 +2300,16 @@ impl PeerSession {
         if leaves_all && self.revalidation_pending() {
             return;
         }
-        let established = self.fsm.state() == SessionState::Established;
         let Some(rule) = rule else {
             self.validation_retention = None;
             return;
         };
+        let may_have_input = self.may_have_unicast_input();
         let Some(store) = self.validation_retention.as_mut() else {
-            self.validation_retention = Some(ValidationRetention::new(rule, !established));
+            self.validation_retention = Some(ValidationRetention::new(rule, !may_have_input));
             return;
         };
-        if let Err(overflow) = store.set_rule(rule, established) {
+        if let Err(overflow) = store.set_rule(rule, may_have_input) {
             // Only the validation rule's store-wide bound can trip here.
             self.note_retention_overflow(Afi::Ipv4, &overflow);
         }
@@ -2327,7 +2337,7 @@ impl PeerSession {
             // setting start over.
             store.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         }
-        if !retain || self.fsm.state() != SessionState::Established {
+        if !retain || !self.may_have_unicast_input() {
             return;
         }
         let recovery = self.retention_recovery();

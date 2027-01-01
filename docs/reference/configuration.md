@@ -5200,8 +5200,11 @@ destination prefix's RPKI state and is not retained, so negotiated FlowSpec
 families keep Route Refresh. An import policy that starts depending on validation state
 during an established session falls back the same way until an enhanced Route
 Refresh (RFC 7313) has replayed every negotiated unicast family, or until the
-session resets. A peer whose import-policy Route Refresh failed and awaits retry also
-falls back, because its retained input predates the policy change.
+session resets. If the session negotiated no IPv4 or IPv6 unicast, there is
+nothing to rebuild. A VRP change still requests negotiated FlowSpec routes,
+but not unrelated families. A peer whose import-policy Route Refresh failed
+and awaits retry also falls back, because its retained input predates the
+policy change.
 
 While a peer is down, rustbgpd does not rerun import policy on its GR or
 LLGR routes, with or without this setting. Each keeps its last import
