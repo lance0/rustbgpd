@@ -129,7 +129,7 @@ fn raw_path_attribute(mut attrs: &[u8], type_code: u8) -> Option<&[u8]> {
 /// `local_asn_mode = "prepend-both"`, returning the original wire `AS_PATH`
 /// (if present) so RPKI/ASPA validation and `Route.received_as_path` retain
 /// the un-prepended neighbor path.
-fn prepend_local_asn_to_route_attrs(
+pub fn prepend_local_asn_to_route_attrs(
     route_attrs: &mut Vec<PathAttribute>,
     local_asn: u32,
 ) -> Option<AsPath> {
@@ -3941,13 +3941,10 @@ impl PeerSession {
         // inspection and replay, so import policy and RIB storage see
         // `[local_asn, ...]` while RPKI/ASPA validation and
         // `Route.received_as_path` keep the original wire path.
-        let inbound_local_asn_prepended = is_ebgp
-            && !self.config.route_server_client
-            && self.config.peer.local_asn != self.config.peer.global_asn
-            && self.config.peer.local_asn_mode == rustbgpd_fsm::LocalAsnMode::PrependBoth;
-        let wire_as_path_owned = inbound_local_asn_prepended.then(|| {
-            prepend_local_asn_to_route_attrs(&mut route_attrs, self.config.peer.local_asn)
-        });
+        let inbound_local_asn_prepend = self.inbound_local_asn_prepend(is_ebgp);
+        let inbound_local_asn_prepended = inbound_local_asn_prepend.is_some();
+        let wire_as_path_owned = inbound_local_asn_prepend
+            .map(|local_asn| prepend_local_asn_to_route_attrs(&mut route_attrs, local_asn));
         let otc_add = match otc_action {
             OtcIngressAction::Add(asn) => Some(asn),
             _ => None,

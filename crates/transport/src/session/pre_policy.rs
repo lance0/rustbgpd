@@ -208,6 +208,11 @@ pub struct PrePolicyPage {
     pub peer_group: Option<String>,
     /// What `next-hop self` resolves to in import policy.
     pub next_hop_self: PrePolicyNextHopSelf,
+    /// `local_asn` prepended to `AS_PATH` before import policy runs when the
+    /// session is eBGP (non-RS-client) with `local_asn_mode = "prepend-both"`.
+    /// `ListPrePolicyRoutes` leaves routes as received; `ComparePolicy`
+    /// applies this through the same helper as the live inbound path.
+    pub import_local_asn_prepend: Option<u32>,
     /// The installed import chain.
     pub chain: Option<Arc<CompiledChain>>,
 }
@@ -255,6 +260,16 @@ struct SharedInput {
 }
 
 impl PeerSession {
+    /// Local ASN prepended to inbound `AS_PATH` before import policy runs for
+    /// `local_asn_mode = "prepend-both"`.
+    pub(super) fn inbound_local_asn_prepend(&self, is_ebgp: bool) -> Option<u32> {
+        (is_ebgp
+            && !self.config.route_server_client
+            && self.config.peer.local_asn != self.config.peer.global_asn
+            && self.config.peer.local_asn_mode == rustbgpd_fsm::LocalAsnMode::PrependBoth)
+            .then_some(self.config.peer.local_asn)
+    }
+
     /// Answer [`PeerCommand::ListPrePolicyRoutes`]. Read-only, and bounded by
     /// [`PRE_POLICY_MAX_PAGE_SIZE`].
     pub(super) fn answer_pre_policy_routes(
@@ -265,6 +280,10 @@ impl PeerSession {
         reply: oneshot::Sender<PrePolicyPage>,
     ) {
         let established = self.fsm.state() == SessionState::Established;
+        let is_ebgp = self
+            .negotiated
+            .as_ref()
+            .is_some_and(|n| n.peer_asn != self.config.peer.local_asn);
         let aspa_context = self.aspa_context_id();
         let store = self
             .validation_retention
@@ -285,6 +304,9 @@ impl PeerSession {
             peer_asn: self.negotiated.as_ref().map(|n| n.peer_asn),
             peer_group: self.config.peer_group.clone(),
             next_hop_self: self.pre_policy_next_hop_self(),
+            import_local_asn_prepend: established
+                .then(|| self.inbound_local_asn_prepend(is_ebgp))
+                .flatten(),
             chain: self
                 .import_policy
                 .as_ref()

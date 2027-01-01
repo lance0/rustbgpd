@@ -66,6 +66,13 @@ const SHARED: &[Row] = &[
     ("llgr_stale_time", EBGP, "", "0", "100"),
     ("local_address", EBGP, "", "'10.255.0.1'", "'10.255.0.2'"),
     ("local_asn", EBGP, "", "65100", "65101"),
+    (
+        "local_asn_mode",
+        EBGP,
+        "local_asn = 65100",
+        "'replace'",
+        "'keep-global'",
+    ),
     ("local_ipv6_nexthop", EBGP, DUAL, "'2001:db8::1'", "'2001:db8::2'"),
     ("route_reflector_client", IBGP, "", "false", "true"),
     ("orr_vantage", IBGP, "route_reflector_client = true", "'192.0.2.1'", "'192.0.2.2'"),

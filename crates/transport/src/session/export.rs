@@ -401,10 +401,8 @@ impl SessionExportProfile {
         for segment in &cleaned.segments {
             match segment {
                 AsPathSegment::AsSequence(asns) => {
-                    if let Some(AsPathSegment::AsSequence(first)) = new_segments.first_mut()
-                        && first.len() + asns.len() <= 255
-                    {
-                        first.extend(asns);
+                    if let Some(AsPathSegment::AsSequence(last)) = new_segments.last_mut() {
+                        last.extend(asns);
                     } else {
                         new_segments.push(AsPathSegment::AsSequence(asns.clone()));
                     }
@@ -5018,5 +5016,141 @@ mod tests {
         assert!(uresults.iter().all(Result::is_ok));
         let (attr_cap, len_cap) = LAST_UNICAST_PROBE_CACHE_CAPACITIES.get();
         assert!(attr_cap >= 8 && len_cap >= 8);
+    }
+
+    fn export_profile_for_mode(
+        local_asn: u32,
+        global_asn: u32,
+        mode: LocalAsnMode,
+    ) -> SessionExportProfile {
+        let mut config = config_with_auth_secret("not-retained");
+        config.peer.local_asn = local_asn;
+        config.peer.global_asn = global_asn;
+        config.peer.local_asn_mode = mode;
+        config.peer.remote_asn = 65_200;
+        let mut profile = SessionExportProfile::initial(&config, None, true);
+        profile.is_ebgp = true;
+        profile.four_octet_as = true;
+        profile
+    }
+
+    fn encode_as_path_update_bytes(as_path: AsPath) -> Vec<u8> {
+        let announced = vec![Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        }];
+        let attrs = vec![
+            PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+            PathAttribute::AsPath(as_path),
+            PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1)),
+        ];
+        let msg = UpdateMessage::build(&announced, &[], &attrs, true, false, Ipv4UnicastMode::Body);
+        let mut bytes = bytes::BytesMut::new();
+        msg.encode(&mut bytes).unwrap();
+        bytes.to_vec()
+    }
+
+    fn decode_as_path_from_update(bytes: &[u8]) -> AsPath {
+        let mut buf = bytes::Bytes::copy_from_slice(bytes);
+        let hdr = rustbgpd_wire::BgpHeader::decode(&mut buf, rustbgpd_wire::MAX_MESSAGE_LEN)
+            .expect("valid BGP header");
+        let upd = UpdateMessage::decode(
+            &mut buf,
+            usize::from(hdr.length) - rustbgpd_wire::constants::HEADER_LEN,
+        )
+        .expect("valid UPDATE");
+        let parsed = upd.parse(true, false, &[]).expect("parse UPDATE");
+        parsed
+            .attributes
+            .into_iter()
+            .find_map(|attr| match attr {
+                PathAttribute::AsPath(p) => Some(p),
+                _ => None,
+            })
+            .expect("AS_PATH present")
+    }
+
+    #[test]
+    fn prepend_outbound_as_path_preserves_order_for_255_plus_trailing_sequence() {
+        let profile = export_profile_for_mode(65_100, 65_001, LocalAsnMode::KeepGlobal);
+        let first_seq: Vec<u32> = (1..=255).collect();
+        let input = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(first_seq.clone()),
+                AsPathSegment::AsSequence(vec![2_000]),
+            ],
+        };
+        let out = profile.prepend_outbound_as_path(&input);
+        let decoded = decode_as_path_from_update(&encode_as_path_update_bytes(out));
+
+        let mut expected = vec![65_100, 65_001];
+        expected.extend_from_slice(&first_seq);
+        expected.push(2_000);
+        let actual: Vec<u32> = decoded.asns().collect();
+        assert_eq!(actual, expected);
+        assert_eq!(decoded.origin_asn(), Some(2_000));
+    }
+
+    #[test]
+    fn prepend_outbound_as_path_preserves_order_for_254_plus_trailing_with_two_prepends() {
+        let profile = export_profile_for_mode(65_100, 65_001, LocalAsnMode::PrependBoth);
+        let first_seq: Vec<u32> = (1..=254).collect();
+        let input = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(first_seq.clone()),
+                AsPathSegment::AsSequence(vec![2_000]),
+            ],
+        };
+        let out = profile.prepend_outbound_as_path(&input);
+        let decoded = decode_as_path_from_update(&encode_as_path_update_bytes(out));
+
+        let mut expected = vec![65_100, 65_001];
+        expected.extend_from_slice(&first_seq);
+        expected.push(2_000);
+        let actual: Vec<u32> = decoded.asns().collect();
+        assert_eq!(actual, expected);
+        assert_eq!(decoded.origin_asn(), Some(2_000));
+
+        // Also ensure an AS_SEQUENCE after an AS_SET is never merged before the set.
+        let with_set = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(vec![100]),
+                AsPathSegment::AsSet(vec![200, 300]),
+                AsPathSegment::AsSequence(vec![400]),
+            ],
+        };
+        let out_with_set = profile.prepend_outbound_as_path(&with_set);
+        assert_eq!(
+            out_with_set.segments,
+            vec![
+                AsPathSegment::AsSequence(vec![65_100, 65_001, 100]),
+                AsPathSegment::AsSet(vec![200, 300]),
+                AsPathSegment::AsSequence(vec![400]),
+            ]
+        );
+    }
+
+    #[test]
+    fn prepend_outbound_as_path_replace_matches_main_wire_bytes_for_long_two_sequences() {
+        let profile = export_profile_for_mode(65_100, 65_001, LocalAsnMode::Replace);
+        let first_seq: Vec<u32> = (1..=255).collect();
+        let input = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(first_seq.clone()),
+                AsPathSegment::AsSequence(vec![2_000]),
+            ],
+        };
+        let out = profile.prepend_outbound_as_path(&input);
+        let actual_wire = encode_as_path_update_bytes(out);
+
+        // On main, replace unconditionally extended the first AS_SEQUENCE and
+        // let encode_as_path split into 255-ASN wire segments.
+        let mut main_seq = vec![65_100];
+        main_seq.extend_from_slice(&first_seq);
+        main_seq.push(2_000);
+        let main_wire = encode_as_path_update_bytes(AsPath {
+            segments: vec![AsPathSegment::AsSequence(main_seq)],
+        });
+        assert_eq!(actual_wire, main_wire);
     }
 }
