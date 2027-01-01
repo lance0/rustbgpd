@@ -44,16 +44,11 @@ async fn hold_over_two_paths(lost: Option<Ipv4Addr>) -> Vec<(Vec<String>, bool)>
         .with_eager_dataplane_prefix_index();
     super::distribution_window::untimed_window(&mut manager);
     let mut fib = manager.fib_candidate_changes_tx.subscribe();
-    let mut events = manager.route_events_tx.subscribe();
     let actor = tokio::spawn(manager.run());
     let mut seen = Vec::new();
     let mut look = async |tx: &mpsc::Sender<RibUpdate>| {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let mut woken = fib.has_changed().unwrap();
-        fib.borrow_and_update();
-        while events.try_recv().is_ok() {
-            woken = true;
-        }
+        let woken = !fib_candidate_changes(&mut fib).is_empty();
         seen.push((hops(tx).await, woken));
     };
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);

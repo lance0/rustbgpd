@@ -5,6 +5,7 @@
 //! allocation, and the API projects only the rows it returns to protobuf.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::ops::{Deref, DerefMut, Index};
@@ -507,6 +508,72 @@ impl FibStatusRows {
         }
         builder.finish()
     }
+
+    /// Patch installed-only rows from a clean full publication.
+    ///
+    /// `changes` maps route identity `(table_id, metric, prefix address,
+    /// prefix length)` to its new installed row (`Some`) or its removal
+    /// (`None`). Leading rejections are kept unchanged. The remaining
+    /// rows must be installed and sorted in `FibRouteKey` order. Untargeted rows keep their existing spans and row
+    /// allocations. Returns `None` when the patch cannot be applied
+    /// safely, so the caller can fall back to a full pass.
+    #[must_use]
+    pub fn patch_installed(
+        &self,
+        changes: &BTreeMap<(u32, u32, IpAddr, u8), Option<FibRuntimeStatus>>,
+    ) -> Option<Self> {
+        if changes.is_empty() {
+            return Some(self.clone());
+        }
+        let mut builder = FibStatusRowsBuilder::new();
+        let mut cursor = 0;
+        for row in self
+            .iter()
+            .take_while(|row| row.state == FibRuntimeState::Rejected)
+        {
+            if changes.contains_key(&status_key(row)) {
+                return None;
+            }
+            cursor += 1;
+        }
+        builder.add_reuse_range(self, 0, cursor);
+        for (key, change) in changes {
+            let (index, found) = self.find_key(*key, cursor);
+            if index > cursor {
+                builder.add_reuse_range(self, cursor, index - cursor);
+            }
+            if found && self.get(index)?.state != FibRuntimeState::Installed {
+                return None;
+            }
+            match change {
+                Some(row) if row.state == FibRuntimeState::Installed && status_key(row) == *key => {
+                    builder.push_new(row.clone());
+                }
+                None if found => {}
+                _ => return None,
+            }
+            cursor = index + usize::from(found);
+        }
+        if cursor < self.len {
+            builder.add_reuse_range(self, cursor, self.len - cursor);
+        }
+        Some(builder.finish())
+    }
+
+    fn find_key(&self, key: (u32, u32, IpAddr, u8), lower: usize) -> (usize, bool) {
+        let mut lo = lower;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let row = self.get(mid).expect("midpoint lies in publication");
+            match status_key(row).cmp(&key) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return (mid, true),
+            }
+        }
+        (lo, false)
+    }
 }
 
 impl PartialEq for FibStatusRows {
@@ -574,6 +641,8 @@ impl<'a> Iterator for FibStatusRowsIter<'a> {
 
 impl ExactSizeIterator for FibStatusRowsIter<'_> {}
 
+// Key ordering mirrors `FibRouteKey` in `src/fib.rs`: table id, metric,
+// address (all IPv4 before IPv6, octet order), then prefix length.
 fn status_key(row: &FibRuntimeStatus) -> (u32, u32, IpAddr, u8) {
     let addr = match row.prefix {
         Prefix::V4(prefix) => IpAddr::V4(prefix.addr),
@@ -1132,5 +1201,254 @@ mod tests {
         assert_eq!(next[0], second);
         assert_eq!(next[1], third);
         assert_eq!(next[2], first);
+    }
+
+    #[test]
+    fn status_key_order_matches_fib_route_key_order() {
+        let value = installed_value(1);
+        let prefixes = [
+            Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+                std::net::Ipv4Addr::new(10, 0, 0, 0),
+                8,
+            )),
+            Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+                std::net::Ipv4Addr::new(10, 0, 0, 0),
+                16,
+            )),
+            Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+                std::net::Ipv4Addr::new(10, 0, 0, 1),
+                32,
+            )),
+            Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+                std::net::Ipv4Addr::new(192, 0, 2, 0),
+                24,
+            )),
+            Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                "2001:db8::".parse::<std::net::Ipv6Addr>().unwrap(),
+                32,
+            )),
+            Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                "2001:db8::".parse::<std::net::Ipv6Addr>().unwrap(),
+                128,
+            )),
+            Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap(),
+                128,
+            )),
+        ];
+        let mut by_prefix = prefixes;
+        by_prefix.sort();
+        assert_eq!(by_prefix, prefixes);
+        let mut rows: Vec<_> = prefixes
+            .iter()
+            .map(|prefix| FibRuntimeStatus::with_shared_value(*prefix, Arc::clone(&value)))
+            .collect();
+        rows.sort_by_key(status_key);
+        let ordered: Vec<Prefix> = rows.iter().map(|row| row.prefix).collect();
+        assert_eq!(ordered, prefixes);
+    }
+
+    #[test]
+    fn patch_installed_updates_front_middle_and_end_rows() {
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        let count = 600usize;
+        let value = installed_value(1);
+        let changed_value = installed_value(2);
+        let prefixes: Vec<Prefix> = (0..count)
+            .map(|index| installed_prefix(base + u32::try_from(index * 2).unwrap()))
+            .collect();
+        let previous = FibStatusRows::from(
+            prefixes
+                .iter()
+                .map(|prefix| FibRuntimeStatus::with_shared_value(*prefix, Arc::clone(&value)))
+                .collect::<Vec<_>>(),
+        );
+        let pinned = previous.clone();
+        let pinned_rows: Vec<FibRuntimeStatus> = previous.iter().cloned().collect();
+        for position in [0usize, count / 2, count - 1] {
+            let key = status_key(&previous[position]);
+            let replacement =
+                FibRuntimeStatus::with_shared_value(prefixes[position], Arc::clone(&changed_value));
+            let mut changes = BTreeMap::new();
+            changes.insert(key, Some(replacement.clone()));
+            let replaced = previous.patch_installed(&changes).expect("replace applies");
+            assert_eq!(replaced.len(), count);
+            assert_eq!(replaced[position], replacement);
+            assert!(replaced.iter().enumerate().all(|(index, row)| {
+                if index == position {
+                    row == &replacement
+                } else {
+                    row == &pinned_rows[index]
+                }
+            }));
+            assert!(replaced.spans.iter().any(|span| {
+                previous
+                    .spans
+                    .iter()
+                    .any(|old| Arc::ptr_eq(&span.rows, &old.rows))
+            }));
+
+            let mut remove = BTreeMap::new();
+            remove.insert(key, None);
+            let removed = previous.patch_installed(&remove).expect("removal applies");
+            assert_eq!(removed.len(), count - 1);
+            assert!(removed.iter().enumerate().all(|(index, row)| {
+                let old_index = if index < position { index } else { index + 1 };
+                row == &pinned_rows[old_index]
+            }));
+
+            let insert_addr = if position == 0 {
+                base - 1
+            } else {
+                base + u32::try_from(position * 2 - 1).unwrap()
+            };
+            let inserted = installed_row(insert_addr, &value);
+            let mut insert = BTreeMap::new();
+            insert.insert(status_key(&inserted), Some(inserted.clone()));
+            let added = previous
+                .patch_installed(&insert)
+                .expect("insertion applies");
+            assert_eq!(added.len(), count + 1);
+            assert_eq!(added[position], inserted);
+            assert!(added.iter().enumerate().all(|(index, row)| {
+                let expected = match index.cmp(&position) {
+                    Ordering::Equal => &inserted,
+                    Ordering::Less => &pinned_rows[index],
+                    Ordering::Greater => &pinned_rows[index - 1],
+                };
+                row == expected
+            }));
+        }
+        assert_eq!(pinned.len(), count);
+        assert_eq!(pinned.iter().count(), count);
+        assert!(
+            pinned
+                .iter()
+                .zip(pinned_rows.iter())
+                .all(|(row, expected)| row == expected)
+        );
+    }
+
+    #[test]
+    fn patch_installed_merges_changes_in_key_order() {
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        let value = installed_value(1);
+        let changed_value = installed_value(2);
+        let prefixes = [base, base + 4, base + 8].map(installed_prefix);
+        let previous = FibStatusRows::from(
+            prefixes
+                .iter()
+                .map(|prefix| FibRuntimeStatus::with_shared_value(*prefix, Arc::clone(&value)))
+                .collect::<Vec<_>>(),
+        );
+        let first_new = installed_row(base + 1, &value);
+        let second_new = installed_row(base + 2, &value);
+        let replacement = FibRuntimeStatus::with_shared_value(
+            installed_prefix(base + 4),
+            Arc::clone(&changed_value),
+        );
+        let mut changes = BTreeMap::new();
+        changes.insert(status_key(&first_new), Some(first_new.clone()));
+        changes.insert(status_key(&second_new), Some(second_new.clone()));
+        changes.insert(status_key(&replacement), Some(replacement.clone()));
+        changes.insert(status_key(&previous[2]), None);
+        let patched = previous
+            .patch_installed(&changes)
+            .expect("combined patch applies");
+        let expected = [previous[0].clone(), first_new, second_new, replacement];
+        assert_eq!(patched.len(), expected.len());
+        assert!(
+            patched
+                .iter()
+                .zip(expected.iter())
+                .all(|(actual, expected)| actual == expected)
+        );
+        assert_eq!(previous.len(), 3);
+        assert_eq!(previous[1], installed_row(base + 4, &value));
+        assert_eq!(previous[2], installed_row(base + 8, &value));
+    }
+
+    #[test]
+    fn patch_installed_rejects_changes_it_cannot_apply_safely() {
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        let value = installed_value(1);
+        let previous = FibStatusRows::from(vec![
+            installed_row(base, &value),
+            installed_row(base + 1, &value),
+        ]);
+        let mut changes = BTreeMap::new();
+        changes.insert(status_key(&installed_row(base + 2, &value)), None);
+        assert!(previous.patch_installed(&changes).is_none());
+
+        changes.clear();
+        changes.insert(
+            status_key(&installed_row(base, &value)),
+            Some(installed_row(base + 1, &value)),
+        );
+        assert!(previous.patch_installed(&changes).is_none());
+
+        let mut rejected_value = (*value).clone();
+        rejected_value.state = FibRuntimeState::Rejected;
+        let rejected = FibRuntimeStatus::new(installed_prefix(base), rejected_value);
+        changes.clear();
+        changes.insert(status_key(&rejected), Some(rejected));
+        assert!(previous.patch_installed(&changes).is_none());
+
+        let mut non_installed_value = (*value).clone();
+        non_installed_value.state = FibRuntimeState::Rejected;
+        let non_installed = FibStatusRows::from(vec![FibRuntimeStatus::new(
+            installed_prefix(base),
+            non_installed_value,
+        )]);
+        changes.clear();
+        changes.insert(status_key(&installed_row(base, &value)), None);
+        assert!(non_installed.patch_installed(&changes).is_none());
+    }
+
+    #[test]
+    fn patch_installed_work_stays_bounded_on_large_publications() {
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        let value = installed_value(1);
+        let changed_value = installed_value(2);
+        let mut copied_counts = Vec::new();
+        for count in [10_000usize, 40_000] {
+            let previous = FibStatusRows::from(
+                (0..count)
+                    .map(|index| installed_row(base + u32::try_from(index * 2).unwrap(), &value))
+                    .collect::<Vec<_>>(),
+            );
+            let pinned = previous.clone();
+            let mid = count / 2;
+            let front = installed_row(base - 1, &value);
+            let replacement = installed_row(base + u32::try_from(mid * 2).unwrap(), &changed_value);
+            let end_key = (
+                1000u32,
+                200u32,
+                IpAddr::V4(std::net::Ipv4Addr::from(
+                    base + u32::try_from((count - 1) * 2).unwrap(),
+                )),
+                32u8,
+            );
+            let mut changes = BTreeMap::new();
+            changes.insert(status_key(&front), Some(front.clone()));
+            changes.insert(status_key(&replacement), Some(replacement.clone()));
+            changes.insert(end_key, None);
+            reset_retained_rows();
+            let patched = previous
+                .patch_installed(&changes)
+                .expect("large patch applies");
+            let copied = retained_rows();
+            assert_eq!(patched.len(), count);
+            assert_eq!(patched[0], front);
+            assert_eq!(patched[mid + 1], replacement);
+            assert_eq!(patched.iter().count(), count);
+            assert_eq!(copied, 2, "{count} rows patch copied {copied} rows");
+            assert_eq!(pinned.len(), count);
+            assert_eq!(pinned[0], previous[0]);
+            assert_eq!(pinned[mid], previous[mid]);
+            assert_eq!(pinned[count - 1], previous[count - 1]);
+            copied_counts.push(copied);
+        }
+        assert_eq!(copied_counts[0], copied_counts[1]);
     }
 }

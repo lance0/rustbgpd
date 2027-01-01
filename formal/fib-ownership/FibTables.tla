@@ -17,6 +17,10 @@ Seen(name) ==
     \/ name \in TLCGet(1)
     \/ TLCSet(1, TLCGet(1) \cup {name}) /\ PrintT("REACHED " \o name)
 
+\* The guarded per-key delta path exists only in runs that include kernel
+\* notification stream events. Other configurations keep the full-pass model.
+DeltaOn == "stream" \in Events
+
 Tables == {1, 2}
 Hops == {1, 2}
 \* A table's entry in a configuration: absent, one of two signatures that
@@ -170,6 +174,11 @@ Fresh ==
     [kern |-> [t \in Tables |-> <<>>],
      want |-> 0,                    \* next hop of the best route, 0 for none
      file |-> [NoTables EXCEPT ![1] = "one"],
+     base |-> FALSE,                \* a complete ownership dump is the baseline
+     cont |-> "ok",                 \* kernel notification continuity proof
+     dirty |-> {},                  \* keys changed since the complete dump
+     needFull |-> FALSE,            \* delta refused; a full pass must recover
+     delta |-> 0,                   \* table of the current delta pass, 0 for full
      disk |-> [own |-> Nothing, fly |-> Nothing, tables |-> NoTables,
                trans |-> NoTables, empty |-> FALSE],
      run |-> NoTables, trans |-> NoTables, empty |-> FALSE,
@@ -217,6 +226,7 @@ Loaded(x) ==
         recover == x.file = NoTables
     IN [x EXCEPT !.own = own, !.fly = fly, !.trans = trans, !.empty = FALSE, !.run = x.file,
                  !.recover = recover,
+                 !.base = FALSE, !.cont = "ok", !.dirty = {}, !.needFull = FALSE, !.delta = 0,
                  !.phase = IF recover /\ own = Nothing /\ fly = Nothing THEN "gone" ELSE "idle",
                  !.stale = TRUE, !.lost = @ \cup (x.off \ keep), !.off = {}]
 Start ==
@@ -230,6 +240,7 @@ Ended(x) ==
               !.stale = FALSE, !.show = {}, !.hide = {}, !.clean = FALSE, !.recover = FALSE,
               !.own = Nothing, !.fly = Nothing, !.run = NoTables, !.trans = NoTables,
               !.empty = FALSE, !.gap = {},
+              !.base = FALSE, !.cont = "ok", !.dirty = {}, !.needFull = FALSE, !.delta = 0,
               !.guess = [t \in Tables |-> IF x.phase \in {"apply", "drain"}
                     THEN @[t] \cup ({x.disk.own[t], x.disk.fly[t]} \ ({0} \cup x.sent[t])) ELSE @[t]]]
 Crash == Up(s) /\ Event("crash") /\ s' = Ended(s) /\ Seen("Crash")
@@ -237,16 +248,26 @@ Crash == Up(s) /\ Event("crash") /\ s' = Ended(s) /\ Seen("Crash")
 ---------------------------------------------------------------------------
 \* One reconcile pass: plan and dump, one request at a time, save.
 
+\* Kernel notification continuity: a gap, overrun, alias or drift in the
+\* stream proves nothing about keys whose notification was lost. Delta runs
+\* only while the proof is intact and a complete dump is the baseline.
+ContinuityOK(x) == x.cont = "ok" \/ ~Rule("skip-continuity")
+DeltaEligible(x) ==
+    DeltaOn /\ x.base /\ ~x.needFull /\ x.dirty # {} /\ ContinuityOK(x)
+
 BeginPass ==
     /\ s.phase = "idle" /\ s.stale /\ ~s.stop /\ s.cmd = <<>>
+    /\ ~DeltaEligible(s)
     /\ s' = [s EXCEPT !.phase = "dump"] /\ left' = left
+    /\ Seen(IF s.needFull \/ ~ContinuityOK(s) THEN "RecoverFull" ELSE "BeginPass")
 
 \* The route query or the dump failed: nothing changes, the next tick retries.
 \* A table change goes back to the set before it.
 NoDump ==
     /\ s.phase = "dump" /\ ~s.stop /\ Event("no-dump")
     /\ s' = [s EXCEPT !.phase = "apply", !.stale = TRUE, !.hide = Tables, !.show = {},
-                      !.cmd = IF @ = <<>> THEN @ ELSE [@ EXCEPT !.reached = FALSE]]
+                      !.cmd = IF @ = <<>> THEN @ ELSE [@ EXCEPT !.reached = FALSE],
+                      !.base = FALSE, !.needFull = TRUE, !.delta = 0]
     /\ Seen("NoDump")
 
 \* The dump, the diff and the write before the first request. "defer": routes
@@ -263,7 +284,13 @@ Planned(x, first, defer, saved) ==
                  IN one(one(known, 1), 2)
         written == IF Rule("save-before-install") /\ \E t \in Tables : Installs(ops[t])
                    THEN Save(ahead).disk ELSE x.disk
+        complete == first = Whole(x) /\ dump = Whole(x) /\ held = {}
     IN [known EXCEPT
+            !.base = complete,
+            !.cont = IF complete THEN "ok" ELSE x.cont,
+            !.dirty = IF complete THEN {} ELSE x.dirty,
+            !.needFull = IF complete THEN FALSE ELSE x.needFull,
+            !.delta = 0,
             !.own = [t \in Tables |-> IF t \in gone THEN 0 ELSE own[t]],
             !.disk = written, !.ops = ops, !.phase = "apply", !.moved = Hidden(x, dump),
             !.stale = held # {} \/ first # Whole(x),
@@ -281,6 +308,42 @@ Plan ==
         /\ s' = Planned(s, dump, defer, saved)
         /\ Seen(IF dump # Whole(s) THEN "Skip" ELSE IF defer THEN "Defer"
                 ELSE IF ~saved THEN "NoSave" ELSE "Plan")
+
+\* The guarded per-key delta path. Before an add, replace or remove, the
+\* complete baseline plus notification history for the touched key must equal its receipt or prove it absent;
+\* any foreign row, alias or drifted row invalidates to a full pass. The
+\* receipt ahead keeps both the previous value and the attempted target, and
+\* is saved before the install. Only the touched key leaves dirty.
+DeltaSafe(x, t) ==
+    LET expected == IF x.own[t] = 0 THEN <<>> ELSE <<Mine(x.own[t])>>
+    IN x.kern[t] = expected
+AllSafe(x) == \A t \in x.dirty : DeltaSafe(x, t)
+DeltaOp(x, t) ==
+    LET own == x.own[t]  want == Want(x, t)
+    IN IF own = want THEN <<>>
+       ELSE IF own = 0 THEN <<"add", want>>
+       ELSE IF want = 0 THEN <<"remove", own>>
+       ELSE <<"replace", want>>
+DeltaPlan ==
+    /\ UNCHANGED left
+    /\ s.phase = "idle" /\ ~s.stop /\ s.cmd = <<>> /\ ~s.recover /\ s.ops = Idle
+    /\ DeltaEligible(s) /\ AllSafe(s)
+    /\ \E t \in s.dirty :
+        LET op == DeltaOp(s, t)
+            cleared == [s EXCEPT !.fly[t] = 0]
+            ahead == IF Installs(op) THEN Ahead(cleared, t, op[2]) ELSE cleared
+        IN s' = [cleared EXCEPT
+                    !.delta = t, !.dirty = s.dirty \ {t}, !.phase = "apply",
+                    !.ops = [u \in Tables |-> IF u = t THEN op ELSE <<>>],
+                    !.disk = IF Installs(op) THEN Save(ahead).disk ELSE s.disk,
+                    !.gap = s.gap \ {t}, !.moved = {}, !.hide = {}]
+    /\ Seen("Delta")
+DeltaInvalidate ==
+    /\ UNCHANGED left
+    /\ s.phase = "idle" /\ ~s.stop /\ s.cmd = <<>> /\ ~s.recover
+    /\ DeltaEligible(s) /\ ~AllSafe(s)
+    /\ s' = [s EXCEPT !.needFull = TRUE, !.stale = TRUE, !.delta = 0]
+    /\ Seen("Invalidate")
 
 \* Ghosts of a request that reaches the kernel. Another program's row may go
 \* if it changed since the dump, or if it equals a row the daemon asked for.
@@ -319,8 +382,20 @@ Apply ==
     /\ \E t \in Tables, answer \in {"ok", "refused", "lost", "unsent"} :
         /\ s.ops[t] # <<>>
         /\ Fault(IF answer = "refused" THEN "refused" ELSE "lost", answer # "ok")
-        /\ s' = [Request(t, answer) EXCEPT !.clean = @ /\ answer = "ok"]
+        /\ s' = LET r == [Request(t, answer) EXCEPT !.clean = @ /\ answer = "ok"]
+                    failed == answer # "ok" \/ ~Kernel(s.kern[t], s.ops[t]).ok
+                \* A failed full pass cannot arm the next delta. Request already
+                \* stops all batches on an unknown reply, but a refusal leaves
+                \* other full-pass and drain requests pending.
+                IN IF ~DeltaOn \/ ~failed THEN r
+                   ELSE IF s.delta # 0
+                   THEN [r EXCEPT !.needFull = TRUE, !.stale = TRUE,
+                                !.hide = r.hide \cup {t}, !.ops = Idle, !.busy = FALSE]
+                   ELSE [r EXCEPT !.base = FALSE]
         /\ Seen(IF answer = "ok" THEN s.ops[t][1] ELSE answer)
+        /\ IF answer = "refused" /\ s'.ops # Idle
+           THEN Seen(IF s.phase = "drain" THEN "DrainContinues" ELSE "FullContinues")
+           ELSE TRUE
 
 \* The pass is over: save what is really owned, publish the status, and settle
 \* a table change.
@@ -332,7 +407,7 @@ Settled(x, saved) ==
     IN [kept EXCEPT !.show = Shown(x), !.hide = {}, !.phase = "idle"]
 Orphan(x) == \E t \in Tables : Outstanding(x, t) /\ ~Covers(x.run[t])
 EndPass ==
-    /\ s.phase = "apply" /\ s.ops = Idle /\ s.cmd = <<>>
+    /\ s.phase = "apply" /\ s.ops = Idle /\ s.cmd = <<>> /\ s.delta = 0
     /\ \E saved \in BOOLEAN :
         /\ Fault("no-save", ~saved)
         /\ s' = LET x == Settled(s, saved \/ ~Rule("drop-unsent"))
@@ -341,6 +416,24 @@ EndPass ==
                    THEN [Save([x EXCEPT !.trans = NoTables, !.empty = FALSE]) EXCEPT !.phase = "gone"]
                    ELSE x
     /\ Seen("EndPass")
+
+\* Finish one delta key. A clean outcome advances only that key's cursor in
+\* dirty and updates its status. An unknown reply or refused install has set
+\* needFull, stops the delta path and hands every key to a full pass.
+DeltaEnd ==
+    /\ s.phase = "apply" /\ s.ops = Idle /\ s.cmd = <<>> /\ s.delta # 0
+    /\ \E saved \in BOOLEAN :
+        LET t == s.delta
+            x == Settled(s, saved)
+            done == ~s.needFull
+            nextDirty == s.dirty
+            nextShow == IF done /\ ~(t \in s.hide) /\ x.own[t] # 0 /\ Want(s, t) # 0
+                        THEN s.show \cup {t} ELSE s.show \ {t}
+            nextStale == IF done THEN (nextDirty # {} \/ ~ContinuityOK(x)) ELSE TRUE
+        IN /\ Fault("no-save", ~saved)
+           /\ s' = [x EXCEPT !.dirty = nextDirty, !.delta = 0,
+                              !.show = nextShow, !.stale = nextStale, !.hide = {}]
+           /\ Seen("DeltaEnd")
 
 ---------------------------------------------------------------------------
 \* Table changes: a transaction over the API publishes the file afterward, a
@@ -446,7 +539,8 @@ Draining(x, first, never) ==
     IN [x EXCEPT !.own = [t \in Tables |-> IF missing(t) /\ ~kept(t) THEN 0 ELSE own[t]],
                  !.fly = [t \in Tables |-> IF kept(t) THEN @[t] ELSE 0],
                  !.clean = @ /\ ~(never /\ \E t \in Tables : missing(t)),
-                 !.ops = [t \in Tables |-> op(t)], !.phase = "drain", !.moved = Hidden(x, dump)]
+                 !.ops = [t \in Tables |-> op(t)], !.phase = "drain", !.moved = Hidden(x, dump),
+                 !.delta = 0]
 Drain ==
     /\ s.phase = "idle" /\ s.stop
     /\ \/ /\ s.busy /\ left' = left
@@ -471,7 +565,10 @@ Stopped ==
 
 Route ==
     /\ Event("route")
-    /\ \E hop \in Hops \cup {0} : hop # s.want /\ s' = Stale([s EXCEPT !.want = hop])
+    /\ \E hop \in Hops \cup {0} :
+        /\ hop # s.want
+        /\ s' = Stale([s EXCEPT !.want = hop,
+                                !.dirty = IF DeltaOn THEN s.dirty \cup Tables ELSE s.dirty])
     /\ Seen("Route")
 
 \* Another program adds a row beside the others, replaces the first one, or
@@ -479,7 +576,9 @@ Route ==
 Other ==
     /\ Event("other")
     /\ \E t \in Tables :
-        LET write(rows) == Stale([s EXCEPT !.kern[t] = rows, !.moved = @ \cup {t}, !.clean = FALSE])
+        LET write(rows) == Stale([s EXCEPT !.kern[t] = rows, !.moved = @ \cup {t},
+                                           !.clean = FALSE,
+                                           !.dirty = IF DeltaOn THEN s.dirty \cup {t} ELSE s.dirty])
             \* While a reply is missing, a row equal to either value is
             \* taken for ours.
             guess(row) == s.disk.fly[t] # 0 /\ row.kind = "bgp" /\ row.hop \in {s.disk.own[t], s.disk.fly[t]}
@@ -495,8 +594,17 @@ Other ==
            \/ \E i \in DOMAIN old : s' = write(Without(old, i))
     /\ Seen("Other")
 
-Work == Start \/ BeginPass \/ Plan \/ Apply \/ EndPass \/ Reload \/ EndChange \/ Publish \/ Drain \/ Stopped
-Next == Work \/ Crash \/ NoDump \/ Change \/ Edit \/ Stop \/ Route \/ Other
+\* Kernel route notification stream faults. A fault breaks the continuity proof
+\* and drops one pending key notification, so the dirty set may be incomplete.
+Continuity ==
+    /\ Up(s) /\ "stream" \in Events /\ Event("stream")
+    /\ \E fault \in {"gap", "overrun", "alias", "drift"}, u \in s.dirty \cup {0} :
+        /\ Seen("Stream-" \o fault)
+        /\ s' = [s EXCEPT !.cont = fault, !.stale = TRUE,
+                           !.dirty = IF u = 0 THEN s.dirty ELSE s.dirty \ {u}]
+
+Work == Start \/ BeginPass \/ Plan \/ Apply \/ EndPass \/ DeltaPlan \/ DeltaInvalidate \/ DeltaEnd \/ Reload \/ EndChange \/ Publish \/ Drain \/ Stopped
+Next == Work \/ Crash \/ NoDump \/ Change \/ Edit \/ Stop \/ Route \/ Other \/ Continuity
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
 
 ---------------------------------------------------------------------------

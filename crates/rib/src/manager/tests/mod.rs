@@ -1691,6 +1691,21 @@ fn drain_route_chunks(manager: &mut RibManager) {
     while manager.process_next_route_chunk() {}
 }
 
+/// Drain pending FIB candidate signals from a broadcast receiver.
+fn fib_candidate_changes(rx: &mut broadcast::Receiver<Option<Prefix>>) -> Vec<Option<Prefix>> {
+    let mut changes = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(change) => changes.push(change),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => changes.push(None),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                break;
+            }
+        }
+    }
+    changes
+}
+
 /// Finish any source-loss publication before the next simulated lifecycle event.
 fn drain_source_departure(manager: &mut RibManager) {
     while manager.source_departure.is_some() {
