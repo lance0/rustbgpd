@@ -1114,6 +1114,17 @@ impl RibManager {
         }
     }
 
+    /// A daemon without `[[fib_tables]]` never pays for the channel's slots.
+    pub(super) fn subscribe_fib_candidate_changes(
+        &mut self,
+    ) -> tokio::sync::broadcast::Receiver<Option<Prefix>> {
+        if self.fib_candidate_changes_tx.receiver_count() == 0 {
+            self.fib_candidate_changes_tx =
+                tokio::sync::broadcast::channel(super::FIB_CANDIDATE_CHANNEL_CAPACITY).0;
+        }
+        self.fib_candidate_changes_tx.subscribe()
+    }
+
     pub(super) fn wake_fib_candidates(&self) {
         if self.fib_candidate_changes_tx.receiver_count() == 0 {
             return;

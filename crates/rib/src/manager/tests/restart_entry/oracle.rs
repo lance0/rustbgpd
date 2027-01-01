@@ -250,8 +250,8 @@ impl Side {
             manager.retention_page_rows = rows;
             manager.actor_turn_check = Some(count_page_turn);
         }
-        let manager = adjust(manager);
-        let fib = manager.fib_candidate_changes_tx.subscribe();
+        let mut manager = adjust(manager);
+        let fib = manager.subscribe_fib_candidate_changes();
         Self {
             tx,
             actor: tokio::spawn(manager.run()),

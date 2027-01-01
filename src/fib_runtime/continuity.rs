@@ -14,7 +14,7 @@ use rtnetlink::sys::{Socket, protocols::NETLINK_ROUTE};
 use super::{
     FibOp, extract_gateway_and_order, extract_metric, extract_prefix, extract_table_id, op_route,
 };
-use crate::kernel_route_notify::{RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_ROUTE};
+use crate::kernel_route_notify::{RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_ROUTE, RTNLGRP_LINK};
 
 pub(super) struct Continuity {
     socket: Socket,
@@ -27,6 +27,8 @@ impl Continuity {
         socket.bind_auto()?;
         socket.add_membership(RTNLGRP_IPV4_ROUTE)?;
         socket.add_membership(RTNLGRP_IPV6_ROUTE)?;
+        // IPv4 routes that leave with their interface send no RTM_DELROUTE.
+        socket.add_membership(RTNLGRP_LINK)?;
         Ok(Self {
             socket,
             buffer: vec![0; 16 * 1024],

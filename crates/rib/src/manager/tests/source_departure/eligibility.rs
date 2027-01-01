@@ -700,7 +700,7 @@ fn local_deferral_exempt_key_is_not_skipped_by_a_departure() {
 fn departure_fib_candidate_wake_tracks_held_keys() {
     let (_tx, rx) = mpsc::channel(8);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let mut fib = manager.fib_candidate_changes_tx.subscribe();
+    let mut fib = manager.subscribe_fib_candidate_changes();
     manager.start_source_departure(
         peer_v4(SOURCE),
         HashSet::from([Prefix::V4(prefix(1))]),
@@ -728,7 +728,7 @@ fn departure_fib_candidate_wake_tracks_held_keys() {
             gate_blocked: vec![],
         },
     );
-    let mut fib = manager.fib_candidate_changes_tx.subscribe();
+    let mut fib = manager.subscribe_fib_candidate_changes();
     manager.start_source_departure(
         peer_v4(SOURCE),
         HashSet::from([Prefix::V4(prefix(2))]),

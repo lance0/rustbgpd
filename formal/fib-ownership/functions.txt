@@ -1,4 +1,4 @@
-reviewed: 4ce441b4a9d42b88
+reviewed: 6577d1f45c9df91c
 src/fib.rs resolve_in_flight cccd8b68a2a04932
 src/fib.rs FibKernelSnapshot::unsettled_keys 469d2bc96f7e6299
 src/fib.rs FibKernelSnapshot::update_key c6752e45a1d96170
@@ -7,7 +7,7 @@ src/fib.rs FibKernelSnapshot::delete_conflict 5ad8519972725c2a
 src/fib.rs compute_fib_diff ba07110625f9db02
 src/fib.rs plan_withdrawal e90b924076f58e7e
 src/fib.rs record_fib_success cefb704e240e3c05
-src/fib_runtime.rs load_owned_state 48bb4f3b01f76808
+src/fib_runtime.rs load_owned_state 7f1789b7060f492d
 src/fib_runtime.rs keep_churn_op f8b3d5545e428e69
 src/fib_runtime.rs record_unconfirmed_apply 7273a6970b6a956f
 src/fib_runtime.rs apply_with_deadline ef5227bc0e1db1ae
@@ -18,7 +18,7 @@ src/fib_runtime.rs dump_until_settled c2a5270b5a88af7f
 src/fib_runtime.rs retry_missing 5f34b9cac39e93f1
 src/fib_runtime.rs tables_to_dump 21e3779190165a16
 src/fib_runtime.rs drain_owned_with_events 2ec925d4dbadaf88
-src/fib_runtime.rs drain_shown ec895e8ae9f13a6a
+src/fib_runtime.rs drain_shown 0fdfba99630e9472
 src/blackhole.rs presence_by_prefix 7b762aa895f7919f
 src/blackhole.rs settle_unconfirmed 45c2f35afc0edeba
 src/blackhole.rs count_missed_rows 56743730c8c21345
@@ -31,10 +31,10 @@ src/blackhole.rs drain_shown c5044941a70c6e62
 src/blackhole/owned_state.rs OwnershipState::load c304061daacde3d7
 src/blackhole/owned_state.rs OwnershipState::flush a908303b910a2b5d
 src/fib_runtime/delta.rs Queue::after_pass df6d6c0550bd50d6
-src/fib_runtime/delta.rs Queue::apply c4b3c36b9e2913c1
+src/fib_runtime/delta.rs Queue::apply 638a4368fcf42b3f
 src/fib_runtime/delta.rs project 3b53ac4ab6be5fce
 src/fib_runtime/continuity.rs Continuity::current d0530fd483c0f096
 src/fib_runtime/continuity.rs matches_echo c85e7b01514bbc67
-src/fib_runtime/delta_receipt.rs apply_loaded 801a725191892b22
-src/fib_runtime/delta_receipt.rs Journal::stage 2bab3e6fa9b281e0
-src/fib_runtime/delta_receipt.rs Journal::settled f3a0bde48e0c4c24
+src/fib_runtime/delta_receipt.rs apply_loaded 8a828c0bad7f45a4
+src/fib_runtime/delta_receipt.rs Journal::stage 1431b182997bd497
+src/fib_runtime/delta_receipt.rs Journal::settled 46e657ff360c2611

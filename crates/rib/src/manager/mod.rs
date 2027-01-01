@@ -4171,7 +4171,8 @@ impl RibManager {
             waiting_validation: None,
             aspa_table: None,
             route_events_tx,
-            fib_candidate_changes_tx: broadcast::channel(FIB_CANDIDATE_CHANNEL_CAPACITY).0,
+            // The first subscription allocates the full channel.
+            fib_candidate_changes_tx: broadcast::channel(1).0,
             policy_filtered_routes: HashMap::new(),
             denials_told: denials_told::DenialsTold::default(),
             export_policy_counters: HashMap::new(),
@@ -7598,7 +7599,7 @@ impl RibManager {
                 self.handle_subscribe_route_events(reply);
             }
             RibUpdate::SubscribeFibCandidateChanges { reply } => {
-                let _ = reply.send(self.fib_candidate_changes_tx.subscribe());
+                let _ = reply.send(self.subscribe_fib_candidate_changes());
             }
             RibUpdate::QueryRouteEventHistory {
                 peer,
