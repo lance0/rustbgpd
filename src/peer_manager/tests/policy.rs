@@ -1734,7 +1734,7 @@ async fn validation_cache_refresh_targets_matching_established_import_policies()
         .unwrap()
         .import_policy = Some(validation_policy_chain(ImportValidationDependency::Rpki));
 
-    mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
+    mgr.soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(None))
         .await
         .unwrap();
 
@@ -1763,7 +1763,7 @@ async fn validation_cache_refresh_targets_matching_established_import_policies()
         "peers without validation-state import predicates are not queried"
     );
 
-    mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Aspa)
+    mgr.soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Aspa(None))
         .await
         .unwrap();
 
@@ -1809,9 +1809,12 @@ async fn aspa_changes_leave_ibgp_peers_alone() {
         let managed = mgr.peers.get_mut(&key(peer)).unwrap();
         managed.import_policy = (!install_unknown).then(|| validation_policy_chain(dependency));
         managed.import_install_unknown = install_unknown;
-        mgr.soft_reset_import_validation_dependents(dependency)
-            .await
-            .unwrap();
+        mgr.soft_reset_import_validation_dependents(match dependency {
+            ImportValidationDependency::Rpki => rustbgpd_transport::ValidationDelta::Rpki(None),
+            ImportValidationDependency::Aspa => rustbgpd_transport::ValidationDelta::Aspa(None),
+        })
+        .await
+        .unwrap();
         assert_eq!(
             counters.route_refresh.load(Ordering::SeqCst),
             refreshes,
@@ -1843,7 +1846,9 @@ async fn validation_cache_refresh_times_out_unresponsive_route_refresh() {
 
     let result = tokio::time::timeout(
         PEER_POLICY_UPDATE_TIMEOUT * 3,
-        mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki),
+        mgr.soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(
+            None,
+        )),
     )
     .await
     .expect("outer timeout: cache refresh helper should return after its per-peer timeout");
@@ -1941,8 +1946,10 @@ async fn a_busy_session_owes_one_validation_refresh() {
                     )
                     .await
                 } else {
-                    mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
-                        .await
+                    mgr.soft_reset_import_validation_dependents(
+                        rustbgpd_transport::ValidationDelta::Rpki(None),
+                    )
+                    .await
                 };
                 assert!(result.unwrap_err().contains("timed out"), "{case}");
                 assert_eq!(started.elapsed(), wait, "{case}");
@@ -2009,7 +2016,8 @@ async fn validation_cache_state_timeout_fails_and_is_counted() {
     mgr.peers.get_mut(&key(peer)).unwrap().import_policy =
         Some(validation_policy_chain(ImportValidationDependency::Rpki));
 
-    let refresh = mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki);
+    let refresh = mgr
+        .soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(None));
     let advance = async {
         tokio::time::advance(PEER_QUERY_TIMEOUT + Duration::from_millis(1)).await;
     };
@@ -3529,6 +3537,59 @@ async fn local_revalidation_refreshes_a_peer_with_an_unfired_policy_refresh() {
     );
     assert_validation_import_refresh_metric(&mgr, "rpki", "revalidated_locally", 1.0);
     assert_validation_import_refresh_metric(&mgr, "rpki", "fallback_refresh", 1.0);
+}
+
+#[tokio::test]
+async fn validation_changes_use_kept_input_even_without_local_revalidation() {
+    use rustbgpd_transport::{ImportRevalidation, ValidationDelta};
+
+    for delta in [ValidationDelta::Rpki(None), ValidationDelta::Aspa(None)] {
+        let mut mgr = test_peer_manager();
+        assert!(!mgr.local_revalidation());
+        let retained = "10.0.0.61".parse().unwrap();
+        let normal = "10.0.0.62".parse().unwrap();
+        let local = Arc::new(AtomicU32::new(0));
+        let refresh = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let remote = Arc::new(FakePeerCounters::default());
+        insert_test_managed_peer(
+            &mut mgr,
+            retained,
+            revalidating_peer_handle(
+                ImportRevalidation::Local {
+                    refresh_families: vec![],
+                },
+                local.clone(),
+                refresh.clone(),
+            ),
+            false,
+        );
+        insert_test_managed_peer(
+            &mut mgr,
+            normal,
+            fake_peer_handle(normal, SessionState::Established, None, remote.clone()),
+            false,
+        );
+        let dependency = match delta {
+            ValidationDelta::Rpki(_) => ImportValidationDependency::Rpki,
+            ValidationDelta::Aspa(_) => ImportValidationDependency::Aspa,
+        };
+        for addr in [retained, normal] {
+            let managed = mgr.peers.get_mut(&key(addr)).unwrap();
+            managed.import_policy = Some(validation_policy_chain(dependency));
+            managed.transport_config.peer.families = vec![(Afi::Ipv4, Safi::Unicast)];
+            managed.transport_config.retain_pre_policy = addr == retained;
+        }
+        let (reply, response) = oneshot::channel();
+        let _ = Box::pin(mgr.dispatch_command(
+            PeerManagerCommand::SoftResetImportValidationDependents { delta, reply },
+        ))
+        .await;
+        response.await.unwrap().unwrap();
+        assert_eq!(local.load(Ordering::SeqCst), 1, "{dependency:?}");
+        assert!(refresh.lock().unwrap().is_empty());
+        assert_eq!(remote.query_state.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.route_refresh.load(Ordering::SeqCst), 1);
+    }
 }
 
 /// A chain edit for one of two neighbors that share a link-local address

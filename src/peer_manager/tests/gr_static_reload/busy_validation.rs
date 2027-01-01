@@ -171,8 +171,10 @@ async fn change_during_a_turn(local: bool, full_queue: bool, policy_owed: bool) 
             ))
             .await
         } else {
-            mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
-                .await
+            mgr.soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(
+                None,
+            ))
+            .await
         };
         assert!(result.unwrap_err().contains("timed out"), "{case}");
     }

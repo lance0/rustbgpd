@@ -610,7 +610,8 @@ impl PeerSession {
         }
         // The slot does not say what changed. A change without a list
         // re-evaluates every kept route under both validation tables.
-        let answer = if self.config.local_revalidation {
+        // A pending policy refresh below still covers every family.
+        let answer = if self.config.local_revalidation || self.config.retain_pre_policy {
             self.revalidate_import(&crate::ValidationDelta::Rpki(None))
         } else {
             crate::ImportRevalidation::Incomplete

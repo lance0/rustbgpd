@@ -747,7 +747,7 @@ const WAIT_SITES: &[WaitSite] = &[
     },
     WaitSite {
         site: "policy.rs::soft_reset_import_validation_dependents",
-        awaits: "PeerCommand::QueryState of every validation-dependent peer at once, then \
+        awaits: "RevalidateImport for kept input; for other dependents QueryState, then \
                  SendRouteRefresh of each Established one",
         drive: Drive::ValidationRefresh,
         rib: RibHold::None,
@@ -755,10 +755,10 @@ const WAIT_SITES: &[WaitSite] = &[
         additional_entry: None,
         window: HALF_QUERY,
         contract: Contract::Fenced {
-            reason: "each dependent's state probe (PEER_QUERY_TIMEOUT, 100 ms) and the \
+            reason: "each probe or local replay request (at most 500 ms) and the \
                      refresh it admits (PEER_POLICY_UPDATE_TIMEOUT) run as one chain, 64 \
-                     chains at once: one 600 ms window per 64 wedged dependents, so a read \
-                     waits past the 2 s reader deadline only behind more than 192 of them; \
+                     chains at once: at most one second per 64 dependents, so a read \
+                     can wait past the 2 s reader deadline behind more than 128 of them; \
                      the readiness lane is drained after them",
         },
         completion: Completion::Finished,
@@ -1801,7 +1801,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         }
         Drive::ValidationRefresh => {
             manager
-                .soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
+                .soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(None))
                 .await
         }
         Drive::LocalRevalidation => {
@@ -3100,6 +3100,12 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         "hot_apply_session_policy polls queue admission and reply together under \
          await_with_readiness_budget (500 ms); readiness is served, ordinary \
          operator reads stay fenced during the session step",
+    ),
+    (
+        "policy.rs::run_local_validation_pass",
+        1,
+        "both validation fan-outs poll this owned future under await_with_readiness; \
+         command and reply share PEER_POLICY_UPDATE_TIMEOUT, then any refresh has one more window",
     ),
     (
         "policy.rs::settle_retained_imports",

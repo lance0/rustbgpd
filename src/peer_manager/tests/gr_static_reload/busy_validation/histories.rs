@@ -361,7 +361,7 @@ impl Side {
                 .await
         } else {
             self.mgr
-                .soft_reset_import_validation_dependents(dependency)
+                .soft_reset_import_validation_dependents(delta)
                 .await
         }
         .is_ok()
