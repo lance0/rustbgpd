@@ -259,36 +259,74 @@ impl FibRuntimeHandle {
     }
 }
 
+pub(crate) struct Startup {
+    config: FibRuntimeConfig,
+    owned: FibOwnedState,
+    forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
+}
+
+/// Publish recovery responsibility before any neighbor can send an OPEN,
+/// even if connecting to the kernel later fails. Pass these same rows to the worker.
+pub(crate) fn prepare(
+    config: FibRuntimeConfig,
+    forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
+) -> Startup {
+    let owned = load_owned_state(&config);
+    if !owned.transition_tables.is_empty()
+        && let Some(state) = &forwarding_state
+    {
+        // The reader admits only matching tables and transition withdrawals.
+        // Shared signatures can appear in both generations, so test the key.
+        let current: BTreeSet<_> = config
+            .tables
+            .iter()
+            .map(|table| FibTableKey {
+                table_id: table.table_id,
+                metric: table.metric,
+            })
+            .collect();
+        let mut withdrawing = [false; 2];
+        for key in owned.routes.keys().chain(owned.in_flight.keys()) {
+            if !current.contains(&key.table_key()) {
+                withdrawing[usize::from(matches!(key.prefix, Prefix::V6(_)))] = true;
+                if withdrawing == [true; 2] {
+                    break;
+                }
+            }
+        }
+        state.record_fib_recovery(withdrawing);
+    }
+    Startup {
+        config,
+        owned,
+        forwarding_state,
+    }
+}
+
 /// Spawn the Linux-backed general FIB reconciler. Returns `None`
 /// when no `[[fib_tables]]` are configured and no unfinished runtime
 /// transition receipt needs recovery, or when the platform has no
 /// Linux route primitive.
 #[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "actor startup wires runtime channels, shutdown, and shared forwarding authority"
-)]
 pub fn spawn(
-    config: FibRuntimeConfig,
+    startup: Startup,
     rib_tx: mpsc::Sender<RibUpdate>,
     rib_query_tx: mpsc::Sender<RibUpdate>,
     metrics: BgpMetrics,
     status_tx: watch::Sender<Arc<Vec<FibRuntimeStatus>>>,
     event_tx: broadcast::Sender<FibRuntimeEvent>,
     shutdown: CancellationToken,
-    forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
 ) -> Option<FibRuntimeHandle> {
     #[cfg(target_os = "linux")]
     {
         spawn_with_connector(
-            config,
+            startup,
             rib_tx,
             rib_query_tx,
             metrics,
             status_tx,
             event_tx,
             shutdown,
-            forwarding_state,
             LinuxUnicastFib::connect,
         )
     }
@@ -299,30 +337,28 @@ pub fn spawn(
     reason = "actor startup wires runtime channels, shutdown, forwarding authority, and backend connector"
 )]
 fn spawn_with_connector<F, E>(
-    config: FibRuntimeConfig,
+    startup: Startup,
     rib_tx: mpsc::Sender<RibUpdate>,
     rib_query_tx: mpsc::Sender<RibUpdate>,
     metrics: BgpMetrics,
     status_tx: watch::Sender<Arc<Vec<FibRuntimeStatus>>>,
     event_tx: broadcast::Sender<FibRuntimeEvent>,
     shutdown: CancellationToken,
-    forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
     connect: impl FnOnce(BgpMetrics) -> Result<F, E>,
 ) -> Option<FibRuntimeHandle>
 where
     F: UnicastFib + Send + 'static,
     E: std::fmt::Display,
 {
-    let (initial_owned, recovery_only) = if config.enabled() {
-        (None, false)
-    } else {
-        let recovered = load_owned_state(&config);
-        if recovered.routes.is_empty() && recovered.in_flight.is_empty() {
-            return None;
-        }
-        (Some(recovered), true)
-    };
-
+    let Startup {
+        config,
+        owned,
+        forwarding_state,
+    } = startup;
+    let recovery_only = !config.enabled();
+    if recovery_only && owned.routes.is_empty() && owned.in_flight.is_empty() {
+        return None;
+    }
     match connect(metrics.clone()) {
         Ok(fib) => Some(spawn_with_fib_state(
             config,
@@ -334,7 +370,7 @@ where
             event_tx,
             shutdown,
             forwarding_state,
-            initial_owned,
+            owned,
             recovery_only,
         )),
         Err(e) => {
@@ -364,6 +400,7 @@ fn spawn_with_fib<F>(
 where
     F: UnicastFib + Send + 'static,
 {
+    let owned = load_owned_state(&config);
     spawn_with_fib_state(
         config,
         rib_tx,
@@ -374,7 +411,7 @@ where
         event_tx,
         shutdown,
         forwarding_state,
-        None,
+        owned,
         false,
     )
 }
@@ -393,39 +430,12 @@ fn spawn_with_fib_state<F>(
     event_tx: broadcast::Sender<FibRuntimeEvent>,
     shutdown: CancellationToken,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
-    initial_owned: Option<FibOwnedState>,
+    owned: FibOwnedState,
     recovery_only: bool,
 ) -> FibRuntimeHandle
 where
     F: UnicastFib + Send + 'static,
 {
-    // Peer registration follows spawn, not the worker's first poll. Hand
-    // the worker the same validated rows that determined the OPEN flags.
-    let owned = initial_owned.unwrap_or_else(|| load_owned_state(&config));
-    if !owned.transition_tables.is_empty()
-        && let Some(state) = &forwarding_state
-    {
-        // The reader admits only matching tables and transition withdrawals.
-        // Shared signatures can appear in both generations, so test the key.
-        let current: BTreeSet<_> = config
-            .tables
-            .iter()
-            .map(|table| FibTableKey {
-                table_id: table.table_id,
-                metric: table.metric,
-            })
-            .collect();
-        let mut withdrawing = [false; 2];
-        for key in owned.routes.keys().chain(owned.in_flight.keys()) {
-            if !current.contains(&key.table_key()) {
-                withdrawing[usize::from(matches!(key.prefix, Prefix::V6(_)))] = true;
-                if withdrawing == [true; 2] {
-                    break;
-                }
-            }
-        }
-        state.record_fib_recovery(withdrawing);
-    }
     let task_shutdown = shutdown.clone();
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
     let progress = fib.worker_progress().subscribe();
@@ -6174,20 +6184,13 @@ mod tests {
         let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
         let (event_tx, _) = broadcast::channel(16);
         let handle = spawn(
-            FibRuntimeConfig {
-                tables: vec![],
-                owned_state_path: None,
-                owned_state_directory: None,
-                multipath_relax: false,
-                link_bandwidth_weighted: false,
-            },
+            prepare(config_with(Vec::new()), None),
             rib_tx,
             rib_query_tx,
             metrics(),
             status_tx,
             event_tx,
             CancellationToken::new(),
-            None,
         );
         assert!(handle.is_none());
     }
@@ -9516,12 +9519,32 @@ metric = 200
         );
     }
 
+    #[tokio::test]
+    async fn recovery_flag_failed_connector() {
+        use rustbgpd_transport::LocalForwardingState;
+        let state = startup_roles(v6(64), true, StartupCase::FailedConnector);
+        assert!(
+            state
+                .kernel_families()
+                .contains(&(Afi::Ipv6, Safi::Unicast))
+        );
+    }
+    #[derive(Clone, Copy)]
+    enum StartupCase {
+        Transition,
+        FailedConnector,
+        Ordinary,
+        Unreadable,
+    }
+
     fn startup_roles(
         prefix: Prefix,
         in_flight: bool,
-        transition: bool,
-        unreadable: bool,
+        case: StartupCase,
     ) -> Arc<crate::forwarding_state::ForwardingState> {
+        use rustbgpd_transport::LocalForwardingState;
+        let fail_connect = matches!(case, StartupCase::FailedConnector);
+        let transition = matches!(case, StartupCase::Transition | StartupCase::FailedConnector);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib-owned.json");
         let (kept, removed, hop) = match prefix {
@@ -9540,7 +9563,7 @@ metric = 200
         } else {
             owned.routes.insert(route.key, route);
         }
-        if unreadable {
+        if matches!(case, StartupCase::Unreadable) {
             std::fs::create_dir(&path).unwrap();
         } else {
             write_owned_state(&path, &[a.clone(), b], &owned).unwrap();
@@ -9550,27 +9573,42 @@ metric = 200
         let state = Arc::new(crate::forwarding_state::ForwardingState::new(&config));
         let mut cfg = config_with(config.fib_tables);
         cfg.owned_state_path = Some(path);
+        let startup = prepare(cfg, Some(state.clone()));
+        if transition && !fail_connect {
+            assert_eq!(
+                state.kernel_families().len(),
+                2,
+                "discovery can open before FIB startup"
+            );
+        }
         let (tx, _rx) = mpsc::channel(4);
         let handle = spawn_with_connector(
-            cfg,
+            startup,
             tx.clone(),
             tx,
             metrics(),
             watch::channel(Arc::default()).0,
             broadcast::channel(16).0,
             CancellationToken::new(),
-            Some(state.clone()),
-            |_| Ok::<_, std::io::Error>(FakeFib::default()),
-        )
-        .unwrap();
-        // No yield: the first OPEN cannot depend on a worker having run.
-        handle.task.abort();
+            |_| {
+                if fail_connect {
+                    Err(std::io::Error::other("netlink setup"))
+                } else {
+                    Ok(FakeFib::default())
+                }
+            },
+        );
+        if fail_connect {
+            assert!(handle.is_none());
+        } else {
+            handle.unwrap().task.abort();
+        }
         state
     }
 
     fn check_recovery_flag(prefix: Prefix, family: Afi, in_flight: bool) {
         use rustbgpd_transport::LocalForwardingState;
-        let state = startup_roles(prefix, in_flight, true, false);
+        let state = startup_roles(prefix, in_flight, StartupCase::Transition);
         assert_eq!(
             state.kernel_families(),
             [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]
@@ -9600,8 +9638,8 @@ metric = 200
     #[tokio::test]
     async fn recovery_flag_excludes_offline_edits_and_unreadable_receipts() {
         use rustbgpd_transport::LocalForwardingState;
-        for unreadable in [false, true] {
-            let state = startup_roles(v6(64), false, false, unreadable);
+        for case in [StartupCase::Ordinary, StartupCase::Unreadable] {
+            let state = startup_roles(v6(64), false, case);
             assert_eq!(state.kernel_families(), [(Afi::Ipv4, Safi::Unicast)]);
         }
     }
@@ -9625,14 +9663,13 @@ metric = 200
         cfg.owned_state_path = Some(path.clone());
         let (tx, _rx) = mpsc::channel(4);
         let handle = spawn_with_connector(
-            cfg,
+            prepare(cfg, None),
             tx.clone(),
             tx,
             metrics(),
             watch::channel(Arc::default()).0,
             broadcast::channel(16).0,
             CancellationToken::new(),
-            None,
             |_| Ok::<_, std::io::Error>(FakeFib::default()),
         );
         assert!(handle.is_none(), "offline edits must not start a drain");
@@ -9678,14 +9715,13 @@ metric = 200
         let (status_tx, _) = watch::channel(Arc::new(Vec::new()));
         let (event_tx, _) = broadcast::channel(16);
         let handle = spawn_with_connector(
-            empty_cfg.clone(),
+            prepare(empty_cfg.clone(), None),
             rib_tx.clone(),
             rib_tx.clone(),
             metrics(),
             status_tx.clone(),
             event_tx.clone(),
             CancellationToken::new(),
-            None,
             |_| Ok::<_, std::io::Error>(fib),
         )
         .expect("empty config with pending N->0 transition receipt must spawn recovery worker");
@@ -9722,14 +9758,13 @@ metric = 200
         offline_cfg.owned_state_path = Some(offline_path.clone());
         assert!(
             spawn_with_connector(
-                offline_cfg,
+                prepare(offline_cfg, None),
                 rib_tx.clone(),
                 rib_tx,
                 metrics(),
                 status_tx,
                 event_tx,
                 CancellationToken::new(),
-                None,
                 |_| Ok::<_, std::io::Error>(FakeFib::default()),
             )
             .is_none(),
@@ -9780,14 +9815,13 @@ metric = 200
         let (event_tx, _) = broadcast::channel(16);
         let metrics = metrics();
         let handle = spawn_with_connector(
-            empty_cfg,
+            prepare(empty_cfg, None),
             rib_tx.clone(),
             rib_tx,
             metrics,
             status_tx,
             event_tx,
             CancellationToken::new(),
-            None,
             |_| Ok::<_, std::io::Error>(fib),
         )
         .expect("pending N->0 transition must spawn recovery worker");
@@ -10843,7 +10877,7 @@ metric = 200
             events,
             CancellationToken::new(),
             None,
-            Some(owned),
+            owned,
             false,
         );
         pending.await.unwrap();
