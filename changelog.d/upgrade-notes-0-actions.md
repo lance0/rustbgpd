@@ -65,8 +65,9 @@
   instead of the stop below. The old daemon ignores the delta file and
   rejects the entire v6 receipt, including routes with the default protocol.
 - Move traffic off kernel routes and verify the alternate path. Even after
-  preparation, 0.90.4 tries to remove unicast routes at shutdown. Check
-  [both families after upgrade](../docs/how-to/deployment.md#upgrade).
+  preparation, 0.90.4 tries to remove unicast routes at shutdown. Both
+  versions can remove BLACKHOLE discards and EVPN routes. Check
+  [both families after each restart](../docs/how-to/deployment.md#upgrade).
   Upgrade the daemon before using a custom `protocol`: older servers
   ignore the RPC field. Include the number on [each full table upsert](../docs/reference/configuration.md#changing-the-route-protocol).
 - Check free space and write access to the state directory yourself:
@@ -119,7 +120,9 @@
   file with the old binary **before stopping**. Reconcile later edits.
   Remove `local_address`, `local_asn` and `local_asn_mode` from neighbors
   and peer groups and `rank_by_validation` from `[rpki]` (even `false`).
-  Omit `protocol` from `[[fib_tables]]` even for 186. Install the rollback
+  Omit `protocol` from `[[fib_tables]]` even for 186. Remove `rib_in_post`
+  from each BMP collector's `monitor` list. If it was the only view, remove
+  that collector or choose a view that 0.90.4 supports. Install the rollback
   file only after stopping.
 
 ##### RPKI and ASPA
@@ -752,6 +755,10 @@
   `gnmidialoutv1`. Java now generates separate classes in `com.rustbgpd.gnmi_dialout.v1`.
 
 ##### Events and logs
+
+- Restart to enable BMP `rib_in_post`. `rbgp reload` can report `complete`
+  and `converged` while `rbgp config last-reload` lists the monitor under
+  `Pending restart-required fields`. Verify the post-policy feed at the collector.
 
 - After each restart, [reconnect `WatchEvents`](../docs/reference/api.md#watch-unified-events)
   and wait for response headers before taking a fresh snapshot. Buffer
