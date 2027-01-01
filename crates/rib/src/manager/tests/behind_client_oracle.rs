@@ -327,23 +327,34 @@ fn update(
     announce: &[(u8, Body)],
     withdraw: &[u8],
 ) -> RibUpdate {
+    macro_rules! finish {
+        ($row:expr, $body:expr) => {{
+            let mut row = $row;
+            row.attributes = if wide::on() && !config.ibgp {
+                AttrSet::from_route_server_client(attributes(config, peer, $body))
+            } else {
+                AttrSet::new(attributes(config, peer, $body))
+            };
+            row.origin_type = if !wide::external(config, peer) {
+                crate::route::RouteOrigin::Ibgp
+            } else {
+                crate::route::RouteOrigin::Ebgp
+            };
+            row
+        }};
+    }
     macro_rules! rows {
         ($make:expr) => {
+            rows!($make, |row, _index, _body| row)
+        };
+        ($make:expr, |$row:ident, $index:ident, $body:ident| $transform:expr) => {
             announce
                 .iter()
-                .map(|&(index, body)| {
-                    let mut row = $make(index, body);
-                    row.attributes = if wide::on() && !config.ibgp {
-                        AttrSet::from_route_server_client(attributes(config, peer, body))
-                    } else {
-                        AttrSet::new(attributes(config, peer, body))
-                    };
-                    row.origin_type = if !wide::external(config, peer) {
-                        crate::route::RouteOrigin::Ibgp
-                    } else {
-                        crate::route::RouteOrigin::Ebgp
-                    };
-                    row
+                .map(|&(i, b)| {
+                    let $row = finish!($make(i, b), b);
+                    let $index = i;
+                    let $body = b;
+                    $transform
                 })
                 .collect::<Vec<_>>()
         };
@@ -429,11 +440,10 @@ fn update(
             return RibUpdate::VpnRoutesReceived {
                 peer: id(peer),
                 session_id,
-                announced: rows!(|index, body| wide::vpn_row(
-                    make_vpn_rib_route(source, index, label(body), 100),
-                    index,
-                    body
-                )),
+                announced: rows!(
+                    |index, body| make_vpn_rib_route(source, index, label(body), 100),
+                    |row, index, body| wide::vpn_row(row, index, body)
+                ),
                 withdrawn: withdraw
                     .iter()
                     .map(|&index| make_vpn_rib_route(source, index, 100, 100).key())
@@ -891,9 +901,17 @@ impl Harness {
             }
         }
         let wide = wide::on();
+        let recorder = manager.metrics.rib_actor_slice_recorder();
+        let suspended = Arc::clone(&manager.actor_suspended);
         let actor = tokio::spawn(async move {
             if wide {
-                wide::leftovers(&Box::pin(manager.run_actor()).await);
+                let manager = crate::manager::slice_timing::TimedActor::new(
+                    manager.run_actor(),
+                    recorder,
+                    suspended,
+                )
+                .await;
+                wide::leftovers(&manager);
             } else {
                 Box::pin(manager.run()).await;
             }

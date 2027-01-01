@@ -182,27 +182,36 @@ enum Op {
 
 /// A session's encoder. Only the length of a route and the session's limit
 /// decide whether it fits.
-struct Limits(Mutex<Arc<Encoding>>);
+struct Limits {
+    owner: u64,
+    state: Mutex<Arc<Encoding>>,
+}
 
 #[derive(Clone)]
 struct Encoding {
+    owner: u64,
     generation: u64,
     extra: usize,
     max: usize,
 }
 
 impl Limits {
-    fn new(small: bool, extra: u8) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Arc::new(Encoding {
-            generation: 1,
-            extra: extra.into(),
-            max: if small { SMALL } else { 4096 },
-        }))))
+    fn new(small: bool, extra: u8, owner: u64) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            state: Mutex::new(Arc::new(Encoding {
+                owner,
+                generation: 1,
+                extra: extra.into(),
+                max: if small { SMALL } else { 4096 },
+            })),
+        })
     }
 
     fn set(&self, extra: u8) {
-        let mut now = self.0.lock().unwrap();
+        let mut now = self.state.lock().unwrap();
         *now = Arc::new(Encoding {
+            owner: self.owner,
             generation: now.generation + 1,
             extra: extra.into(),
             max: now.max,
@@ -212,11 +221,11 @@ impl Limits {
 
 impl ExactExportEncoder for Limits {
     fn owner_id(&self) -> u64 {
-        1
+        self.owner
     }
 
     fn snapshot(&self) -> Arc<dyn ExactExportSnapshot> {
-        self.0.lock().unwrap().clone()
+        self.state.lock().unwrap().clone()
     }
 }
 
@@ -252,7 +261,7 @@ impl Encoding {
 
 impl ExactExportSnapshot for Encoding {
     fn owner_id(&self) -> u64 {
-        1
+        self.owner
     }
 
     fn generation(&self) -> u64 {
@@ -373,6 +382,28 @@ fn rtc_row(row: &RtcRibRoute) -> (Key, String) {
     )
 }
 
+fn unicast_row(row: &Route) -> (Key, String) {
+    (
+        (F::V4, row.prefix.to_string(), row.path_id),
+        cell(
+            row.peer,
+            row.next_hop,
+            &row.attributes,
+            row.is_llgr_stale,
+            (),
+        ),
+    )
+}
+
+fn rule_row(row: &crate::route::FlowSpecRoute) -> (Key, String) {
+    let key = (F::Rule, format!("{:?}", row.selection_key()), 0);
+    let none = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    (
+        key,
+        cell(row.peer, none, &row.attributes, row.is_llgr_stale, ()),
+    )
+}
+
 /// An envelope's withdrawn keys and announced rows. `now` is the session's
 /// encoding, for an envelope that does not name one.
 fn rows(update: &OutboundRouteUpdate, now: usize) -> (Vec<Key>, Vec<(Key, String)>) {
@@ -401,9 +432,7 @@ fn rows(update: &OutboundRouteUpdate, now: usize) -> (Vec<Key>, Vec<(Key, String
     let mut sent: Vec<(Key, String)> = Vec::new();
     for (i, row) in update.announce.iter().enumerate() {
         if update.announces(i) {
-            let key = (F::V4, row.prefix.to_string(), row.path_id);
-            let (attributes, llgr) = (&row.attributes, row.is_llgr_stale);
-            sent.push((key, cell(row.peer, row.next_hop, attributes, llgr, ())));
+            sent.push(unicast_row(row));
         }
     }
     let shown = |peer| update.announce_source_exclusion != Some(peer);
@@ -413,12 +442,7 @@ fn rows(update: &OutboundRouteUpdate, now: usize) -> (Vec<Key>, Vec<(Key, String
     sent.extend(update.evpn_announce.iter().map(evpn_row));
     sent.extend(update.bgpls_announce.iter().map(ls_row));
     sent.extend(update.rtc_announce.iter().map(rtc_row));
-    sent.extend(update.flowspec_announce.iter().map(|row| {
-        let key = (F::Rule, format!("{:?}", row.selection_key()), 0);
-        let none = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        let llgr = row.is_llgr_stale;
-        (key, cell(row.peer, none, &row.attributes, llgr, ()))
-    }));
+    sent.extend(update.flowspec_announce.iter().map(rule_row));
     let extra = update
         .exact_export_snapshot
         .as_ref()
@@ -452,6 +476,25 @@ fn too_long(update: &OutboundRouteUpdate) -> usize {
         .count()
 }
 
+/// Whether the envelope carries route rows, which need a session snapshot.
+fn has_route_payload(update: &OutboundRouteUpdate) -> bool {
+    !update.announce.is_empty()
+        || !update.shared_withdraw.is_empty()
+        || !update.withdraw.is_empty()
+        || !update.flowspec_announce.is_empty()
+        || !update.flowspec_withdraw.is_empty()
+        || !update.evpn_announce.is_empty()
+        || !update.evpn_withdraw.is_empty()
+        || !update.bgpls_announce.is_empty()
+        || !update.bgpls_withdraw.is_empty()
+        || !update.vpn_announce.is_empty()
+        || !update.vpn_withdraw.is_empty()
+        || !update.labeled_announce.is_empty()
+        || !update.labeled_withdraw.is_empty()
+        || !update.rtc_announce.is_empty()
+        || !update.rtc_withdraw.is_empty()
+}
+
 struct Link {
     rx: mpsc::Receiver<OutboundRouteUpdate>,
     session_id: u64,
@@ -478,6 +521,18 @@ impl Link {
     }
 
     fn apply(&mut self, update: &OutboundRouteUpdate) -> Result<(), String> {
+        if has_route_payload(update) {
+            let Some(snapshot) = update
+                .exact_export_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.as_any().downcast_ref::<Encoding>())
+            else {
+                return Err("snapshot: route payload without this session's snapshot".to_string());
+            };
+            if snapshot.owner != self.limits.owner {
+                return Err("snapshot: route payload with another session's snapshot".to_string());
+            }
+        }
         let marked = |kind| {
             let markers = update.refresh_markers.iter();
             markers
@@ -493,7 +548,7 @@ impl Link {
                 self.unreplaced.insert(fam, keys.collect());
             }
         }
-        let now = self.limits.0.lock().unwrap().extra;
+        let now = self.limits.state.lock().unwrap().extra;
         if too_long(update) > 0 {
             return Err("length: a row that does not fit was sent".to_string());
         }
@@ -794,6 +849,7 @@ fn message(
                 let mut row = make_vpn_rib_route(source, at, 100 + u32::from(body.label), 100);
                 if fam == F::Vpn6 {
                     row.nlri.prefix = VpnPrefix::v6(net6(at).addr, 48).unwrap();
+                    row.next_hop = IpAddr::V6(source.to_ipv6_mapped());
                 }
                 row.path_id = path;
                 row
@@ -811,6 +867,7 @@ fn message(
                 let mut row = make_labeled_rib_route(source, at, 100 + u32::from(body.label), 100);
                 if fam == F::Lab6 {
                     row.nlri.prefix = Prefix::V6(net6(at));
+                    row.next_hop = IpAddr::V6(source.to_ipv6_mapped());
                 }
                 row.path_id = path;
                 row
@@ -993,8 +1050,15 @@ impl Harness {
         manager.actor_turn_check = None;
         let refusals = Arc::new(Mutex::new(Refusals::new()));
         let last = Arc::clone(&refusals);
+        let recorder = manager.metrics.rib_actor_slice_recorder();
+        let suspended = Arc::clone(&manager.actor_suspended);
         let actor = tokio::spawn(async move {
-            let manager = Box::pin(manager.run_actor()).await;
+            let manager = crate::manager::slice_timing::TimedActor::new(
+                manager.run_actor(),
+                recorder,
+                suspended,
+            )
+            .await;
             if empties {
                 wide::leftovers(&manager);
             } else {
@@ -1100,7 +1164,7 @@ impl Harness {
         if config.long_lived {
             *negotiated_llgr_families = members(config.families).map(F::family).collect();
         }
-        let limits = Limits::new(config.small, self.extra[peer]);
+        let limits = Limits::new(config.small, self.extra[peer], session_id);
         let omits = std::mem::take(&mut self.omits[peer]);
         for mut update in reconnect_registration(id(peer), session_id, up) {
             match &mut update {
@@ -1566,9 +1630,23 @@ impl Harness {
         Err(format!("liveness: not quiet, {left}"))
     }
 
-    /// What the RIB lists as sent to `client`, without `FlowSpec` and unicast.
+    /// What the RIB lists as sent to `client`.
     async fn listed(&self, client: usize) -> Table {
         let mut table = Table::new();
+        let page = self
+            .ask(|reply| RibUpdate::QueryRoutesPage {
+                accept_releasing: false,
+                live: false,
+                scope: RouteQueryScope::Advertised { peer: id(client) },
+                filter: None,
+                after: None,
+                expected_version: None,
+                page_size: 1000,
+                reply,
+            })
+            .await
+            .expect("one page");
+        table.extend(page.routes.iter().map(unicast_row));
         macro_rules! list {
             ($query:ident, $row:ident) => {
                 let page = self
@@ -1585,6 +1663,7 @@ impl Harness {
                 table.extend(page.routes.iter().map($row));
             };
         }
+        list!(QueryFlowSpecRoutesPage, rule_row);
         list!(QueryVpnRoutesPage, vpn_row);
         list!(QueryLabeledRoutesPage, labeled_row);
         list!(QueryEvpnRoutesPage, evpn_row);
@@ -1597,7 +1676,6 @@ impl Harness {
     async fn check_reads(&self, client: usize, held: &Table) -> Result<(), String> {
         let plain: Table = held
             .iter()
-            .filter(|(key, _)| !matches!(key.0, F::V4 | F::Rule))
             .map(|(key, value)| {
                 let (value, _) = value.rsplit_once(" #").expect("an encoding");
                 (key.clone(), value.to_owned())
@@ -1709,7 +1787,7 @@ fn tally(held: &Table) {
 fn marks(manager: &RibManager) {
     let mut wrong = Vec::new();
     macro_rules! family {
-        ($iter:ident, $get:ident, $best:expr) => {
+        ($iter:ident, $get:ident, $best:expr, $($field:ident),+ $(,)?) => {
             for best in manager.loc_rib.$iter() {
                 let same = (manager.ribs.get(&best.peer))
                     .and_then(|rib| rib.$get(&best.key()))
@@ -1717,6 +1795,9 @@ fn marks(manager: &RibManager) {
                         (row.is_stale, row.is_llgr_stale) == (best.is_stale, best.is_llgr_stale)
                             && row.attributes == best.attributes
                             && row.next_hop == best.next_hop
+                            && row.origin_type == best.origin_type
+                            && row.peer_router_id == best.peer_router_id
+                            $(&& row.$field == best.$field)+
                     });
                 if !same {
                     wrong.push(format!("{best:?}"));
@@ -1742,16 +1823,42 @@ fn marks(manager: &RibManager) {
         };
     }
     let loc = &manager.loc_rib;
-    family!(iter_vpn, get_vpn, |row: &VpnRibRoute| loc
-        .get_vpn(&row.nlri.key()));
-    family!(iter_labeled, get_labeled, |row: &LabeledRibRoute| loc
-        .get_labeled(&row.nlri.key()));
-    family!(iter_evpn, get_evpn, |row: &EvpnRibRoute| loc
-        .get_evpn(&row.key()));
-    family!(iter_bgpls, get_bgpls, |row: &BgpLsRibRoute| loc
-        .get_bgpls(&row.key()));
-    family!(iter_rtc, get_rtc, |row: &RtcRibRoute| loc
-        .get_rtc(&row.key()));
+    family!(
+        iter_vpn,
+        get_vpn,
+        |row: &VpnRibRoute| loc.get_vpn(&row.nlri.key()),
+        nlri,
+        link_local_next_hop,
+        next_hop_scope
+    );
+    family!(
+        iter_labeled,
+        get_labeled,
+        |row: &LabeledRibRoute| loc.get_labeled(&row.nlri.key()),
+        nlri,
+        link_local_next_hop,
+        next_hop_scope
+    );
+    family!(
+        iter_evpn,
+        get_evpn,
+        |row: &EvpnRibRoute| loc.get_evpn(&row.key()),
+        route,
+        link_local_next_hop
+    );
+    family!(
+        iter_bgpls,
+        get_bgpls,
+        |row: &BgpLsRibRoute| loc.get_bgpls(&row.key()),
+        family,
+        nlri
+    );
+    family!(
+        iter_rtc,
+        get_rtc,
+        |row: &RtcRibRoute| loc.get_rtc(&row.key()),
+        nlri
+    );
     assert!(wrong.is_empty(), "marks: {wrong:#?}");
 }
 
@@ -1829,7 +1936,7 @@ fn random_op(rng: &mut Rng, config: &Config) -> Op {
         15 => Op::Down(any),
         16..=18 => Op::Up(any, rng.byte(8), rng.one_in(3)),
         19..=21 => Op::Restart(any, rng.one_in(2)),
-        22 => Op::Omit(any, rng.byte(255).into()),
+        22 => Op::Omit(any, u16::try_from(rng.index(1 << F::ALL.len())).unwrap()),
         23 => Op::Role(any, rng.pick(&[Role::Client, Role::Plain, Role::External])),
         24 => Op::End(any),
         25..=26 => Op::Resend(any, random_family(rng, config, any), rng.byte(8)),

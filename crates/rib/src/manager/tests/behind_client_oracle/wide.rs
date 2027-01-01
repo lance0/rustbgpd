@@ -793,11 +793,38 @@ pub(super) fn leftovers(m: &RibManager) {
     if m.group_ribs.values().any(|group| !group.members.is_empty()) {
         left.push("group members");
     }
-    if m.loc_rib
-        .iter()
-        .any(|route| route.peer != crate::manager::helpers::LOCAL_PEER)
-    {
-        left.push("loc_rib");
+    let local = crate::manager::helpers::LOCAL_PEER;
+    let leaked = [
+        ("loc_rib", m.loc_rib.iter().any(|route| route.peer != local)),
+        (
+            "loc_rib_vpn",
+            m.loc_rib.iter_vpn().any(|route| route.peer != local),
+        ),
+        (
+            "loc_rib_labeled",
+            m.loc_rib.iter_labeled().any(|route| route.peer != local),
+        ),
+        (
+            "loc_rib_evpn",
+            m.loc_rib.iter_evpn().any(|route| route.peer != local),
+        ),
+        (
+            "loc_rib_bgpls",
+            m.loc_rib.iter_bgpls().any(|route| route.peer != local),
+        ),
+        (
+            "loc_rib_rtc",
+            m.loc_rib.iter_rtc().any(|route| route.peer != local),
+        ),
+        (
+            "loc_rib_flowspec",
+            m.loc_rib.iter_flowspec().any(|route| route.peer != local),
+        ),
+    ];
+    for (name, any) in leaked {
+        if any {
+            left.push(name);
+        }
     }
     assert!(left.is_empty(), "left behind {left:?}");
 }
