@@ -60,6 +60,7 @@ fn fixture_fib_table() -> FibTableConfig {
         maximum_paths: None,
         maximum_paths_ebgp: None,
         maximum_paths_ibgp: None,
+        policy: None,
     }
 }
 
@@ -71,6 +72,8 @@ pub fn check_fib_owned_state(directory: &Path) -> Result<StateFileOutcome, Strin
     let config = FibRuntimeConfig {
         tables: vec![table.clone()],
         owned_state_path: Some(path.clone()),
+        policies: crate::fib_runtime::Policies::default(),
+        accepted: None,
         owned_state_directory: None,
         multipath_relax: false,
         link_bandwidth_weighted: false,
@@ -93,6 +96,8 @@ pub fn check_fib_owned_state(directory: &Path) -> Result<StateFileOutcome, Strin
     let reload_config = FibRuntimeConfig {
         tables: vec![table],
         owned_state_path: Some(roundtrip),
+        policies: crate::fib_runtime::Policies::default(),
+        accepted: None,
         owned_state_directory: None,
         multipath_relax: false,
         link_bandwidth_weighted: false,

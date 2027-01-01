@@ -483,6 +483,7 @@ pub(crate) fn fib_table_snapshot_to_config(snapshot: &FibTableSnapshot) -> FibTa
         maximum_paths: snapshot.maximum_paths,
         maximum_paths_ebgp: snapshot.maximum_paths_ebgp,
         maximum_paths_ibgp: snapshot.maximum_paths_ibgp,
+        policy: snapshot.policy.clone(),
     }
 }
 
@@ -1999,6 +2000,7 @@ peer_group = "edge"
             maximum_paths: None,
             maximum_paths_ebgp: None,
             maximum_paths_ibgp: None,
+            policy: None,
         });
 
         let refs = peer_group_references(&config, "fabric");

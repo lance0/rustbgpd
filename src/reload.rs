@@ -1817,6 +1817,7 @@ fn fib_table_snapshots(tables: &[config::FibTableConfig]) -> Vec<FibTableSnapsho
             protocol: table.protocol,
             families: table.families.clone(),
             allowed_peer_groups: table.allowed_peer_groups.clone(),
+            policy: table.policy.clone(),
             allowed_neighbors: table.allowed_neighbors.clone(),
             max_routes: table.max_routes,
             maximum_paths: table.maximum_paths,
@@ -3263,7 +3264,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         dynamic_range_bfd: config::dynamic_range_bfd_changed(current, &new_config),
     });
     let route = config::reject_unappliable_sequential_reload(route, current, &new_config)
-        .naming_bfd_profiles(&profiles);
+        .naming_bfd_profiles(&profiles)
+        .naming_fib_policies(&config::fib_policy_reload_order(current, &new_config));
     info!(route = %route.describe(), "reload route classified");
     let old_map: std::collections::HashMap<config::NeighborKey<'_>, &config::Neighbor> = current
         .neighbors
@@ -19321,6 +19323,7 @@ peer_group = "secure"
                     protocol: crate::config::DEFAULT_FIB_PROTOCOL,
                     families: vec!["ipv4_unicast".to_string()],
                     allowed_peer_groups: Vec::new(),
+                    policy: None,
                     allowed_neighbors: Vec::new(),
                     max_routes: None,
                     maximum_paths: None,
@@ -19427,6 +19430,7 @@ peer_group = "secure"
                 protocol: crate::config::DEFAULT_FIB_PROTOCOL,
                 families: vec!["ipv4_unicast".to_string()],
                 allowed_peer_groups: Vec::new(),
+                policy: None,
                 allowed_neighbors: Vec::new(),
                 max_routes: None,
                 maximum_paths: None,

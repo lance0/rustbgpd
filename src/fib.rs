@@ -11,6 +11,7 @@
     reason = "ADR-0061 keeps the pure FIB model usable from focused tests and runtime code"
 )]
 
+use rustbgpd_policy::{PolicyAction, PolicyChain, RouteContext, RouteFamily, RouteType};
 use rustbgpd_rib::route::AspaContextId;
 use rustbgpd_rib::{FibInstallCandidate, FibInstallNextHop, PeerId, Route, RouteOrigin};
 use rustbgpd_wire::AspaValidationContext;
@@ -80,6 +81,7 @@ const MAX_SAMPLED_DROPS_PER_TABLE_REASON: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum FibFilterDropKind {
     PeerNotAllowed,
+    PolicyDenied,
     NextHopFamilyUnsupported,
     LinkLocalNextHopScopeMissing,
     NextHopUnspecified,
@@ -89,6 +91,7 @@ impl FibFilterDropKind {
     pub(crate) const fn reason_label(self) -> &'static str {
         match self {
             Self::PeerNotAllowed => "peer_not_allowed",
+            Self::PolicyDenied => "policy_denied",
             Self::NextHopFamilyUnsupported => "next_hop_family_unsupported",
             Self::LinkLocalNextHopScopeMissing => "link_local_next_hop_scope_missing",
             Self::NextHopUnspecified => "next_hop_unspecified",
@@ -125,7 +128,7 @@ pub(crate) struct FibIntent {
     pub routes: BTreeMap<FibRouteKey, FibRoute>,
     /// Routes suppressed during projection with explicit reasons.
     pub drops: Vec<FibDrop>,
-    /// Exact page-walk rejection counts per `(table, reason)` for the four
+    /// Exact page-walk rejection counts per `(table, reason)` for the
     /// bounded filter rejection reasons.
     pub filter_drop_totals: BTreeMap<(FibTableKey, FibFilterDropKind), u64>,
     /// Tables frozen at their `max_routes` limit. Keep the limit even when
@@ -1279,6 +1282,21 @@ pub(crate) enum FibDrop {
         /// Per-`(table, reason)` sampling summary.
         sampling: FibDropSampling,
     },
+    /// A table policy denied the selected best route.
+    PolicyDenied {
+        /// Table that rejected the route.
+        table_name: String,
+        /// Linux table / metric identity.
+        table_key: FibTableKey,
+        /// Destination prefix.
+        prefix: Prefix,
+        /// Peer that supplied the route.
+        peer: IpAddr,
+        /// Interned interface of a scoped `peer`, from [`source_scope`].
+        peer_scope: AspaContextId,
+        /// Per-`(table, reason)` sampling summary.
+        sampling: FibDropSampling,
+    },
     /// A table exceeded its configured hard route-count limit.
     RouteLimitExceeded {
         /// Table that rejected the route.
@@ -1316,6 +1334,9 @@ impl FibDrop {
             Self::PeerNotAllowed {
                 table_key, prefix, ..
             } => (*table_key, *prefix, FibFilterDropKind::PeerNotAllowed),
+            Self::PolicyDenied {
+                table_key, prefix, ..
+            } => (*table_key, *prefix, FibFilterDropKind::PolicyDenied),
             Self::NextHopFamilyUnsupported {
                 table_key, prefix, ..
             } => (
@@ -1352,7 +1373,8 @@ impl FibDrop {
             Self::NextHopFamilyUnsupported { sampling, .. }
             | Self::NextHopUnspecified { sampling, .. }
             | Self::LinkLocalNextHopScopeMissing { sampling, .. }
-            | Self::PeerNotAllowed { sampling, .. } => *sampling = value,
+            | Self::PeerNotAllowed { sampling, .. }
+            | Self::PolicyDenied { sampling, .. } => *sampling = value,
             Self::RouteLimitExceeded { .. }
             | Self::ForeignRouteExists { .. }
             | Self::OwnedRouteDrifted { .. } => {}
@@ -1642,6 +1664,65 @@ impl<'a> FibProjectionTable<'a> {
         }
     }
 
+    fn eligible_hops(
+        &self,
+        candidate: &FibInstallCandidate,
+        peer_groups: &BTreeMap<PeerId, String>,
+        record_filter_drops: bool,
+        drops: &mut Vec<FibDrop>,
+        counters: &mut BTreeMap<FibFilterDropKind, RouteLimitDropCounters>,
+    ) -> Option<(FibNextHop, Vec<FibNextHop>)> {
+        let route = &candidate.best;
+        if !self.allows_peer(route.peer, peer_groups) {
+            push_filter_drop(
+                record_filter_drops,
+                drops,
+                counters,
+                FibFilterDropKind::PeerNotAllowed,
+                || FibDrop::PeerNotAllowed {
+                    table_name: self.name.to_string(),
+                    table_key: self.key,
+                    prefix: route.prefix,
+                    peer: route.peer.addr(),
+                    peer_scope: source_scope(route),
+                    sampling: FibDropSampling::default(),
+                },
+            );
+            return None;
+        }
+        // Per-class ECMP width for this candidate (homogeneous group ⇒ the
+        // best route's class picks the cap). The RIB already gathered
+        // siblings at the widest of these, so this re-caps the best-first set.
+        let max_paths = self.max_paths(route.is_ebgp());
+        // Keep only equal-cost next-hops from allowed peers whose family
+        // matches the prefix, best-first, capped at the per-class width.
+        let eligible = eligible_next_hops(candidate, route.prefix, max_paths, |peer| {
+            self.allows_peer(peer, peer_groups)
+        });
+        // Siblings alone cannot represent the selected route.
+        let best_next_hop = match best_fib_next_hop(candidate, route.prefix).and_then(|hop| {
+            eligible
+                .contains(&hop)
+                .then_some(hop)
+                .ok_or(FibNextHopIneligible::FamilyUnsupported)
+        }) {
+            Ok(next_hop) => next_hop,
+            Err(reason) => {
+                push_next_hop_ineligible_drop(
+                    record_filter_drops,
+                    drops,
+                    counters,
+                    self.name,
+                    self.key,
+                    route,
+                    reason,
+                );
+                return None;
+            }
+        };
+        Some((best_next_hop, eligible))
+    }
+
     fn allows_prefix(&self, prefix: Prefix) -> bool {
         table_allows_prefix(self.table, prefix)
     }
@@ -1682,6 +1763,7 @@ struct FibProjectionState {
     route_limit_drops: RouteLimitDropCounters,
     filter_drops: BTreeMap<FibFilterDropKind, RouteLimitDropCounters>,
     values: FibRouteValueSharer,
+    policy: Option<Arc<PolicyChain>>,
     /// Unchanged owned rows still count toward the table limit.
     marked: usize,
 }
@@ -1699,7 +1781,7 @@ impl FibIntentBuilder {
     }
 
     /// Exact-lookup builder: steers accepted/frozen routes without recording or
-    /// counting the four filter rejection reasons (the page walk already
+    /// counting the filter rejection reasons (the page walk already
     /// counted them).
     pub(crate) fn new_exact(
         tables: &[FibTableConfig],
@@ -1723,12 +1805,28 @@ impl FibIntentBuilder {
                     route_limit_drops: RouteLimitDropCounters::default(),
                     filter_drops: BTreeMap::new(),
                     values: FibRouteValueSharer::default(),
+                    policy: None,
                     marked: 0,
                 })
                 .collect(),
             peer_groups: peer_groups.clone(),
             record_filter_drops,
         }
+    }
+
+    /// Bind each table's configured `policy` name to its decision-only chain.
+    /// A name absent from `policies` fails closed for that table; it is never
+    /// projected as permit.
+    pub(crate) fn with_policies(mut self, policies: &BTreeMap<String, Arc<PolicyChain>>) -> Self {
+        if policies.is_empty() {
+            return self;
+        }
+        for state in &mut self.tables {
+            if let Some(name) = state.table.policy.as_deref() {
+                state.policy = policies.get(name).cloned();
+            }
+        }
+        self
     }
 
     pub(crate) fn push(&mut self, candidates: &[FibInstallCandidate]) {
@@ -1753,6 +1851,11 @@ impl FibIntentBuilder {
         let record_filter_drops = self.record_filter_drops;
         for state in &mut self.tables {
             let table = FibProjectionTable::new(&state.table);
+            let contexts = state
+                .policy
+                .as_ref()
+                .filter(|chain| chain.requires_peer_context())
+                .map(|_| AspaContextId::snapshot());
             for (index, candidate) in candidates.iter().enumerate() {
                 if index.is_multiple_of(256)
                     && deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
@@ -1768,13 +1871,29 @@ impl FibIntentBuilder {
                     metric: table.key.metric,
                     prefix: route.prefix,
                 };
-                if !table.allows_peer(route.peer, &self.peer_groups) {
+                let Some((best_next_hop, eligible)) = table.eligible_hops(
+                    candidate,
+                    &self.peer_groups,
+                    record_filter_drops,
+                    &mut state.intent.drops,
+                    &mut state.filter_drops,
+                ) else {
+                    continue;
+                };
+                if table.table.policy.is_some()
+                    && !policy_permits(
+                        state.policy.as_deref(),
+                        route,
+                        contexts.as_ref(),
+                        &self.peer_groups,
+                    )
+                {
                     push_filter_drop(
                         record_filter_drops,
                         &mut state.intent.drops,
                         &mut state.filter_drops,
-                        FibFilterDropKind::PeerNotAllowed,
-                        || FibDrop::PeerNotAllowed {
+                        FibFilterDropKind::PolicyDenied,
+                        || FibDrop::PolicyDenied {
                             table_name: table.name.to_string(),
                             table_key: table.key,
                             prefix: route.prefix,
@@ -1782,49 +1901,6 @@ impl FibIntentBuilder {
                             peer_scope: source_scope(route),
                             sampling: FibDropSampling::default(),
                         },
-                    );
-                    continue;
-                }
-                // Per-class ECMP width for this candidate (homogeneous group ⇒ the
-                // best route's class picks the cap). The RIB already gathered
-                // siblings at the widest of these, so this re-caps the best-first set.
-                let max_paths = table.max_paths(route.is_ebgp());
-                // Keep only equal-cost next-hops from allowed peers whose family
-                // matches the prefix, best-first, capped at the per-class width.
-                let eligible = eligible_next_hops(candidate, route.prefix, max_paths, |peer| {
-                    table.allows_peer(peer, &self.peer_groups)
-                });
-                let best_next_hop = match best_fib_next_hop(candidate, route.prefix) {
-                    Ok(next_hop) => next_hop,
-                    Err(reason) => {
-                        push_next_hop_ineligible_drop(
-                            record_filter_drops,
-                            &mut state.intent.drops,
-                            &mut state.filter_drops,
-                            table.name,
-                            table.key,
-                            route,
-                            reason,
-                        );
-                        continue;
-                    }
-                };
-                // Fail closed if the *selected best route's* own next-hop did not
-                // survive the eligibility filters (e.g. an IPv4 prefix advertised
-                // with an IPv6 best next-hop). Installing only the surviving
-                // siblings would leave the row's `peer` / `path_id` / `origin_type`
-                // (all best-route metadata) describing a path we never programmed —
-                // and matches today's single-path behavior, which drops a
-                // wrong-family best outright.
-                if !eligible.contains(&best_next_hop) {
-                    push_next_hop_ineligible_drop(
-                        record_filter_drops,
-                        &mut state.intent.drops,
-                        &mut state.filter_drops,
-                        table.name,
-                        table.key,
-                        route,
-                        FibNextHopIneligible::FamilyUnsupported,
                     );
                     continue;
                 }
@@ -1981,6 +2057,69 @@ fn push_next_hop_ineligible_drop(
             sampling: FibDropSampling::default(),
         },
     });
+}
+
+fn policy_permits(
+    policy: Option<&PolicyChain>,
+    route: &Route,
+    contexts: Option<&rustbgpd_rib::route::AspaContexts>,
+    groups: &BTreeMap<PeerId, String>,
+) -> bool {
+    let Some(chain) = policy else {
+        return false;
+    };
+    let as_path = if chain.requires_as_path_string() {
+        route
+            .as_path()
+            .map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string)
+    } else {
+        String::new()
+    };
+    let peer_asn = contexts
+        .and_then(|view| view.get(route.aspa_context))
+        .and_then(|ctx| ctx.neighbor_asn);
+    let peer_group = groups.get(&route.peer).map(String::as_str);
+    let ctx = policy_route_context(route, &as_path, peer_asn, peer_group);
+    chain.evaluate(&ctx).action == PolicyAction::Permit
+}
+
+fn policy_route_context<'a>(
+    route: &'a Route,
+    as_path_str: &'a str,
+    peer_asn: Option<u32>,
+    peer_group: Option<&'a str>,
+) -> RouteContext<'a> {
+    let as_path = route.as_path();
+    let route_type = match route.origin_type {
+        RouteOrigin::Local => RouteType::Local,
+        RouteOrigin::Ibgp => RouteType::Internal,
+        RouteOrigin::Ebgp => RouteType::External,
+    };
+    let family = match route.prefix {
+        Prefix::V4(_) => RouteFamily::Ipv4Unicast,
+        Prefix::V6(_) => RouteFamily::Ipv6Unicast,
+    };
+    RouteContext {
+        prefix: Some(route.prefix),
+        next_hop: Some(route.next_hop),
+        extended_communities: route.extended_communities(),
+        communities: route.communities(),
+        large_communities: route.large_communities(),
+        as_path_str,
+        as_path,
+        as_path_len: as_path.map_or(0, rustbgpd_wire::AsPath::len),
+        origin_asn: as_path.and_then(rustbgpd_wire::AsPath::origin_asn),
+        validation_state: route.validation_state,
+        aspa_state: route.aspa_state,
+        peer_address: Some(route.peer.addr()),
+        peer_asn,
+        peer_group,
+        route_type: Some(route_type),
+        family: Some(family),
+        evpn_route_type: None,
+        local_pref: route.local_pref_attr(),
+        med: route.med_attr(),
+    }
 }
 
 fn annotate_filter_drops(
@@ -2468,8 +2607,10 @@ fn cmp_prefix(left: Prefix, right: Prefix) -> Ordering {
 
 #[cfg(test)]
 mod tests {
+    use rustbgpd_policy::{Policy, PolicyStatement};
     use rustbgpd_rib::PeerId;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
 
     use rustbgpd_rib::{FibInstallNextHop, Route, RouteOrigin};
     use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
@@ -2621,6 +2762,54 @@ mod tests {
             target: FibRouteTarget::single(ip(next_hop)),
             protocol,
         }
+    }
+
+    fn prefix_policy(
+        entries: &[(Prefix, PolicyAction)],
+        default_action: PolicyAction,
+    ) -> Arc<PolicyChain> {
+        let policy = Policy {
+            entries: entries
+                .iter()
+                .map(|(prefix, action)| PolicyStatement {
+                    prefix: Some(*prefix),
+                    ge: None,
+                    le: None,
+                    action: *action,
+                    match_community: Vec::new(),
+                    match_as_path: None,
+                    match_neighbor_set: None,
+                    match_route_type: None,
+                    match_evpn_route_type: None,
+                    match_rpki_validation: None,
+                    match_aspa_validation: None,
+                    match_as_path_length_ge: None,
+                    match_as_path_length_le: None,
+                    match_local_pref_ge: None,
+                    match_local_pref_le: None,
+                    match_med_ge: None,
+                    match_med_le: None,
+                    match_next_hop: None,
+                    modifications: rustbgpd_policy::RouteModifications::default(),
+                })
+                .collect(),
+            default_action,
+        };
+        Arc::new(PolicyChain::new(vec![policy]))
+    }
+
+    fn policies(name: &str, chain: Arc<PolicyChain>) -> BTreeMap<String, Arc<PolicyChain>> {
+        BTreeMap::from([(name.to_string(), chain)])
+    }
+
+    fn project_with_policies(
+        tables: &[FibTableConfig],
+        candidates: &[FibInstallCandidate],
+        policies: &BTreeMap<String, Arc<PolicyChain>>,
+    ) -> FibIntent {
+        let mut builder = FibIntentBuilder::new(tables, &BTreeMap::new()).with_policies(policies);
+        builder.push(candidates);
+        builder.finish()
     }
 
     #[test]
@@ -5141,5 +5330,300 @@ mod tests {
                 "sample for {kind:?} should contain both IPv4 and IPv6 examples"
             );
         }
+    }
+
+    #[test]
+    fn policy_decision_runs_before_route_limit() {
+        let p2 = v4_prefix(2, 24);
+        let p3 = v4_prefix(3, 24);
+        let p4 = v4_prefix(4, 24);
+        let table_key = FibTableKey {
+            table_id: 1000,
+            metric: 200,
+        };
+        let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
+        table.policy = Some("select".to_string());
+        table.max_routes = Some(1);
+        let deny_p2 = policies(
+            "select",
+            prefix_policy(&[(p2, PolicyAction::Deny)], PolicyAction::Permit),
+        );
+
+        // A denied route does not use the single slot; an admitted route does.
+        let intent = project_with_policies(
+            std::slice::from_ref(&table),
+            &candidates(vec![
+                route(p2, ip("203.0.113.1"), RouteOrigin::Ebgp, 0),
+                route(p3, ip("203.0.113.2"), RouteOrigin::Ebgp, 0),
+            ]),
+            &deny_p2,
+        );
+        assert_eq!(
+            intent
+                .routes
+                .keys()
+                .map(|key| key.prefix)
+                .collect::<Vec<_>>(),
+            [p3]
+        );
+        assert_eq!(
+            intent
+                .filter_drop_totals
+                .get(&(table_key, FibFilterDropKind::PolicyDenied)),
+            Some(&1)
+        );
+        assert!(matches!(
+            intent.drops.as_slice(),
+            [FibDrop::PolicyDenied { prefix, .. }] if *prefix == p2
+        ));
+
+        // Once an admitted route fills the slot, a later admitted route freezes
+        // the table; the policy-denied route is not counted as over limit.
+        let intent = project_with_policies(
+            std::slice::from_ref(&table),
+            &candidates(vec![
+                route(p2, ip("203.0.113.1"), RouteOrigin::Ebgp, 0),
+                route(p3, ip("203.0.113.2"), RouteOrigin::Ebgp, 0),
+                route(p4, ip("203.0.113.3"), RouteOrigin::Ebgp, 0),
+            ]),
+            &deny_p2,
+        );
+        assert!(intent.routes.is_empty());
+        assert_eq!(intent.retained_keys, BTreeSet::from([key(p3), key(p4)]));
+        assert_eq!(
+            intent
+                .drops
+                .iter()
+                .filter(|drop| drop.filter_kind() == Some(FibFilterDropKind::PolicyDenied))
+                .count(),
+            1
+        );
+        let limit_keys: BTreeSet<_> = intent
+            .drops
+            .iter()
+            .filter_map(|drop| match drop {
+                FibDrop::RouteLimitExceeded { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limit_keys, BTreeSet::from([key(p3), key(p4)]));
+    }
+
+    #[test]
+    fn peer_and_next_hop_filters_run_before_policy() {
+        let p5 = v4_prefix(5, 24);
+        let p6 = v4_prefix(6, 24);
+        let table_key = key(p5).table_key();
+        let mut filtered = table("filtered", 1000, 200, &["ipv4_unicast"]);
+        filtered.policy = Some("select".to_string());
+        filtered.allowed_neighbors = vec!["198.51.100.1".to_string()];
+        let deny_both = policies(
+            "select",
+            prefix_policy(
+                &[(p5, PolicyAction::Deny), (p6, PolicyAction::Deny)],
+                PolicyAction::Permit,
+            ),
+        );
+        let intent = project_with_policies(
+            &[filtered],
+            &candidates(vec![
+                route_from_peer(
+                    p5,
+                    ip("203.0.113.1"),
+                    RouteOrigin::Ebgp,
+                    0,
+                    ip("198.51.100.9"),
+                ),
+                route(p6, ip("2001:db8::1"), RouteOrigin::Ebgp, 0),
+            ]),
+            &deny_both,
+        );
+        assert!(intent.routes.is_empty());
+        assert_eq!(
+            intent
+                .filter_drop_totals
+                .get(&(table_key, FibFilterDropKind::PolicyDenied)),
+            None
+        );
+        assert_eq!(
+            intent
+                .filter_drop_totals
+                .get(&(table_key, FibFilterDropKind::PeerNotAllowed)),
+            Some(&1)
+        );
+        assert_eq!(
+            intent
+                .filter_drop_totals
+                .get(&(table_key, FibFilterDropKind::NextHopFamilyUnsupported)),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn policy_denies_whole_ecmp_row_or_keeps_existing_width() {
+        let p = v4_prefix(2, 24);
+        let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
+        table.policy = Some("select".to_string());
+        table.maximum_paths = Some(2);
+        let candidate = multipath_candidate(
+            route(p, ip("203.0.113.1"), RouteOrigin::Ebgp, 0),
+            &["203.0.113.2"],
+        );
+
+        let denied = project_with_policies(
+            std::slice::from_ref(&table),
+            std::slice::from_ref(&candidate),
+            &policies(
+                "select",
+                prefix_policy(&[(p, PolicyAction::Deny)], PolicyAction::Permit),
+            ),
+        );
+        assert!(
+            denied.routes.is_empty(),
+            "denial removes the whole ECMP row"
+        );
+        assert!(matches!(
+            denied.drops.as_slice(),
+            [FibDrop::PolicyDenied { prefix, .. }] if *prefix == p
+        ));
+
+        let permitted = project_with_policies(
+            &[table],
+            std::slice::from_ref(&candidate),
+            &policies("select", prefix_policy(&[], PolicyAction::Permit)),
+        );
+        let row = &permitted.routes[&key(p)];
+        assert_eq!(addrs(&row.target), [ip("203.0.113.1"), ip("203.0.113.2")]);
+        assert_eq!(row.target.primary_next_hop(), eq("203.0.113.1"));
+    }
+
+    #[test]
+    fn policy_denied_samples_are_bounded_like_other_filters() {
+        let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
+        table.policy = Some("select".to_string());
+        let routes = (0u8..150)
+            .map(|octet| {
+                route(
+                    v4_prefix(octet, 24),
+                    ip("203.0.113.1"),
+                    RouteOrigin::Ebgp,
+                    0,
+                )
+            })
+            .collect();
+        let intent = project_with_policies(
+            &[table],
+            &candidates(routes),
+            &policies("select", prefix_policy(&[], PolicyAction::Deny)),
+        );
+        assert!(intent.routes.is_empty());
+        assert_eq!(intent.drops.len(), MAX_SAMPLED_DROPS_PER_TABLE_REASON);
+        let table_key = FibTableKey {
+            table_id: 1000,
+            metric: 200,
+        };
+        assert_eq!(
+            intent
+                .filter_drop_totals
+                .get(&(table_key, FibFilterDropKind::PolicyDenied))
+                .copied(),
+            Some(150)
+        );
+        let FibDrop::PolicyDenied {
+            table_name,
+            table_key: drop_table,
+            peer,
+            peer_scope,
+            sampling,
+            ..
+        } = &intent.drops[0]
+        else {
+            panic!("expected policy denied drop");
+        };
+        assert_eq!(table_name, "edge");
+        assert_eq!(*drop_table, table_key);
+        assert_eq!(*peer, ip("198.51.100.1"));
+        assert_eq!(*peer_scope, AspaContextId::DEFAULT);
+        assert_eq!(
+            *sampling,
+            FibDropSampling::new(MAX_SAMPLED_DROPS_PER_TABLE_REASON, 150)
+        );
+        assert_eq!(sampling.suppressed_rows, 22);
+        assert_eq!(sampling.total_rows, 150);
+    }
+
+    #[test]
+    fn missing_policy_binding_fails_closed() {
+        let p = v4_prefix(2, 24);
+        let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
+        table.policy = Some("select".to_string());
+        let rows = candidates(vec![route(p, ip("203.0.113.1"), RouteOrigin::Ebgp, 0)]);
+
+        let with_empty_map =
+            project_with_policies(std::slice::from_ref(&table), &rows, &BTreeMap::new());
+        let mut builder = FibIntentBuilder::new(std::slice::from_ref(&table), &BTreeMap::new());
+        builder.push(&rows);
+        let without_binding = builder.finish();
+        for intent in [with_empty_map, without_binding] {
+            assert!(intent.routes.is_empty());
+            assert_eq!(
+                intent
+                    .filter_drop_totals
+                    .get(&(
+                        FibTableKey {
+                            table_id: 1000,
+                            metric: 200,
+                        },
+                        FibFilterDropKind::PolicyDenied,
+                    ))
+                    .copied(),
+                Some(1)
+            );
+            assert!(matches!(
+                intent.drops.as_slice(),
+                [FibDrop::PolicyDenied { prefix, .. }] if *prefix == p
+            ));
+        }
+
+        let permitted = project_with_policies(
+            &[table],
+            &rows,
+            &policies("select", prefix_policy(&[], PolicyAction::Permit)),
+        );
+        assert!(permitted.routes.contains_key(&key(p)));
+    }
+
+    #[test]
+    fn exact_lookup_clears_policy_rejection_when_new_policy_permits() {
+        let p = v4_prefix(2, 24);
+        let mut table = table("edge", 1000, 200, &["ipv4_unicast"]);
+        table.policy = Some("select".to_string());
+        let rows = candidates(vec![route(p, ip("203.0.113.1"), RouteOrigin::Ebgp, 0)]);
+        let deny = policies(
+            "select",
+            prefix_policy(&[(p, PolicyAction::Deny)], PolicyAction::Permit),
+        );
+        let permit = policies("select", prefix_policy(&[], PolicyAction::Permit));
+        let mut page_builder =
+            FibIntentBuilder::new(std::slice::from_ref(&table), &BTreeMap::new())
+                .with_policies(&deny);
+        page_builder.push(&rows);
+        let mut page = page_builder.finish();
+        assert_eq!(
+            page.filter_drop_totals
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        let mut exact_builder =
+            FibIntentBuilder::new_exact(&[table], &BTreeMap::new()).with_policies(&permit);
+        exact_builder.push(&rows);
+        let exact = exact_builder.finish();
+        let confirmed = page.merge_exact(exact, &BTreeSet::from([p]), &FibOwnedState::default());
+        assert_eq!(confirmed, BTreeSet::from([key(p)]));
+        assert!(page.routes.contains_key(&key(p)));
+        assert_eq!(page.drops, [] as [FibDrop; 0]);
+        assert!(page.filter_drop_totals.is_empty());
     }
 }

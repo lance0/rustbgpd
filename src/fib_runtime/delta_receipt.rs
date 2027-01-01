@@ -812,6 +812,8 @@ mod tests {
         FibRuntimeConfig {
             tables: vec![fib_table("edge", 1000, 200, &["ipv4_unicast"])],
             owned_state_path: path,
+            policies: crate::fib_runtime::Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,
@@ -1059,6 +1061,8 @@ mod tests {
         FibRuntimeConfig {
             tables,
             owned_state_path: path,
+            policies: crate::fib_runtime::Policies::default(),
+            accepted: None,
             owned_state_directory: None,
             multipath_relax: false,
             link_bandwidth_weighted: false,

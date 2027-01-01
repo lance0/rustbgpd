@@ -1,0 +1,10 @@
+# Replace these documentation prefixes with the exact routes to install.
+prefix-set kernel-prefixes {
+    203.0.113.0/24,
+    2001:db8:200::/48,
+}
+
+policy kernel-only {
+    default-action reject
+    term selected { if route.prefix in kernel-prefixes { accept } }
+}

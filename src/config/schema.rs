@@ -4110,6 +4110,16 @@ pub struct FibTableConfig {
     #[serde(default)]
     #[schemars(range(min = 1, max = 256))]
     pub maximum_paths_ibgp: Option<u32>,
+    /// Optional name of a decision-only `.rpol` policy bound to this table.
+    /// The policy is evaluated on the selected best route after family,
+    /// source, and next-hop eligibility filters: a permit installs the
+    /// prefix, a deny leaves it out. Only a bare, parameterless named
+    /// `.rpol` policy from `[policy] rpol_files` is accepted; TOML
+    /// definitions, call-form references, and policies that change route
+    /// attributes are rejected at config validation. Unset installs every
+    /// eligible route. Alpha, like the rest of `[[fib_tables]]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
 }
 
 pub(crate) fn default_fib_families() -> Vec<String> {

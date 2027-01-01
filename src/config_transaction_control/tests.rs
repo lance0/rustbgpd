@@ -1257,6 +1257,7 @@ fn snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         maximum_paths: table.maximum_paths,
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
+        policy: table.policy.clone(),
     }
 }
 

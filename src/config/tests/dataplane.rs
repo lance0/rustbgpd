@@ -34,6 +34,7 @@ metric = 200
     assert_eq!(table.allowed_peer_groups.len(), 0);
     assert_eq!(table.allowed_neighbors.len(), 0);
     assert_eq!(table.max_routes, None);
+    assert_eq!(table.policy, None);
 }
 
 #[test]
@@ -2081,5 +2082,188 @@ fn bfd_catalog_refused_mixed_reload_names_the_profile() {
         route.contains("rejected")
             && route.contains("[[bfd_profiles]] \"new\" (reload this edit first)"),
         "{route}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `[[fib_tables]].policy` — decision-only `.rpol` policy binding.
+// ---------------------------------------------------------------------------
+
+const FIB_POLICY_ALLOW: &str = r"
+prefix-set edge { 10.0.0.0/8 le 32 }
+
+policy select-edge {
+    term inside { if route.prefix in edge { accept } }
+    term rest { reject }
+}
+";
+
+fn fib_policy_config_dir(
+    rpol_source: &str,
+    policy: Option<&str>,
+    extra: &str,
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(dir.path().join("policies")).expect("mkdir");
+    fs::write(dir.path().join("policies/core.rpol"), rpol_source).expect("write rpol");
+    let policy_line = policy.map_or_else(String::new, |name| format!("policy = {name:?}\n"));
+    let toml = format!(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy]
+rpol_files = ["policies/core.rpol"]
+{extra}
+
+[[fib_tables]]
+name = "edge"
+table_id = 1000
+metric = 200
+families = ["ipv4_unicast"]
+{policy_line}
+"#
+    );
+    fs::write(
+        dir.path().join("config.toml"),
+        tier_authorized_uds_test_config(&toml),
+    )
+    .expect("write config");
+    dir
+}
+
+fn fib_prefix_ctx(prefix: &str) -> rustbgpd_policy::RouteContext<'static> {
+    let mut ctx = origin_ctx(64500);
+    let (addr, len) = prefix.split_once('/').expect("prefix has length");
+    ctx.prefix = Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+        addr.parse().expect("ipv4 address"),
+        len.parse().expect("prefix length"),
+    )));
+    ctx
+}
+
+#[test]
+fn fib_tables_policy_resolves_named_set_and_decides() {
+    let dir = fib_policy_config_dir(FIB_POLICY_ALLOW, Some("select-edge"), "");
+    let config = load_dir(&dir).expect("config with a decision-only policy loads");
+    assert_eq!(config.fib_tables[0].policy.as_deref(), Some("select-edge"));
+    let chain = config.fib_policy("select-edge").expect("policy resolves");
+    assert_eq!(
+        chain.evaluate(&fib_prefix_ctx("10.1.0.0/16")).action,
+        rustbgpd_policy::PolicyAction::Permit
+    );
+    assert_eq!(
+        chain.evaluate(&fib_prefix_ctx("192.0.2.0/24")).action,
+        rustbgpd_policy::PolicyAction::Deny
+    );
+
+    let no_policy = fib_policy_config_dir(FIB_POLICY_ALLOW, None, "");
+    let config = load_dir(&no_policy).expect("config without policy loads");
+    assert_eq!(config.fib_tables[0].policy, None);
+}
+
+/// One edit that both loads a policy file and uses it in a table is refused.
+/// The answer must name the order of the two reloads that do work.
+#[test]
+fn fib_tables_policy_refused_mixed_reload_names_the_order() {
+    const OTHER: &str = "policy other { term all { accept } }";
+    // One directory for all: a policy file that moves is a policy change.
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("policies")).unwrap();
+    let load = |rpol: &str, policy| {
+        let edit = fib_policy_config_dir(rpol, policy, "");
+        for file in ["policies/core.rpol", "config.toml"] {
+            fs::copy(edit.path().join(file), dir.path().join(file)).unwrap();
+        }
+        load_dir(&dir).unwrap()
+    };
+    let both = format!("{FIB_POLICY_ALLOW}\n{OTHER}");
+    let add = "load policy \"select-edge\" first, then name it in [[fib_tables]]";
+    let remove = "take policy \"other\" out of [[fib_tables]] first, then remove it";
+    for (old, new, expected) in [
+        (
+            load(OTHER, None),
+            load(&both, Some("select-edge")),
+            vec![add],
+        ),
+        (
+            load(&both, Some("other")),
+            load(FIB_POLICY_ALLOW, None),
+            vec![remove],
+        ),
+        (
+            load(OTHER, Some("other")),
+            load(FIB_POLICY_ALLOW, Some("select-edge")),
+            vec![add, remove],
+        ),
+    ] {
+        let SighupReloadRoute::Rejected { reasons } = diff_config(&old, &new).sighup_route else {
+            panic!("the mixed reload was accepted");
+        };
+        assert_eq!(reasons[0], "[[fib_tables]]");
+        assert_eq!(reasons[1..], expected);
+    }
+    // Each step alone is accepted.
+    for (old, new) in [
+        (load(OTHER, None), load(&both, None)),
+        (load(&both, None), load(&both, Some("select-edge"))),
+        (load(&both, Some("other")), load(&both, None)),
+        (load(&both, None), load(OTHER, None)),
+    ] {
+        let route = diff_config(&old, &new).sighup_route;
+        assert!(
+            !matches!(route, SighupReloadRoute::Rejected { .. }),
+            "{route:?}"
+        );
+    }
+}
+
+#[test]
+fn fib_tables_policy_rejects_unknown_toml_call_and_mutating_policies() {
+    const RPOL: &str = r"
+prefix-set edge { 10.0.0.0/8 le 32 }
+
+policy okay { term inside { if route.prefix in edge { accept } } term rest { reject } }
+policy mut-set { term t { set med 5; accept } }
+policy mut-community { term t { add community 65000:1; accept } }
+policy mut-remove { term t { remove community 65000:1; accept } }
+policy mut-prepend { term t { prepend as self 1; accept } }
+policy takes(s: prefix-set) { term inside { if route.prefix in s { accept } } term rest { reject } }
+";
+    const EXTRA: &str = "[policy.definitions.toml-only]\ndefault_action = \"permit\"\n";
+
+    let dir = fib_policy_config_dir(RPOL, Some("okay"), EXTRA);
+    let config = load_dir(&dir).expect("named .rpol policy loads");
+    assert!(config.fib_policy("okay").is_ok());
+
+    for (name, needle) in [
+        ("missing-fib", "not defined"),
+        ("toml-only", "TOML [policy.definitions]"),
+        ("takes", "parameterless"),
+        ("takes(edge)", "bare named"),
+        ("mut-set", "changes route attributes"),
+        ("mut-community", "changes route attributes"),
+        ("mut-remove", "changes route attributes"),
+        ("mut-prepend", "changes route attributes"),
+    ] {
+        let dir = fib_policy_config_dir(RPOL, Some(name), EXTRA);
+        let error = load_dir(&dir).expect_err("invalid FIB policy must fail validation");
+        assert!(
+            error.contains(needle) && error.contains(name.split('(').next().unwrap()),
+            "policy {name:?}: expected {needle:?} in error, got:\n{error}"
+        );
+    }
+
+    // `rbgp config check` renders the same validation error with the policy line.
+    let dir = fib_policy_config_dir(RPOL, Some("missing-fib"), "");
+    let error = load_dir(&dir).expect_err("unknown policy must fail validation");
+    assert!(
+        error.contains("missing-fib") && error.contains("policy = \"missing-fib\""),
+        "{error}"
     );
 }

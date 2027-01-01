@@ -4849,6 +4849,7 @@ With none, [recovery](configuration.md#shutdown-and-table-retirement) can still 
 | `bgp_fib_routes_rejected_total{reason="next_hop_unspecified"}` | Desired route suppressed because its next hop is unspecified: a route injected with next-hop self has no gateway to install |
 | `bgp_fib_routes_rejected_total{reason="link_local_next_hop_scope_missing"}` | Desired route suppressed because an IPv6 link-local next-hop was selected without the egress interface needed to resolve it in the Linux FIB |
 | `bgp_fib_routes_rejected_total{reason="peer_not_allowed"}` | Desired route suppressed by a `[[fib_tables]]` peer / peer-group allow-list |
+| `bgp_fib_routes_rejected_total{reason="policy_denied"}` | Best routes the table policy rejected, including examples omitted from status |
 | `bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` | The table had no slot for a route. Check the [limit and restart rules](configuration.md#fib-route-limits) and [sampling](#view-general-fib-route-status) |
 | `bgp_fib_kernel_failures_total{action="setup"}` | Runtime could not open the Linux FIB programming surface at startup |
 | `bgp_fib_kernel_failures_total{action="dump"}` | Runtime could not dump configured route tables during a reconcile pass |
@@ -7023,11 +7024,11 @@ with AND semantics. The `--prefix` filter is exact prefix+length matching, not
 longest-prefix or containment matching. Use `--limit` and the returned
 next-page token (`--page-token`) to page through large surfaced status snapshots. Pagination is
 over rows visible to `ListFibRoutes`; it does not add suppressed-route counts
-for sampled projection rejections (`route_limit_exceeded`, `peer_not_allowed`,
+for sampled projection rejections (`route_limit_exceeded`, `peer_not_allowed`, `policy_denied`,
 `next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
 `next_hop_unspecified`, capped at 128 example rows per table and reason;
 `rbgp rib fib` prints a `Sampling:` line with the total whenever rows are
-omitted). For the four filter reasons (`peer_not_allowed`,
+omitted). For the five filter reasons (`peer_not_allowed`, `policy_denied`,
 `next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
 `next_hop_unspecified`), `bgp_fib_routes_rejected_total` counts every
 rejection. For `route_limit_exceeded` it counts sampled rejections during
@@ -7064,6 +7065,7 @@ totals can be missing for that pass and are corrected on the next pass.
 - `rejected` / `next_hop_unspecified`: the route's next hop is `0.0.0.0` or
   `::`, which marks a route injected with next-hop self. It has no gateway to
   install.
+- `rejected` / `policy_denied`: the table policy rejected the selected best route.
 - `rejected` / `peer_not_allowed`: the route's source peer did not match the
   table's `allowed_neighbors` or `allowed_peer_groups` guardrail.
 - `rejected` / `route_limit_exceeded`: check the [table limit](configuration.md#fib-route-limits)

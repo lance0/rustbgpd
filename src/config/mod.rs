@@ -3852,6 +3852,8 @@ pub struct ConfigDiff {
     /// restart-required to match the runtime. All other edits (N→M, N→0) stay
     /// reload-applied.
     pub fib_tables_requires_restart: bool,
+    /// See [`fib_policy_reload_order`].
+    pub(crate) fib_policy_order: Vec<String>,
     /// `[[dynamic_neighbors]]` blocks added/removed/modified between old and
     /// new. Reload-applied by replacing the peer-manager config snapshot and
     /// rebuilding the live longest-prefix matcher.
@@ -5616,6 +5618,16 @@ impl SighupReloadRoute {
                 "[[bfd_profiles]] {} (reload this edit first)",
                 names.join(", ")
             ));
+        }
+        self
+    }
+
+    /// Say in which order to split a refused reload that loads or removes a
+    /// `.rpol` policy together with the `[[fib_tables]]` entry that names it.
+    #[must_use]
+    pub(crate) fn naming_fib_policies(mut self, order: &[String]) -> Self {
+        if let Self::Rejected { reasons } = &mut self {
+            reasons.extend_from_slice(order);
         }
         self
     }
@@ -7659,6 +7671,7 @@ pub fn diff_config_running(
         flowspec_changed: old.flowspec != new.flowspec,
         fib_tables_changed: fib_tables_changed(old, new),
         fib_tables_requires_restart: old.fib_tables.is_empty() && !new.fib_tables.is_empty(),
+        fib_policy_order: fib_policy_reload_order(old, new),
         dynamic_neighbors_changed: old.dynamic_neighbors != new.dynamic_neighbors,
         dynamic_neighbors_reload_applied_changed,
         dynamic_neighbor_limit_changed: old.global.dynamic_neighbor_limit
@@ -7707,7 +7720,8 @@ pub fn diff_config_running(
             old,
             &reload_new,
         )
-        .naming_bfd_profiles(&diff.bfd_profiles),
+        .naming_bfd_profiles(&diff.bfd_profiles)
+        .naming_fib_policies(&diff.fib_policy_order),
     };
     if matches!(diff.sighup_route, SighupReloadRoute::Sequential { .. }) {
         for change in &mut diff.neighbors.changed {
@@ -7840,6 +7854,24 @@ fn same_rows<T: PartialEq, K: Ord>(old: &[T], new: &[T], key: impl Fn(&T) -> K) 
     old_sorted.sort_by_cached_key(|row| key(*row));
     new_sorted.sort_by_cached_key(|row| key(*row));
     old_sorted == new_sorted
+}
+
+/// The order that works for table policies that only one of the two configs
+/// has: a table can name only a policy that is already loaded.
+pub(crate) fn fib_policy_reload_order(old: &Config, new: &Config) -> Vec<String> {
+    let missing = |tables: &Config, catalog: &Config| -> std::collections::BTreeSet<String> {
+        (tables.fib_tables.iter())
+            .filter_map(|table| table.policy.clone())
+            .filter(|name| !catalog.policy.rpol.policies.contains_key(name.as_str()))
+            .collect()
+    };
+    let added = missing(new, old)
+        .into_iter()
+        .map(|name| format!("load policy {name:?} first, then name it in [[fib_tables]]"));
+    let removed = missing(old, new)
+        .into_iter()
+        .map(|name| format!("take policy {name:?} out of [[fib_tables]] first, then remove it"));
+    added.chain(removed).collect()
 }
 
 /// Whether the `[[fib_tables]]` rows differ. Their order means nothing.

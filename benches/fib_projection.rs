@@ -33,6 +33,7 @@ fn table(name: &str, table_id: u32, metric: u32, allowed_neighbors: &[PeerId]) -
         maximum_paths: None,
         maximum_paths_ebgp: None,
         maximum_paths_ibgp: None,
+        policy: None,
     }
 }
 

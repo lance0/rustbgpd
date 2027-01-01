@@ -3781,6 +3781,10 @@ message FibTableConfig {
   // (bgp); values outside 5..=255 are rejected, and 197 is reserved for SRv6.
   // Responses carry the effective value.
   optional uint32 protocol = 11;
+  // Optional decision-only policy name from the loaded rpol catalog,
+  // evaluated on the selected best route for each eligible table and prefix.
+  // Permit installs the row; deny leaves it out. Absent means no policy filter.
+  optional string policy = 12;
 }
 
 message SetFibTableRequest {

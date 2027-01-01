@@ -877,6 +877,7 @@ fn proto_to_config(table: proto::FibTableConfig) -> Result<FibTableConfig, FibTa
         maximum_paths: table.maximum_paths,
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
+        policy: table.policy,
     })
 }
 
@@ -893,6 +894,7 @@ fn config_to_proto(table: &FibTableConfig) -> proto::FibTableConfig {
         maximum_paths: table.maximum_paths,
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
+        policy: table.policy.clone(),
     }
 }
 
@@ -909,6 +911,7 @@ fn config_to_snapshot(table: &FibTableConfig) -> FibTableSnapshot {
         maximum_paths: table.maximum_paths,
         maximum_paths_ebgp: table.maximum_paths_ebgp,
         maximum_paths_ibgp: table.maximum_paths_ibgp,
+        policy: table.policy.clone(),
     }
 }
 
@@ -2464,6 +2467,38 @@ metric = 200
                 assert!(message.contains("SRv6 edge"), "{message}");
             }
         }
+    }
+
+    #[test]
+    fn proto_policy_round_trips_through_proto_and_snapshot() {
+        let absent = proto_to_config(proto::FibTableConfig {
+            name: "edge".to_string(),
+            table_id: 1000,
+            metric: 200,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(absent.policy, None);
+        assert_eq!(config_to_proto(&absent).policy, None);
+        assert_eq!(config_to_snapshot(&absent).policy, None);
+
+        let explicit = proto_to_config(proto::FibTableConfig {
+            name: "edge".to_string(),
+            table_id: 1000,
+            metric: 200,
+            policy: Some("kernel-only".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(explicit.policy.as_deref(), Some("kernel-only"));
+        assert_eq!(
+            config_to_proto(&explicit).policy.as_deref(),
+            Some("kernel-only")
+        );
+        assert_eq!(
+            config_to_snapshot(&explicit).policy.as_deref(),
+            Some("kernel-only")
+        );
     }
 
     #[expect(

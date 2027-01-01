@@ -396,7 +396,8 @@ impl PeerManager {
             if changed && diff.reload_validation_error.is_none() {
                 // A dataset change can only take the generation or rejected route.
                 diff.sighup_route = classify_sighup_reload(SighupReloadFamilies::from_diff(&diff))
-                    .naming_bfd_profiles(&diff.bfd_profiles);
+                    .naming_bfd_profiles(&diff.bfd_profiles)
+                    .naming_fib_policies(&diff.fib_policy_order);
             }
             runtime_config_diff_from_config_diff(&diff, None)
                 .map_err(RuntimeConfigDiffError::Internal)

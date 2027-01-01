@@ -471,6 +471,7 @@ fn dataset_path_change_is_visible_and_transaction_unsupported() {
         maximum_paths: None,
         maximum_paths_ebgp: None,
         maximum_paths_ibgp: None,
+        policy: None,
     });
     let mut mixed_candidate = fib_current.clone();
     mixed_candidate.fib_tables[0].metric = 201;

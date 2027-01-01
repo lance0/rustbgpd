@@ -814,6 +814,16 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ConfigAction {
+    /// Validate a local file with rustbgpd --check from the same directory as rbgp
+    Check {
+        /// Configuration file to check without contacting a running daemon
+        #[arg(value_name = "CANDIDATE", value_hint = clap::ValueHint::FilePath)]
+        candidate: std::path::PathBuf,
+        /// Treat configuration warnings as errors
+        #[arg(long)]
+        strict: bool,
+    },
+
     /// Diff a candidate TOML file or preview a retained rollback against the daemon's live runtime snapshot
     ///
     /// Changed neighbor / peer-group fields are annotated with their
@@ -1488,6 +1498,10 @@ enum FibTableAction {
         /// Omitted uses the daemon default 186 (bgp).
         #[arg(long, value_parser = commands::fib_table::parse_fib_protocol)]
         protocol: Option<u32>,
+        /// Optional decision-only rpol policy name evaluated on the selected best route.
+        /// Omitted installs every route that passes the filters.
+        #[arg(long)]
+        policy: Option<String>,
         /// Address families (comma-separated, e.g. ipv4_unicast,ipv6_unicast).
         /// Empty defaults to both unicast families.
         #[arg(long, value_delimiter = ',')]
@@ -3629,6 +3643,7 @@ const SCOPED_GLOBALS: &[(&str, ScopedGlobal)] = &[
         ScopedGlobal::Except(&[
             "completions",
             "config diff",
+            "config check",
             "config import",
             "diff",
             "doctor",
@@ -5025,7 +5040,9 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
         | Command::DynamicNeighbor { .. }
         | Command::FibTable { .. } => true,
         Command::Config { action } => match action {
-            ConfigAction::Diff { .. } | ConfigAction::Import { .. } => false,
+            ConfigAction::Check { .. }
+            | ConfigAction::Diff { .. }
+            | ConfigAction::Import { .. } => false,
             ConfigAction::Plan { .. }
             | ConfigAction::Apply { .. }
             | ConfigAction::Confirm { .. }
@@ -5098,6 +5115,9 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
 /// `run` warns once on stderr for these rather than ignoring the flag.
 fn json_no_effect(command: &Command) -> Option<&'static str> {
     match command {
+        Command::Config {
+            action: ConfigAction::Check { .. },
+        } => Some("`config check`; output is validator text"),
         Command::Metrics => Some("`metrics`; output is always Prometheus text"),
         Command::Top { .. } => Some("`top`; it is an interactive TUI"),
         Command::Completions { .. } => Some("`completions`; output is a shell script"),
@@ -5269,7 +5289,9 @@ async fn run_config(
                 std::process::exit(flush_stdout_result(&mut std::io::stdout(), result)?);
             }
             ConfigAction::Effective => commands::config::effective(connection, json).await,
-            ConfigAction::Import { .. } => unreachable!("handled before connect"),
+            ConfigAction::Check { .. } | ConfigAction::Import { .. } => {
+                unreachable!("handled before connect")
+            }
         },
         _ => unreachable!("run sends only `config` commands"),
     }
@@ -6612,6 +6634,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                 table_id,
                 metric,
                 protocol,
+                policy,
                 families,
                 allowed_peer_groups,
                 allowed_neighbors,
@@ -6626,6 +6649,7 @@ async fn run_fib_table(cli: Cli, connection: connection::Connection) -> Result<(
                     table_id,
                     metric,
                     protocol,
+                    policy,
                     families,
                     allowed_peer_groups,
                     allowed_neighbors,
@@ -6676,6 +6700,27 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
     if let Command::Man = cli.command {
         generate_man(binary_name, &mut std::io::stdout()).map_err(CliError::Io)?;
         return Ok(());
+    }
+
+    // Run the installed validator rather than loading daemon dependencies
+    // into the CLI or sending local files to a remote server.
+    if let Command::Config {
+        action: ConfigAction::Check { candidate, strict },
+    } = &cli.command
+    {
+        use std::os::unix::process::CommandExt as _;
+        let daemon = std::env::current_exe()?.with_file_name("rustbgpd");
+        let mut check = std::process::Command::new(&daemon);
+        check.arg("--check");
+        if *strict {
+            check.arg("--strict");
+        }
+        // A filename starting with '-' must not turn into a daemon flag.
+        let error = check.arg(std::path::absolute(candidate)?).exec();
+        return Err(CliError::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot run {} --check: {error}", daemon.display()),
+        )));
     }
 
     // `policy check` runs the .rpol frontend in-process — no daemon.
@@ -8209,7 +8254,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         paths.sort();
         assert_eq!(
             paths.join("|"),
-            "config apply|config diff|config import|config plan|diff snapshot from-bgp|diff snapshot from-bmp|diff snapshot from-mrt|diff snapshots|diff snapshots|policy check|policy compare|policy fmt|policy test"
+            "config apply|config check|config diff|config import|config plan|diff snapshot from-bgp|diff snapshot from-bmp|diff snapshot from-mrt|diff snapshots|diff snapshots|policy check|policy compare|policy fmt|policy test"
         );
         assert!(
             found

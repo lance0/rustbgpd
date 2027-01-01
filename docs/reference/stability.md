@@ -60,8 +60,8 @@ In particular:
   or recovery (see [the RibService notes](api.md#ribservice)).
 - [SRv6 VPN import and export](../how-to/srv6-vpn-edge.md), local SID programming,
   `VrfService.ListVrfs` and `rbgp vrf` are alpha, outside the L3VPN reflector contract.
-- Linux dataplane work, including FIB and managed-netdev behavior, remains
-  outside the control-plane contract.
+- Linux dataplane work, including FIB (with `[[fib_tables]].policy`) and
+  managed-netdev behavior, remains alpha and outside the control-plane contract.
 - Experimental features remain outside the contract.
 - Global IPv4/IPv6 FlowSpec controller origination, local-intent reconciliation,
   and selected / committed advertised views use the
